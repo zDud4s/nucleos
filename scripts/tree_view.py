@@ -152,7 +152,7 @@ class Poller:
         self._lock = threading.Lock()
         self._snap: dict = {"url": self.client.url, "overview": None, "nodes": {}, "detail": None,
                             "error": None, "error_kind": None, "started_at": time.time(),
-                            "overview_at": None}
+                            "overview_at": None, "questions": {}}
         self._roots: dict[str, str] = {}
         self._started = False
         self._want: str | None = None  # the tree open in the detail screen, if any
@@ -204,6 +204,19 @@ class Poller:
             self._set(detail={"id": tid, "nodes": list(got.get("nodes") or []), "goal": got.get("goal")})
         except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError):
             pass  # keep the last detail; the list screen reports an unreachable daemon
+        self.poll_questions(tid)
+
+    def poll_questions(self, tid: str) -> None:
+        """The full text of the tree's open decisions (the overview's is shortened with "...").
+        Fails open: on any error the previous map stays, and the screen shows the short text."""
+        try:
+            got = self.client.get(f"/tree-decisions?tree_id={tid}", NODES_TIMEOUT) or {}
+            full = {str(d["id"]): str(d["question"]) for d in got["decisions"]
+                    if d.get("id") and d.get("question")}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, urllib.error.URLError):
+            return
+        with self._lock:
+            self._snap["questions"] = {**self._snap.get("questions", {}), **full}
 
     def poll_overview(self) -> None:
         """One overview fetch. A timeout means the daemon is busy ("slow"), not gone; only a
@@ -999,6 +1012,25 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
     return [hw.clip(line, cols) for line in out]
 
 
+def wrap_keep_lines(text: str, width: int, indent: str = "") -> list[str]:
+    """Wrap each original line on its own (option lists stay one per line); no line limit."""
+    import textwrap
+    out = []
+    for raw in str(text or "").splitlines() or [""]:
+        out += textwrap.wrap(raw.strip(), max(10, width - len(indent))) or []
+    return [indent + l for l in out]
+
+
+def with_full_questions(tree: dict | None, snap: dict) -> dict | None:
+    """The overview entry with each waiting question replaced by its full text (by decision id)."""
+    full = snap.get("questions") or {}
+    if not tree or not full:
+        return tree
+    waiting = [{**w, "question": full.get(str(w.get("decision_id")), w.get("question"))}
+               for w in tree.get("waiting") or []]
+    return {**tree, "waiting": waiting}
+
+
 def wrap(text: str, width: int, indent: str = "", limit: int | None = None) -> list[str]:
     import textwrap
     lines = textwrap.wrap(one_line(text), max(10, width - len(indent))) or []
@@ -1039,6 +1071,7 @@ def render_detail(snap: dict, tree_id: str, cols: int, rows: int, jobs: list[dic
     tree = next((t for t in snap.get("overview") or [] if t.get("id") == tree_id), None)
     if tree is None:
         return [hw.clip(l, cols) for l in [f"{hw.DIM}[Esc] back{hw.RESET}", f"{hw.DIM}tree {tree_id} is gone{hw.RESET}"]]
+    tree = with_full_questions(tree, snap)
     det = snap.get("detail")
     live = det if det and det.get("id") == tree_id else None
     nodes = live["nodes"] if live else snap.get("nodes", {}).get(tree_id, [])
@@ -1056,7 +1089,7 @@ def render_detail(snap: dict, tree_id: str, cols: int, rows: int, jobs: list[dic
     top.append("  ".join(m for m in meta if m))
     goal = (live or {}).get("goal") or tree.get("purpose")
     if goal:
-        top += [f"{hw.DIM}{l}{hw.RESET}" for l in wrap(goal, cols, "", 3)]
+        top += [f"{hw.DIM}{l}{hw.RESET}" for l in wrap(goal, cols, "", max(3, rows // 4))]
     lines = top
     ui = ui or {}
     done = set(ui.get("done") or ())
@@ -1072,7 +1105,7 @@ def render_detail(snap: dict, tree_id: str, cols: int, rows: int, jobs: list[dic
             mark = "› " if did and did == cur else "  "
             tail = f"  {hw.GREEN}answered{hw.RESET}" if did in done else ""
             lines.append(f"{mark}{hw.BOLD}{w.get('branch') or ''}{hw.RESET}  {reason}  {hw.DIM}{age}{hw.RESET}{tail}".rstrip())
-            lines += wrap(w.get("question") or "", cols, "    ")
+            lines += wrap_keep_lines(w.get("question") or "", cols, "    ")
             if ui.get("mode") == "pick" and did == cur:
                 pick = ui.get("pick") or {}
                 opts = list(pick.get("options") or []) + ["type an answer…"]
