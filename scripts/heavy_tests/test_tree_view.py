@@ -820,7 +820,7 @@ class KeyInputTests(unittest.TestCase):
         keys = T.Keys()
         keys.tty = True
         chars = iter(["\xe0", "P", "\x1b", "[", "B", "j", "\x1b"])
-        keys._getch = lambda timeout=0.0: next(chars, None)
+        keys._getch = lambda timeout=0.0, after_prefix=False: next(chars, None)
         self.assertEqual(keys.read_all(), ["down", "down", "j", "esc"])
 
     def test_keylog_records_raw_chars_and_decoded_keys(self):

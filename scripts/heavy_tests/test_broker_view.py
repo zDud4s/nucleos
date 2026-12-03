@@ -72,11 +72,11 @@ class BrokerViewTests(unittest.TestCase):
             os.utime(p, (t, t))
         return p
 
-    def model(self) -> dict:
+    def model(self, cols: int = 120, rows: int = 40) -> dict:
         keep: dict = {}
-        W.render({}, 120, 40, keep)
+        lines = W.render({}, cols, rows, keep)
         b = keep["build"]
-        return {k: b[k] for k in ("header", "alerts", "items")}
+        return {**{k: b[k] for k in ("header", "alerts", "items", "tags")}, "lines": lines}
 
     def seed(self) -> None:
         self.write("held", "h1", {**self.rec, "acquired": time.time() - 90})
@@ -112,23 +112,77 @@ class BrokerViewTests(unittest.TestCase):
         self.assertEqual(ui["screen"], "detail")
         ui = B.handle_key(ui, "esc", order)
         self.assertEqual((ui["screen"], ui["sel"]), ("list", order[-2]))
-        self.assertTrue(B.handle_key(ui, "o", order)["raw"])
+
+    def marked(self, m: dict, sel, cols: int = 120, rows: int = 40) -> list[str]:
+        return plain(B.render_broker(m, m["lines"], cols, rows, {"screen": "list", "sel": sel}))
 
     def test_list_marks_the_selection_and_ends_with_a_hint(self) -> None:
         self.seed()
         m = self.model()
-        ui = {"screen": "list", "sel": B.item_ids(m)[1]}
-        out = plain(B.render_broker(m, [], 120, 30, ui))
-        self.assertEqual(out[-1], B.KEY_HINT)
-        self.assertEqual(sum(l.startswith("› ") for l in out), 1)
+        for item in m["items"]:
+            out = self.marked(m, item["id"])
+            self.assertEqual(out[-1], B.KEY_HINT)
+            self.assertEqual(sum(l.count("›") for l in out), 1, (item["id"], out))
+        self.assertEqual(sum(l.count("›") for l in self.marked(m, None)), 0)
 
-    def test_selected_row_stays_in_view_in_a_tall_list(self) -> None:
-        items = [{"id": f"q{i}", "section": "QUEUED", "row": f"row {i}", "detail": []} for i in range(60)]
-        m = {"header": "h", "alerts": [], "items": items}
-        ui = {"screen": "list", "sel": "q40"}
-        out = plain(B.render_broker(m, [], 100, 15, ui))
-        self.assertLessEqual(len(out), 15)
-        self.assertTrue(any(l.startswith("› row 40") for l in out), out)
+    def test_wide_screen_is_two_columns_and_the_marker_sits_in_the_right_one(self) -> None:
+        self.seed()
+        m = self.model(200, 50)
+        by = {i["id"].split(":")[0]: i["id"] for i in m["items"]}
+        run = next(l for l in self.marked(m, by["run"], 200, 50) if "›" in l)
+        queue = next(l for l in self.marked(m, by["queue"], 200, 50) if "›" in l)
+        self.assertLess(run.index("›"), 5)
+        self.assertGreater(queue.index("›"), 60)
+        self.assertIn("│", queue)
+
+    def test_narrow_screen_keeps_one_column(self) -> None:
+        self.seed()
+        m = self.model(120, 60)
+        out = self.marked(m, m["items"][0]["id"], 120, 60)
+        self.assertFalse(any("│" in l for l in out))
+
+    def test_item_order_is_left_column_then_right_column(self) -> None:
+        self.seed()
+        kinds = [i["id"].split(":")[0] for i in self.model(200, 50)["items"]]
+        rank = {"run": 0, "lock": 0, "queue": 1, "denial": 2, "log": 3, "orphan": 4, "rustc": 5}
+        self.assertEqual(kinds, sorted(kinds, key=rank.get))
+
+    def test_arrows_walk_the_marker_through_the_real_chain(self) -> None:
+        """Collector snapshot -> items -> Keys.read_all (Windows prefix form) -> apply_keys -> render."""
+        self.seed()
+        col = W.Collector(2.0)
+        col.size = (200, 50)
+        col.collect()
+        T = sys.modules["tree_view"]
+        keys = T.Keys()
+        keys.tty = True
+        chars = iter(["\xe0", "P", "\x00", "P", "\xe0", "H"])
+        keys._getch = lambda timeout=0.0, after_prefix=False: next(chars, None)
+        pressed = keys.read_all()
+        self.assertEqual(pressed, ["down", "down", "up"])
+        ui, screen = {"screen": "list", "sel": None}, "broker"
+        seen = []
+        for k in [None] + pressed:
+            model = col.get_model()
+            order = B.item_ids(model)
+            screen, ui, _ = W.apply_keys([k] if k else [], screen, ui, order)
+            ui = B.handle_key(ui, None, order)
+            broker, _, _ = col.get()
+            out = plain(B.render_broker(model, broker, 200, 50, ui))
+            seen.append((ui["sel"], sum(l.count("›") for l in out)))
+        self.assertGreaterEqual(len(order), 3)
+        self.assertEqual([s for s, _ in seen], [order[0], order[1], order[2], order[1]])
+        self.assertTrue(all(n == 1 for _, n in seen), seen)
+
+    def test_selection_is_stable_across_collector_refreshes(self) -> None:
+        self.seed()
+        col = W.Collector(2.0)
+        col.size = (200, 50)
+        col.collect()
+        first = B.item_ids(col.get_model())
+        time.sleep(1.1)
+        col.collect()
+        self.assertEqual(first, B.item_ids(col.get_model()))
 
     def test_running_detail_has_argv_worktree_pid_agent_and_failing_tests(self) -> None:
         self.seed()

@@ -873,6 +873,11 @@ def build(primed: dict, cols: int = 10**6) -> dict:
     now = time.time()
     locks = worktree_locks(d)
     alerts: list[str] = []
+    tags: list[str] = []  # item ids the lines point at: `[<n>z` is tags[n-1], see `mark_lines`
+
+    def tg(kind: str, item_id: str) -> str:
+        tags.append(item_id)
+        return f"[{len(tags)}{kind}"
     dyn = dynamic_state(held)
     # The dynamic ceiling comes from the same probe the state was read with.
     dcap = dyn["cap"] if dyn is not None else cap
@@ -955,10 +960,11 @@ def build(primed: dict, cols: int = 10**6) -> dict:
         wt = job_worktree(r)
         by_phase.setdefault(cells["phase_name"], []).append(
             {"wt": wt, "job": cells["job"], "progress": cells["progress"], "time": cells["time"],
-             "own": cells["notes"], "details": details})
+             "own": cells["notes"], "details": details, "id": broker_view.run_id(r)})
     busy = {t["wt"] for rows_ in by_phase.values() for t in rows_}
     idle = [{"wt": wt, "job": f"{DIM}·{RESET}", "progress": "",
-             "time": fmt_short(lock_of[wt]["age"]), "own": "", "details": []}
+             "time": fmt_short(lock_of[wt]["age"]), "own": "", "details": [],
+             "id": broker_view.lock_id(lock_of[wt]["rec"])}
             for wt in lock_of if wt not in busy]
     order = [p for p in PHASE_ORDER if p in by_phase]
     order += [p for p in by_phase if p not in PHASE_ORDER]
@@ -989,7 +995,7 @@ def build(primed: dict, cols: int = 10**6) -> dict:
         for head, rows_ in sections:
             running.append(f"{YELLOW}{BOLD}{head} ({len(rows_)}){RESET}")
             for t in rows_:
-                base = (" " + pad(t["wt"], w["wt"]) + "  " + pad(t["gate"], w["gate"]) + "  "
+                base = (tg("z", t["id"]) + " " + pad(t["wt"], w["wt"]) + "  " + pad(t["gate"], w["gate"]) + "  "
                         + pad(t["job"], w["job"]) + "  " + pad(t["progress"], w["progress"])
                         + "  " + pad(t["time"], w["time"]))
                 line = base + "  " + t["notes"]
@@ -1018,7 +1024,7 @@ def build(primed: dict, cols: int = 10**6) -> dict:
             continue
         n_retry = retries(r, rows, now)
         prio = heavy._int_prio(r.get("prio"))
-        side.append(f"  {i}. {job_worktree(r)[:18]:<18} {job_kind(r)[:16]:<16} "
+        side.append(f"{tg('z', broker_view.queue_id(f, r)) if i <= QUEUE_ROWS else ''}  {i}. {job_worktree(r)[:18]:<18} {job_kind(r)[:16]:<16} "
                     f"{fmt_short(age_s(f, r)):>5}  {DIM}{reason}{RESET}"
                     + (f"  prio {prio}" if prio != 0 else "")
                     + (f"  {RED}{n_retry} retries/1h{RESET}" if n_retry else ""))
@@ -1027,7 +1033,8 @@ def build(primed: dict, cols: int = 10**6) -> dict:
     denied = denial_counts(d, now)
     if denied:
         side.append(f"  {DIM}denied 1h: "
-                    + " · ".join(f"{w} {n}" for w, n in denied[:5]) + RESET)
+                    + " · ".join(f"{tg('y', broker_view.denial_id(w))}{w} {n}[0x" for w, n in denied[:5])
+                    + RESET)
     side.append("")
 
     recent = recent_runs(d)
@@ -1039,11 +1046,11 @@ def build(primed: dict, cols: int = 10**6) -> dict:
             marks.append((r, f"{GREEN}✓{RESET}" if code == 0 else
                           f"{RED}✗ {EXIT_WORDS.get(code, f'exit {code}')}{RESET}"))
         mark_w = max(visible_len(m) for _, m in marks)
-        for r, mark in marks:
+        for k, (r, mark) in enumerate(marks):
             end = ts_epoch(r.get("end"))
             dur = _num(r.get("run_s"))
             ago = fmt_short(max(0, now - end)) if end else ""
-            side.append(f"  {pad(mark, mark_w)} {DIM}{ago:>4}{RESET}  {job_worktree(r)[:20]:<20} "
+            side.append(f"{tg('z', broker_view.log_id(r, k))}  {pad(mark, mark_w)} {DIM}{ago:>4}{RESET}  {job_worktree(r)[:20]:<20} "
                         f"{job_kind(r)[:20]:<20} {fmt_age(dur) if dur is not None else '-':>6}")
         side.append("")
 
@@ -1092,14 +1099,15 @@ def build(primed: dict, cols: int = 10**6) -> dict:
         side.append(f"{BOLD}ORPHAN LOCKS ({len(stale)}){RESET} "
                     f"{DIM}dead pid, taken over next call{RESET}")
         for r in stale:
-            side.append(f"  {RED}✗{RESET} {job_worktree(r):<28} {DIM}{short_argv(r)}{RESET}")
+            side.append(f"{tg('z', broker_view.orphan_id(r))}  {RED}✗{RESET} {job_worktree(r):<28} {DIM}{short_argv(r)}{RESET}")
 
     strays = stray_rustc(owned, primed)
     if strays:
         side.append("")
         side.append(f"{BOLD}RUSTC OUTSIDE THE BROKER ({len(strays)}){RESET} "
                     f"{DIM}cargo started without heavy.py{RESET}")
-        side.extend(rustc_line(i, "  ", with_target=True) for i in strays)
+        side.extend(tg("z", broker_view.stray_id(i)) + rustc_line(i, "  ", with_target=True)
+                    for i in strays)
 
     footer = f"{DIM}Ctrl+C to quit  ·  GATE: agents on that tree fail fast  ·  {d}{RESET}"
     if psutil is None:
@@ -1107,15 +1115,15 @@ def build(primed: dict, cols: int = 10**6) -> dict:
     alert_lines = ([f"{BOLD}ALERTS{RESET}"] + [f"  {a}" for a in alerts]) if alerts else []
     try:
         items = broker_view.make_items({
-            "d": d, "now": now, "cols": cols, "held": held, "queue": queue, "cells": cells_of,
-            "reasons": reasons, "rows": rows, "recent": recent_runs(d, 12), "denials": denial_counts(d, now),
+            "d": d, "now": now, "cols": cols, "held": held, "queue": queue[:QUEUE_ROWS], "cells": cells_of,
+            "reasons": reasons, "rows": rows, "recent": recent, "denials": denial_counts(d, now)[:5],
             "denial_rows": read_jsonl_tail(d, "denials.jsonl", 65536), "stale": stale, "strays": strays,
             "idle": [lock_of[wt] for wt in lock_of if wt not in busy]})
     except Exception as exc:  # the list must not take the overview down with it
         items = []
         alert_lines += [f"  {RED}item list failed: {type(exc).__name__}: {exc}{RESET}"]
     return {"header": header, "footer": footer, "alerts": alert_lines,
-            "running": running, "side": side, "items": items}
+            "running": running, "side": side, "items": items, "tags": tags}
 
 
 def frame(primed: dict, cols: int = 120, rows: int | None = None, keep: dict | None = None) -> str:
@@ -1199,7 +1207,7 @@ class Collector:
         self.primed: dict = {}
         self.size = (120, 40)  # (cols, rows) the broker frame is built for
         self.broker: list[str] = []
-        self.model: dict = {"header": "", "alerts": [], "items": []}  # the navigable broker screen
+        self.model: dict = {"header": "", "alerts": [], "items": [], "tags": []}  # the navigable broker screen
         self.jobs: list[dict] = []
         self.version = 0
         self.took = 0.0
@@ -1210,9 +1218,9 @@ class Collector:
         t0 = time.perf_counter()
         cols, rows = self.size
         keep: dict = {}
-        lines = render(self.primed, cols, rows - 1, keep)
+        lines = render(self.primed, cols, rows - 2, keep)  # a tab bar above and a hint below
         built = keep.get("build")
-        model = ({k: built[k] for k in ("header", "alerts", "items")} if built else None)
+        model = ({k: built[k] for k in ("header", "alerts", "items", "tags")} if built else None)
         prune_primed(self.primed)
         try:
             jobs = held_jobs()

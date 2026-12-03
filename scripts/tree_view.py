@@ -1289,7 +1289,7 @@ def perform(client, act: dict) -> tuple[bool, str]:
 
 # ------------------------------------------------------------------ keys
 
-def decode_key(ch: str, nxt, sequences: bool = True, keep_case: bool = False) -> str | None:
+def decode_key(ch: str, nxt, sequences: bool = True, keep_case: bool = False, ext=None) -> str | None:
     """A raw key as a name. Windows console arrows come as a prefix (NUL or 0xE0) and then
     'H'/'P'; a VT terminal (POSIX, or Windows under ConPTY) sends ESC [ A / ESC O A (`sequences`);
     a bare ESC is `esc`. `nxt()` reads the next char or None (it waits a few ms). `keep_case`
@@ -1328,7 +1328,7 @@ class Keys:
     """Non-blocking single-key reads. Without a TTY on stdin every read is None.
     `HEAVY_WATCH_KEYLOG=<path>` appends every raw char and every decoded key to that file."""
 
-    ESC_WAIT = 0.03  # how long a lone ESC waits for the rest of a sequence
+    ESC_WAIT = 0.05  # how long a lone ESC waits for the rest of a sequence
 
     def __init__(self):
         self.tty = False
@@ -1340,6 +1340,7 @@ class Keys:
         if not self._log_path:
             return
         try:
+            Path(self._log_path).parent.mkdir(parents=True, exist_ok=True)
             with open(self._log_path, "a", encoding="utf-8") as f:
                 f.write(f"{time.strftime('%H:%M:%S')} {text}\n")
         except OSError:
@@ -1350,6 +1351,9 @@ class Keys:
             self.tty = sys.stdin.isatty()
         except (AttributeError, ValueError):
             self.tty = False
+        # A first line even when no key follows: a missing file then means the keylog never ran
+        # (another checkout, the variable not set in that shell), an empty one cannot happen.
+        self.log(f"start tty={self.tty} os={os.name}")
         if self.tty and os.name != "nt":
             import termios
             import tty
@@ -1364,8 +1368,16 @@ class Keys:
             termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old)
         return False
 
-    def _getch(self, timeout: float = 0.0) -> str | None:
-        """The next raw char, waiting up to `timeout`; None when nothing is pending."""
+    def _getch(self, timeout: float = 0.0, after_prefix: bool = False) -> str | None:
+        """The next raw char, waiting up to `timeout`; None when nothing is pending.
+        `after_prefix`: the char after a Windows NUL/0xE0 prefix. msvcrt keeps that scan code
+        internally, so `kbhit()` is False although `getwch()` returns it at once (measured with
+        injected console input): it is read without asking."""
+        if after_prefix and os.name == "nt":
+            import msvcrt
+            ch = msvcrt.getwch()
+            self.log(f"raw {ch!r}")
+            return ch
         end = time.time() + timeout
         while True:
             if os.name == "nt":
@@ -1390,7 +1402,10 @@ class Keys:
             ch = self._getch()
             if ch is None:
                 return keys
-            k = decode_key(ch, lambda: self._getch(self.ESC_WAIT), keep_case=self.keep_case)
+            # While an answer is typed, 0xE0 may be a typed letter (a-grave): it is not read blind.
+            blind = not self.keep_case
+            k = decode_key(ch, lambda: self._getch(self.ESC_WAIT), keep_case=self.keep_case,
+                           ext=lambda: self._getch(self.ESC_WAIT, after_prefix=blind))
             self.log(f"key {k!r}")
             if k:
                 keys.append(k)

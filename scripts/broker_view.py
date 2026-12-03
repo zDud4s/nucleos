@@ -4,7 +4,7 @@ The broker's state becomes a flat list of items (`make_items`): running jobs by 
 jobs, recent finished runs, admission denials, orphan locks and rustc outside the broker. The list
 screen selects one (up/down, j/k, PgUp/PgDn, same `handle_key` shape as the trees screen), Enter
 opens its detail (argv, worktree, phase, progress, times, pid, agent, failing tests, exit code, the
-matching `log.jsonl` rows, the files it lives in), Esc goes back, `o` toggles the old overview.
+matching `log.jsonl` rows, the files it lives in), Esc goes back.
 The screen is read-only: the broker has no safe cancel (a queued request belongs to a live waiter
 process that would re-enqueue or fail), so nothing here writes to its state.
 
@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
 import tree_view
 
-KEY_HINT = "↑↓ select · Enter detail · o overview · t trees · q quit"
+KEY_HINT = "↑↓ select · Enter detail · t trees · q quit"
 DETAIL_HINT = "↑↓ scroll · Esc back · t trees · q quit"
 LOG_ROWS = 5  # earlier log rows of the same command shown in a detail
 
@@ -226,6 +227,35 @@ def detail_stray(info: dict, cols: int) -> list[str]:
 
 # ------------------------------------------------------------------ model
 
+# Item ids, shared by the item list and the tags `heavy_watch.build` puts on the screen lines.
+def run_id(r: dict) -> str:
+    return f"run:{r.get('pid')}"
+
+
+def lock_id(rec: dict) -> str:
+    return f"lock:{rec.get('pid')}:{_hw().job_worktree(rec)}"
+
+
+def queue_id(f: Path, r: dict) -> str:
+    return f"queue:{r.get('pid')}:{f.name}"
+
+
+def log_id(r: dict, k: int) -> str:
+    return f"log:{r.get('end')}:{r.get('worktree')}:{k}"
+
+
+def denial_id(why: str) -> str:
+    return f"denial:{why}"
+
+
+def orphan_id(rec: dict) -> str:
+    return f"orphan:{rec.get('pid')}:{_hw().job_worktree(rec)}"
+
+
+def stray_id(info: dict) -> str:
+    return f"rustc:{info.get('crate')}:{info.get('target')}"
+
+
 def make_items(ctx: dict) -> list[dict]:
     """Every selectable thing of the broker as {id, section, row, detail}. `ctx` is what
     `heavy_watch.build` already holds: d, now, held, queue, cells (by pid: (cells, rustc infos)),
@@ -243,22 +273,25 @@ def make_items(ctx: dict) -> list[dict]:
             row = (f"{hw.tag(r.get('pid'))} {hw.pad(hw.job_worktree(r)[:22], 22)} {hw.pad(cells['job'], 14)} "
                    f"{phase:<8} {cells['progress']}  {cells['time']}"
                    + (f"  {cells['notes']}" if cells.get("notes") else ""))
-            items.append({"id": f"run:{r.get('pid')}", "section": f"RUNNING ({len(ctx['held'])})", "row": row,
+            items.append({"id": run_id(r), "section": f"RUNNING ({len(ctx['held'])})", "row": row,
                           "detail": detail_running(d, f, r, hw.read_progress(r.get("pid")), cells, infos,
                                                    ctx["rows"], cols)})
     for lock in ctx.get("idle", []):
         rec = lock["rec"]
         wt = hw.job_worktree(rec)
-        items.append({"id": f"lock:{rec.get('pid')}:{wt}", "section": f"RUNNING ({len(ctx['held'])})",
+        items.append({"id": lock_id(rec), "section": f"RUNNING ({len(ctx['held'])})",
                       "row": f"{hw.tag(rec.get('pid'))} {hw.pad(wt[:22], 22)} {_dim('between jobs ' + hw.fmt_short(lock['age']))}",
                       "detail": detail_lock(rec, cols, "worktree lock between jobs")})
     for i, (f, r) in enumerate(ctx["queue"], 1):
         reason = ctx["reasons"].get(i, "")
         row = (f"{i:>2}. {hw.pad(hw.job_worktree(r)[:22], 22)} {hw.pad(hw.job_kind(r)[:14], 14)} "
                f"{hw.fmt_short(hw.age_s(f, r)):>5}  {_dim(reason)}")
-        items.append({"id": f"queue:{r.get('pid')}:{f.name}", "section": f"QUEUED ({len(ctx['queue'])})",
+        items.append({"id": queue_id(f, r), "section": f"QUEUED ({len(ctx['queue'])})",
                       "row": row, "detail": detail_queued(d, i, f, r, reason, ctx["rows"], cols)})
     now = ctx["now"]
+    for why, n in ctx["denials"]:
+        items.append({"id": denial_id(why), "section": "DENIED 1h", "row": f"{why}  {_dim(str(n) + 'x')}",
+                      "detail": detail_denial(d, why, n, ctx.get("denial_rows", []), cols)})
     for k, r in enumerate(reversed(ctx["recent"])):
         code = r.get("exit")
         mark = f"{hw.GREEN}✓{hw.RESET}" if code == 0 else f"{hw.RED}✗ {hw.EXIT_WORDS.get(code, f'exit {code}')}{hw.RESET}"
@@ -267,17 +300,14 @@ def make_items(ctx: dict) -> list[dict]:
         row = (f"{hw.pad(mark, 12)} {_dim(hw.fmt_short(max(0, now - end)) if end else ''):>4} "
                f"{hw.pad(hw.job_worktree(r)[:22], 22)} {hw.pad(hw.job_kind(r)[:14], 14)} "
                f"{hw.fmt_age(dur) if dur is not None else '-'}")
-        items.append({"id": f"log:{r.get('end')}:{r.get('worktree')}:{k}", "section": "RECENT", "row": row,
+        items.append({"id": log_id(r, k), "section": "RECENT", "row": row,
                       "detail": detail_recent(d, r, ctx["rows"], cols)})
-    for why, n in ctx["denials"]:
-        items.append({"id": f"denial:{why}", "section": "DENIED 1h", "row": f"{why}  {_dim(str(n) + 'x')}",
-                      "detail": detail_denial(d, why, n, ctx.get("denial_rows", []), cols)})
     for rec in ctx["stale"]:
-        items.append({"id": f"orphan:{rec.get('pid')}:{hw.job_worktree(rec)}", "section": "ORPHAN LOCKS",
+        items.append({"id": orphan_id(rec), "section": "ORPHAN LOCKS",
                       "row": f"{hw.RED}✗{hw.RESET} {hw.pad(hw.job_worktree(rec)[:22], 22)} {_dim(hw.short_argv(rec, 50))}",
                       "detail": detail_lock(rec, cols, "orphan lock (dead pid, taken over next call)")})
     for info in ctx["strays"]:
-        items.append({"id": f"rustc:{info.get('crate')}:{info.get('target')}", "section": "RUSTC OUTSIDE THE BROKER",
+        items.append({"id": stray_id(info), "section": "RUSTC OUTSIDE THE BROKER",
                       "row": hw.rustc_line(info, "", with_target=True), "detail": detail_stray(info, cols)})
     seen: dict[str, int] = {}
     for it in items:  # an id must name one item
@@ -297,8 +327,6 @@ def handle_key(state: dict, key: str | None, order: list[str]) -> dict:
     """The next key state of the broker screen: the trees screen's list keys, `o` for the overview,
     and in a detail up/down/PgUp/PgDn scroll (`off`). Pure."""
     screen = state.get("screen", "list")
-    if screen == "list" and key == "o":
-        return {**state, "screen": "list", "raw": not state.get("raw")}
     if screen == "detail":
         if key in ("esc", "backspace"):
             return {k: v for k, v in state.items() if k != "off"} | {"screen": "list"}
@@ -306,56 +334,44 @@ def handle_key(state: dict, key: str | None, order: list[str]) -> dict:
         if step:
             return {**state, "off": max(0, int(state.get("off") or 0) + step)}
         return state
-    if state.get("raw"):
-        return state
     return tree_view.handle_key({k: v for k, v in state.items() if k != "off"}, key, order)
 
 
 # ------------------------------------------------------------------ drawing
 
-def render_list(model: dict, cols: int, rows: int, ui: dict) -> list[str]:
+TAG = re.compile(r"\[(\d+)([zyx])( ?)")
+
+
+def mark_lines(lines: list[str], tags: list[str], sel: str | None) -> list[str]:
+    """The cached screen lines with the selection drawn and the tags removed. A tag
+    `[<n>z` sits before the space that becomes the `›` marker of row `tags[n-1]`; a
+    `y`...`x` pair wraps one entry inside a line (the denial counts), bold and marked while selected."""
     hw = _hw()
-    out = [tree_view.tabs("broker"), model.get("header") or ""]
-    out += list(model.get("alerts") or [])
-    items = model.get("items") or []
-    sel = ui.get("sel")
-    lines: list[tuple[str, str | None]] = []  # (text, item id of a selectable row)
-    section = None
-    for it in items:
-        if it["section"] != section:
-            section = it["section"]
-            lines.append((f"{hw.YELLOW}{hw.BOLD}{section}{hw.RESET}", None))
-        lines.append((("› " if it["id"] == sel else "  ") + it["row"], it["id"]))
-    if not items:
-        lines.append((_dim("(the broker is idle)"), None))
-    room = max(1, rows - len(out) - 1)  # the last row is the hint
-    if len(lines) > room:
-        h = max(1, room - 2)  # two rows kept for the above / below notes
-        ids = [i for _, i in lines]
-        top = max(0, min(int(ui.get("top") or 0), len(lines) - h))
-        if sel in ids:
-            at = ids.index(sel)
-            if at < top:
-                top = at
-            elif at >= top + h:
-                top = at - h + 1
-            if top > 0 and lines[top][1] is not None and lines[top - 1][1] is None:
-                top -= 1  # a section heading stays with its first row
-        if top == 0:
-            h = room - 1  # no note above: the row goes to the list
-        elif top + h >= len(lines):
-            h = room - 1
-            top = max(0, len(lines) - h)
-        ui["top"], ui["page"] = top, h
-        if top:
-            out.append(_dim(f"… {top} above"))
-        out += [t for t, _ in lines[top:top + h]]
-        if top + h < len(lines):
-            out.append(_dim(f"… {len(lines) - top - h} below"))
-    else:
-        out += [t for t, _ in lines]
-        ui["page"] = max(1, len(lines))
-    out = out[:max(1, rows - 1)]
+
+    def one(line: str) -> str:
+        on = [False]
+
+        def sub(m):
+            n, kind = int(m.group(1)), m.group(2)
+            hit = 0 < n <= len(tags) and tags[n - 1] == sel
+            if kind == "z":
+                return "›" if hit else m.group(3)
+            if kind == "y":
+                on[0] = hit
+                return hw.RESET + hw.BOLD + "›" + m.group(3) if hit else m.group(3)
+            was, on[0] = on[0], False
+            return hw.RESET + hw.DIM + m.group(3) if was else m.group(3)
+        return TAG.sub(sub, line)
+    return [one(l) for l in lines]
+
+
+def render_list(model: dict, raw: list[str], cols: int, rows: int, ui: dict) -> list[str]:
+    """The broker screen: the tab bar, the frame `heavy_watch.frame` built (two columns when
+    wide, one when narrow) with the selected row marked, and the key hint."""
+    hw = _hw()
+    body = mark_lines(raw, model.get("tags") or [], ui.get("sel"))
+    ui["page"] = max(1, rows - 4)
+    out = [tree_view.tabs("broker")] + body[:max(1, rows - 2)]
     out.append(_dim(KEY_HINT))
     return [hw.clip(l, cols) for l in out[:rows]]
 
@@ -379,7 +395,4 @@ def render_broker(model: dict, raw: list[str], cols: int, rows: int, ui: dict) -
     hw = _hw()
     if ui.get("screen") == "detail" and ui.get("sel"):
         return render_detail(model, cols, rows, ui)
-    if ui.get("raw"):
-        lines = [tree_view.tabs("broker")] + [hw.clip(l, cols) for l in raw[:rows - 2]]
-        return lines + [_dim("o list · t trees · q quit")]
-    return render_list(model, cols, rows, ui)
+    return render_list(model, raw, cols, rows, ui)
