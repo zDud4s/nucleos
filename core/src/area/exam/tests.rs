@@ -5,8 +5,10 @@ use super::*;
 use chrono::{TimeZone, Utc};
 use serde_json::json;
 
+mod aa;
 mod calibration;
 mod design;
+mod e2e;
 mod expiry;
 mod filter;
 mod gate;
@@ -107,7 +109,7 @@ impl CodeExec for FakeExec {
     }
 }
 
-// ---- round runner -------------------------------------------------------------------------------
+// ---- exam runner --------------------------------------------------------------------------------
 
 async fn seed_agent(pool: &sqlx::SqlitePool, id: &str, area: Option<&str>, source: &str) {
     sqlx::query(

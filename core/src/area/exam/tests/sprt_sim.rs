@@ -5,7 +5,8 @@ use super::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
-/// Most times one task serves one principle. PART 2 sets `EXAM_REUSE_CAP` to this value.
+/// Most times one task serves one principle in this simulation: the floor `EXAM_REUSE_MIN` of
+/// `reuse_cap`.
 ///
 /// Settled at 3, the spec's cap: `alpha_heterogeneous_null_is_at_most_five_percent` and the
 /// homogeneous one pass at this value. If a change turns either red, lower this to 2, then 1 (spec
