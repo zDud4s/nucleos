@@ -35,7 +35,7 @@ pub struct NewTask {
     pub source_ref: Option<String>,
 }
 
-/// Pairs per tick.
+/// Pairs per visit of one principle.
 pub const EXAM_K: usize = 5;
 /// Days a waiting trial row may wait for the exam.
 pub const EXAM_WAIT_MAX_DAYS: i64 = 180;
@@ -149,7 +149,7 @@ pub enum ExamPromotion {
 /// The ONE switch, read by production (`run_due`, the consolidate sweep). Suspended by default:
 /// every result recorded before the exam protocol was fixed was invalid, and the exam never varied
 /// the prompt between its two conditions before that, so no verdict should act until the new
-/// rounds have been looked at. `NUCLEOS_EXAM_EFFECTS=1` turns it on. It gates nothing outside the
+/// pairs have been looked at. `NUCLEOS_EXAM_EFFECTS=1` turns it on. It gates nothing outside the
 /// exam subsystem.
 pub fn exam_promotion() -> ExamPromotion {
     let on = std::env::var(EXAM_PROMOTION_ENV)

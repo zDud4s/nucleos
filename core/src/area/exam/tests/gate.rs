@@ -66,7 +66,7 @@ async fn a_closed_decision_can_be_raised_again() {
 // ---- the effects gate ---------------------------------------------------------------------------
 
 use super::kit::{Call, KitRunner, Reply, seed_aa_fail, seed_aa_pass, seed_probe_set};
-use super::kit::{seed_unadmitted_candidates, seed_v3_pair};
+use super::kit::{candidate_json, seed_unadmitted_candidates, seed_v3_pair};
 
 async fn blocked_reason(pool: &sqlx::SqlitePool) -> String {
     match effects_gate(pool, "research").await.unwrap() {
@@ -301,22 +301,7 @@ impl ExamRunner for FreshRunner {
         task_prompt: &str,
     ) -> Result<ExamOutput, String> {
         let text = if task_prompt.starts_with(crate::area::exam::taskgen::GENERATOR_PROMPT_HEAD) {
-            let candidates: Vec<serde_json::Value> = (1..=GEN_CANDIDATES)
-                .map(|i| {
-                    let checks: Vec<serde_json::Value> = (1..=EXAM_K)
-                        .map(|k| json!({"type": "regex", "value": format!("ok-{i}-{k}")}))
-                        .collect();
-                    json!({
-                        "kind": "research",
-                        "prompt": format!("scenario {i}: a file arrives, what do you do?"),
-                        "checks": checks,
-                        "question": "What comes first?",
-                        "options": ["read", "check", "ship"],
-                        "principle_option": "B",
-                    })
-                })
-                .collect();
-            json!({ "candidates": candidates }).to_string()
+            serde_json::Value::Array((1..=GEN_CANDIDATES).map(candidate_json).collect()).to_string()
         } else if task_prompt.starts_with(crate::area::exam::filter::FILTER_PROMPT_HEAD) {
             if principle.is_some() { "B" } else { "A" }.to_string()
         } else {

@@ -86,6 +86,7 @@ the contract, not a snapshot.
 | `area/exam/tests/aa.rs` | The A/A check: its rows, run order, task reuse, infra discard, verdict per engine and the verdict log. |
 | `area/exam/tests/calibration.rs` | Calibration: the admission and retirement bands, base runs and resumption, the set's final status and drift retirement. |
 | `area/exam/tests/design.rs` | The reuse cap, the seeded pair order and the seeded task draw. |
+| `area/exam/tests/e2e.rs` | Protocol v3 end to end through `run_due`: promote, expire, filter rejection, blocked gate, v2 history and ties. |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
 | `area/exam/tests/filter.rs` | The decision filter: letter classification, the net count, the set's status, pinning and resumption. |
 | `area/exam/tests/gate.rs` | The infra-failure row and the idempotent owner decision. |
