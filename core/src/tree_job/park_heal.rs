@@ -6,8 +6,11 @@
 //!    A park with no `decision_id` is manual and left alone; only `green` is healed, since any
 //!    other state would need its node launched again.
 //! 2. **A tree that only waits.** A job whose unfinished branches are all parked, unchanged for
-//!    [`STALE_PARK_SECS`], gets exactly one ownerless decision (`stale-park-<job>`, insert-or-ignore,
-//!    so it is never asked twice). Nothing is closed for it.
+//!    [`STALE_PARK_SECS`], gets one ownerless decision (`stale-park-<job>`), but only while the tree
+//!    has no other open owner decision: that one already asks the question. Once another one exists,
+//!    an open stale park is closed as `stale_park_redundant` (`closed`, never an answer), whatever
+//!    the job's age, and only a row closed that way is opened again later. A stale park the owner
+//!    answered, or that was closed any other way, is never asked twice.
 
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
@@ -18,7 +21,11 @@ use super::engine::apply_transition;
 use super::model::{Branch, JOB_TERMINAL_STATE};
 use super::relaunch::{ReviveError, revive_orphan};
 use super::store::TreeJob;
+use crate::spec_backlog::triage_rules::{self, Cause};
 use crate::state::AppState;
+
+/// `closed_reason` of a stale park whose tree has another open decision; only such a row reopens.
+const REDUNDANT: &str = "stale_park_redundant";
 
 /// A job whose unfinished branches are all parked and that has not changed for this long is asked
 /// about.
@@ -169,13 +176,92 @@ pub(super) async fn heal_workless(state: &AppState, job: &mut TreeJob) -> Result
     Ok(touched)
 }
 
-/// Opens the one `stale-park-<job>` decision when the job only waits on parks and the decisions
-/// under them are the owner's (`stale_rollup`). `true` when this call is the one that opened it.
+/// Whether `job` has an open owner decision other than `stale_id`: one filed under the tree, or one a
+/// parked branch points at. `pending-*` rows are notices, not questions.
+async fn has_other_open_decision(
+    pool: &SqlitePool,
+    job: &TreeJob,
+    stale_id: &str,
+) -> Result<bool, String> {
+    let filed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM decisions WHERE status = ? AND tree_id = ? AND id <> ? \
+         AND id NOT LIKE 'pending-%'",
+    )
+    .bind(decisions::STATUS_OPEN)
+    .bind(&job.id)
+    .bind(stale_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if filed > 0 {
+        return Ok(true);
+    }
+    let pointed = job
+        .manifest
+        .branches
+        .values()
+        .filter(|b| b.state == "parked")
+        .filter_map(|b| b.park.as_ref()?.get("decision_id")?.as_str())
+        .filter(|id| *id != stale_id);
+    for id in pointed {
+        let found = decisions::get(pool, id).await.map_err(|e| e.to_string())?;
+        if found.is_some_and(|d| d.status == decisions::STATUS_OPEN) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Closes an open stale park as [`REDUNDANT`], attributed to the rule and never as an answer. One
+/// the owner reopened stays open.
+async fn close_redundant(pool: &SqlitePool, job: &TreeJob, id: &str) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE decisions SET status = 'closed', closed_reason = ?, closed_by = ?, closed_at = ?, \
+         triage_run_id = ? WHERE id = ? AND status = 'open' AND reopened_at IS NULL",
+    )
+    .bind(REDUNDANT)
+    .bind(format!("rule:{REDUNDANT}"))
+    .bind(Utc::now().to_rfc3339())
+    .bind(format!("tree-driver-{}", job.id))
+    .bind(id)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Opens again, with today's `question`, a stale park closed as [`REDUNDANT`]; a row closed any
+/// other way is left alone. `reopened_at` stays empty, so it may be closed as redundant again.
+async fn reopen_redundant(pool: &SqlitePool, id: &str, question: &str) -> Result<bool, String> {
+    let result = sqlx::query(
+        "UPDATE decisions SET status = 'open', question = ?, at = ?, closed_reason = NULL, \
+         closed_by = NULL, closed_at = NULL, triage_run_id = NULL \
+         WHERE id = ? AND status = 'closed' AND closed_reason = ?",
+    )
+    .bind(question)
+    .bind(Utc::now().to_rfc3339())
+    .bind(id)
+    .bind(REDUNDANT)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Keeps the `stale-park-<job>` decision in step with the job. With another open owner decision on
+/// the tree it is closed as redundant; otherwise it is opened when the job only waits on parks and
+/// the decisions under them are the owner's (`stale_rollup`). `true` when this call opened it.
 pub(super) async fn surface_stale(
     pool: &SqlitePool,
     job: &TreeJob,
     now: DateTime<Utc>,
 ) -> Result<bool, String> {
+    let id = format!("stale-park-{}", job.id);
+    // Before the age check: an open stale park turns redundant even on a job just updated.
+    if has_other_open_decision(pool, job, &id).await? {
+        close_redundant(pool, job, &id).await?;
+        return Ok(false);
+    }
     if !only_parked_for_long(job, now) {
         return Ok(false);
     }
@@ -186,7 +272,6 @@ pub(super) async fn surface_stale(
         .filter(|b| b.state == "parked")
         .map(|b| b.name.as_str())
         .collect();
-    let id = format!("stale-park-{}", job.id);
     let question = format!(
         "Tree {} ({}) has had only parked branches ({}) for over {} hours; answer their decisions, or drop the tree.",
         job.id,
@@ -194,11 +279,9 @@ pub(super) async fn surface_stale(
         parked.join(", "),
         STALE_PARK_SECS / 3600
     );
-    let existed = decisions::get(pool, &id)
-        .await
-        .map_err(|e| e.to_string())?
-        .is_some();
-    if existed {
+    let existing = decisions::get(pool, &id).await.map_err(|e| e.to_string())?;
+    // Every closed row is let through: `reopen_redundant` takes only the redundant ones.
+    if existing.as_ref().is_some_and(|d| d.status != "closed") {
         return Ok(false);
     }
     // The rollup is the owner's only when what is under it is: decisions the tree can still answer
@@ -206,14 +289,26 @@ pub(super) async fn surface_stale(
     if !super::stale_rollup::owner_needed(pool, job).await? {
         return Ok(false);
     }
+    if existing.is_some() {
+        let reopened = reopen_redundant(pool, &id, &question).await?;
+        if reopened {
+            let line = format!("decision {id} — {question}");
+            if let Err(error) =
+                crate::feed::append(pool, None, "work_tree_parked", &line, None, None).await
+            {
+                tracing::warn!(job = %job.id, %error, "could not announce a reopened stale park");
+            }
+        }
+        return Ok(reopened);
+    }
     decisions::ask_ownerless(pool, &id, &question)
         .await
         .map_err(|e| e.to_string())?;
     // Structured cause, so the triage rules never read this question's text and `tree_id` is filled.
-    crate::spec_backlog::triage_rules::set_cause(
+    triage_rules::set_cause(
         pool,
         &id,
-        &crate::spec_backlog::triage_rules::Cause::StalePark {
+        &Cause::StalePark {
             tree: job.id.clone(),
         },
     )
@@ -325,6 +420,106 @@ mod tests {
             .expect("the decision is stored");
         assert_eq!(ask.status, decisions::STATUS_OPEN);
         assert!(ask.question.contains("api"), "{}", ask.question);
+    }
+
+    const STALE: &str = "stale-park-heal-job";
+
+    /// An open decision old enough to be the owner's, filed under `tree` (or under none).
+    async fn open_decision(fx: &Fixture, id: &str, tree: Option<&str>) {
+        sqlx::query(
+            "INSERT INTO decisions (id, tree_id, node_id, question, origin, at, status) \
+             VALUES (?, ?, 'api-node', 'May I edit it?', 'agent', \
+             '2026-11-01T00:00:00+00:00', 'open')",
+        )
+        .bind(id)
+        .bind(tree)
+        .execute(&fx.state.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn stale_row(fx: &Fixture) -> Option<(String, Option<String>, Option<String>)> {
+        sqlx::query_as("SELECT status, closed_reason, answer FROM decisions WHERE id = ?")
+            .bind(STALE)
+            .fetch_optional(&fx.state.pool)
+            .await
+            .unwrap()
+    }
+
+    fn late() -> DateTime<Utc> {
+        Utc::now() + chrono::Duration::seconds(STALE_PARK_SECS + 60)
+    }
+
+    // One fixture per test: a second one on the same thread breaks the test lock order.
+    async fn assert_no_stale_park_beside(tree: Option<&str>) {
+        let fx = Fixture::new().await;
+        let job = seeded(&fx, parked_from("building", Some("d-1"))).await;
+        open_decision(&fx, "d-1", tree).await;
+        assert!(!surface_stale(&fx.state.pool, &job, late()).await.unwrap());
+        assert_eq!(stale_row(&fx).await, None);
+    }
+
+    #[tokio::test]
+    async fn no_stale_park_while_the_tree_has_another_open_decision() {
+        assert_no_stale_park_beside(Some(JOB)).await;
+    }
+
+    #[tokio::test]
+    async fn no_stale_park_while_a_parked_branch_points_at_an_open_decision() {
+        assert_no_stale_park_beside(None).await;
+    }
+
+    #[tokio::test]
+    async fn an_open_stale_park_is_closed_once_another_decision_exists_and_reopened_after() {
+        let fx = Fixture::new().await;
+        let mut job = seeded(&fx, parked_from("building", Some("d-gone"))).await;
+        assert!(surface_stale(&fx.state.pool, &job, late()).await.unwrap());
+
+        open_decision(&fx, "d-new", Some(JOB)).await;
+        // The job was just updated: the 24 hours no longer hold.
+        job.updated_at = Utc::now().to_rfc3339();
+        let opened = surface_stale(&fx.state.pool, &job, Utc::now()).await;
+        assert!(!opened.unwrap());
+        let closed = Some((
+            "closed".to_owned(),
+            Some("stale_park_redundant".to_owned()),
+            None,
+        ));
+        assert_eq!(stale_row(&fx).await, closed);
+
+        decisions::mark_obsolete(&fx.state.pool, "d-new", "test")
+            .await
+            .unwrap();
+        let opened = surface_stale(&fx.state.pool, &job, Utc::now()).await;
+        assert!(!opened.unwrap());
+        assert_eq!(stale_row(&fx).await, closed);
+        assert!(surface_stale(&fx.state.pool, &job, late()).await.unwrap());
+        assert_eq!(stale_row(&fx).await, Some(("open".to_owned(), None, None)));
+    }
+
+    async fn assert_not_asked_again_after(set: &str) {
+        let fx = Fixture::new().await;
+        let job = seeded(&fx, parked_from("building", Some("d-gone"))).await;
+        assert!(surface_stale(&fx.state.pool, &job, late()).await.unwrap());
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE decisions SET {set} WHERE id = ?"
+        )))
+        .bind(STALE)
+        .execute(&fx.state.pool)
+        .await
+        .unwrap();
+        assert!(!surface_stale(&fx.state.pool, &job, late()).await.unwrap());
+        assert_ne!(stale_row(&fx).await.unwrap().0, "open");
+    }
+
+    #[tokio::test]
+    async fn an_answered_stale_park_is_not_asked_again() {
+        assert_not_asked_again_after("status = 'answered', answer = 'wait'").await;
+    }
+
+    #[tokio::test]
+    async fn a_stale_park_closed_another_way_is_not_asked_again() {
+        assert_not_asked_again_after("status = 'closed', closed_reason = 'stale_park'").await;
     }
 
     #[tokio::test]
