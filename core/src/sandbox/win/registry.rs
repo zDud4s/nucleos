@@ -23,6 +23,8 @@ pub enum Change {
     Membership { group: String, account: String },
     /// An access entry was granted on a path to an account or group.
     Grant { path: String, principal: String },
+    /// One file access entry, exactly as written.
+    Ace { record: super::acl::AceRecord },
     /// Anything else, described in words.
     Other { what: String },
 }

@@ -2,7 +2,8 @@
 //! owner commands of the Windows sandbox (plan 2026-11-11, phase 3a-install).
 //!
 //! - `--install-sandbox` creates the group, the pool `nucleos-sbx-1..N` and the out-of-pool accounts through
-//!   `sandbox::win::install` (every change is on the install list before it is made).
+//!   `sandbox::win::install` (every change is on the install list before it is made), then adds the file
+//!   access entries through `sandbox::win::grants`. With `--rescan` it only adds the missing entries.
 //! - `--uninstall-sandbox` reverts that list and drops the unit bindings, whose accounts are gone.
 //! - `--sandbox-gc` releases the account of every unit that no longer exists and reports the quarantined ones
 //!   (a quarantined account is never released here: the owner clears it).
@@ -29,6 +30,7 @@ pub const INSTALL_FLAG: &str = "--install-sandbox";
 pub const UNINSTALL_FLAG: &str = "--uninstall-sandbox";
 pub const GC_FLAG: &str = "--sandbox-gc";
 pub const POOL_SIZE_FLAG: &str = "--pool-size";
+pub const RESCAN_FLAG: &str = "--rescan";
 
 /// The process is not elevated.
 pub const EXIT_NOT_ELEVATED: i32 = 5;
@@ -40,11 +42,15 @@ pub const MAX_POOL_SIZE: usize = 64;
 
 pub const USAGE: &str = "\
 usage: nucleos-core --install-sandbox [--pool-size N]
+       nucleos-core --install-sandbox --rescan
        nucleos-core --uninstall-sandbox
        nucleos-core --sandbox-gc
 
   --install-sandbox    create the 'NucleOS Sandbox' group, the pool nucleos-sbx-1..N (N: 1-64, default 16)
-                       and the probe/queue/triage accounts; passwords go to the credential manager
+                       and the probe/queue/triage accounts; passwords go to the credential manager;
+                       then add the file access entries
+  --rescan             scan again and add the entries for new targets, printing each path that would
+                       disarm the sandbox and how many objects were skipped
   --uninstall-sandbox  revert everything the install list records and drop the unit bindings
   --sandbox-gc         release the account of every removed unit and report the quarantined ones
 
@@ -65,6 +71,8 @@ pub enum Invocation {
         /// `None`: the default size.
         pool_size: Option<usize>,
     },
+    /// `--install-sandbox --rescan`: only the file access entries, for new targets.
+    Rescan,
     Uninstall,
     Gc,
 }
@@ -102,11 +110,14 @@ pub fn invocation(args: &[String]) -> Invocation {
     match operands[0].as_str() {
         INSTALL_FLAG => match rest {
             [] => Invocation::Install { pool_size: None },
+            [flag] if flag == RESCAN_FLAG => Invocation::Rescan,
             [flag, size] if flag == POOL_SIZE_FLAG => parse_pool_size(size),
             [joined] if joined.starts_with("--pool-size=") => {
                 parse_pool_size(&joined["--pool-size=".len()..])
             }
-            _ => Invocation::Usage("--install-sandbox takes only [--pool-size N]".into()),
+            _ => {
+                Invocation::Usage("--install-sandbox takes only [--pool-size N] or --rescan".into())
+            }
         },
         UNINSTALL_FLAG if rest.is_empty() => Invocation::Uninstall,
         UNINSTALL_FLAG => Invocation::Usage("--uninstall-sandbox takes no argument".into()),
@@ -306,6 +317,7 @@ async fn run_platform(data_dir: &Path, port: u16, call: Invocation) -> Outcome {
     }
     match call {
         Invocation::Install { pool_size } => install(data_dir, pool_size).await,
+        Invocation::Rescan => rescan(data_dir).await,
         Invocation::Uninstall => {
             with_database(data_dir, port, |pool| uninstall(data_dir, pool)).await
         }
@@ -371,6 +383,92 @@ where
     }
 }
 
+/// The roots of the registered projects; none when there is no database yet. Read-only, so it is
+/// safe beside a running daemon.
+#[cfg(windows)]
+async fn project_roots(data_dir: &Path) -> Result<Vec<PathBuf>, sqlx::Error> {
+    use sqlx::Connection;
+    let db_path = data_dir::db_path(data_dir);
+    if !db_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db_path)
+        .read_only(true);
+    let mut db = sqlx::SqliteConnection::connect_with(&options).await?;
+    let roots: Vec<String> = sqlx::query_scalar(
+        "SELECT project_root FROM autopilot_state WHERE project_root IS NOT NULL",
+    )
+    .fetch_all(&mut db)
+    .await?;
+    db.close().await?;
+    Ok(roots.into_iter().map(PathBuf::from).collect())
+}
+
+/// Scans the machine and adds the file access entries that are missing. `Ok` is the text to print:
+/// each newly protected target (the paths that would disarm), what failed and the skipped count.
+#[cfg(windows)]
+async fn protect(data_dir: &Path) -> Result<String, String> {
+    use crate::sandbox::win::{
+        grants,
+        install::{self, SandboxOs},
+    };
+    let mut text = String::new();
+    let roots = project_roots(data_dir).await.unwrap_or_else(|error| {
+        text.push_str(&format!(
+            "sandbox: registered projects not read, none granted: {error}\n"
+        ));
+        Vec::new()
+    });
+    let dir = data_dir.to_path_buf();
+    let done = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let sid = install::WindowsOs
+            .group_sid(install::GROUP)
+            .map_err(|error| format!("read the group SID: {error:?}"))?;
+        let targets = grants::discover(&sid).map_err(|error| format!("scan: {error}"))?;
+        let skipped = targets.skipped;
+        let found: HashSet<PathBuf> = targets
+            .secret_files
+            .iter()
+            .chain(&targets.secret_dirs)
+            .chain(&targets.write_open)
+            .cloned()
+            .collect();
+        let plan = grants::Plan {
+            toolchain: grants::toolchain_paths(),
+            projects: roots.iter().map(|r| grants::project_objects(r)).collect(),
+            targets,
+        };
+        let report = grants::add_aces(&install::WindowsOs, &dir, &plan)
+            .map_err(|error| error.to_string())?;
+        let mut text = String::new();
+        for path in report.added.iter().filter(|p| found.contains(*p)) {
+            text.push_str(&format!("would disarm, now denied: {}\n", path.display()));
+        }
+        for (path, error) in &report.failed {
+            text.push_str(&format!("no entry on {}: {error}\n", path.display()));
+        }
+        text.push_str(&format!(
+            "sandbox: {} entries added, {} failed, skipped {skipped}\n",
+            report.added.len(),
+            report.failed.len()
+        ));
+        Ok(text)
+    })
+    .await
+    .map_err(|error| format!("task: {error}"))??;
+    text.push_str(&done);
+    Ok(text)
+}
+
+#[cfg(windows)]
+async fn rescan(data_dir: &Path) -> Outcome {
+    match protect(data_dir).await {
+        Ok(text) => Outcome::done(text),
+        Err(error) => Outcome::refused(EXIT_FAILED, format!("sandbox: rescan: {error}\n")),
+    }
+}
+
 #[cfg(windows)]
 async fn install(data_dir: &Path, pool_size: Option<usize>) -> Outcome {
     use crate::sandbox::win::{accounts::DEFAULT_POOL_SIZE, install};
@@ -387,9 +485,18 @@ async fn install(data_dir: &Path, pool_size: Option<usize>) -> Outcome {
     })
     .await;
     match done {
-        Ok(Ok(())) => Outcome::done(format!(
-            "sandbox: installed the group, {size} pool accounts and the probe/queue/triage accounts\n"
-        )),
+        Ok(Ok(())) => match protect(data_dir).await {
+            Ok(text) => Outcome::done(format!(
+                "sandbox: installed the group, {size} pool accounts and the probe/queue/triage accounts\n{text}"
+            )),
+            Err(error) => Outcome::refused(
+                EXIT_FAILED,
+                format!(
+                    "sandbox: accounts installed, file access entries not added: {error}\n\
+                     Run `--install-sandbox --rescan`, or `--uninstall-sandbox` to revert.\n"
+                ),
+            ),
+        },
         Ok(Err(error)) => Outcome::refused(
             EXIT_FAILED,
             format!(
@@ -517,6 +624,11 @@ mod tests {
             }
         );
         assert_eq!(
+            invocation(&argv(&["--install-sandbox", "--rescan"])),
+            Invocation::Rescan
+        );
+        assert!(usage(&["--install-sandbox", "--rescan", "now"]));
+        assert_eq!(
             invocation(&argv(&["--uninstall-sandbox"])),
             Invocation::Uninstall
         );
@@ -631,6 +743,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         for call in [
             Invocation::Install { pool_size: None },
+            Invocation::Rescan,
             Invocation::Uninstall,
             Invocation::Gc,
         ] {
