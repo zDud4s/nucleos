@@ -9,6 +9,7 @@ mod expiry;
 mod history;
 mod launch;
 mod launch_config;
+mod protocol_v3;
 mod recurrence;
 mod rounds;
 mod sprt;

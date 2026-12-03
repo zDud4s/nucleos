@@ -54,22 +54,41 @@ async fn seed_result(
     score: f64,
     version: Option<i64>,
 ) {
-    sqlx::query(
-        "INSERT INTO area_exam_results
-           (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'subject', 1, 'runner', 'model', 'prompt', ?)",
-    )
-    .bind(k)
-    .bind(task)
-    .bind(round)
-    .bind(condition)
-    .bind(score)
-    .bind(RESULT_AT)
-    .bind(version)
-    .bind(if condition == "with" { Some("hash") } else { None::<&str> })
-    .execute(pool)
-    .await
-    .unwrap();
+    let hash = (condition == "with").then_some("hash");
+    // Older rows are also seeded before migration 0378, where the pair columns do not exist.
+    let query = if version >= Some(EXAM_PROTOCOL_VERSION) {
+        sqlx::query(
+            "INSERT INTO area_exam_results
+               (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash,
+                pair_seq, pair_order, arm_pos, seed, context_hash)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'subject', 1, 'runner', 'model', 'prompt', ?, ?, 'with_first', ?, 0, 'ctx')",
+        )
+        .bind(k)
+        .bind(task)
+        .bind(round)
+        .bind(condition)
+        .bind(score)
+        .bind(RESULT_AT)
+        .bind(version)
+        .bind(hash)
+        .bind((round - 1) * EXAM_K as i64 + task)
+        .bind(if condition == "with" { 1_i64 } else { 2 })
+    } else {
+        sqlx::query(
+            "INSERT INTO area_exam_results
+               (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'subject', 1, 'runner', 'model', 'prompt', ?)",
+        )
+        .bind(k)
+        .bind(task)
+        .bind(round)
+        .bind(condition)
+        .bind(score)
+        .bind(RESULT_AT)
+        .bind(version)
+        .bind(hash)
+    };
+    query.execute(pool).await.unwrap();
 }
 
 async fn valid_count(pool: &sqlx::SqlitePool, k: i64) -> i64 {
@@ -143,6 +162,8 @@ async fn seed_scenario(pool: &sqlx::SqlitePool) {
         }
     }
     // Task 21 also has one valid result: it must stay retired.
+    // A valid row needs the pair columns; only 0378 is applied, so 0361 does not run early.
+    crate::testdb::apply_migration(pool, 378).await;
     seed_result(pool, 900, 21, 1, "with", 1.0, Some(EXAM_PROTOCOL_VERSION)).await;
 }
 
@@ -338,11 +359,25 @@ async fn restoration_happens_once_per_task() {
     assert!(!live_tasks(&pool, "review").await.unwrap().contains(&15));
 }
 
-/// The predicate as the migration writes it, with the version literal from the constant.
-fn expected_predicate(prefix: &str) -> String {
+/// The current predicate (v3: audit plus pair identity), with the version literal from the constant.
+pub(super) fn expected_predicate(prefix: &str) -> String {
     let p = prefix;
     format!(
         "{p}invalidated_at IS NULL AND {p}protocol_version >= {EXAM_PROTOCOL_VERSION} \
+         AND {p}subject_agent_id IS NOT NULL AND {p}principle_knowledge_id IS NOT NULL \
+         AND {p}runner IS NOT NULL AND {p}model IS NOT NULL AND {p}prompt_hash IS NOT NULL \
+         AND {p}pair_seq IS NOT NULL AND {p}pair_order IS NOT NULL AND {p}arm_pos IN (1, 2) \
+         AND {p}seed IS NOT NULL AND {p}context_hash IS NOT NULL \
+         AND (({p}condition = 'with' AND {p}principle_hash IS NOT NULL) \
+         OR ({p}condition = 'without' AND {p}principle_hash IS NULL))"
+    )
+}
+
+/// The predicate as the applied migrations 0360 and 0361 wrote it, which never changes.
+fn v2_predicate(prefix: &str) -> String {
+    let p = prefix;
+    format!(
+        "{p}invalidated_at IS NULL AND {p}protocol_version >= 2 \
          AND {p}subject_agent_id IS NOT NULL AND {p}principle_knowledge_id IS NOT NULL \
          AND {p}runner IS NOT NULL AND {p}model IS NOT NULL AND {p}prompt_hash IS NOT NULL \
          AND (({p}condition = 'with' AND {p}principle_hash IS NOT NULL) \
@@ -351,53 +386,29 @@ fn expected_predicate(prefix: &str) -> String {
 }
 
 #[tokio::test]
-async fn the_sql_literals_match_the_exam_constants() {
-    assert_eq!(VALID_RESULT_SQL, expected_predicate(""));
-    assert_eq!(valid_result_sql!("r"), expected_predicate("r."));
+async fn the_historic_sql_keeps_the_v2_predicate() {
     let restore = crate::area::exam::restore::restore_sql();
     assert!(
-        restore.contains(&expected_predicate("r.")),
+        restore.contains(&v2_predicate("r.")),
         "0361 lost the predicate"
     );
     assert!(restore.contains(&format!(") >= {NON_DISCRIMINATING_MIN_RESULTS}")));
     let migration = include_str!("../../../../migrations/0360_exam_result_validity.sql");
     assert!(
-        migration.contains(&expected_predicate("")),
+        migration.contains(&v2_predicate("")),
         "the index WHERE drifted"
     );
     assert!(
-        migration.contains(&expected_predicate("NEW.")),
+        migration.contains(&v2_predicate("NEW.")),
         "the trigger guard drifted"
     );
 }
 
-#[tokio::test]
-async fn the_valid_index_uses_the_macro_predicate() {
-    let pool = review_pool(1).await;
-    let sql: String = sqlx::query_scalar(
-        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_area_exam_results_valid'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(sql.contains(VALID_RESULT_SQL), "{sql}");
-    for name in [
-        "trg_area_exam_results_v2_insert",
-        "trg_area_exam_results_v2_update",
-    ] {
-        let sql: String = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = ?")
-            .bind(name)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert!(sql.contains(valid_result_sql!("NEW")), "{name}: {sql}");
-    }
-}
-
 const INSERT_V2: &str = "INSERT INTO area_exam_results
    (knowledge_id, task_id, round, condition, score, created_at, protocol_version,
-    subject_agent_id, principle_knowledge_id, principle_hash, runner, model, prompt_hash)
- VALUES (1, 1, 1, 'with', 1.0, ?, ?, ?, ?, ?, ?, ?, ?)";
+    subject_agent_id, principle_knowledge_id, principle_hash, runner, model, prompt_hash,
+    pair_seq, pair_order, arm_pos, seed, context_hash)
+ VALUES (1, 1, 1, 'with', 1.0, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'with_first', 1, 0, 'ctx')";
 
 async fn insert_v2(
     pool: &sqlx::SqlitePool,
@@ -452,8 +463,9 @@ async fn a_v2_row_without_metadata_is_rejected() {
     let bad = sqlx::query(
         "INSERT INTO area_exam_results
            (knowledge_id, task_id, round, condition, score, created_at, protocol_version,
-            subject_agent_id, principle_knowledge_id, principle_hash, runner, model, prompt_hash)
-         VALUES (1, 1, 1, 'without', 1.0, ?, ?, 's', 1, 'h', 'r', 'm', 'x')",
+            subject_agent_id, principle_knowledge_id, principle_hash, runner, model, prompt_hash,
+            pair_seq, pair_order, arm_pos, seed, context_hash)
+         VALUES (1, 1, 1, 'without', 1.0, ?, ?, 's', 1, 'h', 'r', 'm', 'x', 1, 'with_first', 2, 0, 'ctx')",
     )
     .bind(RESULT_AT)
     .bind(EXAM_PROTOCOL_VERSION)
@@ -599,8 +611,8 @@ async fn only_one_valid_row_per_round_task_and_condition() {
     seed_result(&pool, 1, 1, 1, "with", 1.0, Some(EXAM_PROTOCOL_VERSION)).await;
     let duplicate = sqlx::query(
         "INSERT INTO area_exam_results
-           (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash)
-         VALUES (1, 1, 1, 'with', 0.0, ?, ?, 'subject', 1, 'runner', 'model', 'prompt', 'hash')",
+           (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash, pair_seq, pair_order, arm_pos, seed, context_hash)
+         VALUES (1, 1, 1, 'with', 0.0, ?, ?, 'subject', 1, 'runner', 'model', 'prompt', 'hash', 1, 'with_first', 1, 0, 'ctx')",
     )
     .bind(RESULT_AT)
     .bind(EXAM_PROTOCOL_VERSION)

@@ -80,6 +80,7 @@ the contract, not a snapshot.
 | `area/exam/tests/history.rs` | Exam result history: the validity migrations (0360-0362) and the v2 audit constraint on result rows. Also the ignored integrated check of migrations 0358..0362 on a copy of a production history snapshot; the source is only read. |
 | `area/exam/tests/launch.rs` | The real `RunExamRunner` against a fake CLI: what the two conditions hand the runner (the principle reaches the prompt, and only it differs). |
 | `area/exam/tests/launch_config.rs` | The two conditions of a pair run on one recorded engine/model/effort/tool configuration, with no machine knowledge, and the result rows carry that audit. |
+| `area/exam/tests/protocol_v3.rs` | Exam protocol v3 schema (migrations 0378, 0379): the pair identity a valid result row must carry, the probe-task tables, and v2 rows staying readable without counting. |
 | `area/exam/tests/recurrence.rs` | Demotion of an area row by real use: the target failure recurring in runs that showed it. |
 | `area/exam/tests/rounds.rs` | One exam round: subject choice, which tasks, what each condition carries. |
 | `area/exam/tests/sprt.rs` | The pure SPRT decision: boundaries, fastest promotion and expiry, ties and the pair cap. |
