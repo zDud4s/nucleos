@@ -137,6 +137,7 @@ pub mod tree_journal;
 pub mod tree_overview;
 pub use nucleos_base::trust;
 pub mod verify;
+pub mod voice_router;
 pub use nucleos_base::verify_sched;
 pub use nucleos_base::wake;
 pub use nucleos_base::warm;
