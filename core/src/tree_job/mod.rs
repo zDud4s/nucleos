@@ -9,7 +9,7 @@ pub mod auto_resolve;
 mod autofmt;
 #[cfg(test)]
 mod autofmt_driver_tests;
-mod autonomy_rules;
+pub(crate) mod autonomy_rules;
 pub mod boot_counter;
 pub mod branch_start;
 pub mod budget;
