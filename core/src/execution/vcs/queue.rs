@@ -25,6 +25,25 @@ pub async fn submit_declared(
 ) -> sqlx::Result<i64> {
     admit(pool, repo, op, origin, "queued", false).await
 }
+/// The request `run_id` already has for exactly `op` that has not ended, if any.
+pub async fn unfinished_request_of_run(
+    pool: &sqlx::SqlitePool,
+    run_id: i64,
+    op: &Op,
+) -> sqlx::Result<Option<i64>> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, status FROM vcs_requests WHERE run_id = ? AND op = ? AND args = ? ORDER BY id",
+    )
+    .bind(run_id)
+    .bind(op.kind())
+    .bind(op.to_args())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .find(|(_, status)| !TERMINAL_STATUSES.contains(&status.as_str()))
+        .map(|(id, _)| id))
+}
 /// `submit`, against a caller's own executor, so an admission can be part of a larger transaction.
 /// Approving a paused run's merge must admit it in the SAME transaction that approves the proposal
 /// and resumes the run, or a merge could be queued whose approval then rolls back.
