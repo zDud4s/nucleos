@@ -127,7 +127,7 @@ def status_lines(snap: dict, now: float) -> list[str]:
     if snap.get("overview") is None:
         if snap.get("error_kind") != "down" and (not error or snap.get("error_kind") == "slow"):
             secs = max(0, int(now - (snap.get("started_at") or now)))
-            out.append(f"loading trees… (overview takes ~1 min) {secs}s")
+            out.append(f"loading trees… (overview takes ~3 min) {secs}s")
     elif error and snap.get("overview_at"):
         out[-1] = f"{error}; showing snapshot from {fmt_age(now - snap['overview_at'])} ago"
     return out
@@ -865,6 +865,10 @@ def broker_lines(jobs: list[dict]) -> list[str]:
     return out
 
 
+KEY_HINT = "↑↓ select · Enter detail · Esc back · b broker · q quit"
+HINT_MIN_ROWS = 10
+
+
 def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = None,
                  now: float | None = None, ui: dict | None = None) -> list[str]:
     """One screenful of the trees screen, clipped to `cols` x `rows`. `ui` is the key state
@@ -979,6 +983,8 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
         out += body
     if len(out) > rows:
         out = out[:rows - 1] + [f"{hw.YELLOW}… {len(out) - rows + 1} more lines: enlarge the terminal{hw.RESET}"]
+    elif trees is not None and len(out) < rows and rows >= HINT_MIN_ROWS:
+        out += [f"{hw.DIM}{KEY_HINT}{hw.RESET}"]  # dropped when space is tight
     return [hw.clip(line, cols) for line in out]
 
 
@@ -1083,18 +1089,32 @@ def handle_key(state: dict, key: str | None, order: list[str]) -> dict:
 # ------------------------------------------------------------------ keys
 
 def decode_key(ch: str, nxt, sequences: bool = True) -> str | None:
-    """A raw key as a name. Windows arrows come as a prefix ('\x00' or '\xe0') and then 'H'/'P';
-    POSIX ones as ESC [ A / ESC [ B (`sequences`); a bare ESC is `esc`. `nxt()` reads the next
-    char or None."""
+    """A raw key as a name. Windows console arrows come as a prefix (NUL or 0xE0) and then
+    'H'/'P'; a VT terminal (POSIX, or Windows under ConPTY) sends ESC [ A / ESC O A (`sequences`);
+    a bare ESC is `esc`. `nxt()` reads the next char or None (it waits a few ms)."""
     if ch in ("\x00", "\xe0"):
         return {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn"}.get(nxt() or "")
     if ch == "\x1b":
-        if sequences and nxt() == "[":
-            c = nxt() or ""
-            if c in ("5", "6"):
-                return {"5": "pgup", "6": "pgdn"}[c] if nxt() == "~" else None
-            return {"A": "up", "B": "down"}.get(c)
-        return "esc"
+        if not sequences:
+            return "esc"
+        c = nxt()
+        if c is None:
+            return "esc"
+        if c == "O":  # application cursor keys: ESC O A
+            return {"A": "up", "B": "down"}.get(nxt() or "")
+        if c != "[":
+            return "esc"
+        params = ""
+        for _ in range(8):  # ESC [ <params> <final byte 0x40-0x7e>
+            c = nxt()
+            if c is None:
+                return None
+            if "@" <= c <= "~":
+                if c == "~":
+                    return {"5": "pgup", "6": "pgdn"}.get(params.split(";")[0])
+                return {"A": "up", "B": "down"}.get(c)
+            params += c
+        return None
     if ch in ("\r", "\n"):
         return "enter"
     if ch in ("\x08", "\x7f"):
@@ -1103,11 +1123,24 @@ def decode_key(ch: str, nxt, sequences: bool = True) -> str | None:
 
 
 class Keys:
-    """Non-blocking single-key reads. Without a TTY on stdin every read is None."""
+    """Non-blocking single-key reads. Without a TTY on stdin every read is None.
+    `HEAVY_WATCH_KEYLOG=<path>` appends every raw char and every decoded key to that file."""
+
+    ESC_WAIT = 0.03  # how long a lone ESC waits for the rest of a sequence
 
     def __init__(self):
         self.tty = False
         self._old = None
+        self._log_path = os.environ.get("HEAVY_WATCH_KEYLOG")
+
+    def log(self, text: str) -> None:
+        if not self._log_path:
+            return
+        try:
+            with open(self._log_path, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%H:%M:%S')} {text}\n")
+        except OSError:
+            pass
 
     def __enter__(self):
         try:
@@ -1128,32 +1161,51 @@ class Keys:
             termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old)
         return False
 
+    def _getch(self, timeout: float = 0.0) -> str | None:
+        """The next raw char, waiting up to `timeout`; None when nothing is pending."""
+        end = time.time() + timeout
+        while True:
+            if os.name == "nt":
+                import msvcrt
+                ch = msvcrt.getwch() if msvcrt.kbhit() else None
+            else:
+                import select
+                ch = sys.stdin.read(1) if select.select([sys.stdin], [], [], 0)[0] else None
+            if ch is not None:
+                self.log(f"raw {ch!r}")
+                return ch
+            if time.time() >= end:
+                return None
+            time.sleep(0.002)
+
+    def read_all(self) -> list[str]:
+        """Every key pending now, in order (a burst of arrows is not dropped)."""
+        keys: list[str] = []
+        if not self.tty:
+            return keys
+        while True:
+            ch = self._getch()
+            if ch is None:
+                return keys
+            k = decode_key(ch, lambda: self._getch(self.ESC_WAIT))
+            self.log(f"key {k!r}")
+            if k:
+                keys.append(k)
+
     def read(self) -> str | None:
         """One key: a letter (lower case), or `up`, `down`, `enter`, `esc`, `backspace`."""
-        if not self.tty:
-            return None
-        if os.name == "nt":
-            import msvcrt
-            if msvcrt.kbhit():
-                return decode_key(msvcrt.getwch(), lambda: msvcrt.getwch() if msvcrt.kbhit() else None,
-                                  sequences=False)
-            return None
-        import select
+        ks = self.read_all()
+        return ks[0] if ks else None
 
-        def nxt():
-            return sys.stdin.read(1) if select.select([sys.stdin], [], [], 0.05)[0] else None
-
-        if select.select([sys.stdin], [], [], 0)[0]:
-            return decode_key(sys.stdin.read(1), nxt)
-        return None
+    def wait_keys(self, seconds: float) -> list[str]:
+        """Sleep up to `seconds`, returning at once with every key pressed."""
+        end = time.time() + seconds
+        while True:
+            ks = self.read_all()
+            if ks or time.time() >= end:
+                return ks
+            time.sleep(0.01)
 
     def wait(self, seconds: float) -> str | None:
-        """Sleep up to `seconds`, returning early with the first key pressed."""
-        end = time.time() + seconds
-        while time.time() < end:
-            k = self.read()
-            if k:
-                return k
-            time.sleep(0.05)
-        return None
-
+        ks = self.wait_keys(seconds)
+        return ks[0] if ks else None

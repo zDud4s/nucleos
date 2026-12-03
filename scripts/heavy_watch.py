@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import functools
 import json
 import os
 import re
 import shutil
 import statistics
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -170,11 +172,25 @@ def badges(rec: dict) -> str:
 
 # ------------------------------------------------------------------ health
 
-def ts_epoch(ts) -> float | None:
+@functools.lru_cache(maxsize=65536)
+def _ts_epoch(ts: str) -> float | None:
+    # strptime costs ~20 us a call and a frame parses ~80k stamps (~2 s); fromisoformat is
+    # ~20x faster and the cache makes a stamp seen on an earlier frame free.
+    try:
+        d = datetime.datetime.fromisoformat(ts)
+        if d.tzinfo is None:
+            return None
+        return d.timestamp()
+    except ValueError:
+        pass
     try:
         return datetime.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S%z").timestamp()
-    except (ValueError, TypeError):
+    except ValueError:
         return None
+
+
+def ts_epoch(ts) -> float | None:
+    return _ts_epoch(ts) if isinstance(ts, str) else None
 
 
 def dynamic_state(held: list, cap: int | None = None) -> dict | None:
@@ -1156,6 +1172,63 @@ def render(primed: dict, cols: int, rows: int) -> list[str]:
     return [clip(line, cols) for line in out]
 
 
+class Collector:
+    """Gathers the costly data (the broker frame, held jobs) on a background thread, about every
+    `interval` seconds, so the key loop only formats what is cached and never waits on it."""
+
+    def __init__(self, interval: float):
+        self.interval = max(0.2, interval)
+        self.primed: dict = {}
+        self.size = (120, 40)  # (cols, rows) the broker frame is built for
+        self.broker: list[str] = []
+        self.jobs: list[dict] = []
+        self.version = 0
+        self.took = 0.0
+        self._lock = threading.Lock()
+
+    def collect(self) -> None:
+        """One pass: the data is built outside the lock and swapped in whole."""
+        t0 = time.perf_counter()
+        cols, rows = self.size
+        lines = render(self.primed, cols, rows - 1)
+        prune_primed(self.primed)
+        try:
+            jobs = held_jobs()
+        except Exception:  # a bad record must not end the thread
+            jobs = self.jobs
+        with self._lock:
+            self.broker, self.jobs, self.took = lines, jobs, time.perf_counter() - t0
+            self.version += 1
+
+    def get(self) -> tuple[list[str], list[dict], int]:
+        with self._lock:
+            return self.broker, self.jobs, self.version
+
+    def start(self) -> None:
+        def loop() -> None:
+            while True:
+                try:
+                    self.collect()
+                except Exception:
+                    pass
+                time.sleep(self.interval)
+        threading.Thread(target=loop, daemon=True).start()
+
+
+def apply_keys(keys: list[str], screen: str, ui: dict, order: list[str]) -> tuple[str, dict, bool]:
+    """Fold every pending key into (screen, ui); the bool is True on `q`. Pure, so a test drives it
+    with a queue of keys and sees one redraw's worth of result."""
+    for key in keys:
+        if key == "q":
+            return screen, ui, True
+        if key in ("t", "b"):
+            screen = "trees" if key == "t" else "broker"
+            ui = {"screen": "list", "sel": ui["sel"]}
+        elif screen == "trees":
+            ui = tree_view.handle_key(ui, key, order)
+    return screen, ui, False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--interval", type=float, default=2.0)
@@ -1165,10 +1238,13 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError):
         pass
-    primed: dict = {}
     tree_view.HW = sys.modules[__name__]
     poller = tree_view.Poller()
     poller.start()
+    collector = Collector(args.interval)
+    size = shutil.get_terminal_size((120, 40))
+    collector.size = (size.columns, max(5, size.lines))
+    collector.start()
     screen = "broker"
     ui = {"screen": "list", "sel": None}  # the trees screen: the list, or one tree in detail
     # Alternate screen (no scrollback to push frames into, as htop and less do), cursor
@@ -1176,30 +1252,31 @@ def main() -> int:
     # from the top-left instead of clearing the screen, which is what made the VS Code
     # terminal grow a scrollback and stop following.
     sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?7l")
+    pending: list[str] = []
     try:
         with tree_view.Keys() as keys:
             while True:
                 size = shutil.get_terminal_size((120, 40))
                 rows = max(5, size.lines)
+                collector.size = (size.columns, rows)
+                broker, jobs, _ = collector.get()
+                snap = poller.snapshot()
+                order = tree_view.selectable_ids(snap, jobs)
+                screen, ui, quit_ = apply_keys(pending, screen, ui, order)
+                pending = []
+                if quit_:
+                    return 0
                 if screen == "trees":
-                    snap, jobs = poller.snapshot(), held_jobs()
-                    ui = tree_view.handle_key(ui, None, tree_view.selectable_ids(snap, jobs))
+                    ui = tree_view.handle_key(ui, None, order)  # keeps a selection that exists
                     poller.select(ui["sel"] if ui["screen"] == "detail" else None)
                     out = tree_view.render_trees(snap, size.columns, rows, jobs, ui=ui)
                 else:
-                    out = [tree_view.tabs("broker")] + render(primed, size.columns, rows - 1)
-                    prune_primed(primed)
+                    out = [tree_view.tabs("broker")] + [clip(l, size.columns) for l in broker[:rows - 1]]
                 sys.stdout.write("\x1b[H" + "\x1b[K\n".join(out) + "\x1b[K\x1b[J")
                 sys.stdout.flush()
-                key = keys.wait(args.interval)
-                if key == "q":
-                    return 0
-                if key in ("t", "b"):
-                    screen = "trees" if key == "t" else "broker"
-                    ui = {"screen": "list", "sel": ui["sel"]}
-                elif screen == "trees" and key:
-                    snap = poller.snapshot()
-                    ui = tree_view.handle_key(ui, key, tree_view.selectable_ids(snap, held_jobs()))
+                # A key redraws at once; otherwise the frame is refreshed a few times a second
+                # (cheap: it only formats cached data), well inside `--interval`.
+                pending = keys.wait_keys(min(0.5, args.interval))
     except KeyboardInterrupt:
         return 0
     finally:
