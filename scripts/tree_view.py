@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -79,10 +80,13 @@ class Client:
             self._token = out or None
         return self._token
 
-    def get(self, path: str, timeout: float = 1.0):
+    def _call(self, method: str, path: str, body=None, timeout: float = 1.0):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
         for attempt in (0, 1):
             headers = {"Authorization": f"Bearer {self.token()}"} if self.token() else {}
-            req = urllib.request.Request(self.url + path, headers=headers)
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(self.url + path, data=data, headers=headers, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     return json.loads(resp.read().decode("utf-8"))
@@ -92,6 +96,13 @@ class Client:
                     continue
                 raise
         return None
+
+    def get(self, path: str, timeout: float = 1.0):
+        return self._call("GET", path, None, timeout)
+
+    def post(self, path: str, body: dict, timeout: float = 30.0):
+        """POST a JSON body; the parsed JSON reply. HTTP errors are raised (`HTTPError`)."""
+        return self._call("POST", path, body, timeout)
 
     def reachable(self) -> bool:
         try:
@@ -127,7 +138,7 @@ def status_lines(snap: dict, now: float) -> list[str]:
     if snap.get("overview") is None:
         if snap.get("error_kind") != "down" and (not error or snap.get("error_kind") == "slow"):
             secs = max(0, int(now - (snap.get("started_at") or now)))
-            out.append(f"loading trees… (overview takes ~1 min) {secs}s")
+            out.append(f"loading trees… (overview takes ~3 min) {secs}s")
     elif error and snap.get("overview_at"):
         out[-1] = f"{error}; showing snapshot from {fmt_age(now - snap['overview_at'])} ago"
     return out
@@ -865,6 +876,10 @@ def broker_lines(jobs: list[dict]) -> list[str]:
     return out
 
 
+KEY_HINT = "↑↓ select · Enter detail · Esc back · b broker · q quit"
+HINT_MIN_ROWS = 10
+
+
 def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = None,
                  now: float | None = None, ui: dict | None = None) -> list[str]:
     """One screenful of the trees screen, clipped to `cols` x `rows`. `ui` is the key state
@@ -874,7 +889,7 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
     jobs = jobs or []
     ui = ui or {}
     if ui.get("screen") == "detail" and ui.get("sel"):
-        return render_detail(snap, ui["sel"], cols, rows, jobs, now)
+        return render_detail(snap, ui["sel"], cols, rows, jobs, now, ui)
     out = [tabs("trees")]
     out.extend(f"{hw.DIM}{l}{hw.RESET}" for l in status_lines(snap, now))
     trees = snap.get("overview")
@@ -979,6 +994,8 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
         out += body
     if len(out) > rows:
         out = out[:rows - 1] + [f"{hw.YELLOW}… {len(out) - rows + 1} more lines: enlarge the terminal{hw.RESET}"]
+    elif trees is not None and len(out) < rows and rows >= HINT_MIN_ROWS:
+        out += [f"{hw.DIM}{KEY_HINT}{hw.RESET}"]  # dropped when space is tight
     return [hw.clip(line, cols) for line in out]
 
 
@@ -991,8 +1008,32 @@ def wrap(text: str, width: int, indent: str = "", limit: int | None = None) -> l
     return [indent + l for l in lines]
 
 
+def detail_hint(ui: dict, qs: list[dict]) -> list[str]:
+    """The last lines of the detail screen: the prompt of the current mode, else the notice and
+    the keys that work now."""
+    hw = _hw()
+    mode = ui.get("mode")
+    if mode == "text":
+        return [f"answer: {ui.get('text') or ''}█", f"{hw.DIM}Enter submit · Esc cancel{hw.RESET}"]
+    if mode == "pick":
+        return [f"{hw.DIM}↑↓ or 1-9 choose · Enter pick · Esc cancel{hw.RESET}"]
+    if mode == "confirm":
+        c = ui.get("confirm") or {}
+        q = trunc(one_line(c.get("question")), 60)
+        if c.get("drop"):
+            return [f"{hw.YELLOW}drop branch {c.get('branch') or '?'} for {q}? y/n{hw.RESET}"]
+        return [f"{hw.YELLOW}answer \"{trunc(one_line(c.get('answer')), 60)}\" to {q}? y/n{hw.RESET}"]
+    keys = ["[Esc] back"]
+    if qs:
+        keys = ["↑↓ question", "a answer", "d drop", "Esc back"]
+    out = [f"{hw.DIM}{' · '.join(keys)} · q quit{hw.RESET}"]
+    if ui.get("notice"):
+        out.insert(0, str(ui["notice"]))
+    return out
+
+
 def render_detail(snap: dict, tree_id: str, cols: int, rows: int, jobs: list[dict],
-                  now: float) -> list[str]:
+                  now: float, ui: dict | None = None) -> list[str]:
     """One tree full screen: questions in full, branches with their gate state, every node."""
     hw = _hw()
     tree = next((t for t in snap.get("overview") or [] if t.get("id") == tree_id), None)
@@ -1017,14 +1058,28 @@ def render_detail(snap: dict, tree_id: str, cols: int, rows: int, jobs: list[dic
     if goal:
         top += [f"{hw.DIM}{l}{hw.RESET}" for l in wrap(goal, cols, "", 3)]
     lines = top
+    ui = ui or {}
+    done = set(ui.get("done") or ())
+    qs = questions_of(tree, done)
+    cur = next((q["id"] for q in qs if q["id"] == ui.get("qsel")), qs[0]["id"] if qs else None)
     waiting = tree.get("waiting") or []
     if waiting:
-        lines += ["", f"{hw.YELLOW}WAITING ON YOU ({len(waiting)}){hw.RESET}"]
+        lines += ["", f"{hw.YELLOW}WAITING ON YOU ({len(waiting) - len(done & {str(w.get('decision_id')) for w in waiting})}){hw.RESET}"]
         for w in waiting:
             age = fmt_age(w["wait_secs"]) if isinstance(w.get("wait_secs"), (int, float)) else ""
             reason = classify_question(w.get("question"), tree)[1]
-            lines.append(f"  {hw.BOLD}{w.get('branch') or ''}{hw.RESET}  {reason}  {hw.DIM}{age}{hw.RESET}".rstrip())
+            did = str(w.get("decision_id") or "")
+            mark = "› " if did and did == cur else "  "
+            tail = f"  {hw.GREEN}answered{hw.RESET}" if did in done else ""
+            lines.append(f"{mark}{hw.BOLD}{w.get('branch') or ''}{hw.RESET}  {reason}  {hw.DIM}{age}{hw.RESET}{tail}".rstrip())
             lines += wrap(w.get("question") or "", cols, "    ")
+            if ui.get("mode") == "pick" and did == cur:
+                pick = ui.get("pick") or {}
+                opts = list(pick.get("options") or []) + ["type an answer…"]
+                for n, o in enumerate(opts):
+                    sel_ = n == int(pick.get("i") or 0)
+                    num = f"{n + 1}" if n < len(opts) - 1 else "·"
+                    lines.append(f"    {'›' if sel_ else ' '} {num} {trunc(o, max(10, cols - 10))}")
     branches = tree.get("branches") or []
     if branches:
         lines += ["", f"{hw.BOLD}BRANCHES{hw.RESET}"]
@@ -1053,20 +1108,134 @@ def render_detail(snap: dict, tree_id: str, cols: int, rows: int, jobs: list[dic
     if not nodes:
         lines.append(f"  {hw.DIM}loading…{hw.RESET}")
     lines += node_lines(tree, nodes, jobs, now, cols, collapse=False, detail=True)
-    return [hw.clip(l, cols) for l in hw.fit("\n".join(lines), rows)]
+    hint = detail_hint(ui, qs) if rows >= HINT_MIN_ROWS - 4 else []
+    body = hw.fit("\n".join(lines), max(1, rows - len(hint)))
+    return [hw.clip(l, cols) for l in body + hint]
 
 
 # ------------------------------------------------------------------ key state
 
-def handle_key(state: dict, key: str | None, order: list[str]) -> dict:
+ACTION_KEYS = ("qsel", "mode", "text", "pick", "confirm", "act")
+OPTION_RE = re.compile(r"^\s*(?:[-*\u2022]\s*)?(?:\(?([0-9]{1,2}|[A-Za-z])[.):]|\[([0-9A-Za-z])\])\s+(\S.*)$")
+
+
+def parse_options(question) -> list[str]:
+    """The choices a question lists on lines of their own (`1) x`, `A. x`, `(b) x`, `[c] x`), each
+    as `<marker>) <text>`. The daemon takes free text only, so an answer is that text; fewer than
+    two lines like this is no choice list."""
+    out = []
+    for line in str(question or "").splitlines():
+        m = OPTION_RE.match(line)
+        if m:
+            out.append(f"{m.group(1) or m.group(2)}) {m.group(3).strip()}")
+    return out if len(out) >= 2 else []
+
+
+def questions_of(tree: dict | None, done=()) -> list[dict]:
+    """The open questions of a tree overview entry that can be answered (they carry a decision id)."""
+    out = []
+    for w in (tree or {}).get("waiting") or []:
+        did = w.get("decision_id")
+        if did and str(did) not in done:
+            out.append({"id": str(did), "branch": w.get("branch") or "", "question": w.get("question") or ""})
+    return out
+
+
+def _clear_action(state: dict) -> dict:
+    return {k: v for k, v in state.items() if k not in ACTION_KEYS}
+
+
+def _detail_action_key(state: dict, key: str | None, qs: list[dict]) -> dict:
+    """Detail-screen keys with questions: select one, `a` answer (pick an option or type text),
+    `d` drop the parked branch, y/n on the confirmation. A finished confirmation leaves the
+    request in `act` for the caller to send; nothing here touches the network."""
+    state = {k: v for k, v in state.items() if k != "act"}
+    mode = state.get("mode")
+    by_id = {q["id"]: q for q in qs}
+    cur = by_id.get(state.get("qsel")) or (qs[0] if qs else None)
+
+    def cancel(note: str | None = None) -> dict:
+        out = _clear_action(state)
+        if note:
+            out["notice"] = note
+        else:
+            out.pop("notice", None)
+        return out
+
+    def confirm(q: dict, answer: str, drop: bool = False) -> dict:
+        return {**state, "mode": "confirm", "qsel": q["id"], "notice": None,
+                "confirm": {"id": q["id"], "answer": answer, "drop": drop,
+                            "branch": q["branch"], "question": q["question"]}}
+
+    if mode == "text":
+        if key == "esc":
+            return cancel()
+        if key == "enter":
+            text = str(state.get("text") or "").strip()
+            return confirm(cur, text) if text and cur else state
+        if key == "backspace":
+            return {**state, "text": str(state.get("text") or "")[:-1]}
+        if isinstance(key, str) and len(key) == 1 and key.isprintable():
+            return {**state, "text": str(state.get("text") or "") + key}
+        return state
+    if mode == "pick":
+        opts = list(state.get("pick", {}).get("options") or [])
+        i = int(state.get("pick", {}).get("i") or 0)
+        if key == "esc":
+            return cancel()
+        if key in ("down", "j"):
+            i = min(len(opts), i + 1)
+        elif key in ("up", "k"):
+            i = max(0, i - 1)
+        elif isinstance(key, str) and key.isdigit() and 1 <= int(key) <= len(opts) and cur:
+            return confirm(cur, opts[int(key) - 1])
+        elif key == "enter" and cur:
+            if i >= len(opts):
+                return {**_clear_action(state), "mode": "text", "text": "", "qsel": cur["id"]}
+            return confirm(cur, opts[i])
+        return {**state, "pick": {"options": opts, "i": i}}
+    if mode == "confirm":
+        c = state.get("confirm") or {}
+        if key == "y":
+            return {**_clear_action(state), "act": {"kind": "answer", **c}, "qsel": c.get("id")}
+        if key in ("n", "esc"):
+            return cancel("cancelled")
+        return state
+    if key in ("esc", "backspace"):
+        return {**_clear_action(state), "screen": "list", "notice": None}
+    if not qs:
+        return state
+    if key in ("down", "j", "up", "k"):
+        ids = [q["id"] for q in qs]
+        at = ids.index(cur["id"]) if cur else 0
+        at = min(len(ids) - 1, at + 1) if key in ("down", "j") else max(0, at - 1)
+        return {**state, "qsel": ids[at], "notice": None}
+    if key == "a" and cur:
+        opts = parse_options(cur["question"])
+        if opts:
+            return {**state, "mode": "pick", "qsel": cur["id"], "notice": None, "pick": {"options": opts, "i": 0}}
+        return {**state, "mode": "text", "qsel": cur["id"], "notice": None, "text": ""}
+    if key == "d" and cur:
+        return confirm(cur, "", drop=True)
+    return state
+
+
+def _handle_key(state: dict, key: str | None, order: list[str], tree: dict | None = None) -> dict:
     """The next key state for a key. `state` is {screen: list|detail, sel: tree id|None}; `order`
-    is the selectable tree ids top to bottom. Pure, so tests drive it without a terminal."""
+    is the selectable tree ids top to bottom; `tree` is the overview entry of the open tree, whose
+    questions the detail screen can answer. Pure, so tests drive it without a terminal."""
     screen, sel = state.get("screen", "list"), state.get("sel")
     if sel not in order:
         sel = order[0] if order else None
     if screen == "detail":
+        qs = questions_of(tree, state.get("done") or ())
+        if qs or state.get("mode"):
+            out = _detail_action_key(state, key, qs)
+            if out.get("screen") == "list":
+                return {**out, "screen": "list", "sel": sel}
+            return {**out, "screen": "detail", "sel": state.get("sel")}
         if key in ("esc", "backspace"):
-            return {**state, "screen": "list", "sel": sel}
+            return {**_clear_action(state), "screen": "list", "sel": sel}
         return {**state, "screen": "detail", "sel": state.get("sel")}
     if key in ("down", "j") and sel is not None:
         sel = order[min(len(order) - 1, order.index(sel) + 1)]
@@ -1080,40 +1249,218 @@ def handle_key(state: dict, key: str | None, order: list[str]) -> dict:
     return {**state, "screen": "list", "sel": sel}
 
 
+def nearest_sel(sel: str | None, was: list[str], order: list[str]) -> str | None:
+    """`sel` if it is still listed; else the closest survivor of the previous list (the next one
+    below it, or the one above when it was last); the first row only when nothing is known."""
+    if sel in order:
+        return sel
+    if sel in was:
+        i = was.index(sel)
+        gone = set(was) - set(order)
+        for cand in was[i + 1:] + was[:i][::-1]:
+            if cand not in gone:
+                return cand
+    return order[0] if order else None
+
+
+def handle_key(state: dict, key: str | None, order: list[str], tree: dict | None = None) -> dict:
+    """`_handle_key`, with the selection kept when its row vanishes: it moves to the neighbour it
+    had in the previous list (`_order`, remembered in the state), not to the top."""
+    sel = state.get("sel")
+    if sel is not None and sel not in order and state.get("screen", "list") != "detail":
+        near = nearest_sel(sel, list(state.get("_order") or ()), order)
+        if near != sel:
+            state = {**state, "sel": near}
+    out = _handle_key(state, key, order, tree)
+    return {**out, "_order": list(order)}
+
+
+def text_mode(ui: dict) -> bool:
+    """True while a typed answer is being entered: every printable key is text, none is a command."""
+    return ui.get("mode") == "text"
+
+
+def error_text(exc: BaseException) -> str:
+    """The daemon's own message of an HTTP error (`{"error": ...}`), else the status line."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+            msg = body.get("error") if isinstance(body, dict) else None
+        except (OSError, ValueError):
+            msg = None
+        return f"daemon refused ({exc.code}): {msg or exc.reason}"
+    if is_timeout(exc):
+        return "daemon slow: the request timed out, check the tree before retrying"
+    return f"daemon not reachable ({type(exc).__name__}: {exc})"
+
+
+def perform(client, act: dict) -> tuple[bool, str]:
+    """Send a confirmed action: `POST /tree-decisions/{id}/answer` with {answer, drop}
+    (core/src/tree_job/decision_tools.rs). Returns (ok, the daemon's reply or error as one line)."""
+    body: dict = {"answer": act.get("answer") or ""}
+    if act.get("drop"):
+        body["drop"] = True
+    try:
+        out = client.post(f"/tree-decisions/{urllib.parse.quote(str(act['id']), safe='')}/answer", body)
+    except Exception as exc:  # shown to the owner, never fatal to the screen
+        return False, error_text(exc)
+    out = out if isinstance(out, dict) else {}
+    msg = "dropped the branch" if act.get("drop") else "answered"
+    if out.get("relaunched"):
+        msg += f"; relaunched {one_line(out['relaunched'])}"
+    if out.get("note"):
+        msg += f". {one_line(out['note'])}"
+    return True, msg
+
+
 # ------------------------------------------------------------------ keys
 
-def decode_key(ch: str, nxt, sequences: bool = True) -> str | None:
-    """A raw key as a name. Windows arrows come as a prefix ('\x00' or '\xe0') and then 'H'/'P';
-    POSIX ones as ESC [ A / ESC [ B (`sequences`); a bare ESC is `esc`. `nxt()` reads the next
-    char or None."""
+def decode_key(ch: str, nxt, sequences: bool = True, keep_case: bool = False, ext=None) -> str | None:
+    """A raw key as a name. Windows console arrows come as a prefix (NUL or 0xE0) and then
+    'H'/'P'; a VT terminal (POSIX, or Windows under ConPTY) sends ESC [ A / ESC O A (`sequences`);
+    a bare ESC is `esc`. `nxt()` reads the next char or None (it waits a few ms). `keep_case`
+    (typing an answer) keeps a letter as typed instead of lower case."""
     if ch in ("\x00", "\xe0"):
         return {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn"}.get(nxt() or "")
     if ch == "\x1b":
-        if sequences and nxt() == "[":
-            c = nxt() or ""
-            if c in ("5", "6"):
-                return {"5": "pgup", "6": "pgdn"}[c] if nxt() == "~" else None
-            return {"A": "up", "B": "down"}.get(c)
-        return "esc"
+        if not sequences:
+            return "esc"
+        c = nxt()
+        if c is None:
+            return "esc"
+        if c == "O":  # application cursor keys: ESC O A
+            return {"A": "up", "B": "down"}.get(nxt() or "")
+        if c != "[":
+            return "esc"
+        params = ""
+        for _ in range(8):  # ESC [ <params> <final byte 0x40-0x7e>
+            c = nxt()
+            if c is None:
+                return None
+            if "@" <= c <= "~":
+                if c == "~":
+                    return {"5": "pgup", "6": "pgdn"}.get(params.split(";")[0])
+                return {"A": "up", "B": "down"}.get(c)
+            params += c
+        return None
     if ch in ("\r", "\n"):
         return "enter"
     if ch in ("\x08", "\x7f"):
         return "backspace"
-    return ch.lower()
+    return ch if keep_case else ch.lower()
+
+
+# Windows console input: ReadConsoleInputW gives every key as a record (virtual-key code, char,
+# key-down flag, repeat count), so an arrow needs no prefix byte and no timing, unlike
+# msvcrt.getwch (a prefix 0xE0 followed by 'H' was read as two keys, the second as a letter).
+_VK_KEYS = {0x26: "up", 0x28: "down", 0x21: "pgup", 0x22: "pgdn", 0x0D: "enter",
+            0x1B: "esc", 0x08: "backspace"}
+
+
+def record_keys(key_down: bool, vk: int, char: str, repeat: int, keep_case: bool = False) -> list[str]:
+    """The key names one KEY_EVENT record stands for ([] for a key-up, a modifier, or nothing)."""
+    if not key_down:
+        return []
+    name = _VK_KEYS.get(vk)
+    if name is None:
+        if not char or char == "\x00" or ord(char) < 0x20:
+            return []
+        name = char if keep_case else char.lower()
+    return [name] * max(1, repeat)
+
+
+class _WinConsole:
+    """stdin console handle + ctypes structures. `ok` is False when stdin is not a console."""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+        self.ct = ctypes
+        self.wt = wintypes
+
+        class KeyEvent(ctypes.Structure):
+            _fields_ = [("bKeyDown", wintypes.BOOL), ("wRepeatCount", wintypes.WORD),
+                        ("wVirtualKeyCode", wintypes.WORD), ("wVirtualScanCode", wintypes.WORD),
+                        ("uChar", wintypes.WCHAR), ("dwControlKeyState", wintypes.DWORD)]
+
+        class Event(ctypes.Union):
+            _fields_ = [("KeyEvent", KeyEvent), ("pad", ctypes.c_byte * 16)]
+
+        class InputRecord(ctypes.Structure):
+            _fields_ = [("EventType", wintypes.WORD), ("Event", Event)]
+
+        self.InputRecord = InputRecord
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetStdHandle.restype = wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.GetNumberOfConsoleInputEvents.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.ReadConsoleInputW.argtypes = [wintypes.HANDLE, ctypes.POINTER(InputRecord), wintypes.DWORD,
+                                          ctypes.POINTER(wintypes.DWORD)]
+        k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        self.k32 = k32
+        self.handle = k32.GetStdHandle(-10)
+        mode = wintypes.DWORD()
+        self.ok = bool(self.handle) and bool(k32.GetConsoleMode(self.handle, ctypes.byref(mode)))
+
+    def wait(self, timeout_ms: int) -> bool:
+        return self.k32.WaitForSingleObject(self.handle, timeout_ms) == 0
+
+    def pending(self) -> list[tuple[bool, int, str, int]]:
+        """Every KEY_EVENT queued now as (down, vk, char, repeat); other events are consumed."""
+        ct, wt = self.ct, self.wt
+        n = wt.DWORD()
+        if not self.k32.GetNumberOfConsoleInputEvents(self.handle, ct.byref(n)) or n.value == 0:
+            return []
+        buf = (self.InputRecord * n.value)()
+        got = wt.DWORD()
+        if not self.k32.ReadConsoleInputW(self.handle, buf, n.value, ct.byref(got)):
+            return []
+        out = []
+        for rec in buf[:got.value]:
+            if rec.EventType == 1:  # KEY_EVENT
+                ke = rec.Event.KeyEvent
+                out.append((bool(ke.bKeyDown), ke.wVirtualKeyCode, ke.uChar, ke.wRepeatCount))
+        return out
 
 
 class Keys:
-    """Non-blocking single-key reads. Without a TTY on stdin every read is None."""
+    """Non-blocking single-key reads. Without a TTY on stdin every read is None.
+    `HEAVY_WATCH_KEYLOG=<path>` appends every raw char and every decoded key to that file."""
+
+    ESC_WAIT = 0.05  # how long a lone ESC waits for the rest of a sequence
 
     def __init__(self):
         self.tty = False
+        self.keep_case = False  # set while a text answer is typed
         self._old = None
+        self._win = None
+        self._log_path = os.environ.get("HEAVY_WATCH_KEYLOG")
+
+    def log(self, text: str) -> None:
+        if not self._log_path:
+            return
+        try:
+            Path(self._log_path).parent.mkdir(parents=True, exist_ok=True)
+            with open(self._log_path, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%H:%M:%S')} {text}\n")
+        except OSError:
+            pass
 
     def __enter__(self):
         try:
             self.tty = sys.stdin.isatty()
         except (AttributeError, ValueError):
             self.tty = False
+        # A first line even when no key follows: a missing file then means the keylog never ran
+        # (another checkout, the variable not set in that shell), an empty one cannot happen.
+        self.log(f"start tty={self.tty} os={os.name}")
+        if self.tty and os.name == "nt":
+            try:
+                win = _WinConsole()
+                self._win = win if win.ok else None
+            except (ImportError, AttributeError, OSError):
+                self._win = None
         if self.tty and os.name != "nt":
             import termios
             import tty
@@ -1128,32 +1475,80 @@ class Keys:
             termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old)
         return False
 
+    def _getch(self, timeout: float = 0.0, after_prefix: bool = False) -> str | None:
+        """The next raw char, waiting up to `timeout`; None when nothing is pending.
+        `after_prefix`: the char after a Windows NUL/0xE0 prefix. msvcrt keeps that scan code
+        internally, so `kbhit()` is False although `getwch()` returns it at once (measured with
+        injected console input): it is read without asking."""
+        if after_prefix and os.name == "nt":
+            import msvcrt
+            ch = msvcrt.getwch()
+            self.log(f"raw {ch!r}")
+            return ch
+        end = time.time() + timeout
+        while True:
+            if os.name == "nt":
+                import msvcrt
+                ch = msvcrt.getwch() if msvcrt.kbhit() else None
+            else:
+                import select
+                ch = sys.stdin.read(1) if select.select([sys.stdin], [], [], 0)[0] else None
+            if ch is not None:
+                self.log(f"raw {ch!r}")
+                return ch
+            if time.time() >= end:
+                return None
+            time.sleep(0.002)
+
+    def _read_win(self, timeout: float) -> list[str]:
+        keys: list[str] = []
+        if timeout > 0:
+            self._win.wait(int(timeout * 1000))
+        for down, vk, char, repeat in self._win.pending():
+            ks = record_keys(down, vk, char, repeat, self.keep_case)
+            if down:
+                self.log(f"rec vk={vk:#04x} char={char!r} repeat={repeat} -> {ks!r}")
+            keys.extend(ks)
+        return keys
+
+    def read_all(self) -> list[str]:
+        """Every key pending now, in order (a burst of arrows is not dropped)."""
+        keys: list[str] = []
+        if not self.tty:
+            return keys
+        if self._win is not None:
+            return self._read_win(0.0)
+        while True:
+            ch = self._getch()
+            if ch is None:
+                return keys
+            # While an answer is typed, 0xE0 may be a typed letter (a-grave): it is not read blind.
+            blind = not self.keep_case
+            k = decode_key(ch, lambda: self._getch(self.ESC_WAIT), keep_case=self.keep_case,
+                           ext=lambda: self._getch(self.ESC_WAIT, after_prefix=blind))
+            self.log(f"key {k!r}")
+            if k:
+                keys.append(k)
+
     def read(self) -> str | None:
         """One key: a letter (lower case), or `up`, `down`, `enter`, `esc`, `backspace`."""
-        if not self.tty:
-            return None
-        if os.name == "nt":
-            import msvcrt
-            if msvcrt.kbhit():
-                return decode_key(msvcrt.getwch(), lambda: msvcrt.getwch() if msvcrt.kbhit() else None,
-                                  sequences=False)
-            return None
-        import select
+        ks = self.read_all()
+        return ks[0] if ks else None
 
-        def nxt():
-            return sys.stdin.read(1) if select.select([sys.stdin], [], [], 0.05)[0] else None
-
-        if select.select([sys.stdin], [], [], 0)[0]:
-            return decode_key(sys.stdin.read(1), nxt)
-        return None
+    def wait_keys(self, seconds: float) -> list[str]:
+        """Sleep up to `seconds`, returning at once with every key pressed."""
+        end = time.time() + seconds
+        while True:
+            if self._win is not None:
+                ks = self._read_win(max(0.0, min(0.25, end - time.time())))
+                if ks or time.time() >= end:
+                    return ks
+                continue
+            ks = self.read_all()
+            if ks or time.time() >= end:
+                return ks
+            time.sleep(0.01)
 
     def wait(self, seconds: float) -> str | None:
-        """Sleep up to `seconds`, returning early with the first key pressed."""
-        end = time.time() + seconds
-        while time.time() < end:
-            k = self.read()
-            if k:
-                return k
-            time.sleep(0.05)
-        return None
-
+        ks = self.wait_keys(seconds)
+        return ks[0] if ks else None
