@@ -101,7 +101,10 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
 }
 
 /// Whether the scripts a self-check would run are byte-identical to the main checkout's (the
-/// worktree's copy could have been rewritten by the run). Any failure to resolve or read is `false`.
+/// worktree's copy could have been rewritten by the run): the broker, every `heavy_*` module it
+/// imports, directly or through another, and the checker when `command` names it. A `heavy_*.py`
+/// nothing imports is not run, so it is not compared: the main checkout may sit on a branch that
+/// changed one. Any failure to resolve or read is `false`.
 pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
     let Some(main) = main_checkout_of(cwd) else {
         return false;
@@ -114,21 +117,49 @@ pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
     if command.contains("check_invariants") {
         names.push("check_invariants.py".to_owned());
     }
-    if let Ok(entries) = std::fs::read_dir(&main_scripts) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("heavy_") && name.ends_with(".py") && !names.contains(&name) {
-                names.push(name);
+    // The list grows while it is walked, so an imported module's own imports are compared too.
+    let mut next = 0;
+    while let Some(name) = names.get(next) {
+        let (Ok(a), Ok(b)) = (
+            std::fs::read(main_scripts.join(name)),
+            std::fs::read(tree_scripts.join(name)),
+        ) else {
+            return false;
+        };
+        if a != b {
+            return false;
+        }
+        for import in heavy_imports(&String::from_utf8_lossy(&a)) {
+            if !names.contains(&import) {
+                names.push(import);
+            }
+        }
+        next += 1;
+    }
+    true
+}
+
+/// PURE: the files of the `heavy_*` modules a Python source imports, wherever the statement sits
+/// (the broker imports them inside functions).
+fn heavy_imports(source: &str) -> Vec<String> {
+    let module = |text: &str| {
+        let name: String = text
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        name.starts_with("heavy_").then(|| format!("{name}.py"))
+    };
+    let mut files = Vec::new();
+    for line in source.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        for statement in code.split([';', ':']).map(str::trim) {
+            if let Some(rest) = statement.strip_prefix("from ") {
+                files.extend(module(rest));
+            } else if let Some(rest) = statement.strip_prefix("import ") {
+                files.extend(rest.split(',').filter_map(module));
             }
         }
     }
-    names.iter().all(|name| {
-        match (
-            std::fs::read(main_scripts.join(name)),
-            std::fs::read(tree_scripts.join(name)),
-        ) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        }
-    })
+    files
 }
