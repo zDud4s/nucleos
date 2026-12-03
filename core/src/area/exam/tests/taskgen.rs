@@ -339,9 +339,12 @@ async fn set_status_is_none_without_a_set_and_follows_the_current_hash() {
 
 #[tokio::test]
 async fn a_non_active_or_non_trial_principle_gets_no_set() {
-    for change in ["status = 'expired'", "trial = 0"] {
+    for change in [
+        "UPDATE knowledge SET status = 'expired' WHERE id = ?",
+        "UPDATE knowledge SET trial = 0 WHERE id = ?",
+    ] {
         let (pool, k) = setup().await;
-        sqlx::query(&format!("UPDATE knowledge SET {change} WHERE id = ?"))
+        sqlx::query(change)
             .bind(k)
             .execute(&pool)
             .await

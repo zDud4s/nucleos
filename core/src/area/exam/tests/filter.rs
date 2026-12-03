@@ -28,7 +28,7 @@ async fn filter(pool: &sqlx::SqlitePool, runner: &KitRunner, k: i64) -> FilterOu
     run_filter(pool, runner, "research", k).await.unwrap()
 }
 
-async fn count(pool: &sqlx::SqlitePool, sql: &str) -> i64 {
+async fn count(pool: &sqlx::SqlitePool, sql: &'static str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
 }
 
