@@ -190,7 +190,7 @@ pub(super) fn is_broker_unmeasured(reason: &str) -> bool {
 /// broker that gave up (exit 75) or killed a stalled command (exit 76), a pool timeout, or cargo
 /// failing with no diagnostic. A finding that names a compiler error, a panic or a failed test is
 /// the branch's own and never infrastructure, whatever else the output says.
-pub(super) fn is_infra_findings(findings: &str) -> bool {
+pub(crate) fn is_infra_findings(findings: &str) -> bool {
     if infrastructure_failure(findings).is_some() {
         return true;
     }
