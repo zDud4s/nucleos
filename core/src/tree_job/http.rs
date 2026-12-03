@@ -35,7 +35,7 @@ use crate::tree_job::root::ROOT_BRANCH;
 use crate::tree_job::store::{self, StoreError, TreeJob, launch_recovering};
 use crate::work_nodes::{self, NodeError, NodeLimits, OpenArgs};
 
-const DOCS_LAYER: &str = "docs";
+pub(super) const DOCS_LAYER: &str = "docs";
 /// The feed kind of the line that says a new job's root run did not start.
 const ROOT_START_FAILED_KIND: &str = "work_tree_root_start_failed";
 /// The states of a branch that hold a slot and grow on disk.
@@ -291,14 +291,22 @@ pub(crate) fn global_cap(project_root: &str) -> usize {
 /// leaf, an orchestrator that only waits for its live children builds nothing (counting it would
 /// deadlock a nested tree), and a gate waiting out a load backoff runs nothing.
 pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
-    // A parent of any non-terminal branch (queued children included) is an orchestrator, whatever
-    // its own state.
-    let parents: BTreeSet<&str> = manifest
+    // A parent of any non-terminal branch (queued children included) or of a pending start is an
+    // orchestrator, whatever its own state.
+    let pending_parents = manifest
+        .extra
+        .get("pending_starts")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|pending| pending.values())
+        .filter_map(|record| record["parent"].as_str());
+    let mut parents: BTreeSet<&str> = manifest
         .branches
         .values()
         .filter(|branch| !TERMINAL_STATES.contains(&branch.state.as_str()))
         .filter_map(|branch| branch.parent.as_deref())
         .collect();
+    parents.extend(pending_parents);
     live_code_branches(manifest)
         .filter(|branch| ACTIVE_STATES.contains(&branch.state.as_str()))
         .filter(|branch| branch.name != ROOT_BRANCH)
@@ -343,8 +351,9 @@ pub(crate) fn global_cap_reached(project_live: usize, cap: usize) -> bool {
 
 /// Adds the project-wide cap to an admission: at the cap a code branch is refused with a reason
 /// that starts with `max_live_branches_global`. Unlike the per-tree cap it is a wait: a leaf of any
-/// tree that ends frees it. A docs branch takes no slot and is untouched.
-// Soft cap: two simultaneous starts can both read the same count and overshoot by one.
+/// tree that ends frees it, unless something else already refused it for good. A docs branch takes
+/// no slot and is untouched.
+// Soft cap: two simultaneous interactive starts can both read the same count and overshoot by one.
 pub fn apply_global_cap(
     mut admission: Admission,
     layer: &str,
@@ -945,34 +954,6 @@ async fn post_branch(
         "name": name, "state": queued, "layer": layer, "base": base,
         "cost_gb": admission.cost_gb, "replayed": false,
     })))
-}
-
-/// The admission a new branch of `layer` would get from `manifest` right now: the project's disk,
-/// its floor and cap, and the live branches' sizes. The driver asks it before it replays a start
-/// the disk refused. `Err` when the free disk cannot be read.
-pub(super) async fn current_admission(
-    manifest: &Manifest,
-    layer: &str,
-) -> Result<Admission, String> {
-    let (floor_gb, max_live) = tree_limits(&manifest.project_root);
-    let free_disk_gb = if layer == DOCS_LAYER {
-        0.0
-    } else {
-        super::open::free_disk_gb(FsPath::new(&manifest.project_root))
-            .map_err(|error| format!("could not read the free disk space: {error}"))?
-    };
-    let sizes = live_sizes_gb(manifest).await;
-    // The project-wide caps are not checked here: the replayed start goes through the add and open
-    // routes, which answer it as still queued, and the driver then keeps the record.
-    Ok(branch_admission(
-        &admission_book(),
-        manifest,
-        layer,
-        free_disk_gb,
-        floor_gb,
-        max_live,
-        &sizes,
-    ))
 }
 
 // ----- POST /trees/{id}/nodes/{n}/transition -----
@@ -1820,6 +1801,30 @@ mod tests {
         );
 
         assert_eq!(slot_holding_branches(&manifest), 0);
+    }
+
+    #[test]
+    fn a_parent_with_only_a_pending_start_holds_no_slot() {
+        let mut manifest = manifest_of(
+            "tree-1",
+            vec![branch("orch", "building", CORE, &[], None)],
+            &[],
+        );
+        manifest.extra.insert(
+            "pending_starts".to_owned(),
+            serde_json::json!({ "kid": { "parent": "orch" } }),
+        );
+
+        assert_eq!(slot_holding_branches(&manifest), 0);
+    }
+
+    #[test]
+    fn the_global_cap_does_not_make_a_per_tree_refusal_waitable() {
+        let full = manifest_of("tree-1", live_branches(CAP, "building", CORE), &[]);
+        let admission = apply_global_cap(admit(&full, PLENTY_GB, &[]), CORE, 4, 4);
+
+        assert!(!admission.admit);
+        assert!(!admission.waitable);
     }
 
     #[test]
