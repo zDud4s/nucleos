@@ -133,28 +133,22 @@ pub(crate) use valid_result_sql;
 /// [`valid_result_sql!`] without alias, for code that needs a `&str` value.
 pub const VALID_RESULT_SQL: &str = valid_result_sql!();
 
-/// Environment variable that switches the automatic exam side effects on (`1`/`true`/`on`).
-pub const EXAM_PROMOTION_ENV: &str = "NUCLEOS_EXAM_EFFECTS";
-
 /// Whether exam verdicts and the side effects hanging off them may act.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExamPromotion {
     /// Pairs still run and record, and the verdict is only logged and persisted: no promotion, no
-    /// expiry of a trial row by exam verdict or by age, no task retirement.
+    /// expiry of a trial row by exam verdict or by age, no task retirement. The daemon never runs
+    /// the exam in this state (see [`run_due`]); only the explicit-switch entry points do.
     Suspended,
     /// Verdicts promote or expire the trial row, and tasks are retired by calibration.
     Active,
 }
 
-/// The ONE switch, read by production (`run_due`, the consolidate sweep). Suspended by default:
-/// every result recorded before the exam protocol was fixed was invalid, and the exam never varied
-/// the prompt between its two conditions before that, so no verdict should act until the new
-/// pairs have been looked at. `NUCLEOS_EXAM_EFFECTS=1` turns it on. It gates nothing outside the
-/// exam subsystem.
+/// The ONE switch, read by production (`run_due`, the consolidate sweep): `Active` exactly when the
+/// owner's effective exam setting is on (`area.exam` with `area.study`, see `area::settings`), read
+/// at each call so a change applies without a restart. It gates nothing outside the exam subsystem.
 pub fn exam_promotion() -> ExamPromotion {
-    let on = std::env::var(EXAM_PROMOTION_ENV)
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
-    if on {
+    if crate::area::settings::exam_enabled() {
         ExamPromotion::Active
     } else {
         ExamPromotion::Suspended
@@ -344,7 +338,14 @@ static ATTEMPTS: std::sync::LazyLock<AttemptClock> =
 
 /// Runs the due exam work of the daemon with the real agent runner and the sandboxed interpreter,
 /// under the process-wide switch ([`exam_promotion`]), and sends the owner each notice of the call.
+///
+/// With the effective exam setting off it does nothing at all: no calibration, no pairs, no A/A runs
+/// and no model call.
 pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport> {
+    let promotion = exam_promotion();
+    if promotion == ExamPromotion::Suspended {
+        return Ok(ExamReport::default());
+    }
     let due = |id: i64| ATTEMPTS.try_take(id, std::time::Instant::now());
     let report = run_due_with_promotion(
         &state.pool,
@@ -352,7 +353,7 @@ pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport>
         &SandboxPython,
         chrono::Utc::now(),
         &due,
-        exam_promotion(),
+        promotion,
     )
     .await?;
     for notice in &report.notices {
