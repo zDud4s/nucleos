@@ -14,9 +14,9 @@ mod history;
 mod kit;
 mod launch;
 mod launch_config;
+mod pairs;
 mod protocol_v3;
 mod recurrence;
-mod rounds;
 mod scoring;
 mod sprt;
 mod sprt_sim;
@@ -158,150 +158,6 @@ async fn trial_row(pool: &sqlx::SqlitePool, area: &str, title: &str) -> i64 {
     .await
     .unwrap()
     .last_insert_rowid()
-}
-
-/// `n` research tasks: prompt "question i", key "answer i".
-async fn seed_research_tasks(pool: &sqlx::SqlitePool, n: usize) {
-    for i in 0..n {
-        let t = NewTask {
-            kind: TaskKind::Research,
-            prompt: format!("question {i}"),
-            answer_key: json!({"answers": [format!("answer {i}")], "quote": "q"}),
-            source_ref: None,
-        };
-        add_task(pool, "research", &t).await.unwrap().unwrap();
-    }
-}
-
-/// A research area with a subject agent, `n` tasks and one trial row; returns (pool, the row's id).
-async fn setup_area_with_tasks(n: usize) -> (sqlx::SqlitePool, i64) {
-    let pool = crate::testdb::fresh_pool().await;
-    seed_agent(&pool, "subject", Some("research"), "package").await;
-    seed_research_tasks(&pool, n).await;
-    let k = trial_row(&pool, "research", "Cite the source").await;
-    (pool, k)
-}
-
-async fn setup_area_with_tasks_no_subject(n: usize) -> (sqlx::SqlitePool, i64) {
-    let pool = crate::testdb::fresh_pool().await;
-    seed_research_tasks(&pool, n).await;
-    let k = trial_row(&pool, "research", "Cite the source").await;
-    (pool, k)
-}
-
-enum Script {
-    /// "question i" is answered right only with the principle for the listed rows; for every other row
-    /// it is answered right in both conditions when `i` is even and wrong in both when odd, so such a
-    /// row has an informative round and a gain of exactly 0.
-    OnlyFor(Vec<i64>),
-    Panic,
-    CorrectOnlyWithPrinciple,
-    FailOnNthCall(usize),
-    /// Every call answers this text, whatever the task and the condition.
-    Always(String),
-}
-
-/// A scripted [`ExamRunner`]: "question i" is answered "answer i" only when the principle is present.
-struct ScriptedRunner {
-    script: Script,
-    calls: std::sync::atomic::AtomicUsize,
-    seen: std::sync::Mutex<Vec<(Option<i64>, String)>>,
-    /// The row of the last "with" call: the "without" call of a pair follows it and has no row of its own.
-    last_with: std::sync::Mutex<Option<i64>>,
-}
-
-impl ScriptedRunner {
-    fn new(script: Script) -> Self {
-        Self {
-            script,
-            calls: Default::default(),
-            seen: Default::default(),
-            last_with: Default::default(),
-        }
-    }
-    fn always(text: &str) -> Self {
-        Self::new(Script::Always(text.to_string()))
-    }
-    fn panicking() -> Self {
-        Self::new(Script::Panic)
-    }
-    fn answering_correctly_only_with_principle() -> Self {
-        Self::new(Script::CorrectOnlyWithPrinciple)
-    }
-    fn correct_only_with_principle_of(rows: &[i64]) -> Self {
-        Self::new(Script::OnlyFor(rows.to_vec()))
-    }
-    fn recording() -> Self {
-        Self::answering_correctly_only_with_principle()
-    }
-    fn failing_on_nth_call(n: usize) -> Self {
-        Self::new(Script::FailOnNthCall(n))
-    }
-    fn calls(&self) -> usize {
-        self.calls.load(std::sync::atomic::Ordering::SeqCst)
-    }
-    fn seen(&self) -> Vec<(Option<i64>, String)> {
-        self.seen.lock().unwrap().clone()
-    }
-}
-
-#[async_trait::async_trait]
-impl ExamRunner for ScriptedRunner {
-    async fn run(
-        &self,
-        subject: &str,
-        principle: Option<&Principle>,
-        task_prompt: &str,
-    ) -> Result<ExamOutput, String> {
-        let nth = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        self.seen
-            .lock()
-            .unwrap()
-            .push((principle.map(|p| p.id), task_prompt.to_string()));
-        let text = match self.script {
-            Script::Panic => panic!("no agent run was expected"),
-            Script::Always(ref text) => text.clone(),
-            Script::FailOnNthCall(n) if nth == n => return Err("the run broke".into()),
-            Script::OnlyFor(ref winners) => {
-                let index: i64 = task_prompt.trim_start_matches("question ").parse().unwrap();
-                let owner = match principle {
-                    Some(p) => {
-                        *self.last_with.lock().unwrap() = Some(p.id);
-                        Some(p.id)
-                    }
-                    None => *self.last_with.lock().unwrap(),
-                };
-                let winner = owner.is_some_and(|id| winners.contains(&id));
-                let right = if winner {
-                    principle.is_some()
-                } else {
-                    index % 2 == 0
-                };
-                if right {
-                    task_prompt.replace("question", "answer")
-                } else {
-                    "no idea".to_string()
-                }
-            }
-            _ if principle.is_some() => task_prompt.replace("question", "answer"),
-            _ => "no idea".to_string(),
-        };
-        Ok(ExamOutput {
-            text,
-            run_id: None,
-            // A complete synthetic audit: the database refuses a valid-looking row without one.
-            audit: Some(LaunchAudit {
-                subject: subject.to_string(),
-                principle_id: principle.map(|p| p.id),
-                principle_hash: principle.map(|p| format!("hash-{}", p.id)),
-                runner: Some("scripted".to_string()),
-                model: Some("scripted-model".to_string()),
-                effort: None,
-                prompt_hash: format!("prompt-{}-{}", principle.is_some(), task_prompt),
-                context_hash: context_hash(task_prompt),
-            }),
-        })
-    }
 }
 
 async fn row_state(pool: &sqlx::SqlitePool, id: i64) -> (String, i64) {

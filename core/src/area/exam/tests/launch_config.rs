@@ -1,5 +1,5 @@
 //! The exam's two conditions run on one recorded launch configuration: the real `RunExamRunner`
-//! and `run_round` against a fake CLI, asserting on what the runner received and what the rows keep.
+//! and `run_pairs` against a fake CLI, asserting on what the runner received and what the rows keep.
 
 use std::sync::Arc;
 
@@ -237,22 +237,20 @@ async fn a_different_task_prompt_changes_the_context_hash() {
 #[tokio::test]
 async fn result_rows_carry_the_launch_audit_and_the_pair_shares_one_engine() {
     let (state, _runner) = state_with_package_subject().await;
-    seed_research_tasks(&state.pool, EXAM_K).await;
     let k = trial_row(&state.pool, "research", "Cite the source").await;
+    super::kit::seed_probe_set(&state.pool, "research", k, EXAM_K, "research").await;
 
-    let out = run_round(
+    let out = run_pairs(
         &state.pool,
         &RunExamRunner { state: &state },
         &FakeExec::panicking(),
         "research",
         k,
+        EXAM_K,
     )
     .await
     .unwrap();
-    assert!(
-        matches!(out, RoundOutcome::Finished { round: 1 }),
-        "{out:?}"
-    );
+    assert_eq!(out, PairBatchOutcome::Ran { pairs: EXAM_K });
 
     type Row = (
         i64,
@@ -268,7 +266,7 @@ async fn result_rows_carry_the_launch_audit_and_the_pair_shares_one_engine() {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT task_id, condition, subject_agent_id, principle_knowledge_id, principle_hash,
                 runner, model, effort, prompt_hash
-         FROM area_exam_results WHERE knowledge_id = ? AND round = 1 ORDER BY task_id, condition",
+         FROM area_exam_results WHERE knowledge_id = ? ORDER BY round, condition",
     )
     .bind(k)
     .fetch_all(&state.pool)

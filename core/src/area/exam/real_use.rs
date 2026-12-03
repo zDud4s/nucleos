@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-use super::{EXAM_WAIT_MAX_DAYS, ExamPromotion, REAL_USE_RECUR, in_flight};
+use super::{EXAM_WAIT_MAX_DAYS, ExamPromotion, REAL_USE_RECUR, in_flight, lacks_eligible_task};
 use crate::knowledge::{TRIAL_IDLE_RUNS, TRIAL_MAX_DAYS, expire_trial, revert};
 
 /// Runs of the area's agents (any project, any team) created after `since`. Exam runs write neither
@@ -164,7 +164,7 @@ pub async fn demote_by_real_use(
 }
 
 /// Withdraws overdue area trial rows, across every area, and returns how many it expired. Per row, in
-/// order: an in-flight row never shown in `TRIAL_IDLE_RUNS` area runs; an in-flight row older than
+/// order: an in-flight row (one with an eligible probe task) never shown in `TRIAL_IDLE_RUNS` area runs; such a row older than
 /// `TRIAL_MAX_DAYS`; a waiting row older than `EXAM_WAIT_MAX_DAYS`. Age counts from `trial_started_at`.
 ///
 /// While the exam is `Suspended` the time-based expiry does not run: a row the exam is examining or
@@ -197,7 +197,10 @@ pub async fn expire_area_trials(
                 .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
                 .map(|at| at.with_timezone(&Utc));
             let age_days = started_at.map(|at| (now - at).num_days());
-            let note = if flying.contains(&id) {
+            // A row with no eligible task is waiting for tasks, not being examined.
+            let examined =
+                flying.contains(&id) && !lacks_eligible_task(pool, &area.slug, id).await?;
+            let note = if examined {
                 if shown == 0 && started.is_some() && {
                     let runs =
                         area_runs_since(pool, &area.slug, started.as_deref().unwrap_or_default())

@@ -112,6 +112,17 @@ async fn unversioned_count(pool: &sqlx::SqlitePool, k: i64) -> i64 {
     .unwrap()
 }
 
+/// The ids of the area's tasks that are not retired.
+async fn live_ids(pool: &sqlx::SqlitePool, area: &str) -> Vec<i64> {
+    sqlx::query_scalar(
+        "SELECT id FROM area_exam_tasks WHERE area = ? AND retired_at IS NULL ORDER BY id",
+    )
+    .bind(area)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
 type KnowledgeSnapshot = Vec<(i64, String, i64, String, String)>;
 
 async fn knowledge_snapshot(pool: &sqlx::SqlitePool) -> KnowledgeSnapshot {
@@ -250,10 +261,7 @@ async fn migration_stamps_old_rows_invalid_and_restores_the_wrongly_retired_task
     assert_eq!(valid_count(&pool, 247).await, 0);
 
     // 0361 already restored the causal ones; the broken_key and the hand-retired stay retired.
-    assert_eq!(
-        live_tasks(&pool, "review").await.unwrap(),
-        vec![15, 16, 17, 18, 19]
-    );
+    assert_eq!(live_ids(&pool, "review").await, vec![15, 16, 17, 18, 19]);
     assert_eq!(restore_wrongly_retired_tasks(&pool).await.unwrap(), 0);
     assert_eq!(row_state(&pool, 247).await, ("active".to_string(), 1));
 }
@@ -266,17 +274,14 @@ async fn restoration_and_the_exam_start_clean_while_the_old_rows_stay_ignored() 
 
     // The old rows are invisible to every reader before anything runs.
     assert_eq!(valid_count(&pool, 247).await, 0);
-    assert!(round_gains(&pool, 247).await.unwrap().is_empty());
-    assert!(gain_of(&pool, 247).await.unwrap().is_none());
-    assert_eq!(live_tasks(&pool, "review").await.unwrap(), vec![22]);
+    assert_eq!(live_ids(&pool, "review").await, vec![22]);
 
     assert_eq!(restore_wrongly_retired_tasks(&pool).await.unwrap(), 5);
     assert_eq!(
-        live_tasks(&pool, "review").await.unwrap(),
+        live_ids(&pool, "review").await,
         vec![15, 16, 17, 18, 19, 22],
         "review has at least EXAM_K live tasks again"
     );
-    assert!(live_tasks(&pool, "review").await.unwrap().len() >= EXAM_K);
 
     // The original retirement is preserved before it is cleared.
     let kept: Vec<(i64, String, String)> = sqlx::query_as(
@@ -315,30 +320,9 @@ async fn restoration_and_the_exam_start_clean_while_the_old_rows_stay_ignored() 
     // Restoration touched no knowledge row.
     assert_eq!(knowledge_snapshot(&pool).await, before);
 
-    // The exam is not Waiting any more, and a new round 1 does not reuse the old rows.
-    let sampled = sample_tasks(&pool, "review", 247, EXAM_K).await.unwrap();
-    assert_eq!(sampled.len(), EXAM_K);
-    assert!(sampled.iter().all(|t| *t == 22 || (15..=19).contains(t)));
-    let runner = ScriptedRunner::recording();
-    let exec = FakeExec::panicking();
-    for k in [247, 248] {
-        let out = run_round(&pool, &runner, &exec, "review", k).await.unwrap();
-        assert!(
-            matches!(out, RoundOutcome::Finished { round: 1 }),
-            "{out:?}"
-        );
-        assert_eq!(valid_count(&pool, k).await, 2 * EXAM_K as i64);
-        assert_eq!(unversioned_count(&pool, k).await, 10, "old rows untouched");
-        let rounds = round_gains(&pool, k).await.unwrap();
-        assert_eq!(rounds.len(), 1);
-        assert_eq!(rounds[0].round, 1);
-        assert!(rounds[0].informative);
-    }
-
     // A row inserted without a protocol version is ignored by every reader.
     seed_result(&pool, 247, 15, 2, "with", 1.0, None).await;
-    assert_eq!(valid_count(&pool, 247).await, 2 * EXAM_K as i64);
-    assert_eq!(round_gains(&pool, 247).await.unwrap().len(), 1);
+    assert_eq!(valid_count(&pool, 247).await, 0);
 
     // 247/248 keep their trial slots.
     assert_eq!(
@@ -358,7 +342,7 @@ async fn restoration_happens_once_per_task() {
     // A task retired again after its restoration is not put back a second time.
     retire_task(&pool, 15, "non_discriminating").await.unwrap();
     assert_eq!(restore_wrongly_retired_tasks(&pool).await.unwrap(), 0);
-    assert!(!live_tasks(&pool, "review").await.unwrap().contains(&15));
+    assert!(!live_ids(&pool, "review").await.contains(&15));
 }
 
 /// The current predicate (v3: audit plus pair identity), with the version literal from the constant.
@@ -394,7 +378,7 @@ async fn the_historic_sql_keeps_the_v2_predicate() {
         restore.contains(&v2_predicate("r.")),
         "0361 lost the predicate"
     );
-    assert!(restore.contains(&format!(") >= {NON_DISCRIMINATING_MIN_RESULTS}")));
+    assert!(restore.contains(") >= 4"));
     let migration = include_str!("../../../../migrations/0360_exam_result_validity.sql");
     assert!(
         migration.contains(&v2_predicate("")),
@@ -590,7 +574,6 @@ async fn a_row_from_an_old_binary_never_counts_as_valid() {
         }
     }
     assert_eq!(valid_count(&pool, 1).await, 0);
-    assert!(round_gains(&pool, 1).await.unwrap().is_empty());
     // It does not hold the unique key either: a v2 row of the same key goes in.
     insert_v2(
         &pool,
@@ -631,76 +614,43 @@ async fn only_one_valid_row_per_round_task_and_condition() {
 }
 
 #[tokio::test]
-async fn an_invalid_round_does_not_count_for_the_round_number_or_the_done_check() {
-    let pool = review_pool(6).await;
+async fn invalid_rows_do_not_count_for_the_pair_number() {
+    let pool = review_pool(0).await;
     seed_knowledge(&pool, 1, "review").await;
-    let exec = FakeExec::panicking();
-    // A complete round 1 of invalid rows: the logical round is still 1.
-    for task in 1..=5 {
+    let tasks = super::kit::seed_probe_set(&pool, "review", 1, 5, "research").await;
+    // Invalid rows at pair 1: the first real pair is still pair 1.
+    for task in &tasks {
         for condition in ["with", "without"] {
-            seed_result(&pool, 1, task, 1, condition, 1.0, None).await;
+            seed_result(&pool, 1, *task, 1, condition, 1.0, None).await;
         }
     }
-    let runner = ScriptedRunner::recording();
-    let out = run_round(&pool, &runner, &exec, "review", 1).await.unwrap();
-    assert!(
-        matches!(out, RoundOutcome::Finished { round: 1 }),
-        "{out:?}"
-    );
-    assert_eq!(valid_count(&pool, 1).await, 2 * EXAM_K as i64);
-    // Now round 1 is complete in valid rows: the next one is round 2.
-    let out = run_round(&pool, &runner, &exec, "review", 1).await.unwrap();
-    assert!(
-        matches!(out, RoundOutcome::Finished { round: 2 }),
-        "{out:?}"
-    );
+    let runner = super::kit::KitRunner::new(|_: &super::kit::Call| super::kit::Reply::Right);
+    let exec = FakeExec::panicking();
+    for pair in 1..=2_i64 {
+        let out = run_pairs(&pool, &runner, &exec, "review", 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(out, PairBatchOutcome::Ran { pairs: 1 });
+        assert_eq!(valid_count(&pool, 1).await, 2 * pair);
+        let last: i64 = sqlx::query_scalar(concat!(
+            "SELECT MAX(round) FROM area_exam_results WHERE ",
+            valid_result_sql!()
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(last, pair);
+    }
 }
 
 #[tokio::test]
-async fn a_resumed_round_ignores_invalid_rows() {
-    let pool = review_pool(5).await;
-    seed_knowledge(&pool, 1, "review").await;
-    // Valid rows for tasks 1 and 2 only; an invalid "with" row for task 3 must not count as done.
-    for task in 1..=2 {
-        for condition in ["with", "without"] {
-            seed_result(
-                &pool,
-                1,
-                task,
-                1,
-                condition,
-                1.0,
-                Some(EXAM_PROTOCOL_VERSION),
-            )
-            .await;
-        }
-    }
-    seed_result(&pool, 1, 3, 1, "with", 1.0, None).await;
-    let runner = ScriptedRunner::recording();
-    let exec = FakeExec::panicking();
-    let out = run_round(&pool, &runner, &exec, "review", 1).await.unwrap();
-    assert!(
-        matches!(out, RoundOutcome::Finished { round: 1 }),
-        "{out:?}"
-    );
-    assert_eq!(
-        runner.calls(),
-        6,
-        "only tasks 3, 4 and 5 ran, both conditions"
-    );
-    assert_eq!(valid_count(&pool, 1).await, 2 * EXAM_K as i64);
-}
-
-#[tokio::test]
-async fn round_gains_and_the_area_gain_ignore_invalid_rows() {
+async fn the_area_view_ignores_invalid_rows() {
     let pool = review_pool(5).await;
     seed_knowledge(&pool, 1, "review").await;
     for task in 1..=5 {
         seed_result(&pool, 1, task, 1, "with", 1.0, None).await;
         seed_result(&pool, 1, task, 1, "without", 0.0, None).await;
     }
-    assert!(round_gains(&pool, 1).await.unwrap().is_empty());
-    assert!(gain_of(&pool, 1).await.unwrap().is_none());
     let detail = crate::area::views::detail(&pool, "review")
         .await
         .unwrap()
@@ -708,111 +658,6 @@ async fn round_gains_and_the_area_gain_ignore_invalid_rows() {
     let exam = detail.rows[0].exam.as_ref().unwrap();
     assert_eq!(exam.rounds, 0);
     assert_eq!(exam.gain, None);
-
-    for task in 1..=5 {
-        seed_result(&pool, 1, task, 1, "with", 1.0, Some(EXAM_PROTOCOL_VERSION)).await;
-        seed_result(
-            &pool,
-            1,
-            task,
-            1,
-            "without",
-            0.0,
-            Some(EXAM_PROTOCOL_VERSION),
-        )
-        .await;
-    }
-    assert_eq!(round_gains(&pool, 1).await.unwrap().len(), 1);
-    let detail = crate::area::views::detail(&pool, "review")
-        .await
-        .unwrap()
-        .unwrap();
-    let exam = detail.rows[0].exam.as_ref().unwrap();
-    assert_eq!(exam.rounds, 1);
-    assert!(exam.gain.is_some());
-}
-
-#[tokio::test]
-async fn invalid_flat_rounds_do_not_exhaust_the_uninformative_budget() {
-    let pool = review_pool(5).await;
-    seed_knowledge(&pool, 1, "review").await;
-    seed_knowledge(&pool, 2, "review").await;
-    for round in 1..=EXAM_MAX_UNINFORMATIVE {
-        for task in 1..=5 {
-            for condition in ["with", "without"] {
-                // Knowledge 1: invalid flat rounds. Knowledge 2: the same, valid.
-                seed_result(&pool, 1, task, round, condition, 0.5, None).await;
-                seed_result(
-                    &pool,
-                    2,
-                    task,
-                    round,
-                    condition,
-                    0.5,
-                    Some(EXAM_PROTOCOL_VERSION),
-                )
-                .await;
-            }
-        }
-    }
-    assert!(has_something_to_examine(&pool, "review", 1).await.unwrap());
-    assert!(!has_something_to_examine(&pool, "review", 2).await.unwrap());
-}
-
-#[tokio::test]
-async fn invalid_results_never_retire_a_task() {
-    let pool = review_pool(5).await;
-    seed_knowledge(&pool, 1, "review").await;
-    for round in 1..=NON_DISCRIMINATING_MIN_RESULTS {
-        seed_result(&pool, 1, 1, round, "with", 1.0, None).await;
-    }
-    assert_eq!(retire_flat_tasks(&pool, "review").await.unwrap(), 0);
-    assert_eq!(live_tasks(&pool, "review").await.unwrap().len(), 5);
-    for round in 1..=NON_DISCRIMINATING_MIN_RESULTS {
-        seed_result(&pool, 1, 1, round, "with", 1.0, Some(EXAM_PROTOCOL_VERSION)).await;
-    }
-    assert_eq!(retire_flat_tasks(&pool, "review").await.unwrap(), 1);
-    assert_eq!(live_tasks(&pool, "review").await.unwrap(), vec![2, 3, 4, 5]);
-}
-
-#[tokio::test]
-async fn a_suspended_exam_records_rounds_but_neither_decides_nor_retires() {
-    let (pool, k) = setup_area_with_tasks(5).await;
-    let runner = ScriptedRunner::correct_only_with_principle_of(&[]);
-    let exec = FakeExec::panicking();
-    let start = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
-    let mut rounds = 0;
-    for i in 0..2 {
-        let now = start + chrono::Duration::hours(25 * i);
-        let report = run_due_with_promotion(
-            &pool,
-            &runner,
-            &exec,
-            now,
-            &|_| true,
-            ExamPromotion::Suspended,
-        )
-        .await
-        .unwrap();
-        rounds += report.rounds_run;
-        assert_eq!(
-            (report.promoted, report.expired, report.tasks_retired),
-            (0, 0, 0)
-        );
-    }
-    assert!(rounds >= 1, "the exam keeps running while suspended");
-    assert_eq!(round_gains(&pool, k).await.unwrap().len(), rounds);
-    assert_eq!(row_state(&pool, k).await, ("active".to_string(), 1));
-    assert_eq!(live_tasks(&pool, "research").await.unwrap().len(), 5);
-
-    // The same state with the effects live retires the flat tasks.
-    let now = start + chrono::Duration::hours(25 * 2);
-    let report =
-        run_due_with_promotion(&pool, &runner, &exec, now, &|_| true, ExamPromotion::Active)
-            .await
-            .unwrap();
-    assert!(report.tasks_retired > 0, "{report:?}");
-    assert!(live_tasks(&pool, "research").await.unwrap().len() < 5);
 }
 
 /// A runner whose answers carry no launch audit, as a runner that launches no real run would.
@@ -835,14 +680,15 @@ impl ExamRunner for UnauditedRunner {
 }
 
 #[tokio::test]
-async fn a_round_whose_answers_have_no_audit_fails_closed() {
-    let pool = review_pool(6).await;
+async fn a_pair_whose_answers_have_no_audit_fails_closed() {
+    let pool = review_pool(0).await;
     seed_knowledge(&pool, 1, "review").await;
     let exec = FakeExec::panicking();
-    let out = run_round(&pool, &UnauditedRunner, &exec, "review", 1)
+    super::kit::seed_probe_set(&pool, "review", 1, 5, "research").await;
+    let out = run_pairs(&pool, &UnauditedRunner, &exec, "review", 1, 1)
         .await
         .unwrap();
-    assert!(matches!(out, RoundOutcome::Infra(_)), "{out:?}");
+    assert!(matches!(out, PairBatchOutcome::Infra(_)), "{out:?}");
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM area_exam_results")
         .fetch_one(&pool)
         .await

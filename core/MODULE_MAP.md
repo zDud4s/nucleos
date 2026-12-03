@@ -91,6 +91,7 @@ the contract, not a snapshot.
 | `area/exam/tests/kit.rs` | Fixtures of the v3 exam: a scripted runner with checkable replies, and seeders for probe tasks, candidates, v3 pairs and A/A pairs. |
 | `area/exam/tests/launch.rs` | The real `RunExamRunner` against a fake CLI: what the two conditions hand the runner (the principle reaches the prompt, and only it differs). |
 | `area/exam/tests/launch_config.rs` | The two conditions of a pair run on one recorded engine/model/effort/tool configuration, with no machine knowledge, and the result rows carry that audit. |
+| `area/exam/tests/pairs.rs` | The pair loop over probe tasks: graded rows, reuse cap, exhaustion, infra failures and the SPRT verdict. |
 | `area/exam/tests/protocol_v3.rs` | Exam protocol v3 schema (migrations 0378, 0379): the pair identity a valid result row must carry, the probe-task tables, and v2 rows staying readable without counting. |
 | `area/exam/tests/recurrence.rs` | Demotion of an area row by real use: the target failure recurring in runs that showed it. |
 | `area/exam/tests/rounds.rs` | One exam round: subject choice, which tasks, what each condition carries. |
