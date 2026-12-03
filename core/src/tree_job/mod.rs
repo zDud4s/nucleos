@@ -9,7 +9,7 @@ pub mod auto_resolve;
 mod autofmt;
 #[cfg(test)]
 mod autofmt_driver_tests;
-mod autonomy_rules;
+pub(crate) mod autonomy_rules;
 pub mod boot_counter;
 pub mod branch_start;
 pub mod budget;
@@ -63,7 +63,7 @@ mod relaunch;
 pub mod report;
 mod rescue;
 mod retry;
-pub(crate) use retry::infrastructure_failure;
+pub(crate) use retry::is_infra_findings;
 pub mod root;
 mod root_disk;
 mod root_orphan;
