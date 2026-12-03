@@ -656,6 +656,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/channels/{channel}/topics",
+        purpose: "Get topics.",
+        body: Body::None,
+        handler: "get_topics",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/channels/{channel}/topics/{category}/recreate",
+        purpose: "Post recreate.",
+        body: Body::None,
+        handler: "post_recreate",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/concurrency",
         purpose: "The fleet canvas's authority: how much fits, and who is inside it.",
         body: Body::None,

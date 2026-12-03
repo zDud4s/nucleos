@@ -55,7 +55,7 @@ async fn seed_result(
     version: Option<i64>,
 ) {
     let hash = (condition == "with").then_some("hash");
-    // Older rows are also seeded before migration 0378, where the pair columns do not exist.
+    // Older rows are also seeded before migration 0381, where the pair columns do not exist.
     let query = if version >= Some(EXAM_PROTOCOL_VERSION) {
         sqlx::query(
             "INSERT INTO area_exam_results
@@ -173,10 +173,10 @@ async fn seed_scenario(pool: &sqlx::SqlitePool) {
         }
     }
     // Task 21 also has one valid result: it must stay retired.
-    // A valid row needs the pair columns (0378) and a round reads the task checks (0379); only
+    // A valid row needs the pair columns (0381) and a round reads the task checks (0382); only
     // those two are applied, so 0361 does not run early.
-    crate::testdb::apply_migration(pool, 378).await;
-    crate::testdb::apply_migration(pool, 379).await;
+    crate::testdb::apply_migration(pool, 381).await;
+    crate::testdb::apply_migration(pool, 382).await;
     seed_result(pool, 900, 21, 1, "with", 1.0, Some(EXAM_PROTOCOL_VERSION)).await;
 }
 
