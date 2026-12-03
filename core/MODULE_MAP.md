@@ -67,7 +67,6 @@ the contract, not a snapshot.
 | `area/admission/tests.rs` | The admission filter's tests. |
 | `area/agent_run.rs` | The seam between the area pipeline and the agents it asks for text: everything that runs an agent goes through `AgentText`, so the pipeline is testable without an `AppState`. |
 | `area/block.rs` | The area principles block of a specialist's prompt: the area's permanent principles ordered by exam gain, a few trial ones, and a titles-only index of the rest. |
-| `area/settings.rs` | The `area` settings document `AreaConfig { study, exam }`, both off by default: study gates the study loop and trial lines in prompts, the effective exam is `study && exam`; `finish` refuses exam on with study off. |
 | `area/classify.rs` | Puts user-made agents into an area by a keyword match on their speciality. No LLM, no network: what the table does not recognise stays unset. |
 | `area/exam.rs` | The exam task bank: key validation and the exam constants. Parent of `exam/`. |
 | `area/exam/aa.rs` | The A/A check: pairs without any principle run into their own table, the verdict per engine and model, and the log of verdict changes. |
@@ -111,6 +110,7 @@ the contract, not a snapshot.
 | `area/exam/tests/verdict_v3.rs` | The pair verdict: graded outcomes, the SPRT decision, the per-kind tally, the tie-rate notice and the persisted verdict record. |
 | `area/exam/tests/verdicts.rs` | The verdict over rounds, `run_due`, and the retirement of tasks that do not discriminate. |
 | `area/exam/verdict.rs` | The verdict of the exam: gain per finished round, the promote / expire / continue decision, the retirement of tasks that stopped discriminating, and the v3 pair verdict with its tally, tie-rate notice and persisted record. |
+| `area/settings.rs` | The `area` settings document `AreaConfig { study, exam }`, both off by default: study gates the study loop and trial lines in prompts, the effective exam is `study && exam`; `finish` refuses exam on with study off. |
 | `area/study.rs` | The study queue: which areas wait for a research pass, and the in-flight guard that keeps one area from being studied twice at once. Each is one SQLite transaction. |
 | `area/study/ingest.rs` | Writes a parsed study into the library: judged principles as area trial rows in one transaction, exam tasks before it, rejections after it. |
 | `area/study/parse.rs` | **Pure.** Reads the researcher's reply into principles and exam tasks. |
