@@ -435,14 +435,15 @@ async fn seed_area_row(
 async fn exam(pool: &SqlitePool, knowledge_id: i64, with: f64, without: f64) {
     for (condition, score) in [("with", with), ("without", without)] {
         sqlx::query(
-            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash)
-             VALUES (?, 1, 1, ?, ?, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?)",
+            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash, pair_seq, pair_order, arm_pos, seed, context_hash)
+             VALUES (?, 1, 1, ?, ?, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?, 1, 'with_first', ?, 0, 'ctx')",
         )
         .bind(knowledge_id)
         .bind(condition)
         .bind(score)
         .bind(exam::EXAM_PROTOCOL_VERSION)
         .bind(if condition == "with" { Some("hash") } else { None::<&str> })
+        .bind(if condition == "with" { 1_i64 } else { 2 })
         .execute(pool)
         .await
         .unwrap();
@@ -772,8 +773,8 @@ async fn exam_gain_is_mean_with_minus_mean_without_of_the_newest_round() {
         (2, 2, "without", 0.2),
     ] {
         sqlx::query(
-            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash)
-             VALUES (?, ?, ?, ?, ?, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?)",
+            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash, pair_seq, pair_order, arm_pos, seed, context_hash)
+             VALUES (?, ?, ?, ?, ?, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?, ?, 'with_first', ?, 0, 'ctx')",
         )
         .bind(id)
         .bind(task)
@@ -782,6 +783,8 @@ async fn exam_gain_is_mean_with_minus_mean_without_of_the_newest_round() {
         .bind(score)
         .bind(exam::EXAM_PROTOCOL_VERSION)
         .bind(if condition == "with" { Some("hash") } else { None::<&str> })
+        .bind((round - 1) * 5 + task)
+        .bind(if condition == "with" { 1_i64 } else { 2 })
         .execute(&pool)
         .await
         .unwrap();
