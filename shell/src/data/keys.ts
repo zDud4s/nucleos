@@ -730,6 +730,7 @@ export const keys = {
     all: ["channels"] as const,
     identities: (channel: string) => ["channels", channel, "identities"] as const,
     pairing: (channel: string) => ["channels", channel, "pairing"] as const,
+    topics: (channel: string) => ["channels", channel, "topics"] as const,
   },
 
   /** The owner decisions inbox -- `GET /decisions?status=open`. */
