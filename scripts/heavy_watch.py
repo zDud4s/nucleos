@@ -1356,6 +1356,7 @@ def main() -> int:
                          else broker_view.item_ids(model))
                 open_tree = next((t for t in snap.get("overview") or []
                                   if t.get("id") == ui.get("sel")), None) if ui.get("screen") == "detail" else None
+                open_tree = tree_view.with_full_questions(open_tree, snap)
                 screen, ui, quit_ = apply_keys(pending, screen, ui, order, tree=open_tree,
                                                run=lambda act: do_action(client, poller, act))
                 pending = []
