@@ -67,6 +67,7 @@ the contract, not a snapshot.
 | `area/admission/tests.rs` | The admission filter's tests. |
 | `area/agent_run.rs` | The seam between the area pipeline and the agents it asks for text: everything that runs an agent goes through `AgentText`, so the pipeline is testable without an `AppState`. |
 | `area/block.rs` | The area principles block of a specialist's prompt: the area's permanent principles ordered by exam gain, a few trial ones, and a titles-only index of the rest. |
+| `area/settings.rs` | The `area` settings document `AreaConfig { study, exam }`, both off by default: study gates the study loop and trial lines in prompts, the effective exam is `study && exam`; `finish` refuses exam on with study off. |
 | `area/classify.rs` | Puts user-made agents into an area by a keyword match on their speciality. No LLM, no network: what the table does not recognise stays unset. |
 | `area/exam.rs` | The exam task bank: key validation and the exam constants. Parent of `exam/`. |
 | `area/exam/aa.rs` | The A/A check: pairs without any principle run into their own table, the verdict per engine and model, and the log of verdict changes. |
@@ -103,6 +104,7 @@ the contract, not a snapshot.
 | `area/exam/tests/sprt_sim.rs` | Seeded Monte Carlo check of the SPRT rule's alpha and power with ties, the pair cap and task reuse. |
 | `area/exam/tests/stats.rs` | Known values and edges of the exact tests, and the thresholds of the A/A and infrastructure predicates. |
 | `area/exam/tests/suspension.rs` | The exam-promotion switch: suspended keeps status, results and trial slots (no promotion, no expiry by age), active promotes, and the revalidation backfill. |
+| `area/exam/tests/switches.rs` | The owner's `area` switches over the exam: with the effective exam setting off (either switch off) `run_due` makes no model call and writes nothing. |
 | `area/exam/tests/taskgen.rs` | The per-principle task generator: candidate validation, one generator run per principle text and superseded sets. |
 | `area/exam/tests/tasks.rs` | The task bank: key validation, scoring and the coding harness. |
 | `area/exam/tests/validity.rs` | Exam result validity: old rows kept but ignored by every reader, causal task restoration, the migration flow, and the suspended automatic effects. |
