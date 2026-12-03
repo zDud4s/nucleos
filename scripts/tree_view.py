@@ -201,9 +201,11 @@ def parse_ts(ts) -> float | None:
 
 
 def is_active(tree: dict) -> bool:
-    """An open tree with a branch that is not at rest (queued, building, fixing, ...)."""
+    """An open tree with a branch that is really working (building, fixing, ...). A merely `queued`
+    branch is not: behind a parked base the daemon refuses its start, so nothing runs."""
     return tree.get("state") != "finished" and any(
-        b.get("state") not in TERMINAL_BRANCH for b in tree.get("branches") or [])
+        b.get("state") not in TERMINAL_BRANCH and b.get("state") != "queued"
+        for b in tree.get("branches") or [])
 
 
 def last_activity(tree: dict) -> float | None:

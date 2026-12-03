@@ -547,6 +547,19 @@ class WaitingTreeTests(unittest.TestCase):
                                     self.parked("p1")]))
         self.assertRegex(out, r"TREES 3 +· +1 running +· +1 waiting on you +· +1 finished")
 
+    def test_queued_branches_behind_a_parked_base_do_not_make_a_tree_running(self):
+        stuck = tree("stuck", branches=("parked", "queued", "queued", "merged"))
+        stuck["waiting"] = [waitq("keep or drop?")]
+        stuck["waiting_on_owner"] = True
+        busy = tree("busy", branches=("building", "queued"))
+        self.assertFalse(T.is_active(stuck))
+        self.assertTrue(T.is_active(busy))
+        _, running, queue = T.list_groups(snap([stuck, busy]), [], NOW)
+        self.assertEqual([t["id"] for t in running], ["busy"])
+        self.assertEqual([t["id"] for t in queue], ["stuck"])
+        out = "\n".join(self.lines([stuck, busy]))
+        self.assertRegex(out, r"TREES 2 +· +1 running +· +1 waiting on you")
+
     def test_totals_cover_every_tree_even_those_cut_by_rows(self):
         trees = [self.parked(f"p{i}") for i in range(20)] + [tree("run")]
         out = self.lines(trees, rows=12)
