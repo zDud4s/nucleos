@@ -1,13 +1,17 @@
 //! Removing the lock files a killed git left in a daemon-owned worktree's admin directory, in the
-//! common directory's loose refs, and on the common `packed-refs` and `config` (those two by name:
-//! the rest of the common directory, the main checkout's `index.lock` included, is not swept).
+//! common directory's loose refs, and on the common `packed-refs` and `config` (`packed-refs.lock`,
+//! `config.lock` and `packed-refs.new`, by name: the rest of the common directory, the main
+//! checkout's `index.lock` included, is not swept).
+//!
+//! A leftover `packed-refs.new` makes every later `pack-refs` fail with "File exists". Git writes it
+//! only while holding `packed-refs.lock`, so it is kept for as long as that lock survives the sweep.
 //!
 //! A stale `HEAD.lock` made every merge into the integration worktree fail with "is a worktree but is
 //! not usable" for hours (114 consecutive failures, 2026-11-19): `reset --hard` cannot move HEAD past
 //! it, and nothing ever removed it. `transport::remove_stale_index_lock` covers only the lock of a git
 //! the daemon itself just killed; this covers the ones a previous daemon, a crash or an indexer left.
 //!
-//! While a git of ours is in flight the admin directory is left alone and only common-directory locks
+//! While a git of ours is in flight the admin directory is left alone and only common-directory files
 //! older than `ABANDONED_LOCK_AGE` go: a busy repository must not keep a dead git's `packed-refs.lock`
 //! for ever. A removal that fails is logged.
 
@@ -95,9 +99,10 @@ pub(super) fn sweep_locks(dir: &Path, min_age: Duration, recurse: bool) -> Vec<P
 }
 
 /// Sweeps the stale locks of `worktree`: its admin directory (`HEAD.lock`, `index.lock`), the
-/// common directory's loose refs, and the common `packed-refs.lock` and `config.lock`. While a git
-/// of ours runs against the worktree or the project, a live sibling's lock is not stale: the admin
-/// directory is skipped and a common lock must be older than `ABANDONED_LOCK_AGE`.
+/// common directory's loose refs, and the common `packed-refs.lock`, `config.lock` and
+/// `packed-refs.new` (the last only once no `packed-refs.lock` is left). While a git of ours runs
+/// against the worktree or the project, a live sibling's lock is not stale: the admin directory is
+/// skipped and a common file must be older than `ABANDONED_LOCK_AGE`.
 pub(super) async fn clear_stale_worktree_locks(project_root: &Path, worktree: &Path) {
     use super::transport::in_flight;
     let busy = in_flight::any(worktree) || in_flight::any(project_root);
@@ -119,6 +124,13 @@ pub(super) async fn clear_stale_worktree_locks(project_root: &Path, worktree: &P
                     .map(|name| common.join(name))
                     .filter(|path| remove_if_stale(path, common_age)),
             );
+            // After the locks: a `packed-refs.lock` still there may have a writer behind it.
+            let packed_new = common.join("packed-refs.new");
+            if matches!(common.join("packed-refs.lock").try_exists(), Ok(false))
+                && remove_if_stale(&packed_new, common_age)
+            {
+                removed.push(packed_new);
+            }
         }
         removed
     })
@@ -218,6 +230,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_leftover_packed_refs_new_goes_only_when_old_and_unlocked() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let common = root.path().join("repo");
+        let admin = common.join("worktrees").join("integration-x");
+        std::fs::create_dir_all(&admin).expect("admin");
+        std::fs::write(admin.join("commondir"), "../..\n").expect("commondir");
+        let worktree = root.path().join("wt");
+        std::fs::create_dir_all(&worktree).expect("wt");
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .expect("gitfile");
+        let packed_new = common.join("packed-refs.new");
+        let packed_lock = common.join("packed-refs.lock");
+        let old = Duration::from_secs(900);
+        let fresh = Duration::from_secs(5);
+
+        lock_aged(&packed_new, old);
+        clear_stale_worktree_locks(root.path(), &worktree).await;
+        assert!(!packed_new.exists(), "old and unlocked");
+
+        lock_aged(&packed_new, fresh);
+        clear_stale_worktree_locks(root.path(), &worktree).await;
+        assert!(packed_new.exists(), "fresh file kept");
+
+        lock_aged(&packed_new, old);
+        lock_aged(&packed_lock, fresh);
+        clear_stale_worktree_locks(root.path(), &worktree).await;
+        assert!(packed_lock.exists(), "fresh lock kept");
+        assert!(packed_new.exists(), "its holder may be writing it");
+
+        lock_aged(&packed_lock, old);
+        clear_stale_worktree_locks(root.path(), &worktree).await;
+        assert!(!packed_lock.exists(), "stale lock removed");
+        assert!(!packed_new.exists(), "removed in the same sweep");
+    }
+
+    #[tokio::test]
     async fn a_git_in_flight_spares_all_but_abandoned_common_locks() {
         use crate::execution::git_exec::transport::in_flight;
 
@@ -240,6 +291,8 @@ mod tests {
             heads.join("ticket-1.lock"),
             common.join("packed-refs.lock"),
             common.join("config.lock"),
+            // Last, so it is re-aged with the lock that guards it.
+            common.join("packed-refs.new"),
         ];
 
         for busy_path in [root.path(), worktree.as_path()] {
@@ -264,6 +317,11 @@ mod tests {
             for lock in &common_locks {
                 assert!(!lock.exists(), "abandoned: {}", lock.display());
             }
+            // With no lock beside it, only its age spares a `packed-refs.new`.
+            let packed_new = common.join("packed-refs.new");
+            lock_aged(&packed_new, Duration::from_secs(900));
+            clear_stale_worktree_locks(root.path(), &worktree).await;
+            assert!(packed_new.exists(), "may still be written");
             assert!(admin.join("HEAD.lock").exists(), "admin dir kept");
             assert!(common.join("index.lock").exists(), "not swept");
         }
