@@ -1,5 +1,5 @@
 //! The real `RunExamRunner` against a fake CLI: what the exam's two conditions actually hand the
-//! runner. `ScriptedRunner` bypasses prompt construction, so only this path can see the prompt.
+//! runner. A scripted runner bypasses prompt construction, so only this path can see the prompt.
 
 use std::sync::Arc;
 

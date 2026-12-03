@@ -74,9 +74,12 @@ async fn add_task_stores_a_valid_key_and_live_tasks_hides_retired() {
         source_ref: None,
     };
     let id = add_task(&pool, "research", &t).await.unwrap().unwrap();
-    assert_eq!(live_tasks(&pool, "research").await.unwrap(), vec![id]);
+    let live = "SELECT id FROM area_exam_tasks WHERE area = 'research' AND retired_at IS NULL";
+    let ids: Vec<i64> = sqlx::query_scalar(live).fetch_all(&pool).await.unwrap();
+    assert_eq!(ids, vec![id]);
     retire_task(&pool, id, "broken_key").await.unwrap();
-    assert!(live_tasks(&pool, "research").await.unwrap().is_empty());
+    let ids: Vec<i64> = sqlx::query_scalar(live).fetch_all(&pool).await.unwrap();
+    assert!(ids.is_empty());
 }
 
 #[test]

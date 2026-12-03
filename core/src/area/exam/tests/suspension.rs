@@ -1,19 +1,35 @@
 //! The promotion switch: a suspended exam keeps its evidence but never changes a row's status.
 
-use super::verdicts::setup_n_trial_rows_with_tasks;
+use super::kit::{Call, KitRunner, Reply, seed_aa_pass, seed_probe_set};
 use super::*;
 
-/// Two winning rounds for `row`, one round per call, through the explicit switch.
-async fn run_two_winning_rounds(
-    pool: &sqlx::SqlitePool,
-    row: i64,
-    promotion: ExamPromotion,
-) -> ExamReport {
-    let runner = ScriptedRunner::correct_only_with_principle_of(&[row]);
+/// One research row with a ready probe set and a passed A/A check.
+async fn setup_winnable_row() -> (sqlx::SqlitePool, i64) {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_agent(&pool, "subject", Some("research"), "package").await;
+    let id = trial_row(&pool, "research", "Cite the source").await;
+    seed_probe_set(&pool, "research", id, 20, "research").await;
+    seed_aa_pass(&pool, "research").await;
+    (pool, id)
+}
+
+fn runner(principle_wins: bool) -> KitRunner {
+    KitRunner::new(move |c: &Call| {
+        if principle_wins && c.principle.is_none() {
+            Reply::Wrong
+        } else {
+            Reply::Right
+        }
+    })
+}
+
+/// Enough ticks for a winning row to reach its SPRT verdict, through the explicit switch.
+async fn run_to_a_win(pool: &sqlx::SqlitePool, promotion: ExamPromotion) -> ExamReport {
+    let runner = runner(true);
     let now = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap();
-    let mut last = ExamReport::default();
-    for _ in 0..2 {
-        last = run_due_with_promotion(
+    let mut total = ExamReport::default();
+    for _ in 0..4 {
+        let report = run_due_with_promotion(
             pool,
             &runner,
             &FakeExec::panicking(),
@@ -23,8 +39,10 @@ async fn run_two_winning_rounds(
         )
         .await
         .unwrap();
+        total.promoted += report.promoted;
+        total.expired += report.expired;
     }
-    last
+    total
 }
 
 async fn result_count(pool: &sqlx::SqlitePool, id: i64) -> i64 {
@@ -55,26 +73,20 @@ fn the_exam_is_suspended_by_default() {
 
 #[tokio::test]
 async fn suspended_keeps_a_winning_row_on_trial_and_keeps_its_results() {
-    let (pool, rows) = setup_n_trial_rows_with_tasks(1, 10).await;
-    let id = rows[0];
-    let report = run_two_winning_rounds(&pool, id, ExamPromotion::Suspended).await;
+    let (pool, id) = setup_winnable_row().await;
+    let report = run_to_a_win(&pool, ExamPromotion::Suspended).await;
     assert_eq!(report.promoted, 0);
     assert_eq!(report.expired, 0);
     assert_eq!(row_state(&pool, id).await, ("active".to_string(), 1));
-    assert_eq!(result_count(&pool, id).await, 2 * 2 * EXAM_K as i64);
+    // Seven winning pairs decide it, and the evidence is kept.
+    assert_eq!(result_count(&pool, id).await, 14);
     assert_eq!(exam_events(&pool, id).await, 0);
-    // The verdict is still computable from the kept evidence.
-    assert_eq!(
-        decide(&round_gains(&pool, id).await.unwrap()),
-        Decision::Promote
-    );
 }
 
 #[tokio::test]
 async fn suspended_does_not_expire_a_row_that_never_gains() {
-    let (pool, rows) = setup_n_trial_rows_with_tasks(1, 10).await;
-    let id = rows[0];
-    let runner = ScriptedRunner::correct_only_with_principle_of(&[]);
+    let (pool, id) = setup_winnable_row().await;
+    let runner = runner(false);
     for _ in 0..4 {
         run_due_with_promotion(
             &pool,
@@ -92,9 +104,8 @@ async fn suspended_does_not_expire_a_row_that_never_gains() {
 
 #[tokio::test]
 async fn active_promotes_a_winning_row_as_before() {
-    let (pool, rows) = setup_n_trial_rows_with_tasks(1, 10).await;
-    let id = rows[0];
-    let report = run_two_winning_rounds(&pool, id, ExamPromotion::Active).await;
+    let (pool, id) = setup_winnable_row().await;
+    let report = run_to_a_win(&pool, ExamPromotion::Active).await;
     assert_eq!(report.promoted, 1);
     assert_eq!(row_state(&pool, id).await, ("active".to_string(), 0));
     assert_eq!(exam_events(&pool, id).await, 1);
@@ -159,7 +170,7 @@ async fn backfill_marks_an_exam_promoted_row_and_not_an_owner_confirmed_one() {
 #[tokio::test]
 async fn suspended_keeps_an_overdue_in_flight_trial_row_but_active_expires_it() {
     // A row the exam is examining, older than every time limit: while suspended it keeps its slot.
-    let (pool, id) = setup_area_with_tasks(10).await;
+    let (pool, id) = setup_winnable_row().await;
     sqlx::query("UPDATE knowledge SET trial_started_at = '2025-01-01T00:00:00+00:00' WHERE id = ?")
         .bind(id)
         .execute(&pool)

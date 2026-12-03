@@ -35,18 +35,8 @@ pub struct NewTask {
     pub source_ref: Option<String>,
 }
 
-/// Tasks sampled per exam condition and round.
+/// Pairs per tick.
 pub const EXAM_K: usize = 5;
-/// Gain a principle must beat to be promoted.
-pub const EXAM_MARGIN: f64 = 0.2;
-/// Finished rounds needed before a verdict.
-pub const EXAM_ROUNDS: i64 = 2;
-/// Hard cap on rounds before a trial row is given up on.
-pub const EXAM_MAX_ROUNDS: i64 = 4;
-/// Uninformative rounds tolerated before expiry.
-pub const EXAM_MAX_UNINFORMATIVE: i64 = 3;
-/// A task with at least this many results that never discriminates is retired.
-pub const NON_DISCRIMINATING_MIN_RESULTS: i64 = 4;
 /// Days a waiting trial row may wait for the exam.
 pub const EXAM_WAIT_MAX_DAYS: i64 = 180;
 /// Real-use recurrences that demote a promoted principle.
@@ -149,10 +139,10 @@ pub const EXAM_PROMOTION_ENV: &str = "NUCLEOS_EXAM_EFFECTS";
 /// Whether exam verdicts and the side effects hanging off them may act.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExamPromotion {
-    /// Rounds still run and record, and the verdict is only logged: no promotion, no expiry of a
-    /// trial row by exam verdict or by age, no `retire_flat_tasks`.
+    /// Pairs still run and record, and the verdict is only logged and persisted: no promotion, no
+    /// expiry of a trial row by exam verdict or by age, no task retirement.
     Suspended,
-    /// Verdicts promote or expire the trial row, and flat tasks are retired.
+    /// Verdicts promote or expire the trial row, and tasks are retired by calibration.
     Active,
 }
 
@@ -240,16 +230,6 @@ pub async fn retire_task(pool: &SqlitePool, task_id: i64, reason: &str) -> sqlx:
     Ok(())
 }
 
-/// The ids of the area's tasks that are not retired.
-pub async fn live_tasks(pool: &SqlitePool, area: &str) -> sqlx::Result<Vec<i64>> {
-    sqlx::query_scalar(
-        "SELECT id FROM area_exam_tasks WHERE area = ? AND retired_at IS NULL ORDER BY id",
-    )
-    .bind(area)
-    .fetch_all(pool)
-    .await
-}
-
 /// Adds a task to the area's bank; `Ok(None)` (logged) when its key is not mechanical.
 pub async fn add_task(pool: &SqlitePool, area: &str, t: &NewTask) -> sqlx::Result<Option<i64>> {
     if !key_is_mechanical(t.kind, &t.answer_key) {
@@ -308,21 +288,29 @@ pub use calibration::*;
 mod gate;
 pub use gate::*;
 
-/// What one `run_due` pass did.
+/// What one call of the exam did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ExamReport {
-    pub rounds_run: usize,
+    pub pairs_run: usize,
+    pub aa_pairs: usize,
+    pub tasks_generated: usize,
+    pub filtered_out: usize,
+    pub calibration_runs: usize,
+    pub tasks_admitted: usize,
+    pub tasks_retired: usize,
+    pub no_discriminating: usize,
     pub promoted: usize,
     pub expired: usize,
-    pub tasks_retired: usize,
+    pub inconclusive: usize,
+    pub notices: Vec<String>,
 }
 
-/// One process-wide pass at a time: a second caller waits, then finds the round already done.
+/// One process-wide pass at a time: a second caller waits, then finds the work already done.
 static EXAM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The least time between two exam attempts on one row. The study loop ticks every few minutes; an
 /// attempt that ends in an infrastructure failure writes no rows and would otherwise re-run the
-/// missing agent runs on every tick, and a finished round would be followed by the next at once.
+/// agent runs on every tick, and a finished batch would be followed by the next at once.
 pub const EXAM_RETRY_MIN_HOURS: i64 = 24;
 
 /// When each row was last attempted; a row may be attempted again only after the minimum gap.
@@ -352,7 +340,7 @@ impl AttemptClock {
 static ATTEMPTS: std::sync::LazyLock<AttemptClock> =
     std::sync::LazyLock::new(AttemptClock::default);
 
-/// Runs the due exam rounds of the daemon with the real agent runner and the sandboxed interpreter,
+/// Runs the due exam work of the daemon with the real agent runner and the sandboxed interpreter,
 /// under the process-wide switch ([`exam_promotion`]).
 pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport> {
     let due = |id: i64| ATTEMPTS.try_take(id, std::time::Instant::now());
@@ -367,11 +355,12 @@ pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport>
     .await
 }
 
-/// At most ONE round (of the first due in-flight trial row), then the verdict of that round.
-/// `due(knowledge_id)` says whether the row may be attempted now; it is asked once per row, just
-/// before the round, so the attempt is recorded whatever the outcome. When `promotion` is
-/// `Suspended` the round is still run and recorded, but its verdict is only logged: no promotion,
-/// no expiry, no task retirement.
+/// Advances the exam by one unit: the first in-flight principle with a ready task set either runs a
+/// batch of pairs or, once the SPRT has decided, has its verdict persisted and applied.
+/// `due(knowledge_id)` says whether the row may be attempted now; it is asked just before the batch,
+/// so the attempt is recorded whatever the outcome. When `promotion` is `Suspended` the pairs still
+/// run and the verdict is persisted, but there is no promotion, no expiry and no task retirement.
+/// Exhaustion raises an owner decision and leaves the row waiting.
 pub async fn run_due_with_promotion(
     pool: &SqlitePool,
     runner: &dyn ExamRunner,
@@ -385,53 +374,97 @@ pub async fn run_due_with_promotion(
     for area in crate::area::list_areas(pool).await? {
         let slug = area.slug;
         for id in in_flight(pool, &slug).await? {
-            if !has_something_to_examine(pool, &slug, id).await? {
+            if set_status(pool, id).await? != Some(SetStatus::Ready) {
                 continue;
             }
-            if !due(id) {
-                continue;
-            }
-            match run_round(pool, runner, exec, &slug, id).await? {
-                RoundOutcome::Finished { .. } => report.rounds_run += 1,
-                // Nothing ran (no interpreter yet): the next row may still be tried.
-                RoundOutcome::Waiting => continue,
-                RoundOutcome::Infra(why) => {
-                    tracing::warn!(area = %slug, knowledge_id = id, %why, "area exam: round not finished");
-                    // Agent runs were spent: this tick's budget is gone.
+            let mut decision = pair_verdict(pool, id).await?;
+            if decision == SprtDecision::Continue {
+                if !due(id) {
+                    continue;
+                }
+                match run_pairs(pool, runner, exec, &slug, id, EXAM_K).await? {
+                    PairBatchOutcome::Ran { pairs } => report.pairs_run += pairs,
+                    PairBatchOutcome::Waiting => continue,
+                    PairBatchOutcome::Exhausted => {
+                        let question = format!(
+                            "Area {slug} needs more exam tasks: principle {id} has no eligible task left"
+                        );
+                        if raise_owner_decision(pool, &question).await? {
+                            report.notices.push(question);
+                        }
+                        continue;
+                    }
+                    PairBatchOutcome::Infra(why) => {
+                        tracing::warn!(area = %slug, principle = id, %why, "exam: pair discarded");
+                        // Agent runs were spent: this tick's budget is gone.
+                        return Ok(report);
+                    }
+                }
+                decision = pair_verdict(pool, id).await?;
+                if decision == SprtDecision::Continue {
                     return Ok(report);
                 }
+            } else if promotion == ExamPromotion::Suspended {
+                // Already decided and recorded: nothing left to do while effects are off.
+                let recorded: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM area_exam_verdicts
+                     WHERE knowledge_id = ? AND protocol_version = ?",
+                )
+                .bind(id)
+                .bind(EXAM_PROTOCOL_VERSION)
+                .fetch_one(pool)
+                .await?;
+                if recorded > 0 {
+                    continue;
+                }
             }
-            let gains = round_gains(pool, id).await?;
-            let rounds = gains.len();
+            persist_verdict(pool, id, decision, false).await?;
+            let tally = pair_tally(pool, id).await?;
+            let (wins, losses, ties) = (tally.wins, tally.losses, tally.ties);
+            tracing::info!(area = %slug, principle = id, ?decision, wins, losses, ties, "exam: verdict");
+            if let Some(notice) = take_tie_notice(pool, id).await? {
+                report.notices.push(notice);
+            }
             if promotion == ExamPromotion::Suspended {
                 tracing::info!(
-                    area = %slug,
-                    knowledge_id = id,
-                    rounds,
-                    verdict = ?decide(&gains),
-                    "area exam: promotion suspended, verdict not applied"
+                    principle = id,
+                    "exam: promotion suspended, verdict not applied"
                 );
                 return Ok(report);
             }
-            match decide(&gains) {
-                Decision::Promote => {
-                    let g = gains.last().map_or(0.0, |r| r.gain);
-                    let note = format!("exam: gain {g:.2} over {rounds} rounds");
-                    if crate::knowledge::confirm_trial_noted(pool, id, &note).await? {
-                        report.promoted += 1;
-                    }
+            let pairs = wins + losses + ties;
+            let applied = match decision {
+                SprtDecision::Promote => {
+                    let note = format!(
+                        "exam: SPRT promote, {wins} wins, {losses} losses, {ties} ties over {pairs} pairs"
+                    );
+                    let applied = crate::knowledge::confirm_trial_noted(pool, id, &note).await?;
+                    report.promoted += usize::from(applied);
+                    applied
                 }
-                Decision::Expire => {
-                    let note = format!("exam: no gain over {rounds} rounds");
-                    if crate::knowledge::expire_trial(pool, id, &now.to_rfc3339(), &note).await? {
-                        report.expired += 1;
-                    }
+                SprtDecision::Expire => {
+                    let note = format!(
+                        "exam: SPRT expire, {wins} wins, {losses} losses, {ties} ties over {pairs} pairs"
+                    );
+                    let at = now.to_rfc3339();
+                    let applied = crate::knowledge::expire_trial(pool, id, &at, &note).await?;
+                    report.expired += usize::from(applied);
+                    applied
                 }
-                Decision::Continue => {}
+                SprtDecision::Inconclusive => {
+                    let at = now.to_rfc3339();
+                    let note = "exam: inconclusive after 60 pairs";
+                    let applied = crate::knowledge::expire_trial(pool, id, &at, note).await?;
+                    report.inconclusive += usize::from(applied);
+                    applied
+                }
+                SprtDecision::Continue => false,
+            };
+            if applied {
+                persist_verdict(pool, id, decision, true).await?;
             }
-            report.tasks_retired += retire_flat_tasks(pool, &slug).await?;
-            // One round per call keeps each study-loop tick bounded; the next tick takes the
-            // next row (the attempt clock holds this one back).
+            report.tasks_retired += retire_by_calibration(pool, &slug).await?;
+            // One unit of work per call keeps each study-loop tick bounded.
             return Ok(report);
         }
     }
