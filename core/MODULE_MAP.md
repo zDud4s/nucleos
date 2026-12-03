@@ -69,6 +69,7 @@ the contract, not a snapshot.
 | `area/block.rs` | The area principles block of a specialist's prompt: the area's permanent principles ordered by exam gain, a few trial ones, and a titles-only index of the rest. |
 | `area/classify.rs` | Puts user-made agents into an area by a keyword match on their speciality. No LLM, no network: what the table does not recognise stays unset. |
 | `area/exam.rs` | The exam task bank: key validation and the exam constants. Parent of `exam/`. |
+| `area/exam/calibration.rs` | Calibration of the probe tasks: base runs without the principle, admission by mean score, the set closed as ready or without discriminating tasks, and retirement of tasks whose baseline drifted. |
 | `area/exam/coding.rs` | Hidden coding tests of the area exam, run in a throw-away directory through the sandbox door. An infrastructure failure is `Scored::Infra`, never a score. |
 | `area/exam/design.rs` | The exam's design draws: the task reuse cap, the seeded fair pair order and the seeded uniform task draw. |
 | `area/exam/filter.rs` | The cheap decision filter: each task's question asked without and with the principle, replies classified without a judge, and the set moved to calibration or filtered out. |
@@ -80,6 +81,7 @@ the contract, not a snapshot.
 | `area/exam/stats.rs` | Exact binomial and Fisher tests, and the A/A verdict and infrastructure-asymmetry predicates built on them. |
 | `area/exam/taskgen.rs` | Probe tasks written per principle: the generator prompt, candidate validation and the task set stored under the principle text's hash; changed text invalidates it. |
 | `area/exam/tests.rs` | Parent of the exam's tests: the fixtures more than one of them needs (scripted runner and executor, seeded agents, trial rows). |
+| `area/exam/tests/calibration.rs` | Calibration: the admission and retirement bands, base runs and resumption, the set's final status and drift retirement. |
 | `area/exam/tests/design.rs` | The reuse cap, the seeded pair order and the seeded task draw. |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
 | `area/exam/tests/filter.rs` | The decision filter: letter classification, the net count, the set's status, pinning and resumption. |
