@@ -73,6 +73,11 @@ class WatchTests(unittest.TestCase):
         })
         env.start()
         self.addCleanup(env.stop)
+        # `frame` lists rustc processes started outside the broker; on a machine that is
+        # compiling, that live probe would change the frame, so the tests see none.
+        stray = mock.patch.object(W, "stray_rustc", return_value=[])
+        stray.start()
+        self.addCleanup(stray.stop)
         self.dead = spawn_and_reap_pid()
         self.assertFalse(heavy.is_alive(self.dead), "the 'dead' pid is still alive")
         self.assertTrue(heavy.is_alive(os.getpid()))
