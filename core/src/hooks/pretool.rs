@@ -9,6 +9,7 @@ mod leaf_self_check;
 mod node_checkout;
 mod node_context;
 mod own_merge;
+mod queued_git;
 mod run_cache;
 mod web_builtin;
 
@@ -17,6 +18,7 @@ pub use generated_context::is_generated_context_file;
 use job_tools::{job_id_of, job_node_web_builtin};
 use leaf_self_check::leaf_self_check_admitted;
 use node_checkout::node_checkout_decision;
+use queued_git::{Queueable, queued_git_decision};
 
 pub async fn pretooluse_decision(
     State(state): State<AppState>,
@@ -689,140 +691,18 @@ pub(super) async fn pretooluse_decision_from(
             // **A declaration admits the operation; it never lets the shell perform it.** The
             // classifier has already said this call needs approval, and readable project rules
             // have had their chance to make that verdict a refusal. What the project declared in
-            // advance replaces the pause and the question, not the queue: the run still receives a
-            // `deny`, names the ticket now carrying its work, and must leave the operation alone.
-            //
-            // The declared list is deliberately the first I/O in this branch. A project that
-            // granted nothing pays no git subprocess on every shell command that was going to ask,
-            // which is the common case and the reason `session_git_decision`'s unavoidable probes
-            // are not simply copied in front of every run. Every later failure falls through to the
-            // existing approval path. That direction withholds autonomy without refusing an action
-            // a person could still approve, and a failed submission leaves no ticket to name.
-            let declared_git_decision: Option<Decision> = async {
-                let project_id = project_id.as_deref()?;
-                let declared = crate::project::policy::git_ops(&state.pool, project_id).await;
-
-                let cwd = cwd.as_deref()?;
-                let run_cwd = cwd;
-                let command = payload.tool_input.get("command").and_then(Value::as_str)?;
-                // The branch is read where the segment RUNS, not where the run stands: `cd x &&`
-                // and `git -C x` move it. A directory change this reader cannot follow is not
-                // auto-queued; it falls to the approval path, where a person sees the line.
-                let segments = crate::execution::vcs::directed_segments(command);
-                let segment = segments
-                    .iter()
-                    .find(|segment| queue_op(&segment.command, QUEUE_OP_PROBE_BRANCH).is_some())?;
-                // A project that declared nothing pays no git probe for anything but a merge: that
-                // is the only shape a tree leaf may sync its own worktree with (`own_merge`).
-                if declared.is_empty()
-                    && !matches!(
-                        queue_op(&segment.command, QUEUE_OP_PROBE_BRANCH),
-                        Some(crate::execution::vcs::Op::Merge { .. })
-                    )
-                {
-                    return None;
-                }
-                let cwd = match &segment.dir {
-                    crate::execution::vcs::SegmentDir::Session => std::path::PathBuf::from(cwd),
-                    crate::execution::vcs::SegmentDir::Steps(steps) => {
-                        crate::execution::vcs::resolve_segment_dir(Path::new(cwd), steps)
-                    }
-                    crate::execution::vcs::SegmentDir::Unfollowable(_) => return None,
-                };
-                let deadline =
-                    std::time::Instant::now() + crate::execution::git_exec::OPERATION_TIMEOUT;
-                let root = crate::execution::git_exec::toplevel(&cwd, deadline)
-                    .await
-                    .ok()?;
-                let branch = crate::execution::git_exec::current_branch(&root, deadline)
-                    .await
-                    .ok()?;
-
-                let worktree_project =
-                    crate::execution::vcs::project_for_worktree(&state.pool, &root, deadline)
-                        .await
-                        .ok()?;
-                if worktree_project != project_id {
-                    return None;
-                }
-                let repo = crate::execution::vcs::resolve_repo(&state.pool, project_id)
-                    .await
-                    .ok()?;
-
-                let op = queue_op(&segment.command, &branch)?;
-                let declaration = declared.iter().find(|(kind, _)| kind == op.kind());
-                // No declaration, but a tree leaf merging its tree's feature branch or the
-                // integration branch into its own worktree is queued all the same.
-                let leaf_sync = match (&op, declaration) {
-                    (crate::execution::vcs::Op::Merge { source, target }, None) => {
-                        own_merge::is_leaf_sync_merge(
-                            &state.pool,
-                            run_id,
-                            project_id,
-                            Path::new(run_cwd),
-                            &root,
-                            source.as_str(),
-                            target.as_str(),
-                        )
-                        .await
-                    }
-                    _ => false,
-                };
-                if declaration.is_none() && !leaf_sync {
-                    return None;
-                }
-                // The declaration is a grant. One that does not cover this requester is not a
-                // refusal: it simply does not apply, and the call takes the normal path, which
-                // means "ask as before". The push refusal below stays unconditional.
-                if let Some((_, permission)) = declaration
-                    && *permission != crate::role_policy::Permission::default()
-                    && !matches!(op, crate::execution::vcs::Op::Push { .. })
-                {
-                    let caller = crate::role_policy::Caller {
-                        agent_id: payload.agent_id.clone(),
-                        agent_type: payload.agent_type.clone(),
-                        // As at the leaf self-check: `agent_id` is the signal here.
-                        subagent: false,
-                    };
-                    let who =
-                        crate::role_policy::resolve_requester(&state.pool, &caller, Some(run_id))
-                            .await;
-                    if !permission.admits(&who) {
-                        return None;
-                    }
-                }
-                // A run is never the owner's top-level session, so a declared push does not
-                // auto-queue: it is refused and says who may push.
-                if matches!(op, crate::execution::vcs::Op::Push { .. }) {
-                    return Some(Decision {
-                        decision: "deny".to_owned(),
-                        reason: crate::role_policy::PUSH_REFUSAL.to_owned(),
-                    });
-                }
-
-                let request_id = crate::execution::vcs::submit_declared(
-                    &state.pool,
-                    &repo,
-                    &op,
-                    crate::execution::vcs::Origin::Run(run_id),
-                )
-                .await
-                .ok()?;
-                let why = if declaration.is_some() {
-                    format!("{project_id} declared {} in advance", op.kind())
-                } else {
-                    "a tree leaf may bring its tree's base into its own worktree".to_owned()
-                };
-                Some(Decision {
-                    decision: "deny".to_owned(),
-                    reason: format!(
-                        "this action was handed to the daemon's git queue as request {request_id} \
-                         because {why}, and will be carried out there — do not attempt it again"
-                    ),
-                })
-            }
-            .await;
-            if let Some(decision) = declared_git_decision {
+            // advance replaces the pause and the question, not the queue. Every failure inside
+            // falls through to the existing approval path.
+            if let Some(decision) = queued_git_decision(
+                &state,
+                run_id,
+                project_id.as_deref(),
+                cwd.as_deref(),
+                &payload,
+                Queueable::Any,
+            )
+            .await
+            {
                 tracing::info!(
                     run_id,
                     reason = %decision.reason,
@@ -898,6 +778,31 @@ pub(super) async fn pretooluse_decision_from(
                 }
             }
         }
+    }
+
+    // **An allowed merge is still the queue's.** Git's pre-merge-commit hook refuses it in the
+    // shell, so a merge the queue would admit is submitted here and the run told where it went.
+    // Same gate on readable rules as above; a merge it does not cover keeps its `allow`.
+    if classification.decision.decision == "allow"
+        && is_in_flight
+        && rules.were_read()
+        && matches!(payload.tool_name.as_str(), "Bash" | "PowerShell")
+        && let Some(decision) = queued_git_decision(
+            &state,
+            run_id,
+            project_id.as_deref(),
+            cwd.as_deref(),
+            &payload,
+            Queueable::MergeOnly,
+        )
+        .await
+    {
+        tracing::info!(
+            run_id,
+            reason = %decision.reason,
+            "pretooluse-decision: queued an allowed merge"
+        );
+        return Json(decision);
     }
 
     // **The judge's point, and why it is exactly here.**
