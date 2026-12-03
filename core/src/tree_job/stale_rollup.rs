@@ -1,7 +1,8 @@
 //! The stale-park rollup is the owner's only when the decisions under it are.
 //!
 //! `park_heal::surface_stale` opens one ownerless `stale-park-<job>` question when a job has had
-//! only parked branches for 24 hours. Each parked branch is classified first:
+//! only parked branches for 24 hours and no other open owner decision (with one, it opens none and
+//! closes an open one as redundant). Before opening, each parked branch is classified:
 //!
 //! - **Pending**: its open decision is still the tree's (a decision run not yet started or in
 //!   flight, and the caps and the flag allow it).
