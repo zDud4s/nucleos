@@ -841,6 +841,8 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     for bundle_test in core/assets/nucleos-dev/scripts/test_*.py; do
       run "workflow: $(basename "$bundle_test" .py)" . "$py" "$bundle_test"
     done
+    # The route index freshness gate: self-test plus the real http.rs vs. index comparison.
+    run "workflow: route index" . "$py" scripts/test-route-index-gate.py
   fi
 fi
 
