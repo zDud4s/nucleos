@@ -167,7 +167,7 @@ pub async fn demote_by_real_use(
 /// order: an in-flight row (one with an eligible probe task) never shown in `TRIAL_IDLE_RUNS` area runs; such a row older than
 /// `TRIAL_MAX_DAYS`; a waiting row older than `EXAM_WAIT_MAX_DAYS`. Age counts from `trial_started_at`.
 ///
-/// While the exam is `Suspended` the time-based expiry does not run: a row the exam is examining or
+/// While the exam is `Suspended` (the owner's effective exam setting is off) the time-based expiry does not run: a row the exam is examining or
 /// waiting on keeps its trial slot until verdicts act again. Expiry by real use (the target failure
 /// recurring in runs) is not an exam verdict, so it runs either way.
 pub async fn expire_area_trials(

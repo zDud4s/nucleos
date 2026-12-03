@@ -11,6 +11,7 @@ pub mod agent_run;
 pub mod block;
 pub mod classify;
 pub mod exam;
+pub mod settings;
 pub mod study;
 pub mod study_trigger;
 pub mod views;

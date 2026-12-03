@@ -77,6 +77,8 @@ pub fn yaml_to_body(name: &str, text: &str) -> Result<Value, String> {
         "browser_project" => Err("browser_project has no legacy file".into()),
         // The per-project engine choice is new in the settings store too.
         "engine_choice" => Err("engine_choice has no legacy file".into()),
+        // The area switches are new in the settings store too.
+        "area" => Err("area has no legacy file".into()),
         "keep_awake" => to_json(config::parse_keep_awake_config(text)?),
         "git" => to_json(config::parse_git_config(text)?),
         "central" => to_json(config::parse_central_config(text)?),
