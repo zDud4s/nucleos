@@ -34,7 +34,14 @@ fn main_and_tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let tree = container.path().join("tree");
     git(
         &main,
-        &["worktree", "add", "-q", "-b", "leaf", &tree.to_string_lossy()],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "leaf",
+            &tree.to_string_lossy(),
+        ],
     );
     (container, main, tree)
 }
