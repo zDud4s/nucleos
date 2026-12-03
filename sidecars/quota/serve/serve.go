@@ -67,8 +67,8 @@ type cache struct {
 	answer []reading.Provider
 	// accountAnswer is the per-account half of the held answer; valid while answer is non-nil.
 	accountAnswer []reading.Provider
-	// accounts is the list the núcleo last pushed. accountsSet tells "never pushed" (legacy
-	// behaviour: default account per provider) from "pushed an empty list" (no accounts at all).
+	// accounts is the list the núcleo last pushed. accountsSet tells whether one was ever pushed;
+	// an empty list counts as none, so the provider-wide readers (the default accounts) still run.
 	accounts    []Account
 	accountsSet bool
 	// ttl is the window the held answer is good for. Kept alongside the answer because it differs
@@ -115,7 +115,7 @@ func quotaHandler(
 
 		read := []reading.Provider{}
 		var accounts []reading.Provider
-		if c.accountsSet {
+		if c.accountsSet && len(c.accounts) > 0 {
 			accounts = onTheWire(readAccounts(r.Context(), readers, c.accounts, at))
 		} else {
 			read = append(read, readers.Claude(r.Context(), at), readers.Codex(at))
