@@ -333,7 +333,7 @@ async fn the_v3_triggers_use_the_macro_predicate() {
 fn the_migration_text_matches_the_constants() {
     assert_eq!(VALID_RESULT_SQL, expected_predicate(""));
     assert_eq!(valid_result_sql!("r"), expected_predicate("r."));
-    let migration = include_str!("../../../../migrations/0378_exam_protocol_v3.sql");
+    let migration = include_str!("../../../../migrations/0381_exam_protocol_v3.sql");
     assert!(
         migration.contains(&expected_predicate("")),
         "the index WHERE drifted"
