@@ -174,13 +174,77 @@ class TreeViewTests(unittest.TestCase):
 
     def test_poller_reports_unreachable_and_keeps_old_data(self):
         client = mock.Mock(url="http://127.0.0.1:1")
-        client.reachable.return_value = False
+        client.get.side_effect = ConnectionRefusedError()
         p = T.Poller(client)
         p._set(overview=[tree("t1")])
         p.poll_overview()
         s = p.snapshot()
-        self.assertEqual(s["error"], "daemon not reachable at http://127.0.0.1:1")
+        self.assertEqual(s["error"], "daemon not reachable at http://127.0.0.1:1 (ConnectionRefusedError)")
+        self.assertEqual(s["error_kind"], "down")
         self.assertEqual(len(s["overview"]), 1)
+
+    def test_poller_timeout_is_slow_not_unreachable_and_keeps_old_data(self):
+        for exc in (TimeoutError(), T.urllib.error.URLError(TimeoutError())):
+            client = mock.Mock(url="http://127.0.0.1:1")
+            client.get.side_effect = exc
+            p = T.Poller(client)
+            p._set(overview=[tree("t1")])
+            p.poll_overview()
+            s = p.snapshot()
+            self.assertEqual(s["error_kind"], "slow")
+            self.assertIn("daemon slow: /trees/overview timed out after", s["error"])
+            self.assertNotIn("not reachable", s["error"])
+            self.assertEqual(len(s["overview"]), 1)
+
+    def test_poller_success_clears_the_error(self):
+        client = mock.Mock(url="u")
+        client.get.return_value = {"trees": [tree("t1")]}
+        p = T.Poller(client)
+        p._set(error="daemon slow", error_kind="slow")
+        p.poll_overview()
+        s = p.snapshot()
+        self.assertIsNone(s["error"])
+        self.assertIsNotNone(s["overview_at"])
+
+    def test_node_failures_never_set_the_daemon_error(self):
+        client = mock.Mock(url="u")
+        client.get.side_effect = TimeoutError()
+        p = T.Poller(client)
+        p._set(overview=[tree("t1")])
+        p.poll_nodes()
+        self.assertIsNone(p.snapshot()["error"])
+
+    def test_status_before_first_overview_is_loading_with_elapsed_seconds(self):
+        s = dict(snap(None), started_at=NOW - 42)
+        self.assertEqual(T.status_lines(s, NOW), ["loading trees… (overview takes ~1 min) 42s"])
+        out = self.render(s)
+        self.assertIn("loading trees…", out[1])
+
+    def test_status_slow_without_snapshot_says_slow_and_keeps_loading(self):
+        s = dict(snap(None, error="daemon slow: /trees/overview timed out after 300s, retrying"),
+                 error_kind="slow", started_at=NOW - 310)
+        lines = T.status_lines(s, NOW)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("daemon slow", lines[0])
+        self.assertIn("loading trees…", lines[1])
+
+    def test_status_refused_says_not_reachable_and_no_loading(self):
+        s = dict(snap(None, error="daemon not reachable at u (ConnectionRefusedError)"),
+                 error_kind="down", started_at=NOW - 5)
+        self.assertEqual(T.status_lines(s, NOW), ["daemon not reachable at u (ConnectionRefusedError)"])
+
+    def test_status_keeps_the_stale_snapshot_with_an_age_note(self):
+        s = dict(snap([tree("t1")], {"t1": NODES}, error="daemon slow: /trees/overview timed out "
+                      "after 300s, retrying"), error_kind="slow", overview_at=NOW - 125)
+        lines = T.status_lines(s, NOW)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("daemon slow", lines[0])
+        self.assertIn("showing snapshot from 2m", lines[0])
+        out = "\n".join(self.render(s))
+        self.assertIn("topicos-api", out)  # the trees are still drawn
+
+    def test_status_is_empty_when_all_is_well(self):
+        self.assertEqual(T.status_lines(dict(snap([tree("t1")]), overview_at=NOW), NOW), [])
 
     def test_poller_reads_nodes_of_active_trees_through_the_root_id(self):
         client = mock.Mock(url="u")
