@@ -293,6 +293,7 @@ impl ExamRunner for ScriptedRunner {
                 model: Some("scripted-model".to_string()),
                 effort: None,
                 prompt_hash: format!("prompt-{}-{}", principle.is_some(), task_prompt),
+                context_hash: context_hash(task_prompt),
             }),
         })
     }

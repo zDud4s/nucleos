@@ -4,7 +4,8 @@
 use sqlx::SqlitePool;
 
 use super::{
-    CodeExec, EXAM_K, EXAM_PROTOCOL_VERSION, Scored, TaskKind, live_tasks, retire_task, score_task,
+    CodeExec, EXAM_K, EXAM_PROTOCOL_VERSION, Scored, TaskKind, context_hash, live_tasks,
+    retire_task, score_task,
 };
 use crate::area::{AREA_PRINCIPLE_CHARS, AREA_TRIAL_CAP};
 use crate::state::AppState;
@@ -35,6 +36,8 @@ pub struct LaunchAudit {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub prompt_hash: String,
+    /// Hash of everything the subject saw except the principle line; equal across a fair pair.
+    pub context_hash: String,
 }
 
 /// The engine the pair's first answer ran on; the second answer is pinned to it, with no router fallback.
@@ -50,11 +53,6 @@ pub struct ExamOutput {
     pub run_id: Option<i64>,
     /// `None` for a runner that does not launch real runs.
     pub audit: Option<LaunchAudit>,
-}
-
-fn sha256_hex(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
 #[async_trait::async_trait]
@@ -193,11 +191,18 @@ impl ExamRunner for RunExamRunner<'_> {
                                 audit: Some(LaunchAudit {
                                     subject: subject.to_string(),
                                     principle_id: principle.map(|p| p.id),
-                                    principle_hash: line.as_deref().map(sha256_hex),
+                                    principle_hash: line.as_deref().map(context_hash),
                                     runner: Some(runner),
                                     model,
                                     effort: effort.or_else(|| fixed.and_then(|p| p.effort.clone())),
-                                    prompt_hash: sha256_hex(&prompt),
+                                    prompt_hash: context_hash(&prompt),
+                                    // The principle line is appended last; a prompt it cannot be
+                                    // stripped from is hashed whole, so the pair shows as skewed.
+                                    context_hash: context_hash(
+                                        line.as_deref()
+                                            .and_then(|l| prompt.strip_suffix(&format!("\n\n{l}")))
+                                            .unwrap_or(&prompt),
+                                    ),
                                 }),
                             })
                             .map_err(|e| match e {

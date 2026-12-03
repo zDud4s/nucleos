@@ -83,8 +83,13 @@ impl KitRunner {
             let tokens: Vec<String> = (1..=n).map(|k| format!("ok-{task_index}-{k}")).collect();
             format!("reasoning\n{}", tokens.join(" "))
         };
+        let mut context = context_hash(task_prompt);
         let text = match (self.script)(&call) {
-            Reply::Right | Reply::SkewedContext => passing(CHECKS),
+            Reply::Right => passing(CHECKS),
+            Reply::SkewedContext => {
+                context = context_hash(&format!("skewed {task_prompt}"));
+                passing(CHECKS)
+            }
             Reply::Partial(n) => passing(n.min(CHECKS)),
             Reply::Wrong => "nope".to_string(),
             Reply::Empty => String::new(),
@@ -101,6 +106,7 @@ impl KitRunner {
                 model: Some("kit-model".to_string()),
                 effort: None,
                 prompt_hash: context_hash(&format!("{}:{task_prompt}", principle.is_some())),
+                context_hash: context,
             }),
         })
     }
