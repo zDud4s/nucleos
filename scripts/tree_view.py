@@ -31,7 +31,7 @@ HW = None
 
 DEFAULT_PORT = 8791
 POLL_S = 2.0
-OVERVIEW_TIMEOUT = 120.0  # the overview is a heavy query; the screen shows the last answer meanwhile
+OVERVIEW_TIMEOUT = 300.0  # the overview is a heavy query (1-3 min with ~800 trees); the screen shows the last answer meanwhile
 NODES_TIMEOUT = 5.0
 FINISHED_WINDOW_S = 2 * 3600
 TERMINAL_BRANCH = {"merged", "parked", "dropped"}  # core/src/tree_job/model.rs TERMINAL_STATES
@@ -103,6 +103,36 @@ class Client:
             return False
 
 
+def is_timeout(exc: BaseException) -> bool:
+    """True for a socket timeout, bare or wrapped in a URLError."""
+    if isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError):
+        exc = exc.reason if isinstance(exc.reason, BaseException) else exc
+    return isinstance(exc, TimeoutError)
+
+
+def classify_failure(exc: BaseException, path: str, timeout: float, url: str) -> tuple[str, str]:
+    """("slow", message) for a timeout, ("down", message) for anything else."""
+    if is_timeout(exc):
+        return "slow", f"daemon slow: {path} timed out after {timeout:.0f}s, retrying"
+    return "down", f"daemon not reachable at {url} ({type(exc).__name__})"
+
+
+def status_lines(snap: dict, now: float) -> list[str]:
+    """The plain-text status notes above the trees: why there is nothing yet, or why what is
+    drawn may be old. Empty when everything is fine."""
+    out = []
+    error = snap.get("error")
+    if error:
+        out.append(error)
+    if snap.get("overview") is None:
+        if snap.get("error_kind") != "down" and (not error or snap.get("error_kind") == "slow"):
+            secs = max(0, int(now - (snap.get("started_at") or now)))
+            out.append(f"loading trees… (overview takes ~1 min) {secs}s")
+    elif error and snap.get("overview_at"):
+        out[-1] = f"{error}; showing snapshot from {fmt_age(now - snap['overview_at'])} ago"
+    return out
+
+
 class Poller:
     """Keeps a snapshot fresh from two daemon threads. `snapshot()` is what the screen draws."""
 
@@ -110,7 +140,8 @@ class Poller:
         self.client = client or Client()
         self._lock = threading.Lock()
         self._snap: dict = {"url": self.client.url, "overview": None, "nodes": {}, "detail": None,
-                            "error": None}
+                            "error": None, "error_kind": None, "started_at": time.time(),
+                            "overview_at": None}
         self._roots: dict[str, str] = {}
         self._started = False
         self._want: str | None = None  # the tree open in the detail screen, if any
@@ -164,14 +195,15 @@ class Poller:
             pass  # keep the last detail; the list screen reports an unreachable daemon
 
     def poll_overview(self) -> None:
-        if not self.client.reachable():
-            self._set(error=f"daemon not reachable at {self.client.url}")
-            return
+        """One overview fetch. A timeout means the daemon is busy ("slow"), not gone; only a
+        connection-level failure is "down". Other pollers never touch the error fields."""
         try:
             data = self.client.get("/trees/overview", OVERVIEW_TIMEOUT)
-            self._set(overview=list((data or {}).get("trees") or []), error=None)
+            self._set(overview=list((data or {}).get("trees") or []), overview_at=time.time(),
+                      error=None, error_kind=None)
         except (OSError, ValueError, urllib.error.URLError) as exc:
-            self._set(error=f"daemon not reachable at {self.client.url} ({type(exc).__name__})")
+            kind, msg = classify_failure(exc, "/trees/overview", OVERVIEW_TIMEOUT, self.client.url)
+            self._set(error=msg, error_kind=kind)
 
     def poll_nodes(self) -> None:
         snap = self.snapshot()
@@ -844,13 +876,9 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
     if ui.get("screen") == "detail" and ui.get("sel"):
         return render_detail(snap, ui["sel"], cols, rows, jobs, now)
     out = [tabs("trees")]
-    if snap.get("error"):
-        out.append(f"{hw.DIM}{snap['error']}{hw.RESET}")
+    out.extend(f"{hw.DIM}{l}{hw.RESET}" for l in status_lines(snap, now))
     trees = snap.get("overview")
-    if trees is None:
-        if not snap.get("error"):
-            out.append(f"{hw.DIM}loading…{hw.RESET}")
-    else:
+    if trees is not None:
         sec, running, queue = list_groups(snap, jobs, now)
         waiting = queue + [t for t in running if is_waiting(t)]  # the tally counts every open question
         questions = sum(len(t.get("waiting") or []) or 1 for t in waiting)
