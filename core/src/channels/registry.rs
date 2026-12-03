@@ -470,6 +470,11 @@ pub async fn record_hello(
             incompatible_at: None,
         },
     );
+    // A (re)connect with `topics` asks for what is missing and retries what was unavailable.
+    let repair = hello.capabilities.topics;
+    if let Err(error) = super::topics::lifecycle::ensure(state, channel, now, repair).await {
+        tracing::warn!(channel, %error, "topic creation on hello failed");
+    }
     Ok(contract::HelloReply {
         contract_version: contract::CONTRACT_VERSION,
     })

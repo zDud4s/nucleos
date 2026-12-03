@@ -17,6 +17,7 @@ use super::{Class, FailReason, NewAction, Subject, enqueue, stamp, wake};
 use crate::channels::contract::{self, Button, ConversationKey, MAX_RETRY_AFTER_MS, OutPart};
 use crate::channels::registry;
 use crate::channels::strings::{self, Text};
+use crate::channels::topics::lifecycle::{self, Lost};
 use crate::state::AppState;
 
 /// Deliveries allowed without an `ok`.
@@ -131,7 +132,7 @@ pub async fn ack(
         i64,
     );
     let row: Option<OutboxRow> = sqlx::query_as(
-        "SELECT state, attempts, conversation, action, payload, class, subject, lease_generation \
+        "SELECT state, attempts, conversation, COALESCE(verb, action), payload, class, subject, lease_generation \
              FROM channel_outbox WHERE id = ? AND channel = ?",
     )
     .bind(id)
@@ -174,8 +175,19 @@ pub async fn ack(
         }));
     }
 
-    let outcome_state = match decide(ack, attempts, now, class == Class::Progress.as_str()) {
+    let creation = action == "create_topic";
+    let decision = match decide(ack, attempts, now, class == Class::Progress.as_str()) {
+        // A creation that names no thread created nothing we can address.
+        Decision::Done(refs) if creation && refs.first().is_none_or(|r| r.is_empty()) => {
+            Decision::Fail(FailReason::Adapter("no_thread_id".to_string()))
+        }
+        decision => decision,
+    };
+    let outcome_state = match decision {
         Decision::Done(refs) => {
+            if creation && let Some(thread) = refs.first() {
+                lifecycle::created(&mut tx, channel, &conversation, &payload, thread).await?;
+            }
             let refs =
                 serde_json::to_string(&refs).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
             sqlx::query(
@@ -210,7 +222,26 @@ pub async fn ack(
             .bind(id)
             .execute(&mut *tx)
             .await?;
-            if reason == FailReason::Adapter(THREAD_NOT_FOUND.to_string())
+            if creation {
+                let why = reason.to_text();
+                lifecycle::creation_failed(&mut tx, state, channel, &payload, &why, now).await?;
+            } else if reason == FailReason::Adapter(THREAD_NOT_FOUND.to_string())
+                // A lost category topic has its own re-route; the rest is a project thread.
+                && !lifecycle::topic_lost(
+                    &mut tx,
+                    state,
+                    &Lost {
+                        channel,
+                        id,
+                        conversation: &conversation,
+                        action: &action,
+                        payload: &payload,
+                        class: &class,
+                        subject: subject.as_deref(),
+                    },
+                    now,
+                )
+                .await?
                 && class != Class::Progress.as_str()
             {
                 fall_back(

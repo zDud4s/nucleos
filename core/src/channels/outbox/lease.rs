@@ -192,7 +192,7 @@ async fn lease_once(
     // The oldest unsettled ordered row of each conversation, only if it is pending (a live lease
     // blocks its conversation), plus every due immediate row.
     let due: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT o.id, o.conversation, o.action, o.payload FROM channel_outbox o \
+        "SELECT o.id, o.conversation, COALESCE(o.verb, o.action), o.payload FROM channel_outbox o \
          WHERE o.channel = ?1 AND o.state = 'pending' AND o.due_at <= ?2 \
          AND (o.lane = 'immediate' OR (o.lane = 'ordered' AND o.id = \
               (SELECT MIN(x.id) FROM channel_outbox x \

@@ -161,6 +161,10 @@ pub async fn route_pass(
         return Ok(report);
     }
     let destination_ok = routing_state(state).await? == registry::RoutingState::Ok;
+    if destination_ok {
+        // A home that appeared after the hello, and `stale` topics, are served here.
+        crate::channels::topics::lifecycle::ensure(state, primary, now, false).await?;
+    }
     if wanted.feed {
         report.feed = announce::announce_feed(state, now, primary, destination_ok).await?;
     }
