@@ -88,15 +88,14 @@ the contract, not a snapshot.
 | `area/exam/tests/design.rs` | The reuse cap, the seeded pair order and the seeded task draw. |
 | `area/exam/tests/e2e.rs` | Protocol v3 end to end through `run_due`: promote, expire, filter rejection, blocked gate, v2 history and ties. |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
-| `area/exam/tests/history.rs` | Exam result history: the validity migrations (0360-0362) and the v2 audit constraint on result rows. Also the ignored integrated check of migrations 0358..0362 on a copy of a production history snapshot (old results invalidated with their reason, wrongly retired tasks restored, schema triggers and index, idempotency); the source is only read. |
 | `area/exam/tests/filter.rs` | The decision filter: letter classification, the net count, the set's status, pinning and resumption. |
 | `area/exam/tests/gate.rs` | The infra-failure row and the idempotent owner decision. |
-| `area/exam/tests/history.rs` | Exam result history: the validity migrations (0360-0362) and the v2 audit constraint on result rows. Also the ignored integrated check of migrations 0358..0362 on a copy of a production history snapshot; the source is only read. |
+| `area/exam/tests/history.rs` | Exam result history: the validity migrations (0360-0362) and the v2 audit constraint on result rows. Also the ignored integrated check of migrations 0358..0362 on a copy of a production history snapshot (old results invalidated with their reason, wrongly retired tasks restored, schema triggers and index, idempotency); the source is only read. |
 | `area/exam/tests/kit.rs` | Fixtures of the v3 exam: a scripted runner with checkable replies, and seeders for probe tasks, candidates, v3 pairs and A/A pairs. |
 | `area/exam/tests/launch.rs` | The real `RunExamRunner` against a fake CLI: what the two conditions hand the runner (the principle reaches the prompt, and only it differs). |
 | `area/exam/tests/launch_config.rs` | The two conditions of a pair run on one recorded engine/model/effort/tool configuration, with no machine knowledge, and the result rows carry that audit. |
 | `area/exam/tests/pairs.rs` | The pair loop over probe tasks: graded rows, reuse cap, exhaustion, infra failures and the SPRT verdict. |
-| `area/exam/tests/protocol_v3.rs` | Exam protocol v3 schema (migrations 0378, 0379): the pair identity a valid result row must carry, the probe-task tables, and v2 rows staying readable without counting. |
+| `area/exam/tests/protocol_v3.rs` | Exam protocol v3 schema (migrations 0381, 0382): the pair identity a valid result row must carry, the probe-task tables, and v2 rows staying readable without counting. |
 | `area/exam/tests/recurrence.rs` | Demotion of an area row by real use: the target failure recurring in runs that showed it. |
 | `area/exam/tests/rounds.rs` | One exam round: subject choice, which tasks, what each condition carries. |
 | `area/exam/tests/scoring.rs` | The graded scorer: each check kind, the final answer line, prompt-echo stripping and coding checks from the sandbox totals. |
