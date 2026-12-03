@@ -8208,6 +8208,57 @@ mod tests {
         }
     }
 
+    /// The plain spelling is classified `allow`, and git's own hook would refuse it in the shell:
+    /// the queue takes it just the same, and a retry names the request already waiting.
+    #[tokio::test]
+    async fn a_tree_leafs_allowed_merge_of_its_base_is_queued_once() {
+        for (prefix, command) in [
+            ("leaf-plain-merge", "git merge master"),
+            ("leaf-plain-no-ff", "git merge --no-ff master"),
+        ] {
+            let state = test_state().await;
+            let (_repo, run_id) = tree_leaf_on(&state, prefix, "tree/job/leaf").await;
+            let app = test_router(state.clone());
+
+            for line in [command.to_owned(), format!("{command} && git status")] {
+                let decision = run_git_decision(&app, run_id, &line).await;
+                assert_eq!(decision.decision, "deny", "{}", decision.reason);
+                assert!(decision.reason.contains("request 1"), "{}", decision.reason);
+                assert_eq!(
+                    decision.reason.contains("did not run"),
+                    line != command,
+                    "{}",
+                    decision.reason
+                );
+            }
+
+            assert_eq!(
+                queued_run_rows(&state).await,
+                vec![(
+                    1,
+                    "merge".to_owned(),
+                    "run".to_owned(),
+                    "queued".to_owned(),
+                    Some(run_id),
+                )],
+                "{command}"
+            );
+        }
+    }
+
+    /// An allowed merge the grant does not cover keeps its `allow` and queues nothing.
+    #[tokio::test]
+    async fn an_allowed_merge_outside_the_leaf_sync_grant_stays_allowed() {
+        let state = test_state().await;
+        let (_repo, run_id) = tree_leaf_on(&state, "leaf-plain-foreign", "tree/job/leaf").await;
+        let app = test_router(state.clone());
+
+        let decision = run_git_decision(&app, run_id, "git merge other/work").await;
+
+        assert_eq!(decision.decision, "allow", "{}", decision.reason);
+        assert!(queued_run_rows(&state).await.is_empty());
+    }
+
     /// The grant is narrow: any other source, a merge INTO the integration branch, and a push are
     /// not queued and do not pass. A tree run's park is never answered, so what would have asked
     /// for approval is a refusal the agent can act on (`deny`, "autonomous tree job"), not a park.
