@@ -15,15 +15,9 @@ use crate::state::AppState;
 /// Hands a claimed window back, so a busy project retries on the next tick rather than skipping its
 /// schedule for the day.
 ///
-/// A compare-and-set on the value just written, so a concurrent tick that has already claimed the
-/// next window is not clobbered. Only ever called where nothing was started: past the point where a
-/// run row or a job row exists, the window stays spent, because re-firing on a maybe is the
-/// duplicate the claim-first ordering exists to prevent.
-///
-/// The daily allowance is given back in the same statement the claim spent it in: a window that
-/// never ran must not count against `DAILY_CAP`, or a rule on a busy project burns the whole day's
-/// allowance in retries and then fires as a catch-up after midnight. The claim stamped today's
-/// `fires_date` and added one, so subtracting one (floored at zero) undoes exactly that.
+/// A compare-and-set on the value just written, so a concurrent tick that claimed the next window
+/// is not clobbered. Only for a run that never started: past a run or job row the window stays
+/// spent. The daily allowance the claim spent is given back in the same statement.
 pub(super) async fn release_window(
     state: &AppState,
     project_id: &str,
@@ -56,10 +50,6 @@ pub(super) async fn release_window(
 }
 
 /// Turns a due `graph:` rule into the shape `job::start` takes.
-///
-/// All that is left here is the translation from "a rule fired" to "a job was asked for": the
-/// sequence itself lives in `job.rs`, where the route can reach it too. What stays is the one
-/// decision that is genuinely the scheduler's — which number becomes `max_items`.
 pub(super) async fn start_job(
     state: &AppState,
     project_id: &str,
@@ -90,23 +80,15 @@ pub(super) async fn start_job(
             // exactly what a `graph:` rule did before rounds existed. Rounds are opt-in per request,
             // not something a rule already in somebody's `autopilot.yaml` acquires overnight.
             max_rounds: None,
-            // The file's number, and here that is safe where `max_rounds` above is not. Both would
-            // come from the same unreviewed, per-developer `autopilot.yaml`; the
-            // difference is direction. A budget runs UNDER the house limit rather than instead of
-            // it, so the only thing this key can do is tighten what the job may spend — there is no
-            // value it could hold that buys the job more than the daemon already allows. Rounds
-            // loosen: a number there raises how much the daemon will do, which is exactly the kind
-            // of decision an unreviewed file does not get to make.
+            // The file's number, safe where `max_rounds` above is not: a budget runs UNDER the house
+            // limit, so this key can only tighten what the job may spend, while rounds loosen.
             budget_usd: graph.budget_usd,
             // The file's again, and safe for the same reason the budget is: a team raises no
             // ceiling the daemon enforces. What it changes is who does the work and how much of it
             // happens at once, and the second is still bounded by the project's slot count and by
             // the free-disk floor, both applied per checkout.
-            //
-            // Absent from every rule written so far, which is what keeps every night already
-            // scheduled running exactly as it ran yesterday.
             team_id: graph.team.as_deref(),
-            // A rule names no workflow: the default one (D13).
+            // A rule names no workflow: the default one.
             workflow: None,
         },
     )
@@ -209,9 +191,7 @@ pub(super) async fn record_command_result(
 
 /// Judges a `command:` rule's command, then runs it on a spawned task so the tick never waits on
 /// it. No agent run and no job is created. The window is already claimed when this is called.
-///
-/// Refused unless the classifier says `allow`: the project's shell rules are the owner's lever for
-/// a script the classifier does not know, and an unreadable rules table refuses too.
+/// Refused unless the classifier says `allow`; an unreadable rules table refuses too.
 pub(super) async fn fire_command(
     state: &AppState,
     project_id: &str,
@@ -308,7 +288,9 @@ pub(super) async fn fire_command(
                 format!("could not be measured: {error}"),
             ),
             Ok(words) => {
-                let ran = crate::gate::run_argv(
+                // The project's own checkout: queue-gate profile, never a writable grant.
+                let ran = crate::sandbox::gate::run_argv(
+                    crate::sandbox::RunMode::QueueGate,
                     &words,
                     &cwd,
                     &[],

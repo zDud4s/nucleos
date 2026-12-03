@@ -1,4 +1,4 @@
-import { GAP_X, MIN_W, wrap } from "../canvas/layered";
+import { CHAR_W, GAP_X, MIN_W, PAD_X, widthOf, wrap } from "../canvas/layered";
 import type { Agent } from "../data/agents";
 import type { TeamRunView, TeamView } from "../data/teams";
 
@@ -9,19 +9,14 @@ import type { TeamRunView, TeamView } from "../data/teams";
  * Pure — no React, no DOM, no fetch. The tab that draws it (`Roster.tsx`) is SVG over what this
  * returns, which is the only way the interesting half of the feature is testable without a browser.
  *
- * **The structure is the subject; the work is an extra.** The first version of this had three
- * ranks — director, roster, work in flight — and the work rank was what made it a graph. Measured
- * against a real idle department (`Vendas`, nothing running) it drew three boxes and the sentence
- * "nothing in flight", and said nothing at all about how the department is put together. So the
- * standing facts are ranks of their own and are always drawn: the department with the limits it
- * runs under, then its director, then its roster. Work in flight is a fourth rank that exists
- * when there is work and is simply absent when there is not.
+ * **The structure is the subject; the work is an extra.** The standing facts are ranks of their
+ * own and are always drawn: the department with the limits it runs under, then its director, then
+ * its roster. Work in flight is a fourth rank that exists when there is work and is absent when
+ * there is not.
  *
- * **Why a graph at all, when `RosterMatrix.tsx` decided a roster is a matrix.** That decision was
- * about the whole house — nine specialists against six departments, a membership, which reads
- * better as a grid. One department is a containment and not a membership: the department holds a
- * director, the director holds a roster, a specialist holds work. Containment is a tree, and a
- * tree is a graph.
+ * **Why a graph at all, when `RosterMatrix.tsx` draws a matrix.** The matrix is a membership
+ * across the house, which reads better as a grid. One department is a containment: the department
+ * holds a director, the director holds a roster, a specialist holds work. Containment is a tree.
  */
 
 /** 0 the department · 1 its director · 2 its roster · 3 the work in flight. */
@@ -58,15 +53,6 @@ export interface RosterNode {
   crosses: boolean;
 }
 
-export interface RosterInput {
-  team: TeamView;
-  agents: Agent[];
-  /** Every department, so a specialist can be told which others it serves. */
-  teams: TeamView[];
-  /** Only the LIVE runs of this department. A finished run is history, not work in flight. */
-  runs: TeamRunView[];
-}
-
 export interface RosterModel {
   nodes: RosterNode[];
 }
@@ -74,10 +60,9 @@ export interface RosterModel {
 /**
  * The limits a department runs under, over two lines.
  *
- * These live in the Charter as form fields, which is where they are CHANGED. This is where they
- * are read, and a number somebody can only see by opening the form that edits it is a number
- * nobody checks. `budget_usd` is `null` for a department with no ceiling of its own, and null is
- * not zero — printing `$0.00` there would say the opposite of what it means.
+ * These are changed in the Charter and read here. `budget_usd` is `null` for a department with no
+ * ceiling of its own, and null is not zero — printing `$0.00` there would say the opposite of what
+ * it means.
  */
 function limitsOf(team: TeamView): string[] {
   const ceiling =
@@ -121,8 +106,16 @@ function memberSaid(id: string, who: Agent | undefined, team: TeamView, teams: T
  * the picture under whoever is reading it, so members sort by label and work sorts by (run,
  * ordinal) — both total, both stable.
  */
-export function buildRoster(input: RosterInput): RosterModel {
-  const { team, agents, teams, runs } = input;
+export function buildRoster(
+  team: TeamView,
+  agents: Agent[],
+  /** Every department, so a specialist can be told which others it serves. */
+  teams: TeamView[],
+  /** Only the LIVE runs of this department. A finished run is history, not work in flight. */
+  runs: TeamRunView[],
+  /** Live runs whose `GET` has not come back: the work rank says so instead of jumping in later. */
+  pending: string[] = [],
+): RosterModel {
 
   const catalogue = new Map(agents.map((who) => [who.id, who]));
   const teamNode = `team:${team.id}`;
@@ -216,6 +209,25 @@ export function buildRoster(input: RosterInput): RosterModel {
     });
   }
 
+  /*
+    A live run whose items have not arrived. This stands in for the work rank so it does not
+    appear from nowhere when the answer lands, while the ranks above draw at once.
+  */
+  for (const id of [...pending].sort()) {
+    nodes.push({
+      id: `pending:${id}`,
+      layer: 3,
+      label: "reading the work…",
+      said: "",
+      facts: [],
+      state: "reading",
+      parent: directorNode ?? teamNode,
+      href: null,
+      missing: false,
+      crosses: true,
+    });
+  }
+
   return { nodes };
 }
 
@@ -300,15 +312,14 @@ const rowY = (layer: RosterLayer): number =>
  * **`facts` are measured whole and `said` is measured clipped**, and the asymmetry is the point.
  * `said` is somebody's prose — a speciality, a list of departments — and has no upper bound, so it
  * is trimmed to fit and the box is sized to the trim. `facts` are this module's own sentences
- * about numbers the daemon holds; measuring them clipped is how the department's limits came out
- * as `no ceiling of its own · 5 ope…` in a box that had refused to grow to hold them.
+ * about numbers the daemon holds; measuring them clipped would truncate the department's limits
+ * in a box that refused to grow to hold them.
  */
 /**
- * The chart's own measure. `layered.ts`' CHAR_W is tuned to its 12px job graph; this chart is drawn
- * at 13px (`.teams-org-svg`), and at the old measure the department's limits ran to its border.
+ * `layered.ts`' CHAR_W and PAD_X are tuned to its 12px job graph; this chart is drawn at 13px
+ * (`.teams-org-svg`), so that measure is scaled by the ratio rather than redefined here.
  */
-const CHAR_W = 7.4;
-const PAD_X = 40;
+const FONT = 13 / 12;
 
 /**
  * A floor per rank, so one department reads as one set of boxes and not a box per label length —
@@ -322,13 +333,16 @@ function boxWidth(layer: RosterLayer, lines: string[], said: string, facts: stri
     clip(said).length,
     ...facts.map((fact) => fact.length),
   );
-  return Math.max(RANK_MIN[layer], Math.round(longest * CHAR_W + PAD_X));
+  const scaled = Math.round(longest * CHAR_W * FONT + PAD_X * 2);
+  // `widthOf` is the canvas' own answer for one line; it is the floor under the scaled measure.
+  const widest = [...lines, clip(said), ...facts].reduce((a, b) => (b.length > a.length ? b : a), "");
+  return Math.max(RANK_MIN[layer], MIN_W, scaled, widthOf(widest));
 }
 
 /**
  * Nodes into coordinates: a tree walked down, then across.
  *
- * **Not `layered.ts`'s `layout()`**, for the two reasons the spec gives at §5. `rankNodes` would
+ * **Not `layered.ts`'s `layout()`**, for two reasons. `rankNodes` would
  * rank the director's own item onto the specialists' row, because rank there is distance from a
  * source and this item's parent is the director; and `NODE_H` is one height for every rank, while
  * a department's box, a person's box and a piece of work's box are not the same size.
@@ -338,7 +352,8 @@ function boxWidth(layer: RosterLayer, lines: string[], said: string, facts: stri
  * its children divide it in order — so a parent always sits over the middle of its children and
  * nothing can overlap, because no two spans intersect.
  */
-export function placeRoster(nodes: RosterNode[]): RosterLayout {
+export function placeRoster(model: RosterModel): RosterLayout {
+  const nodes = model.nodes;
   if (nodes.length === 0) return { boxes: [], edges: [], width: 0, height: 0 };
 
   const byId = new Map(nodes.map((node) => [node.id, node]));

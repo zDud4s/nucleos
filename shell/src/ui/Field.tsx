@@ -18,8 +18,8 @@ interface ControlProps {
  * `aria-describedby`, which is what a hint is: said after the name, never as part of it.
  *
  * An `aria-label` on the control still takes precedence as its accessible name, so existing
- * readers and tests keep their specific names. The layout is the column it always was — label,
- * control, helper — carried by a `<div>` now rather than by the label.
+ * readers and tests keep their specific names. The layout is a column — label,
+ * control, helper — carried by a `<div>`, not by the label.
  */
 export interface FieldProps {
   /** The visible label, at the app's 11px tracked label rank. */

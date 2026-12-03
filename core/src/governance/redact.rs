@@ -1,32 +1,24 @@
 //! Removing sensitive spans from text, for two different readers.
 //!
-//! `redact_url` serves the log file. `redact_secrets` serves a model on the other side of a network
-//! boundary, through `mcp_tools::filter_outgoing`. They share this module because they answer the
-//! same question — what in this string must not be repeated — and keeping both here means the day a
-//! third caller needs one, there is one place to look.
+//! `redact_url` serves the log file. `redact_secrets` serves a model across a network boundary,
+//! through `mcp_tools::filter_outgoing`. Both answer what in a string must not be repeated.
 //!
-//! Everything here is deterministic on purpose, and that is a design constraint rather than an
-//! implementation detail. The filter promises that a secret does not cross, and a promise resting
-//! on a language model is not one, because "the model did not notice the key" is indistinguishable
-//! from "there was no key". Detectors that are arithmetic and table lookups fail in ways a test can
-//! pin down.
+//! Everything here is deterministic on purpose: the filter promises a secret does not cross, and a
+//! language-model detector cannot promise that. Arithmetic and table lookups fail in ways a test
+//! can pin down.
 
 /// What a detector found, as a half-open byte range into the scanned string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Finding {
     pub start: usize,
     pub end: usize,
-    /// The marker the span is replaced by, chosen so the reader still knows what KIND of thing was
-    /// there. A model told `[IBAN]` can still answer "yes, they sent you an IBAN"; a model handed a
-    /// blank cannot, and will guess.
+    /// The marker the span is replaced by; it names the KIND of thing removed (e.g. `[IBAN]`).
     pub label: &'static str,
 }
 
 /// Replaces every deterministically-detectable secret in `input` with a labelled marker.
 ///
-/// Overlapping findings are resolved by taking the earliest, then the longest — a PEM block that
-/// happens to contain a base64 run must be redacted as the block, not sliced into pieces around its
-/// interior.
+/// Overlapping findings resolve to the earliest, then the longest, so a PEM block is redacted whole.
 pub fn redact_secrets(input: &str) -> String {
     let findings = scan_secrets(input);
     if findings.is_empty() {
@@ -76,10 +68,7 @@ pub fn scan_secrets(input: &str) -> Vec<Finding> {
 
 /// A private key pasted into a message, from its BEGIN line to its END line.
 ///
-/// Matched as a whole block rather than by its base64 body: the body alone would also match the
-/// generic high-entropy rule, but only the block carries the header that says what it is, and
-/// redacting the body while leaving `-----BEGIN RSA PRIVATE KEY-----` in place tells a reader
-/// exactly what they are missing without telling them anything useful.
+/// Matched as a whole block, header included, not by its base64 body alone.
 fn pem_blocks(input: &str) -> Vec<Finding> {
     const BEGIN: &str = "-----BEGIN ";
     const END_MARK: &str = "-----END ";
@@ -88,15 +77,11 @@ fn pem_blocks(input: &str) -> Vec<Finding> {
 
     while let Some(relative) = input[from..].find(BEGIN) {
         let start = from + relative;
-        // `continue` past this header rather than abandoning the scan. A malformed block early in a
-        // message used to `break`, which silently gave up on every real key after it — the failure
-        // mode where one bad input disarms the detector for the rest of the text.
+        // `continue` past a malformed header so one bad block cannot disarm the scan for later keys.
         let Some(header_end) = input[start..]
             .find("-----\n")
             .or(input[start..].find("-----\r"))
-            // The same line break as JSON writes it: a literal backslash and `n`. A service-account
-            // file read as text carries its key as one line with escaped newlines, and the callers
-            // of this module pass exactly that kind of text.
+            // The JSON-escaped line break (backslash and `n`), as in a service-account file read as text.
             .or(input[start..].find("-----\\n"))
             .or(input[start..].find("-----\\r"))
         else {
@@ -109,15 +94,11 @@ fn pem_blocks(input: &str) -> Vec<Finding> {
             continue;
         }
 
-        // A truncated block — pasted without its footer, or cut by a length limit — is still a key,
-        // and used to pass through whole. Falling back to the body's own extent covers it without
-        // swallowing the rest of the message: the body ends where the base64 stops.
+        // A truncated block (no footer, or cut by a length limit) is still a key: fall back to the
+        // body's own extent, which ends where the base64 stops.
         //
-        // The footer has to be this block's own. Searching the whole remainder let a footerless key
-        // borrow the `-----END CERTIFICATE-----` of an unrelated block further down and redact
-        // every word in between — a sentence, an attachment note, a whole message swallowed by one
-        // truncated paste. A `-----BEGIN ` before the footer means the footer belongs to something
-        // else, so this block has none.
+        // The footer must be this block's own: a `-----BEGIN ` before the footer means it belongs to
+        // another block, so a footerless key cannot borrow it and swallow the text in between.
         let searchable = input[start + BEGIN.len()..]
             .find(BEGIN)
             .map_or(input.len(), |offset| start + BEGIN.len() + offset);
@@ -131,8 +112,7 @@ fn pem_blocks(input: &str) -> Vec<Finding> {
                     })
             }
             None => {
-                // Past the `-----` that closes the header, not just up to it, or the marker lands
-                // before the dashes and leaves them in the text.
+                // Past the `-----` that closes the header, or the dashes stay in the text.
                 let body_start = start + header_end + "-----".len();
                 if input[body_start..].starts_with('\\') {
                     body_start + escaped_body_len(&input[body_start..])
@@ -153,9 +133,8 @@ fn pem_blocks(input: &str) -> Vec<Finding> {
     findings
 }
 
-/// How far an escaped-newline PEM body runs: base64 characters and the two-character escaped
-/// newline / carriage return, which is the shape of a key inside a JSON string. Stops at the first
-/// other character, so the closing quote of the string is left alone.
+/// How far an escaped-newline PEM body runs (base64 plus escaped `\n`/`\r`, as inside a JSON
+/// string). Stops at the first other character, so the closing quote is left alone.
 fn escaped_body_len(input: &str) -> usize {
     let bytes = input.as_bytes();
     let mut index = 0;
@@ -174,34 +153,28 @@ fn escaped_body_len(input: &str) -> usize {
 
 /// How far a PEM body runs: consecutive lines made only of base64 characters.
 ///
-/// Used only when the END line is missing, to bound a truncated block. Stopping at the first line
-/// that is not base64 is what keeps a key with no footer from redacting the paragraph after it.
+/// Used only when the END line is missing. Stopping at the first non-base64 line keeps a footerless
+/// key from redacting the paragraph after it.
 fn base64_body_len(input: &str) -> usize {
-    /// PEM wraps at 64 characters, so a body line is long. The bound is what stops a sign-off being
-    /// eaten: "Cumprimentos" and "Helena" are punctuation-free single words and were being read as
-    /// key material, which redacted the end of a message rather than the end of a key.
+    /// PEM wraps at 64 characters, so a body line is long; the bound stops a sign-off (a
+    /// punctuation-free word such as "Cumprimentos") being read as key material.
     const MIN_BODY_LINE: usize = 16;
 
     let mut consumed = 0;
     let mut body_started = false;
     for line in input.split_inclusive('\n') {
-        // Trimmed at both ends, not just of its newline. A mailer that reflows text leaves a
-        // trailing space on a wrapped line, and comparing without trimming made that one invisible
-        // character end the body and leave the rest of the key in the message.
+        // Trimmed at both ends: a reflowing mailer leaves a trailing space that must not end the body.
         let trimmed = line.trim();
 
-        // The header's own trailing newline, and the blank line RFC 1421 puts between an encrypted
-        // key's headers and its body. Only before the body starts: once it has, a blank line is
-        // where the body ends.
+        // The header's trailing newline and the RFC 1421 blank line before an encrypted key's body.
+        // Only before the body starts; afterwards a blank line ends it.
         if !body_started && trimmed.is_empty() {
             consumed += line.len();
             continue;
         }
 
-        // `Proc-Type: 4,ENCRYPTED` and `DEK-Info: AES-128-CBC,...`, which is what `openssl` writes
-        // above the body of a passphrase-protected key. They are not base64, and stopping at them
-        // left the whole key in the text beneath a marker announcing it had been removed — a leak
-        // that reads as a redaction, which is worse than never matching the block.
+        // `Proc-Type`/`DEK-Info` lines of a passphrase-protected key are not base64; stopping at them
+        // would leave the whole key in the text beneath a redaction marker.
         if !body_started && is_pem_key_header(trimmed) {
             consumed += line.len();
             continue;
@@ -211,19 +184,14 @@ fn base64_body_len(input: &str) -> usize {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'));
 
-        // Long OR encoded-looking, not long AND encoded-looking, and not long alone. Each of the
-        // three was tried and two are wrong. Length alone eats a sign-off, because "Cumprimentos"
-        // is a punctuation-free word. Length AND a digit breaks a real body, because a full-width
-        // base64 line can be all letters. Length alone also stops at a body's LAST line, which is
-        // short by construction — leaving the tail of a key in the text.
+        // A line continues the body when it is long OR encoded-looking. Length alone would eat a
+        // sign-off and stop at the body's short LAST line; requiring both would break a full-width
+        // all-letter line. The character set matches `charset_ok`'s non-alphanumerics (base64url
+        // included).
         //
-        // The character set here matches `charset_ok`'s non-alphanumerics exactly, base64url
-        // included. It did not, and a `-`/`_` tail therefore got no benefit from the rescue at all.
-        //
-        // What survives: a short last line of nothing but base64 letters. It is a fragment of a key
-        // whose body is otherwise gone, and closing it means eating any punctuation-free word that
-        // follows a key — corrupting a message to remove something unusable. That trade is made
-        // deliberately and is the reason this is a bound and not a proof.
+        // What survives: a short last line of only base64 letters. It is an unusable key fragment,
+        // and removing it would eat any punctuation-free word following a key, so it is left
+        // deliberately; this is a bound, not a proof.
         let looks_encoded = trimmed
             .chars()
             .any(|c| c.is_ascii_digit() || matches!(c, '+' | '/' | '=' | '-' | '_'));
@@ -248,9 +216,7 @@ fn is_pem_key_header(line: &str) -> bool {
 
 /// Credentials whose issuer stamped a recognisable prefix on them.
 ///
-/// The prefix is what makes these safe to redact without a trigger word nearby: a string starting
-/// `ghp_` followed by 36 token characters is a GitHub token or a deliberate imitation of one, and
-/// neither belongs in a message crossing to a third party.
+/// The prefix makes these safe to redact without a nearby trigger word.
 const PREFIXED: &[(&str, usize, &str)] = &[
     ("ghp_", 36, "[SECRET:github]"),
     ("gho_", 36, "[SECRET:github]"),
@@ -440,15 +406,12 @@ fn telegram_bot_tokens(input: &str) -> Vec<Finding> {
     findings
 }
 
-/// The daemon's own credentials, as `auth.rs` mints them: `api:<name>.<secret>`,
-/// `team:<id>.<secret>` and `chat:<id>.<secret>`, where the secret is 32 alphanumerics (minted
-/// before the `nos_` prefix) or `nos_<kind>_<32 alnum>` (since). Matched on the marker plus the
-/// secret's shape, so the whole key goes, name and all. Every other family — a run's
-/// `<id>.<secret>`, a sidecar's `<service>.<secret>`, the control token — is caught by
-/// [`nucleos_secrets`] on its prefix alone.
+/// The daemon's own credentials as `auth.rs` mints them: `api:`/`team:`/`chat:`/`assistant:` plus
+/// `<name>.<secret>`, where the secret is 32 alphanumerics (legacy) or `nos_<kind>_<32 alnum>`.
+/// The whole key goes, name included. Other families are caught by [`nucleos_secrets`] on prefix.
 fn daemon_tokens(input: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
-    for marker in ["api:", "team:", "chat:"] {
+    for marker in ["api:", "team:", "chat:", "assistant:"] {
         let mut from = 0;
         while let Some(relative) = input[from..].find(marker) {
             let start = from + relative;
@@ -483,16 +446,13 @@ fn daemon_tokens(input: &str) -> Vec<Finding> {
 
 /// Every secret `auth::mint_secret` produces: `nos_<kind>_<random>`, with `kind` 2 to 8 lowercase
 /// letters and at least 32 alphanumerics of random after it. High-confidence on its own, like
-/// `ghp_`: nothing ordinary has that shape, so no trigger word is needed and none of `file.rs`,
-/// `v1.2` or a `nos_` identifier in code with a short tail can match.
+/// `ghp_`: no trigger word is needed, and `file.rs`, `v1.2` or a `nos_` identifier with a short
+/// tail cannot match.
 ///
-/// **Deliberately no rule for the bare legacy forms.** A run key minted before the prefix was
-/// `<id>.<32 alnum>` and a sidecar key `<service>.<32 alnum>` — indistinguishable from a dotted
-/// name with a long random-looking tail, and a pattern for them would redact ordinary text far
-/// more often than it caught a key. They are not worth that: run keys die with their run, and
-/// sidecar and conversation keys are re-minted (now prefixed) on the next start or turn, so the
-/// bare ones rotate out on their own. The one long-lived exception is a control token or API key
-/// created before the prefix; re-minting it is the owner's call, not this file's.
+/// **Deliberately no rule for the bare legacy forms** (`<id>.<32 alnum>`, `<service>.<32 alnum>`):
+/// they look like a dotted name with a long tail, so a pattern would redact ordinary text far more
+/// often than it caught a key. Run, sidecar and conversation keys rotate out on their own; a
+/// pre-prefix control token or API key must be re-minted by the owner.
 fn nucleos_secrets(input: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut from = 0;
@@ -553,9 +513,8 @@ fn json_web_tokens(input: &str) -> Vec<Finding> {
             .take_while(|character| is_token_character(*character) || *character == '.')
             .map(char::len_utf8)
             .sum();
-        // Trailing dots belong to the sentence, not the token. Without this, a JWT ending a
-        // sentence split into four segments, failed the three-segment test, and was published
-        // whole — the detector defeated by a full stop.
+        // Trailing dots belong to the sentence; otherwise a JWT ending a sentence fails the
+        // three-segment test and leaks.
         let candidate = input[start..start + raw].trim_end_matches('.');
         let run = candidate.len();
         let segments: Vec<&str> = candidate.split('.').collect();
@@ -581,12 +540,10 @@ fn json_web_tokens(input: &str) -> Vec<Finding> {
 
 /// Numbers that carry their own proof of being what they look like.
 ///
-/// A check digit is what separates these from every other long number in a message. An order
-/// reference and an IBAN are both digit runs; only one of them survives mod-97. That is why these
-/// are enforced rather than merely observed: the false-positive rate is not a matter of judgement.
+/// The check digit separates these from other long numbers (an order reference fails mod-97), so
+/// the false-positive rate is enforced rather than a judgement call.
 fn checksummed_numbers(input: &str) -> Vec<Finding> {
-    /// An IBAN caps at 34 characters, which is four more groups than the longest real grouping.
-    /// Bounding the search is what keeps a paragraph from being considered as one enormous number.
+    /// Bounds the search so a paragraph is not considered as one enormous number.
     const MAX_GROUPS: usize = 9;
 
     let groups = alphanumeric_groups(input);
@@ -596,9 +553,8 @@ fn checksummed_numbers(input: &str) -> Vec<Finding> {
         // Longest first: `4111 1111 1111 1111` must be found as one card, not as a prefix of it.
         let mut best: Option<Finding> = None;
         for count in (1..=MAX_GROUPS.min(groups.len() - index)).rev() {
-            // Groups must be consecutive and separated by exactly one space; anything else — a
-            // newline, a comma, two spaces — ends the candidate, because real groupings do not
-            // straddle punctuation.
+            // Groups must be separated by exactly one space; real groupings do not straddle
+            // punctuation, newlines or double spaces.
             if !single_spaced(input, &groups[index..index + count]) {
                 continue;
             }
@@ -611,14 +567,10 @@ fn checksummed_numbers(input: &str) -> Vec<Finding> {
             let Some(label) = classify_number(&compact) else {
                 continue;
             };
-            // A check digit is necessary and, for two of these three, not sufficient. An IBAN
-            // carries its own anchor — two letters and two check digits in fixed positions — so
-            // mod-97 identifies it. Luhn and the NIF's mod-11 do not: roughly one 13-digit
-            // millisecond timestamp in ten passes Luhn, and about one nine-digit integer in eleven
-            // passes mod-11, so a byte count or an epoch was being replaced by `[CARD]` or `[NIF]`
-            // in text on its way to a model trying to reason about it. Corrupting the numbers a
-            // reader needs is a worse failure than missing a card written with no context, so those
-            // two now need a word nearby that says what they are.
+            // An IBAN is anchored by its fixed letters and check digits, so mod-97 suffices. Luhn
+            // and the NIF's mod-11 do not (about 1 in 10 timestamps passes Luhn, 1 in 11 nine-digit
+            // integers passes mod-11), so those two need a trigger word nearby. Erring toward a
+            // missed context-free card beats corrupting numbers a reader needs.
             if label != "[IBAN]" && !trigger_precedes(input, *start) {
                 continue;
             }
@@ -639,28 +591,20 @@ fn checksummed_numbers(input: &str) -> Vec<Finding> {
 
 /// Words that say a number is a card or a taxpayer id rather than a measurement.
 ///
-/// **Only words that name the instrument.** The generic financial vocabulary — "conta", "account",
-/// "number", "numero", "número" — was here and is gone, and dropping it is what finally closes the
-/// bug this gate kept reopening. Those words are ambiguous in a way no matcher can resolve:
-/// "contas" is both the accounts and the second person of `contar`, and "accounts for 100000002
-/// bytes" is a number that belongs to nothing. They were corrupting ordinary sentences, and the
-/// only thing they bought was a card or a taxpayer id announced with a word that does not say which
-/// it is. Nobody writes "conta 4111 1111 1111 1111"; they write "cartão".
+/// **Only words that name the instrument.** Generic financial vocabulary ("conta", "account",
+/// "number") is excluded on purpose: it is ambiguous ("contas" is also a form of `contar`,
+/// "accounts for 100000002 bytes") and would corrupt ordinary sentences.
 ///
-/// "iban" is gone for a different reason: it never did anything. `checksummed_numbers` exempts
-/// IBANs from needing a trigger at all, because mod-97 over a two-letter country code and two check
-/// digits in fixed positions is an anchor of its own. So the word could only ever have vouched for
-/// something ELSE near it — a nine-digit number beside the word "IBAN" being read as a taxpayer id.
+/// "iban" is excluded too: IBANs need no trigger, so the word could only vouch for another number
+/// near it, such as a nine-digit run read as a taxpayer id.
 ///
-/// Portuguese and English, with a known gap: a card announced in a third language is not caught.
-/// That is a miss, and a miss is the direction this detector is allowed to fail in — the shadow
-/// pass is what will measure whether it happens enough to matter.
+/// Portuguese and English only; a card announced in another language is missed. A miss is the
+/// direction this detector is allowed to fail in.
 const NUMBER_TRIGGERS: &[&str] = &[
     "card",
     "cartao",
     "cartão",
-    // Portuguese plurals that are not the singular plus `s`, so the rule in `is_trigger_word`
-    // cannot reach them.
+    // Plurals that are not singular plus `s`, which `is_trigger_word` cannot reach.
     "cartoes",
     "cartões",
     "visa",
@@ -671,16 +615,14 @@ const NUMBER_TRIGGERS: &[&str] = &[
     "vat",
 ];
 
-/// How far back a trigger word may sit. Wide enough for "the card number ends ...", short enough
-/// that a word in the previous sentence does not vouch for a number in this one.
+/// How far back a trigger word may sit: enough for "the card number ends ...", short enough that
+/// the previous sentence does not vouch for this one.
 const TRIGGER_WINDOW_CHARS: usize = 40;
 
 /// Whether one of `NUMBER_TRIGGERS` appears as a WORD just before `start`.
 ///
-/// Whole words, not substrings, and the difference is the whole rule rather than a nicety.
-/// "contains" ends in "conta", "discarded" contains "card", and "private" contains "vat" — so a
-/// substring test re-armed the exact corruption this gate exists to prevent, and did it on
-/// sentences as ordinary as "the message contains 100000002 bytes".
+/// Whole words, not substrings: "discarded" contains "card" and "private" contains "vat", so a
+/// substring test would corrupt sentences like "the message contains 100000002 bytes".
 fn trigger_precedes(input: &str, start: usize) -> bool {
     let before = &input[..start];
     let window_start = before
@@ -690,11 +632,8 @@ fn trigger_precedes(input: &str, start: usize) -> bool {
         .last()
         .map_or(0, |(index, _)| index);
 
-    // Snapped forward past a word the window cut in half. The offset is a raw character count, so
-    // it lands wherever it lands, and the fragment left behind is read as a word like any other:
-    // "descontas" clipped to "contas" vouched for a number nothing in the sentence named, and
-    // moving the number one character changed the answer. Only when the window actually cut — at
-    // offset zero the text begins there and no word was broken.
+    // Snapped forward past a word the window cut in half, so a clipped fragment ("descontas" as
+    // "contas") cannot vouch for a number. At offset zero no word was broken.
     let window_start = if window_start == 0 {
         0
     } else {
@@ -711,25 +650,14 @@ fn trigger_precedes(input: &str, start: usize) -> bool {
 
 /// Whether one word is a trigger, in the singular or the plural.
 ///
-/// The plural is a trailing `s` and nothing else, which is narrow on purpose. Three rules were
-/// tried here and two let a number be corrupted:
+/// The plural is a trailing `s` and nothing else, on purpose: a substring test would let "contains"
+/// vouch for a byte count, any one trailing character would let verbs like "contar" or "visar" do
+/// so, and exact equality alone would leave a plural-labelled card ("cards") unredacted. Plurals
+/// that are not singular plus `s` ("cartões") are listed as triggers of their own.
 ///
-/// - A substring test let "contains" vouch for a byte count, because it ends in "conta".
-/// - Any one trailing character let "contar", "contam" and "visar" do the same. Those are ordinary
-///   Portuguese verbs, and a sentence about counting things is exactly where a count appears — so
-///   the aperture was smaller than the substring version and pointed at more common words.
-/// - Exact equality alone dropped "cards", "contas", "accounts", "numbers" and "IBANs", so a card
-///   labelled in the plural went out unredacted.
-///
-/// A trailing `s` is every plural the trigger list actually forms, in both languages. The
-/// Portuguese plurals that are not the singular plus `s` — "cartões", "cartoes" — are listed as
-/// triggers of their own, because this rule cannot reach them.
-///
-/// What it does not do is tell a noun from a verb, and it cannot. That was answered by shortening
-/// the list rather than by sharpening this: the words that were both — "conta", "account",
-/// "number" — are gone, so the ambiguity a matcher cannot resolve is no longer put to it. What
-/// remains of it is "visas", which is also the second person of `visar`; a Luhn-valid number beside
-/// that word is rare enough to be the price of catching "Visa 4111 1111 1111 1111".
+/// It cannot tell a noun from a verb, so the trigger list avoids ambiguous words. The remaining
+/// one is "visas" (also a form of `visar`); a Luhn-valid number beside it is rare enough to be the
+/// price of catching "Visa 4111 1111 1111 1111".
 fn is_trigger_word(word: &str) -> bool {
     let stem = word.strip_suffix('s').unwrap_or(word);
     NUMBER_TRIGGERS.contains(&word) || NUMBER_TRIGGERS.contains(&stem)
@@ -837,8 +765,8 @@ fn luhn(digits: &[u32]) -> bool {
 
 /// Portuguese NIF: nine digits, weighted 9..2, check digit closing the sum to a multiple of 11.
 ///
-/// The leading digit is also constrained — a NIF starts 1, 2, 3, 5, 6, 8 or 9 — which matters here
-/// because nine-digit runs are common and mod-11 alone lets roughly one in eleven of them through.
+/// The leading digit is constrained too (1, 2, 3, 5, 6, 8 or 9): mod-11 alone passes about one in
+/// eleven of the common nine-digit runs.
 fn is_portuguese_nif(digits: &[u32]) -> bool {
     if digits.len() != 9 || !matches!(digits[0], 1 | 2 | 3 | 5 | 6 | 8 | 9) {
         return false;
@@ -855,10 +783,9 @@ fn is_portuguese_nif(digits: &[u32]) -> bool {
 
 /// Removes credential-bearing and caller-controlled parts from an absolute URL before logging it.
 ///
-/// Takes a string that IS a URL, not prose containing one: given `dial imaps://u:p@host failed` it
-/// reads the scheme as `dial imaps`, rejects it for the space, and hands the line back unchanged.
-/// `sidecar.rs`, its first caller, therefore splits a line into whitespace-separated tokens and
-/// applies this to each. Any future caller with a whole log line to clean must do the same.
+/// Takes a string that IS a URL, not prose containing one: `dial imaps://u:p@host failed` is
+/// returned unchanged. Callers with a whole log line must split it into whitespace-separated
+/// tokens first, as `sidecar.rs` does.
 pub fn redact_url(input: &str) -> String {
     let Some(scheme_end) = input.find("://") else {
         return strip_userinfo_from_non_url(input).unwrap_or_else(|| input.to_owned());
@@ -1051,8 +978,7 @@ mod tests {
         assert_eq!(redact_secrets(bare), bare);
     }
 
-    /// A prefix inside a longer word is not a token, and the boundary check is the only thing
-    /// standing between this rule and every message containing the letters `sk-`.
+    /// A prefix inside a longer word is not a token; the boundary check is what guards `sk-`.
     #[test]
     fn a_prefix_inside_a_word_is_left_alone() {
         let input = "basketball-sk-not-a-key-just-words-here-really";
@@ -1111,9 +1037,7 @@ mod tests {
         );
     }
 
-    /// `auth::mint_secret`'s `nos_<kind>_<32 alnum>`, found on its prefix alone wherever it sits:
-    /// in prose, as a JSON value, in a header, behind a run id's `<id>.`, and inside the marker
-    /// families, where the whole key goes rather than just its tail.
+    /// `auth::mint_secret`'s `nos_<kind>_<32 alnum>` is found on its prefix alone wherever it sits.
     #[test]
     fn prefixed_nucleos_secrets_are_redacted_wherever_they_appear() {
         let random = "Zq9".repeat(11);
@@ -1150,10 +1074,8 @@ mod tests {
         assert!(!r.contains(&random), "{r}");
     }
 
-    /// The shape is what makes the prefix safe without a trigger word, so everything short of it
-    /// is ordinary text: filenames and versions, a `nos_` identifier with a short tail, a kind
-    /// that is not lowercase letters, the prefix inside a longer word, and - deliberately - a
-    /// legacy bare run key, which has no marker to find.
+    /// Anything short of the full shape is ordinary text, including (deliberately) a legacy bare
+    /// run key, which has no marker to find.
     #[test]
     fn text_that_only_resembles_a_nucleos_secret_is_left_alone() {
         let long = "a".repeat(40);
@@ -1179,8 +1101,6 @@ mod tests {
         assert_eq!(redact_secrets(prose), prose);
     }
 
-    /// The check digit is the whole argument for enforcing these rather than merely observing them:
-    /// a reference number and an IBAN are both digit runs, and only one survives mod-97.
     #[test]
     fn numbers_that_prove_themselves_are_redacted_and_lookalikes_are_not() {
         assert!(redact_secrets("IBAN GB82 WEST 1234 5698 7654 32 please").contains("[IBAN]"));
@@ -1195,8 +1115,7 @@ mod tests {
         assert_eq!(redact_secrets(not_a_nif), not_a_nif);
     }
 
-    /// The false positives that would make this unusable in practice. A commit sha and a phone
-    /// number are both long alphanumeric runs, and neither is a secret.
+    /// A commit sha and a phone number are long alphanumeric runs but not secrets.
     #[test]
     fn ordinary_long_runs_are_not_mistaken_for_secrets() {
         for input in [
@@ -1209,11 +1128,9 @@ mod tests {
         }
     }
 
-    /// The false positives the first version of this test was too kind to find. A check digit is
-    /// necessary and not sufficient: roughly one 13-digit millisecond timestamp in ten passes Luhn,
-    /// and about one nine-digit integer in eleven passes the NIF's mod-11. Replacing a byte count
-    /// with `[NIF]` corrupts the number a model was asked to reason about, which is worse than
-    /// missing a card nobody labelled.
+    /// A check digit is not sufficient: about one 13-digit timestamp in ten passes Luhn and one
+    /// nine-digit integer in eleven passes mod-11. Corrupting such a number is worse than missing
+    /// an unlabelled card.
     #[test]
     fn measurements_that_happen_to_pass_a_checksum_survive() {
         for input in [
@@ -1230,18 +1147,17 @@ mod tests {
         }
     }
 
-    /// The other half: with a word nearby saying what it is, the same digits are redacted. Without
-    /// this the fix above would be indistinguishable from deleting the rule.
+    /// With a word nearby saying what it is, the same digits are redacted.
     #[test]
     fn a_labelled_card_or_nif_is_still_redacted() {
         assert!(redact_secrets("card 4111 1111 1111 1111").contains("[CARD]"));
         assert!(redact_secrets("o NIF dele é 123456789").contains("[NIF]"));
         assert!(redact_secrets("Número de contribuinte: 123456789").contains("[NIF]"));
-        // An IBAN carries its own anchor — country code and check digits — so it needs no word.
+        // An IBAN is self-anchoring, so it needs no word.
         assert!(redact_secrets("GB82 WEST 1234 5698 7654 32").contains("[IBAN]"));
     }
 
-    /// A full stop is not part of a token. The detector used to be defeated by one.
+    /// A full stop is not part of a token.
     #[test]
     fn a_jwt_ending_a_sentence_is_still_redacted() {
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r";
@@ -1251,7 +1167,7 @@ mod tests {
         assert!(!redacted.contains("dBjftJeZ"), "{redacted:?}");
     }
 
-    /// A key pasted without its footer is still a key, and used to pass through whole.
+    /// A key pasted without its footer is still a key.
     #[test]
     fn a_private_key_block_with_no_end_line_is_still_redacted() {
         let input = "here it is:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\nbG9uZ2Jhc2U2NA==\n\nand that is all";
@@ -1263,9 +1179,7 @@ mod tests {
         assert!(redacted.contains("and that is all"), "{redacted:?}");
     }
 
-    /// The bound has to survive a sign-off, not just a blank line. "Cumprimentos" and "Helena" are
-    /// punctuation-free single words, which an earlier version read as key material — redacting the
-    /// end of the message along with the end of the key.
+    /// The bound must survive a sign-off: "Cumprimentos" and "Helena" are not key material.
     #[test]
     fn a_footerless_key_does_not_swallow_the_sign_off() {
         let input =
@@ -1277,12 +1191,7 @@ mod tests {
         assert!(redacted.ends_with("Helena"), "{redacted:?}");
     }
 
-    /// A plural still names the number. Exact word matching was the first correction and it was too
-    /// tight the other way: "cards", "NIFs" and "cartões" all stopped counting, so a labelled card
-    /// written in the plural went out unredacted.
-    ///
-    /// The cases that used to be here and are not — "accounts", "contas" — went with the words
-    /// themselves, which are no longer triggers at all.
+    /// A plural still names the number: "cards", "NIFs" and "cartões" must count.
     #[test]
     fn a_trigger_in_the_plural_still_vouches_for_a_number() {
         for input in [
@@ -1298,8 +1207,7 @@ mod tests {
         }
     }
 
-    /// The tail of a key is still key material. A minimum line length alone stopped at a body's
-    /// last line, which is short by construction, and left it in the text.
+    /// The short last line of a key body is still key material.
     #[test]
     fn the_short_last_line_of_a_key_body_is_redacted_with_the_rest() {
         let input = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAaaaa\nAbCdEf12==\n\nObrigado";
@@ -1309,9 +1217,7 @@ mod tests {
         assert!(redacted.ends_with("Obrigado"), "{redacted:?}");
     }
 
-    /// The substring bug this gate had at first: "contains" ends in "conta", "discarded" contains
-    /// "card", "private" contains "vat". Each re-armed the corruption the gate exists to prevent,
-    /// on sentences as ordinary as these.
+    /// "contains" ends in "conta", "discarded" contains "card", "private" contains "vat".
     #[test]
     fn a_trigger_inside_a_longer_word_does_not_vouch_for_a_number() {
         for input in [
@@ -1321,9 +1227,7 @@ mod tests {
             "the account was 100000002",
         ] {
             let redacted = redact_secrets(input);
-            // The oracle is the function under test, not a second copy of its rule. A duplicate
-            // matcher here would have to be kept equal to the real one by hand, and the first
-            // divergence — the plural, say — makes the test fail on correct behaviour.
+            // The oracle is the function under test, not a duplicate matcher that could diverge.
             let vouched = input.to_lowercase().split_whitespace().any(|word| {
                 super::is_trigger_word(word.trim_matches(|c: char| !c.is_alphanumeric()))
             });
@@ -1341,10 +1245,7 @@ mod tests {
         }
     }
 
-    /// The generic financial words are not triggers, and this is the decision rather than an
-    /// accident of the matcher. Each of these sentences was being corrupted — a byte count, a
-    /// balance, a line number turned into `[NIF]` or `[CARD]` — for the sake of catching a card
-    /// announced with a word that does not say it is a card.
+    /// Generic financial words are deliberately not triggers: they corrupt byte counts and balances.
     #[test]
     fn a_generic_financial_word_does_not_vouch_for_a_number() {
         for input in [
@@ -1361,10 +1262,7 @@ mod tests {
         }
     }
 
-    /// An IBAN needs no trigger and never did: mod-97 over a country code and two check digits in
-    /// fixed positions is its own anchor. That is why the word "IBAN" could be dropped from the
-    /// trigger list without weakening anything — it could only ever have vouched for some OTHER
-    /// number standing near it.
+    /// An IBAN needs no trigger, and the word "IBAN" must not vouch for some OTHER nearby number.
     #[test]
     fn an_iban_is_found_with_no_word_naming_it() {
         let bare = "transfer to GB82 WEST 1234 5698 7654 32 today";
@@ -1378,10 +1276,7 @@ mod tests {
         );
     }
 
-    /// A verb is not a label. Allowing any one trailing character admitted the plurals it was meant
-    /// to and also "contar", "contam" and "visar" — ordinary Portuguese verbs, next to which an
-    /// ordinary count was read as a taxpayer id. That is the substring bug again, on a smaller
-    /// vocabulary.
+    /// A verb is not a label: "contar", "contam" and "visar" must not vouch for a count.
     #[test]
     fn a_word_that_only_begins_with_a_trigger_does_not_vouch_for_a_number() {
         for input in [
@@ -1397,9 +1292,7 @@ mod tests {
         }
     }
 
-    /// An encrypted key carries RFC 1421 headers above its body, and they are not base64. Stopping
-    /// at the first of them left the entire key in the text — under a marker saying it had been
-    /// removed, which is worse than not matching the block at all.
+    /// An encrypted key's RFC 1421 headers are not base64 but must not end its body.
     #[test]
     fn the_headers_of_an_encrypted_key_do_not_end_its_body() {
         let input = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\
@@ -1412,8 +1305,7 @@ MIIEowIBAAKCAQEAaaaaaaaaaaaaaaaaaaaaaaaa\n\nObrigado";
         assert!(redacted.ends_with("Obrigado"), "{redacted:?}");
     }
 
-    /// A mailer that reflows text adds a trailing space, and the body was compared without being
-    /// trimmed — so one invisible character left the rest of the key in the message.
+    /// A reflowing mailer's trailing space must not end the body.
     #[test]
     fn a_trailing_space_on_a_body_line_does_not_end_the_body() {
         let input = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAaaaaaaaaaaaa \nMIIEowIBAAKCAQEAbbbbbbbbbbbb\n\nObrigado";
@@ -1423,8 +1315,7 @@ MIIEowIBAAKCAQEAaaaaaaaaaaaaaaaaaaaaaaaa\n\nObrigado";
         assert!(redacted.ends_with("Obrigado"), "{redacted:?}");
     }
 
-    /// A key with no footer used to borrow the footer of an unrelated block further down, and
-    /// redact everything in between — a whole message swallowed by one truncated paste.
+    /// A footerless key must not borrow a later block's footer and swallow the text between.
     #[test]
     fn a_footerless_key_does_not_borrow_a_later_blocks_footer() {
         let input = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAaaaaaaaaaaaa\n\n\
@@ -1440,8 +1331,7 @@ A fatura de julho segue em anexo.\n\n\
         assert!(redacted.ends_with("tchau"), "{redacted:?}");
     }
 
-    /// `charset_ok` accepts base64url and the rescue that keeps a short last line did not, so a key
-    /// encoded for a URL got no benefit from it.
+    /// The short-last-line rescue accepts the same base64url characters as `charset_ok`.
     #[test]
     fn a_base64url_tail_counts_as_encoded() {
         let input =
@@ -1452,17 +1342,14 @@ A fatura de julho segue em anexo.\n\n\
         assert!(redacted.ends_with("Obrigado"), "{redacted:?}");
     }
 
-    /// The 40-character window is cut at a raw offset, so it can start in the middle of a word. The
-    /// fragment left behind must not be read as a trigger: "descontas" clipped to "contas" vouched
-    /// for a number that nothing in the sentence named.
+    /// A word the 40-character window cut in half is not a trigger ("descontas" clipped to "contas").
     #[test]
     fn a_word_the_window_cut_in_half_is_not_a_trigger() {
         let input = "descontas foi um erro grave aqui mesmo xxx 100000002";
         assert_eq!(redact_secrets(input), input);
     }
 
-    /// A malformed block used to `break`, abandoning the scan — so one bad header disarmed the
-    /// detector for every real key after it.
+    /// One malformed header must not disarm the detector for later keys.
     #[test]
     fn a_malformed_header_does_not_disarm_the_rest_of_the_scan() {
         let input = "-----BEGIN NOT A KEY\nthen: ghp_abcdefghijklmnopqrstuvwxyz0123456789";
@@ -1519,18 +1406,9 @@ A fatura de julho segue em anexo.\n\n\
 
     #[test]
     fn no_tracing_call_interpolates_mail_content() {
-        // `env!("CARGO_MANIFEST_DIR")` is baked at COMPILE time, and every crate on this machine
-        // shares one target directory (`CARGO_HOME/config.toml` sets `target-dir`). So a binary
-        // compiled inside a worktree gets reused by the main checkout, and this scan would read
-        // *that* checkout's `src/` — silently passing while a violation sat here unread. Not
-        // hypothetical: `tests/module_map.rs` was found doing exactly this on 2026-08-26, with two
-        // binaries in `deps/` at once baked from different checkouts, and it had been reporting
-        // PASS while checking nothing.
-        //
-        // An assertion rather than a fallback, for the reason that gate now gives: a test quietly
-        // reading another checkout's files is worse than one that refuses to run. Cargo sets the
-        // working directory to the package root, so `current_dir` is the honest answer to *which
-        // checkout am I scanning*.
+        // `CARGO_MANIFEST_DIR` is baked at compile time and checkouts share one target directory, so
+        // a binary built in another checkout would scan that checkout's `src/` and pass silently.
+        // Assert instead; cargo's working directory is the package root, so `current_dir` is honest.
         let built_in = Path::new(env!("CARGO_MANIFEST_DIR"));
         let running_in = std::env::current_dir().expect("the working directory must be readable");
         assert_eq!(
@@ -1552,8 +1430,7 @@ A fatura de julho segue em anexo.\n\n\
             "prompt_text",
         ];
 
-        // Every file of every source root, at any depth: the core's own `src/`, its module folders
-        // (`council/`, `judge/`) and the `src/` of each crate under `core/crates/`.
+        // Every file of every source root, at any depth, including crates under `core/crates/`.
         for path in crate::source_scan::rust_files() {
             if crate::source_scan::module_path(&path) == "redact.rs" {
                 continue;

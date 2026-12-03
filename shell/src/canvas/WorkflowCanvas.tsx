@@ -27,40 +27,36 @@ import {
   type WorkflowEdgeData,
   type WorkflowFlowEdge,
   type WorkflowFlowNode,
+  type ProblemMaps,
   type WorkflowNodeData,
 } from "./workflow-model";
 
 /**
  * A workflow as a picture, with this project's overlay painted on it.
  *
- * §6.4's vocabulary, drawn so that the two questions anybody asks of a workflow are answered before
- * a word is read — **in shape, not in colour.** Every hue this system owns is a state, so the kinds
- * live on the neutral ladder: an agent is rounded, a command is square and mono, a gate is a command
- * with a heavier edge, a decision has a double edge and a fan a dashed one. Colour is left for the
- * one thing here that IS a state — the node a run is on — and `nodeShape` says why at length.
+ * Drawn so that the two questions anybody asks of a workflow are answered before a word is read —
+ * **in shape, not in colour.** Every hue this system owns is a state, so the kinds live on the
+ * neutral ladder: an agent is rounded, a command is square and mono, a gate is a command with a
+ * heavier edge, a decision has a double edge and a fan a dashed one. Colour is left for the one
+ * thing here that IS a state — the node a run is on — and `nodeShape` says why at length.
  *
- * **§6.2: the overlay is painted, never applied.** A node this project overrode carries a seal and
- * the inspector shows what the origin said beside it; a node switched off here stays in the graph,
- * dotted, with its edges. Hiding it would make the picture lie about what the workflow is — which
- * is the one thing a picture is for.
+ * **The overlay is painted, never applied.** A node this project overrode carries a seal and the
+ * inspector shows what the origin said beside it; a node switched off here stays in the graph,
+ * dotted, with its edges. Hiding it would make the picture lie about what the workflow is.
  *
- * **The same surface is the editor and the live view.** That is what makes it cheap to justify: a
- * node lights with the same pulse the miniature uses, so there is not a second canvas for watching.
- * Nothing feeds `running` yet — which node a live run is on is execution semantics, and §14 keeps
- * those — so the mechanism is built, tested, and honest about being unfed.
+ * **The same surface is the editor and the live view:** a node lights with the same pulse the
+ * miniature uses. Nothing feeds `running` yet (which node a live run is on is execution
+ * semantics), so the mechanism is built, tested, and honest about being unfed.
  */
 
 /**
- * **Module scope, and this is the lesson `FleetCanvas` paid for.**
+ * **Module scope.** xyflow compares `nodeTypes` and `edgeTypes` by reference and rebuilds every
+ * node when either changes; declared inside the component they would remount the canvas on every
+ * render, and with the React Compiler memoising around them the failure would be intermittent.
  *
- * xyflow compares `nodeTypes` and `edgeTypes` by reference and rebuilds every node when either
- * changes. Declared inside the component they would be new objects on every render — a full remount
- * of the canvas on every state change, and with the React Compiler memoising around them the
- * failure would be intermittent rather than constant, which is worse.
- *
- * One node type and not four. The four kinds differ in edge, corner and face, which is a `switch`
- * inside one component; four registered types would be four near-identical files and four places
- * for the seal or the dotted border to be forgotten.
+ * One node type and not four: the kinds differ only in edge, corner and face, which is a `switch`
+ * inside one component, and four types would be four places for the seal or dotted border to be
+ * forgotten.
  */
 const nodeTypes: NodeTypes = { workflowNode: WorkflowNode };
 const edgeTypes: EdgeTypes = { workflowEdge: WorkflowEdgeLine };
@@ -115,42 +111,32 @@ function edgeOf(shape: NodeShape, disabled: boolean, running: boolean) {
 }
 
 function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
-  const { node, running } = data as WorkflowNodeData;
+  const { node, running, editable = false, problem } = data as WorkflowNodeData;
   const shape = nodeShape(node.type, node.role);
-  // The pulse repeats forever, and motion animates through the Web Animations API — which the
-  // global `prefers-reduced-motion` clamp in `base.css` does not reach. So the component asks
-  // itself. The still alternative is not a frozen pulse: the dot and the green edge stay, and both
-  // say "running" without moving.
+  // The pulse repeats forever, and motion animates through the Web Animations API, which the
+  // global `prefers-reduced-motion` clamp in `base.css` does not reach, so the component asks
+  // itself. The still alternative keeps the dot and the green edge, which say "running" unmoving.
   const still = useReducedMotion() === true;
 
   /**
-   * One `box-shadow` and two claimants, resolved here instead of by whichever utility Tailwind
-   * happens to emit last. `shadow-*` utilities all write the same property, so a selected fan would
-   * otherwise have shown one of its two marks and silently dropped the other.
+   * One `box-shadow` and two claimants, resolved here instead of by whichever Tailwind utility is
+   * emitted last: `shadow-*` utilities all write the same property, so a selected fan would drop
+   * one of its two marks.
    *
-   * **The selected node had no mark at all, and finding that is the whole of this pass here.**
-   * xyflow's own stylesheet paints `--xy-node-boxshadow-selected` on `.react-flow__node-default`,
-   * `-input`, `-output` and `-group` — the four built-in types, and nothing else. Every node on this
-   * surface is the custom `workflowNode`, so the rule never matched and clicking one changed only
-   * the inspector beside the canvas. Pointing the library variable at a token would not have fixed
-   * it either, which is worth knowing before somebody tries.
+   * **xyflow's own selected mark never reaches this node.** Its stylesheet paints
+   * `--xy-node-boxshadow-selected` only on the four built-in types, and every node here is the
+   * custom `workflowNode`; pointing the library variable at a token would not fix it either. So
+   * the mark is drawn on the card, as `.ui-current`'s recipe written out: `inset 2px 0 0
+   * var(--text)`, a 2px rule on the leading edge in the top rung of the neutral ladder. The class
+   * itself cannot be used because it sets `box-shadow` outright and would take the fan's stack
+   * with it.
    *
-   * So the mark is drawn on the card, and it is `.ui-current`'s own recipe written out:
-   * `inset 2px 0 0 var(--text)`, the 2px inset rule on the leading edge in the top rung of the
-   * neutral ladder. The class itself cannot be used because it sets `box-shadow` outright and would
-   * take the fan's stack with it; the *geometry* fits here where it did not on the fleet's canvas,
-   * because this card is the thing being marked rather than a wrapper around an opaque one, and an
-   * inset shadow is clipped to the padding box, so it lands just inboard of the node's edge rather
-   * than under it.
+   * No `shadow-float` on a running node: DESIGN.md treats `--shadow-md` as unused, and a lift
+   * expressing state is not part of this system, whose depth is a rung. Running already says so in
+   * the spring, the dot and its green edge, and the node's accessible name.
    *
-   * `shadow-float` on a running node is gone. DESIGN.md records `--shadow-md` as defined and
-   * applied to nothing, to be treated as unused rather than as an available middle tier, and this
-   * was the line making that false: a lift expressing state, in a system whose depth is a rung.
-   * Nothing is lost — running already says so three ways, in the spring, in the dot and its green
-   * edge, and in the node's accessible name.
-   *
-   * `aria-current` below is the other half of the same finding: a mark that exists only as a shadow
-   * is a mark for whoever can see it, and the inspector it opens is a separate region of the page.
+   * `aria-current` below is the other half: a mark that exists only as a shadow is a mark for
+   * whoever can see it.
    */
   const shadow = [
     // A fan carries a stacked shadow behind its dashed edge: its question is how many at once, and
@@ -163,7 +149,7 @@ function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
 
   return (
     <>
-      <Handle type="target" position={Position.Left} isConnectable={false} />
+      <Handle type="target" position={Position.Left} isConnectable={editable} />
       {/*
         `motion.div` for one thing only: the short spring on the node that is running. §11 allows
         motion in three places and calls none of them decorative — this is the second, and its
@@ -198,20 +184,22 @@ function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
             : { duration: still ? 0 : 0.2 }
         }
         aria-current={selected ? true : undefined}
+        aria-invalid={problem === undefined ? undefined : true}
+        title={problem}
         className={[
           "flex w-[200px] flex-col gap-1 bg-surface px-3 py-2 text-left",
-          // Rounded for an agent, square for everything that runs a program. `rounded-lg` and not
-          // the `rounded-xl` this was: `tailwind.css` clears the radius namespace and redefines only
-          // the four rungs of the ladder, so `xl` compiled to nothing and the documented "rounded for
-          // an agent" never reached the screen — agents and commands were both square.
+          // Rounded for an agent, square for everything that runs a program. Not `rounded-xl`:
+          // `tailwind.css` clears the radius namespace and redefines only the four rungs of the
+          // ladder, so `xl` compiles to nothing.
           shape === "agent" ? "rounded-lg" : "rounded-sm",
-          // A node switched off in this project is dotted and faded — present, and plainly not
-          // taking part. §12: this is not the same as a node the bundle does not have, which is not
-          // drawn at all. The dotted edge itself comes from `edgeOf`, where it can outrank the kind.
+          // A node switched off in this project is dotted and faded: present, and plainly not
+          // taking part. A node the bundle does not have is not drawn at all. The dotted edge
+          // itself comes from `edgeOf`, where it can outrank the kind.
           node.disabled ? "opacity-50" : "",
         ].join(" ")}
         style={{
           ...edgeOf(shape, node.disabled, running),
+          ...(problem === undefined ? {} : { borderColor: "var(--tone-danger-border)" }),
           boxShadow: shadow === "" ? undefined : shadow,
         }}
       >
@@ -247,7 +235,7 @@ function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
           {node.disabled ? <span className="text-xs text-text-faint">off here</span> : null}
         </div>
       </motion.div>
-      <Handle type="source" position={Position.Right} isConnectable={false} />
+      <Handle type="source" position={Position.Right} isConnectable={editable} />
     </>
   );
 }
@@ -258,10 +246,9 @@ function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
  * A line, with its condition on it.
  *
  * A verdict edge says `pass` or `fail`, and the `fail` line is dashed; a conditional edge carries
- * its condition verbatim. All of them are neutral. The verdict edge was amber, which put the tone
- * that means "this needs you" on every gate's outgoing line whether or not anything was waiting —
- * and the label was already doing the work, because a workflow read six months later is read by
- * somebody who does not remember what the colours meant.
+ * its condition verbatim. All of them are neutral: an amber verdict would put the "this needs you"
+ * tone on every gate's outgoing line whether or not anything was waiting, and the label already
+ * does the work.
  *
  * Smooth-step rather than the fleet's bezier: this is a sequence laid out in columns, and
  * right-angle turns say "then" in a way a curve between scattered cards does not.
@@ -284,17 +271,26 @@ function WorkflowEdgeLine({
     targetY,
     targetPosition,
   });
-  const { edge, dimmed } = (data ?? { edge: { from: "", to: "" }, dimmed: false }) as WorkflowEdgeData;
+  const { edge, dimmed, selected, problem } = (data ?? {
+    edge: { from: "", to: "" },
+    dimmed: false,
+  }) as WorkflowEdgeData;
   const label = edge.verdict ?? edge.when;
 
   return (
     <>
+      {problem === undefined ? null : <title>{problem}</title>}
       <BaseEdge
         id={id}
         path={path}
         style={{
-          stroke: "var(--border-strong)",
-          strokeWidth: 1.5,
+          stroke:
+            problem !== undefined
+              ? "var(--tone-danger-border)"
+              : selected === true
+                ? "var(--text)"
+                : "var(--border-strong)",
+          strokeWidth: selected === true ? 2.5 : 1.5,
           // An edge with a switched-off end is a path nothing takes here, and it fades with the
           // node rather than disappearing — the same reason the node stays. A `fail` line is dashed
           // at a longer period, so the two stay apart even where they meet.
@@ -335,6 +331,13 @@ export interface WorkflowCanvasProps {
    * somebody on the keyboard without yanking it away from somebody clicking around the graph.
    */
   onSelect: (id: string | null, via?: SelectedBy) => void;
+  /** The editor's surface: connecting, deleting and edge selection are live. Positions stay derived. */
+  editable?: boolean;
+  problems?: ProblemMaps;
+  selectedEdge?: number | null;
+  onSelectEdge?: (index: number | null) => void;
+  onConnect?: (from: string, to: string) => void;
+  onDelete?: (what: { nodes: string[]; edges: number[] }) => void;
 }
 
 export type SelectedBy = "keyboard" | "pointer";
@@ -350,8 +353,20 @@ const ARIA_LABELS = {
     "Press enter or space to open this node in the inspector, and escape to close it.",
 };
 
-function WorkflowSurface({ nodes, edges, running = null, selected, onSelect }: WorkflowCanvasProps) {
-  const model = buildWorkflow(nodes, edges, running);
+function WorkflowSurface({
+  nodes,
+  edges,
+  running = null,
+  selected,
+  onSelect,
+  editable = false,
+  problems,
+  selectedEdge = null,
+  onSelectEdge,
+  onConnect,
+  onDelete,
+}: WorkflowCanvasProps) {
+  const model = buildWorkflow(nodes, edges, running, { editable, problems, selectedEdge });
   // Whether the selection about to arrive was asked for by a key. Set in the capture phase of the
   // keydown, read by `onNodesChange` in the same event, and cleared by any pointer.
   const byKey = useRef(false);
@@ -402,22 +417,54 @@ function WorkflowSurface({ nodes, edges, running = null, selected, onSelect }: W
         onNodeClick={(_event, node) => {
           if (node.id === selected) onSelect(null, "pointer");
         }}
-        onPaneClick={() => onSelect(null, "pointer")}
-        // Edges carry nothing to open, and as tab stops they doubled the walk through the graph.
-        edgesFocusable={false}
+        onPaneClick={() => {
+          onSelect(null, "pointer");
+          if (editable) onSelectEdge?.(null);
+        }}
+        // Read-only edges carry nothing to open, and as tab stops they doubled the walk through the
+        // graph. In the editor an edge is something to select and delete, so it is focusable.
+        edgesFocusable={editable}
+        onEdgeClick={
+          editable
+            ? (_event, edge) => {
+                const index = Number(edge.id.slice(edge.id.lastIndexOf("#") + 1));
+                if (Number.isInteger(index)) onSelectEdge?.(index);
+              }
+            : undefined
+        }
+        onConnect={
+          editable
+            ? (connection) => {
+                if (connection.source !== null && connection.target !== null) {
+                  onConnect?.(connection.source, connection.target);
+                }
+              }
+            : undefined
+        }
+        onBeforeDelete={
+          editable
+            ? async ({ nodes: gone, edges: goneEdges }) => {
+                onDelete?.({
+                  nodes: gone.map((n) => n.id),
+                  edges: goneEdges.map((e) => Number(e.id.slice(e.id.lastIndexOf("#") + 1))),
+                });
+                // The draft owns the change; xyflow's own copy of the lists is controlled.
+                return false;
+              }
+            : undefined
+        }
         ariaLabelConfig={ARIA_LABELS}
         /*
-          Not draggable, and this is the difference from the fleet canvas rather than an omission.
-          A workflow is a sequence and the layout IS the sequence, so a node moved by hand would
-          say something false about the graph. There is also nothing to connect: edges come from
-          the bundle, and drawing one here would be editing a file this surface does not own.
+          Not draggable on purpose: the layout IS the sequence, so a node moved by hand would say
+          something false about the graph. Connecting is live only in the editor, since read-only
+          edges come from a bundle this surface does not own.
         */
         nodesDraggable={false}
-        nodesConnectable={false}
+        nodesConnectable={editable}
         elementsSelectable
-        // Nothing here deletes anything, and a stray Backspace over the canvas must not look as if
-        // it did: the bundle owns both lists.
-        deleteKeyCode={null}
+        // Read-only: nothing here deletes anything, and a stray Backspace must not look as if it
+        // did. In the editor the keys go to `onBeforeDelete`, which hands the ids to the draft.
+        deleteKeyCode={editable ? ["Delete", "Backspace"] : null}
         proOptions={{ hideAttribution: false }}
         fitView
       />

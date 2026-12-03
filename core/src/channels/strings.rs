@@ -1,5 +1,5 @@
-//! Single table of user-visible text (Anexo D, D.14). Every sentence the hub sends lives here,
-//! in English like the shell (Q3 = C). Ported from the Telegram sidecar's `pipe/` and `notifier/`.
+//! Single table of user-visible text. Every sentence the hub sends lives here,
+//! in English like the shell. Ported from the Telegram sidecar's `pipe/` and `notifier/`.
 
 use crate::governance::budget::BudgetSnapshot;
 
@@ -48,7 +48,7 @@ pub enum Text {
         turn: i64,
     },
     Budget(BudgetSnapshot),
-    /// Budget alert: new runs just became paused. Carries no figures (H4: no `snapshot` read).
+    /// Budget alert: new runs just became paused. Carries no figures (no `snapshot` read).
     BudgetPaused,
     /// Budget alert: new runs are allowed again.
     BudgetResumed,
@@ -81,11 +81,11 @@ pub enum Text {
     Rejected {
         id: i64,
     },
-    /// Degraded buttons (§6.5).
+    /// Degraded buttons.
     ReplyApproveReject {
         id: i64,
     },
-    /// A capture request on a channel without `reply_to` (§6.5): the typed form is the way to answer.
+    /// A capture request on a channel without `reply_to`: the typed form is the way to answer.
     ReplyCap {
         job: i64,
     },
@@ -631,6 +631,17 @@ mod tests {
             asked_for: None,
             job_low_task: None,
             job_high_task: None,
+            action_class: None,
+            culprit_segment: None,
+            culprit_reason: None,
+            segments_json: None,
+            segments: None,
+            run_mode: None,
+            run_title: None,
+            node_id: None,
+            branch: None,
+            worktree_path: None,
+            project_target: None,
         }
     }
 

@@ -12,6 +12,15 @@ import {
   useLastBrowserChat,
 } from "../data/browser-agent-chat";
 import { useActiveTab } from "../data/browser-store";
+import {
+  chooseTabProject,
+  isDriving,
+  ownerAgentKeys,
+  useApprovals,
+  useBindable,
+  useChosenProject,
+  useOwnerTabs,
+} from "../data/browser-owner-agent";
 import { NO_PROJECT, scopeProject } from "../data/browser-tabs";
 import { useChats, useChatTranscript, useSendMessage } from "../data/chats";
 import { keys } from "../data/keys";
@@ -57,18 +66,40 @@ export function AgentPanel() {
   const tab = active?.tab ?? null;
   const tabKey = `${scope}|${tab?.id ?? ""}`;
   const agentTab = tab !== null && tab.role === "agent";
+  const ownerTab = tab !== null && tab.role === "owner";
+
+  // An owner tab's binding is the daemon's row; the project is the scope's, or (for a projectless
+  // tab) the one the person picked here or in the omnibox picker.
+  const { rowOf } = useOwnerTabs();
+  const ownerRow = ownerTab ? rowOf(tab.id) : undefined;
+  const chosenProject = useChosenProject(ownerTab ? tab.id : undefined);
+  const boundProject: string | null = !ownerTab
+    ? scopeProject(scope)
+    : scope !== NO_PROJECT
+      ? scope
+      : ownerRow !== undefined && ownerRow.project !== NO_PROJECT
+        ? ownerRow.project
+        : chosenProject;
+  const boundTreeId = ownerRow?.tree_id ?? null;
+  const treeInfo = useBindable(boundProject ?? NO_PROJECT, boundTreeId !== null && boundProject !== null).data?.trees.find(
+    (t) => t.id === boundTreeId,
+  );
+  const approvals = useApprovals(ownerTab ? [tab.id] : []);
 
   // `chat_id` is optional on a session row: absent reads as "no conversation".
   const sessionRows = useBrowserSessions().data?.map((row) => ({
     id: row.id,
     chat_id: (row as { chat_id?: string | null }).chat_id ?? null,
+    // Only an explicit `embedded: false` counts: a daemon that does not say is not guessed at.
+    // A visible session has a window of its own, so it is not headless either.
+    headless: row.embedded === false && !row.visible,
   }));
   const last = useLastBrowserChat(scope).data ?? null;
   const chats = useChats().data;
   // A "New task" chat is placed in the scope's project through its directory: the daemon files
   // each turn under the project its chat's directory belongs to.
   const projects = useProjects().data;
-  const scopeProjectId = scopeProject(scope);
+  const scopeProjectId = boundProject;
   const scopeRoot =
     scopeProjectId === null
       ? null
@@ -80,7 +111,11 @@ export function AgentPanel() {
 
   const chatId = agentTab
     ? chatForSession(sessionRows, tab.sessionId ?? "")
-    : (createdChat ?? last?.chat_id ?? null);
+    : ownerTab
+      ? (ownerRow?.conversation_id ?? createdChat)
+      : (createdChat ?? last?.chat_id ?? null);
+  const openedHeadless =
+    chatId !== null && (sessionRows?.some((row) => row.chat_id === chatId && row.headless) ?? false);
 
   const transcript = useChatTranscript(chatId).data;
   const send = useSendMessage(chatId ?? "");
@@ -161,9 +196,35 @@ export function AgentPanel() {
     );
   }
 
-  const newTaskOpen = chatId === null && drafting === tabKey;
+  // An owner tab with no bound project has only the project picker, no composer.
+  if (ownerTab && boundProject === null) {
+    return (
+      <section className="agent-panel" aria-label="Agent">
+        <div className="agent-panel-empty">
+          <Select
+            density="sm"
+            block
+            aria-label="Agent project"
+            value=""
+            onChange={(event) => chooseTabProject(tab.id, event.target.value || null)}
+          >
+            <option value="">Pick a project…</option>
+            {(projects ?? []).map((p) => (
+              <option key={p.project_id} value={p.project_id}>
+                {p.project_id}
+              </option>
+            ))}
+          </Select>
+        </div>
+      </section>
+    );
+  }
 
-  if (chatId === null && !newTaskOpen) {
+  // An owner tab of a bound project shows the composer at once: writing creates a conversation and
+  // binds it to the tab.
+  const newTaskOpen = chatId === null && (drafting === tabKey || (ownerTab && boundTreeId === null));
+
+  if (chatId === null && !newTaskOpen && boundTreeId === null) {
     return (
       <section className="agent-panel" aria-label="Agent">
         <div className="agent-panel-empty">
@@ -201,8 +262,11 @@ export function AgentPanel() {
       setBusy(true);
       const key = tabKey;
       const view = viewKey;
-      createBrowserTask(words, scopeRoot)
+      const bindTo =
+        ownerTab && boundProject !== null ? { tabId: tab.id, project: boundProject, url: tab.url } : null;
+      (bindTo === null ? createBrowserTask(words, scopeRoot) : createBrowserTask(words, scopeRoot, bindTo))
         .then((started) => {
+          void queryClient.invalidateQueries({ queryKey: ownerAgentKeys.tabs });
           // The scope's newest conversation and the chat list both changed: without this a
           // return to the tab would show the empty state again and invite a duplicate task.
           refreshLinks();
@@ -300,9 +364,41 @@ export function AgentPanel() {
           )}
         </header>
       )}
+      {boundTreeId !== null && (
+        <header className="agent-panel-header">
+          <h2 className="agent-panel-title">{treeInfo?.title ?? "Tree"}</h2>
+          <p className="agent-panel-link">
+            {treeInfo?.state ?? ""}
+            {isDriving(ownerRow) ? " · Agente a conduzir" : ""}
+          </p>
+        </header>
+      )}
+      {approvals.approvals.map((a) => (
+        <div key={a.id} className="agent-panel-approval" role="group" aria-label={`Approval for ${a.site}`}>
+          <Button
+            variant="primary"
+            disabled={approvals.answer.isPending}
+            onClick={() => approvals.answer.mutate({ id: a.id, allow: true })}
+          >
+            {`Permitir ${a.site}`}
+          </Button>
+          <Button
+            disabled={approvals.answer.isPending}
+            onClick={() => approvals.answer.mutate({ id: a.id, allow: false })}
+          >
+            Recusar
+          </Button>
+        </div>
+      ))}
       <div className="agent-panel-body">
         {chatId !== null && <MessageList messages={listed(transcript?.turns)} />}
       </div>
+      {openedHeadless && (
+        <p className="agent-panel-note">This task opened its page headless: there is no tab to show it in.</p>
+      )}
+      {refusedReason !== null && (
+        <p className="agent-panel-note">{`Not delivered to the conversation: ${refusedReason}`}</p>
+      )}
       {error !== null && <ErrorNote>{error}</ErrorNote>}
       <div className="agent-panel-composer">
         <ComposerBox

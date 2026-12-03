@@ -1,4 +1,4 @@
-//! What the driver does when a green branch does not merge (autonomy-trees spec B4).
+//! What the driver does when a green branch does not merge.
 //!
 //! - A merge the queue refused for a passing cause (a lock, a fetch, the queue itself) is not a
 //!   verdict on the branch: the branch stays `green`, waits a backoff of minutes on the ladder
@@ -77,6 +77,7 @@ pub(super) fn clear(job: &mut TreeJob, name: &str) -> bool {
         return false;
     };
     let had = branch.extra.remove(MERGE_RETRIES).is_some();
+    branch.extra.remove(super::merge_gate::HOLD_PARKED);
     branch.extra.remove(MERGE_BACKOFF_UNTIL).is_some() || had
 }
 

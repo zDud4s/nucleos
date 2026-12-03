@@ -1,10 +1,7 @@
 //! The slash commands a conversation can offer, read off disk.
 //!
-//! Verified against the CLI before any of this was written, because the whole feature turns on one
-//! question nothing in this repository could answer: a command typed into the composer is sent as
-//! ordinary prompt text, so does `claude -p "/thing"` expand it or pass it through? It expands it —
-//! the run answers `Launching skill: thing` and the file's body arrives as the prompt. Without that
-//! the picker below would insert text the model reads literally.
+//! A command typed into the composer is sent as ordinary prompt text, and `claude -p "/thing"`
+//! expands it (the file's body arrives as the prompt); the picker below relies on that.
 
 use std::path::{Path, PathBuf};
 
@@ -75,29 +72,23 @@ const CEILING: usize = 400;
 
 /// The longest front matter this will read before deciding a file has none.
 ///
-/// A command body is prose and can be long; front matter is a handful of keys. Reading past this
-/// looking for a closing fence is reading the body, which is how a whole command ends up displayed
-/// as its own description.
+/// Reading past this looking for a closing fence would read the body, and a whole command would
+/// end up displayed as its own description.
 const FRONT_MATTER_LINES: usize = 40;
 
 /// Where personal and plugin commands live, or `None` when this machine has no home directory.
 ///
-/// The same door `sessions::default_root` opens, one level up: both of them are reading the
-/// editor's own folder, and a second way of finding it is a second thing to be wrong.
+/// The same door `sessions::default_root` opens, one level up; keep a single way of finding it.
 pub fn home() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
 /// Every command this conversation could run, project first.
 ///
-/// Three sources, in the order the CLI resolves them, and each one is a different promise: the
-/// project's commands belong to this checkout, the personal ones travel with the person, and a
-/// plugin's are whatever it shipped. Ordered so that a name defined in more than one place shows
-/// the closest one first — which is also the one the CLI runs.
+/// Three sources, in the order the CLI resolves them: project, personal, plugin. A name defined in
+/// more than one place shows the closest one first, which is also the one the CLI runs.
 ///
-/// Absence at any source is nothing, never an error. A directory with no `.claude/commands/` in it
-/// is the ordinary case, and a conversation that refused to offer anything because one folder was
-/// missing would be refusing over the normal state of the world.
+/// Absence at any source is nothing, never an error.
 pub fn available(cwd: Option<&Path>, home: Option<&Path>) -> Vec<Command> {
     let mut found = Vec::new();
 
@@ -126,13 +117,11 @@ pub fn available(cwd: Option<&Path>, home: Option<&Path>) -> Vec<Command> {
         &mut found,
     );
 
-    // Installed plugins only. The `marketplaces/` tree beside this one lists what COULD be added,
-    // and a command from a plugin nobody installed is a command the CLI refuses — the picker would
-    // be offering doors that are not there.
+    // Installed plugins only: the `marketplaces/` tree beside this one lists plugins that were never
+    // added, and the CLI refuses their commands.
     //
-    // This reads a layout Claude Code owns rather than one it documents. It degrades the right way:
-    // a shape that changed reads as no plugin commands, never as wrong ones, because every level
-    // below is walked rather than guessed at.
+    // This reads a layout Claude Code owns but does not document. A changed shape reads as no
+    // plugin commands, never as wrong ones, because every level is walked rather than guessed at.
     let cache = home.join(".claude/plugins/cache");
     for marketplace in folders(&cache) {
         for plugin in folders(&marketplace) {
@@ -148,8 +137,6 @@ pub fn available(cwd: Option<&Path>, home: Option<&Path>) -> Vec<Command> {
                     &mut found,
                 );
                 // A plugin's skills are typed `plugin:skill`, the same shape its commands take.
-                // None on this machine declares itself invocable, so this adds nothing today — and
-                // it is here so that the day one does, it is not a second thing to remember.
                 collect_skills(
                     &version.join("skills"),
                     &format!("{name}:"),
@@ -166,18 +153,12 @@ pub fn available(cwd: Option<&Path>, home: Option<&Path>) -> Vec<Command> {
 /// The directories directly inside `at`, or nothing when it cannot be read.
 /// Whether a path is a directory, THROUGH a link.
 ///
-/// `std::fs::metadata` and never `DirEntry::metadata`, which is the bug this function exists to
-/// stop happening again: the `DirEntry` method does not traverse links — it answers about the link
-/// itself — so on Windows a junction comes back `is_dir() == false` and is skipped as though it were
-/// a file. Every user-invocable skill on the machine this was found on is a junction into a folder
-/// kept elsewhere, so the picker offered five plugin commands and none of the seventeen skills, and
-/// the code carried a comment claiming it had handled exactly this.
+/// Use `std::fs::metadata`, never `DirEntry::metadata`: the latter does not traverse links, so on
+/// Windows a junction comes back `is_dir() == false` and is skipped as though it were a file.
 ///
-/// Following links is right HERE and wrong in `mentions.rs`, which refuses to. That module walks a
-/// project and promises containment: a link inside it pointing anywhere else is how a walk rooted at
-/// a checkout ends up reading a home directory. This one reads paths a person put into their own
-/// `.claude/` on purpose, one level deep, taking nothing but front matter — and the CLI resolves
-/// them too, so refusing would mean offering fewer commands than the tool actually has.
+/// Following links is right HERE and wrong in `mentions.rs`, which promises containment to a
+/// project root. This one reads paths a person put into their own `.claude/` on purpose, one level
+/// deep, taking nothing but front matter, and the CLI resolves them too.
 fn is_directory(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|meta| meta.is_dir())
@@ -198,18 +179,13 @@ fn folders(at: &Path) -> Vec<PathBuf> {
 /// Reads one `commands/` tree into `found`, naming each file `<prefix><namespace>name`.
 /// Every user-invocable skill under a `.claude/` folder, offered by the name it is typed as.
 ///
-/// Skills are the other half of what a slash opens, and on this CLI they are most of it: the help
-/// for `--disable-slash-commands` reads "Disable all skills", and a machine can easily have dozens
-/// of skills and not one `commands/` folder. Listing only `commands/` is why the picker came up
-/// empty on a machine full of things to run.
+/// Skills are the other half of what a slash opens; a machine can have many and no `commands/`.
 ///
-/// One level deep and no namespaces. A command's folder is a namespace the CLI types with a colon;
-/// a skill's folder IS the skill, and the file inside it is always `SKILL.md`. Walking deeper would
-/// find the reference files a skill ships beside itself and offer each of them as its own command.
+/// One level deep and no namespaces: a skill's folder IS the skill and the file inside is always
+/// `SKILL.md`. Walking deeper would offer a skill's reference files as commands.
 ///
-/// Named by the DIRECTORY and not by the front matter's `name`. The two normally agree and where
-/// they disagree the directory is what works — this repository's own instructions say `/graphify`
-/// is typed for a skill whose front matter calls itself `graphify-windows`.
+/// Named by the DIRECTORY, not the front matter's `name`; where they disagree the directory is
+/// what works (`/graphify` for a skill whose front matter says `graphify-windows`).
 fn collect_skills(root: &Path, prefix: &str, source: Source, found: &mut Vec<Command>) {
     let Ok(reader) = std::fs::read_dir(root) else {
         return;
@@ -218,9 +194,7 @@ fn collect_skills(root: &Path, prefix: &str, source: Source, found: &mut Vec<Com
         if found.len() >= CEILING {
             return;
         }
-        // Through the link, which `DirEntry::metadata` does not do — see `is_directory`. This is
-        // where getting it wrong cost the most: a skill library kept elsewhere and junctioned into
-        // `.claude/skills` is the ordinary setup, and every one of those skills was invisible.
+        // Through the link, which `DirEntry::metadata` does not do — see `is_directory`.
         if !is_directory(&item.path()) {
             continue;
         }
@@ -259,10 +233,8 @@ fn collect(root: &Path, prefix: &str, source: Source, found: &mut Vec<Command>) 
             let Some(name) = item.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            // Through the link too. A namespace folder can be one as easily as a skill can, and a
-            // walk that stopped at it would drop every command underneath. Cycles are not a
-            // hazard here even so: `DEPTH` bounds the descent and `CEILING` bounds the count, so a
-            // link pointing back at an ancestor ends the walk rather than continuing it forever.
+            // Through the link too. Cycles are bounded: `DEPTH` bounds the descent and `CEILING`
+            // the count, so a link back at an ancestor ends the walk.
             if is_directory(&item.path()) {
                 if depth + 1 < DEPTH {
                     // A folder is a namespace, and the CLI types it with a colon.
@@ -270,8 +242,7 @@ fn collect(root: &Path, prefix: &str, source: Source, found: &mut Vec<Command>) 
                 }
                 continue;
             }
-            // `.md` and nothing else. This folder collects notes, backups and whatever an editor
-            // leaves behind, and each of those offered as a command is a command that does nothing.
+            // `.md` and nothing else: the folder also collects notes, backups and editor leftovers.
             let Some(stem) = name.strip_suffix(".md") else {
                 continue;
             };
@@ -295,9 +266,8 @@ fn collect(root: &Path, prefix: &str, source: Source, found: &mut Vec<Command>) 
 
 /// The commands worth offering for what has been typed after the slash.
 ///
-/// Matched against the whole name, namespace included, because the namespace is part of what gets
-/// typed: somebody reaching for `/ops:deploy` starts by typing `ops`. An empty query is everything,
-/// which is what pressing `/` asks for.
+/// Matched against the whole name, namespace included, because it is part of what gets typed. An
+/// empty query is everything.
 pub fn matching(commands: &[Command], query: &str) -> Vec<Command> {
     let needle = query.trim().to_lowercase();
     let mut hits: Vec<Command> = commands
@@ -306,7 +276,7 @@ pub fn matching(commands: &[Command], query: &str) -> Vec<Command> {
         .cloned()
         .collect();
     // A name that STARTS with what was typed before one that merely contains it, then alphabetical
-    // — the same rule the file picker follows, because it is the same gesture.
+    // (the file picker's rule).
     hits.sort_by_key(|command| {
         let name = command.name.to_lowercase();
         (
@@ -319,25 +289,17 @@ pub fn matching(commands: &[Command], query: &str) -> Vec<Command> {
 
 /// The `description` and `argument-hint` out of a command file's front matter.
 ///
-/// A file without front matter is a command all the same: the body IS the command, and a
-/// description is a label on it. So anything unparseable answers `None` rather than guessing — a
-/// dangling fence in particular, where reading on would hand back a whole command body as its own
-/// one-line description and fill the picker with it.
+/// A file without front matter is a command all the same. Anything unparseable answers `None`
+/// rather than guessing, a dangling fence in particular.
 /// What a command or skill's front matter says about itself.
-///
-/// A struct rather than the pair this returned, because skills brought a third fact and a growing
-/// tuple is a growing chance of two `Option<String>` being read the wrong way round at a call site.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FrontMatter {
     pub description: Option<String>,
     pub hint: Option<String>,
     /// Whether a person may invoke this by typing its name.
     ///
-    /// Only skills carry it, and it is the whole reason skills can be listed at all: of the ones on
-    /// this machine, the personal ones mostly say `true` and every project skill says nothing —
-    /// those are the workflow's own, invoked by an orchestrator and not by a person. Offering them
-    /// would put doors in the picker that do not open, which is the failure `available` already
-    /// refuses for uninstalled plugins.
+    /// Only skills carry it. Project skills mostly say nothing: they are the workflow's own,
+    /// invoked by an orchestrator, and offering them would list commands that do not open.
     pub user_invocable: bool,
     /// The `allowed-tools` key. Read only so the command can be marked partial: no engine here
     /// enforces it.
@@ -382,8 +344,7 @@ pub fn described(body: &str) -> FrontMatter {
             "argument-hint" => hint = Some(value),
             "allowed-tools" => allowed_tools = Some(value),
             "model" => model = Some(value),
-            // Skills declare this; commands have no such key and never set it. Only `true` counts,
-            // so a value nobody can parse leaves a skill out of the picker rather than in it.
+            // Skills declare this; commands never set it. Only `true` counts.
             "user-invocable" => user_invocable = value.eq_ignore_ascii_case("true"),
             _ => {}
         }
@@ -408,9 +369,7 @@ mod tests {
     /// Points `link` at `target` as a directory link, or answers `false` if this account cannot.
     ///
     /// A junction on Windows rather than a symlink, matching `worktree.rs`: `CreateSymbolicLink`
-    /// needs elevation or Developer Mode and `mklink /J` needs neither, so the junction is both the
-    /// case a normal Windows account actually has and the one a test can build. Rust reports it
-    /// through `FileType::is_symlink`, which is exactly what made it invisible.
+    /// needs elevation or Developer Mode and `mklink /J` needs neither.
     fn link_directory(link: &Path, target: &Path) -> bool {
         #[cfg(windows)]
         {
@@ -432,12 +391,8 @@ mod tests {
 
     /// A skill kept elsewhere and linked into `.claude/skills` is still a skill.
     ///
-    /// This is the failure the picker actually had, and it read as "slash commands do not work":
-    /// `DirEntry::metadata` answers about the LINK, not about what it points at, so on Windows a
-    /// junction is `is_dir() == false` and every linked skill was skipped as though it were a file.
-    /// A skill library kept in one folder and linked into `.claude/skills` is the ordinary way to
-    /// have one — on the machine this was found on, seventeen of twenty-three skills were junctions
-    /// and not one of them was offered.
+    /// `DirEntry::metadata` answers about the LINK, so on Windows a junction is `is_dir() == false`
+    /// and a linked skill would be skipped as though it were a file.
     #[test]
     fn a_skill_linked_in_from_elsewhere_is_offered_like_any_other() {
         let dir = tempfile::tempdir().unwrap();
@@ -448,10 +403,8 @@ mod tests {
             "---\nname: impeccable\ndescription: Make it impeccable\nuser-invocable: true\n---\n\nDo it.\n",
         );
         let home = dir.path().join("home");
-        // Joined component by component, so every separator is the platform's own. A `/` inside one
-        // of these strings survives into the argument `mklink` is handed, and cmd reads `/skills` as
-        // a switch — which fails the link, takes the skip path below, and leaves a test that passes
-        // while asserting nothing. That happened once already.
+        // Joined component by component, so every separator is the platform's own: cmd reads a `/`
+        // in the `mklink` argument as a switch, which fails the link and makes the test vacuous.
         let skills = home.join(".claude").join("skills");
         std::fs::create_dir_all(&skills).unwrap();
 
@@ -459,8 +412,7 @@ mod tests {
             &skills.join("impeccable"),
             &dir.path().join("elsewhere").join("impeccable"),
         ) {
-            // Nothing is asserted on an account that cannot make a link, and saying so is better
-            // than a green tick that proved nothing.
+            // Nothing is asserted on an account that cannot make a link.
             eprintln!("skipped: this account cannot create a directory link");
             return;
         }
@@ -496,7 +448,7 @@ mod tests {
     }
 
     /// A folder under `commands/` is a namespace, and the CLI types it with a colon. Offering
-    /// `/deploy` for a file at `commands/ops/deploy.md` would offer a command that does not exist.
+    /// `/deploy` for `commands/ops/deploy.md` would offer a command that does not exist.
     #[test]
     fn a_command_in_a_folder_carries_its_folder_as_a_namespace() {
         let dir = tempfile::tempdir().unwrap();
@@ -562,8 +514,7 @@ mod tests {
         assert_eq!(found[0].source, Source::Personal);
     }
 
-    /// Only `.md`. The folder collects notes, backups and whatever an editor leaves behind, and
-    /// every one of those offered as a command is a command that does nothing.
+    /// Only `.md`: the folder also collects notes, backups and editor leftovers.
     #[test]
     fn anything_that_is_not_a_markdown_file_is_not_a_command() {
         let dir = tempfile::tempdir().unwrap();
@@ -624,9 +575,7 @@ mod tests {
 
     const SKILL: &str = "---\nname: audit\ndescription: Check the work\nargument-hint: \"[area]\"\nuser-invocable: true\n---\n\nDo the audit.\n";
 
-    /// The bug this was written for: a machine with dozens of skills and not one `commands/` folder
-    /// showed an empty picker. Slash opens both on this CLI — its own help for
-    /// `--disable-slash-commands` reads "Disable all skills" — and the daemon looked at one of them.
+    /// A machine with many skills and no `commands/` folder must not show an empty picker.
     #[test]
     fn a_user_invocable_skill_is_offered_like_a_command() {
         let home = tempfile::tempdir().unwrap();
@@ -641,9 +590,7 @@ mod tests {
         assert_eq!(found[0].source, Source::Personal);
     }
 
-    /// And one that does not say so is left out. Every skill this project ships is of that kind —
-    /// they are the workflow's own, driven by an orchestrator — and putting them in the picker
-    /// would offer sixteen doors that do not open to anybody who types.
+    /// A skill that does not say so is left out; the project's own are driven by an orchestrator.
     #[test]
     fn a_skill_that_does_not_declare_itself_invocable_is_not_offered() {
         let home = tempfile::tempdir().unwrap();
@@ -656,9 +603,7 @@ mod tests {
         assert!(available(None, Some(home.path())).is_empty());
     }
 
-    /// The directory is the name, not the front matter's. They normally agree; where they disagree
-    /// the directory is what a person types — this repository's own instructions say `/graphify`
-    /// for a skill whose front matter calls itself `graphify-windows`.
+    /// The directory is the name, not the front matter's (`/graphify` vs `graphify-windows`).
     #[test]
     fn a_skill_is_named_by_its_folder_and_not_by_its_front_matter() {
         let home = tempfile::tempdir().unwrap();
@@ -693,9 +638,8 @@ mod tests {
         assert_eq!(found[0].source, Source::Project);
     }
 
-    /// A skill folder holds the reference files it ships beside `SKILL.md`. Walking into them would
-    /// offer each as its own command, which is the trap `collect`'s `.md`-only rule already avoids
-    /// for the other half of this picker.
+    /// A skill folder holds reference files beside `SKILL.md`; walking into them would offer each
+    /// as its own command.
     #[test]
     fn what_a_skill_ships_beside_itself_is_not_offered_as_a_command() {
         let home = tempfile::tempdir().unwrap();

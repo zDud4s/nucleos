@@ -50,6 +50,7 @@ import json
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -68,7 +69,7 @@ PENDING_TTL_SECONDS = 30 * 60
 PENDING_RECHECK_SECONDS = 15
 SESSION_ID_SHAPE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
-# Task claims (spec 2026-10-22). An interactive session tells the daemon it is alive so that the
+# Task claims. An interactive session tells the daemon it is alive so that the
 # claims it holds stay alive, and hears back what happened to them. A run never does this: it is a
 # holder by its own id, which the daemon reads off its key.
 CLAIMS_DIR_ENV = "NUCLEOS_CLAIMS_DIR"
@@ -121,6 +122,24 @@ ASK_WAIT_TIMEOUT_SECONDS = 2_590_200
 # up (a locked or exhausted database), which says nothing about the key. Three tries in all, about
 # 1.5 s of waiting, and the last 503 still fails closed like any other error.
 GATE_UNAVAILABLE_RETRY_DELAYS_SECONDS = (0.5, 1.0)
+# One attempt at the run gate waits this long for the daemon (D5; it was 5 s, which a daemon busy
+# with a build cut off and the call was refused as if the daemon had said no). A timeout is retried
+# once and, if it repeats, reported as transient rather than as a refusal. It must stay strictly
+# above the daemon's own budget for one decision (`hooks::HOOK_BUDGET`, 15 s), so a slow judge or
+# git probe is cut short there and the decision still arrives; a test in `core/src/hooks.rs` reads
+# this literal and pins the order. Far below the CLI's own timeout on the hook entry
+# (`autopilot::HOOK_TIMEOUT_SECONDS`, thirty days), so the CLI never cuts the hook first.
+GATE_TIMEOUT_SECONDS = 20
+GATE_TIMEOUT_RETRIES = 1
+
+
+def is_timeout(exc) -> bool:
+    """Whether `exc` is the daemon not answering in time, as opposed to answering no or being down."""
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return True
+    return isinstance(exc, urllib.error.URLError) and isinstance(
+        exc.reason, (socket.timeout, TimeoutError)
+    )
 
 
 def governed_git_verb(command: str) -> str:
@@ -428,7 +447,7 @@ def run_token():
 
 
 def read_control_token(cwd: str, git_timeout=10, print_timeout=20, total_timeout=None):
-    """`(token, why)`: the token or None, and why none (`"repo"` or `"token"`).
+    """`(token, why)`: the token or None, and why none (`"repo"`, `"token"` or `"sandbox"`).
 
     Raises nothing and never denies, so a caller that must stay silent (the follow-up that
     reports a settled request) can use it; `control_token` turns the failure into its denials.
@@ -441,6 +460,12 @@ def read_control_token(cwd: str, git_timeout=10, print_timeout=20, total_timeout
     from_run = run_token()
     if from_run:
         return from_run, None
+
+    # A sandbox account has no business asking the daemon binary for its control token: the
+    # interactive search runs `git` and the daemon's own `--print-token` from inside the sandbox.
+    # The spawn sets this variable (sandbox plan D4); a run without its own key gets none.
+    if os.environ.get("NUCLEOS_SANDBOX_ACCOUNT"):
+        return None, "sandbox"
 
     deadline = None if total_timeout is None else time.monotonic() + total_timeout
 
@@ -765,19 +790,51 @@ def claims_exchange(payload, want_incidents=False, force=False, now=None):
 # `node_open` records the agent that opened the node. The model cannot write `agent_id` into a hook
 # input, so the hook stamps it into the tool call itself, over whatever the model passed.
 NODE_OPEN_TOOL = "mcp__nucleos__node_open"
+# The launching tools: the hook stamps the session id into them so the daemon records which Claude
+# Code session launched the run / tree (`runs.launching_session_id`, the root's
+# `work_nodes.launching_session_id`). Same stamp as the task tools, same overwrite of model values.
+# `node_open` is not one: its `session_id` is also the binding the scope fence reads, so stamping it
+# would bind every child a session opens; a root opened with its own `session_id` is recorded anyway.
+LAUNCH_TOOLS = ("mcp__nucleos__create_run", "mcp__nucleos__tree_launch")
 TASK_TOOLS = tuple(f"mcp__nucleos__task_{name}" for name in ("list", "claim", "release", "done", "report", "decline"))
-INCIDENTS_HEADER = (
-    "Live incidents in this project. Before fixing anything outside your own task, claim it with "
-    "mcp__nucleos__task_claim, and if you do not win, leave it:\n"
-)
+# Tickets are pushed by assignment: the daemon
+# sends only this session's own tickets (held, offered with a live offer) plus the one `master-red`
+# line, each already under its header (`http/tasks_session.rs::header`). These are the same texts,
+# used for an entry that arrives without one, so the session is never shown a bare incident.
+TICKET_HEADERS = {
+    "assigned": (
+        "Ticket is assigned to you. Work it, or call `task_decline` with a reason. "
+        "Do not mention it to other sessions."
+    ),
+    "offered": (
+        "Ticket is offered to you: claim it or decline it with `task_decline` and a reason. "
+        "Do not mention it to other sessions."
+    ),
+    "hold": (
+        "Ticket is assigned to you (you hold it). Work it, or call `task_decline` with a reason. "
+        "Do not mention it to other sessions."
+    ),
+    "master-red": "Master is red; claim it only if your task hit it.",
+}
+TICKET_ENTRY_PREFIX = "Ticket #"
+
+
+def ticket_entry(line):
+    """One daemon entry as the text to show: it already has its header, else the assigned one."""
+    if line.startswith(TICKET_ENTRY_PREFIX):
+        return line
+    if "master-red" in line.split("\n", 1)[0]:
+        return TICKET_HEADERS["master-red"] + "\n" + line
+    return TICKET_HEADERS["assigned"] + "\n" + line
 
 
 def claims_context(payload, want_incidents=False, force=False, always_list=False):
     """The text this session should read before its next step, or "". Silent on every error.
 
-    Notices (a claim lost, an incident closed) come from the daemon already worded. Incidents are
-    listed only when asked, and only when the list changed since this session last saw it (or
-    `always_list`, after a compaction dropped it from the context).
+    Notices (a claim lost, an incident closed) come from the daemon already worded. Tickets are
+    listed only when asked, and only when this session's own tickets changed since it last saw them
+    (or `always_list`, after a compaction dropped them from the context). The daemon sends nothing
+    but those (D9: another session's claim cannot change the digest); with none, nothing is emitted.
     """
     try:
         answer = claims_exchange(payload, want_incidents=want_incidents, force=force)
@@ -792,7 +849,7 @@ def claims_context(payload, want_incidents=False, force=False, always_list=False
             path = claims_state_path(payload.get("session_id"))
             state = _claims_state(path) if path else {}
             if incidents and (always_list or digest != state.get("incidents")):
-                parts.append(INCIDENTS_HEADER + "\n".join(f"- {line}" for line in incidents))
+                parts.append("\n\n".join(ticket_entry(line) for line in incidents))
             if path and state.get("incidents") != digest:
                 # Also stored when the list went empty, so that the same list coming back is news.
                 state["incidents"] = digest
@@ -861,15 +918,18 @@ def report_outcome(payload: dict) -> None:
         body = json.dumps(
             {
                 "run_id": run_id,
+                "engine": "claude",
                 "tool_name": payload.get("tool_name", ""),
                 "tool_input": payload.get("tool_input", {}),
                 "tool_response": payload.get("tool_response", {}),
                 "event": payload.get("hook_event_name", ""),
                 "tool_use_id": payload.get("tool_use_id"),
+                "cwd": payload.get("cwd"),
+                "session_id": payload.get("session_id"),
             }
         ).encode()
         request = urllib.request.Request(
-            f"{daemon_url}/hooks/posttooluse",
+            f"{daemon_url}/hooks/node-gate-post",
             data=body,
             headers={
                 "Authorization": f"Bearer {token}",
@@ -1034,7 +1094,7 @@ def verify_hint(payload: dict, now=None) -> str:
         return ""
 
 
-# The conductor policy (spec 2026-10-30, 2.2-2.3). A top-level session launches agents and trees and
+# The conductor policy. A top-level session launches agents and trees and
 # does not work source by hand. Local and fail-open: it must not cost latency, must not depend on the
 # daemon, and a broken guard must not take a person's session down.
 #
@@ -1059,7 +1119,9 @@ CONDUCTOR_FEED_TIMEOUT_SECONDS = 1
 WORKFLOW_POINTER = (".nucleos", "workflow", "project.json")
 CONDUCTOR_TOOLS = ("Agent", "Task", "Skill", "TodoWrite", "AskUserQuestion", "ExitPlanMode", "ToolSearch",
                    "TaskOutput", "BashOutput", "SendMessage", "LSP", "Monitor", "TaskStop",
-                   "TaskCreate", "TaskList", "TaskGet", "TaskUpdate", "ListAgents")
+                   "TaskCreate", "TaskList", "TaskGet", "TaskUpdate", "ListAgents",
+                   # How the root watches its trees: wakeups and cron jobs that re-prompt it.
+                   "ScheduleWakeup", "CronCreate", "CronDelete", "CronList")
 CONDUCTOR_MATERIAL_DIRS = (".nucleos",)
 CONDUCTOR_METACHARACTERS = (";", "&", "|", "<", ">", "`", "$(", "\n", "\r")
 CONDUCTOR_GIT_READS = ("status", "log", "diff", "show", "rev-parse", "ls-tree", "cat-file")
@@ -1068,10 +1130,11 @@ CONDUCTOR_HEAVY_PROGRAMS = ("cargo", "cargo.exe", "go", "go.exe", "npx", "npx.cm
 CONDUCTOR_REFUSAL = (
     "This session is a conductor: launch an agent (`Agent`, `create_run`) or a tree (`tree_launch`) "
     "instead of doing this by hand. The root may itself run `scripts/gates.sh`, "
-    "`python scripts/heavy.py cargo|go|npx|npm ...`, `python <workflow bundle>/scripts/spec_loop.py start ...`, "
+    "`python scripts/heavy.py cargo|go|npx|npm ...`, `<workflow bundle>/scripts/spec_loop.py start`, "
     "read-only git, `nucleos-core.exe --land` / "
-    "`--verify-ticket N`, `scripts/run-daemon.ps1`, Read/Grep/Glob up to ~15k tokens per call, and small "
-    "Edit/Write changes (at most 2 files and 40 changed lines per owner prompt). "
+    "`--verify-ticket N`, `scripts/run-daemon.ps1`, Read/Grep/Glob up to ~15k tokens per call, small "
+    "Edit/Write changes inside the project (at most 2 files and 40 changed lines per owner prompt) "
+    "and plain read-only shell (`ls`, `pwd`, `cat`/`head`/`tail`/`wc` of a named file). "
     "If you are the owner, start the prompt with `manual:` (one prompt) or `manual:on` (until "
     "`manual:off`) for what neither the root nor an agent may do."
 )
@@ -1140,6 +1203,30 @@ def conductor_mode(state):
         return CONDUCTOR_UNREADABLE_MODE
     mode = loaded.get("mode") if isinstance(loaded, dict) else None
     return mode if mode in CONDUCTOR_MODES else CONDUCTOR_UNREADABLE_MODE
+
+
+def conductor_config(state):
+    """The optional keys of `<state_dir>/conductor.json` beyond `mode`, each validated; `{}` on any
+    problem. `escape_prefix` (str), `allow_read_roots` and `allow_commands` (lists of str)."""
+    try:
+        state_dir = state.get("state_dir")
+        if not isinstance(state_dir, str) or not state_dir:
+            return {}
+        with open(os.path.join(state_dir, CONDUCTOR_FILE), encoding="utf-8-sig") as handle:
+            loaded = json.load(handle)
+        if not isinstance(loaded, dict):
+            return {}
+        config = {}
+        prefix = loaded.get("escape_prefix")
+        if isinstance(prefix, str) and prefix.strip():
+            config["escape_prefix"] = prefix.strip().lower()
+        for key in ("allow_read_roots", "allow_commands"):
+            value = loaded.get(key)
+            if isinstance(value, list):
+                config[key] = [v.strip() for v in value if isinstance(v, str) and v.strip()]
+        return config
+    except Exception:
+        return {}
 
 
 def conductor_flag_path(session_id, state):
@@ -1213,16 +1300,17 @@ def conductor_prompt(payload, state):
             pass  # never keep the `manual:` flag below from being handled
         prompt = payload.get("prompt")
         head = prompt.strip().lower() if isinstance(prompt, str) else ""
-        if head.startswith("manual:off"):
+        escape = conductor_config(state).get("escape_prefix", "manual:")
+        if head.startswith(escape + "off"):
             if os.path.exists(path):
                 os.remove(path)
             return
-        if not head.startswith("manual:"):
+        if not head.startswith(escape):
             # A sticky `manual:on` survives ordinary prompts; a one-prompt `manual:` does not.
             if os.path.exists(path) and not _conductor_flag_sticky(path):
                 os.remove(path)
             return
-        sticky = head.startswith("manual:on")
+        sticky = head.startswith(escape + "on")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
@@ -1426,7 +1514,14 @@ def _conductor_material_read_refusal(tool, tool_input, state, cwd):
             or ".." in re.split(r"[\\/]", pattern)
         ):
             return CONDUCTOR_REFUSAL
-    return "" if _conductor_material(_conductor_path(path, cwd), state, cwd) else CONDUCTOR_REFUSAL
+    target = _conductor_path(path, cwd)
+    if _conductor_material(target, state, cwd):
+        return ""
+    # Extra read-only roots the owner named in conductor.json; never a place to write.
+    for root in conductor_config(state).get("allow_read_roots", []):
+        if _under(target, _conductor_path(root, cwd)):
+            return ""
+    return CONDUCTOR_REFUSAL
 
 
 def _conductor_write_refusal(tool, tool_input, state, cwd, session_id=None):
@@ -1701,7 +1796,10 @@ def _conductor_git_accepts(tokens, cwd):
         # Only the yes/no question; the other forms print or walk, and stay with an agent.
         return len(args) == 3 and args[0] == "--is-ancestor" and not any(a.startswith("-") for a in args[1:])
     if verb == "branch":
-        return args[:1] == ["--list"] and not any(arg.startswith("-") for arg in args[1:])
+        if args[:1] == ["--list"]:
+            return not any(arg.startswith("-") for arg in args[1:])
+        # Bare listing forms only: no name (create), no -d/-m/-c/-D.
+        return all(arg in ("-a", "-r", "-v", "-vv", "--all", "--remotes", "--show-current") for arg in args)
     if verb == "worktree":
         if args[:1] == ["list"]:
             return True
@@ -1754,6 +1852,8 @@ def _conductor_small_accepts(tokens):
         return not args or (len(args) == 1 and args[0].startswith("+"))
     if name == "get-date":
         return not args or (len(args) == 2 and args[0].lower() == "-format" and not args[1].startswith("-"))
+    if name in ("pwd", "get-location"):
+        return not args
     if name in ("sleep", "start-sleep"):
         if args[:1] and args[0].lower() == "-seconds":
             args = args[1:]
@@ -1782,8 +1882,158 @@ def _conductor_env_prefix_accepts(tokens, cwd):
     )
 
 
-def _conductor_part_accepts(part, cwd):
-    """`(accepted, folder afterwards)` for one `&&` / `;` part; only `cd` moves the folder."""
+# Read-only file readers the root may point at its own state: `{name: (switches, valued flags,
+# whether the first positional is a pattern)}`. No follow mode (`tail -f`, `Get-Content -Wait`).
+CONDUCTOR_STATE_READERS = {
+    "cat": (("-n",), (), False),
+    "type": ((), (), False),
+    "head": ((), ("-n",), False),
+    "tail": ((), ("-n",), False),
+    "wc": (("-l", "-w", "-c", "-m"), (), False),
+    "get-content": (("-raw",), ("-path", "-literalpath", "-totalcount", "-head", "-first", "-tail",
+                                "-last", "-encoding"), False),
+    "select-string": (("-simplematch", "-casesensitive", "-quiet", "-list", "-notmatch", "-raw"),
+                      ("-pattern", "-path", "-literalpath", "-context", "-encoding"), True),
+}
+# `(<reader>).Substring(N[, M])`, the PowerShell way to page a big tool-results file.
+CONDUCTOR_SUBSTRING = re.compile(
+    r"\(\s*(?P<inner>[^()]+?)\s*\)\.substring\(\s*[0-9]+\s*(?:,\s*[0-9]+\s*)?\)", re.IGNORECASE
+)
+
+
+def _conductor_state_read_target(path, state, cwd):
+    """Whether a reader's file lies in conductor material or a Claude Code `tool-results` folder.
+    No wildcards: what they expand to is not the path checked here."""
+    if not path or any(mark in path for mark in "*?["):
+        return False
+    target = _conductor_path(path, cwd)
+    if _conductor_material(target, state, cwd):
+        return True
+    claude_projects = _conductor_path(os.path.join("~", ".claude", "projects"), cwd)
+    if not _under(target, claude_projects) or target == claude_projects:
+        return False
+    return "tool-results" in os.path.relpath(target, claude_projects).split(os.sep)[:-1]
+
+
+def _conductor_plain_read_target(path, name, cwd):
+    """An existing, wildcard-free file anywhere (the Read tool is not confined either). `cat`-like
+    readers print the whole file, so they carry the Read call budget; `head`/`tail`/`wc` are bounded."""
+    if not path or any(mark in path for mark in "*?["):
+        return False
+    target = _conductor_path(path, cwd)
+    if not os.path.isfile(target):
+        return False
+    if name in ("cat", "type", "get-content"):
+        size = os.path.getsize(target)
+        return size <= CONDUCTOR_READ_CALL_TOKENS * CONDUCTOR_READ_BYTES_PER_TOKEN
+    return True
+
+
+def _conductor_state_read_accepts(tokens, state, cwd, anywhere=False):
+    """`cat|type|head|tail|Get-Content|Select-String <file>...` whose every file is state.
+
+    The caller has already refused redirects, pipes (but a closing `| tail|head -N`) and any
+    other metacharacter, so a reader accepted here only prints.
+    """
+    name, args = tokens[0].lower(), tokens[1:]
+    spec = CONDUCTOR_STATE_READERS.get(name)
+    if spec is None or (anywhere and name == "select-string"):
+        return False
+    switches, valued, pattern_first = spec
+    paths, pattern_seen, index = [], not pattern_first, 0
+    while index < len(args):
+        arg, low = args[index], args[index].lower()
+        if name in ("head", "tail") and re.fullmatch(r"-[0-9]+", arg):
+            index += 1
+            continue
+        if low.startswith("-") and len(low) > 1:
+            if low in switches:
+                index += 1
+                continue
+            if low not in valued or index + 1 >= len(args):
+                return False
+            value = args[index + 1]
+            if low in ("-path", "-literalpath"):
+                paths.append(value)
+            elif low == "-pattern":
+                pattern_seen = True
+            elif low == "-encoding":
+                if not re.fullmatch(r"[A-Za-z0-9-]+", value):
+                    return False
+            elif not re.fullmatch(r"[0-9][0-9,]*", value):
+                return False
+            index += 2
+            continue
+        if pattern_seen:
+            paths.append(arg)
+        else:
+            pattern_seen = True
+        index += 1
+    if anywhere:
+        return bool(paths) and all(_conductor_plain_read_target(path, name, cwd) for path in paths)
+    return bool(paths) and all(_conductor_state_read_target(path, state, cwd) for path in paths)
+
+
+# `ls`-style listings: no recursion (`-R`, `-Recurse`), so the output stays one folder deep.
+CONDUCTOR_LISTERS = ("ls", "dir", "get-childitem", "gci")
+CONDUCTOR_LIST_SWITCHES = ("-name", "-force", "-file", "-directory")
+CONDUCTOR_LIST_VALUED = ("-path", "-literalpath", "-filter")
+
+
+def _conductor_list_accepts(tokens):
+    name, args, index = tokens[0].lower(), tokens[1:], 0
+    if name not in CONDUCTOR_LISTERS:
+        return False
+    while index < len(args):
+        arg, low = args[index], args[index].lower()
+        if name in ("ls", "dir"):
+            if arg.startswith("-") and len(arg) > 1:
+                if re.fullmatch(r"-[a-zA-Z1]+", arg) is None or "R" in arg:
+                    return False
+        elif low.startswith("-") and len(low) > 1:
+            if low in CONDUCTOR_LIST_SWITCHES:
+                pass
+            elif low in CONDUCTOR_LIST_VALUED and index + 1 < len(args):
+                index += 1
+            else:
+                return False
+        index += 1
+    return True
+
+
+# What may follow a pipe: filters that read the previous command's output and name no file.
+CONDUCTOR_FILTER_GREP_SWITCHES = re.compile(r"-[ivcEnF]+")
+
+
+def _conductor_filter_accepts(tokens):
+    name, args = tokens[0].lower(), tokens[1:]
+    if name in ("head", "tail"):
+        return (len(args) == 2 and args[0] == "-n" and re.fullmatch(r"[0-9]+", args[1]) is not None) or (
+            len(args) == 1 and re.fullmatch(r"-[0-9]+", args[0]) is not None
+        )
+    if name == "wc":
+        return all(arg in ("-l", "-w", "-c", "-m") for arg in args)
+    if name == "select-object":
+        return (
+            len(args) == 2
+            and args[0].lower() in ("-first", "-last")
+            and re.fullmatch(r"[0-9]+", args[1]) is not None
+        )
+    if name == "grep":
+        # Switches, then exactly one pattern: no file to read, no `-f`/`-r`.
+        rest = [arg for arg in args if CONDUCTOR_FILTER_GREP_SWITCHES.fullmatch(arg) is None]
+        return len(rest) == 1 and not rest[0].startswith("-")
+    return False
+
+
+def _conductor_part_accepts(part, cwd, state=None, reads=True):
+    """`(accepted, folder afterwards)` for one `&&` / `;` part; only `cd` moves the folder.
+    `reads` is False when the command was redirected: a state read must only print."""
+    state = state or {}
+    substring = CONDUCTOR_SUBSTRING.fullmatch(part)
+    if substring:
+        tokens = _conductor_part_tokens(substring.group("inner"))
+        return bool(reads and tokens and _conductor_state_read_accepts(tokens, state, cwd)), cwd
     # A PowerShell call operator, for the quoted program path: not for the broker, git or a `cd`.
     called = re.match(r"&\s+(?=\S)", part)
     if called:
@@ -1809,11 +2059,16 @@ def _conductor_part_accepts(part, cwd):
         or _conductor_env_prefix_accepts(tokens, cwd)
         or _conductor_git_accepts(tokens, cwd)
         or _conductor_small_accepts(tokens)
+        or _conductor_list_accepts(tokens)
+        or (reads and _conductor_state_read_accepts(tokens, state, cwd))
+        or (reads and _conductor_state_read_accepts(tokens, state, cwd, anywhere=True))
     ), cwd
 
 
 def _conductor_strip_tails(command, state, cwd):
-    """`(command without its closing `| tail -N` / `| head -N` and output redirects, ok)`."""
+    """`(command without its closing `| tail -N` / `| head -N` and output redirects, ok, any
+    redirect seen)`."""
+    seen = False
     while True:
         pipe = CONDUCTOR_PIPE_TAIL.search(command)
         if pipe:
@@ -1821,20 +2076,34 @@ def _conductor_strip_tails(command, state, cwd):
             continue
         stripped, ok, redirected = _conductor_strip_redirects(command, state, cwd)
         if not ok:
-            return command, False
+            return command, False, True
         if not redirected:
-            return command, True
+            return command, True, seen
+        seen = True
         command = stripped
 
 
 def _conductor_command_accepted(command, state, cwd):
     """Whether every `&&` / `;` part of `command` is accepted on its own, after the tails are cut."""
-    command, ok = _conductor_strip_tails(command.strip(), state, cwd)
+    command, ok, redirected = _conductor_strip_tails(command.strip(), state, cwd)
     parts = CONDUCTOR_JOIN.split(command)
     if not ok or len(parts) > CONDUCTOR_MAX_PARTS:
         return False
     for part in parts:
-        accepted, cwd = _conductor_part_accepts(part.strip(), cwd)
+        part = part.strip()
+        if "|" in part and "||" not in part:
+            # `a | filter | filter`: the first is judged like any part, the rest must be filters.
+            pieces = [piece.strip() for piece in part.split("|")]
+            if not all(pieces):
+                return False
+            accepted, _ = _conductor_part_accepts(pieces[0], cwd, state, reads=not redirected)
+            if not accepted or any(
+                not (tokens := _conductor_part_tokens(piece)) or not _conductor_filter_accepts(tokens)
+                for piece in pieces[1:]
+            ):
+                return False
+            continue
+        accepted, cwd = _conductor_part_accepts(part, cwd, state, reads=not redirected)
         if not accepted:
             return False
     return True
@@ -1846,6 +2115,12 @@ def _conductor_command_refusal(command, cwd, state=None):
     # The spelling tolerance of `claimed_land_override`, but any mention counts, not only a setting.
     if CONDUCTOR_ENV.lower() in re.sub(r"[\\`'\"+${}]", "", command).lower():
         return CONDUCTOR_ENV_REFUSAL
+    stripped = command.strip()
+    if stripped and not any(m in stripped for m in CONDUCTOR_METACHARACTERS):
+        # The owner's extra commands (conductor.json): the whole command, or it followed by arguments.
+        for allowed in conductor_config(state or {}).get("allow_commands", []):
+            if stripped == allowed or stripped.startswith(allowed + " "):
+                return ""
     return "" if _conductor_command_accepted(command, state or {}, cwd) else CONDUCTOR_REFUSAL
 
 
@@ -1892,6 +2167,49 @@ def conductor_verdict(payload, state):
     except Exception as exc:
         sys.stderr.write(f"conductor: guard failed, allowing the call ({exc})\n")
         return allowed
+
+
+CONDUCTOR_CONTEXT = (
+    "Conductor session: by hand you may use Agent/create_run/tree_launch, Read/Grep/Glob (small), "
+    "up to 2 file Edits of 40 lines inside the project, `ls`/`pwd`/`cat`/`head`/`tail`/`wc`, read-only "
+    "git, scripts/gates.sh and scripts/heavy.py. Anything else (other shell, edits outside the project) "
+    "goes to an agent."
+)
+
+
+def conductor_context(payload):
+    """The one line SessionStart tells a conductor root about what it may do by hand, or "".
+    Silent on every error and when the policy is not `on` for this session."""
+    try:
+        if payload.get("hook_event_name") != "SessionStart" or not is_root_call(payload):
+            return ""
+        return CONDUCTOR_CONTEXT if conductor_mode(conductor_state(payload)) == "on" else ""
+    except Exception:
+        return ""
+
+
+CONDUCTOR_PROMPT_REMINDER = (
+    "You are the conductor: this top-level session launches, it does not execute. Route by size: "
+    "small (one file, no decision) -> `Agent` with `wf-leaf`; medium (one feature, 2-6 files) -> "
+    "`Agent` + the `orchestrate` skill; large (several specs, or \"finish everything\") -> "
+    "`tree_launch` / `spec_finish`. See the `conduct` skill."
+)
+
+
+def conductor_prompt_reminder(payload, state=None):
+    """The decision table a top-level session gets on each owner prompt, or "". Silent on every
+    error, for a subagent, in mode `off`, for a `manual:` prompt and for harness notifications."""
+    try:
+        if payload.get("hook_event_name") != "UserPromptSubmit" or not is_root_call(payload):
+            return ""
+        state = state if isinstance(state, dict) else conductor_state(payload)
+        if conductor_mode(state) == "off" or _conductor_manual(payload, state):
+            return ""
+        if _conductor_automatic_prompt(payload.get("prompt")):
+            return ""
+        return CONDUCTOR_PROMPT_REMINDER
+    except Exception:
+        return ""
 
 
 def _conductor_probe(payload):
@@ -2096,6 +2414,102 @@ def scope_refusal(payload):
         return None
 
 
+AGENT_TOOLS = ("Agent", "Task")  # `Agent` on Claude Code 2.1.x, `Task` is the legacy alias
+AGENT_MODEL_TIMEOUT = 2.0
+AGENT_MODEL_PROMPT_CAP = 4000
+AGENT_MODEL_ALIASES = ("haiku", "sonnet", "opus")
+
+
+def rewrite_input(updated_input: dict) -> None:
+    """Rewrites the tool input and gives NO permission opinion.
+
+    Not `approve()`: that forces `allow`, which would skip the permission prompt of a spawn the
+    session would have asked about. Spike 2026-11-12: `updatedInput` alone sets `model` and the
+    session's own permissions still decide.
+    """
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": updated_input}}))
+    sys.exit(0)
+
+
+def agent_model_decision(payload: dict):
+    """Asks the daemon which model a subagent spawn gets. Returns the full `updatedInput` to emit,
+    or None for "no opinion".
+
+    The daemon records every ask (shadow included) and answers `model: null` unless the surface is
+    in apply mode, so in shadow this only asks. Interactive sessions only (a run's token has no
+    such route); a call that already names a `model` is not asked about. Fails open on everything,
+    bounded by `AGENT_MODEL_TIMEOUT`.
+    """
+    try:
+        if payload.get("tool_name") not in AGENT_TOOLS or os.environ.get("NUCLEOS_RUN_ID"):
+            return None
+        tool_input = payload.get("tool_input")
+        if not isinstance(tool_input, dict) or tool_input.get("model"):
+            return None
+        cwd = payload.get("cwd") or os.getcwd()
+        token, _why = read_control_token(cwd, total_timeout=1.0)
+        if not token:
+            return None
+        daemon_url = os.environ.get("NUCLEOS_DAEMON_URL") or DEFAULT_DAEMON_URL
+        body = {
+            "session_id": str(payload.get("session_id") or ""),
+            "subagent_type": str(tool_input.get("subagent_type") or ""),
+            "description": str(tool_input.get("description") or ""),
+            "prompt": str(tool_input.get("prompt") or "")[:AGENT_MODEL_PROMPT_CAP],
+        }
+        request = urllib.request.Request(
+            f"{daemon_url}/hooks/agent-model",
+            data=json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=AGENT_MODEL_TIMEOUT) as response:
+            answer = json.loads(response.read())
+        model = answer.get("model") if isinstance(answer, dict) else None
+        if isinstance(model, str) and model in AGENT_MODEL_ALIASES:
+            return {**tool_input, "model": model}
+    except Exception:
+        pass
+    return None
+
+
+GENERATED_CONTEXT_FILES = ("memory.md", "decisions.md", "memory-archive.md")
+
+# The same sentence as `hooks/pretool/generated_context.rs`, which refuses a governed run's edit.
+GENERATED_CONTEXT_REFUSAL = (
+    "memory.md, decisions.md and memory-archive.md are generated from the project's context "
+    "entries and take no direct edits. Add a fact with the `memory_append` tool and a decision "
+    "with the `decision_append` tool; a correction is an append with `supersedes` (find the ids "
+    "with `context_list`)."
+)
+
+
+def generated_context_refusal(payload):
+    """The refusal sentence when a file-writing tool names one of the three generated files directly
+    under the project's state dir, else None. Every failure (no pointer, odd input) is no refusal."""
+    try:
+        if payload.get("tool_name") not in SCOPE_FENCED_TOOLS:
+            return None
+        tool_input = payload.get("tool_input")
+        cwd = payload.get("cwd")
+        if not isinstance(tool_input, dict) or not isinstance(cwd, str):
+            return None
+        state_dir = _workflow_state_dir(cwd)
+        if not state_dir:
+            return None
+        want = os.path.normcase(os.path.abspath(state_dir))
+        for key in ("file_path", "notebook_path"):
+            path = tool_input.get(key)
+            if not isinstance(path, str) or not path:
+                continue
+            full = os.path.normcase(os.path.abspath(os.path.join(cwd, path)))
+            if os.path.dirname(full) == want and os.path.basename(full) in GENERATED_CONTEXT_FILES:
+                return GENERATED_CONTEXT_REFUSAL
+    except Exception:
+        return None
+    return None
+
+
 def interactive_session(payload: dict) -> None:
     """A session a person opened. Answers to the conductor policy first (`conductor_gate`), then
     refuses queue operations; may add context. The one thing it ever approves is a call to one of the
@@ -2107,12 +2521,19 @@ def interactive_session(payload: dict) -> None:
     tool = payload.get("tool_name")
     session_id = payload.get("session_id")
     tool_input = payload.get("tool_input")
+    generated = generated_context_refusal(payload)
+    if generated:
+        deny(generated)
     # The node fence: an edit outside the paths of the work node this session drives is refused
     # with the daemon's sentence. Only the file-writing tools ask, and every failure lets it through.
     if tool in SCOPE_FENCED_TOOLS:
         reason = scope_refusal(payload)
         if reason:
             deny(reason)
+    if tool in AGENT_TOOLS:
+        updated = agent_model_decision(payload)
+        if updated is not None:
+            rewrite_input(updated)
     stamping = (
         tool in TASK_TOOLS
         and isinstance(session_id, str)
@@ -2121,6 +2542,19 @@ def interactive_session(payload: dict) -> None:
     )
     # A task tool forces the registration: the daemon only believes a session id it has seen.
     claims = claims_context(payload, force=stamping)
+    if (
+        tool in LAUNCH_TOOLS
+        and isinstance(session_id, str)
+        and SESSION_ID_SHAPE.fullmatch(session_id) is not None
+        and isinstance(tool_input, dict)
+    ):
+        # Records the launching session. Like the task tools, the stamp overwrites the model's own
+        # `session_id`; the tool is approved because a rewrite rides only on an allow.
+        approve(
+            "launch: stamp the launching session id",
+            {**tool_input, "session_id": session_id},
+            claims or None,
+        )
     if stamping:
         # The ONE approval this hook ever gives, and the reason it is safe to give: the four task
         # tools only write claim rows in the daemon's own table (idempotent, no effect outside it).
@@ -2179,6 +2613,15 @@ def interactive_session(payload: dict) -> None:
         with urllib.request.urlopen(request, timeout=30) as response:
             decision = json.loads(response.read())
     except Exception as exc:
+        if is_timeout(exc):
+            # Not retried: the daemon submits the declared git request BEFORE it waits for it, so a
+            # second send could queue it twice, and this one may already be in the queue.
+            deny(
+                "the daemon did not answer in time - transient, not a refusal. The git request "
+                "this call declared may already be in the queue: do not run it another way. A "
+                "later action of this session reports how it ended; if nothing is reported, "
+                "repeat the same call"
+            )
         # Fails closed, and the wording matters: with the daemon down there is no queue to
         # order anything, so letting the command through is the one outcome that breaks the
         # guarantee silently.
@@ -2256,6 +2699,46 @@ def with_context(outputs, event, extra):
     return outputs + [extra]
 
 
+AGENT_OUTCOME_TIMEOUT = 2.0
+
+
+def agent_outcome_body(payload: dict) -> dict:
+    """The `/hooks/agent-outcome` body for a `SubagentStop` payload."""
+    body = {
+        "session_id": str(payload.get("session_id") or ""),
+        "error": bool(payload.get("error") or payload.get("is_error")),
+    }
+    for key in ("agent_id", "agent_type"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            body[key] = value
+    path = payload.get("agent_transcript_path") or payload.get("transcript_path")
+    if isinstance(path, str) and path:
+        body["transcript_path"] = path
+    return body
+
+
+def report_agent_outcome(payload: dict) -> None:
+    """Tells the daemon a subagent ended. Fails open: raises nothing, prints nothing, and is bounded
+    by `AGENT_OUTCOME_TIMEOUT` so it can neither delay nor alter the event's own output."""
+    try:
+        cwd = payload.get("cwd") or os.getcwd()
+        token, _why = read_control_token(cwd, total_timeout=1.0)
+        if not token:
+            return
+        daemon_url = os.environ.get("NUCLEOS_DAEMON_URL") or DEFAULT_DAEMON_URL
+        request = urllib.request.Request(
+            f"{daemon_url}/hooks/agent-outcome",
+            data=json.dumps(agent_outcome_body(payload)).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=AGENT_OUTCOME_TIMEOUT) as response:
+            response.read()
+    except Exception:
+        pass
+
+
 def bundle_hooks(payload: dict, extra: str = "") -> None:
     """Runs the hooks the project's pinned workflow bundles declare for this session event.
 
@@ -2273,7 +2756,8 @@ def bundle_hooks(payload: dict, extra: str = "") -> None:
     results = []
     try:
         cwd = payload.get("cwd") or os.getcwd()
-        token, _why = read_control_token(cwd, 2, 3)
+        # A run's key is refused by `/hooks/bundle` (it only opens the fixed hook routes): skip the call.
+        token, _why = (None, None) if os.environ.get("NUCLEOS_RUN_ID") is not None else read_control_token(cwd, 2, 3)
         if token:
             daemon_url = os.environ.get("NUCLEOS_DAEMON_URL") or DEFAULT_DAEMON_URL
             request = urllib.request.Request(
@@ -2346,6 +2830,11 @@ def main() -> None:
             extra = claims_context(
                 payload, want_incidents=True, force=True, always_list=(event == "SessionStart"),
             )
+            hint = conductor_context(payload) or conductor_prompt_reminder(payload)
+            if hint:
+                extra = f"{extra}\n\n{hint}" if extra else hint
+        if event == "SubagentStop" and os.environ.get("NUCLEOS_RUN_ID") is None:
+            report_agent_outcome(payload)
         bundle_hooks(payload, extra)
 
     # Refused for a person's session and for a governed run alike, before either is asked
@@ -2389,13 +2878,16 @@ def main() -> None:
     body = json.dumps(
         {
             "run_id": run_id,
+            "engine": "claude",
             "tool_name": payload.get("tool_name", ""),
             "tool_input": payload.get("tool_input", {}),
+            "cwd": payload.get("cwd"),
+            "session_id": payload.get("session_id"),
             **agent_fields(payload),
         }
     ).encode()
     request = urllib.request.Request(
-        f"{daemon_url}/hooks/pretooluse-decision",
+        f"{daemon_url}/hooks/node-gate",
         data=body,
         headers={
             "Authorization": f"Bearer {token}",
@@ -2404,8 +2896,13 @@ def main() -> None:
         method="POST",
     )
     try:
-        decision = open_json_retrying_unavailable(request, timeout=5)
+        decision = open_json_retrying_unavailable(request, timeout=GATE_TIMEOUT_SECONDS)
     except Exception as exc:
+        if is_timeout(exc):
+            deny(
+                f"the daemon did not answer within {GATE_TIMEOUT_SECONDS} s, twice - this is "
+                "transient and not a refusal of the call: repeat the same call"
+            )
         deny(f"daemon unreachable or errored ({exc}) - failing closed")
 
     if not isinstance(decision, dict):
@@ -2436,23 +2933,34 @@ def open_json_retrying_unavailable(request, timeout):
     """
     for delay in GATE_UNAVAILABLE_RETRY_DELAYS_SECONDS + (None,):
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                return json.loads(response.read())
+            return _open_json_retrying_timeout(request, timeout)
         except urllib.error.HTTPError as exc:
             if exc.code != 503 or delay is None:
                 raise
         time.sleep(delay)
 
 
+def _open_json_retrying_timeout(request, timeout):
+    """One send of `request`, repeated GATE_TIMEOUT_RETRIES times when the daemon did not answer in
+    time. Only for a decision that has no side effect: the run gate decides, it never submits."""
+    for attempt in range(GATE_TIMEOUT_RETRIES + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read())
+        except Exception as exc:
+            if not is_timeout(exc) or attempt == GATE_TIMEOUT_RETRIES:
+                raise
+
+
 def wait_for_answer(daemon_url, token, run_id):
     """Waits for the person to answer for a tool call the daemon is holding.
 
-    The gate above answers in five seconds because that is all the time a tool call
-    can spare. A call somebody has to say yes to cannot be answered in five seconds,
+    The gate above answers within `GATE_TIMEOUT_SECONDS` because that is all the time a
+    tool call can spare. A call somebody has to say yes to cannot be answered that fast,
     so the daemon says `asking` and the waiting happens here instead -- which keeps
     the ordinary call as fast as it was and confines the long timeout to the one
     case that earned it. A daemon that is simply down still fails at the first call,
-    in five seconds, exactly as before.
+    at once, exactly as before.
 
     The wait is as long as the CLI lives: the daemon holds a question for its ask window
     and this waits half an hour longer, so the daemon is what decides a question nobody

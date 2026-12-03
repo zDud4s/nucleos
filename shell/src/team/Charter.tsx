@@ -22,7 +22,7 @@ import {
   type TeamRun,
   type TeamView,
 } from "../data/teams";
-import { Button, ConfirmButton, ErrorNote, Field, Meter, Panel, Quiet, RefusalNote, Select } from "../ui";
+import { Button, Checkbox, ConfirmButton, ErrorNote, Field, Meter, Panel, Quiet, RefusalNote, Select, Tip } from "../ui";
 import { detectDrift, snapshotFromView, type Drift, type DriftField } from "./drift";
 import { daemonProse } from "./prose";
 
@@ -35,20 +35,16 @@ import { daemonProse } from "./prose";
  * them would wipe the other half every time it saved. There is no `id` field —
  * the daemon slugs one from the name, and renaming never changes it.
  *
- * Five sections rather than eleven boxes in a column, because the eleven are not
- * one list: identity, leadership, staff, powers and limits are five different
- * questions, and the limits split again into the two kinds §2.2 of the design
- * separates: what the whole team does at once, and what each single task may
- * use. The one ceiling something occupies right now carries its live reading.
+ * Five sections (identity, leadership, staff, powers, limits); the limits split again into what
+ * the whole team does at once and what each single task may use. The one ceiling something
+ * occupies right now carries its live reading.
  *
  * ## The guard
  *
  * A department can grow its own roster while this form is open: approving a
  * recruitment on the Decisions tab inserts straight into `team_members`
- * (`core/src/team.rs:1749`). Seeded at 09:41, hired at 09:52, saved at 09:58 —
- * and the save re-sends the four members it was seeded with, `replace_roster`
- * deletes five and re-inserts four, and the new hire is gone with nothing on
- * screen having gone wrong.
+ * (`core/src/team.rs:1749`). A save then re-sends only the members the form was seeded with,
+ * `replace_roster` deletes the new hire, and nothing on screen went wrong.
  *
  * So the form re-reads the department at submit and compares it with what it was
  * seeded with, raising only fields that changed underneath something nobody was
@@ -535,20 +531,17 @@ function TeamForm({
         <fieldset className="teams-members">
           <legend className="teams-label">Members</legend>
           {members.length === 0 ? (
-            <p className="teams-note">No specialists exist yet. Hire one on the Agents page first.</p>
+            <Quiet says="No specialists">Hire one on the Agents page first.</Quiet>
           ) : (
             <ul className="teams-check-list">
               {members.map((agent) => {
-                // Said in the row it is about. A second row of chips under the list repeated
-                // every ticked name only to hang this one fact on it.
                 const elsewhere = shared.filter(
                   (other) => other.members.includes(agent.id) || other.director_agent_id === agent.id,
                 );
                 return (
                   <li key={agent.id}>
                     <label className="teams-check">
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         checked={form.members.includes(agent.id)}
                         onChange={(event) =>
                           edit("members", {
@@ -821,9 +814,7 @@ function Section({
 
 /**
  * One group of ceilings, drawn as the Powers rows are: a bordered row per setting, its name on the
- * left and its control on the right. The limits used to be a grid of bare boxes under uppercase
- * eyebrows, and read as a spreadsheet nobody had explained; a list of sentences with a control
- * each reads as the settings they are.
+ * left and its control on the right.
  */
 function LimitGroup({ title, children }: { title: string; children: React.ReactNode }) {
   const titleId = useId();
@@ -890,9 +881,11 @@ function StepperRow({
         <label className="teams-limit-label" htmlFor={inputId}>
           {label}
         </label>
-        <span className="teams-limit-explain" id={explainId}>
+        {/* Hidden, not removed: the input is described by it. Sighted users get it as a tip. */}
+        <span className="teams-limit-explain" id={explainId} hidden>
           {explain} {rangeShort(spec)}.
         </span>
+        <Tip name={`About ${label}`} tip={`${explain} ${rangeShort(spec)}.`} />
         {problem !== null && (
           <span className="teams-limit-error" id={problemId}>
             {problem}
@@ -942,8 +935,7 @@ function StepperRow({
 
 /**
  * The live reading under "Tasks running at the same time": the ceiling a person is setting, with
- * what is occupying it right now. It sat in the limits grid as a cell of its own, between two
- * inputs, where it read as a third setting.
+ * what is occupying it right now.
  */
 function LiveNow({ value, ceiling }: { value: number; ceiling: number | null }) {
   return (
@@ -956,8 +948,8 @@ function LiveNow({ value, ceiling }: { value: number; ceiling: number | null }) 
 
 /**
  * The spending ceiling: an amount, or none at all. "None" is a box to tick rather than a blank
- * to leave, because a blank box reads as something not yet filled in. What is saved is the same
- * as before: no ceiling is a blank, sent as `null` and never as `0`, which is a real ceiling.
+ * to leave, because a blank box reads as something not yet filled in. No ceiling is a blank,
+ * sent as `null` and never as `0`, which is a real ceiling.
  */
 function CeilingRow({ value, onChange }: { value: string; onChange: (value: string) => void }) {
   const inputId = useId();
@@ -982,9 +974,10 @@ function CeilingRow({ value, onChange }: { value: string; onChange: (value: stri
         <label className="teams-limit-label" htmlFor={inputId}>
           Spending ceiling per task
         </label>
-        <span className="teams-limit-explain" id={explainId}>
+        <span className="teams-limit-explain" id={explainId} hidden>
           What one task may spend, in US dollars, before it stops.
         </span>
+        <Tip name="About the spending ceiling" tip="What one task may spend, in US dollars, before it stops." />
         {problem !== null && (
           <span className="teams-limit-error" id={problemId}>
             {problem}
@@ -1016,8 +1009,7 @@ function CeilingRow({ value, onChange }: { value: string; onChange: (value: stri
           />
         </span>
         <label className="teams-check teams-ceiling-none">
-          <input
-            type="checkbox"
+          <Checkbox
             checked={none}
             onChange={(event) => {
               const ticked = event.target.checked;

@@ -1,6 +1,6 @@
-//! Outbox acknowledgement handling: ack, renew and the thread fallback (Anexo D D.10.2, section 6.2).
+//! Outbox acknowledgement handling: ack, renew and the thread fallback.
 //!
-//! `attempts` is not touched here: it was counted when the action was leased (Q6). A retryable
+//! `attempts` is not touched here: it is counted when the action is leased. A retryable
 //! failure puts the same row back to `pending` with a later `due_at`; the tenth delivery without an
 //! `ok` is permanent.
 //!
@@ -119,7 +119,7 @@ pub async fn ack(
     now: DateTime<Utc>,
 ) -> sqlx::Result<Option<Acked>> {
     let stamped = stamp(now);
-    let mut tx = state.pool.begin().await?;
+    let mut tx = crate::storage::begin_write(&state.pool).await?;
     type OutboxRow = (
         String,
         i64,
@@ -869,6 +869,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_capability_does_not_fall_back() {
+        let state = crate::channels::testkit::state().await;
+        let id = push(&state).await;
+        deliver(&state, at(0)).await;
+
+        let got = settle(
+            &state,
+            id,
+            failed(false, None, "unsupported_capability"),
+            at(1),
+        )
+        .await;
+        assert_eq!(got, outcome(ActionState::Failed, false));
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channel_outbox")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
     async fn a_permanent_failure_without_fallback_just_fails() {
         let state = crate::channels::testkit::state().await;
         let id = push(&state).await;
@@ -921,7 +942,7 @@ mod tests {
         assert_eq!(row(&state.pool, b).await.0, "done");
     }
 
-    /// rel-channels#1: A's lease expires, B leases the row again, then A's late retryable failure
+    /// A's lease expires, B leases the row again, then A's late retryable failure
     /// arrives. It carries A's generation, so it is ignored and the row stays leased by B.
     #[tokio::test]
     async fn a_late_ack_of_an_expired_lease_does_not_repend_the_released_row() {

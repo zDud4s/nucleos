@@ -11,27 +11,26 @@ pub(super) fn routes() -> Router<AppState> {
                 .layer(axum::middleware::from_fn(super::idempotency::guard)),
         )
         .route("/jobs/{id}", get(get_job))
-        // Distinct from `/runs/{id}/cancel`, which stops one node. Both end the job — a stopped
-        // node leaves the tree holding edits no gate measured — but only this one reaches a job
-        // that has no node in flight: parked for budget, waiting for the slot, or between nodes.
+        // Distinct from `/runs/{id}/cancel`, which stops one node: only this one reaches a job
+        // with no node in flight (parked for budget, waiting for the slot, or between nodes).
         .route("/jobs/{id}/cancel", post(cancel_job))
-        // Speaking to a job that is already running. Scoped like `POST /runs/{id}/message` and
-        // deliberately NOT like the `POST /jobs` one segment above it — see `post_job_note`.
+        // Scoped like `POST /runs/{id}/message`, deliberately NOT like `POST /jobs` — see `post_job_note`.
         .route("/jobs/{id}/notes", post(post_job_note))
-        // What earlier work learned, and the two things a person does with it. Owner-scoped like
-        // the notes above and for a stronger reason: this is the layer that decides what every
-        // later run is told, so a token that could write here could rewrite the agent's mind for
-        // every project on the machine. A run has one narrower door below: one evidenced row in the
-        // working layer of the caller's own job, read only there and closed when that job ends.
+        // Owner-scoped: this layer decides what every later run is told, so a token that could write
+        // here could rewrite the agent's memory for every project. A run has one narrower door
+        // below: one evidenced row in the working layer of its own job, closed when the job ends.
         .route("/knowledge", get(list_knowledge).post(post_knowledge))
-        // Like `/runs/awaiting-approval` above, this literal coexists with `/{id}` because static
-        // segments win in matchit.
         .route("/knowledge/recall", post(recall_knowledge))
         .route("/knowledge/findings", post(post_finding))
         .route("/knowledge/{id}", get(get_knowledge))
         .route("/knowledge/{id}/revert", post(revert_knowledge))
-        // Where each distilled row came from. In no `auth.rs` table on purpose: Control and Admin
-        // only, like `/knowledge` above.
+        // Decisions on a lesson on trial. In no `auth.rs` table on purpose: Control and Admin only.
+        .route(
+            "/knowledge/{id}/confirm-trial",
+            post(confirm_knowledge_trial),
+        )
+        .route("/knowledge/{id}/retire-trial", post(retire_knowledge_trial))
+        // Where each distilled row came from. Control and Admin only (in no `auth.rs` table).
         .route(
             "/distill/causes",
             get(crate::distill::origin::get_distill_causes),
@@ -41,12 +40,9 @@ pub(super) fn routes() -> Router<AppState> {
             "/distill/duplicates",
             get(crate::distill::origin::get_near_duplicates),
         )
-        // The owner's own notes. In no `auth.rs` table on purpose: the table is default-deny, so a
-        // route nobody lists is reachable by Control and Admin alone — the same reasoning as
-        // `post_job_note`. No run, service, team or narrower API token reaches them, which is the
-        // point: these are the person's thinking, and nothing in the agent's memory reads them.
-        // Static segments (`search`, `graph`, `by-target`, `review`, `links`) win over `{id}` in
-        // matchit.
+        // The owner's own notes. In no `auth.rs` table on purpose: the table is default-deny, so only
+        // Control and Admin reach them; no run, service, team or narrower token does (see
+        // `post_job_note`). Nothing in the agent's memory reads them.
         .route("/owner-notes", get(list_owner_notes).post(post_owner_note))
         .route("/owner-notes/search", get(search_owner_notes))
         .route("/owner-notes/graph", get(get_owner_notes_graph))
@@ -63,8 +59,7 @@ pub(super) fn routes() -> Router<AppState> {
             "/owner-notes/links/{link_id}",
             delete(delete_owner_note_link),
         )
-        // Capture requests (spec 2026-10-07-pedidos-captura). In no `auth.rs` table on purpose:
-        // Control and Admin only, like the notes an answer becomes.
+        // Capture requests. In no `auth.rs` table on purpose: Control and Admin only.
         .route("/capture-requests", get(get_capture_requests))
         .route("/capture-digests", get(get_capture_digests))
         .route(
@@ -80,8 +75,7 @@ pub(super) fn routes() -> Router<AppState> {
 /// How many jobs one listing returns.
 ///
 /// Finished jobs are included, so this is a window rather than a queue: a job that stopped for the
-/// budget or ran out of clock is exactly the one the user needs to see, and filtering to live ones
-/// would make it vanish at the moment it started mattering.
+/// budget or ran out of clock must stay visible.
 pub(super) const JOB_LIST_LIMIT: i64 = 20;
 
 #[derive(serde::Deserialize)]
@@ -89,9 +83,7 @@ pub(super) struct JobsQuery {
     pub(super) project_id: Option<String>,
     /// Only the work in flight, without the `JOB_LIST_LIMIT` ceiling.
     ///
-    /// A parameter rather than a route of its own because it is the same question with a filter.
-    /// Absent, the answer is byte for byte today's — which is what leaves the Autopilot tab, which
-    /// calls this every 3 seconds, exactly as it is.
+    /// Absent, the answer is unchanged, so the Autopilot tab (which polls every 3 seconds) is unaffected.
     pub(super) live: Option<bool>,
 }
 
@@ -121,22 +113,17 @@ pub(super) struct CreateJobResponse {
 
 /// `POST /jobs` — asks for a job the way `POST /runs` asks for a run.
 ///
-/// Follows `create_run` step for step, and the order of those steps is the interesting part.
+/// Follows `create_run` step for step; the order matters.
 ///
-/// The **global** kill switch is checked first and alone. The scoped kills, the budget and the WIP
-/// limit pace proactive autonomy, and a person asking for a job through the shell or the Telegram
-/// assistant is not that; the global switch is the emergency stop, and an emergency stop with
-/// exemptions is not one. It fails closed — a switch that cannot be read refuses.
+/// Only the **global** kill switch is checked first and alone: scoped kills, budget and WIP limit
+/// pace proactive autonomy, not a person's request, and an emergency stop with exemptions is not
+/// one. It fails closed: an unreadable switch refuses.
 ///
-/// The whole creation is **uncancellable**. The job row is INSERTed `planning` before its worktree
-/// exists, and `git worktree add` holds that window open for as long as git takes. A request
-/// dropped inside it would strand a live job with no worktree, which the tick then drives forever
-/// while holding one of the project's concurrency slots, which nothing but the sweep gives back.
-/// Same window `create_run` documents, and wider here, because provisioning a job's worktree is
-/// the slowest thing this route does.
+/// The whole creation is **uncancellable**: the job row is INSERTed `planning` before its worktree
+/// exists, and a request dropped in that window would strand a live job with no worktree, holding
+/// a concurrency slot that only the sweep gives back.
 ///
-/// A second job for a project that already has one is a 409, from the unique index rather than from
-/// a check here. That stays the right answer until Chunk 4 replaces the index with numbered slots.
+/// A second job for a project that already has one is a 409, from the unique index.
 pub(super) async fn create_job(
     State(state): State<AppState>,
     Json(request): Json<crate::execution::job::CreateJobRequest>,
@@ -176,9 +163,8 @@ pub(super) async fn create_job(
             (status, refusal.reason(&request.project_id))
         })?;
 
-    // Read the same way the scheduler reads it. `None` when git will not answer, which crash
-    // recovery reads as "cannot prove the tree stayed put" — the correct meaning rather than the
-    // convenient one.
+    // Read the way the scheduler reads it. `None` when git will not answer, which crash recovery
+    // reads as "cannot prove the tree stayed put".
     let head_sha = crate::repo_trigger::current_branch_sha(
         std::path::Path::new(&resolved.project_root),
         "HEAD",
@@ -195,33 +181,23 @@ pub(super) async fn create_job(
                 // Nobody scheduled this one.
                 rule_name: None,
                 prompt: &request.prompt,
-                // The daemon's ceiling, never a number the caller chose — which is why the request
-                // has no field for it. The project's `autopilot.yaml` may only lower the fan-out,
-                // and an HTTP
-                // body filled in by a model is reviewed even less than that file is.
+                // The daemon's ceiling, never the caller's: the request has no field for it.
                 max_items: crate::config::MAX_ITEMS_CEILING as i64,
-                // These two DO come from the caller, unlike `max_items`, and the asymmetry is the
-                // point. `max_items` is fan-out per round and has a hard ceiling nobody may raise;
-                // these are how long and how much, which are the caller's to choose — under
-                // `MAX_ROUNDS_CEILING` and under the house budget, both applied on the way in.
+                // These two come from the caller, unlike `max_items`: how long and how much are
+                // the caller's to choose, under `MAX_ROUNDS_CEILING` and the house budget.
                 max_rounds: request.max_rounds,
                 budget_usd: request.budget_usd,
                 // What a rule that said nothing gets: only the last item is gated.
                 gate_each: false,
                 review: true,
-                // The answer a rule that said nothing about retries gets, and for the same reason:
-                // nobody asked, and one more implement run told what the gate said is cheaper than
-                // the item it saves. Not the caller's to choose either — the request has no field
-                // for it, exactly as it has none for `max_items`.
+                // What a rule that said nothing about retries gets. Not the caller's to choose.
                 gate_retries: crate::config::DEFAULT_GATE_RETRIES as i64,
                 head_sha: head_sha.as_deref(),
-                // The caller's, like `max_rounds` and `budget_usd` above and unlike `max_items`.
-                // Whether it names a team that exists is `job::start`'s to answer and not this
-                // route's: the catalogue can change between a request being written and it landing,
-                // and the answer has to be read where the row is made.
+                // The caller's. Whether the team exists is `job::start`'s to answer, where the row
+                // is made, since the catalogue can change before the request lands.
                 team_id: request.team_id.as_deref(),
-                // D13: `None` is `autopilot`. Only a workflow the project pins resolves; any other
-                // name is `NoGraph`, so the caller picks among the owner's pins and nothing else.
+                // `None` is `autopilot`. Only a workflow the project pins resolves; any other name is
+                // `NoGraph`.
                 workflow: request.workflow.as_deref(),
             },
         )
@@ -232,29 +208,23 @@ pub(super) async fn create_job(
 
     match outcome {
         crate::execution::job::JobStart::Started(job_id) => {
-            // Known gap (F4 / CR5): `x-nucleos-origin` is NOT applied here. `start` only inserts
-            // the job; its runs (`runs.job_id`) are created later by the job tick, so no run exists
-            // to tag yet. Carrying the label needs a new design (e.g. a `jobs.origin` column that
-            // the tick copies onto each run it creates), so job runs stay origin NULL for now.
+            // Known gap: `x-nucleos-origin` is NOT applied here. `start` only inserts the job; its
+            // runs are created later by the job tick, so job runs stay origin NULL.
             Ok((StatusCode::CREATED, Json(CreateJobResponse { job_id })))
         }
-        // Still a 409, and still not a 500: no room is a state the asker can act on by waiting. The
-        // reason travels because the two ceilings have different remedies — one waits for this
-        // project's own work, the other for anybody's.
+        // A 409, not a 500. The reason travels because the two ceilings have different remedies:
+        // one waits for this project's own work, the other for anybody's.
         crate::execution::job::JobStart::NoRoom(reason) => Err((StatusCode::CONFLICT, reason)),
-        // 422 and not 404: the URL is right and the project exists, and it is one field of the body
-        // that names something that does not. The same status `resolve_start` gives a project that
-        // is real but configured differently from what the request assumed.
+        // 422, not 404: the URL and project exist; one body field names something that does not.
         crate::execution::job::JobStart::NoTeam(reason) => {
             Err((StatusCode::UNPROCESSABLE_ENTITY, reason))
         }
-        // A pinned workflow whose graph cannot be read or parsed: the same kind of answer as a
-        // missing team (a configuration the caller can fix), never a 500.
+        // A pinned workflow whose graph cannot be read or parsed: a fixable configuration, never a 500.
         crate::execution::job::JobStart::NoGraph(reason) => {
             Err((StatusCode::UNPROCESSABLE_ENTITY, reason))
         }
-        // Past the INSERT: the row existed and `fail_early` retired it and said so in the feed. 500
-        // rather than 409, because nothing the caller could change would have helped.
+        // Past the INSERT: `fail_early` retired the row and said so in the feed. 500, since nothing
+        // the caller could change would help.
         crate::execution::job::JobStart::Failed => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             "the job was created and could not be provisioned; it has been retired".to_string(),
@@ -277,12 +247,11 @@ pub(super) async fn cancel_job(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, StatusCode> {
-    // Uncancellable: this terminates the node in flight and only then retires the job. A request
-    // dropped in between would leave a job nothing drives with a node still running inside it.
+    // Uncancellable: a request dropped between terminating the node and retiring the job would
+    // leave an undriven job with a node still running.
     match uncancellable(async move { crate::execution::job::cancel(&state, id).await }).await? {
         Ok(crate::execution::job::CancelOutcome::Cancelled) => Ok(StatusCode::NO_CONTENT),
-        // Already over. Not success: "I stopped it" and "it had already finished" are different
-        // answers to the question the user just asked.
+        // Already over: not success, since "stopped it" and "already finished" differ.
         Ok(crate::execution::job::CancelOutcome::NotLive) => Err(StatusCode::CONFLICT),
         Ok(crate::execution::job::CancelOutcome::NotFound) => Err(StatusCode::NOT_FOUND),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -309,8 +278,7 @@ pub(super) struct KnowledgeNarrow {
 
 /// Everything the layer holds, in every status.
 ///
-/// Not filtered to `active`, deliberately: the reviewable history IS the feature, and a screen that
-/// showed only what is in force could not answer "what did it try to learn that I said no to".
+/// Not filtered to `active`, deliberately: the reviewable history is the feature.
 ///
 /// `?scope_kind=&scope_id=` narrows it to one project, team or agent: both or neither, or 422.
 /// The one exception is `?scope_kind=observation[&limit=]`, which lists the conversation
@@ -352,9 +320,7 @@ pub(super) async fn list_knowledge(
 /// One refinement, read the way a person decides about it: the text, every decision it has been
 /// through, what it replaced, and what replaced it.
 ///
-/// The chain is the half `GET /knowledge` cannot give you. A list answers "what is in force";
-/// this answers "what did it say before I changed it, and would I want that back" — which is the
-/// question somebody asks at the moment they are considering a revert.
+/// The chain is what `GET /knowledge` cannot give: what it said before a change.
 pub(super) async fn get_knowledge(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -369,7 +335,7 @@ pub(super) async fn get_knowledge(
     }
 }
 
-/// Taking one back. The half that makes approving safe to do at all.
+/// Taking one back, which is what makes approving safe.
 pub(super) async fn revert_knowledge(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -379,12 +345,42 @@ pub(super) async fn revert_knowledge(
         .note
         .unwrap_or_else(|| "reverted by the owner".to_owned());
     match crate::knowledge::revert(&state.pool, id, &note).await {
-        // 409 and not 404: the row may well exist and simply not be active, which is a different
-        // thing for the caller to do about it.
+        // 409, not 404: the row may exist and simply not be active.
         Ok(true) => Ok(StatusCode::NO_CONTENT),
         Ok(false) => Err(StatusCode::CONFLICT),
         Err(error) => {
             tracing::warn!(knowledge_id = id, %error, "reverting what is known failed");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+/// Keeping a lesson that is on trial, which makes it permanent.
+pub(super) async fn confirm_knowledge_trial(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    match crate::knowledge::confirm_trial(&state.pool, id).await {
+        // 409: the row may exist and simply not be an active trial row.
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(StatusCode::CONFLICT),
+        Err(error) => {
+            tracing::warn!(knowledge_id = id, %error, "confirming a lesson on trial failed");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+/// Withdrawing a lesson that is on trial.
+pub(super) async fn retire_knowledge_trial(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    match crate::knowledge::retire_trial(&state.pool, id).await {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(StatusCode::CONFLICT),
+        Err(error) => {
+            tracing::warn!(knowledge_id = id, %error, "retiring a lesson on trial failed");
             Err(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
@@ -397,40 +393,30 @@ pub(super) struct RevertKnowledgeRequest {
 
 /// `POST /jobs/{id}/notes` — leaves words for whichever of this job's nodes comes next.
 ///
-/// **Admin, by being in no scope table at all.** `auth::permits` is default-deny, so a route nobody
-/// lists is reachable only by Control and Admin, and that is the grade this one wants. The table it
-/// must not be added to is `RUN_CREATING_ROUTES`, where `POST /jobs` sits one path segment away:
-/// creating a job authorises the prompt supplied at that moment, in advance of the work existing,
-/// while a note adds a second author to work already running past every check its creation went
-/// through. That is exactly why `POST /runs/{id}/message` is kept out of the same table, and a note
-/// is steering with a longer wait.
+/// **Admin, by being in no scope table at all.** `auth::permits` is default-deny, so only Control
+/// and Admin reach it. It must NOT be added to `RUN_CREATING_ROUTES` (where `POST /jobs` sits): a
+/// note adds a second author to work already running past every check its creation went through,
+/// which is also why `POST /runs/{id}/message` is kept out of that table.
 ///
-/// The author is [`notes::OWNER`] and never a field of the body. Only Control and Admin arrive here
-/// and both of them are the person, so there is nothing for a caller to claim to be — and a note
-/// that could name its own author is the first half of a run leaving notes for another run.
+/// The author is [`notes::OWNER`] and never a body field: a note that could name its author is the
+/// first half of a run leaving notes for another run.
 ///
-/// 201 rather than 204 because the note now has an id and a life the caller can watch: it appears in
-/// `GET /jobs/{id}` while it waits, and carries the run it eventually reached once it has been read
-/// out. The acknowledgement says only that the words were accepted — nothing has read them yet, and
-/// the next node may be minutes away or may be the review at the end of the night.
+/// 201, not 204: the note has an id, appears in `GET /jobs/{id}` while it waits, and records the
+/// run that read it. It only acknowledges acceptance; nothing has read it yet.
 ///
-/// A note left on a job that has already finished is accepted and never delivered. Refusing it would
-/// mean deciding here what "still able to hear you" means, and the honest place to see that is the
-/// job detail, where the note sits visibly undelivered beside a job that is over.
+/// A note on an already finished job is accepted and never delivered; the job detail shows it undelivered.
 pub(super) async fn post_job_note(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(request): Json<LeaveNoteRequest>,
 ) -> Result<(StatusCode, Json<LeaveNoteResponse>), StatusCode> {
-    // A note with no words is not a note: it would be an entry in the queue that delivers nothing
-    // and can never be delivered again.
+    // A note with no words would be a queue entry that delivers nothing.
     let body = request.body.trim();
     if body.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    // Asked before the insert so a note for a job that does not exist is a 404 and not the 500 the
-    // foreign key would otherwise make of it.
+    // Asked before the insert so a missing job is a 404, not a foreign-key 500.
     let job: Option<i64> = sqlx::query_scalar("SELECT id FROM jobs WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.pool)
@@ -824,7 +810,7 @@ pub(super) async fn post_capture_answer(
 }
 
 /// The graph: notes, the links between them and what they point at. Only entities some link
-/// references are returned as targets — the rest of the house is not a node (spec S5).
+/// references are returned as targets — the rest of the house is not a node.
 pub(super) async fn get_owner_notes_graph(
     State(state): State<AppState>,
     Query(query): Query<OwnerNoteGraphQuery>,

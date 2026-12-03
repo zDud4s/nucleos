@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tree.py resource verbs: budget, open, close, gate (spec 2026-10-21, sections 6-8).
+"""tree.py resource verbs: budget, open, close, gate.
 
 The controller is the only thing that spends disk, so these verbs measure it, decide how many
 branches fit, and own the worktree/target-dir lifecycle. Every measurement goes through a module
@@ -233,7 +233,7 @@ def _track_land_wait(cfg, m, result):
     minutes = int((parse_iso(now) - parse_iso(since)).total_seconds() // 60)
     result["land_wait_minutes"] = minutes
     if minutes > int(cfg.get("lock_wait_minutes", 10)):
-        result["reasons"].append(f"land à espera há {minutes} min: passar a outro ramo")
+        result["reasons"].append(f"land waiting for {minutes} min: move on to another branch")
 
 
 def run_budget(args):

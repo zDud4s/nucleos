@@ -51,7 +51,9 @@ pub const DEVTIME_FILE: &str = "devtime.yaml";
 pub const VERIFY_FILE: &str = "verify.yaml";
 pub const KEEP_AWAKE_FILE: &str = "keep_awake.yaml";
 pub const BACKGROUND_FILE: &str = "background.yaml";
+pub const GIT_FILE: &str = "git.yaml";
 pub const MACHINE_FILE: &str = "machine.yaml";
+pub const CENTRAL_FILE: &str = "central.yaml";
 
 /* -------------------------------------------------------------- the credentials -- */
 

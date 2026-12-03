@@ -18,6 +18,7 @@ import {
 import {
   Badge,
   Button,
+  Checkbox,
   ConfirmButton,
   Count,
   ErrorNote,
@@ -30,19 +31,17 @@ import {
   Select,
   StateBadge,
   Teach,
+  Tip,
 } from "../ui";
 import { daemonProse } from "./prose";
 
 /**
  * `Decisions` — what this department is waiting on a person for.
  *
- * Both of these exist today only in the machine-wide queue at `/waiting`, which
- * is the right place to work through everything at once and the wrong place to
- * answer one department's question: the context that makes the answer obvious —
- * what this department is for, who is on it, what it already may do without
- * asking — is on the other page. Bringing the decision to the context is the
- * house precedent (`get_contact_merges`, `core/src/http.rs:1239`); this does the
- * same for a department.
+ * The machine-wide queue at `/waiting` is the place to work through everything at once, but the
+ * context that makes one department's answer obvious (what it is for, who is on it, what it may
+ * already do) is on the bench. Bringing the decision to the context is the house precedent
+ * (`get_contact_merges`, `core/src/http.rs:1239`).
  *
  * The two sections are two different acts and share no button:
  *
@@ -95,7 +94,7 @@ export function Decisions({ team, runs }: DecisionsProps) {
         )}
         {actions.isLoading && <Quiet says="Asking NucleOS…" />}
         {actions.data !== undefined && theirs.length === 0 && (
-          <Quiet says="Nothing is waiting on you for this team." />
+          <Quiet says="Nothing waiting">Nothing is waiting on you for this team.</Quiet>
         )}
         {theirs.length > 0 && (
           <ul className="teams-acts" aria-label="Actions">
@@ -108,10 +107,10 @@ export function Decisions({ team, runs }: DecisionsProps) {
 
       <Panel title="Specialists it asked for" aside={<Count n={recruits.data === undefined ? undefined : asked.length} />}>
         {asked.length > 0 && (
-          <p className="teams-note">
-            A director found a gap in its roster. The request is editable here before it is
-            granted; saying not now leaves nothing behind, and the team may ask again.
-          </p>
+          <Tip
+            name="About requests"
+            tip="A director found a gap in its roster. The request is editable here before it is granted; saying not now leaves nothing behind, and the team may ask again."
+          />
         )}
         {recruits.isError && recruits.data === undefined && (
           <ErrorNote>
@@ -120,7 +119,7 @@ export function Decisions({ team, runs }: DecisionsProps) {
         )}
         {recruits.isLoading && <Quiet says="Asking NucleOS…" />}
         {recruits.data !== undefined && asked.length === 0 && (
-          <Quiet says="This team hasn't asked for anybody." />
+          <Quiet says="No recruits">This team hasn't asked for anybody.</Quiet>
         )}
         {asked.length > 0 && (
           <ul className="teams-acts" aria-label="Recruitment">
@@ -143,10 +142,8 @@ export function Decisions({ team, runs }: DecisionsProps) {
  * (`core/src/team.rs:1684`). Reading the same field the hire reads is what keeps
  * this filter and that write agreeing.
  *
- * Note the daemon's own `team_run_id` filter on `GET /proposals/recruits` is a
- * *different* filter for a different caller — a director's own prompt, scoped to
- * one run. This is scoped to a department, which is a wider question, and the
- * route takes no parameter for it. Hence: filtered here.
+ * The daemon's `team_run_id` filter on `GET /proposals/recruits` is for a director's own prompt,
+ * scoped to one run; the route takes no department parameter, hence filtered here.
  */
 export function recruitTeam(proposal: Proposal): string | null {
   if (proposal.tool_input === null) return null;
@@ -395,9 +392,8 @@ function RecruitCard({ proposal }: { proposal: Proposal }) {
   </span>
   <div id={idFor("capabilities")} role="group" aria-labelledby={idFor("capabilities-label")}>
     {[...AGENT_CAPABILITIES, ...form.capabilities.filter((held) => !(AGENT_CAPABILITIES as readonly string[]).includes(held))].map((capability) => (
-      <label key={capability} style={{ display: "inline-flex", gap: 4, marginRight: 12 }}>
-        <input
-          type="checkbox"
+      <label key={capability} className="decisions-capability">
+        <Checkbox
           checked={form.capabilities.includes(capability)}
           onChange={(event) =>
             field(

@@ -5,21 +5,12 @@ use std::path::{Path, PathBuf};
 /// The package this test is *running in*, checked against the one it was *compiled in*.
 ///
 /// **`env!("CARGO_MANIFEST_DIR")` is baked at compile time, and with a shared target directory that
-/// makes it a claim about a different checkout.** `CARGO_HOME/config.toml` on this machine points
-/// every crate at `C:/Projects/.cargo-target`, so a `module_map-<hash>.exe` compiled inside a
-/// worktree is reused by the main checkout whenever the hashes line up. That binary looks for
-/// `AGENTS.md` under the *worktree's* `core/`, does not find it — no worktree has one — takes the
-/// early return below, and reports PASS having checked nothing.
+/// makes it a claim about a different checkout.** A test binary compiled inside a worktree can be
+/// reused by the main checkout (or the reverse) whenever the hashes line up, and it then reads
+/// the other checkout's files and can report PASS having checked nothing.
 ///
-/// **Measured 2026-08-26, and it had already happened.** The shared `deps/` held two binaries at
-/// once: `module_map-fbe301874ed541e2.exe` with `C:\Projects\nucleos\core` baked in, and
-/// `module_map-71f5cbac06dd4edb.exe` with `C:\Projects\nucleos-conversas\core`. Which one cargo
-/// runs is invisible from the output, so the gate was a coin flip that always looked green — and
-/// `map/stamp.rs` landed with no row in the map while this test said everything was fine.
-///
-/// That is the exact shape of the false confidence the project-map feature exists to cure, sitting
-/// inside this repository's own gate. So the mismatch is an ASSERTION and not a fallback: a test
-/// that quietly reads another checkout's files is worse than one that refuses to run.
+/// So the mismatch is an ASSERTION and not a fallback: a test that quietly reads another
+/// checkout's files is worse than one that refuses to run.
 ///
 /// Cargo sets the working directory of an integration test to the package root, so
 /// `current_dir` is the honest answer to *which checkout am I looking at*.
@@ -36,6 +27,19 @@ fn package_root() -> PathBuf {
         running_in.display(),
     );
     running_in
+}
+
+/// `core/`, the directory the map and every source root hang from, checked by [`package_root`].
+///
+/// This file compiles into the `nucleos-daemon` binary's unit tests (see `src/main.rs`), whose
+/// package is `core/crates/nucleos-daemon`, two levels below `core/`.
+fn core_root() -> PathBuf {
+    let package = package_root();
+    package
+        .parent()
+        .and_then(Path::parent)
+        .expect("the daemon package sits two levels below core/")
+        .to_path_buf()
 }
 
 /// Every directory of top-level modules in this package, each with the prefix its files carry in
@@ -64,9 +68,7 @@ fn source_dirs(root: &Path) -> Vec<(String, PathBuf)> {
 /// Every `.rs` file under `dir`, at any depth, as its path from `dir` with `/` between folders
 /// (`verify/batch.rs`), sorted so a failure lists them in the same order every time.
 ///
-/// Recursive on purpose. This used to read one level, which was every module there was until
-/// `council/` and `judge/` became folders: from then on their files were in no check at all, and
-/// the day `core/src` is arranged in folders a one-level read would see almost nothing and still
+/// Recursive on purpose: a one-level read would miss every file in a module folder and still
 /// pass — the quiet green this file exists to refuse.
 fn rust_files(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
@@ -91,22 +93,11 @@ fn rust_files(dir: &Path) -> Vec<(String, PathBuf)> {
 
 #[test]
 fn the_module_map_matches_the_files_on_disk() {
-    let manifest_dir = package_root();
-    let map_path = manifest_dir.join("AGENTS.md");
+    let manifest_dir = core_root();
+    let map_path = manifest_dir.join("MODULE_MAP.md");
 
-    // No early return for an absent map any more, and its removal is the point rather than tidying.
-    // AGENTS.md used to be gitignored, so this test skipped itself wherever the file happened not
-    // to be — green in the one checkout that held it, red in every worktree, off the same commit,
-    // with nothing in the output saying which of the two had just happened. That reads as a flake
-    // and is not one; the diagnosis cost real time. The file is tracked now (see `.gitignore`), so
-    // its absence is a checkout somebody broke, and `read_to_string` below says so loudly instead
-    // of this passing quietly.
-    //
-    // The guarded skip this replaces (a worktree's `.git` is a FILE, so only a worktree could take
-    // the return) was the right answer while the map was ignored, and became unreachable the moment
-    // it was tracked. `package_root` above is the half of that change that is still load-bearing,
-    // and it is a different guard against a different lie: not "which checkout may skip" but "which
-    // checkout is this binary even looking at".
+    // No early return for an absent map, on purpose: the map is tracked, so its absence is a broken
+    // checkout and `read_to_string` below says so loudly instead of this passing quietly.
 
     // Only the `## Module map` section counts: a table row elsewhere in the file (a later section, a
     // changelog) must not be able to vouch for a file that has no row in the map itself.
@@ -159,14 +150,8 @@ fn the_module_map_matches_the_files_on_disk() {
 /// `TempDir` that has since been deleted. They then share a root, and two of them creating a job
 /// with the same id collide on `nucleos/job-<id>`.
 ///
-/// The failure that would produce reads as a bug in worktree adoption and is not one.
-///
-/// **Corrected 2026-08-22: this said it "arrives about once in a dozen full runs", and that rate
-/// was never measured.** It was inferred while hunting a red that was assumed intermittent and was
-/// not — the map above used to skip itself wherever the file was absent, which is what made a
-/// deterministic red look like a race. Twenty-two archived full runs, six of them at
-/// `--test-threads=32`, have never produced this failure. The hazard is real and reads straight off
-/// `worktree_root`; how often it would bite is unknown.
+/// The failure that would produce reads as a bug in worktree adoption and is not one. The hazard
+/// reads straight off `worktree_root`; how often it would bite is unknown.
 ///
 /// Each module that needs the variable carries its own `WorktreeRootEnv` guard, which records the
 /// previous value and restores it on drop — two `set_var` calls, one in `set` and one in `drop`. So
@@ -178,11 +163,9 @@ fn the_module_map_matches_the_files_on_disk() {
 /// module and the thing being forbidden is calling it directly.
 #[test]
 fn nothing_sets_the_worktree_root_without_restoring_it() {
-    // `package_root` and not `env!`, for the reason it documents: `src/` exists in every worktree,
-    // so this test would not have gone red on a binary built elsewhere — it would have read the
-    // other checkout's modules and reported on those. Quieter than the map check's failure and the
-    // same defect.
-    let files = source_dirs(&package_root())
+    // `package_root` and not `env!`, for the reason it documents: a binary built elsewhere would
+    // read the other checkout's modules and report on those.
+    let files = source_dirs(&core_root())
         .into_iter()
         .flat_map(|(_, dir)| rust_files(&dir))
         .collect::<Vec<_>>();
@@ -193,8 +176,7 @@ fn nothing_sets_the_worktree_root_without_restoring_it() {
         // BOTH verbs, and counting `remove_var` is not symmetry for its own sake: the guard's
         // `drop` restores by SETTING the old value or by REMOVING it when there was none, so a
         // module that only ever removed the variable would have zero `set_var` and slip past this
-        // check entirely. One had exactly that — a bare `remove_var` left behind in `runs.rs`
-        // when the guard went in — and this test called the module clean.
+        // check entirely.
         let sets = text.matches(r#"set_var("NUCLEOS_WORKTREE_ROOT""#).count();
         let removes = text
             .matches(r#"remove_var("NUCLEOS_WORKTREE_ROOT""#)

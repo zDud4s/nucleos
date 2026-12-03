@@ -44,7 +44,8 @@ while not ((d / f"{tag}.stop").exists() or (d / "all.stop").exists()):
     time.sleep(0.05)
 '''
 
-ADM_KEYS = {"mode", "rule", "avail_mb", "idle_cores", "held_n"}
+ADM_KEYS = {"mode", "rule", "avail_mb", "idle_cores", "held_n", "busy_cores", "held_pred", "why",
+            "held_pending", "reserved_mb", "idle_eff"}
 
 
 def wait_for(pred, timeout: float = 30.0, step: float = 0.1) -> bool:
@@ -294,7 +295,8 @@ class Broker(unittest.TestCase):
         self.assertEqual(alone["held_n"], 0)
         self.assertEqual(room["held_n"], 1)
         self.assertEqual(room["avail_mb"], 20000)
-        self.assertEqual(room["idle_cores"], 10.0)
+        # 12 logical - 2 busy - the first job's pending cores (summed, not max-ed).
+        self.assertAlmostEqual(room["idle_cores"], 10.0 - room["held_pending"], delta=0.11)
         self.stop("a")
         self.stop("b")
         self.finish(a)
@@ -318,6 +320,10 @@ class Pure(unittest.TestCase):
         self.addCleanup(patcher.stop)
         for k in keys:
             os.environ.pop(k, None)
+        # An empty state dir: the host's real config.json (max_jobs) must not leak in.
+        empty = tempfile.mkdtemp(prefix="heavy-dyn-cfg-")
+        self.addCleanup(shutil.rmtree, empty, True)
+        os.environ["NUCLEOS_HEAVY_DIR"] = empty
         spec = importlib.util.spec_from_file_location("heavy_cost_dyn_under_test", COST)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
@@ -326,6 +332,354 @@ class Pure(unittest.TestCase):
     @staticmethod
     def probe(busy, avail=20000):
         return {"logical": 12, "total_mb": 32000, "avail_mb": avail, "busy_cores": busy}
+
+    def test_dynamic_fit_reserves_unused_predicted_share_of_held(self) -> None:
+        c = self.load()
+        # 3 held compiles predicted at 17.5 cores each, machine still mostly idle (busy 2 of 12):
+        # the not-yet-used share (52.5 - 2) must be subtracted, so a 4th is not admitted.
+        ok, adm = c.dynamic_fit(3, self.probe(2), 100.0, 8, True, held_pred_cores=52.5)
+        self.assertFalse(ok)
+        self.assertEqual(adm["rule"], "room")
+        self.assertEqual(adm["idle_cores"], -42.5)
+        # Without the held prediction the old behaviour (the bug) admitted it.
+        ok, _ = c.dynamic_fit(3, self.probe(2), 100.0, 8, True)
+        self.assertTrue(ok)
+        # Busy and pending are summed, not max()-ed: 12 - 6 - 4 = 2 idle.
+        ok, adm = c.dynamic_fit(1, self.probe(6), 100.0, 8, True, held_pred_cores=4.0)
+        self.assertTrue(ok)
+        self.assertEqual(adm["idle_cores"], 2.0)
+        # A small prediction leaves room: 12 - 2 - 5 = 5 idle.
+        ok, adm = c.dynamic_fit(1, self.probe(2), 100.0, 8, True, held_pred_cores=5.0)
+        self.assertTrue(ok)
+        self.assertEqual(adm["idle_cores"], 5.0)
+
+    def test_held_pred_decays_with_age(self) -> None:
+        c = self.load()
+        now = 1_000_000.0
+        self.assertEqual(c.held_pred_cores([{"weight": 2, "pred_cores": 10, "admitted_at": now}],
+                                           now=now), 5.0)
+        self.assertEqual(c.held_pred_cores([{"weight": 2, "pred_cores": 10,
+                                             "admitted_at": now - 60}], now=now), 2.5)
+        for age in (120, 500):
+            self.assertEqual(c.held_pred_cores([{"weight": 2, "pred_cores": 10,
+                                                 "admitted_at": now - age}], now=now), 0)
+        # No admitted_at: the lock file's mtime stands in for the admission time.
+        tmp = Path(tempfile.mkdtemp(prefix="heavy-pred-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        f = tmp / "slot.lock"
+        f.write_text("x")
+        os.utime(f, (now - 60, now - 60))
+        rec = {"weight": 2, "pred_cores": 10}
+        self.assertEqual(c.held_pred_cores([(f, rec)], now=now), 2.5)
+
+    def test_held_pred_future_admitted_at_is_clamped(self) -> None:
+        c = self.load()
+        now = 1_000_000.0
+        # A clock stepped back: admitted_at in the future never reserves more than FACTOR*pred.
+        self.assertEqual(c.held_pred_cores([{"weight": 2, "pred_cores": 10,
+                                             "admitted_at": now + 60}], now=now), 5.0)
+
+    def test_held_pred_counts_every_weight(self) -> None:
+        c = self.load()
+        now = 1_000_000.0
+        w1 = {"weight": 1, "pred_cores": 10, "admitted_at": now}
+        w2 = {"weight": 2, "pred_cores": 10, "admitted_at": now}
+        self.assertEqual(c.held_pred_cores([w1], now=now), 5.0)
+        self.assertEqual(c.held_pred_cores([w1, w2, w2], now=now), 15.0)
+
+    def test_effective_idle_matches_watch_view(self) -> None:
+        c = self.load()
+        self.assertEqual(c.effective_idle(12, 2, 5.0), 5.0)
+        self.assertEqual(c.effective_idle(12, 8, 5.0), -1.0)
+        self.assertEqual(c.effective_idle(12, 2, 52.5), -42.5)
+        self.assertIsNone(c.effective_idle(12, None, 5.0))
+        # The watch must show the same idle the broker decides on.
+        sys.path.insert(0, str(ROOT / "scripts"))
+        self.addCleanup(sys.path.remove, str(ROOT / "scripts"))
+        spec = importlib.util.spec_from_file_location("heavy_watch_dyn_under_test",
+                                                      ROOT / "scripts" / "heavy_watch.py")
+        watch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(watch)
+        tmp = Path(tempfile.mkdtemp(prefix="heavy-watch-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        f = tmp / "slot.lock"
+        f.write_text("x")
+        rec = {"weight": 2, "pred_cores": 10, "admitted_at": time.time()}
+        held = [(f, rec)]
+        with mock.patch.object(watch.heavy, "_cost_mod", return_value=c), \
+                mock.patch.object(c, "admission_mode", return_value="dynamic"), \
+                mock.patch.object(c, "dynamic_probe", return_value=self.probe(2)):
+            st = watch.dynamic_state(held)
+        # The reserve decays with wall-clock time between the two reads, so allow drift.
+        self.assertAlmostEqual(st["idle"], c.effective_idle(12, 2, c.held_pred_cores(held)),
+                               delta=0.05)
+
+    def test_reservation_blocks_unramped_burst(self) -> None:
+        """2026-11-29: 7 held jobs that have not ramped up and a 9.8 GB head, 37 GB available."""
+        c = self.load()
+        os.environ["NUCLEOS_HEAVY_SETTLE_S"] = "0"
+        now = time.time()
+        held = [{"weight": 2, "pred_cores": 3.0, "pred_mem_mb": 9000, "admitted_at": now}
+                for _ in range(7)]
+        probe = {"logical": 32, "total_mb": 65000, "avail_mb": 37288, "busy_cores": 2}
+        reserved = c.held_reserved_mb(held)
+        self.assertEqual(reserved, 7 * 9000)
+        ok, adm = c.dynamic_fit(7, probe, 100.0, 12, True, held_pred_cores=c.held_pred_cores(held),
+                                reserved_mb=reserved, head_pred_mem_mb=9822, head_pred_cores=8.0)
+        self.assertFalse(ok)
+        self.assertIn("ram", adm["why"])
+        self.assertEqual(adm["reserved_mb"], 63000)
+        self.assertEqual(adm["held_pending"], 10.5)  # factor 0.5 * 7 * 3.0
+        self.assertEqual(adm["idle_eff"], 19.5)
+        # Cores are fine (19.5 idle), so only RAM blocks.
+        self.assertNotIn("idle", adm["why"])
+        # A job past its peak releases its reservation.
+        for r in held:
+            r["peak_mb_so_far"] = 9000
+        self.assertEqual(c.held_reserved_mb(held), 0.0)
+        ok, adm = c.dynamic_fit(7, probe, 100.0, 12, True, held_pred_cores=0.0,
+                                reserved_mb=c.held_reserved_mb(held), head_pred_mem_mb=9822,
+                                head_pred_cores=8.0)
+        self.assertTrue(ok, adm)
+        # A peak above the prediction never reserves a negative amount.
+        self.assertEqual(c.held_reserved_mb([{"pred_mem_mb": 100, "peak_mb_so_far": 500}]), 0.0)
+        # A missing field counts as 0 observed.
+        self.assertEqual(c.held_reserved_mb([{"weight": 2, "pred_mem_mb": 100}]), 100.0)
+
+    def test_head_cores_need_only_min_idle(self) -> None:
+        c = self.load()
+        # head_pred_cores is accepted but no longer raises the idle requirement (MIN_IDLE = 1).
+        ok, _ = c.dynamic_fit(1, self.probe(10), 100.0, 8, True, head_pred_cores=16.0)
+        self.assertTrue(ok)  # 2 idle >= 1
+        ok, adm = c.dynamic_fit(1, self.probe(12), 100.0, 8, True, head_pred_cores=16.0)
+        self.assertFalse(ok)  # 0 idle < 1
+        self.assertEqual(adm["why"], ["idle"])
+
+    def test_reservation_only_in_compile_phase_and_window(self) -> None:
+        c = self.load()
+        now = 1_000_000.0
+        rec = {"weight": 2, "pred_mem_mb": 1000, "admitted_at": now - 30}
+        self.assertEqual(c.held_reserved_mb([rec], now=now), 1000.0)
+        # Past RESERVE_S (default 60) it reserves nothing.
+        rec["admitted_at"] = now - 70
+        self.assertEqual(c.held_reserved_mb([rec], now=now), 0.0)
+        # Weight 1 (test phase) reserves nothing.
+        self.assertEqual(c.held_reserved_mb([{"weight": 1, "pred_mem_mb": 1000,
+                                              "admitted_at": now}], now=now), 0.0)
+        # The window comes from the env; 0 disables the reservation.
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_RESERVE_S": "200"}):
+            self.assertEqual(c.held_reserved_mb([rec], now=now), 1000.0)
+        rec["admitted_at"] = now
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_RESERVE_S": "0"}):
+            self.assertEqual(c.held_reserved_mb([rec], now=now), 0.0)
+
+    def test_new_defaults_and_guard_floor_not_above_admission_floor(self) -> None:
+        c = self.load()
+        big = {"total_mb": 65536}
+        self.assertEqual(c.min_avail_mb(big), 6144.0)
+        self.assertEqual(c.guard_floor_mb(big), 4096.0)
+        for total in (4096, 16384, 65536):
+            p = {"total_mb": total}
+            self.assertLessEqual(c.guard_floor_mb(p), c.min_avail_mb(p))
+        self.assertEqual(c.guard_floor_mb(None), 4096.0)
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_GUARD_FLOOR_MB": "3000"}):
+            self.assertEqual(c.guard_floor_mb(big), 3000.0)
+        rec = {"weight": 2, "pred_mem_mb": 1000, "admitted_at": 1_000_000.0 - 90}
+        self.assertEqual(c.held_reserved_mb([rec], now=1_000_000.0), 0.0)
+
+    def test_second_admission_within_settle_window_is_refused(self) -> None:
+        c = self.load()
+        os.environ["NUCLEOS_HEAVY_SETTLE_S"] = "8"
+        plenty = {"logical": 32, "total_mb": 65000, "avail_mb": 60000, "busy_cores": 0}
+        ok, adm = c.dynamic_fit(1, plenty, 5.0, 12, True, head_pred_mem_mb=1000,
+                                head_pred_cores=1.0)
+        self.assertFalse(ok)
+        self.assertEqual(adm["why"], ["settle"])
+        ok, _ = c.dynamic_fit(1, plenty, 9.0, 12, True)
+        self.assertTrue(ok)
+        os.environ["NUCLEOS_HEAVY_SETTLE_S"] = "0"
+        ok, _ = c.dynamic_fit(1, plenty, 0.0, 12, True)
+        self.assertTrue(ok)
+
+    def test_followers_are_not_granted_while_settling(self) -> None:
+        spec = importlib.util.spec_from_file_location("heavy_followers_under_test", HEAVY)
+        heavy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(heavy)
+        c = self.load()
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_SETTLE_S": "20"}):
+            self.assertEqual(heavy._grant_followers(
+                c, Path(tempfile.gettempdir()), [("a", {}), ("b", {})], 1, 2, True, None, None), 0)
+
+    def test_cargo_jobs_env_rule(self) -> None:
+        spec = importlib.util.spec_from_file_location("heavy_cargojobs_under_test", HEAVY)
+        heavy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(heavy)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NUCLEOS_HEAVY_CARGO_JOBS", None)
+            cargo = ["cargo", "test", "-p", "x"]
+            # Auto: ceil(pred) clamped to [4, logical].
+            for pred, want in ((0.2, 4), (6.1, 7), (50.0, 16)):
+                env: dict = {}
+                self.assertEqual(heavy.apply_cargo_jobs(env, cargo, pred, 16), want)
+                self.assertEqual(env["CARGO_BUILD_JOBS"], str(want))
+            env = {}
+            self.assertEqual(heavy.apply_cargo_jobs(env, cargo, None, 16), 4)
+            # The caller's own choices win.
+            env = {"CARGO_BUILD_JOBS": "3"}
+            self.assertIsNone(heavy.apply_cargo_jobs(env, cargo, 9.0, 16))
+            self.assertEqual(env["CARGO_BUILD_JOBS"], "3")
+            for flag in (["-j", "2"], ["-j2"], ["--jobs", "2"], ["--jobs=2"]):
+                env = {}
+                self.assertIsNone(heavy.apply_cargo_jobs(env, ["cargo", "build", *flag], 9.0, 16))
+                self.assertNotIn("CARGO_BUILD_JOBS", env)
+            # A -j after `--` belongs to the test binary, not cargo.
+            env = {}
+            self.assertEqual(heavy.apply_cargo_jobs(env, ["cargo", "test", "--", "-j2"], 1.0, 16), 4)
+            # Not cargo: untouched.
+            env = {}
+            self.assertIsNone(heavy.apply_cargo_jobs(env, ["npm", "test"], 9.0, 16))
+            # Knob: fixed value, and 0 = off.
+            os.environ["NUCLEOS_HEAVY_CARGO_JOBS"] = "6"
+            env = {}
+            self.assertEqual(heavy.apply_cargo_jobs(env, cargo, 20.0, 16), 6)
+            os.environ["NUCLEOS_HEAVY_CARGO_JOBS"] = "0"
+            env = {}
+            self.assertIsNone(heavy.apply_cargo_jobs(env, cargo, 20.0, 16))
+            self.assertNotIn("CARGO_BUILD_JOBS", env)
+
+    def test_update_own_held_keeps_mtime_and_ignores_foreign_record(self) -> None:
+        spec = importlib.util.spec_from_file_location("heavy_ownheld_under_test", HEAVY)
+        heavy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(heavy)
+        tmp = Path(tempfile.mkdtemp(prefix="heavy-ownheld-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "held").mkdir()
+        path = tmp / "held" / str(os.getpid())
+        path.write_text(json.dumps({"pid": os.getpid(), "ctime": 7, "weight": 2}))
+        os.utime(path, (1_000_000, 1_000_000))
+        self.assertTrue(heavy._update_own_held(tmp, 7, {"peak_mb_so_far": 123.4}))
+        rec = json.loads(path.read_text())
+        self.assertEqual(rec["peak_mb_so_far"], 123.4)
+        self.assertEqual(rec["weight"], 2)
+        self.assertEqual(int(path.stat().st_mtime), 1_000_000)
+        # Another process's record (different ctime) is never touched; a missing one never created.
+        self.assertFalse(heavy._update_own_held(tmp, 8, {"peak_mb_so_far": 1}))
+        path.unlink()
+        self.assertFalse(heavy._update_own_held(tmp, 7, {"peak_mb_so_far": 1}))
+        self.assertFalse(path.exists())
+
+    def test_dynamic_fit_adm_reports_why(self) -> None:
+        c = self.load()
+        os.environ["NUCLEOS_HEAVY_MIN_AVAIL_MB"] = "1536"
+        # Admitted: empty why, new keys present.
+        ok, adm = c.dynamic_fit(1, self.probe(2), 100.0, 4, True)
+        self.assertTrue(ok)
+        self.assertEqual(adm["why"], [])
+        self.assertEqual(adm["busy_cores"], 2)
+        self.assertEqual(adm["held_pred"], 0.0)
+        # Each failing condition alone.
+        ok, adm = c.dynamic_fit(1, self.probe(2, avail=500), 100.0, 4, True)
+        self.assertEqual(adm["why"], ["ram"])
+        ok, adm = c.dynamic_fit(1, self.probe(11.5), 100.0, 4, True)
+        self.assertEqual(adm["why"], ["idle"])
+        ok, adm = c.dynamic_fit(1, self.probe(2, avail=6000), 0.0, 4, True)
+        self.assertEqual(adm["why"], ["settle"])
+        ok, adm = c.dynamic_fit(4, self.probe(0), 100.0, 4, True)
+        self.assertEqual(adm["why"], ["ceiling"])
+        # held_pred reported rounded.
+        ok, adm = c.dynamic_fit(1, self.probe(2), 100.0, 4, True, held_pred_cores=5.04)
+        self.assertEqual(adm["held_pred"], 5.0)
+        # Combinations list every failing condition.
+        ok, adm = c.dynamic_fit(1, self.probe(11.5, avail=500), 100.0, 4, True)
+        self.assertEqual(sorted(adm["why"]), ["idle", "ram"])
+        ok, adm = c.dynamic_fit(4, self.probe(11.5, avail=500), 0.0, 4, True)
+        self.assertEqual(sorted(adm["why"]), ["ceiling", "idle", "ram", "settle"])
+        # Alone and static fallback never carry a reason.
+        _, adm = c.dynamic_fit(0, self.probe(2), 0.0, 4, False)
+        self.assertEqual(adm["why"], [])
+        _, adm = c.dynamic_fit(1, None, 100.0, 4, False)
+        self.assertEqual(adm["why"], [])
+        # Disk rule.
+        ok, adm = c.dynamic_fit(1, self.probe(2), 100.0, 4, True, disk={"busy_pct": 97})
+        self.assertFalse(ok)
+        self.assertEqual(adm["why"], ["disk"])
+
+    def test_denial_is_logged_and_rate_limited(self) -> None:
+        spec = importlib.util.spec_from_file_location("heavy_denial_under_test", HEAVY)
+        heavy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(heavy)
+        tmp = Path(tempfile.mkdtemp(prefix="heavy-denial-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        log = heavy.DenialLog(tmp, every_s=30.0)
+        t0 = 1_000_000.0
+        adm = {"mode": "dynamic", "rule": "room", "why": ["idle"]}
+        path = tmp / "denials.jsonl"
+        self.assertTrue(log.note("test", adm, now=t0))
+        rows = read_jsonl(path)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["cls"], "test")
+        self.assertEqual(rows[0]["adm"], adm)
+        self.assertIn("held_n", rows[0])
+        self.assertIn("ts", rows[0])
+        # Same reason within the interval: rate-limited.
+        self.assertFalse(log.note("test", adm, now=t0 + 5))
+        self.assertEqual(len(read_jsonl(path)), 1)
+        # A changed reason is written at once.
+        adm2 = {**adm, "why": ["idle", "settle"]}
+        self.assertTrue(log.note("test", adm2, now=t0 + 6))
+        self.assertEqual(len(read_jsonl(path)), 2)
+        # Same reason again after the interval.
+        self.assertTrue(log.note("test", adm2, now=t0 + 6 + 31))
+        self.assertEqual(len(read_jsonl(path)), 3)
+
+    def test_denial_log_fails_open(self) -> None:
+        spec = importlib.util.spec_from_file_location("heavy_denial_open_under_test", HEAVY)
+        heavy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(heavy)
+        tmp = Path(tempfile.mkdtemp(prefix="heavy-denial-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        blocker = tmp / "file"
+        blocker.write_text("x")
+        log = heavy.DenialLog(blocker / "sub")  # parent is a regular file: the write raises
+        log.note("test", {"mode": "dynamic", "rule": "room", "why": ["idle"]}, now=1_000_000.0)
+
+    def _denial_log(self):
+        spec = importlib.util.spec_from_file_location("heavy_denial_cap_under_test", HEAVY)
+        heavy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(heavy)
+        tmp = Path(tempfile.mkdtemp(prefix="heavy-denial-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        return tmp, heavy.DenialLog(tmp, every_s=30.0)
+
+    def test_denial_log_rotates_at_the_cap(self) -> None:
+        tmp, log = self._denial_log()
+        path = tmp / "denials.jsonl"
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_DENIALS_MAX_BYTES": "200"}):
+            for i in range(6):  # a different reason set each time bypasses the rate limit
+                self.assertTrue(log.note("test", {"why": [f"r{i}"]}, now=1_000_000.0 + i))
+        old = tmp / "denials.jsonl.1"
+        self.assertTrue(old.exists())
+        # The size is checked before the append, so the cap overshoots by at most one row.
+        self.assertLess(path.stat().st_size, 200 + 100)
+        kept = read_jsonl(old) + read_jsonl(path)
+        self.assertEqual(kept[-1]["adm"]["why"], ["r5"])
+        self.assertGreaterEqual(len(kept), 2)
+
+    def test_denial_log_garbage_cap_uses_default(self) -> None:
+        tmp, log = self._denial_log()
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_DENIALS_MAX_BYTES": "banana"}):
+            for i in range(6):
+                log.note("test", {"why": [f"r{i}"]}, now=1_000_000.0 + i)
+        self.assertFalse((tmp / "denials.jsonl.1").exists())
+        self.assertEqual(len(read_jsonl(tmp / "denials.jsonl")), 6)
+
+    def test_denial_log_rotation_failure_still_appends(self) -> None:
+        tmp, log = self._denial_log()
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_DENIALS_MAX_BYTES": "50"}):
+            self.assertTrue(log.note("test", {"why": ["a"]}, now=1_000_000.0))
+            with mock.patch("os.replace", side_effect=OSError("busy")):
+                self.assertTrue(log.note("test", {"why": ["b"]}, now=1_000_001.0))
+        self.assertEqual(len(read_jsonl(tmp / "denials.jsonl")), 2)
 
     # 9
     def test_dynamic_fit_idle_cores_and_none_busy(self) -> None:
@@ -353,21 +707,13 @@ class Pure(unittest.TestCase):
         self.assertFalse(ok)
         ok, _ = c.dynamic_fit(1, self.probe(None), 0.0, 4, True)
         self.assertFalse(ok)
-        # Plenty free (20 of 32 GB, 10 of 12 cores idle): the settle window is waived.
+        # The settle window is never waived, however much is free (20 of 32 GB, 10 of 12 idle).
         ok, _ = c.dynamic_fit(1, self.probe(2), 0.0, 4, True)
-        self.assertTrue(ok)
-        # Under 25% free on either axis: the window applies again.
-        ok, _ = c.dynamic_fit(1, self.probe(2, avail=6000), 0.0, 4, True)
         self.assertFalse(ok)
+        ok, _ = c.dynamic_fit(1, self.probe(2), 20.0, 4, True)
+        self.assertTrue(ok)
         ok, _ = c.dynamic_fit(1, self.probe(10), 0.0, 4, True)
         self.assertFalse(ok)
-        ok, _ = c.dynamic_fit(1, self.probe(10), 20.0, 4, True)
-        self.assertTrue(ok)
-        # The percentage is configurable: at 70%, 20 of 32 GB free is not enough.
-        os.environ["NUCLEOS_HEAVY_SETTLE_FREE_PCT"] = "70"
-        ok, _ = c.dynamic_fit(1, self.probe(2), 0.0, 4, True)
-        self.assertFalse(ok)
-        del os.environ["NUCLEOS_HEAVY_SETTLE_FREE_PCT"]
         # Nothing held: alone, whatever the probe says.
         ok, adm = c.dynamic_fit(0, self.probe(11.9, avail=10), 0.0, 4, False)
         self.assertTrue(ok)
@@ -386,17 +732,17 @@ class Pure(unittest.TestCase):
     # T4
     def test_dynamic_max_jobs_default_and_invalid(self) -> None:
         c = self.load()
-        self.assertEqual(c.dynamic_max_jobs(), 8)
-        os.environ["NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS"] = "12"
         self.assertEqual(c.dynamic_max_jobs(), 12)
+        os.environ["NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS"] = "7"
+        self.assertEqual(c.dynamic_max_jobs(), 7)
         for bad in ("abc", "0", "-3", "4.5", ""):
             os.environ["NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS"] = bad
-            self.assertEqual(c.dynamic_max_jobs(), 8, bad)
+            self.assertEqual(c.dynamic_max_jobs(), 12, bad)
 
     # T5
     def test_dynamic_ceiling_and_idle_floor(self) -> None:
         c = self.load()
-        ceiling = c.dynamic_max_jobs()
+        ceiling = 8  # explicit: the default ceiling is 12
         idle = self.probe(2)
         ok, _ = c.dynamic_fit(7, idle, 100.0, ceiling, True)
         self.assertTrue(ok)
@@ -414,12 +760,12 @@ class Pure(unittest.TestCase):
         def probe(total, avail):
             return {"logical": 12, "total_mb": total, "avail_mb": avail, "busy_cores": 2}
 
-        # 64 GB box: the floor is 10 GB (10240 MB).
-        ok, _ = c.dynamic_fit(1, probe(65536, 9000), 100.0, 8, True)
+        # 64 GB box: the floor is 6 GB (6144 MB).
+        ok, _ = c.dynamic_fit(1, probe(65536, 5000), 100.0, 8, True)
         self.assertFalse(ok)
-        ok, _ = c.dynamic_fit(1, probe(65536, 11000), 100.0, 8, True)
+        ok, _ = c.dynamic_fit(1, probe(65536, 7000), 100.0, 8, True)
         self.assertTrue(ok)
-        # 16 GB box: a quarter of the total (4096 MB) is lower than 10 GB.
+        # 16 GB box: a quarter of the total (4096 MB) is lower than 6 GB.
         ok, _ = c.dynamic_fit(1, probe(16384, 5000), 100.0, 8, True)
         self.assertTrue(ok)
         ok, _ = c.dynamic_fit(1, probe(16384, 3000), 100.0, 8, True)
@@ -436,28 +782,30 @@ class Pure(unittest.TestCase):
         def p(total):
             return {"logical": 32, "total_mb": total, "avail_mb": 20000, "busy_cores": 2}
 
-        for total, want in ((65536, 8), (65400, 8), (49152, 6), (32768, 4),
+        for total, want in ((65536, 11), (65400, 11), (49152, 8), (32768, 5),
                             (16384, 4), (8192, 4)):
             self.assertEqual(c.dynamic_max_jobs(p(total)), want, total)
-        self.assertEqual(c.dynamic_max_jobs({"logical": 32}), 8)
-        self.assertEqual(c.dynamic_max_jobs(None), 8)
-        self.assertEqual(c.dynamic_max_jobs(), 8)
+        self.assertEqual(c.dynamic_max_jobs({"logical": 32}), 12)
+        self.assertEqual(c.dynamic_max_jobs(None), 12)
+        self.assertEqual(c.dynamic_max_jobs(), 12)
         # An explicit env value is used verbatim, whatever the probe.
-        os.environ["NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS"] = "12"
-        self.assertEqual(c.dynamic_max_jobs(p(16384)), 12)
+        os.environ["NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS"] = "9"
+        self.assertEqual(c.dynamic_max_jobs(p(16384)), 9)
 
     # T8
-    def test_from_four_held_the_settle_window_is_never_waived(self) -> None:
+    def test_from_eight_held_the_settle_window_is_never_waived(self) -> None:
         c = self.load()
         p = {"logical": 32, "total_mb": 65536, "avail_mb": 60000, "busy_cores": 2}
-        ok, _ = c.dynamic_fit(3, p, 0.0, 8, True)
+        ok, _ = c.dynamic_fit(7, p, 0.0, 12, True)
+        self.assertFalse(ok)  # no 25 % waiver any more, at any held count
+        ok, _ = c.dynamic_fit(7, p, 100.0, 12, True)
         self.assertTrue(ok)
-        ok, adm = c.dynamic_fit(4, p, 0.0, 8, True)
+        ok, adm = c.dynamic_fit(8, p, 0.0, 12, True)
         self.assertFalse(ok)
         self.assertEqual(adm["rule"], "room")
-        ok, _ = c.dynamic_fit(4, p, 100.0, 8, True)
+        ok, _ = c.dynamic_fit(8, p, 100.0, 12, True)
         self.assertTrue(ok)
-        ok, _ = c.dynamic_fit(7, p, 0.0, 8, True)
+        ok, _ = c.dynamic_fit(11, p, 0.0, 12, True)
         self.assertFalse(ok)
 
 

@@ -250,7 +250,7 @@ pub async fn declared_shell_rules(
             // The migration's `CHECK (verdict IN ('allow', 'deny'))` should make this arm
             // unreachable -- but "should" is not "cannot": schema drift, an out-of-band write, or a
             // future migration loosening the constraint could still put an unrecognised word here.
-            // Dropping the row, as this used to do, is the PERMISSIVE answer: it silently discards a
+            // Dropping the row is the PERMISSIVE answer: it silently discards a
             // row that might have been exactly the refusal somebody wrote down. This module's own
             // header says every read here fails toward refusal, so a prefix nobody can read the
             // verdict of is one this module DENIES, not one it forgets.
@@ -316,7 +316,7 @@ pub async fn shell_rules(pool: &SqlitePool, project_id: &str) -> Result<ShellRul
 /// Stores the FOLDED prefix, not the typed one, so that what is written is what will be enforced —
 /// see `fold_prefix`, and `fold_path_prefix` for why a path is folded by a different function that
 /// keeps its case. Folding only on the way out would work for the classifier and lie to everything
-/// else: the table, and the page a later chunk builds on it, would go on showing a `Remove-Item`
+/// else: the table, and any page built on it, would go on showing a `Remove-Item`
 /// that is in fact enforced as `remove-item`.
 ///
 /// **What was validated before a row got here depends on the verdict, and the asymmetry is the
@@ -504,13 +504,29 @@ pub async fn forget_github_op(
 /// operation this build no longer constructs is exactly what the page must be able to draw — as
 /// stranded, so somebody can withdraw it — and a read that quietly dropped it would hide the only
 /// evidence that it is there.
-pub async fn try_git_ops(pool: &SqlitePool, project_id: &str) -> Result<Vec<String>, String> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT op_kind FROM project_git_ops WHERE project_id = ? ORDER BY op_kind",
+///
+/// Each operation comes with the permission its declaration carries (default = unrestricted).
+pub async fn try_git_ops(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> Result<Vec<(String, crate::role_policy::Permission)>, String> {
+    sqlx::query_as::<_, (String, Option<String>, Option<i64>)>(
+        "SELECT op_kind, allowed_roles, max_depth FROM project_git_ops
+         WHERE project_id = ? ORDER BY op_kind",
     )
     .bind(project_id)
     .fetch_all(pool)
     .await
+    .map(|rows| {
+        rows.into_iter()
+            .map(|(kind, roles, depth)| {
+                (
+                    kind,
+                    crate::role_policy::permission_from_columns(roles, depth),
+                )
+            })
+            .collect()
+    })
     .map_err(|error| format!("could not read {project_id}'s git ops: {error}"))
 }
 
@@ -525,7 +541,10 @@ pub async fn try_git_ops(pool: &SqlitePool, project_id: &str) -> Result<Vec<Stri
 /// failure should land. A `Result` on this side would push the error to a caller that has no safer
 /// thing to do with it than refuse anyway — and the likelier outcome, judging by every handler that
 /// already treats an error as "carry on", is that a database blip becomes an autonomy grant.
-pub async fn git_ops(pool: &SqlitePool, project_id: &str) -> Vec<String> {
+pub async fn git_ops(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> Vec<(String, crate::role_policy::Permission)> {
     try_git_ops(pool, project_id).await.unwrap_or_else(|error| {
         tracing::warn!(%error, project_id, "git ops: unreadable; this project asks about every git operation");
         Vec::new()
@@ -538,19 +557,40 @@ pub async fn git_ops(pool: &SqlitePool, project_id: &str) -> Vec<String> {
 /// original `created_at` alone, for `declare_github_op`'s reason: `DO UPDATE` would turn "when this
 /// was declared" into "when it was last redeclared", which nothing reads today and would mislead
 /// whoever later takes the column's name at face value.
+///
+/// The permission columns are the exception: re-declaring OVERWRITES them, so narrowing or widening
+/// who a declaration covers is one more declare. `created_at` is still left alone.
 pub async fn declare_git_op(
     pool: &SqlitePool,
     project_id: &str,
     op_kind: &str,
 ) -> Result<(), String> {
+    declare_git_op_with(
+        pool,
+        project_id,
+        op_kind,
+        &crate::role_policy::Permission::default(),
+    )
+    .await
+}
+
+/// [`declare_git_op`] with the roles and depth the declaration covers.
+pub async fn declare_git_op_with(
+    pool: &SqlitePool,
+    project_id: &str,
+    op_kind: &str,
+    permission: &crate::role_policy::Permission,
+) -> Result<(), String> {
     sqlx::query(
-        "INSERT INTO project_git_ops (project_id, op_kind, created_at)
-         VALUES (?, ?, datetime('now'))
+        "INSERT INTO project_git_ops (project_id, op_kind, created_at, allowed_roles, max_depth)
+         VALUES (?, ?, datetime('now'), ?, ?)
          ON CONFLICT (project_id, op_kind)
-         DO NOTHING",
+         DO UPDATE SET allowed_roles = excluded.allowed_roles, max_depth = excluded.max_depth",
     )
     .bind(project_id)
     .bind(op_kind.trim())
+    .bind(crate::role_policy::roles_to_column(&permission.roles))
+    .bind(permission.max_depth)
     .execute(pool)
     .await
     .map(|_| ())
@@ -600,10 +640,34 @@ pub async fn try_land_targets(pool: &SqlitePool, project_id: &str) -> Result<Vec
 /// a project that declared nothing, which is why its refusal says what was *recorded* rather than
 /// what the project *admits*.
 pub async fn land_targets(pool: &SqlitePool, project_id: &str) -> Vec<String> {
-    try_land_targets(pool, project_id).await.unwrap_or_else(|error| {
+    let recorded = try_land_targets(pool, project_id).await.unwrap_or_else(|error| {
         tracing::warn!(%error, project_id, "land targets: unreadable; this project lands nowhere extra");
         Vec::new()
-    })
+    });
+    without_release_branch(recorded, release_branch_of(project_id).as_deref())
+}
+
+/// The project's `release_branch` rule, if set. An unreadable rules document reads as unset.
+pub fn release_branch_of(project_id: &str) -> Option<String> {
+    crate::project::rules::autopilot(project_id)
+        .ok()
+        .and_then(|rules| rules.release_branch().map(str::to_owned))
+}
+
+/// Whether `branch` is the project's release branch, which no land may name.
+pub fn is_release_branch(release: Option<&str>, branch: &str) -> bool {
+    release.is_some_and(|release| release == branch.trim())
+}
+
+/// `entries` minus every one that would admit the release branch, literal or glob.
+pub fn without_release_branch(entries: Vec<String>, release: Option<&str>) -> Vec<String> {
+    match release {
+        None => entries,
+        Some(release) => entries
+            .into_iter()
+            .filter(|entry| !land_target_admits(entry, release))
+            .collect(),
+    }
 }
 
 /// Whether a recorded land-target entry admits `branch`.
@@ -1024,8 +1088,8 @@ mod tests {
         assert_eq!(rules.allow, vec!["bash scripts/gates.sh".to_owned()]);
         assert_eq!(rules.deny, vec!["git push".to_owned()]);
 
-        // And forgetting one takes only that one. `forget_shell_rule` has a production caller now
-        // (the DELETE route), so this call is no longer what keeps it alive -- it is here because
+        // And forgetting one takes only that one. `forget_shell_rule` has a production caller
+        // (the DELETE route); this call is here because
         // withdrawing exactly one rule and leaving the rest is the behaviour, and nothing else
         // asserts it.
         assert!(
@@ -1443,6 +1507,32 @@ mod tests {
     }
 
     #[test]
+    fn the_release_branch_is_never_an_admissible_land_target() {
+        let entries = || {
+            vec![
+                "feat/*".to_string(),
+                "master".to_string(),
+                "rel".to_string(),
+            ]
+        };
+        // Set: the literal entry is dropped, the others stay.
+        assert_eq!(
+            without_release_branch(entries(), Some("master")),
+            vec!["feat/*".to_string(), "rel".to_string()]
+        );
+        // A glob that would admit it goes too.
+        assert_eq!(
+            without_release_branch(vec!["feat/*".into()], Some("feat/x")),
+            Vec::<String>::new()
+        );
+        // Unset: nothing changes.
+        assert_eq!(without_release_branch(entries(), None), entries());
+        assert!(is_release_branch(Some("master"), " master "));
+        assert!(!is_release_branch(Some("master"), "integration"));
+        assert!(!is_release_branch(None, "master"));
+    }
+
+    #[test]
     fn land_target_patterns_match_like_path_globs() {
         assert!(land_target_admits("release", "release"));
         assert!(!land_target_admits("release", "release2"));
@@ -1522,7 +1612,35 @@ mod tests {
     async fn a_declared_git_op_comes_back() {
         let pool = pool().await;
         declare_git_op(&pool, "alpha", "push").await.unwrap();
-        assert_eq!(git_ops(&pool, "alpha").await, vec!["push".to_owned()]);
+        assert_eq!(
+            git_ops(&pool, "alpha").await,
+            vec![("push".to_owned(), crate::role_policy::Permission::default())]
+        );
+    }
+
+    /// The permission a declaration carries survives the round trip, and a re-declare overwrites it.
+    #[tokio::test]
+    async fn a_git_op_permission_round_trips_and_a_redeclare_overwrites_it() {
+        let pool = pool().await;
+        let narrow = crate::role_policy::Permission {
+            roles: Some(vec![crate::role_policy::Role::Leaf]),
+            max_depth: Some(1),
+        };
+        declare_git_op_with(&pool, "alpha", "merge", &narrow)
+            .await
+            .unwrap();
+        assert_eq!(
+            git_ops(&pool, "alpha").await,
+            vec![("merge".to_owned(), narrow)]
+        );
+        declare_git_op(&pool, "alpha", "merge").await.unwrap();
+        assert_eq!(
+            git_ops(&pool, "alpha").await,
+            vec![(
+                "merge".to_owned(),
+                crate::role_policy::Permission::default()
+            )]
+        );
     }
 
     /// `declare_git_op`'s `ON CONFLICT ... DO NOTHING`. Without this a regression to a bare

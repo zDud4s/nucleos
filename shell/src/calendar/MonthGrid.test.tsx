@@ -69,12 +69,9 @@ function august(occurrences: EventOccurrence[], overrides: Partial<Parameters<ty
 /**
  * The cell for one exact day.
  *
- * Matched on the day's own localised name and not on the bare number, for two
- * reasons that both bite: a six-week grid shows the 1st to the 6th TWICE — the
- * anchor month's and the next month's — so a number alone is ambiguous, and
- * these assertions run under whatever locale the machine has. This one is
- * Portuguese, which is how the first draft of this file failed on `"Thursday"`
- * while the component was perfectly correct.
+ * Matched on the day's own localised name, not the bare number: a six-week grid
+ * shows the 1st to the 6th TWICE (anchor month and next), and these assertions
+ * run under whatever locale the machine has.
  */
 function said(day: Date): string {
   return day.toLocaleDateString(UI_LOCALE, { weekday: "long", day: "numeric", month: "long" });
@@ -96,9 +93,7 @@ function aug(date: number): Date {
 
 describe("the heading row", () => {
   /**
-   * Seven unlabelled columns was the state of this grid, and `monthMatrix` is
-   * Monday-first — so the only way to know which column was Monday was to find
-   * today and count.
+   * `monthMatrix` is Monday-first, so the columns must be labelled.
    */
   it("names the seven days, Monday first", () => {
     const { container } = august([]);
@@ -122,8 +117,7 @@ describe("chips", () => {
     ]);
 
     const cell = cellFor(aug(20));
-    // The clock is on screen at all, which it was not: chips carried the title
-    // alone, so a day with two of them was two names at no stated time.
+    // The clock is on screen, not just the title.
     expect(within(cell).getByText("09:00")).toBeDefined();
     expect(within(cell).getByText("14:00")).toBeDefined();
 
@@ -135,9 +129,8 @@ describe("chips", () => {
   });
 
   /**
-   * The cap is not cosmetic. `monthMatrix` returns six weeks even when five
-   * would do, so that the view does not jump as you page through the year —
-   * and an uncapped list of events defeated that one row at a time.
+   * The cap is not cosmetic: `monthMatrix` returns six weeks even when five
+   * would do so the view does not jump, and an uncapped list would defeat that.
    */
   it("draws at most three, and counts the rest", () => {
     const many = [9, 10, 11, 12, 13].map((hour) =>
@@ -160,9 +153,8 @@ describe("chips", () => {
   });
 
   /**
-   * The bug this redesign found: `expand` decides window membership with the
-   * RESOLVED instant and reports the ORIGINAL local start beside it, so the
-   * grid drew a moved occurrence on the day it had been moved off.
+   * `expand` decides window membership with the RESOLVED instant and reports
+   * the ORIGINAL local start beside it; the grid must draw by the resolved one.
    */
   it("draws a moved occurrence on the day it was moved to", () => {
     august([
@@ -176,14 +168,14 @@ describe("chips", () => {
 
     expect(within(cellFor(aug(20))).getByText("Moved thing")).toBeDefined();
     expect(within(cellFor(aug(4))).queryByText("Moved thing")).toBeNull();
-    // And it says so, which nothing in the app did before: the wire has no flag.
+    // And it says so: the wire has no flag.
     expect(within(cellFor(aug(20))).getByText("moved")).toBeDefined();
   });
 
   it("marks a proposal without spending a third of the cell on the word", () => {
     august([occurrence({ source: "proposal", title: "Suggested" })]);
     const cell = cellFor(aug(20));
-    // Said to a screen reader; carried visually by tone, per §6.14's own styling note.
+    // Said to a screen reader; carried visually by tone.
     expect(within(cell).getByText("proposed")).toBeDefined();
     expect(within(cell).getByText("Suggested").parentElement?.className).toContain(
       "calendar-chip-proposal",
@@ -211,7 +203,7 @@ describe("the shapes a day can carry", () => {
     expect(within(cellFor(new Date(2026, 2, 29))).getByText("23h")).toBeDefined();
   });
 
-  /** The other transition, which had never been rendered: `dayHours` has three outcomes. */
+  /** The other transition: `dayHours` has three outcomes. */
   it("badges the long day in October", () => {
     render(
       <MonthGrid
@@ -230,10 +222,6 @@ describe("the shapes a day can carry", () => {
     expect(within(cellFor(new Date(2026, 9, 25))).getByText("25h")).toBeDefined();
   });
 
-  /**
-   * `working_weekdays` arrived on the wire, was typed, and was read by nothing
-   * on this page — the config was spent on a sentence in the headline.
-   */
   it("dims the days nobody works, and only those", () => {
     august([]);
     // 22 and 23 August 2026 are the Saturday and Sunday.
@@ -261,7 +249,6 @@ describe("the shapes a day can carry", () => {
 });
 
 describe("selection", () => {
-  /** The grid was inert — `role="gridcell"` with no click, no focus and no keyboard. */
   it("selects the day it was clicked on", () => {
     const chosen: Date[] = [];
     august([], { onSelect: (slot) => chosen.push(slot.day) });
@@ -353,10 +340,8 @@ describe("dragging a chip to another day", () => {
 
 describe("the keyboard", () => {
   /**
-   * The grid declared `role="grid"` and implemented none of the pattern: no
-   * click, no focus, no keys. Declaring a role and not keeping it is worse
-   * than not declaring it — assistive technology announces a grid and then the
-   * arrows do nothing.
+   * The grid declares `role="grid"`, so it must keep the pattern: assistive
+   * technology announces a grid and expects the arrows to work.
    */
   it("moves a day with left and right, and a week with up and down", () => {
     const chosen: Date[] = [];
@@ -390,9 +375,7 @@ describe("the keyboard", () => {
   });
 
   /**
-   * Clamped rather than paging. Arrowing off the edge and having the whole
-   * month change underneath is a different gesture, and it belongs to the
-   * buttons where a person can see it.
+   * Clamped rather than paging: changing the month belongs to the buttons.
    */
   it("stops at the edges of the six weeks instead of paging the month", () => {
     const chosen: Date[] = [];
@@ -410,8 +393,7 @@ describe("the keyboard", () => {
   });
 
   /**
-   * One tab stop for the whole month. Forty-two of them is technically
-   * reachable and unusable, which is what plain buttons gave.
+   * One tab stop for the whole month, not forty-two.
    */
   it("keeps a single tab stop, on the selected day", () => {
     const { container } = august([]);
@@ -428,7 +410,7 @@ describe("NowLine", () => {
     expect(screen.getByRole("img").getAttribute("aria-label")).toBe("25% through today");
   });
 
-  /** Absent off-day, which is what stops a week drawing seven of them. */
+  /** Absent off-day, so a week does not draw seven of them. */
   it("draws nothing on any other day", () => {
     const { container } = render(
       <NowLine day={new Date(2026, 7, 19)} now={new Date(2026, 7, 20, 6, 0)} />,

@@ -10,7 +10,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::spec_backlog::model::DepSource;
+use crate::spec_backlog::model::{DepSource, SpecStatus};
 use crate::spec_backlog::{finish, scan, store};
 use crate::state::AppState;
 use crate::tree_job::decisions::DecisionError;
@@ -20,6 +20,13 @@ struct FinishRequest {
     spec_id: Option<String>,
     project_id: Option<String>,
     project_root: Option<String>,
+}
+
+/// `POST /backlog/finish/cancel`: a project root, spec ids, or both; at least one.
+#[derive(Debug, Deserialize)]
+struct CancelRequest {
+    project_root: Option<String>,
+    spec_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -32,9 +39,29 @@ struct DepRequest {
     depends_on: String,
 }
 
+/// `POST /specs/{id}/status`: the owner closes a spec by hand.
+#[derive(Debug, Deserialize)]
+struct StatusRequest {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    reason: String,
+    /// A git hash or ref that shows the work landed; recorded in the reason.
+    #[serde(default)]
+    commit: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct DecisionRequest {
+    #[serde(default)]
     answer: String,
+    /// For a decision a branch is parked on: drop that branch instead of relaunching its node. The
+    /// answer text is then optional.
+    #[serde(default)]
+    drop: bool,
+    /// For a decision a fence refusal opened: the paths the owner widens the branch by, exactly.
+    #[serde(default)]
+    widen_paths: Option<Vec<String>>,
 }
 
 type Answer = (StatusCode, Json<Value>);
@@ -63,10 +90,14 @@ pub fn routes() -> Router<AppState> {
         .route("/specs/{id}/extract", post(post_extract))
         .route("/specs/{id}/audit", post(post_audit))
         .route("/specs/{id}/deps", post(post_deps))
+        .route("/specs/{id}/status", post(post_status))
         .route("/backlog", get(get_backlog))
         .route("/backlog/finish", post(post_finish))
+        .route("/backlog/finish/cancel", post(post_finish_cancel))
         .route("/decisions", get(get_decisions))
+        .route("/decisions/triage/rules/run", post(post_triage_rules_run))
         .route("/decisions/{id}", post(post_decision))
+        .route("/decisions/{id}/reopen", post(post_decision_reopen))
 }
 
 /// Reads the project's real spec directories into the backlog.
@@ -156,6 +187,48 @@ async fn post_audit(State(state): State<AppState>, Path(spec_id): Path<String>) 
         }
     });
     (StatusCode::ACCEPTED, Json(json!({ "accepted": true })))
+}
+
+/// The owner closes a spec by hand as `done` or `abandoned`. The reason starts with `owner:`, so
+/// the scan's "file is gone" revival never touches it, and `finish` and the scan's sweep already
+/// leave a `done` or `abandoned` spec alone until its file content changes.
+async fn post_status(
+    State(state): State<AppState>,
+    Path(spec_id): Path<String>,
+    Json(request): Json<StatusRequest>,
+) -> Answer {
+    let status = match request.status.as_str() {
+        "done" => SpecStatus::Done,
+        "abandoned" => SpecStatus::Abandoned,
+        other => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("status must be done or abandoned, not {other:?}"),
+            );
+        }
+    };
+    let reason = request.reason.trim();
+    if reason.is_empty() {
+        return refuse(StatusCode::BAD_REQUEST, "the reason is empty");
+    }
+    let mut stored = format!("owner: {reason}");
+    if let Some(commit) = request.commit.as_deref().map(str::trim)
+        && !commit.is_empty()
+    {
+        stored.push_str(&format!(" (commit {commit})"));
+    }
+    match store::set_status(&state.pool, &spec_id, status, Some(&stored)).await {
+        Ok(()) => {}
+        Err(store::StoreError::NotFound(_)) => {
+            return refuse(StatusCode::NOT_FOUND, format!("spec {spec_id} not found"));
+        }
+        Err(error) => return failed("could not set the status", error),
+    }
+    match store::get_spec(&state.pool, &spec_id).await {
+        Ok(Some(spec)) => (StatusCode::OK, Json(json!(spec))),
+        Ok(None) => refuse(StatusCode::NOT_FOUND, format!("spec {spec_id} not found")),
+        Err(error) => failed("could not read the spec", error),
+    }
 }
 
 /// The owner says that `id` waits on another spec. A cycle is accepted on purpose: `finish` sends
@@ -257,6 +330,10 @@ async fn post_finish(State(state): State<AppState>, Json(request): Json<FinishRe
     if let Err(error) = finish::resolve_project(&state, &project_id).await {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, error);
     }
+    // A new request is the owner asking again: it lifts the cancel of the specs it names.
+    if let Err(error) = finish::lift_cancel(&state.pool, &scope).await {
+        return failed("could not lift the finish cancel", error);
+    }
     // A whole-project request writes its intent before the claim is tried: a request refused with a
     // 409 is not lost, the sweeper runs it once the live pass ends. A pass for one spec writes none
     // up front; it leaves one behind only if it defers something.
@@ -283,22 +360,130 @@ async fn post_finish(State(state): State<AppState>, Json(request): Json<FinishRe
     (StatusCode::ACCEPTED, Json(json!({ "accepted": true })))
 }
 
+/// Stops spec finish from launching the named specs that have no tree yet; open trees are left
+/// alone. Answers `200 {"cancelled": [..], "already_launched": [..]}`.
+async fn post_finish_cancel(
+    State(state): State<AppState>,
+    Json(request): Json<CancelRequest>,
+) -> Answer {
+    let spec_ids: Vec<String> = request
+        .spec_ids
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    let root = non_empty(request.project_root);
+    if root.is_none() && spec_ids.is_empty() {
+        return refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "name a project_root or at least one spec_id",
+        );
+    }
+    let project_id = match root {
+        None => None,
+        Some(root) => match finish::project_id_for_root(&state.pool, &root).await {
+            Ok(Some(project_id)) => Some(project_id),
+            Ok(None) => {
+                return refuse(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("no project has the root {root}"),
+                );
+            }
+            Err(error) => return failed("could not look the project up", error),
+        },
+    };
+    let target = finish::CancelTarget {
+        project_id,
+        spec_ids,
+    };
+    match finish::cancel_finish(&state.pool, &target).await {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(json!({
+                "cancelled": report.cancelled,
+                "already_launched": report.already_launched,
+            })),
+        ),
+        Err(store::StoreError::NotFound(what)) => refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("{what} not found"),
+        ),
+        Err(error) => failed("could not cancel the finish", error),
+    }
+}
+
 #[derive(Deserialize)]
 struct DecisionsQuery {
     status: Option<String>,
+    kind: Option<String>,
+    spec: Option<String>,
+    tree: Option<String>,
+    closed_by: Option<String>,
+    reason: Option<String>,
 }
 
 async fn get_decisions(
     State(state): State<AppState>,
     Query(query): Query<DecisionsQuery>,
 ) -> Result<Json<Vec<crate::spec_backlog::model::OwnerDecision>>, StatusCode> {
-    store::list_owner_decisions_by_status(&state.pool, query.status.as_deref())
+    let filter = store::DecisionFilter {
+        status: non_empty(query.status),
+        kind: non_empty(query.kind),
+        spec: non_empty(query.spec),
+        tree: non_empty(query.tree),
+        closed_by: non_empty(query.closed_by),
+        reason: non_empty(query.reason),
+    };
+    store::list_owner_decisions_filtered(&state.pool, &filter)
         .await
         .map(Json)
         .map_err(|error| {
             tracing::warn!(%error, "could not list owner decisions");
             StatusCode::INTERNAL_SERVER_ERROR
         })
+}
+
+#[derive(Deserialize, Default)]
+struct TriageRunRequest {
+    /// Also reads the cause of causeless decisions from their text (the one-time backlog cleanup).
+    #[serde(default)]
+    backlog_cleanup: bool,
+}
+
+/// Runs every triage rule once. Idempotent: a second call closes nothing more.
+async fn post_triage_rules_run(State(state): State<AppState>, body: axum::body::Bytes) -> Answer {
+    // An empty or null body is the plain run.
+    let request: TriageRunRequest = serde_json::from_slice(&body).unwrap_or_default();
+    match crate::spec_backlog::triage_rules::run_rules(&state.pool, request.backlog_cleanup).await {
+        Ok(report) => (StatusCode::OK, Json(json!(report))),
+        Err(error) => failed("could not run the triage rules", error),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ReopenRequest {
+    by: Option<String>,
+}
+
+/// Puts a decision a rule closed back to open.
+async fn post_decision_reopen(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Answer {
+    let request: ReopenRequest = serde_json::from_slice(&body).unwrap_or_default();
+    let by = non_empty(request.by).unwrap_or_else(|| "owner".to_owned());
+    match crate::spec_backlog::triage_rules::reopen(&state.pool, &id, &by).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "id": id, "status": "open" }))),
+        Err(store::StoreError::NotFound(_)) => {
+            refuse(StatusCode::NOT_FOUND, format!("decision {id} not found"))
+        }
+        Err(store::StoreError::Invalid(_)) => refuse(
+            StatusCode::CONFLICT,
+            format!("decision {id} was not closed by triage"),
+        ),
+        Err(error) => failed("could not reopen the decision", error),
+    }
 }
 
 /// Records an owner decision without waiting for any restarted backlog work.
@@ -332,14 +517,29 @@ async fn post_decision(
         };
     }
     if id.starts_with("d-") {
-        return match crate::tree_job::open::answer_and_relaunch(
-            &state,
-            &id,
-            &request.answer,
-            "shell",
-        )
-        .await
-        {
+        let answered = if request.drop {
+            let text = match request.answer.trim() {
+                "" => "drop the branch",
+                text => text,
+            };
+            crate::tree_job::decisions::answer_dropping(&state.pool, &id, text, "shell")
+                .await
+                .map(|decision| crate::tree_job::open::Answered {
+                    decision,
+                    relaunched: None,
+                    widened: None,
+                })
+        } else {
+            crate::tree_job::open::answer_and_relaunch_widening(
+                &state,
+                &id,
+                &request.answer,
+                "shell",
+                request.widen_paths.as_deref(),
+            )
+            .await
+        };
+        return match answered {
             Ok(answered) => (
                 StatusCode::OK,
                 Json(json!({ "question": answered.decision.question })),
@@ -351,6 +551,9 @@ async fn post_decision(
                 StatusCode::CONFLICT,
                 format!("decision {id} is already decided"),
             ),
+            Err(DecisionError::Invalid(reason)) => {
+                refuse(StatusCode::BAD_REQUEST, format!("invalid answer: {reason}"))
+            }
             Err(DecisionError::Db(error)) => failed("could not answer the decision", error),
             Err(error) => failed("could not answer the decision", error),
         };
@@ -508,6 +711,124 @@ mod tests {
         assert_eq!(row("pending-http-1")["kind"], "notice");
     }
 
+    #[tokio::test]
+    async fn triage_run_route_closes_by_rule_is_idempotent_and_reopen_restores() {
+        let state = state().await;
+        for (id, at) in [
+            ("d-http-t1", "2026-10-30T09:00:00+00:00"),
+            ("d-http-t2", "2026-10-30T10:00:00+00:00"),
+        ] {
+            sqlx::query(
+                "INSERT INTO decisions (id, tree_id, node_id, question, origin, at, status) \
+                 VALUES (?, 'tree-h', 'node-h', 'Same ask?', 'agent', ?, 'open')",
+            )
+            .bind(id)
+            .bind(at)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+
+        let (status, report) = request(
+            &app(&state),
+            "POST",
+            "/decisions/triage/rules/run",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(report["closed"]["duplicate"], 1);
+        assert!(report["run_id"].as_str().unwrap().starts_with("triage-"));
+        let (_, again) = request(
+            &app(&state),
+            "POST",
+            "/decisions/triage/rules/run",
+            json!({}),
+        )
+        .await;
+        assert!(again["closed"].as_object().unwrap().is_empty());
+
+        let (_, closed) = request(
+            &app(&state),
+            "GET",
+            "/decisions?status=closed&reason=duplicate&closed_by=rule:duplicate&tree=tree-h",
+            Value::Null,
+        )
+        .await;
+        let closed = closed.as_array().unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0]["id"], "d-http-t2");
+        assert_eq!(closed[0]["duplicate_of"], "d-http-t1");
+        let (_, listed) = request(&app(&state), "GET", "/decisions", Value::Null).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+
+        let (status, _) = request(
+            &app(&state),
+            "POST",
+            "/decisions/d-http-t2/reopen",
+            json!({ "by": "owner" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = request(
+            &app(&state),
+            "POST",
+            "/decisions/d-http-t2/reopen",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) =
+            request(&app(&state), "POST", "/decisions/d-nope/reopen", json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, listed) = request(&app(&state), "GET", "/decisions", Value::Null).await;
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn decisions_route_lists_obsolete_rows_with_reason_and_keeps_them_out_of_open() {
+        let state = state().await;
+        for id in ["d-http-live", "d-http-stale"] {
+            sqlx::query(
+                "INSERT INTO decisions (id, tree_id, node_id, question, origin, at, status) \
+                 VALUES (?, 'tree-h', 'node-h', 'Q?', 'agent', '2026-10-30T09:00:00+00:00', 'open')",
+            )
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+        assert!(
+            crate::tree_job::decisions::mark_obsolete(&state.pool, "d-http-stale", "tree gone")
+                .await
+                .unwrap()
+        );
+
+        let (_, open) = request(&app(&state), "GET", "/decisions?status=open", Value::Null).await;
+        let open_ids: Vec<&str> = open
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].as_str().unwrap())
+            .collect();
+        assert!(open_ids.contains(&"d-http-live"));
+        assert!(!open_ids.contains(&"d-http-stale"));
+
+        let (status, obsolete) = request(
+            &app(&state),
+            "GET",
+            "/decisions?status=obsolete",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = obsolete.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "d-http-stale");
+        assert_eq!(rows[0]["status"], "obsolete");
+        assert_eq!(rows[0]["obsolete_reason"], "tree gone");
+    }
+
     /// A spec that is not waiting on the owner, so answering never reopens it and no run starts.
     async fn seed_question(state: &AppState, id: &str, status: &str) {
         sqlx::query(
@@ -549,6 +870,46 @@ mod tests {
                 .unwrap();
         assert_eq!(stored, "answered");
         assert_eq!(answer.as_deref(), Some("ten dollars"));
+    }
+
+    /// `drop: true` needs a branch parked on the decision: with none it is refused (400) and the
+    /// decision stays open; an unknown id is a 404. A blank answer is fine when dropping.
+    #[tokio::test]
+    async fn post_decision_with_drop_refuses_a_decision_no_branch_is_parked_on() {
+        let state = state().await;
+        sqlx::query(
+            "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status) \
+             VALUES ('d-http-drop', 'tree-h', 'node-h', 'Park?', NULL, 'agent', \
+             '2026-10-30T09:00:00+00:00', 'open')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        let (status, _) = request(
+            &app(&state),
+            "POST",
+            "/decisions/d-http-drop",
+            json!({"drop": true}),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK);
+        assert_ne!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let (stored,): (String,) =
+            sqlx::query_as("SELECT status FROM decisions WHERE id = 'd-http-drop'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, "open");
+
+        let (missing, _) = request(
+            &app(&state),
+            "POST",
+            "/decisions/d-http-nope",
+            json!({"drop": true}),
+        )
+        .await;
+        assert_eq!(missing, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -869,6 +1230,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_cancel_holds_back_unlaunched_specs_and_reports_open_trees() {
+        use crate::spec_backlog::model::SpecStatus;
+        use crate::spec_backlog::store;
+
+        let state = state().await;
+        let project = "finish-cancel-project";
+        let root = seed_rooted_project(&state, project).await;
+        store::write_finish_intent(&state.pool, project)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for (name, status) in [
+            ("queued", SpecStatus::Audited),
+            ("running", SpecStatus::InProgress),
+            ("done", SpecStatus::Done),
+        ] {
+            let spec = store::upsert_by_path(
+                &state.pool,
+                Some(project),
+                &format!("<state_dir>/specs/2026-01-01-{name}.md"),
+                name,
+                "sha-1",
+            )
+            .await
+            .unwrap();
+            store::set_status(&state.pool, &spec.id, status, None)
+                .await
+                .unwrap();
+            if status == SpecStatus::InProgress {
+                store::set_tree_id(&state.pool, &spec.id, "spec-tree-1")
+                    .await
+                    .unwrap();
+            }
+            ids.push(spec.id);
+        }
+        let (queued, running, done) = (&ids[0], &ids[1], &ids[2]);
+        let app = app(&state);
+
+        let (status, body) = request(
+            &app,
+            "POST",
+            "/backlog/finish/cancel",
+            json!({"project_root": root.path().to_string_lossy()}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({"cancelled": [queued], "already_launched": [running]})
+        );
+        assert!(store::finish_cancelled(&state.pool, queued).await.unwrap());
+        assert!(!store::finish_cancelled(&state.pool, running).await.unwrap());
+        assert!(
+            store::finish_intents(&state.pool).await.unwrap().is_empty(),
+            "a cancelled project leaves the sweeper nothing to come back for"
+        );
+
+        // By id: a done spec has no tree, so it is cancelled like any other.
+        let (status, body) = request(
+            &app,
+            "POST",
+            "/backlog/finish/cancel",
+            json!({"spec_ids": [done, running]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({"cancelled": [done], "already_launched": [running]})
+        );
+
+        // A later finish naming the spec lifts its cancel, and only its.
+        let (status, _) = request(&app, "POST", "/backlog/finish", json!({"spec_id": done})).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        wait_for_the_pass(project).await;
+        assert!(!store::finish_cancelled(&state.pool, done).await.unwrap());
+        assert!(store::finish_cancelled(&state.pool, queued).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn finish_cancel_refuses_what_it_cannot_name() {
+        let state = state().await;
+        let app = app(&state);
+        for body in [
+            json!({}),
+            json!({"spec_ids": []}),
+            json!({"project_root": "  "}),
+            json!({"project_root": "C:/nowhere"}),
+            json!({"spec_ids": ["no-such-spec"]}),
+        ] {
+            let (status, answer) =
+                request(&app, "POST", "/backlog/finish/cancel", body.clone()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
+            assert!(answer["error"].is_string(), "{body}: {answer}");
+        }
+    }
+
+    #[tokio::test]
     async fn extract_and_audit_answer_for_what_they_can_do() {
         let state = state().await;
         sqlx::query("INSERT INTO autopilot_state (project_id, mode, project_root) VALUES ('rootless-spec-project', 'off', NULL)")
@@ -933,5 +1393,157 @@ mod tests {
             let (status, _) = request(&app, "POST", route, body).await;
             assert_eq!(status, expected, "{route}");
         }
+    }
+
+    async fn seed_owner_spec(state: &AppState, id: &str) {
+        sqlx::query("INSERT INTO specs (id, path, title, content_sha, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(id).bind(format!("<state_dir>/specs/{id}.md")).bind("T").bind("sha").bind("now").bind("now")
+            .execute(&state.pool).await.unwrap();
+    }
+
+    async fn stored_spec(state: &AppState, id: &str) -> crate::spec_backlog::model::Spec {
+        crate::spec_backlog::store::get_spec(&state.pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_owner_can_close_a_spec_as_done_with_a_commit() {
+        let state = state().await;
+        seed_owner_spec(&state, "own-a").await;
+
+        let (status, body) = request(
+            &app(&state),
+            "POST",
+            "/specs/own-a/status",
+            json!({"status": "done", "reason": "  shipped  ", "commit": "abc1234"}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["status"], "done");
+        assert_eq!(body["status_reason"], "owner: shipped (commit abc1234)");
+        assert_eq!(
+            stored_spec(&state, "own-a").await.status,
+            crate::spec_backlog::model::SpecStatus::Done
+        );
+    }
+
+    #[tokio::test]
+    async fn the_owner_can_abandon_a_spec_without_a_commit() {
+        let state = state().await;
+        seed_owner_spec(&state, "own-b").await;
+
+        let (status, body) = request(
+            &app(&state),
+            "POST",
+            "/specs/own-b/status",
+            json!({"status": "abandoned", "reason": "superseded"}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["status"], "abandoned");
+        assert_eq!(body["status_reason"], "owner: superseded");
+    }
+
+    #[tokio::test]
+    async fn the_owner_status_route_refuses_what_it_cannot_do() {
+        let state = state().await;
+        seed_owner_spec(&state, "own-c").await;
+        let app = app(&state);
+        for (route, body, expected) in [
+            (
+                "/specs/own-c/status",
+                json!({"status": "queued", "reason": "x"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/specs/own-c/status",
+                json!({"reason": "x"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/specs/own-c/status",
+                json!({"status": "done", "reason": "   "}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/specs/nope/status",
+                json!({"status": "done", "reason": "x"}),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let (status, _) = request(&app, "POST", route, body.clone()).await;
+            assert_eq!(status, expected, "{route} {body}");
+        }
+        assert_eq!(
+            stored_spec(&state, "own-c").await.status,
+            crate::spec_backlog::model::SpecStatus::Discovered
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owner_closed_spec_sticks_across_a_rescan_until_its_file_changes() {
+        use crate::spec_backlog::model::SpecStatus;
+
+        let mut state = state().await;
+        let root = tempfile::tempdir().unwrap();
+        let machine = tempfile::tempdir().unwrap();
+        state.machine_config_root = Some(machine.path().to_path_buf());
+        let project_state =
+            crate::project::state::dir(machine.path(), "owner-sticks-project").unwrap();
+        let specs = project_state.join("specs");
+        std::fs::create_dir_all(&specs).unwrap();
+        std::fs::write(specs.join("a.md"), "# A\n").unwrap();
+        std::fs::write(specs.join("b.md"), "# B\n").unwrap();
+        sqlx::query(
+            "INSERT INTO autopilot_state (project_id, mode, project_root) VALUES (?, 'off', ?)",
+        )
+        .bind("owner-sticks-project")
+        .bind(root.path().to_string_lossy().to_string())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let app = app(&state);
+        let scan = json!({"project_id": "owner-sticks-project"});
+        request(&app, "POST", "/specs/scan", scan.clone()).await;
+        let (_, listed) = request(&app, "GET", "/specs", Value::Null).await;
+        let id_of = |name: &str| {
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|spec| spec["path"] == format!("<state_dir>/specs/{name}.md"))
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let (a, b) = (id_of("a"), id_of("b"));
+        for (id, status) in [(&a, "done"), (&b, "abandoned")] {
+            let (code, _) = request(
+                &app,
+                "POST",
+                &format!("/specs/{id}/status"),
+                json!({"status": status, "reason": "by hand"}),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK);
+        }
+
+        let (_, report) = request(&app, "POST", "/specs/scan", scan.clone()).await;
+        assert_eq!(report["unchanged"], 2, "{report:?}");
+        let spec_a = stored_spec(&state, &a).await;
+        assert_eq!(spec_a.status, SpecStatus::Done);
+        assert_eq!(spec_a.status_reason.as_deref(), Some("owner: by hand"));
+        assert_eq!(stored_spec(&state, &b).await.status, SpecStatus::Abandoned);
+
+        // Editing the file is the one thing that reopens it.
+        std::fs::write(specs.join("a.md"), "# A\n\nnew work\n").unwrap();
+        request(&app, "POST", "/specs/scan", scan).await;
+        assert_eq!(stored_spec(&state, &a).await.status, SpecStatus::Discovered);
+        assert_eq!(stored_spec(&state, &b).await.status, SpecStatus::Abandoned);
     }
 }

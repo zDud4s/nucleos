@@ -1,10 +1,8 @@
 //! Which key a rooted turn's CLI carries, and when that key is minted.
 //!
 //! A key is minted only when a CLI process is SPAWNED. A kept process keeps the key it was spawned
-//! with — its environment is handed over once — so minting rotates `chat_tokens` and a key minted
-//! for a turn that goes down a kept process would retire the very key that process still holds.
-//! That was the 401 on turn two: every hook call refused, the hook failing closed, and the
-//! conversation unable to use a tool.
+//! with (its environment is handed over once), and minting rotates `chat_tokens`, so a key minted
+//! for a turn that goes down a kept process would retire the key that process still holds.
 
 /// The environment a turn's CLI is spawned with.
 ///
@@ -17,51 +15,32 @@ pub(super) async fn turn_env(
     pool: &sqlx::SqlitePool,
     chat_id: &str,
     run_id: i64,
-    control_token: &str,
 ) -> Vec<(String, String)> {
-    // WHICH key this turn carries follows from what it can read, and the two must be decided
-    // together or not at all.
+    // Neither kind of turn carries the daemon's control token (the key that approves proposals
+    // and disengages the kill switch): a rooted turn has Bash/Read/Write and could read its own
+    // environment. It gets a scoped key and so cannot approve proposals or disengage the brake;
+    // the person asking is at the machine, where both are one click away.
     //
-    // An orchestrator turn carries the daemon's control token — the key that approves proposals
-    // and disengages the kill switch — and the only reason that is safe is that `McpOnly` leaves
-    // it no Bash, no Read and no Write to look at its own environment with. A rooted turn has
-    // all three. Handing it the same key would rebuild, exactly, the hole `runs.rs` records
-    // having already closed once: a run with Bash whose classifier calls `echo
-    // $NUCLEOS_DAEMON_TOKEN` a `read-local` action.
+    // The key is scoped to the CONVERSATION, not the turn: a CLI is handed its environment once at
+    // spawn, so the process still presents it on later turns, and restarting a process per turn
+    // is far slower. `auth::resolve` reads a `chat:` key against whichever turn is running.
     //
-    // So it gets a scoped key of its own instead, and loses the power to approve proposals and
-    // to disengage the brake. That is the right thing to lose: it is `Origin::Shell` that earned
-    // it the tools, which means the person asking is sitting at this machine, in front of the
-    // window where both of those are one click away.
-    //
-    // Scoped to the CONVERSATION and not to this turn, which is the one difference from a
-    // `worktree` run and the reason `chat_tokens` exists. A CLI is handed its environment once,
-    // at spawn; a key naming this turn is therefore a key the process still presents on turn
-    // five, and a process that cannot outlive its turn pays the whole cost of starting again —
-    // measured at 5.8s to `init` and 26.4s to a first shell command, against 1.5s and 6.7s down
-    // a stdin that is already open. `auth::resolve` reads a `chat:` key against whatever turn of
-    // the conversation is running, so the key stays true as the turns change under it, and names
-    // nothing at all in between.
-    //
-    // A process is keyed when it is SPAWNED, not when a turn is written to it: minting rotates
-    // `chat_tokens`, so a key minted for a turn that goes down a kept process would retire the
-    // very key that process still holds. A turn that may keep a process therefore carries an
-    // unstored placeholder here, and `serve_turn` mints the real key (see [`rekey`]) at the
-    // moment it spawns one. If any path skipped that, the placeholder matches nothing and the
-    // turn is refused.
+    // A process is keyed when SPAWNED, not when a turn is written to it. A turn that may keep a
+    // process carries an unstored placeholder here and `serve_turn` mints the real key (see
+    // [`rekey`]) at spawn; a path that skipped that is refused, since the placeholder matches nothing.
     let key = match tool_policy {
         crate::execution::runner::ToolPolicy::Unrestricted if may_live => {
             unstored_chat_key(chat_id)
         }
-        // A rooted turn that cannot keep a process (a Codex one) can still find the conversation's
-        // Claude process kept from an earlier turn: the pin moved from a Claude model to a Codex
-        // one, and moving it back would make that process fit again. Minting below retires the key
-        // it holds, so it goes first — kept, it would refuse every hook call it made from then on.
+        // A Codex turn can still find a Claude process kept from an earlier turn (the pin moved).
+        // Minting below retires its key, so it is evicted first.
         crate::execution::runner::ToolPolicy::Unrestricted => {
             super::evict_live(chat_id);
             fresh_chat_key(pool, chat_id).await
         }
-        _ => control_token.to_string(),
+        // An orchestrator turn gets the conversation's `Assistant` key, which reaches only
+        // `ASSISTANT_ROUTES`; approve and kill-switch tools need the owner's own key.
+        _ => fresh_assistant_key(pool, chat_id).await,
     };
     crate::execution::runs::run_env(&key, run_id, None, crate::speed::Capacity::solo())
 }
@@ -77,6 +56,22 @@ pub(super) async fn rekey(env: &mut Vec<(String, String)>, pool: &sqlx::SqlitePo
     {
         Some(entry) => entry.1 = key,
         None => env.push(("NUCLEOS_DAEMON_TOKEN".to_string(), key)),
+    }
+}
+
+/// Mints the conversation's `Assistant` key, rotating the one stored for it. Fails closed like
+/// [`fresh_chat_key`]: nothing stored means nothing matches.
+pub(super) async fn fresh_assistant_key(pool: &sqlx::SqlitePool, chat_id: &str) -> String {
+    match crate::sandbox::assistant_routes::mint_assistant_token(pool, chat_id).await {
+        Ok(key) => key,
+        Err(error) => {
+            tracing::warn!(
+                chat_id = %chat_id,
+                %error,
+                "could not store the assistant key — this turn's tool calls will be refused"
+            );
+            format!("assistant:{chat_id}.{}", crate::auth::mint_secret("chat"))
+        }
     }
 }
 
@@ -101,10 +96,7 @@ pub(super) async fn fresh_chat_key(pool: &sqlx::SqlitePool, chat_id: &str) -> St
                 %error,
                 "could not store the conversation's key — this turn's tool calls will be refused"
             );
-            // Nothing was stored, so nothing can match, so the turn is refused rather
-            // than ungoverned. `runs::mint_run_token` fails in the same direction, and
-            // for the same reason: of the two ways to be wrong here, only one of them
-            // leaves a run acting with nobody watching.
+            // Nothing stored means nothing matches: the turn is refused rather than ungoverned.
             unstored_chat_key(chat_id)
         }
     }
@@ -143,7 +135,6 @@ mod tests {
             &pool,
             chat_id,
             1,
-            "control",
         )
         .await;
 

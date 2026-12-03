@@ -1,9 +1,9 @@
-import { useCallback, useState } from "react";
+import { useCallback, useState, type ReactNode } from "react";
 import { isApiRefusal } from "../data/client";
 import { useForgetSecret, useMachineSecrets, useStoreSecret, type MachineSecret } from "../data/secrets";
 import { useSettingsIndex, type SettingIndexRow } from "../data/settings";
 import { SettingsForm } from "../settings/SettingsForm";
-import { Button, ConfirmButton, ErrorNote, Panel, RefusalNote, Skeleton, StateBadge } from "../ui";
+import { Button, ConfirmButton, ErrorNote, Panel, RefusalNote, Rows, Skeleton, StateBadge, Tip } from "../ui";
 import { EngineOptIn } from "./EngineOptIn";
 import { DistillerModel } from "./DistillerModel";
 import { CaptureWait } from "./CaptureWait";
@@ -24,7 +24,7 @@ import { plural } from "../lib/plural";
  * opened, so opening this screen does not cost a request per pillar. Once opened a panel stays mounted and is only
  * hidden, so a half-written document survives a look at another one.
  */
-export function MachineSettings() {
+export function MachineSettings({ lead, trail }: { lead?: ReactNode; trail?: ReactNode } = {}) {
   const index = useSettingsIndex();
   const secrets = useMachineSecrets();
   const [chosen, setChosen] = useState<string | null>(null);
@@ -43,15 +43,9 @@ export function MachineSettings() {
     });
   }, []);
 
-  if (index.isPending) return <Skeleton label="Reading this machine's settings" lines={6} />;
-  if (index.error) {
-    if (isApiRefusal(index.error)) return <RefusalNote refusal={index.error} />;
-    return <ErrorNote>the {DAEMON_NAME} is not responding: nothing is known about this machine's settings</ErrorNote>;
-  }
-
   // agy's own panel below shows the daemon's warning before anything is turned on; the generic form would enable it
   // without that. The daemon's acknowledgement check stays as the guard for scripted writes.
-  const rows = index.data.filter((row) => row.scope === "machine" && row.name !== "agy");
+  const rows = index.data === undefined ? [] : index.data.filter((row) => row.scope === "machine" && row.name !== "agy");
   const area = chosen ?? rows[0]?.name ?? null;
   const choose = (name: string) => {
     setOpened((previous) => {
@@ -65,24 +59,39 @@ export function MachineSettings() {
 
   return (
     <>
-      <Panel title="Brain">
-        <div className="sy-machine-prefs">
-          <DistillerModel />
-          <CaptureWait />
-          <EmbeddingModel />
+      {/* Two balanced columns: Brain, the tall panel, on its own; the short ones stacked beside it. `lead`
+          and `trail` are the panels the screen owns (Daemon, Quota notch), which sit around Engines. */}
+      <div className="sy-machine-grid">
+        <Panel title="Brain">
+          <Rows label="Brain settings">
+            <DistillerModel />
+            <CaptureWait />
+            <EmbeddingModel />
+          </Rows>
+        </Panel>
+        <div className="sy-machine-side">
+          {lead}
+          <Panel title="Engines">
+            <Rows label="Engines">
+              <EngineOptIn engine="agy" label="Antigravity CLI (agy)" />
+            </Rows>
+          </Panel>
+          {trail}
         </div>
-      </Panel>
+      </div>
 
-      <Panel title="Engines">
-        <EngineOptIn engine="agy" label="Antigravity CLI (agy)" />
-      </Panel>
+      {index.isPending && <Skeleton label="Reading this machine's settings" lines={6} />}
+      {index.error != null &&
+        (isApiRefusal(index.error) ? (
+          <RefusalNote refusal={index.error} />
+        ) : (
+          <ErrorNote>the {DAEMON_NAME} is not responding: nothing is known about this machine's settings</ErrorNote>
+        ))}
 
-      <p className="sy-machine-intro">
-        These settings belong to the daemon rather than to any project. Each is checked before anything is written: a
-        change that would not read is refused with the daemon's own words, and what is stored is left alone.
-      </p>
-
-      {/* A list of the documents and one of them open, rather than nine forms stacked. */}
+      {/* A list of the documents and one of them open, rather than nine forms stacked. Drawn only when
+          there is a document to list: agy is left out above, so a machine with no other document had an
+          empty list, its legend and a lone tip floating on the page. */}
+      {rows.length > 0 && (
       <div className="sy-settings">
         <div className="sy-settings-nav">
         <ul className="sy-settings-list" aria-label="Settings documents">
@@ -129,14 +138,18 @@ export function MachineSettings() {
           })}
         </ul>
         {/* The marks are aria-hidden words-in-waiting; the legend says them to the eye. */}
-        <p className="sy-meta sy-settings-legend" aria-hidden="true">
-          <span className="sy-settings-legend-item">
-            <span className="sy-mark sy-mark-on" /> written
-          </span>
-          <span className="sy-settings-legend-item">
-            <span className="sy-mark sy-mark-key sy-mark-on" /> credential set
-          </span>
-        </p>
+        <div className="sy-settings-legend-row">
+          <span className="sy-meta">Documents</span>
+          <Tip name="About machine settings" tip="These settings belong to the daemon rather than to any project. Each is checked before anything is written: a change that would not read is refused with the daemon's own words, and what is stored is left alone." />
+          <p className="sy-meta sy-settings-legend" aria-hidden="true">
+            <span className="sy-settings-legend-item">
+              <span className="sy-mark sy-mark-on" /> written
+            </span>
+            <span className="sy-settings-legend-item">
+              <span className="sy-mark sy-mark-key sy-mark-on" /> credential set
+            </span>
+          </p>
+        </div>
         </div>
 
         <div className="sy-settings-detail">
@@ -153,6 +166,7 @@ export function MachineSettings() {
             ))}
         </div>
       </div>
+      )}
     </>
   );
 }
@@ -208,27 +222,32 @@ function SettingPanel({
  * the input is cleared the moment it is accepted, and `present` is the only
  * thing this ever renders about a stored credential.
  */
-function SecretControl({ secret }: { secret: MachineSecret }) {
+export function SecretControl({ secret, compact = false }: { secret: MachineSecret; compact?: boolean }) {
   const store = useStoreSecret();
   const forget = useForgetSecret();
   const [value, setValue] = useState("");
   // What just happened, said in a live region: an emptied input is not an announcement.
   const [outcome, setOutcome] = useState<"stored" | "forgotten" | null>(null);
 
+  // "unknown" is not the same as "not set", and acting on the two differs: one wants a
+  // credential pasted, the other wants somebody to look at the store.
+  const badge = (
+    <StateBadge
+      domain="credential"
+      state={secret.present === true ? "set" : secret.present === false ? "unset" : "unknown"}
+    />
+  );
+  // Compact (a row inside a card): the key without its area prefix, capitalised, and the badge after the buttons.
+  const bare = secret.key.startsWith(`${secret.area}-`) ? secret.key.slice(secret.area.length + 1) : secret.key;
+  const shownKey = compact ? bare.charAt(0).toUpperCase() + bare.slice(1) : secret.key;
+
   return (
-    <div className="sy-secret">
+    <div className={compact ? "sy-secret sy-secret-compact" : "sy-secret"}>
       <div className="sy-secret-head">
-        <span className="sy-secret-key" title={secret.what}>
-          {secret.key}
-        </span>
-        {/* "unknown" is not the same as "not set", and acting on the two differs: one wants a
-            credential pasted, the other wants somebody to look at the store. */}
-        <StateBadge
-          domain="credential"
-          state={secret.present === true ? "set" : secret.present === false ? "unset" : "unknown"}
-        />
+        <span className="sy-secret-key">{shownKey}</span>
+        <Tip tip={secret.what} name={`About ${secret.key}`} persist />
+        {compact ? null : badge}
       </div>
-      <p className="sy-field-hint">{secret.what}</p>
       <div className="sy-setting-controls">
         <input
           type="password"
@@ -271,6 +290,7 @@ function SecretControl({ secret }: { secret: MachineSecret }) {
             }}
           />
         )}
+        {compact ? badge : null}
       </div>
       <p className="sy-meta" role="status">
         {outcome === "stored" && "stored"}

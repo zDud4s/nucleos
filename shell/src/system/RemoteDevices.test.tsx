@@ -32,6 +32,26 @@ function renderPanel() {
   );
 }
 
+describe("RemoteDevices docs link", () => {
+  it("offers Learn more to the remote-access page when the docs are bundled", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve({ ok: true, text: () => Promise.resolve('{"docs":1}') } as Response)),
+    );
+    daemon.apiFetch.mockRejectedValue(new Error("offline"));
+    const docsLink = await import("../app/docs-link");
+    docsLink.resetDocsAvailable();
+    docsLink.startDocsProbe();
+    await docsLink.docsAvailable();
+    renderPanel();
+    fireEvent.focus(screen.getByRole("button", { name: "About pairing a device" }));
+    const link = screen.getByText("Learn more");
+    expect(link.getAttribute("href")).toContain("use/remote-access/");
+    vi.unstubAllGlobals();
+    docsLink.resetDocsAvailable();
+  });
+});
+
 describe("RemoteDevices", () => {
   it("creates a code, shows it once, lists devices and revokes one", async () => {
     let devices: RemoteDevice[] = [];
@@ -163,6 +183,7 @@ describe("RemoteDevices", () => {
       throw new Error(`unexpected ${path}`);
     });
     renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "About tailnet HTTPS" }));
     expect(await screen.findByText(/HTTPS\s+certificates switched off/)).toBeDefined();
     expect(screen.getByRole("button", { name: "Open the Tailscale admin console" })).toBeDefined();
     // Nothing to turn on yet, and no platform is named as a prerequisite.
@@ -223,7 +244,9 @@ describe("RemoteDevices", () => {
     });
     renderPanel();
     fireEvent.click(await screen.findByRole("button", { name: "Turn on remote access" }));
-    expect(await screen.findByText(/needs you to approve Serve/)).toBeDefined();
+    expect(await screen.findByText(/Approve Serve in Tailscale/)).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "About approving Serve" }));
+    expect(screen.getByText(/needs you to approve Serve/)).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: "Open the Tailscale approval page" }));
     await waitFor(() => {
       expect(opener.openUrl).toHaveBeenCalledWith(link);

@@ -161,6 +161,48 @@ describe("the model picker routes", () => {
   });
 });
 
+describe("the local model picker", () => {
+  function answerInstalled(reply: () => Promise<unknown>) {
+    daemon.apiFetch.mockImplementation((path: string) =>
+      path === "/config/local-models" ? reply() : Promise.reject(new Error(`unexpected ${path}`)),
+    );
+  }
+
+  it("lists the installed models, offers none, and writes the name", async () => {
+    answerInstalled(() => Promise.resolve({ installed: ["qwen3:8b", "llama3.2:3b"] }));
+    renderWithQuery(<Host widget="local-model" nullable initial="qwen3:8b" />);
+    const select = screen.getByLabelText("the field");
+    await waitFor(() => { expect(within(select).getByRole("option", { name: "llama3.2:3b" })).toBeDefined(); });
+    expect(within(select).getByRole("option", { name: "(none)" })).toBeDefined();
+    fireEvent.change(select, { target: { value: "llama3.2:3b" } });
+    expect(screen.getByTestId("value").textContent).toBe("llama3.2:3b");
+    fireEvent.change(select, { target: { value: "" } });
+    expect(screen.getByTestId("value").textContent).toBe("");
+  });
+
+  it("keeps a current value that is not installed, marked as such", async () => {
+    answerInstalled(() => Promise.resolve({ installed: ["qwen3:8b"] }));
+    renderWithQuery(<Host widget="local-model" nullable initial="gone:1b" />);
+    const select = screen.getByLabelText("the field");
+    await waitFor(() => { expect(within(select).getByRole("option", { name: "qwen3:8b" })).toBeDefined(); });
+    expect(within(select).getByRole("option", { name: "gone:1b" }).getAttribute("title")).toBe("Not installed");
+  });
+
+  it("falls back to a text box when the request fails", async () => {
+    answerInstalled(() => Promise.reject(new Error("down")));
+    renderWithQuery(<Host widget="local-model" nullable />);
+    await waitFor(() => { expect(screen.getByLabelText("the field").tagName).toBe("INPUT"); });
+    fireEvent.change(screen.getByLabelText("the field"), { target: { value: "typed:7b" } });
+    expect(screen.getByTestId("value").textContent).toBe("typed:7b");
+  });
+
+  it("falls back to a text box when nothing is installed", async () => {
+    answerInstalled(() => Promise.resolve({ installed: [] }));
+    renderWithQuery(<Host widget="local-model" nullable />);
+    await waitFor(() => { expect(screen.getByLabelText("the field").tagName).toBe("INPUT"); });
+  });
+});
+
 describe("the cron box", () => {
   it("says what is wrong while the text is wrong, and writes it anyway", () => {
     renderWithQuery(<Host widget="cron" />);

@@ -298,6 +298,24 @@ fn the_retry_is_pinned_to_the_refused_runs_engine_and_model_with_the_report_appe
         "{}",
         retry.prompt
     );
+    // A Codex retry keeps the sandbox (read-only when none was recorded) and nothing else changes.
+    let codex = engine::retried_launch(
+        NodeLaunch::plain("P".into()),
+        Some("codex"),
+        None,
+        None,
+        "r",
+    );
+    assert_eq!(
+        codex.pin,
+        Some(EnginePin {
+            runner: RunnerKind::Codex,
+            model: None,
+            effort: None,
+            sandbox: Some("read-only"),
+            web_search: None,
+        })
+    );
     // A run with no recorded engine leaves the launcher's own pin alone.
     let unpinned = engine::retried_launch(NodeLaunch::plain("P".into()), None, None, None, "r");
     assert_eq!(unpinned.pin, None);
@@ -434,10 +452,7 @@ impl AgentNodeLauncher for StrictOpening {
     }
 }
 
-/// Measured on job 30, run 900727, 2026-10-21: the researcher's answer had every section
-/// `output.md` asks for, and the validator was handed the whole `claude -p` stream-json, where
-/// `## Synthesis` sits inside a JSON string and never at the start of a line. The check reads the
-/// run's reply, as `wire::extract_reply` gives it, not the stream.
+/// The validator must see the researcher's reply, not the whole `claude -p` stream-json.
 #[tokio::test]
 async fn the_output_check_reads_the_runs_reply_not_its_stream_json() {
     let stream = concat!(

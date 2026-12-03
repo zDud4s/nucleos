@@ -163,7 +163,7 @@ pub fn build_mcp_config(exe_path: &str) -> serde_json::Value {
 }
 
 /// The throwaway MCP config a chat turn is launched with: `nucleos` plus the chat's active
-/// registry servers (spec §8.2), each as a stdio entry.
+/// registry servers, each as a stdio entry.
 ///
 /// This is the only place a registry server's env VALUES are written. The file it goes into is
 /// user-only and removed at turn end; nothing else (args, logs, HTTP views) ever carries them.

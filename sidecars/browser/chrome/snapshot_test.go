@@ -574,14 +574,10 @@ func unnamedCell() []axNode {
 
 // TestAnUnnamedBoxStillEarnsARef.
 //
-// The rule used to be "no accessible name, no ref", and its comment argued the case of an unnamed
-// BUTTON: nothing to say about what pressing it does, so offering it invites a guess. True there,
-// and applied to a class it does not fit. A quantity field in a table row is not ambiguous — the row
-// says what it is — and dropping it left the agent with no way to type in it and no way to report
-// that a field was there.
+// An unnamed BUTTON gets no ref (nothing says what pressing it does), but that does not fit every
+// class: a quantity field in a table row is not ambiguous, the row says what it is.
 //
-// Both directions asserted, because the fix is a line and the wrong version of it lets everything
-// through: the unnamed box comes back, the unnamed button still does not.
+// Both directions asserted: the unnamed box comes back, the unnamed button still does not.
 func TestAnUnnamedBoxStillEarnsARef(t *testing.T) {
 	nodes := append(unnamedCell(), axNode{
 		NodeID: "ghost", Role: axValue{Value: "button"}, BackendDOMNodeID: 8,
@@ -699,5 +695,25 @@ func TestSnapshotLeavesOutThePanel(t *testing.T) {
 		if key.backend == hostBackend || key.backend == insideBackend {
 			t.Errorf("ref %s was minted for panel node %d", ref, key.backend)
 		}
+	}
+}
+
+// TestOnlyValueHoldingControlsEarnARefWithoutAName pins the line between the two classes directly.
+// A link, a menuitem and a tab go somewhere, and where they go is what a name would have said, so
+// they stay excluded on purpose; a box that holds a value does not need one.
+func TestOnlyValueHoldingControlsEarnARefWithoutAName(t *testing.T) {
+	for _, role := range []string{"textbox", "searchbox", "combobox", "listbox", "checkbox",
+		"radio", "switch", "slider", "spinbutton"} {
+		if !interesting(role, "") {
+			t.Errorf("an unnamed %s holds a value and earned no ref", role)
+		}
+	}
+	for _, role := range []string{"button", "link", "menuitem", "tab", "heading"} {
+		if interesting(role, "") {
+			t.Errorf("an unnamed %s earned a ref; it only acts, and its name is all that could say what", role)
+		}
+	}
+	if !interesting("link", "Docs") {
+		t.Error("a named link must still earn a ref")
 	}
 }

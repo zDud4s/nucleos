@@ -22,6 +22,16 @@ autonomy:
   auto_default_deadline_minutes: 120
   auto_default_per_node: 1
   auto_default_per_job: 3
+  # false: a leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before
+  # closing (via scripts/heavy.py), failing open only if the check cannot run; a reported map/size
+  # violation must be fixed first. true: it may add one `cargo check -p <crate> --tests`.
+  leaf_self_check: false
+  # true: the tree's own orchestrator answers a decision that the state and the original mandate
+  # determine (tree_job/auto_resolve.rs); only the owner-only kinds still go to the owner.
+  tree_decides_itself: true
+  # Ceilings on such answers, counted over decisions answered with origin `auto` or `driver`.
+  decision_runs_per_node: 3
+  decision_runs_per_job: 10
 # Node trees (hierarchical orchestration). The daemon enforces depth, width and summary size;
 # the budgets are planning targets for the decomposition. subtree_verify: see workflow.md.
 nodes:
@@ -36,6 +46,11 @@ nodes:
 tree:
   floor_gb: 15
   max_live_branches: 4
+  # Live leaves across all trees of the project (the heavy broker's target slots).
+  max_live_branches_global: 4
+  # Live leaves allowed across ALL of the project's trees (default 4). A leaf over it waits like one
+  # over max_live_branches; automatic launches defer; the owner's tree_launch counts but is never refused.
+  max_live_leaves: 4
   seed_gb_per_layer: 8
   lock_wait_minutes: 10
   stale_minutes: 30

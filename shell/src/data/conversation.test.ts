@@ -110,7 +110,7 @@ async function reachSpeaking() {
 beforeEach(() => {
   silero.loadSileroSession.mockReset();
   // The load's shape, not a session: these suites drive the energy fallback, which is what a
-  // machine with no runtime gets. `why` is what the fallback now has to carry.
+  // machine with no runtime gets. `why` is what the fallback has to carry.
   silero.loadSileroSession.mockResolvedValue({ session: null, why: "no runtime in this suite" });
   silero.probability = 0;
   client.apiFetch.mockReset();
@@ -199,11 +199,9 @@ describe("the runner while answering", () => {
     act(() => sendFrames(4, 1));
     expect(result.current.phase).toBe("speaking");
 
-    // 600 and not 400, since 2026-09-21: a frame now carries when IT was captured rather than when
-    // the callback ran, and a callback at 400 holds frames captured from 304 ms — so the onset the
-    // gate declares lands at 336 ms, inside the 350 ms guard. The old clock called that batch 400
-    // throughout and let it through. The test's point is an interruption AFTER the guard, so the
-    // clock moves; what changed is the accuracy of the measurement, not the rule.
+    // 600 and not 400: a frame carries when IT was captured, and a callback at 400 holds frames
+    // captured from 304 ms, so the gate's onset lands at 336 ms, inside the 350 ms guard. The test's
+    // point is an interruption AFTER the guard.
     now.mockReturnValue(600);
     act(() => sendFrames(4, 1));
     expect(result.current.phase).toBe("hearing");
@@ -601,7 +599,7 @@ describe("useVoiceConversation", () => {
 });
 
 /**
- * Push-to-talk, asked for by the owner on 2026-10-18: the turn is exactly what is said while Space
+ * Push-to-talk: the turn is exactly what is said while Space
  * is held. Speech alone opens nothing, and letting go sends — no closing word.
  */
 describe("push-to-talk", () => {

@@ -1,8 +1,8 @@
 //! The bottom of the núcleo: storage, the test database, process and gate plumbing, and the other
 //! modules that name nothing above them.
 //!
-//! Split out of `nucleos-core` on 2026-10-07 so an edit higher up does not recompile these, and an
-//! edit here does not have to wait for the 280k lines above them before its own tests run.
+//! Split out of `nucleos-core` so an edit higher up does not recompile these, and an edit here does
+//! not have to wait for the rest of the workspace before its own tests run.
 //! `nucleos-core`'s library re-exports every module at its root (`pub use nucleos_base::storage;`),
 //! so `crate::storage::...` there still names the same thing.
 //!
@@ -21,8 +21,10 @@ pub mod commands;
 pub mod detect;
 pub mod feed;
 pub mod gate;
+pub mod gate_trunk;
 pub mod handoff;
 pub mod inspect;
+pub mod instance_lock;
 pub mod join;
 pub mod keep_awake;
 pub mod logging;

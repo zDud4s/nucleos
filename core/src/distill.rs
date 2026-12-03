@@ -1,9 +1,6 @@
 //! The distiller: a durable queue of closed jobs and runs whose text is worth reading once, and
 //! the worker that turns each one into project-scoped learnings.
 //!
-//! Design source of truth: `<state_dir>/specs/2026-10-05-destilador-design.md` (§3 is the queue
-//! schema, §4 the causes and the worker). Phase A, packet P1 covers the queue, the cause vocabulary
-//! and the in-transaction enqueue helpers; nothing here reads a job's text yet.
 
 pub mod chats;
 pub mod model;
@@ -11,9 +8,24 @@ pub mod origin;
 pub mod sources;
 mod week;
 
+mod known;
+mod tree;
+mod tree_dossier;
+mod tree_gather;
+mod tree_worker;
+pub use tree::*;
+pub use tree_dossier::*;
+
 mod extract;
 mod generalise;
+pub mod team;
 pub use extract::*;
+mod write;
+pub(crate) use write::tombstoned_in_scope_with;
+// Only the exam's test reaches this one outside the module, as before the move (`dead_code` allow).
+#[allow(unused_imports)]
+pub(crate) use write::tombstoned_in_scope;
+use write::{Subject, Written, close_row, write_items, write_one_item, write_one_item_at};
 
 use sqlx::SqliteConnection;
 
@@ -27,14 +39,26 @@ pub enum Cause {
     GateRecovered,
     ReviewBlocking,
     RunExhausted,
-    /// One ISO week of the owner's calendar; queued by `tick`, never by a job (Phase 7).
+    /// One ISO week of the owner's calendar; queued by `tick`, never by a job.
     CalendarWeek,
     /// A batch of exchanges of one chat; the row names its chat in `chat_id`.
     ChatExchanges,
     OwnerAnswered,
+    /// A tree that finished and landed (or ended with nothing to blame).
+    TreeLanded,
+    /// A tree that ended abandoned or with a failed landing.
+    TreeFailed,
+    /// A tree decision the owner answered.
+    TreeParked,
+    /// A tree branch whose gate went red and then green.
+    BranchRecovered,
+    /// A merge into a protected branch that is neither a job's nor a tree's own.
+    BranchLanded,
+    /// A team run ended; read per area of the agents that ran, never per job.
+    TeamRunEnded,
 }
 
-pub const CAUSES: [Cause; 8] = [
+pub const CAUSES: [Cause; 14] = [
     Cause::JobLanded,
     Cause::JobFailed,
     Cause::GateRecovered,
@@ -43,6 +67,12 @@ pub const CAUSES: [Cause; 8] = [
     Cause::CalendarWeek,
     Cause::ChatExchanges,
     Cause::OwnerAnswered,
+    Cause::TreeLanded,
+    Cause::TreeFailed,
+    Cause::TreeParked,
+    Cause::BranchRecovered,
+    Cause::BranchLanded,
+    Cause::TeamRunEnded,
 ];
 
 impl Cause {
@@ -56,6 +86,12 @@ impl Cause {
             Cause::CalendarWeek => "calendar_week",
             Cause::ChatExchanges => "chat_exchanges",
             Cause::OwnerAnswered => "owner_answered",
+            Cause::TreeLanded => "tree_landed",
+            Cause::TreeFailed => "tree_failed",
+            Cause::TreeParked => "tree_parked",
+            Cause::BranchRecovered => "branch_recovered",
+            Cause::BranchLanded => "branch_landed",
+            Cause::TeamRunEnded => "team_run_ended",
         }
     }
 
@@ -216,12 +252,6 @@ use crate::map::intent::Extractor;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-/// Cosine at or above which a new learning is the same as a stored one. A guess until real data
-/// exists (spec 5.3).
-pub const SIM_SAME: f32 = 0.92;
-/// Cosine at or above which a new learning is written but noted as resembling a stored one. A
-/// guess until real data exists (spec 5.3).
-pub const SIM_NEAR: f32 = 0.80;
 /// Rows embedded per idle tick once the queue is served.
 pub const BACKFILL_PER_TICK: i64 = 20;
 
@@ -232,11 +262,12 @@ pub enum Dedup {
     New,
 }
 
-/// The pure threshold split over the best `(id, cosine)` match, if any.
-pub fn dedup_verdict(best: Option<(i64, f32)>) -> Dedup {
+/// The pure threshold split over the best `(id, cosine)` match, if any, under the thresholds of the
+/// model that made the vectors (`sim_same` is the same, `sim_near` resembles).
+pub fn dedup_verdict(best: Option<(i64, f32)>, thresholds: &crate::embed::Thresholds) -> Dedup {
     match best {
-        Some((id, similarity)) if similarity >= SIM_SAME => Dedup::Same(id),
-        Some((id, similarity)) if similarity >= SIM_NEAR => Dedup::Near(id),
+        Some((id, similarity)) if similarity >= thresholds.sim_same => Dedup::Same(id),
+        Some((id, similarity)) if similarity >= thresholds.sim_near => Dedup::Near(id),
         _ => Dedup::New,
     }
 }
@@ -255,6 +286,11 @@ pub struct QueueRow {
     pub run_id: Option<i64>,
     pub chat_id: Option<String>,
     pub attempts: i64,
+    pub tree_id: Option<String>,
+    pub node_id: Option<String>,
+    pub request_id: Option<i64>,
+    pub decision_id: Option<String>,
+    pub team_run_id: Option<String>,
 }
 
 /// Put every row a dead daemon left `running` back in line. Returns the rows changed.
@@ -268,8 +304,32 @@ pub async fn recover_running(pool: &SqlitePool) -> sqlx::Result<u64> {
 }
 
 /// Take the oldest due row, marking it `running` in the same statement. A row whose cause this
-/// build does not know is failed on the spot and the next one is tried.
+/// build does not know is failed on the spot and the next one is tried. Team-run rows are left
+/// alone: the pool-only worker has no `AppState` for the admission judge, so [`claim_team_end`]
+/// takes them.
 pub async fn claim_next(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Option<QueueRow>> {
+    claim_where(pool, now, false).await
+}
+
+/// Like [`claim_next`], but ONLY `team_run_ended` rows (same daily model-call cap, same
+/// IMMEDIATE claim).
+pub(crate) async fn claim_team_end(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Option<QueueRow>> {
+    claim_where(pool, now, true).await
+}
+
+/// The shared claim: `team_only` picks the `team_run_ended` rows (true) or every other row (false).
+async fn claim_where(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    team_only: bool,
+) -> sqlx::Result<Option<QueueRow>> {
+    // The daily cap on model calls: the rows wait for the next UTC day.
+    if model_calls_today(pool, now).await? >= DISTILL_MODEL_CALLS_PER_DAY {
+        return Ok(None);
+    }
     loop {
         // IMMEDIATE: the claim writes, and a deferred transaction that read first could fail to
         // upgrade to the write lock in WAL mode.
@@ -278,12 +338,16 @@ pub async fn claim_next(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<O
             "UPDATE distill_queue SET status = ?
               WHERE id = (SELECT q.id FROM distill_queue q
                            WHERE q.status = ? AND (q.not_before IS NULL OR q.not_before <= ?)
+                             AND (q.cause = ?) = ?
                            ORDER BY q.id LIMIT 1)
-             RETURNING id, cause, project_id, job_id, item_id, run_id, chat_id, attempts",
+             RETURNING id, cause, project_id, job_id, item_id, run_id, chat_id, attempts,
+                       tree_id, node_id, request_id, decision_id, team_run_id",
         )
         .bind(STATUS_RUNNING)
         .bind(STATUS_PENDING)
         .bind(now.to_rfc3339())
+        .bind(Cause::TeamRunEnded.as_str())
+        .bind(team_only)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
@@ -424,14 +488,7 @@ async fn gather(pool: &SqlitePool, row: &QueueRow) -> sqlx::Result<Option<Dossie
         None
     };
 
-    let known_titles: Vec<String> = sqlx::query_scalar(
-        "SELECT title FROM knowledge
-          WHERE scope_kind = 'project' AND scope_id = ? AND status IN ('active', 'proposed')
-          ORDER BY id DESC LIMIT 50",
-    )
-    .bind(&row.project_id)
-    .fetch_all(pool)
-    .await?;
+    let known_titles: Vec<String> = known::titles(pool, &row.project_id).await?;
 
     let gate_rows: Vec<(i64, Option<String>)> = sqlx::query_as(
         "SELECT id, gate_output FROM runs WHERE job_id = ? AND gate_status = 'failed' ORDER BY id",
@@ -474,18 +531,54 @@ pub(crate) async fn ask(
             base_url,
             model,
         } => {
+            // The dossier is the variable part: cut it to the shared window, never the standing text.
+            let prompt = crate::models::local_ctx::fit_prompt_data(
+                &prompt,
+                standing,
+                crate::models::local_ctx::local_num_ctx(),
+            );
             crate::execution::runner::ollama_chat(
                 client,
                 base_url,
                 model,
                 &prompt,
-                serde_json::json!({"num_ctx": 32_768, "temperature": 0}),
+                serde_json::json!({"num_ctx": crate::models::local_ctx::local_num_ctx(), "temperature": 0}),
                 Some(schema),
                 false,
             )
             .await
         }
     }
+}
+
+/// Put a claimed row back to `pending` untouched (attempts and backoff unchanged), for a run that
+/// was preempted by an interactive local-model call and so says nothing about the row.
+async fn release(pool: &SqlitePool, row: &QueueRow) {
+    crate::storage::settle_write("distill queue row", row.id, || {
+        sqlx::query("UPDATE distill_queue SET status = ? WHERE id = ? AND status = ?")
+            .bind(STATUS_PENDING)
+            .bind(row.id)
+            .bind(STATUS_RUNNING)
+            .execute(pool)
+    })
+    .await;
+}
+
+/// Longest stretch of an error's own text a `model` failure keeps.
+pub(crate) const MODEL_ERROR_MAX_CHARS: usize = 200;
+
+/// What a failed model call stores: the `io::ErrorKind`, then the first
+/// [`MODEL_ERROR_MAX_CHARS`] characters of the error's text (control characters become spaces).
+/// The text comes from the runner or the CLI (`exit code N: <stderr>`); no prompt or dossier text
+/// is ever interpolated here.
+pub(crate) fn model_error_message(error: &std::io::Error) -> String {
+    let text: String = error
+        .to_string()
+        .chars()
+        .take(MODEL_ERROR_MAX_CHARS)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("{:?}: {text}", error.kind())
 }
 
 /// Record a failed attempt: back to `pending` with a backoff, or `failed` once the attempts are
@@ -535,199 +628,6 @@ async fn fail(
             row.id
         );
     }
-}
-
-/// Write the extracted items and close the row, all in one transaction. `vectors` is parallel to
-/// `items`; an item without one takes the fingerprint path alone. Returns how many items were
-/// inserted or proposed, i.e. not skipped as a reconfirmation of a learning already held.
-#[allow(clippy::too_many_arguments)]
-async fn write_items(
-    pool: &SqlitePool,
-    row: &QueueRow,
-    cause: Cause,
-    job_id: i64,
-    runs: &[i64],
-    items: &[Item],
-    owner_context: &[String],
-    vectors: &[Option<Vec<f32>>],
-    model: Option<&str>,
-    now: DateTime<Utc>,
-) -> Result<usize, sqlx::Error> {
-    let sources: Vec<&str> = owner_context.iter().map(String::as_str).collect();
-    let mut evidence_list = vec![serde_json::json!({"t": "job", "id": job_id})];
-    evidence_list.extend(
-        runs.iter()
-            .map(|r| serde_json::json!({"t": "run", "id": r})),
-    );
-    let evidence = serde_json::Value::Array(evidence_list).to_string();
-    let reasoning = format!("distilled from job #{job_id} ({})", cause.as_str());
-
-    let subject = Subject {
-        cause,
-        project_id: &row.project_id,
-        evidence: &evidence,
-        reasoning: &reasoning,
-        sources: &sources,
-        model,
-    };
-    let mut tx = pool.begin().await?;
-    let mut proposed_any = false;
-    let mut kept = 0usize;
-    for (index, item) in items.iter().enumerate() {
-        let vector = vectors.get(index).and_then(|v| v.as_deref());
-        match write_one_item(&mut tx, &subject, item, vector).await? {
-            Written::Skipped => {}
-            Written::Recorded => kept += 1,
-            Written::Proposed => {
-                proposed_any = true;
-                kept += 1;
-            }
-        }
-    }
-    close_row(&mut tx, row.id, now, None).await?;
-    tx.commit().await?;
-    // Only after the commit: a waker must never see a proposal the database does not hold yet.
-    if proposed_any {
-        nucleos_base::wake::bump(nucleos_base::wake::Topic::Proposals);
-    }
-    Ok(kept)
-}
-
-/// What every item of one queue row shares.
-struct Subject<'a> {
-    cause: Cause,
-    project_id: &'a str,
-    evidence: &'a str,
-    reasoning: &'a str,
-    sources: &'a [&'a str],
-    model: Option<&'a str>,
-}
-
-/// What [`write_one_item`] did with one item.
-enum Written {
-    /// No fingerprint, or a reconfirmation of a learning already held.
-    Skipped,
-    Recorded,
-    Proposed,
-}
-
-/// Write one extracted item inside the caller's transaction: dedup against what is held, pick the
-/// door, store the vector. `vector` is the item's own embedding, `None` takes the fingerprint path
-/// alone.
-async fn write_one_item(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    subject: &Subject<'_>,
-    item: &Item,
-    vector: Option<&[f32]>,
-) -> sqlx::Result<Written> {
-    let Some(fingerprint) = crate::knowledge::title_fingerprint(&item.title) else {
-        return Ok(Written::Skipped);
-    };
-    if crate::knowledge::reconfirm_in(tx, subject.project_id, &fingerprint, subject.evidence)
-        .await?
-        .is_some()
-    {
-        return Ok(Written::Skipped);
-    }
-    let embedded = match (vector, subject.model) {
-        (Some(vector), Some(model)) => Some((vector, model)),
-        _ => None,
-    };
-    let mut near: Option<i64> = None;
-    if let Some((vector, model)) = embedded {
-        let best = crate::embed::nearest_in(tx, subject.project_id, model, vector).await?;
-        match dedup_verdict(best) {
-            Dedup::Same(id) => {
-                if crate::knowledge::reconfirm_id_in(tx, id, subject.evidence).await? {
-                    return Ok(Written::Skipped);
-                }
-            }
-            Dedup::Near(id) => near = Some(id),
-            Dedup::New => {}
-        }
-    }
-    let points_at = if item.files.is_empty() {
-        None
-    } else {
-        Some(serde_json::json!(item.files).to_string())
-    };
-    // A learning that quotes the owner's text reaches no prompt without the owner's yes
-    // (spec `2026-10-07-fronteira-prompts-design.md` §4): an episode is proposed, not recorded.
-    let (kind, by_layer) = door(item.layer);
-    let quoted = crate::governance::quote_guard::quotes(
-        &format!("{}\n{}", item.title, item.body),
-        subject.sources,
-    );
-    let demoted = quoted && by_layer == Door::Record;
-    let how = if quoted { Door::Propose } else { by_layer };
-    let declaration = crate::knowledge::Declaration {
-        project_id: Some(subject.project_id),
-        origin_run_id: None,
-        kind,
-        title: &item.title,
-        body: &item.body,
-        reasoning: subject.reasoning,
-        supersedes: None,
-    };
-    let provenance = crate::knowledge::Provenance {
-        source: Some("distiller"),
-        distill_cause: Some(subject.cause.as_str()),
-        evidence: Some(subject.evidence),
-        points_at: points_at.as_deref(),
-        fingerprint: Some(&fingerprint),
-        layer: Some(item.layer),
-        ..Default::default()
-    };
-    let new_id = match how {
-        Door::Record => crate::knowledge::record_distilled(tx, &declaration, &provenance).await?,
-        Door::Propose => {
-            crate::knowledge::propose_in_with(tx, declaration, &provenance)
-                .await
-                .map_err(|e| match e {
-                    crate::knowledge::ProposeError::Db(db) => db,
-                    _ => sqlx::Error::Protocol("a distilled learning was refused".into()),
-                })?
-                .0
-        }
-    };
-    if demoted {
-        crate::knowledge::arm_trial_in(tx, new_id).await?;
-    }
-    if quoted {
-        crate::knowledge::note_quoted_owner_text_in(tx, new_id).await?;
-    }
-    if let Some((vector, model)) = embedded {
-        crate::embed::store_in(tx, new_id, model, vector).await?;
-        if let Some(of_id) = near {
-            crate::knowledge::note_near_duplicate_in(tx, new_id, of_id).await?;
-        }
-    }
-    Ok(if matches!(how, Door::Propose) {
-        Written::Proposed
-    } else {
-        Written::Recorded
-    })
-}
-
-/// Close a queue row: `done`, with `error` as the note it keeps (`None` clears it).
-async fn close_row(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    row_id: i64,
-    now: DateTime<Utc>,
-    error: Option<&str>,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE distill_queue SET status = ?, finished_at = ?, error = ?
-          WHERE id = ? AND status = ?",
-    )
-    .bind(STATUS_DONE)
-    .bind(now.to_rfc3339())
-    .bind(error)
-    .bind(row_id)
-    .bind(STATUS_RUNNING)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }
 
 /// How many elements the model's answer holds as a JSON array, before `parse_items` drops the bad
@@ -795,9 +695,27 @@ pub async fn process_one_with(
         week::process(pool, asked, row, now).await;
         return;
     }
+    // A team-run row is claimed by `claim_team_end`, never here; put a stray one back untouched
+    // rather than read a job it does not have.
+    if cause == Cause::TeamRunEnded {
+        crate::storage::settle_write("distill queue row", row.id, || {
+            sqlx::query("UPDATE distill_queue SET status = ? WHERE id = ? AND status = ?")
+                .bind(STATUS_PENDING)
+                .bind(row.id)
+                .bind(STATUS_RUNNING)
+                .execute(pool)
+        })
+        .await;
+        return;
+    }
     // A chat batch reads no job: its own path, which never takes the `gone` branch below.
     if cause == Cause::ChatExchanges {
         chats::process(pool, asked, embedder, &row, now).await;
+        return;
+    }
+    // Trees, parked decisions and branch lands read no job either: their own worker.
+    if TREE_CAUSES.contains(&cause) {
+        tree_worker::process(pool, asked, embedder, &row, now).await;
         return;
     }
     let inputs = match gather(pool, &row).await {
@@ -834,7 +752,12 @@ pub async fn process_one_with(
     {
         Ok(answer) => answer,
         Err(error) => {
-            fail(pool, &row, "model", &format!("{:?}", error.kind()), now).await;
+            if crate::models::local_gate::is_preempted(&error) {
+                // An interactive call took the model: not a failure, so no attempt is spent.
+                release(pool, &row).await;
+                return;
+            }
+            fail(pool, &row, "model", &model_error_message(&error), now).await;
             return;
         }
     };
@@ -923,8 +846,35 @@ pub(crate) async fn step(state: &crate::state::AppState) {
         Ok(route) => route,
         Err(_) => return,
     };
+    // The team drain can wait on a judge run for up to 1800s, so it runs in the background and
+    // never holds the tick. At most one drain is in flight; a tick that finds one running skips it.
+    if !TEAM_DRAIN_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let background = state.clone();
+        tokio::spawn(async move {
+            let _release = TeamDrainGuard;
+            // `Route` is not `Clone`, so the task reads its own (it is a cheap per-tick read).
+            let Ok(drain_route) = crate::distill::model::route_for(&background).await else {
+                return;
+            };
+            let asked = drain_route.extractor(background.runner.as_ref(), &background.web.http);
+            team::drain(&background, asked).await;
+        });
+    }
     let asked = route.extractor(state.runner.as_ref(), &state.web.http);
     tick(&state.pool, asked, crate::embed::installed().as_deref()).await;
+}
+
+/// Set while a background `team::drain` runs.
+static TEAM_DRAIN_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Clears `TEAM_DRAIN_IN_FLIGHT` when the drain task ends, including by panic or cancellation.
+struct TeamDrainGuard;
+
+impl Drop for TeamDrainGuard {
+    fn drop(&mut self) {
+        TEAM_DRAIN_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// One pass of the worker: drain the queue, and only when it ended empty spend the idle time
@@ -943,6 +893,12 @@ pub async fn tick(pool: &SqlitePool, asked: Extractor<'_>, embedder: Option<&dyn
     .await
     {
         tracing::warn!(%error, "distillation: could not sweep the chats");
+    }
+    if let Err(error) = tree::sweep_trees(pool, Utc::now()).await {
+        tracing::warn!(%error, "distillation: could not sweep the finished trees");
+    }
+    if let Err(error) = crate::knowledge::sweep_rework(pool, Utc::now()).await {
+        tracing::warn!(%error, "distillation: could not sweep the rework records");
     }
     if let Err(error) = crate::knowledge::sweep_observations(pool, Utc::now()).await {
         tracing::warn!(%error, "distillation: could not sweep the observations");
@@ -989,6 +945,35 @@ mod tests {
         assert_eq!(raw_item_count("```json\n[1, 2]\n```"), 2);
         assert_eq!(raw_item_count("```\n[1]\n```"), 1);
         assert_eq!(raw_item_count("not an array"), 0);
+    }
+
+    #[test]
+    fn model_error_message_keeps_the_kind_and_a_bounded_clip_of_the_text() {
+        use super::{MODEL_ERROR_MAX_CHARS, model_error_message};
+        let long = format!("provider said no: {}", "x".repeat(5_000));
+        let error = std::io::Error::new(std::io::ErrorKind::TimedOut, long.clone());
+        let got = model_error_message(&error);
+        assert!(got.starts_with("TimedOut: provider said no: "), "{got}");
+        assert!(got.contains(&long[..MODEL_ERROR_MAX_CHARS]), "{got}");
+        assert!(!got.contains(&long[..MODEL_ERROR_MAX_CHARS + 1]), "{got}");
+        assert_eq!(
+            got.chars().count(),
+            "TimedOut: ".chars().count() + MODEL_ERROR_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn model_error_message_clips_on_a_char_boundary_and_drops_control_characters() {
+        use super::{MODEL_ERROR_MAX_CHARS, model_error_message};
+        let text = format!("line one\nline two {}", "é".repeat(MODEL_ERROR_MAX_CHARS));
+        let error = std::io::Error::other(text);
+        let got = model_error_message(&error);
+        assert!(!got.contains('\n'), "{got}");
+        assert!(got.starts_with("Other: line one line two "), "{got}");
+        assert_eq!(
+            got.chars().count(),
+            "Other: ".chars().count() + MODEL_ERROR_MAX_CHARS
+        );
     }
 
     /// One `distill_queue` row as the tests read it back:
@@ -1385,8 +1370,8 @@ mod tests {
 
         let spellings: std::collections::HashSet<&str> =
             CAUSES.iter().map(|c| c.as_str()).collect();
-        assert_eq!(CAUSES.len(), 8);
-        assert_eq!(spellings.len(), 8, "two causes share a spelling");
+        assert_eq!(CAUSES.len(), 14);
+        assert_eq!(spellings.len(), 14, "two causes share a spelling");
         for expected in [
             "job_landed",
             "job_failed",
@@ -1396,9 +1381,51 @@ mod tests {
             "calendar_week",
             "chat_exchanges",
             "owner_answered",
+            "tree_landed",
+            "tree_failed",
+            "tree_parked",
+            "branch_recovered",
+            "branch_landed",
+            "team_run_ended",
         ] {
             assert!(spellings.contains(expected), "{expected} is not a cause");
         }
+    }
+
+    #[test]
+    fn team_run_ended_is_a_cause_with_a_stable_wire_name() {
+        assert_eq!(Cause::TeamRunEnded.as_str(), "team_run_ended");
+        assert_eq!(Cause::parse("team_run_ended"), Some(Cause::TeamRunEnded));
+        assert_eq!(CAUSES.len(), 14);
+        assert!(!super::TREE_CAUSES.contains(&Cause::TeamRunEnded));
+        assert!(!crate::capture::ASKING_CAUSES.contains(&Cause::TeamRunEnded));
+    }
+
+    #[tokio::test]
+    async fn two_team_run_rows_both_survive_the_unique_index_and_claim_next_skips_them() {
+        use super::claim_team_end;
+        use chrono::Utc;
+        let pool = crate::testdb::fresh_pool().await;
+        for run in ["tr-a", "tr-b"] {
+            let n = sqlx::query(
+                "INSERT OR IGNORE INTO distill_queue (cause, project_id, team_run_id, status, attempts, created_at)
+                 VALUES ('team_run_ended', '', ?, 'pending', 0, ?)",
+            )
+            .bind(run)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected();
+            assert_eq!(n, 1, "{run} was swallowed by distill_queue_once");
+        }
+        assert!(
+            claim_next(&pool, Utc::now()).await.unwrap().is_none(),
+            "the pool-only worker must not take team rows"
+        );
+        let a = claim_team_end(&pool, Utc::now()).await.unwrap().unwrap();
+        assert_eq!(a.team_run_id.as_deref(), Some("tr-a"));
+        assert_eq!(a.cause, "team_run_ended");
     }
 
     /// `gate_attempts` counts RED gates: a pass after one red is a recovery, and an item is
@@ -1603,7 +1630,7 @@ mod tests {
             .unwrap_or_else(|| panic!("`{needle}` is missing from the dossier:\n{text}"))
     }
 
-    /// Spec §4.3: blocks 1..6 in a fixed order, and a ceiling cuts whole blocks from the END, never
+    /// Blocks 1..6 in a fixed order, and a ceiling cuts whole blocks from the END, never
     /// mid-block, saying so in the text; the run ids of a dropped block leave `runs`.
     #[test]
     fn the_dossier_keeps_its_order_and_cuts_whole_blocks_from_the_end() {
@@ -1862,8 +1889,10 @@ mod tests {
     #[test]
     fn the_layer_decides_kind_and_door() {
         assert_eq!(door(Layer::Episodic), (Kind::Memory, Door::Record));
-        assert_eq!(door(Layer::Semantic), (Kind::Memory, Door::Propose));
-        assert_eq!(door(Layer::Procedural), (Kind::Prompt, Door::Propose));
+        assert_eq!(door(Layer::Semantic), (Kind::Memory, Door::Trial));
+        assert_eq!(door(Layer::Procedural), (Kind::Prompt, Door::Trial));
+        // A stray `working` item is still proposed, as before.
+        assert_eq!(door(Layer::Working), (Kind::Memory, Door::Propose));
     }
 
     /// Table: the delay after the n-th failure is `BACKOFF_BASE * 2^n`, and the third failure ends
@@ -2074,17 +2103,297 @@ mod tests {
             "the review run whose text was read is evidence: {evidence:?}"
         );
 
-        let semantic: (String,) = sqlx::query_as(
-            "SELECT status FROM knowledge WHERE scope_id = 'alpha' AND layer = 'semantic'",
+        let semantic: (String, i64) = sqlx::query_as(
+            "SELECT status, trial FROM knowledge WHERE scope_id = 'alpha' AND layer = 'semantic'",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
         assert_eq!(
-            semantic.0, "proposed",
-            "a rule waits for a person to approve it"
+            semantic,
+            ("active".to_string(), 1),
+            "a rule enters active, on trial"
         );
         assert_eq!(learnings(&pool).await, 2);
+    }
+
+    /// The row `title` as the model sees it, read with every `Known` column.
+    async fn known_titled(pool: &SqlitePool, title: &str) -> crate::knowledge::Known {
+        // COLUMNS is a compile-time constant, so the formatted SQL carries no input.
+        sqlx::query_as::<_, crate::knowledge::Known>(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM knowledge WHERE title = ?",
+            crate::knowledge::COLUMNS
+        )))
+        .bind(title)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_procedural_lesson_without_an_owner_quote_is_recorded_active_on_trial() {
+        let pool = test_pool().await;
+        seeded_cause(&pool, "job_failed").await;
+        process_answer(
+            &pool,
+            r#"[{"layer":"procedural","title":"Run the gate before pushing","body":"Green gate first."}]"#,
+        )
+        .await;
+
+        let row = known_titled(&pool, "Run the gate before pushing").await;
+        assert_eq!(row.status, "active");
+        assert_eq!(row.layer, "procedural");
+        assert_eq!(row.kind, "prompt");
+        assert_eq!(row.expires_after_runs, None, "a trial row has no run clock");
+        assert!(
+            crate::knowledge::approved(&row),
+            "an active trial row reaches prompts"
+        );
+        let (trial, started): (i64, Option<String>) =
+            sqlx::query_as("SELECT trial, trial_started_at FROM knowledge WHERE id = ?")
+                .bind(row.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(trial, 1);
+        assert!(started.is_some(), "the trial clock starts at insert");
+        let created: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM knowledge_events
+              WHERE knowledge_id = ? AND to_status = 'active' AND note = 'created'",
+        )
+        .bind(row.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(created, 1, "the created event is written");
+    }
+
+    #[tokio::test]
+    async fn a_semantic_lesson_quoting_the_owner_stays_proposed_and_off_trial() {
+        let pool = test_pool().await;
+        seeded_cause(&pool, "job_failed").await;
+        link_project_note(&pool, PROJECT_NOTE).await;
+        process_answer(
+            &pool,
+            r#"[{"layer":"semantic","title":"Scripts must be LF","body":"Windows line endings broke the gate on every shell script we ship."}]"#,
+        )
+        .await;
+
+        let row = known_titled(&pool, "Scripts must be LF").await;
+        assert_eq!(row.status, "proposed");
+        assert!(
+            !crate::knowledge::approved(&row),
+            "an owner quote needs the owner's yes"
+        );
+        let trial: i64 = sqlx::query_scalar("SELECT trial FROM knowledge WHERE id = ?")
+            .bind(row.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(trial, 0);
+        assert_eq!(quoted_events(&pool).await, 1);
+    }
+
+    /// A dead row of project `alpha` with the fingerprint of `title`, for the tombstone tests.
+    async fn seed_dead_row(
+        pool: &SqlitePool,
+        title: &str,
+        status: &str,
+        ended_at: chrono::DateTime<chrono::Utc>,
+    ) -> i64 {
+        let fingerprint = crate::knowledge::title_fingerprint(title).unwrap();
+        sqlx::query(
+            "INSERT INTO knowledge
+               (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
+                created_at, ended_at)
+             VALUES ('semantic', 'project', 'alpha', 'distiller', 'memory', ?, 'old body', ?, ?,
+                     '2026-01-01T00:00:00+00:00', ?)",
+        )
+        .bind(title)
+        .bind(fingerprint)
+        .bind(status)
+        .bind(ended_at.to_rfc3339())
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid()
+    }
+
+    #[tokio::test]
+    async fn a_reverted_area_row_blocks_only_its_own_area() {
+        use crate::knowledge::Scope;
+        let pool = test_pool().await;
+        sqlx::query(
+            "INSERT INTO knowledge
+               (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
+                created_at, ended_at)
+             VALUES ('procedural', 'area', 'coding', 'study', 'memory', 'Use LF endings', 'b', ?,
+                     'reverted', '2026-01-01T00:00:00+00:00', '2026-01-02T00:00:00+00:00')",
+        )
+        .bind(crate::knowledge::title_fingerprint("Use LF endings").unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let coding = Scope::Area("coding".to_owned());
+        let review = Scope::Area("review".to_owned());
+        assert!(
+            super::tombstoned_in_scope(&pool, &coding, "use lf endings.")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            super::tombstoned_in_scope(&pool, &review, "Use LF endings")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    const SCRIPTS_RULE: &str =
+        r#"[{"layer":"semantic","title":"Scripts must be LF","body":"Keep shell scripts LF."}]"#;
+
+    #[tokio::test]
+    async fn a_lesson_with_the_fingerprint_of_a_reverted_row_is_not_inserted() {
+        let pool = test_pool().await;
+        seeded_cause(&pool, "job_failed").await;
+        seed_queue(&pool, "job_landed", 1, None, "pending", 0, None).await;
+        seed_dead_row(&pool, "scripts must be lf.", "reverted", noon()).await;
+
+        distil(&pool, SCRIPTS_RULE, None).await;
+        assert_eq!(learnings(&pool).await, 1, "only the reverted row exists");
+
+        distil(&pool, SCRIPTS_RULE, None).await;
+        assert_eq!(
+            learnings(&pool).await,
+            1,
+            "a second drain does not bring it back either"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lesson_neighbouring_a_rejected_row_by_embedding_is_not_inserted() {
+        let pool = test_pool().await;
+        seeded_cause(&pool, "job_failed").await;
+        let rejected =
+            seed_dead_row(&pool, "Shell scripts keep LF endings", "rejected", noon()).await;
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            crate::embed::store_in(&mut conn, rejected, "fake-model", &[1.0, 0.0])
+                .await
+                .unwrap();
+        }
+        // Every text maps to [1, 0]: cosine 1.0 against the rejected row, above SIM_SAME.
+        let embedder = FakeEmbedder::new("fake-model", Vec::new(), Some(vec![1.0, 0.0]));
+
+        distil(&pool, SCRIPTS_RULE, Some(&embedder as &dyn Embedder)).await;
+
+        assert_eq!(
+            learnings(&pool).await,
+            1,
+            "a paraphrase of a rejected row is not inserted"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_row_blocks_its_fingerprint_for_30_days_then_lets_it_in() {
+        let pool = test_pool().await;
+        seeded_cause(&pool, "job_failed").await;
+        seed_dead_row(
+            &pool,
+            "Scripts must be LF",
+            "expired",
+            noon() - chrono::Duration::days(10),
+        )
+        .await;
+        distil(&pool, SCRIPTS_RULE, None).await;
+        assert_eq!(
+            learnings(&pool).await,
+            1,
+            "expired 10 days ago still blocks"
+        );
+
+        let pool = test_pool().await;
+        seeded_cause(&pool, "job_failed").await;
+        seed_dead_row(
+            &pool,
+            "Scripts must be LF",
+            "expired",
+            noon() - chrono::Duration::days(31),
+        )
+        .await;
+        distil(&pool, SCRIPTS_RULE, None).await;
+        assert_eq!(
+            learnings(&pool).await,
+            2,
+            "expired 31 days ago lets the lesson in"
+        );
+    }
+
+    /// The nearest expired neighbour is past the cool-off, but a slightly farther one (still within
+    /// `SIM_SAME`) ended recently: the older row must not hide the newer one.
+    #[tokio::test]
+    async fn an_old_expired_neighbour_does_not_hide_a_recent_one() {
+        let pool = test_pool().await;
+        seeded_cause(&pool, "job_failed").await;
+        let old = seed_dead_row(
+            &pool,
+            "Shell scripts keep LF endings",
+            "expired",
+            noon() - chrono::Duration::days(60),
+        )
+        .await;
+        let recent = seed_dead_row(
+            &pool,
+            "LF line endings for shell scripts",
+            "expired",
+            noon() - chrono::Duration::days(5),
+        )
+        .await;
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            // Cosine 1.0 (the nearest, but out of the cool-off) and 0.95 (within SIM_SAME, recent).
+            crate::embed::store_in(&mut conn, old, "fake-model", &[1.0, 0.0])
+                .await
+                .unwrap();
+            crate::embed::store_in(&mut conn, recent, "fake-model", &[0.95, 0.312_249_9])
+                .await
+                .unwrap();
+        }
+        let embedder = FakeEmbedder::new("fake-model", Vec::new(), Some(vec![1.0, 0.0]));
+
+        distil(&pool, SCRIPTS_RULE, Some(&embedder as &dyn Embedder)).await;
+
+        assert_eq!(
+            learnings(&pool).await,
+            2,
+            "a recently expired neighbour still blocks the lesson"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tombstone_skip_writes_a_skipped_tombstone_event() {
+        let pool = test_pool().await;
+        seeded_cause(&pool, "job_failed").await;
+        let dead = seed_dead_row(&pool, "Scripts must be LF", "reverted", noon()).await;
+
+        distil(&pool, SCRIPTS_RULE, None).await;
+
+        assert_eq!(learnings(&pool).await, 1, "no new knowledge row");
+        let events: Vec<(String, String)> = sqlx::query_as(
+            "SELECT COALESCE(from_status, ''), to_status FROM knowledge_events
+              WHERE knowledge_id = ? AND note = 'skipped: tombstone'",
+        )
+        .bind(dead)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            events,
+            vec![("reverted".to_string(), "reverted".to_string())],
+            "a same-status event on the matched row"
+        );
     }
 
     #[tokio::test]
@@ -2650,7 +2959,8 @@ mod tests {
 
     // ---- phase B: cosine dedup, stored vectors, backfill ----
 
-    use super::{Dedup, SIM_NEAR, SIM_SAME, dedup_verdict, tick};
+    use super::{Dedup, dedup_verdict, tick};
+    use crate::embed::Thresholds;
     use crate::embed::{Embedder, FakeEmbedder};
 
     async fn embedding_count(pool: &SqlitePool) -> i64 {
@@ -2670,28 +2980,44 @@ mod tests {
 
     #[test]
     fn dedup_thresholds_split_same_near_and_new() {
-        const { assert!(SIM_SAME > SIM_NEAR, "same sits above near") };
+        let t = Thresholds::for_model("nomic-embed-text");
+        let (same, near) = (t.sim_same, t.sim_near);
+        assert!(same > near, "same sits above near");
         assert!(matches!(
-            dedup_verdict(Some((7, SIM_SAME + 0.01))),
+            dedup_verdict(Some((7, same + 0.01)), &t),
             Dedup::Same(7)
         ));
         assert!(
-            matches!(dedup_verdict(Some((7, SIM_SAME))), Dedup::Same(7)),
+            matches!(dedup_verdict(Some((7, same)), &t), Dedup::Same(7)),
             "the same threshold is inclusive"
         );
         assert!(matches!(
-            dedup_verdict(Some((8, SIM_SAME - 0.01))),
+            dedup_verdict(Some((8, same - 0.01)), &t),
             Dedup::Near(8)
         ));
         assert!(
-            matches!(dedup_verdict(Some((8, SIM_NEAR))), Dedup::Near(8)),
+            matches!(dedup_verdict(Some((8, near)), &t), Dedup::Near(8)),
             "the near threshold is inclusive"
         );
         assert!(matches!(
-            dedup_verdict(Some((9, SIM_NEAR - 0.01))),
+            dedup_verdict(Some((9, near - 0.01)), &t),
             Dedup::New
         ));
-        assert!(matches!(dedup_verdict(None), Dedup::New));
+        assert!(matches!(dedup_verdict(None, &t), Dedup::New));
+    }
+
+    #[test]
+    fn a_qwen3_pair_at_087_is_the_same_but_a_nomic_pair_is_only_near() {
+        let qwen = Thresholds::for_model("qwen3-embedding:0.6b");
+        let nomic = Thresholds::for_model("nomic-embed-text");
+        assert!(matches!(
+            dedup_verdict(Some((1, 0.87)), &qwen),
+            Dedup::Same(1)
+        ));
+        assert!(matches!(
+            dedup_verdict(Some((1, 0.87)), &nomic),
+            Dedup::Near(1)
+        ));
     }
 
     #[tokio::test]
@@ -2832,7 +3158,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_distilled_row_is_stored_with_its_vector() {
+    async fn a_stored_semantic_lesson_is_trial_active_not_proposed() {
         let pool = test_pool().await;
         seeded_cause(&pool, "job_failed").await;
         // Orthogonal vectors (cosine 0), keyed by the text prefix (the title): identical vectors
@@ -2849,12 +3175,22 @@ mod tests {
         distil(
             &pool,
             r#"[{"layer":"episodic","title":"Stored lesson","body":"Kept with a vector."},
-                {"layer":"semantic","title":"Stored rule","body":"A rule waits proposed."}]"#,
+                {"layer":"semantic","title":"Stored rule","body":"A rule enters on trial."}]"#,
             Some(&embedder as &dyn Embedder),
         )
         .await;
 
         assert_eq!(learnings(&pool).await, 2);
+        let rule: (String, i64) =
+            sqlx::query_as("SELECT status, trial FROM knowledge WHERE title = 'Stored rule'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rule,
+            ("active".to_string(), 1),
+            "a stored rule is active on trial, not proposed"
+        );
         let ids = [
             id_of(&pool, "Stored lesson").await,
             id_of(&pool, "Stored rule").await,
@@ -3026,7 +3362,56 @@ mod tests {
         assert!(sealed.is_none());
     }
 
-    // ---- chat batches (spec 2026-10-22, B8/B10/B14) ----
+    #[tokio::test]
+    async fn tick_in_distill_leaves_the_study_to_the_study_loop() {
+        let pool = test_pool().await;
+        for i in 0..6 {
+            let title = format!("coding principle {i}");
+            sqlx::query(
+                "INSERT INTO knowledge
+                   (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
+                    trial, created_at, activated_at)
+                 VALUES ('procedural', 'area', 'coding', 'study', 'memory', ?, 'body', ?,
+                         'active', 0, ?, ?)",
+            )
+            .bind(&title)
+            .bind(crate::knowledge::title_fingerprint(&title))
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // An area is studied only when it can be examined: give it a subject.
+        sqlx::query(
+            "INSERT INTO agents
+               (id, name, speciality, prompt, engine, capabilities, source, package_ref, area, created_at, updated_at)
+             VALUES ('subject-coding', 'subject-coding', 's', 'p', NULL, '[]', 'user', NULL, 'coding', 't', 't')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let runner = fake_failing();
+        tick(&pool, Extractor::Cli(&runner), None).await;
+        let queued: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM area_study_queue WHERE area = 'coding'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, 0, "queueing studies is the study loop's job now");
+        // The study loop's own tick queues it, with no distill model involved.
+        crate::area::study_trigger::tick(&pool, chrono::Utc::now())
+            .await
+            .unwrap();
+        let queued: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM area_study_queue WHERE area = 'coding'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, 1);
+    }
+
+    // ---- chat batches ----
 
     use super::chats::fixtures;
 
@@ -3081,7 +3466,8 @@ mod tests {
 
     async fn project_candidates(pool: &SqlitePool) -> i64 {
         sqlx::query_scalar(
-            "SELECT COUNT(*) FROM knowledge WHERE scope_kind = 'project' AND status = 'proposed'
+            "SELECT COUNT(*) FROM knowledge WHERE scope_kind = 'project'
+               AND (status = 'proposed' OR (status = 'active' AND trial = 1))
                AND distill_cause = 'chat_exchanges'",
         )
         .fetch_one(pool)
@@ -3090,27 +3476,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_single_project_batch_writes_proposed_candidates_and_observed_observations() {
+    async fn a_single_project_batch_writes_trial_candidates_and_observed_observations() {
         let pool = test_pool().await;
         let chat = fixtures::chat_with(&pool).await;
         let last = four_turns(&pool, &chat, Some("alpha")).await;
         chat_row(&pool, "alpha", &chat, last).await;
         distil(&pool, SEMANTIC_THREE, None).await;
 
-        type CandRow = (String, String, Option<String>, Option<String>, String);
+        type CandRow = (String, String, Option<String>, Option<String>, String, i64);
         let cands: Vec<CandRow> = sqlx::query_as(
-            "SELECT scope_kind, status, scope_id, about, evidence FROM knowledge
+            "SELECT scope_kind, status, scope_id, about, evidence, trial FROM knowledge
               WHERE distill_cause = 'chat_exchanges' AND scope_kind = 'project'",
         )
         .fetch_all(&pool)
         .await
         .unwrap();
         assert_eq!(cands.len(), 2);
-        for (kind, status, scope_id, about, evidence) in cands {
+        for (kind, status, scope_id, about, evidence, trial) in cands {
             assert_eq!(
                 (kind.as_str(), status.as_str(), scope_id.as_deref(), about),
-                ("project", "proposed", Some("alpha"), None)
+                ("project", "active", Some("alpha"), None)
             );
+            assert_eq!(trial, 1, "an unquoted distilled lesson enters on trial");
             assert!(evidence.contains(r#""t":"chat""#) && evidence.contains(r#""t":"run""#));
         }
         let key = fixtures::chat_key(&pool, &chat).await;
@@ -3124,12 +3511,16 @@ mod tests {
             obs,
             vec![("observed".into(), format!("alpha:chat:{key}"), None)]
         );
-        let active: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM knowledge WHERE status = 'active'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(active, 0, "a conversation never writes active knowledge");
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM knowledge WHERE status = 'active' AND trial = 0",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            active, 0,
+            "a conversation never writes permanent (non-trial) active knowledge"
+        );
         let evidence: String =
             sqlx::query_scalar("SELECT evidence FROM knowledge WHERE scope_kind = 'observation'")
                 .fetch_one(&pool)
@@ -3332,5 +3723,179 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(left, 0, "the sweep needs no embedder");
+    }
+
+    /// W4 sweep: a rework stored with the plain `insert` (no hook, as when the daemon was down)
+    /// is turned into one knowledge row by the next tick, without asking the model, and a second
+    /// tick changes nothing.
+    #[tokio::test]
+    async fn tick_captures_unprocessed_rework_records() {
+        let pool = test_pool().await;
+        // No calendar row, so nothing in the tick has a reason to ask the runner.
+        super::sources::set(&pool, super::sources::CALENDAR_KEY, false)
+            .await
+            .unwrap();
+        crate::workflow_records::insert(
+            &pool,
+            &crate::workflow_records::NewRecord {
+                project_id: "alpha".to_owned(),
+                worktree: None,
+                kind: "rework".to_owned(),
+                task_id: "t-1".to_owned(),
+                phase: Some("execute".to_owned()),
+                caught_by: Some("gate".to_owned()),
+                payload: serde_json::json!({
+                    "root_cause": "the gate ran on a stale build",
+                    "fix": "rebuild before the gate",
+                })
+                .to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let runner = fake_answering("[]");
+        super::tick(&pool, Extractor::Cli(&runner), None).await;
+        let rows: Vec<(i64, Option<i64>, String)> = sqlx::query_as(
+            "SELECT id, observations, layer FROM knowledge WHERE distill_cause = 'rework'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "one rework record, one knowledge row");
+        assert!(
+            runner.last_prompt.lock().unwrap().is_none(),
+            "the rework path asks no model"
+        );
+
+        super::tick(&pool, Extractor::Cli(&runner), None).await;
+        let again: Vec<(i64, Option<i64>, String)> = sqlx::query_as(
+            "SELECT id, observations, layer FROM knowledge WHERE distill_cause = 'rework'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(again, rows, "a second tick neither duplicates nor recounts");
+    }
+}
+
+#[cfg(test)]
+mod shared_num_ctx_tests {
+    use super::*;
+
+    /// The loopback arm sends the one process-wide `num_ctx`, so Ollama never reloads the model
+    /// between this feature and the others.
+    #[tokio::test]
+    async fn the_loopback_arm_carries_the_shared_num_ctx() {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+        let recorder = std::sync::Arc::clone(&seen);
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let recorder = std::sync::Arc::clone(&recorder);
+                async move {
+                    recorder.lock().unwrap().push(body);
+                    axum::Json(serde_json::json!({
+                        "message": {"role": "assistant", "content": "{}"},
+                        "done": true
+                    }))
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base_url = format!("http://{address}");
+        let client = reqwest::Client::new();
+
+        ask(
+            crate::map::intent::Extractor::Loopback {
+                client: &client,
+                base_url: &base_url,
+                model: "qwen2",
+            },
+            "prompt".to_string(),
+            "standing",
+            serde_json::json!({"type": "object"}),
+        )
+        .await
+        .expect("the fake answered");
+
+        let body = seen
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("a chat request was posted");
+        assert_eq!(
+            body["options"]["num_ctx"].as_u64(),
+            Some(crate::models::local_ctx::local_num_ctx() as u64)
+        );
+        assert_eq!(body["options"]["num_ctx"].as_u64(), Some(8192));
+    }
+
+    /// A huge data part is cut to the window; the standing instruction is sent intact.
+    #[tokio::test]
+    async fn a_huge_dossier_is_cut_to_the_window_and_the_standing_text_survives() {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+        let recorder = std::sync::Arc::clone(&seen);
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let recorder = std::sync::Arc::clone(&recorder);
+                async move {
+                    recorder.lock().unwrap().push(body);
+                    axum::Json(serde_json::json!({
+                        "message": {"role": "assistant", "content": "{}"},
+                        "done": true
+                    }))
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base_url = format!("http://{address}");
+        let client = reqwest::Client::new();
+        let standing: &str = "You read the dossier below. Answer with a JSON array.";
+        let huge = format!(
+            "{standing}
+
+--- DATA ---
+{}",
+            "x".repeat(200_000)
+        );
+
+        ask(
+            crate::map::intent::Extractor::Loopback {
+                client: &client,
+                base_url: &base_url,
+                model: "qwen2",
+            },
+            huge,
+            standing,
+            serde_json::json!({"type": "object"}),
+        )
+        .await
+        .expect("the fake answered");
+
+        let body = seen
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("a chat request was posted");
+        let sent = body["messages"].to_string();
+        assert!(
+            sent.len() < 8192 * 3 + 2048,
+            "the data part was cut to the window"
+        );
+        assert!(sent.contains("[truncated to fit the local model's context]"));
+        assert!(
+            sent.contains(&standing[..40]),
+            "the standing text is intact"
+        );
     }
 }

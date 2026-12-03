@@ -12,7 +12,9 @@
 //!
 //! Known limit: only the file-writing tools (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`) are
 //! seen here. An edit made through a shell command (Bash or PowerShell, e.g. `sed -i` or a
-//! redirect) is not; the land gate and the node containment checks still apply to it.
+//! redirect) is not; the land gate and the node containment checks still apply to it. Shell `git`
+//! is fenced separately by the classifier (`git_escapes_the_worktree`, ticket #53): no `-C` /
+//! `--git-dir` / `--work-tree` write, and no `git commit` while HEAD is `master`/`main`.
 
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -136,6 +138,22 @@ pub(crate) fn shared_covers_glob(shared: &[String], glob: &str) -> bool {
     shared.iter().any(|entry| shared_covers(entry, &folded))
 }
 
+/// **Pure.** Whether the (folded, normalised, root-relative) path is one of the daemon's own report
+/// files: `.nucleos-report.md` or `.nucleos-<x>-report.md` (e.g. `.nucleos-root-report.md`), only
+/// as a basename at the worktree root. A nested path contains `/`, so it never matches.
+fn is_daemon_report_file(path: &str) -> bool {
+    if path.contains('/') {
+        return false;
+    }
+    let Some(middle) = path
+        .strip_prefix(".nucleos-")
+        .and_then(|rest| rest.strip_suffix("report.md"))
+    else {
+        return false;
+    };
+    middle.is_empty() || (middle.ends_with('-') && middle.len() > 1)
+}
+
 /// **Pure.** Whether a node owning `owned` may write `file`. `root` is the run's worktree (its
 /// cwd); a relative `file` is relative to it.
 pub fn check(owned: &[String], shared: &[String], root: &str, file: &str) -> ScopeVerdict {
@@ -146,6 +164,9 @@ pub fn check(owned: &[String], shared: &[String], root: &str, file: &str) -> Sco
         return ScopeVerdict::Allowed;
     };
     let folded = fold_path(&relative);
+    if is_daemon_report_file(&folded) {
+        return ScopeVerdict::Allowed;
+    }
     if shared.iter().any(|entry| shared_covers(entry, &folded)) {
         return ScopeVerdict::Allowed;
     }
@@ -248,6 +269,38 @@ mod tests {
         );
         assert_eq!(
             check(&owned, &shared(), ROOT, "core/src/hooks/pretool.rs"),
+            ScopeVerdict::Allowed
+        );
+    }
+
+    #[test]
+    fn the_daemon_report_file_at_the_worktree_root_is_allowed() {
+        let owned = strings(&["core/src/hooks/**"]);
+        for file in [
+            ".nucleos-report.md",
+            r"C:\work\repo\.nucleos-report.md",
+            ".nucleos-root-report.md",
+        ] {
+            assert_eq!(
+                check(&owned, &shared(), ROOT, file),
+                ScopeVerdict::Allowed,
+                "{file}"
+            );
+        }
+        assert_eq!(
+            check(&owned, &shared(), ROOT, "other.md"),
+            outside("other.md")
+        );
+        assert_eq!(
+            check(&owned, &shared(), ROOT, ".nucleos-notes.md"),
+            outside(".nucleos-notes.md")
+        );
+        assert_eq!(
+            check(&owned, &shared(), ROOT, "sub/.nucleos-report.md"),
+            outside("sub/.nucleos-report.md")
+        );
+        assert_eq!(
+            check(&owned, &shared(), ROOT, "sub/../.nucleos-report.md"),
             ScopeVerdict::Allowed
         );
     }

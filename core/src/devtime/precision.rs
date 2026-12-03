@@ -1,5 +1,5 @@
 //! Per-rule precision from the owner's feedback marks, phase-2 eligibility, base rates, and the mark
-//! API. The endpoint that calls it is SP4's; until then only tests do. The SQL stays in
+//! API. The SQL stays in
 //! `devtime_store`: this module judges the counts it returns.
 //!
 //! Privacy: a mark carries a verdict and a cause from closed vocabularies. No message text is ever
@@ -18,7 +18,7 @@ use crate::devtime::store::{
 pub struct RulePrecision {
     pub rule_id: String,
     pub level: Level,
-    /// `exact + inferred_marked`: spec §7's "casos exact ou validados na app".
+    /// `exact + inferred_marked`: cases that are exact or validated in the app.
     pub n_cases: i64,
     pub n_not_rework: i64,
     /// `(n_cases - n_not_rework) / n_cases`, or `None` without cases.

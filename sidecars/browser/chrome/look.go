@@ -16,22 +16,17 @@ import (
 
 // The picture's bounds, and why there are any.
 //
-// A screenshot is one to two orders of magnitude more expensive than a reading — a snapshot is
-// kilobytes of text, an unbounded PNG of a retina viewport is megabytes of base64 — and every byte
-// of it is paid for out of the agent's context, once per look, forever. So: JPEG rather than PNG,
-// because a page is a photograph of text and not a diagram, and the viewport rather than the whole
-// document, because `captureBeyondViewport` renders a page nobody has scrolled to and produces an
-// image whose height nothing bounds.
+// A screenshot costs one to two orders of magnitude more than a reading, paid from the agent's
+// context on every look. So: JPEG rather than PNG, and the viewport rather than the whole document
+// (`captureBeyondViewport` renders a page nobody has scrolled to, with unbounded height).
 //
-// There is deliberately no scaling ceiling here, and the reason is worth stating rather than
-// leaving as an absence: agent mode is `--headless=new` with no `--window-size` (see launch/args.go),
-// so the viewport is Chromium's headless default and every picture this produces is that size. A
-// ceiling would be a second, silent bound on top of one that is already fixed — and if the launch
-// ever does set a window size, Width and Height below report it, which is the honest way for that
-// change to become visible.
+// The longest side is capped at lookMaxSide pixels; a larger viewport is scaled down. Width and
+// Height in the result report the picture after the reduction.
 const (
 	lookMIME    = "image/jpeg"
 	lookQuality = 55
+	// lookMaxSide is the ceiling on the longer side of the picture, in pixels.
+	lookMaxSide = 1280
 	// lookLabels caps how many refs are drawn. Past this the picture is unreadable anyway, and the
 	// labels start costing more to draw than the picture costs to send.
 	lookLabels = 120
@@ -43,21 +38,15 @@ const overlayID = "nucleos-look-overlay"
 
 // drawScript paints the labels, and its three unusual choices are all load-bearing.
 //
-//   - `pointer-events: none` on everything it makes. The overlay must not be able to receive a click,
-//     and — the part that is easy to miss — must not change what `document.elementFromPoint` would
-//     answer, because that is how the click verb decides an element is reachable. An overlay that
-//     covered the page would make every subsequent click land on the label.
-//   - `aria-hidden` on the host. A snapshot taken between the injection and the removal must see
-//     nothing: the refs are minted from the accessibility tree, so an overlay inside it would mint
-//     refs FOR THE LABELS and renumber the page the labels are naming.
-//   - Position read at draw time and written as `fixed`. Every rectangle comes from
-//     `getBoundingClientRect`, which is viewport-relative, and `fixed` is the one positioning scheme
-//     that means the same thing — so a page that is scrolled, or one whose body is itself
-//     positioned, does not shift the labels off the things they name.
+//   - `pointer-events: none` on everything it makes: the overlay must not receive clicks nor change
+//     what `document.elementFromPoint` answers (the click verb uses it to decide reachability).
+//   - `aria-hidden` on the host: refs are minted from the accessibility tree, so a snapshot taken
+//     while the overlay exists would mint refs FOR THE LABELS and renumber the page.
+//   - Position read at draw time and written as `fixed`: `getBoundingClientRect` is
+//     viewport-relative and `fixed` is the one scheme that means the same, so scrolling or a
+//     positioned body does not shift the labels.
 //
-// It draws only what is inside the viewport, because the capture below is viewport-only: a label for
-// something off-screen would be a label the picture does not contain, and the agent would be told it
-// can see something it cannot.
+// It draws only what is inside the viewport, because the capture is viewport-only.
 const drawScript = `function(labels, id) {
   const elements = Array.from(arguments).slice(2);
   const existing = document.getElementById(id);
@@ -102,22 +91,13 @@ const eraseScript = `(function() {
 
 // Look returns a picture of the page with the agent's own refs drawn on it.
 //
-// # Why the labels are drawn INSIDE each document rather than composed here
+// The labels are drawn INSIDE each document rather than composed here: a cross-site frame is a
+// separate renderer process and its position in the page cannot be computed from this side. Each
+// document draws in its own coordinates and `Page.captureScreenshot` on the top target composes it.
 //
-// A cross-site frame is a separate renderer process, and where Chromium has decided to draw it is
-// precisely the information that isolation hides from everyone outside it. Composing the labels on
-// this side would mean computing each frame's position in the page — which is the one number that
-// cannot be got right from here — so instead each document draws in its own coordinates, and
-// `Page.captureScreenshot` on the top target composes the result the same way it composes the
-// frames themselves. The correctness comes free from the thing that made the problem.
-//
-// # Why the overlay is removed on every path
-//
-// An overlay left behind is not a cosmetic defect. It is DOM that the next snapshot reads as
-// content — and the aria-hidden that keeps it out of the accessibility tree is exactly what would
-// make it invisible to anyone debugging why the page grew a hundred divs. So the removal is
-// deferred before the first stroke, and it runs against every document that was drawn on rather
-// than against the one that failed.
+// The overlay is removed on every path (deferred before the first stroke, against every document
+// drawn on, not just the one that failed): left behind, it is DOM the next snapshot reads as
+// content, hidden from debugging by its own aria-hidden.
 func (d *Driver) Look(ctx context.Context, id browser.SessionID) (browser.LookResult, error) {
 	d.gate.RLock()
 	defer d.gate.RUnlock()
@@ -139,9 +119,8 @@ func (d *Driver) Look(ctx context.Context, id browser.SessionID) (browser.LookRe
 	}
 	d.mu.Unlock()
 
-	// Sorted by the number in the ref and not by the string, so "e10" comes after "e9" rather than
-	// after "e1". The order decides which refs survive the cap below, and a lexicographic cap would
-	// keep an arbitrary set — the earliest-minted are the ones most likely still on the page.
+	// Sorted by the ref's number, not the string ("e10" after "e9"). The order decides which refs
+	// survive the cap below; the earliest-minted are the most likely still on the page.
 	for session := range byDocument {
 		sort.Slice(byDocument[session], func(a, b int) bool {
 			return refNumber(byDocument[session][a]) < refNumber(byDocument[session][b])
@@ -169,10 +148,8 @@ func (d *Driver) Look(ctx context.Context, id browser.SessionID) (browser.LookRe
 		drawnOn = append(drawnOn, session)
 		drawn, drawErr := d.draw(ctx, session, refs, nodes)
 		if drawErr != nil {
-			// One frame that would not answer is not a failed look. It is a frame with no labels,
-			// and the picture is still worth having: refusing the whole thing because a nested
-			// document detached mid-draw would make the verb fail on exactly the busy pages it is
-			// most useful on.
+			// One frame that would not answer is a frame with no labels, not a failed look: failing
+			// on a nested document detaching mid-draw would break the verb on busy pages.
 			continue
 		}
 		labels = append(labels, drawn...)
@@ -190,11 +167,9 @@ func (d *Driver) Look(ctx context.Context, id browser.SessionID) (browser.LookRe
 
 // draw resolves one document's refs into element handles and paints them in one call.
 //
-// One `callFunctionOn` per DOCUMENT rather than per element: the handles ride along as arguments, so
-// a page with fifty controls costs fifty resolves and one draw instead of a hundred round trips. The
-// resolves cannot be batched — CDP has no plural form of `DOM.resolveNode` — and a node that will
-// not resolve is skipped rather than fatal, because a ref naming an element that just left the page
-// is the ordinary case a snapshot exists to correct.
+// One `callFunctionOn` per DOCUMENT: the handles ride along as arguments. The resolves cannot be
+// batched (CDP has no plural `DOM.resolveNode`); a node that will not resolve is skipped, because a
+// ref naming an element that just left the page is the ordinary case.
 func (d *Driver) draw(ctx context.Context, on cdp.SessionID, refs []string, nodes map[string]nodeKey) ([]string, error) {
 	arguments := []map[string]any{nil, {"value": overlayID}}
 	kept := make([]string, 0, len(refs))
@@ -216,9 +191,8 @@ func (d *Driver) draw(ctx context.Context, on cdp.SessionID, refs []string, node
 	arguments[0] = map[string]any{"value": kept}
 
 	raw, err := d.conn.Call(ctx, on, "Runtime.callFunctionOn", map[string]any{
-		// Any element of this document will do as the receiver — the function never touches `this`.
-		// It is here because `callFunctionOn` needs something to name an execution context, and an
-		// element the caller already holds is one fewer thing to go looking for.
+		// Any element of this document will do as the receiver; `callFunctionOn` just needs
+		// something to name an execution context. The function never touches `this`.
 		"objectId":            this,
 		"functionDeclaration": drawScript,
 		"arguments":           arguments,
@@ -255,18 +229,38 @@ func (d *Driver) erase(ctx context.Context, on cdp.SessionID) {
 
 // capture takes the picture, and takes it of the VIEWPORT.
 //
-// `captureBeyondViewport` is deliberately not set. It renders the whole scrollable document, which
-// on an infinite list is a page nobody has scrolled to and an image whose height nothing bounds —
-// and the labels above are drawn only for what is on screen, so the extra pixels would be a picture
-// of things the agent was told it cannot see.
+// `captureBeyondViewport` is deliberately not set: it renders the whole scrollable document
+// (unbounded on an infinite list), and labels are drawn only for what is on screen.
 func (d *Driver) capture(ctx context.Context, on cdp.SessionID) (browser.LookResult, error) {
-	raw, err := d.conn.Call(ctx, on, "Page.captureScreenshot", map[string]any{
-		"format":  "jpeg",
-		"quality": lookQuality,
-		// Chromium reduces the whole capture, labels included, so a shrunk picture is a smaller
-		// picture of the same thing rather than a picture missing its annotations.
+	params := map[string]any{
+		"format":                "jpeg",
+		"quality":               lookQuality,
 		"captureBeyondViewport": false,
-	})
+	}
+	// Chromium reduces the whole capture, labels included, so a shrunk picture is a smaller picture
+	// of the same thing rather than a picture missing its annotations. A clip of exactly the
+	// viewport with a scale is how the capture is asked to shrink; failing open (no clip) keeps the
+	// unscaled viewport when the metrics cannot be read.
+	if metrics, err := d.conn.Call(ctx, on, "Page.getLayoutMetrics", map[string]any{}); err == nil {
+		var m struct {
+			Visual struct {
+				PageX        float64
+				PageY        float64
+				ClientWidth  float64
+				ClientHeight float64
+			} `json:"cssVisualViewport"`
+		}
+		if json.Unmarshal(metrics, &m) == nil {
+			v := m.Visual
+			if scale := lookScale(v.ClientWidth, v.ClientHeight); scale < 1 {
+				params["clip"] = map[string]any{
+					"x": v.PageX, "y": v.PageY, "width": v.ClientWidth, "height": v.ClientHeight,
+					"scale": scale,
+				}
+			}
+		}
+	}
+	raw, err := d.conn.Call(ctx, on, "Page.captureScreenshot", params)
 	if err != nil {
 		return browser.LookResult{}, err
 	}
@@ -289,11 +283,23 @@ func (d *Driver) capture(ctx context.Context, on cdp.SessionID) (browser.LookRes
 	}, nil
 }
 
+// lookScale is the factor that brings a viewport's longer side under lookMaxSide; 1 when it
+// already fits or the size is unknown.
+func lookScale(width, height float64) float64 {
+	longest := width
+	if height > longest {
+		longest = height
+	}
+	if longest <= lookMaxSide {
+		return 1
+	}
+	return lookMaxSide / longest
+}
+
 // documentOrder puts the top document first and the frames after it, in a stable order.
 //
-// Stable because the label budget is spent in this order, so an unordered map would mean two looks
-// at the same page could label different halves of it — and an agent comparing the two would be
-// comparing a difference this code invented.
+// Stable because the label budget is spent in this order; an unordered map would let two looks at
+// the same page label different halves of it.
 func documentOrder(byDocument map[cdp.SessionID][]string, top cdp.SessionID) []cdp.SessionID {
 	order := make([]cdp.SessionID, 0, len(byDocument))
 	if _, ok := byDocument[top]; ok {
@@ -321,11 +327,9 @@ func refNumber(ref string) int {
 
 // jpegSize reads the picture's dimensions out of its own header.
 //
-// Read from the bytes rather than asked of the page, because what the result reports has to be the
-// size of the IMAGE — a `window.innerWidth` would be the size of the viewport in CSS pixels, which
-// on a scaled display is a different number, and reporting it would be reporting a measurement of
-// something else entirely. Zero for a picture whose header does not parse, which the caller reports
-// as zero rather than guessing.
+// Read from the bytes, not the page: the result must report the size of the IMAGE, and
+// `window.innerWidth` is CSS pixels, which differs on a scaled display. Zero when the header does
+// not parse.
 func jpegSize(data []byte) (int, int) {
 	for i := 2; i+9 < len(data); {
 		if data[i] != 0xFF {

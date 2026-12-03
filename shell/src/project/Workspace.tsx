@@ -6,7 +6,7 @@ import { useConcurrency } from "../data/fleet";
 import { useProjects } from "../data/system";
 import { useProjectWorkflows } from "../data/workflows";
 import { editorRemoteNote, openInVscode } from "../lib/vscode";
-import { Button, Count, CopyButton, ErrorNote, PageHeader, QuietTips, StateBadge, Tip } from "../ui";
+import { Button, Count, CopyButton, ErrorNote, PageHeader, QuietTips, StateBadge, StateView, Tip } from "../ui";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -32,36 +32,14 @@ import "../pages/workspace.css";
  * here it is *this worktree has been busy for 41 minutes*, which is a fact that
  * either blocks you or frees you.
  *
- * Six modes and not seven tabs, because each has a genuinely different shape —
- * a dense grid of panels, a graph of the repository, three columns with a tree
- * that persists, a graph of one workflow, a status line over five sections read
- * top to bottom.
- * Seven tabs would have been seven variations on one grid, which is a second
- * sidebar wearing a disguise. The rule was never the count: a mode earns its
- * place by having a shape and a subject of its own, which is why Map and
- * Workflows can both be graphs without being the same mode — one draws the
- * project, the other draws one pipeline installed in it.
- *
- * **Authority is the fifth, and it is held to that same rule rather than
- * excused from it.** Its subject is this project's *authority* — four tables
- * (GitHub operations, git operations, shell rules, landing targets) deciding
- * what its autonomous runs may do — which is nothing the other four are about:
- * State reads what has happened, Map reads what is in the folder, Code reads a
- * run's checkout, Workflows reads an installed bundle. And its shape is its
- * own: the remote, then a column of four tables, each with its own controls,
- * which is neither a grid nor a graph. Folding it into State's Settings panel
- * would have put a live autonomy control among the preferences.
- *
- * It was called "GitHub" until 2026-09-23, after its first section. Only that
- * section is about GitHub; the other four govern the queue, the worktrees'
- * shell and where work lands, which a project that never touches GitHub has
- * too. The mode and ceiling now live here too, in Permissions (Autonomy).
- *
- * **Analytics is the sixth (2026-10-17), on the same rule.** Its subject is this project over
- * time — cost, tokens, gate results and deliveries by UTC day — which none of the others read:
- * State is now, the rest are structure. Its shape is a column of daily series. It is the same
- * `AnalyticsView` the `/analytics` page draws for every project, scoped here, with its window kept
- * in the mode rather than in the address.
+ * A mode earns its place by having a shape and a subject of its own, not by count: Map and
+ * Workflows can both be graphs because one draws the project and the other one pipeline in it.
+ * Authority's subject is what this project's autonomous runs may do (four tables: GitHub
+ * operations, git operations, shell rules, landing targets); it stays out of State's Settings
+ * panel so a live autonomy control does not sit among the preferences. Only its first section is
+ * about GitHub, hence the name. Analytics is this project over time (cost, tokens, gate results,
+ * deliveries by UTC day): the same `AnalyticsView` as `/analytics`, scoped here, with its window
+ * kept in the mode rather than in the address.
  */
 
 /** The six modes, in the order the tabs read. Analytics is last: it reads time, which none of the others do. */
@@ -83,25 +61,10 @@ const MODE_LABEL: Record<ProjectMode, string> = {
 };
 
 /**
- * The segments four of these modes used to be, still answered.
+ * Old segments still answered: URLs live in bookmarks and chat messages, outside the repository.
  *
- * `estado`, `mapa` and `codigo` were the design's words, and this route was the
- * one place in the app where a segment was not English; `github` was the
- * Authority mode's name while its label promised only its first section.
- * Renaming them is only safe because of this map: a URL is not an identifier somebody can rename for
- * you — it lives in a bookmark, a chat message, a browser's history, and none of
- * those are in the repository.
- *
- * **Accepted, and never redirected.** An old link draws the mode it always
- * meant, and every tab above points at the new segment, so the address
- * canonicalises itself the first time anybody clicks. Rewriting the location on
- * render would be a navigation nobody asked for, inside a component whose whole
- * job is to draw what the URL already says.
- *
- * It is a window and not a permanent alias. Deleting it is a judgement about
- * whether anybody still holds one of these links, which is a question about
- * people rather than about code — so it wants a date, and no test here can tell
- * you when.
+ * Accepted, never redirected: an old link draws the mode it always meant, and the tabs point at
+ * the new segment. Rewriting the location on render would be a navigation nobody asked for.
  */
 const RENAMED: Record<string, ProjectMode> = {
   estado: "state",
@@ -111,12 +74,8 @@ const RENAMED: Record<string, ProjectMode> = {
 };
 
 /**
- * A `$view` parameter as one of the six, or as one of the four it used to be.
- *
- * Falls back to `state` rather than 404ing, which is the rule the inspector this
- * replaces already followed: a route parameter is a string, anybody can type
- * one, and a typo in a path is not a missing page. `state` is the right landing
- * because it is the mode that answers the question somebody arrives with.
+ * A `$view` parameter as a mode, or one of the old segments. Falls back to `state` rather than
+ * 404ing: a route parameter is a string anybody can type.
  */
 export function normaliseMode(candidate: string | undefined): ProjectMode {
   const asked = candidate ?? "";
@@ -139,36 +98,18 @@ const COULD_NOT_READ = "Could not read this just now.";
 /**
  * How much the two conditional modes are holding.
  *
- * **Two of the five are doors rather than places.** Code reads a *run's* worktree and Workflows
- * reads an installed bundle, and on most projects most of the time there is neither — so a strip
- * of equal tabs sends somebody through a click onto a page whose whole content explains why
- * it is empty, and after the third time they stop pressing either. State, Map and Authority are
- * never in here: all three are true of a project the moment it exists, so a number beside them
- * would be measuring the project rather than saying whether the tab has anything in it. Authority
- * in particular would be numbered *zero* on every project that has declared nothing, which is the
- * project whose owner most needs to open it.
+ * Code and Workflows are doors rather than places: on most projects there is often nothing behind
+ * them. State, Map and Authority are never numbered (always true of a project; Authority would
+ * read zero exactly where its owner most needs it).
  *
- * **A number and not a mark, because a number is what was measured.** `0` here is a real answer —
- * the daemon said how many runs hold a worktree in this project and the answer was none — and this
- * app keeps the em dash for the opposite case, a reading nobody took. The State mode below has
- * four of those in its readings and there is a test that counts them; borrowing the mark for a
- * measured nought would take that distinction away at the top of every page in the workspace.
+ * A number is a measurement: `0` is a real answer, and the em dash is kept for a reading nobody
+ * took. Nothing is hidden or disabled; a tab only stops presenting as a peer while empty, and
+ * never while it is the page on screen (the "you are here" mark must survive).
  *
- * **Nothing is hidden and nothing is disabled.** The tab keeps its route, its link and its press;
- * what changes is that it stops presenting itself as a peer while it holds nothing — and only while
- * it is NOT the page on screen. Dimming the current tab too took the "you are here" away from
- * somebody who had just pressed it: an empty Code mode read as current and faded at once.
- *
- * **Unanswered is not zero.** A mode is numbered only once the query behind it has come back.
- * Numbering on `undefined` would put a nought on both tabs on every open and then take it off,
- * and the flicker would be the most eye-catching thing on the screen.
- *
- * The two queries are the ones `Occupancy` and `WorkflowSummary` already ask. React Query answers
- * both out of one cache entry apiece, so this is a second reader and never a second source: the
- * tab and the panel cannot disagree about whether a run is working here.
- *
- * `unavailable` is the third answer next to a number and nothing: the query failed and has nothing
- * cached, so the tab says "could not read" rather than staying blank as if it had not asked yet.
+ * Unanswered is not zero: number a mode only once its query has come back, or both tabs flicker
+ * a nought on every open. The queries are the ones `Occupancy` and `WorkflowSummary` ask, served
+ * from the same React Query cache entries, so tab and panel cannot disagree. `unavailable` is the
+ * third answer: the query failed with nothing cached.
  */
 function useHolding(projectId: string): Partial<Record<ProjectMode, Holding>> {
   const concurrency = useConcurrency();
@@ -416,11 +357,15 @@ export function Workspace() {
 
       {missing ? (
         <section className="ws-missing" aria-label="Project not found">
-          <p className="ui-note">
-            No project called <code>{projectId}</code> is registered. It may have been removed, or the link
-            is out of date.
-          </p>
-          <Link to="/projects">Back to Projects</Link>
+          <StateView
+            kind="empty"
+            title={`No project called ${projectId}`}
+            action={
+              <Link className="ui-button" to="/projects">
+                Back to Projects
+              </Link>
+            }
+          />
         </section>
       ) : (
         <>

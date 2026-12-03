@@ -1,14 +1,12 @@
 /// What the policy decided, and which rule decided it.
 ///
-/// The reason travels with the class because the class alone cannot be audited.
+/// The reason travels with the class so the class can be audited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decision {
     pub class: &'static str,
     /// The rule that decided the class, or `None` when the model's answer stood untouched.
     ///
-    /// This names the rule that DECIDED, not merely one that changed the value: a human pin is
-    /// reported even when it agrees with the model, because the pin is why the class is what it
-    /// is.
+    /// Names the rule that DECIDED: a human pin is reported even when it agrees with the model.
     pub rule: Option<&'static str>,
 }
 
@@ -19,10 +17,8 @@ pub const MUTE: &str = "mute";
 
 /// Whether a stored override is one this policy acts on.
 ///
-/// The `match` below falls through for anything else, so an unrecognised verdict in
-/// `contact_overrides` is not an error — it is a row that does nothing, silently, forever. That is
-/// the wrong place to discover a typo, so the write endpoint asks this question first and refuses;
-/// this function is what keeps the two ends from drifting apart.
+/// The `match` below ignores anything else, so an unrecognised verdict in `contact_overrides`
+/// would be a silent no-op row; the write endpoint asks this first and refuses.
 pub fn is_known_verdict(verdict: &str) -> bool {
     verdict == PIN || verdict == MUTE
 }
@@ -53,9 +49,7 @@ pub fn adjust(
         .copied()
         .find(|valid_class| *valid_class == model_class)
     else {
-        // Turning an unrecognised model answer into `noise` is the quietest thing this function
-        // does; naming it keeps the classifier's loudest failure from becoming its most invisible
-        // outcome.
+        // An unrecognised model answer becomes `noise`; name it so the failure stays visible.
         return Decision {
             class: "noise",
             rule: Some("unknown-class"),
@@ -79,7 +73,7 @@ pub fn adjust(
     }
 }
 
-// Consumed by the `o_derivado_nunca_promove` policy invariant test.
+// Consumed by the `the_derived_never_promotes` policy invariant test.
 #[cfg(test)]
 fn rank(class: &str) -> u8 {
     match class {
@@ -107,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    fn o_derivado_nunca_promove() {
+    fn the_derived_never_promotes() {
         let first_contact = profile(1, false);
         let established = profile(2, false);
         let has_outbound = profile(1, true);
@@ -131,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn a_precedencia_respeita_a_ordem() {
+    fn precedence_respects_the_order() {
         let first_contact = profile(1, false);
         let cases = [
             (
@@ -167,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn a_regra_derivada_e_estreita() {
+    fn the_derived_rule_is_narrow() {
         let first_contact = profile(1, false);
         let zero_messages = profile(0, false);
         let established = profile(2, false);
@@ -198,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn a_regra_que_decidiu_e_nomeada() {
+    fn the_rule_that_decided_is_named() {
         let first_contact = profile(1, false);
         let has_outbound = profile(1, true);
         let cases = [
@@ -257,11 +251,10 @@ mod tests {
     }
 
     #[test]
-    fn uma_classe_desconhecida_deixa_de_ser_silenciosa() {
+    fn an_unknown_class_stops_being_silent() {
         let established = profile(2, false);
 
-        // This has its own test because turning an unrecognised answer into `noise` is the quietest
-        // thing this function does and the one most worth being able to see afterwards.
+        // An unrecognised answer becoming `noise` must stay visible afterwards.
         assert_eq!(
             adjust("panic", Some(&established), None),
             Decision {
@@ -272,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn uma_sobreposicao_humana_decide_antes_de_tudo() {
+    fn a_human_override_decides_before_everything() {
         let first_contact = profile(1, false);
         let cases = [
             (

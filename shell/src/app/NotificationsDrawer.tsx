@@ -10,25 +10,20 @@ import {
 } from "../data/feed";
 import { KindBadge } from "../pages/Feed";
 import { DAEMON_NAME } from "../copy";
-import { Drawer, ErrorNote, Quiet, RelativeTime, Skeleton } from "../ui";
+import { Drawer, ErrorNote, Quiet, RelativeTime, Skeleton, Tip } from "../ui";
 import { useReportOverlay } from "../ui/overlay";
 
 /**
  * The notifications drawer: what the calendar is holding, and the last lines of
  * the feed.
  *
- * **It is a place to go and look, not a toast** (design §3.2). Nothing here
- * appears by itself, nothing covers the page you are reading, and nothing
- * disappears after four seconds carrying the only copy of a fact. That is the
- * whole design decision: a feed entry *is* a notification (§6.19), so the
- * notification surface has to be a record you can open, not an interruption you
- * have to catch.
+ * **It is a place to go and look, not a toast.** Nothing here appears by itself, covers the page,
+ * or disappears carrying the only copy of a fact: a feed entry *is* a notification, so the surface
+ * is a record you can open, not an interruption you have to catch.
  *
- * Held and delivered are kept apart, on `delivered_at` and nothing else. The
- * núcleo keeps delivered rows on purpose — the fear this feature earns is *did
- * the calendar swallow something?*, and a queue that listed only what has not
- * arrived yet cannot answer it. Merging the two lists on screen would throw
- * that away just as thoroughly as dropping the rows would.
+ * Held and delivered are kept apart, on `delivered_at` and nothing else. The núcleo keeps delivered
+ * rows on purpose, to answer *did the calendar swallow something?*; merging the two lists on screen
+ * would throw that away.
  */
 export function NotificationsDrawer() {
   const [open, setOpen] = useState(false);
@@ -36,15 +31,11 @@ export function NotificationsDrawer() {
   const trigger = useRef<HTMLButtonElement>(null);
 
   /**
-   * The held count is on the trigger, so this one polls whether the drawer is
-   * open or not — a badge that only appeared once you opened the panel would
-   * summon nobody. `POLL.queue` is the cadence for exactly this: it moves when
-   * a notification is written or when the calendar opens, and both are events.
+   * The held count is on the trigger, so this one polls whether the drawer is open or not (a badge
+   * that only appeared once opened would summon nobody). `POLL.queue` is the cadence for it.
    *
-   * The feed window behind it is the opposite case, and is `enabled` only while
-   * the drawer is open: this component is mounted on every page in the app, and
-   * a hook that fetched while shut would poll the feed for the whole session on
-   * behalf of a panel nobody has looked at.
+   * The feed window behind it is `enabled` only while the drawer is open: this component is mounted
+   * on every page, and fetching while shut would poll the feed all session for an unseen panel.
    */
   const pending = usePendingNotifications();
   const recent = useRecentFeed({ enabled: open });
@@ -117,7 +108,7 @@ export function NotificationsDrawer() {
             <h3 className="app-drawer-heading">Held by the calendar</h3>
             {held.length === 0 ? (
               <Quiet compact says="Nothing is being held.">
-                A notification waits here only while the calendar says you are in something.
+                <Tip name="About held notifications" tip="A notification waits here only while the calendar says you are in something." />
               </Quiet>
             ) : (
               <ul className="app-drawer-list" aria-label="Held notifications">
@@ -131,8 +122,8 @@ export function NotificationsDrawer() {
           <section className="app-drawer-section">
             <h3 className="app-drawer-heading">Held, then delivered</h3>
             {delivered.length === 0 ? (
-              <Quiet compact says="Nothing has been held and let through yet.">
-                These are kept so that “did it ever arrive?” stays answerable.
+              <Quiet compact says="Nothing delivered yet.">
+                <Tip name="About delivered notifications" tip="These are kept so that “did it ever arrive?” stays answerable." />
               </Quiet>
             ) : (
               <ul className="app-drawer-list" aria-label="Delivered notifications">

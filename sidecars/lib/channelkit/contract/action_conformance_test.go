@@ -76,6 +76,9 @@ func TestSendDefaultsAreOmittedWhenEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if a.(contract.Send).Silent {
+		t.Error("an absent silent must decode as false")
+	}
 	b, err := json.Marshal(a)
 	if err != nil {
 		t.Fatal(err)

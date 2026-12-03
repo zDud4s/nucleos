@@ -8,7 +8,31 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{Row as _, SqlitePool};
 
+use crate::tree_job::infrastructure_failure;
 use crate::verify::runs as verify_runs;
+
+/// Closes the tail of an `errored` row that measured nothing about the code (broker exit 75/76):
+/// the unit's "not measured" state. The row stays `errored`, so every existing reader counts it as
+/// neither a pass nor a red, and `prior_run` and the replay cache never reuse it.
+pub const NOT_MEASURED_MARK: &str = "[not measured:";
+
+/// `tail` with the not-measured mark and `reason` appended (at the end: a row keeps only the last
+/// characters of its tail).
+pub fn with_not_measured_mark(tail: &str, reason: &str) -> String {
+    let mark = format!("{NOT_MEASURED_MARK} {reason}; retry later]");
+    if tail.is_empty() {
+        mark
+    } else {
+        format!("{tail}\n{mark}")
+    }
+}
+
+/// True when a unit with this `status` and `output_tail` is "not measured": an infrastructure
+/// result (broker exit 75/76), distinct from `passed` and `failed`. Never true for a pass or a red.
+pub fn is_not_measured(status: &str, output_tail: Option<&str>) -> bool {
+    status == verify_runs::STATUS_ERRORED
+        && output_tail.is_some_and(|tail| tail.contains(NOT_MEASURED_MARK))
+}
 
 /// One unit of a plan, as the ticket keeps it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -356,6 +380,281 @@ pub async fn record_cache_hit(
         },
     )
     .await
+}
+
+/// Marks the first line of a row recorded instead of running a unit again.
+pub const NOT_RERUN_MARK: &str = "[not re-run:";
+
+/// How long an empty "nothing changed" request keeps answering the same caller's repeats.
+pub const NOTHING_CHANGED_WINDOW_SECS: i64 = 600;
+
+/// The lines `scripts/gates.sh` writes under `gates FAILED:` when the checkout was not set up; the
+/// last one comes from the copies of the script on older branches. `frontend build failed` is not
+/// here: it can be a real error in the code.
+const ENVIRONMENT_FAILURE_LINES: [&str; 3] = [
+    "  shell: deps not installed",
+    "  site: deps not installed",
+    "  shell/src-tauri: frontend not built",
+];
+
+/// Whole lines only: test output may quote the words. `lines` also takes the CR of a CRLF.
+fn environment_failure(tail: &str) -> bool {
+    tail.lines()
+        .any(|line| ENVIRONMENT_FAILURE_LINES.contains(&line))
+}
+
+/// A finished `verify_runs` row at the same worktree and fingerprint as a unit about to be queued.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PriorRun {
+    pub id: i64,
+    pub status: String,
+    pub exit_code: Option<i64>,
+    pub output_tail: Option<String>,
+}
+
+/// The unit's newest conclusive finished row at this worktree and fingerprint: a pass, a real red
+/// (`failed`), or a timeout. An `errored` row of any other cause (cancelled, orphaned, a spawn
+/// failure) says nothing about the code, so it is never found: that unit runs again. The same goes
+/// for an `infra` row (the broker's queue timeout or stall) and, for rows written before that status
+/// existed, a `failed` row with the broker's exit 75/76 and its `heavy:` line: unmeasured, not red.
+/// A `failed` row whose tail is a compiler process dying without a diagnostic
+/// (`tree_job::infrastructure_failure`) is skipped too, as are the `[not re-run:` copies of one:
+/// replaying it would keep the gate's back-off from ever measuring again. So is a `failed` row, and
+/// its copies, whose tail holds an environment-setup line of the gate's failure summary
+/// ([`ENVIRONMENT_FAILURE_LINES`]): the fingerprint does not cover installed dependencies or built
+/// frontends, so only running the unit again can tell whether they are there now.
+pub async fn prior_run(
+    pool: &SqlitePool,
+    worktree: &str,
+    group: Option<&str>,
+    kind: &str,
+    argv: &[String],
+    fingerprint: &str,
+) -> sqlx::Result<Option<PriorRun>> {
+    let rows = sqlx::query(
+        "SELECT id, status, exit_code, output_tail FROM verify_runs \
+         WHERE worktree = ? AND fingerprint = ? AND argv = ? AND group_name IS ? AND kind IS ? \
+           AND (status IN (?, ?) \
+                OR (status = ? AND instr(COALESCE(output_tail, ''), '[timed out after') > 0)) \
+           AND NOT (status = 'failed' AND exit_code IN (75, 76) \
+                    AND instr(COALESCE(output_tail, ''), 'heavy:') > 0) \
+           AND instr(COALESCE(output_tail, ''), '[not measured:') = 0 \
+         ORDER BY id DESC",
+    )
+    .bind(worktree)
+    .bind(fingerprint)
+    .bind(argv_json(argv))
+    .bind(group)
+    .bind(kind)
+    .bind(verify_runs::STATUS_PASSED)
+    .bind(verify_runs::STATUS_FAILED)
+    .bind(verify_runs::STATUS_ERRORED)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let found = PriorRun {
+            id: row.try_get("id")?,
+            status: row.try_get("status")?,
+            exit_code: row.try_get("exit_code")?,
+            output_tail: row.try_get("output_tail")?,
+        };
+        let unmeasured = found.status == verify_runs::STATUS_FAILED
+            && found.output_tail.as_deref().is_some_and(|tail| {
+                infrastructure_failure(tail).is_some() || environment_failure(tail)
+            });
+        if !unmeasured {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Why a unit was answered from `prior` instead of running; the row's `output_tail` starts with it.
+pub fn not_rerun_reason(prior: &PriorRun) -> String {
+    format!(
+        "{NOT_RERUN_MARK} run {} already ended {} at this fingerprint in this worktree; \
+         change an input or pass force to run it again]",
+        prior.id, prior.status
+    )
+}
+
+/// Records the row a unit leaves when it is answered from `prior`: `skipped_cached` for a pass, and
+/// for a red the same status and exit code with the reason (and the red's own tail) on the row.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_prior_skip(
+    pool: &SqlitePool,
+    project_id: &str,
+    worktree: &str,
+    scope: &str,
+    request_id: i64,
+    group: Option<&str>,
+    kind: &str,
+    argv: &[String],
+    fingerprint: &str,
+    prior: &PriorRun,
+) -> sqlx::Result<i64> {
+    let argv = argv_json(argv);
+    let now = chrono::Utc::now().to_rfc3339();
+    let passed = prior.status == verify_runs::STATUS_PASSED;
+    let tail = (!passed).then(|| {
+        // A chain of skips keeps one reason line, not one per repeat.
+        let earlier = prior.output_tail.as_deref().unwrap_or("");
+        let earlier = if earlier.starts_with(NOT_RERUN_MARK) {
+            earlier.split_once('\n').map_or("", |(_, rest)| rest)
+        } else {
+            earlier
+        };
+        format!("{}\n{earlier}", not_rerun_reason(prior))
+    });
+    verify_runs::record(
+        pool,
+        &verify_runs::Row {
+            project_id: Some(project_id),
+            worktree,
+            sha: None,
+            scope,
+            origin: verify_runs::ORIGIN_VERIFY,
+            origin_id: Some(request_id),
+            ordinal: None,
+            requested_by: scope,
+            group_name: group,
+            kind: Some(kind),
+            argv: &argv,
+            fingerprint: Some(fingerprint),
+            status: if passed {
+                verify_runs::STATUS_SKIPPED_CACHED
+            } else {
+                &prior.status
+            },
+            exit_code: if passed { None } else { prior.exit_code },
+            duration_ms: 0,
+            started_at: &now,
+            finished_at: &now,
+            output_tail: tail.as_deref(),
+        },
+    )
+    .await
+}
+
+/// The id of the same caller's recent empty request ("nothing changed") over the same base and
+/// tree, so a poller repeating it every minute reuses one ticket instead of writing one each time.
+#[allow(clippy::too_many_arguments)]
+pub async fn recent_empty_request(
+    pool: &SqlitePool,
+    project_id: &str,
+    worktree: &str,
+    kind: &str,
+    scope: &str,
+    caller: &str,
+    base: Option<&str>,
+    tree: Option<&str>,
+    note: &str,
+    window_secs: i64,
+) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar(
+        "SELECT id FROM verify_requests WHERE project_id = ? AND worktree = ? AND kind = ? \
+         AND scope = ? AND caller = ? AND base IS ? AND measured_tree IS ? AND note = ? \
+         AND plan = '[]' AND unixepoch(created_at) >= unixepoch('now') - ? \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(worktree)
+    .bind(kind)
+    .bind(scope)
+    .bind(caller)
+    .bind(base)
+    .bind(tree)
+    .bind(note)
+    .bind(window_secs)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Where a request sits: the project, worktree, kind, scope and the caller's label.
+pub struct Place<'a> {
+    pub project_id: &'a str,
+    pub worktree: &'a str,
+    pub kind: &'a str,
+    pub scope: &'a str,
+    pub label: &'a str,
+}
+
+/// The empty "nothing changed" ticket this caller was just answered with over the same base and
+/// tree, so a poll gets the same row back instead of opening one more per minute.
+pub async fn recent_empty(
+    pool: &SqlitePool,
+    place: &Place<'_>,
+    base: Option<&str>,
+    tree: Option<&str>,
+) -> Option<i64> {
+    let found = recent_empty_request(
+        pool,
+        place.project_id,
+        place.worktree,
+        place.kind,
+        place.scope,
+        place.label,
+        base,
+        tree,
+        crate::verify::plan::NOTHING_CHANGED_NOTE,
+        NOTHING_CHANGED_WINDOW_SECS,
+    )
+    .await;
+    found.unwrap_or_else(|error| {
+        tracing::warn!(%error, "verify: cannot look for an equal empty request");
+        None
+    })
+}
+
+/// Records `unit` as not run again when this worktree already ended it at the same fingerprint.
+/// `Ok(true)` when a skip row was written (the unit now carries its `run_id`, and `cached_from`
+/// when the earlier run was a pass); a failed lookup reads as "no prior run".
+pub async fn skip_if_prior(
+    pool: &SqlitePool,
+    place: &Place<'_>,
+    request_id: i64,
+    unit: &mut PlannedUnit,
+) -> sqlx::Result<bool> {
+    let Some(fingerprint) = unit.fingerprint.clone() else {
+        return Ok(false);
+    };
+    let found = prior_run(
+        pool,
+        place.worktree,
+        unit.group.as_deref(),
+        place.kind,
+        &unit.argv,
+        &fingerprint,
+    )
+    .await;
+    let prior = match found {
+        // A group that opted out of the cache (`cache: false`) never reuses a pass.
+        Ok(Some(prior)) if unit.cacheable || prior.status != verify_runs::STATUS_PASSED => prior,
+        Ok(_) => return Ok(false),
+        Err(error) => {
+            tracing::warn!(%error, request = request_id, "verify: cannot read the prior runs");
+            return Ok(false);
+        }
+    };
+    let recorded = record_prior_skip(
+        pool,
+        place.project_id,
+        place.worktree,
+        place.scope,
+        request_id,
+        unit.group.as_deref(),
+        place.kind,
+        &unit.argv,
+        &fingerprint,
+        &prior,
+    )
+    .await?;
+    unit.run_id = Some(recorded);
+    // Only a pass reads as reused; a red keeps its own status and tail.
+    if prior.status == verify_runs::STATUS_PASSED {
+        unit.cached_from = Some(prior.id);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -739,6 +1038,398 @@ mod tests {
         assert_eq!(row.8, verify_runs::STATUS_SKIPPED_CACHED);
         assert_eq!(row.9, None);
         assert_eq!(row.10, 0);
+    }
+
+    async fn finished(
+        pool: &SqlitePool,
+        worktree: &str,
+        group: Option<&str>,
+        status: &str,
+        tail: Option<&str>,
+    ) -> i64 {
+        let args = argv_json(&argv(&["run-tests", "core"]));
+        verify_runs::record(
+            pool,
+            &verify_runs::Row {
+                project_id: Some("alpha"),
+                worktree,
+                sha: None,
+                scope: "own",
+                origin: verify_runs::ORIGIN_VERIFY,
+                origin_id: Some(1),
+                ordinal: None,
+                requested_by: "own",
+                group_name: group,
+                kind: Some("test"),
+                argv: &args,
+                fingerprint: Some("fp1:a"),
+                status,
+                exit_code: Some(1),
+                duration_ms: 5,
+                started_at: "2026-11-27T00:00:00Z",
+                finished_at: "2026-11-27T00:00:05Z",
+                output_tail: tail,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn prior(pool: &SqlitePool, worktree: &str, group: Option<&str>) -> Option<PriorRun> {
+        prior_run(
+            pool,
+            worktree,
+            group,
+            "test",
+            &argv(&["run-tests", "core"]),
+            "fp1:a",
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_prior_result_is_found_only_in_the_same_worktree_and_group() {
+        let pool = test_pool().await;
+        let id = finished(
+            &pool,
+            "/w/a",
+            Some("core"),
+            verify_runs::STATUS_PASSED,
+            None,
+        )
+        .await;
+        assert_eq!(prior(&pool, "/w/a", Some("core")).await.unwrap().id, id);
+        assert_eq!(prior(&pool, "/w/b", Some("core")).await, None);
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_timeout_and_a_red_are_prior_results_but_a_cancelled_run_is_not() {
+        let pool = test_pool().await;
+        let cancelled = Some("cancelled by the daemon");
+        finished(&pool, "/w/a", None, verify_runs::STATUS_ERRORED, cancelled).await;
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+
+        let timed = Some("out\n[timed out after 1800s]");
+        let id = finished(&pool, "/w/a", None, verify_runs::STATUS_ERRORED, timed).await;
+        assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, id);
+
+        let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some("x")).await;
+        assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, red);
+    }
+
+    #[tokio::test]
+    async fn an_infra_unit_is_never_a_prior_result_so_the_next_gate_reruns_it() {
+        let pool = test_pool().await;
+        finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_INFRA,
+            Some("infrastructure failure: broker exit 75"),
+        )
+        .await;
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+        // A real red under it is still found, and a newer infra row does not hide it.
+        let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some("x")).await;
+        finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_INFRA,
+            Some("again"),
+        )
+        .await;
+        assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, red);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_failed_row_the_broker_gave_up_on_is_not_replayed() {
+        // Rows written before `infra` existed: a queue timeout recorded as `failed`, exit 75.
+        let pool = test_pool().await;
+        for code in [75_i64, 76] {
+            let id = finished(
+                &pool,
+                "/w/a",
+                None,
+                verify_runs::STATUS_FAILED,
+                Some("heavy: QUEUE TIMEOUT (exit 75, infra, retryable)"),
+            )
+            .await;
+            sqlx::query("UPDATE verify_runs SET exit_code = ? WHERE id = ?")
+                .bind(code)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(prior(&pool, "/w/a", None).await, None, "exit {code}");
+        }
+        // A program's own exit 75 with no broker line is a red like any other.
+        let own = finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_FAILED,
+            Some("boom"),
+        )
+        .await;
+        sqlx::query("UPDATE verify_runs SET exit_code = 75 WHERE id = ?")
+            .bind(own)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, own);
+    }
+
+    #[tokio::test]
+    async fn a_failed_infra_row_and_its_not_rerun_copy_are_never_replayed() {
+        let pool = test_pool().await;
+        let tail = "error: could not compile `tokio` (lib)\n\nCaused by:\n  \
+                    process didn't exit successfully: `sccache rustc` (exit status: 2)";
+        let id = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+
+        // A copy already written by the dedup, as the livelocked rows are.
+        let replayed = PriorRun {
+            id,
+            status: verify_runs::STATUS_FAILED.into(),
+            exit_code: Some(1),
+            output_tail: Some(tail.into()),
+        };
+        let args = argv(&["run-tests", "core"]);
+        let copy = record_prior_skip(
+            &pool, "alpha", "/w/a", "own", 9, None, "test", &args, "fp1:a", &replayed,
+        )
+        .await
+        .unwrap();
+        let copied: String = sqlx::query_scalar("SELECT output_tail FROM verify_runs WHERE id = ?")
+            .bind(copy)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(copied.starts_with(NOT_RERUN_MARK), "{copied}");
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_environment_setup_red_and_its_not_rerun_copy_are_never_replayed() {
+        let tails = [
+            "shell/node_modules missing\n\ngates FAILED:\n  shell: deps not installed\n",
+            "gates FAILED:\n  site: deps not installed\n",
+            "shell/dist missing\r\n\r\ngates FAILED:\r\n  shell/src-tauri: frontend not built\r\n",
+        ];
+        for tail in tails {
+            let pool = test_pool().await;
+            let id = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+            assert_eq!(prior(&pool, "/w/a", None).await, None, "{tail}");
+
+            let replayed = PriorRun {
+                id,
+                status: verify_runs::STATUS_FAILED.into(),
+                exit_code: Some(1),
+                output_tail: Some(tail.into()),
+            };
+            let args = argv(&["run-tests", "core"]);
+            record_prior_skip(
+                &pool, "alpha", "/w/a", "own", 9, None, "test", &args, "fp1:a", &replayed,
+            )
+            .await
+            .unwrap();
+            assert_eq!(prior(&pool, "/w/a", None).await, None, "copy of {tail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_red_that_only_quotes_an_environment_line_is_still_replayed() {
+        let pool = test_pool().await;
+        let tail = "assertion failed: \"  shell: deps not installed\"\n\
+                    note:   site: deps not installed\n\
+                    shell/src-tauri: frontend not built\n\
+                    gates FAILED:\n  shell/src-tauri: frontend build failed\n";
+        let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+        assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, red);
+    }
+
+    #[tokio::test]
+    async fn a_compile_error_is_still_a_prior_result_and_replayed() {
+        let pool = test_pool().await;
+        let tail = "error[E0308]: mismatched types\nerror: could not compile `core`\n  \
+                    process didn't exit successfully: `rustc` (exit status: 1)";
+        let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+        let found = prior(&pool, "/w/a", None).await.unwrap();
+        assert_eq!(found.id, red);
+        let args = argv(&["run-tests", "core"]);
+        let copy = record_prior_skip(
+            &pool, "alpha", "/w/a", "own", 9, None, "test", &args, "fp1:a", &found,
+        )
+        .await
+        .unwrap();
+        let again = prior(&pool, "/w/a", None).await.unwrap();
+        assert_eq!(again.id, copy);
+        assert_eq!(again.status, verify_runs::STATUS_FAILED);
+    }
+
+    #[tokio::test]
+    async fn a_not_measured_unit_is_never_a_prior_result_and_a_red_stays_failed() {
+        let pool = test_pool().await;
+        let tail = with_not_measured_mark("heavy: QUEUE TIMEOUT", "exit 75");
+        assert!(is_not_measured(verify_runs::STATUS_ERRORED, Some(&tail)));
+        finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_ERRORED,
+            Some(&tail),
+        )
+        .await;
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+
+        // Not-measured never hides behind an older pass or red either: the red is still found.
+        let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some("x")).await;
+        finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_ERRORED,
+            Some(&tail),
+        )
+        .await;
+        let found = prior(&pool, "/w/a", None).await.unwrap();
+        assert_eq!(found.id, red);
+        assert_eq!(found.status, verify_runs::STATUS_FAILED);
+    }
+
+    #[test]
+    fn only_an_errored_row_with_the_mark_is_not_measured() {
+        let tail = with_not_measured_mark("", "exit 76");
+        assert!(is_not_measured(verify_runs::STATUS_ERRORED, Some(&tail)));
+        assert!(!is_not_measured(
+            verify_runs::STATUS_ERRORED,
+            Some("cancelled")
+        ));
+        assert!(!is_not_measured(verify_runs::STATUS_ERRORED, None));
+        assert!(!is_not_measured(verify_runs::STATUS_FAILED, Some(&tail)));
+        assert!(!is_not_measured(verify_runs::STATUS_PASSED, Some(&tail)));
+    }
+
+    #[tokio::test]
+    async fn a_skip_over_a_red_keeps_the_status_and_one_reason_line() {
+        let pool = test_pool().await;
+        let red = finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_FAILED,
+            Some("boom"),
+        )
+        .await;
+        let found = prior(&pool, "/w/a", None).await.unwrap();
+        let args = argv(&["run-tests", "core"]);
+        let first = record_prior_skip(
+            &pool, "alpha", "/w/a", "own", 9, None, "test", &args, "fp1:a", &found,
+        )
+        .await
+        .unwrap();
+        let again = prior(&pool, "/w/a", None).await.unwrap();
+        assert_eq!(again.id, first);
+        let second = record_prior_skip(
+            &pool, "alpha", "/w/a", "own", 10, None, "test", &args, "fp1:a", &again,
+        )
+        .await
+        .unwrap();
+        let (status, tail): (String, String) =
+            sqlx::query_as("SELECT status, output_tail FROM verify_runs WHERE id = ?")
+                .bind(second)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, verify_runs::STATUS_FAILED);
+        assert!(
+            tail.starts_with(&format!("{NOT_RERUN_MARK} run {first} ")),
+            "{tail}"
+        );
+        assert!(tail.ends_with("\nboom"), "{tail}");
+        assert_eq!(tail.matches(NOT_RERUN_MARK).count(), 1, "{tail}");
+        assert_ne!(red, first);
+    }
+
+    #[tokio::test]
+    async fn a_skip_over_a_pass_is_skipped_cached() {
+        let pool = test_pool().await;
+        finished(&pool, "/w/a", None, verify_runs::STATUS_PASSED, None).await;
+        let found = prior(&pool, "/w/a", None).await.unwrap();
+        let args = argv(&["run-tests", "core"]);
+        let id = record_prior_skip(
+            &pool, "alpha", "/w/a", "own", 9, None, "test", &args, "fp1:a", &found,
+        )
+        .await
+        .unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM verify_runs WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, verify_runs::STATUS_SKIPPED_CACHED);
+    }
+
+    async fn empty_request(pool: &SqlitePool, caller: &str, base: Option<&str>) -> i64 {
+        insert_request(
+            pool,
+            &NewRequest {
+                project_id: "alpha",
+                worktree: "/w/a",
+                kind: "test",
+                scope: "scope",
+                base,
+                priority: 0,
+                caller,
+                note: Some("nothing changed"),
+                unclaimed: &[],
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn recent(pool: &SqlitePool, caller: &str, base: Option<&str>) -> Option<i64> {
+        recent_empty_request(
+            pool,
+            "alpha",
+            "/w/a",
+            "test",
+            "scope",
+            caller,
+            base,
+            None,
+            "nothing changed",
+            NOTHING_CHANGED_WINDOW_SECS,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_empty_request_is_reused_by_the_same_caller_and_base_only() {
+        let pool = test_pool().await;
+        let id = empty_request(&pool, "job:1", Some("abc")).await;
+        assert_eq!(recent(&pool, "job:1", Some("abc")).await, Some(id));
+        assert_eq!(recent(&pool, "job:2", Some("abc")).await, None);
+        assert_eq!(recent(&pool, "job:1", Some("def")).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_empty_request_older_than_the_window_is_not_reused() {
+        let pool = test_pool().await;
+        let id = empty_request(&pool, "job:1", None).await;
+        sqlx::query(
+            "UPDATE verify_requests SET created_at = '2020-01-01T00:00:00+00:00' WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(recent(&pool, "job:1", None).await, None);
     }
 
     #[tokio::test]

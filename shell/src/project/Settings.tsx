@@ -29,24 +29,19 @@ import {
   Table,
   Td,
   Th,
+  Tip,
 } from "../ui";
 import { OnboardPanel } from "./Onboard";
 
 /**
  * The settings this app is the author of — the ones that live in the database.
  *
- * The design's write boundary has two layers, and this is the first half of layer 1: **config the
- * app owns, offered as a form and not as a text box.** Here the app is a better author than an
- * editor is, because it knows the schema — there is no way to set the mode to a fourth value, and
- * no way to write a negative ceiling, because there is nowhere to write one.
+ * Config the app owns, offered as a form and not as a text box: the schema is known, so there is
+ * no way to set a fourth mode or a negative ceiling. The settings document is the other half and
+ * lives in `AutopilotRules`.
  *
- * The other half of layer 1 is a settings document, and it is next door in `AutopilotRules`: one
- * editor for it, drawn from the schema the núcleo serves, and not a second one here.
- *
- * Two of the three things here are settings and the third is evidence. The classes are in this
- * section anyway, because they are the proof the third mode warns about — and they are drawn as facts
- * rather than as controls, because nothing in the núcleo lets a person grant a class by hand and a
- * chip that looked clickable would be a lie about who decides.
+ * The classes are evidence, not settings: drawn as facts rather than controls, because nothing in
+ * the núcleo lets a person grant a class by hand and a clickable chip would lie about who decides.
  */
 
 export interface SettingsProps {
@@ -77,14 +72,13 @@ export function Settings({ projectId }: SettingsProps) {
   const stale = projects.isError;
 
   /*
-    Two blocks side by side and the evidence under both. Two cards sharing a row share its height:
-    the owner's rule, since two boxes ending at different lines read as a layout that broke. (The
-    old `items-start` answered a different grid, where Mode filled a column holding two others.)
+    Two blocks side by side and the evidence under both. The two cards stretch to one height so
+    the row reads as a pair, with the same padding and heading.
   */
   return (
     <div className="flex flex-col gap-3">
       {stale ? <StaleNote dataUpdatedAt={projects.dataUpdatedAt} /> : null}
-      <div className="grid grid-cols-1 items-stretch gap-3 lg:grid-cols-2">
+      <div className="ws-autonomy grid grid-cols-1 items-stretch gap-3 lg:grid-cols-2">
         <ModeChoice project={project} />
         <Ceiling project={project} stale={stale} />
         <div className="lg:col-span-2">
@@ -98,9 +92,8 @@ export function Settings({ projectId }: SettingsProps) {
 /**
  * A daemon sentence, as a sentence.
  *
- * `lib/mode.ts` writes its strings lower-case and unpunctuated because the Autopilot page splices
- * them into lines of its own. Here each one stands alone as a paragraph, and a paragraph that
- * starts in lower case and stops without a full stop reads as a fragment somebody cut off.
+ * `lib/mode.ts` strings are lower-case and unpunctuated because the Autopilot page splices them
+ * into its own lines; here each stands alone as a paragraph.
  */
 function sentence(text: string): string {
   const trimmed = text.trim();
@@ -112,31 +105,40 @@ function sentence(text: string): string {
 /**
  * The frame the three blocks share, so they cannot drift into three layouts.
  *
- * `Inset` is that frame now, and the drift it prevents is wider than this file: the same box was
- * written out eleven times across `project/` and nineteen more across the page stylesheets, in two
- * flavours that disagreed on fill, radius and padding. Three blocks that cannot drift into three
- * layouts is the argument this function was written for; sharing the app's one inset is the same
- * argument at the scale it actually bites.
+ * `Inset` is the app's one shared box.
  */
 function Block({
   label,
   id,
+  about,
   children,
 }: {
   label: string;
   /** For a control inside that wants the heading as its name. */
   id?: string;
+  /** What the block is, said only on hover or focus beside the heading. */
+  about?: React.ReactNode;
   children: React.ReactNode;
 }) {
   /*
     An `h3`, under the section's `h2`. These were paragraphs, so the one control on the page that
     decides whether a project acts on its own could not be reached by walking the headings.
   */
+  const heading = (
+    <h3 id={id} className="text-sm font-semibold text-text-muted">
+      {label}
+    </h3>
+  );
   return (
     <Inset>
-      <h3 id={id} className="text-sm font-semibold text-text-muted">
-        {label}
-      </h3>
+      {about === undefined ? (
+        heading
+      ) : (
+        <div className="flex items-center gap-1.5">
+          {heading}
+          <Tip name={`About ${label}`} tip={about} persist />
+        </div>
+      )}
       {children}
     </Inset>
   );
@@ -147,14 +149,11 @@ function Block({
  *
  * `promotable` is the daemon's arithmetic and is never recomputed here — a control that judged on
  * different numbers from the ones `shadow.rs` computes would misreport whether the proof is
- * enough. Nothing is blocked either way: an unproven offer warns and lets the person go ahead.
- * The blocker sentence comes from `lib/mode.ts` for the same reason: the Autopilot page says the
- * same thing about the same state, and two copies of a sentence about restraint would eventually
- * say two different things.
+ * enough. Nothing is blocked: an unproven offer warns and lets the person go ahead. The blocker
+ * sentence comes from `lib/mode.ts` so the Autopilot page says the same thing.
  *
  * **No optimistic draw.** The route answers a 422 for four different missing prerequisites, so
- * a mode drawn ahead of the answer would have to be un-drawn — and whether a project acts on its
- * own is the one thing nobody may be unsure about.
+ * a mode drawn ahead of the answer would have to be un-drawn.
  */
 function ModeChoice({ project }: { project: ProjectSummary }) {
   const setMode = useSetProjectMode();
@@ -179,9 +178,8 @@ function ModeChoice({ project }: { project: ProjectSummary }) {
   /**
    * Whether the third segment is armed, so this block can say what confirming it would do.
    *
-   * The sentence is not the armed label any more: 52 characters inside a switch segment wrap,
-   * and a control that grows while you are deciding moves the button away from the pointer that
-   * has four seconds to press it again. It goes under the switch, where nothing above it moves.
+   * The sentence is not the armed label: 52 characters inside a segment wrap, and a control that
+   * grows while armed moves the button away from the pointer. It goes under the switch.
    */
   const [armed, setArmed] = useState(false);
   /** The id the armed switch points at, so the sentence is read as the button's description. */
@@ -189,9 +187,8 @@ function ModeChoice({ project }: { project: ProjectSummary }) {
   /**
    * The id of the blocker sentence, for a "Let it act" without enough shadow proof.
    *
-   * That segment is live (it warns, it does not refuse), and what is missing is still worth
-   * saying before anyone presses it. That reason is the blocker paragraph below; the consequence
-   * sentence is for an offer that has the proof.
+   * That segment is live (it warns, it does not refuse); the blocker paragraph below says what is
+   * missing. The consequence sentence is for an offer that has the proof.
    */
   const blockerId = useId();
 
@@ -221,8 +218,14 @@ function ModeChoice({ project }: { project: ProjectSummary }) {
         actConsequence={promotionConsequence(project)}
         onArmedChange={setArmed}
         actDescribedBy={proven ? consequenceId : blockerId}
+        titles={{
+          off: sentence(MODE_MEANING.off),
+          shadow: sentence(MODE_MEANING.shadow),
+          active: sentence(MODE_MEANING.active),
+        }}
         busy={setMode.isPending}
         focusableWhenInert
+        fill
         onChoose={(mode) => change(mode)}
       />
 
@@ -235,15 +238,12 @@ function ModeChoice({ project }: { project: ProjectSummary }) {
         {promotionConsequence(project)}
       </p>
 
-      <p className="text-xs text-text-muted">{sentence(MODE_MEANING[project.mode])}</p>
-
       {/*
-        The gate, stated whether or not it is open — and only while it is still a gate. A project
-        already acting has passed it, and repeating the criteria at that point reads as a warning
-        about something that is not happening.
+        The gate, described but not drawn: the segment points at it, so it is read with the
+        control, and the warning an unproven press opens says it on screen when it matters.
       */}
       {project.mode !== "active" ? (
-        <p id={blockerId} className="text-xs text-text-muted">
+        <p id={blockerId} className="sr-only">
           {sentence(proven ? PROMOTION_EARNED : blocker)}
         </p>
       ) : null}
@@ -292,14 +292,12 @@ function ModeChoice({ project }: { project: ProjectSummary }) {
  * The open-proposal brake, with what it is holding beside it.
  *
  * **This is not the slot ceiling**, and the two are easy to confuse because both are called a
- * limit: `wip_limit` (migration 0017) bounds proposals waiting on a person, and
- * `max_concurrent_slots` (0052) bounds worktrees. The Occupancy panel above draws the second. A
- * stepper that showed one number and governed the other would be the worst kind of control.
+ * limit: `wip_limit` bounds proposals waiting on a person, and `max_concurrent_slots` bounds
+ * worktrees. The Occupancy panel above draws the second.
  *
- * The count beside it is the point of drawing this here at all. A ceiling of three reads as slack
- * until you know two are already taken, and `queue_full` is the daemon's own verdict rather than
- * this page's arithmetic — `queue_is_full` compares `open >= limit`, and a second implementation of
- * that comparison would eventually disagree with the one that actually defers work.
+ * The count beside it matters: a ceiling of three reads as slack until you know two are taken.
+ * `queue_full` is the daemon's own verdict (`queue_is_full` compares `open >= limit`); never
+ * reimplement it here.
  */
 function Ceiling({ project, stale }: { project: ProjectSummary; stale: boolean }) {
   const setLimit = useSetWipLimit();
@@ -352,7 +350,11 @@ function Ceiling({ project, stale }: { project: ProjectSummary; stale: boolean }
   const taken = limit === null ? 0 : Math.min(open, limit);
   const meter =
     limit === null || limit === 0 ? null : (
-      <div aria-hidden="true" className="flex gap-1">
+      <div
+        aria-hidden="true"
+        className="flex w-full gap-1"
+        title={project.queue_full ? "Holding new work" : undefined}
+      >
         {limit <= 12 ? (
           Array.from({ length: limit }, (_, i) => (
             <span
@@ -372,58 +374,59 @@ function Ceiling({ project, stale }: { project: ProjectSummary; stale: boolean }
     );
 
   return (
-    <Block label="Open-proposal ceiling" id={headingId}>
-      {/* What the number bounds, said once where it is set. The worktree slots above are a
-          different ceiling, and a reader meeting two unexplained fours has to guess which is which. */}
-      <p className="text-xs text-text-muted">
-        How many proposals may wait on you before new work here is held.
-      </p>
-
-      {reading}
+    <Block
+      label="Open-proposal ceiling"
+      id={headingId}
+      about={
+        project.queue_full
+          ? "How many proposals may wait on you before new work here is held. The ceiling is reached, so new work is being held."
+          : "How many proposals may wait on you before new work here is held."
+      }
+    >
+      {/* The reading and the stepper share one line, the stepper at the right edge; the gauge
+          sits under both, inside the card's padding. */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {reading}
+        {stale ? null : (
+          <div
+            role="group"
+            aria-labelledby={headingId}
+            aria-busy={busy}
+            className="flex items-center gap-1"
+          >
+            <span className="inline-flex items-center rounded-md border border-border-strong">
+              <Step
+                label="Lower the ceiling"
+                inert={limit === null || limit <= 0 || busy}
+                describedBy={readingId}
+                onPress={() => set(limit === null ? null : limit - 1)}
+              >
+                −
+              </Step>
+              {figure}
+              <Step
+                label="Raise the ceiling"
+                inert={busy}
+                describedBy={readingId}
+                onPress={() => set(limit === null ? 1 : limit + 1)}
+              >
+                +
+              </Step>
+            </span>
+            {/* Unsetting the ceiling, as a small icon rather than a standalone button. */}
+            <Step
+              label="No ceiling"
+              title="No ceiling"
+              inert={limit === null || busy}
+              describedBy={readingId}
+              onPress={() => set(null)}
+            >
+              ×
+            </Step>
+          </div>
+        )}
+      </div>
       {meter}
-
-      {/*
-        The controls sit on the card's floor, not under the text: the card shares its row with Mode
-        and is as tall as it, and the empty air belongs between the reading and the controls rather
-        than under everything. The stepper is one joined control, the way off at the far end.
-      */}
-      {stale ? null : (
-        <div
-          role="group"
-          aria-labelledby={headingId}
-          aria-busy={busy}
-          className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-2"
-        >
-          <span className="inline-flex items-center rounded-md border border-border-strong">
-            <Step
-              label="Lower the ceiling"
-              inert={limit === null || limit <= 0 || busy}
-              describedBy={readingId}
-              onPress={() => set(limit === null ? null : limit - 1)}
-            >
-              −
-            </Step>
-            {figure}
-            <Step
-              label="Raise the ceiling"
-              inert={busy}
-              describedBy={readingId}
-              onPress={() => set(limit === null ? 1 : limit + 1)}
-            >
-              +
-            </Step>
-          </span>
-          <Step inert={limit === null || busy} describedBy={readingId} onPress={() => set(null)}>
-            no ceiling
-          </Step>
-        </div>
-      )}
-
-      {project.queue_full ? (
-        <p className="text-xs text-tone-paused-fg">
-          The brake is holding new work here until something is reviewed.
-        </p>
-      ) : null}
 
       {/* A failed write used to say nothing, so the number on screen was the only answer — and it
           was the old number, looking like a change that had not landed yet. */}
@@ -441,19 +444,20 @@ function Ceiling({ project, stale }: { project: ProjectSummary; stale: boolean }
 /**
  * One step of the ceiling, inert in the house way: `aria-disabled` and a press that does nothing.
  *
- * Native `disabled` was what these used, and the press that lowers the ceiling to zero is the
- * press that disables "lower" — so the focus that made the change fell to `<body>` as it landed,
- * and "no ceiling" did the same to itself. Kept focusable, a step says it cannot be pressed and is
- * described by the reading beside it, which is the reason.
+ * Not native `disabled`: the press that lowers the ceiling to zero is the press that disables
+ * "lower", and the focus would fall to `<body>`. Kept focusable, a step is described by the
+ * reading beside it, which is the reason it cannot be pressed.
  */
 function Step({
   label,
+  title,
   inert,
   describedBy,
   onPress,
   children,
 }: {
   label?: string;
+  title?: string;
   inert: boolean;
   describedBy: string;
   onPress: () => void;
@@ -463,6 +467,7 @@ function Step({
     <button
       type="button"
       aria-label={label}
+      title={title}
       aria-disabled={inert ? "true" : undefined}
       aria-describedby={describedBy}
       onClick={() => {
@@ -478,21 +483,22 @@ function Step({
 /**
  * What the classifier has been judged on, class by class.
  *
- * Facts, not controls, and the reason is worth keeping next to them: **no per-chip verdict is
- * computed here.** The bar counts reviews and agreements distinct by `(tool_name, tool_input)`
- * while this tally counts every row, so a chip that decided for itself whether a class had cleared
- * the bar would disagree with the rule that actually gates promotion — on the panel where somebody
- * is deciding whether this project may act on its own. The aggregate is the daemon's.
+ * Facts, not controls: **no per-chip verdict is computed here.** The bar counts reviews and
+ * agreements distinct by `(tool_name, tool_input)` while this tally counts every row, so a local
+ * verdict would disagree with the rule that gates promotion. The aggregate is the daemon's.
  *
- * `shadow` rows only. A `worktree`-mode decision was enforced rather than recorded, so it is
- * history and not evidence — `shadow_readiness` reads the same `WHERE`.
+ * `shadow` rows only: a `worktree`-mode decision was enforced, not recorded, so it is not
+ * evidence (`shadow_readiness` reads the same `WHERE`).
  */
 function Classes({ projectId, project }: { projectId: string; project: ProjectSummary }) {
   const scoreboard = useScoreboard(projectId);
   const rows = (scoreboard.data ?? []).filter((row) => row.mode === SHADOW_EVIDENCE_MODE);
 
   return (
-    <Block label="Action classes">
+    <Block
+      label="Action classes"
+      about="The bar counts each distinct command once; the table counts every decision, so its numbers run higher than the bar's."
+    >
       {scoreboard.data === undefined ? (
         scoreboard.isError ? (
           <ErrorNote>The {DAEMON_NAME} did not say what the classifier has been judged on here.</ErrorNote>
@@ -504,7 +510,9 @@ function Classes({ projectId, project }: { projectId: string; project: ProjectSu
           Nothing recorded is not "zero of zero clear". A project that has never run in shadow has
           taken no measurement, and saying it failed one would be inventing a result.
         */
-        <Quiet says="Nothing recorded in shadow yet. There is no measurement here, which is not the same as a bad one." />
+        <Quiet says="Nothing recorded in shadow yet.">
+          There is no measurement here, which is not the same as a bad one.
+        </Quiet>
       ) : (
         <>
           {/*
@@ -538,10 +546,6 @@ function Classes({ projectId, project }: { projectId: string; project: ProjectSu
               </tbody>
             </Table>
           </div>
-          <p className="text-xs text-text-muted">
-            The bar counts each distinct command once; this table counts every decision, so its
-            numbers run higher than the bar&rsquo;s.
-          </p>
         </>
       )}
       {scoreboard.isError && scoreboard.data !== undefined ? (
@@ -554,9 +558,8 @@ function Classes({ projectId, project }: { projectId: string; project: ProjectSu
 /**
  * One class and its three tallies, each in a column that says what it counts.
  *
- * The class name is the daemon's identifier and so is set in mono (the Three Faces Rule), and the
- * numbers are the daemon's too, tabular so a column stays a column when a poll moves a digit. No
- * pill: that is the badge shape, and these are facts rather than states.
+ * The class name is the daemon's identifier, set in mono (the Three Faces Rule); numbers are
+ * tabular. No pill: these are facts rather than states.
  */
 function ClassRow({ row }: { row: ClassTally }) {
   return (

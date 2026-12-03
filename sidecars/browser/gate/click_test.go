@@ -117,7 +117,7 @@ func TestAMenuThatOpensOnHoverIsOpenByTheTimeItIsClicked(t *testing.T) {
 
 // TestABannerOverAButtonIsSaidRatherThanClickedThrough.
 //
-// The refusal the verb could not previously make. element.click() fires on the element whatever is
+// element.click() fires on the element whatever is
 // painted over it, so a button under a consent banner was clicked, reported done, and — because the
 // page's own handler is bound to the banner's click, not the button's — did nothing that mattered.
 // The agent read a page where nothing changed and pressed it again.

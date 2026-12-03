@@ -77,37 +77,38 @@
  */
 .council-row-link {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: baseline;
-  gap: var(--space-2) var(--space-3);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 14rem) 7.5rem 4.5rem;
+  align-items: center;
+  gap: var(--space-3);
   padding: 0;
   color: var(--text);
   text-decoration: none;
 }
 
+/* One line, cut with an ellipsis; the whole question is the link's `title`. */
 .council-row-question {
   min-width: 0;
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
   overflow: hidden;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
-  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-/* The second line spans every track: the round and phase while running, the
-   failure reason, or the confidence and agreement. Muted, never red — the
-   badge already carries the state's colour. */
+/* How it is going or how it ended, in its own column so it never makes a second line. Muted, never
+   red: the badge already carries the state's colour. */
 .council-row-outcome {
-  grid-column: 1 / -1;
   min-width: 0;
   font-size: var(--text-xs);
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Badges share one track so they line up down the column. */
+.council-row-state {
+  display: flex;
 }
 
 /* A council deliberating is what a returning reader wants first, so the list is ordered ahead of the setup. */
@@ -133,11 +134,40 @@
   font-size: var(--text-xs);
 }
 
+/* The facts strip: label over value, hairline under, laid across so the room stays above the fold. */
 .council-facts {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-6);
+  margin: 0 0 var(--space-4);
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border-row);
+}
+
+/* Label and value on one line, centred on each other, so a badge and plain text share a baseline. */
+.council-fact {
+  display: flex;
+  align-items: center;
   gap: var(--space-2);
+  min-width: 0;
+}
+
+.council-fact dt {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.council-fact dd {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  color: var(--text);
 }
 
 /* An agent's name is arbitrary text and can be longer than the fact beside it,
@@ -773,6 +803,12 @@
   border-radius: 50%;
 }
 
+/* The bench and the lectern are rectangles: the base radius already fits them. */
+.council-court-hit-judge,
+.council-court-hit-lectern {
+  border-radius: var(--radius-md);
+}
+
 .council-court-hit:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
@@ -1138,6 +1174,13 @@
   min-width: 0;
 }
 
+/* A title with its info icon one small gap after it, centred on the same line. */
+.council-dossier-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
 .council-dossier-title {
   margin: 0;
   font-family: var(--font-display);
@@ -1296,11 +1339,23 @@
   color: var(--text-faint);
 }
 
+/* Round controls grouped on the left of the pair, Convene apart on the right; every button the same size. */
 .council-process-controls {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  gap: var(--space-4);
+}
+
+.council-process-rounds {
+  display: flex;
+  align-items: center;
   gap: var(--space-2);
+}
+
+.council-process-controls .ui-button {
+  min-height: var(--hit-min);
+  white-space: nowrap;
 }
 
 /* ------------------------------------------------------------- responsive -- */

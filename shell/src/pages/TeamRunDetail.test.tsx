@@ -166,17 +166,21 @@ describe("TeamRunDetail - rounds and actions", () => {
 
     await renderTeamRunDetail("/team-runs/run-1");
 
+    // The activity is newest first: the later item of a round comes before the earlier one.
     const round1 = await screen.findByRole("list", { name: "Round 1" });
     const round1Items = within(round1).getAllByRole("listitem");
-    expect(round1Items.map((item) => item.textContent?.includes("first in round one"))).toEqual([true, false]);
+    expect(round1Items.map((item) => item.textContent?.includes("first in round one"))).toEqual([false, true]);
 
     const round2 = screen.getByRole("list", { name: "Round 2" });
     expect(within(round2).getByText("first in round two")).toBeDefined();
 
-    // Actions are drawn below the items.
-    const roundsHeading = screen.getByRole("heading", { level: 2, name: "Rounds" });
+    // ...and so is the round: round 2 is listed above round 1.
+    expect(round2.compareDocumentPosition(round1) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // The actions are in the right column, after the activity in reading order.
+    const activityHeading = screen.getByRole("heading", { level: 2, name: "Activity" });
     const actionsHeading = await screen.findByRole("heading", { level: 2, name: "Actions" });
-    expect(roundsHeading.compareDocumentPosition(actionsHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(activityHeading.compareDocumentPosition(actionsHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(within(screen.getByRole("list", { name: "Actions" })).getByText("send_email")).toBeDefined();
   });
 });
@@ -195,6 +199,7 @@ describe("TeamRunDetail - a run stopped at a ceiling", () => {
 
     await renderTeamRunDetail("/team-runs/run-1");
 
+    fireEvent.click(await screen.findByRole("button", { name: "About the outcome" }));
     expect(await screen.findByText("the team's ceiling of $5.00 is spent ($5.12)")).toBeDefined();
     expect(document.querySelector(".ui-badge-danger")).toBeNull();
     expect(screen.queryByText(/fail/i)).toBeNull();
@@ -254,21 +259,19 @@ describe("TeamRunDetail - cost", () => {
     // `money()` and not a raw `toFixed(4)`: `$1.2400` was this page's own convention for
     // a spend, and every other figure in the app is written by the one formatter — two
     // conventions for money is how a reader learns to distrust both.
-    const costFigures = await screen.findAllByText(
-      (_, element) => element?.className === "ui-stat-value" && /1\.25/.test(element.textContent ?? ""),
-    );
-    expect(costFigures).toHaveLength(1);
-    expect(costFigures[0].textContent).toBe("$1.25");
+    const label = await screen.findByText("Cost", { selector: "dt" });
+    const figure = label.parentElement?.querySelector("dd");
+    expect(figure?.textContent).toBe("$1.25");
   });
 
-  it("keeps stat cards non-clickable", async () => {
+  it("keeps the cost fact non-clickable", async () => {
     const run = teamRunView({ id: "run-2", parent_id: "run-1", root_id: "run-1", cost_usd: 1.25 });
     daemon.apiFetch.mockImplementation(teamRunFetch({ "run-2": run }));
 
     await renderTeamRunDetail("/team-runs/run-2");
 
-    const costCard = await screen.findByRole("article", { name: /^Cost/ });
-    expect(within(costCard).queryByRole("link")).toBeNull();
+    const costRow = (await screen.findByText("Cost", { selector: "dt" })).parentElement as HTMLElement;
+    expect(within(costRow).queryByRole("link")).toBeNull();
     expect(screen.getAllByRole("link", { name: "see the root" })).toHaveLength(1);
   });
 });
@@ -322,26 +325,101 @@ describe("TeamRunDetail - what the page is about", () => {
   /**
    * Cancel ends the work; Delete ends the record of it, and its folder with it. They
    * were the same red, the same size and one corner apart, which made the difference
-   * between them a matter of aim. They are now a page apart.
+   * between them a matter of aim. Delete is now a quiet control at the foot of the
+   * right column.
    */
-  it("cancel and delete do not sit side by side", async () => {
+  it("offers only Cancel, in the header, while the run is live", async () => {
     const run = teamRunView({ id: "run-1", state: "working" });
     daemon.apiFetch.mockImplementation(teamRunFetch({ "run-1": run }));
 
     await renderTeamRunDetail("/team-runs/run-1");
 
     const cancel = await screen.findByRole("button", { name: "Cancel" });
-    const remove = await screen.findByRole("button", { name: "Delete run" });
-
-    // The live control is in the header, where a page's own actions live.
     expect(cancel.closest("header.ui-page-header")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete run" })).toBeNull();
+  });
 
-    // The destructive one is not — it is in a region of its own, at the foot of the
-    // page, under a heading that says what it is for.
-    expect(remove.closest("header.ui-page-header")).toBeNull();
-    const ending = remove.closest("section");
-    expect(ending?.getAttribute("aria-label")).toBe("Ending this run");
-    expect(ending?.contains(cancel)).toBe(false);
+  it("offers only Delete, in the header, on an ended run", async () => {
+    const run = teamRunView({ id: "run-2", state: "done" });
+    daemon.apiFetch.mockImplementation(teamRunFetch({ "run-2": run }));
+
+    await renderTeamRunDetail("/team-runs/run-2");
+
+    const remove = await screen.findByRole("button", { name: "Delete run" });
+    expect(remove.closest("header.ui-page-header")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
+
+  it("deletes the run only after the confirmation, then returns to the teams", async () => {
+    const run = teamRunView({ id: "run-1", state: "done" });
+    daemon.apiFetch.mockImplementation(teamRunFetch({ "run-1": run }));
+
+    await renderTeamRunDetail("/team-runs/run-1");
+
+    // A click with no hold behind it only arms the control (the assistive-technology path).
+    fireEvent.click(await screen.findByRole("button", { name: "Delete run" }));
+    expect(daemon.apiFetch.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /delete it, and its folder/i }));
+
+    expect(await screen.findByText("Teams index")).toBeDefined();
+    expect(
+      daemon.apiFetch.mock.calls.some(([path, init]) => path === "/team-runs/run-1" && init?.method === "DELETE"),
+    ).toBe(true);
+  });
+});
+
+describe("TeamRunDetail - two columns", () => {
+  it("shows the running item as Now and the members with their states", async () => {
+    const run = teamRunView({
+      id: "run-1",
+      items: [
+        teamItem({ ordinal: 1, round: 1, agent_id: "ana", description: "pull the ledger", state: "done" }),
+        teamItem({ ordinal: 1, round: 2, agent_id: "bruno", description: "match them", state: "running" }),
+        teamItem({ ordinal: 2, round: 2, agent_id: "carla", description: "check them", state: "pending" }),
+      ],
+    });
+    daemon.apiFetch.mockImplementation(teamRunFetch({ "run-1": run }));
+
+    await renderTeamRunDetail("/team-runs/run-1");
+
+    const now = await screen.findByRole("region", { name: "Now" });
+    expect(within(now).getByText("bruno")).toBeDefined();
+    expect(within(now).getByText("match them")).toBeDefined();
+
+    const members = screen.getByRole("heading", { level: 2, name: "Members" }).closest("section") as HTMLElement;
+    expect(within(members).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      "anadone",
+      "brunorunning",
+      "carlanot started",
+    ]);
+  });
+
+  it("labels the newest item Latest when nothing is running", async () => {
+    const run = teamRunView({
+      id: "run-1",
+      state: "done",
+      items: [teamItem({ ordinal: 1, round: 1, agent_id: "ana", description: "all done", state: "done" })],
+    });
+    daemon.apiFetch.mockImplementation(teamRunFetch({ "run-1": run }));
+
+    await renderTeamRunDetail("/team-runs/run-1");
+
+    expect(await screen.findByRole("region", { name: "Latest" })).toBeDefined();
+    expect(screen.queryByRole("region", { name: "Now" })).toBeNull();
+  });
+
+  it("counts the actions waiting on a decision", async () => {
+    const run = teamRunView({ id: "run-1" });
+    const waiting = teamAction({ id: 1, proposal_id: 7 });
+    const free = teamAction({ id: 2, kind: "file_document", proposal_id: null });
+    daemon.apiFetch.mockImplementation(teamRunFetch({ "run-1": run }, { "run-1": [waiting, free] }));
+
+    await renderTeamRunDetail("/team-runs/run-1");
+
+    expect(await screen.findByText("1 waiting")).toBeDefined();
   });
 });
 
@@ -421,13 +499,26 @@ describe("TeamRunDetail - reading the run", () => {
     expect(phrase.getAttribute("title")).toBe("replanning");
   });
 
-  it("puts the outcome under the title, outside the origin line", async () => {
+  it("keeps the outcome behind an info mark beside the badge, not as a line of prose", async () => {
     const run = teamRunView({ id: "run-1", state: "stopped", why: "the team's ceiling of $5.00 is spent ($5.12)" });
     daemon.apiFetch.mockImplementation(teamRunFetch({ "run-1": run }));
 
     await renderTeamRunDetail("/team-runs/run-1");
 
-    const why = await screen.findByText("the team's ceiling of $5.00 is spent ($5.12)");
-    expect(why.className).toContain("teams-why");
+    const mark = await screen.findByRole("button", { name: "About the outcome" });
+    expect(screen.queryByText("the team's ceiling of $5.00 is spent ($5.12)")).toBeNull();
+    fireEvent.click(mark);
+    expect(await screen.findByText("the team's ceiling of $5.00 is spent ($5.12)")).toBeDefined();
+  });
+
+  it("shows a live run as a dot with the words in its title, not a line", async () => {
+    const run = teamRunView({ id: "run-1", state: "working" });
+    daemon.apiFetch.mockImplementation(teamRunFetch({ "run-1": run }));
+
+    await renderTeamRunDetail("/team-runs/run-1");
+
+    const live = await screen.findByRole("status", { name: "Live" });
+    expect(live.getAttribute("title")).toMatch(/^Live · updated /);
+    expect(screen.queryByText(/updated/)).toBeNull();
   });
 });

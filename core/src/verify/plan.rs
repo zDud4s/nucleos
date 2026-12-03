@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::test_select::{Reason, select};
 use crate::tests_map::MapState;
 use crate::verify::runs::{
-    STATUS_ERRORED, STATUS_FAILED, STATUS_PASSED, STATUS_QUEUED, STATUS_RUNNING,
-    STATUS_SKIPPED_CACHED, State,
+    STATUS_ERRORED, STATUS_FAILED, STATUS_INFRA, STATUS_PASSED, STATUS_QUEUED, STATUS_RUNNING,
+    STATUS_SKIPPED_CACHED, STATUS_SUPERSEDED, State,
 };
 use crate::verify::store::{PlannedUnit, RequestRow};
 
@@ -126,7 +126,8 @@ fn why(reason: &Reason) -> String {
 ///
 /// `full_allowed` is false while the project gates after landing, where a full run is the gate's
 /// job and not a session's. `filters` lets a group's `filters` narrow its `select`; it is for a
-/// session's own iteration runs, never for a gate or evidence run, which measure the whole group.
+/// session's own iteration runs and a tree leaf's gate over its own diff (`submit_narrowed`),
+/// never for the final gate, the land or an evidence run, which measure the whole group.
 #[allow(clippy::too_many_arguments)]
 pub fn plan(
     map: &MapState,
@@ -293,7 +294,7 @@ pub fn plan_groups(map: &MapState, kind: Kind, names: &[String]) -> Result<Plan,
     })
 }
 
-/// A fix's re-gate, first step (spec A7): each `(group, test ids)` that failed before runs its
+/// A fix's re-gate, first step: each `(group, test ids)` that failed before runs its
 /// `select` narrowed to exactly those tests. A group the map lacks, or one that cannot be narrowed
 /// to ids (`test_select::recheck_argv`), contributes no unit: the full scope gate that follows a
 /// green recheck measures it anyway. No unit at all is an empty plan, which reads `nothing_ran`.
@@ -348,7 +349,7 @@ pub struct UnitReport {
     pub group: Option<String>,
     pub argv: Vec<String>,
     pub why: String,
-    /// queued|running|passed|failed|errored|skipped_cached|skipped|unknown
+    /// queued|running|passed|failed|errored|skipped_cached|skipped|superseded|unknown
     pub status: String,
     pub duration_ms: Option<i64>,
     pub exit_code: Option<i64>,
@@ -383,7 +384,7 @@ pub struct UnitReport {
 pub struct Ticket {
     pub ticket: i64,
     pub done: bool,
-    /// Some exactly when `done`: "passed" | "failed" | "errored" | "nothing_ran".
+    /// Some exactly when `done`: "passed" | "failed" | "errored" | "superseded" | "nothing_ran".
     pub verdict: Option<String>,
     pub project_id: String,
     pub worktree: String,
@@ -431,8 +432,14 @@ fn report(unit: &PlannedUnit, live: &HashMap<i64, State>) -> UnitReport {
         report.exit_code = state.exit_code;
         report.duration_ms = state.duration_ms;
         // Only a run that went wrong has a tail worth reading; a green one is noise.
-        if state.status == STATUS_FAILED || state.status == STATUS_ERRORED {
+        if state.status == STATUS_FAILED
+            || state.status == STATUS_ERRORED
+            || state.status == STATUS_INFRA
+        {
             report.output_tail = state.output_tail.clone();
+        }
+        if state.status == STATUS_SUPERSEDED {
+            report.skipped_reason = state.output_tail.clone();
         }
         if state.status == STATUS_FAILED
             && let Some(failures) = &state.failed_tests
@@ -470,8 +477,13 @@ pub fn assemble(request: &RequestRow, live: &HashMap<i64, State>) -> Ticket {
         let any = |status: &str| units.iter().any(|unit| unit.status == status);
         if any(STATUS_FAILED) {
             "failed"
-        } else if any(STATUS_ERRORED) || any("unknown") {
+        } else if any(STATUS_ERRORED) || any(STATUS_INFRA) || any("unknown") {
+            // An infra unit leaves the ticket `errored` (unmeasured, never a red); the unit's own
+            // status and tail say it was the broker (`scope_gate::scope_outcome`).
             "errored"
+        } else if any(STATUS_SUPERSEDED) {
+            // A unit that never ran leaves the ticket unmeasured: never a pass, never a red.
+            "superseded"
         } else if any(STATUS_PASSED) || any(STATUS_SKIPPED_CACHED) {
             "passed"
         } else {
@@ -505,7 +517,7 @@ pub fn assemble(request: &RequestRow, live: &HashMap<i64, State>) -> Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verify::runs::{STATUS_ERRORED, STATUS_FAILED};
+    use crate::verify::runs::{STATUS_ERRORED, STATUS_FAILED, STATUS_SUPERSEDED};
 
     const MAP: &str = "version: 1
 tests:
@@ -724,6 +736,79 @@ tests:
         assert_eq!(plan.units[0].skipped, None);
     }
 
+    const LEAF_MAP: &str = "version: 1
+tests:
+  groups:
+    core:
+      paths: [core/]
+      command: cargo nextest run
+      select: cargo nextest run -E {filter}
+      filters:
+        - paths: [core/src/a.rs]
+          expr: 'test(/^a::/)'
+    py:
+      paths: ['**/*.py']
+      command: pytest
+  full_sweep: [scripts/gates.sh]
+";
+
+    fn leaf_plan(changed: &[&str], filters: bool) -> Plan {
+        let map = MapState::Valid(crate::tests_map::parse(LEAF_MAP).unwrap());
+        plan(
+            &map,
+            Kind::Test,
+            ScopeArg::Scope,
+            &paths(changed),
+            &fillable(changed),
+            None,
+            true,
+            filters,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_leaf_diff_in_one_filtered_module_runs_that_module_alone() {
+        let narrow = leaf_plan(&["core/src/a.rs"], true);
+        assert_eq!(narrow.units.len(), 1, "{:?}", narrow.units);
+        assert_eq!(
+            narrow.units[0].argv,
+            ["cargo", "nextest", "run", "-E", "test(/^a::/)"]
+        );
+        // The final gate (no filters) of the same diff runs the group whole.
+        let whole = leaf_plan(&["core/src/a.rs"], false);
+        assert_eq!(whole.units[0].argv, ["cargo", "nextest", "run"]);
+    }
+
+    #[test]
+    fn a_full_sweep_or_unclaimed_path_in_the_leaf_diff_widens_it_to_every_group() {
+        for path in ["scripts/gates.sh", "docs/unclaimed.md"] {
+            let wide = leaf_plan(&["core/src/a.rs", path], true);
+            let mut groups: Vec<_> = wide
+                .units
+                .iter()
+                .map(|unit| unit.group.clone().unwrap())
+                .collect();
+            groups.sort();
+            assert_eq!(groups, ["core", "py"], "{path}");
+            let core = wide
+                .units
+                .iter()
+                .find(|unit| unit.group.as_deref() == Some("core"))
+                .unwrap();
+            assert_eq!(core.argv, ["cargo", "nextest", "run"], "{path}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_unit_and_a_whole_unit_of_one_group_never_share_a_replay_key() {
+        // The cache and the prior-run lookup key on the argv as well as the fingerprint, which the
+        // narrowed and the whole run of the same group and tree share.
+        let narrow = leaf_plan(&["core/src/a.rs"], true);
+        let whole = leaf_plan(&["core/src/a.rs"], false);
+        assert_ne!(narrow.units[0].argv, whole.units[0].argv);
+    }
+
     #[test]
     fn check_kind_uses_the_groups_check_command() {
         let plan = plan_with(
@@ -799,6 +884,41 @@ tests:
         assert_eq!(plan.units.len(), 2);
         assert!(plan.units.iter().all(|unit| unit.why == "unclaimed paths"));
         assert!(plan.note.unwrap().starts_with("every group runs"));
+    }
+
+    #[test]
+    fn a_core_only_change_plans_only_the_core_group() {
+        let map = MapState::Valid(
+            crate::tests_map::parse(
+                "version: 1
+tests:
+  groups:
+    core:
+      paths: [core/]
+      command: cargo test -p nucleos-core
+    shell:
+      paths: [scripts/]
+      command: bash scripts/test.sh
+    sidecars:
+      paths: [sidecars/]
+      command: npm test
+",
+            )
+            .unwrap(),
+        );
+        let plan = plan_with(
+            &map,
+            Kind::Test,
+            ScopeArg::Own,
+            &["core/src/a.rs"],
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.units.len(), 1);
+        assert_eq!(plan.units[0].group.as_deref(), Some("core"));
+        assert!(plan.unclaimed.is_empty());
+        assert!(plan.note.is_none());
     }
 
     #[test]
@@ -937,6 +1057,23 @@ tests:
     }
 
     #[test]
+    fn a_superseded_unit_makes_the_ticket_done_and_superseded_unless_a_unit_failed() {
+        let request = request(vec![unit("core", Some(1)), unit("py", Some(2))]);
+        let ticket = assemble(
+            &request,
+            &live(vec![state(1, STATUS_PASSED), state(2, STATUS_SUPERSEDED)]),
+        );
+        assert!(ticket.done);
+        assert_eq!(ticket.verdict.as_deref(), Some("superseded"));
+        assert_eq!(ticket.units[1].skipped_reason.as_deref(), Some("tail"));
+        let ticket = assemble(
+            &request,
+            &live(vec![state(1, STATUS_FAILED), state(2, STATUS_SUPERSEDED)]),
+        );
+        assert_eq!(ticket.verdict.as_deref(), Some("failed"));
+    }
+
+    #[test]
     fn every_unit_passed_is_done_and_passed() {
         let request = request(vec![unit("core", Some(1)), unit("py", Some(2))]);
         let ticket = assemble(
@@ -958,6 +1095,24 @@ tests:
         assert_eq!(ticket.units[1].exit_code, Some(1));
         assert_eq!(ticket.units[1].output_tail.as_deref(), Some("tail"));
         assert_eq!(ticket.units[1].duration_ms, Some(5));
+    }
+
+    #[test]
+    fn an_infra_unit_errors_the_verdict_keeps_its_tail_and_never_reads_as_failed() {
+        let request = request(vec![unit("core", Some(1)), unit("py", Some(2))]);
+        let ticket = assemble(
+            &request,
+            &live(vec![state(1, STATUS_PASSED), state(2, STATUS_INFRA)]),
+        );
+        assert_eq!(ticket.verdict.as_deref(), Some("errored"));
+        assert_eq!(ticket.units[1].status, STATUS_INFRA);
+        assert_eq!(ticket.units[1].output_tail.as_deref(), Some("tail"));
+        // A real red beside an infra unit is still a red.
+        let mixed = assemble(
+            &request,
+            &live(vec![state(1, STATUS_FAILED), state(2, STATUS_INFRA)]),
+        );
+        assert_eq!(mixed.verdict.as_deref(), Some("failed"));
     }
 
     #[test]

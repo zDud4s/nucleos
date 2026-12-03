@@ -1,11 +1,6 @@
 //! Whether a local Ollama model can hold the triage prompt: the context probe and its errors.
 
 /// Why an Ollama model cannot safely accept the local triage prompt.
-///
-/// The distinctions are operational rather than cosmetic: a smaller context needs a different
-/// model, an absent model needs installation, and an unreadable response means the probe itself is
-/// untrustworthy. Collapsing them would leave startup unable to tell an unsafe configuration from
-/// broken infrastructure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelError {
     /// The model exists but Ollama reports a context below the prompt capacity contract.
@@ -30,9 +25,8 @@ pub enum ModelError {
 
 /// Whether startup may expose the configured local runner to triage runs.
 ///
-/// `Disabled` means local triage does not run; it does **not** authorize substituting the remote
-/// CLI. Local inference exists so message bodies never leave the machine, and a silent remote
-/// fallback would violate that promise precisely when the failed probe is least visible.
+/// `Disabled` does not authorize substituting the remote CLI: local inference exists so message
+/// bodies never leave the machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalTriageDecision {
     Enabled,

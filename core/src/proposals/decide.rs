@@ -99,6 +99,8 @@ pub struct ApproveInput {
     pub seat: Option<String>,
     /// Only a `refinement` approval reads it: `agent:<id>`, `team:<id>` or `project:<id>`.
     pub scope: Option<String>,
+    /// Only a recruitment reads it: an existing area slug that overrides the proposed one.
+    pub area: Option<String>,
 }
 
 /// Approves proposal `id`.
@@ -119,7 +121,7 @@ pub async fn approve(state: &AppState, id: i64, input: ApproveInput) -> Result<V
         "calendar-event" => approve_calendar_event(state, id).await,
         "github-action" => approve_github_action(state, id).await,
         "fleet-exclusion" => approve_fleet_exclusion(state, id).await,
-        "agent-recruit" => approve_agent_recruit(state, id, input.hire).await,
+        "agent-recruit" => approve_agent_recruit(state, id, input.hire, input.area).await,
         "team-action" => approve_team_action(state, id).await,
         "browser-wheel" => approve_browser_wheel(state.clone(), id, input.seat).await,
         _ => approve_action_approval(state, id, &proposal).await,
@@ -248,11 +250,11 @@ async fn reject_action_approval(state: &AppState, id: i64) -> Result<(), DecideE
     }
 }
 
-/// The wheel was not given (spec §4.4), and the session goes with the refusal.
+/// The wheel was not given, and the session goes with the refusal.
 ///
-/// Spec §4.4's diagram draws an arrow back to `agente_conduz`, and this is deliberately narrower —
+/// The design diagram draws an arrow back to `agente_conduz`, and this is deliberately narrower —
 /// `browser_wheel`'s module comment carries the reasoning. In short: the wall that caused the request
-/// is still there, §4.5 already says the run continues without that page, and giving the wheel back
+/// is still there, the run continues without that page, and giving the wheel back
 /// would need a second place where the two processes can disagree about who is driving.
 async fn reject_browser_wheel(state: AppState, id: i64) -> Result<(), DecideError> {
     let session_id = super::get(&state.pool, id)
@@ -380,7 +382,7 @@ async fn reject_github_action(state: &AppState, id: i64) -> Result<(), DecideErr
     }
 }
 
-/// A person took the wheel (spec §4.4, rules 1 and 3).
+/// A person took the wheel.
 ///
 /// The `transition` below is the load-bearing line, and its position is the argument: it is a
 /// compare-and-set on `status = 'pending'`, so exactly one of two concurrent approvals wins — and the
@@ -463,7 +465,7 @@ async fn approve_browser_wheel(
             StatusCode::NOT_FOUND,
             "the session this wheel was asked for is gone".to_owned(),
         )),
-        // The window did not open (spec §4.4a). The session is recorded as a failed delivery and the
+        // The window did not open. The session is recorded as a failed delivery and the
         // proposal carries the reason; it does NOT go back to the agent.
         Err(error) => Err(DecideError::BadGateway(error.to_string())),
     }
@@ -658,16 +660,18 @@ async fn approve_agent_recruit(
     state: &AppState,
     id: i64,
     edited: Option<crate::agent::AgentRequest>,
+    area: Option<String>,
 ) -> Result<Value, DecideError> {
     // The only kind that grows the house rather than releasing something: approving writes an
     // `agents` row and a `team_members` row in one transaction with the decision. Uncancellable so
     // a dropped request cannot leave an agent hired into a team nobody agreed to.
     use crate::team::HireError;
     let state = state.clone();
-    let hired =
-        uncancellable(async move { crate::team::approve_recruit(&state.pool, id, edited).await })
-            .await
-            .map_err(|_| DecideError::Internal("the approval task did not finish".to_owned()))?;
+    let hired = uncancellable(async move {
+        crate::team::approve_recruit_in_area(&state.pool, id, edited, area.as_deref()).await
+    })
+    .await
+    .map_err(|_| DecideError::Internal("the approval task did not finish".to_owned()))?;
     match hired {
         Ok(agent_id) => Ok(json!({ "agent_id": agent_id })),
         Err(HireError::NotFound) => Err(DecideError::NotFound),

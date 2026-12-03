@@ -1,4 +1,5 @@
 import { useId, useState, type ReactNode } from "react";
+import { LearnMore } from "./LearnMore";
 
 export interface DisclosureProps {
   /** The toggle's text, which is also its accessible name. */
@@ -9,6 +10,8 @@ export interface DisclosureProps {
   /** Controlled: the caller owns the state and hears changes through `onOpenChange`. */
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  /** A docs page; adds a "Learn more" link at the end of the region. */
+  docs?: string;
 }
 
 /**
@@ -24,6 +27,7 @@ export function Disclosure({
   defaultOpen = false,
   open,
   onOpenChange,
+  docs,
 }: DisclosureProps) {
   const [inner, setInner] = useState(defaultOpen);
   const regionId = useId();
@@ -48,6 +52,7 @@ export function Disclosure({
       </button>
       <div id={regionId} className="ui-disclosure-region" hidden={!isOpen}>
         {children}
+        {docs === undefined ? null : <LearnMore page={docs} />}
       </div>
     </div>
   );

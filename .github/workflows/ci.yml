@@ -1,7 +1,7 @@
 # CI reruns the `scripts/gates.sh` targets on Windows, Linux and macOS for each push and pull request.
 #
 # All three, because the núcleo, the sidecars and the shell are built for all three
-# (.ai/specs/2026-09-11-portabilidade-macos-e-linux-design.md). Windows is still where the owner
+# (<state_dir>/specs/2026-09-11-portabilidade-macos-e-linux-design.md). Windows is still where the owner
 # works, so its leg keeps the GNU host the owner's machine uses; see rust-toolchain.toml.
 #
 # Each job calls `scripts/gates.sh <target>` rather than repeating its commands: one definition of
@@ -139,9 +139,12 @@ jobs:
           toolchain="$(sed -n 's/^channel *= *"\(.*\)"[[:space:]]*$/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$toolchain" --profile minimal
 
+      # govulncheck refuses to load packages whose Go is newer than the one it was built with, and
+      # the sidecars pin `toolchain go1.27.4`: built with 1.26.x it fails on the 1.27 standard
+      # library ("file requires newer Go version go1.27"). Build it with the pinned toolchain's line.
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.x'
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -197,12 +200,19 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: shell/package-lock.json
+          cache-dependency-path: |
+            shell/package-lock.json
+            site/package-lock.json
 
       # `gates.sh shell` refuses to run without node_modules rather than installing them, because
       # locally that state means "you have not set this up", not "install it for me".
       - name: Install shell dependencies
         working-directory: shell
+        run: npm ci
+
+      # `gates.sh shell` also builds and tests the docs site and refuses without its node_modules.
+      - name: Install site dependencies
+        working-directory: site
         run: npm ci
 
       # `tauri::generate_context!()` embeds shell/dist at COMPILE time, and dist is gitignored — no

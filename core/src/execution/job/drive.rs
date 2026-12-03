@@ -2,71 +2,34 @@
 
 use super::*;
 
-/// How long a job nobody asked for may live, counting every minute it spent parked.
-///
-/// Decision 14. Counting `waiting` is the whole point: without it, parking would be a way around
-/// the ceiling, and a starved job would hold a worktree and the project's slot indefinitely. A
-/// nightly job that starts at 03:00 is retired by 07:00, which is why the attention brake rarely
-/// has to be the thing that stops it.
-///
-/// That sentence is the tell, and it is why this is no longer the only ceiling: every word of the
-/// reasoning above is about a **scheduled** job. See `COMMISSIONED_JOB_LIFETIME`.
+/// How long a job nobody asked for may live, counting every minute it spent parked, so parking
+/// cannot dodge the ceiling and hold a worktree and the project's slot for ever.
 pub const MAX_JOB_LIFETIME: chrono::Duration = chrono::Duration::hours(4);
 
-/// How long a job the owner asked for and funded may live.
-///
-/// **Four hours was a pacing decision about proactive autonomy, and it was retiring commissioned
-/// work.** The same argument as the house budget one stage earlier: a limit written to stop the
-/// daemon drifting on its own was governing a task a person had explicitly asked for. Measured
-/// 2026-08-30 on job 23, which lost roughly eighty minutes of its four hours parked on the very
-/// budget brake that turned out not to apply to it — parked time counts, so a brake that should
-/// never have fired also ate the ceiling.
-///
-/// And the plainest reason of all: **a night is eight hours, not four.** A ceiling shorter than the
-/// span somebody asks for makes the request impossible to satisfy however well everything else runs.
-///
-/// Twelve, not infinity, and that is deliberate. The real bound on a commissioned job is its
-/// allowance — it stops when the money the owner named runs out, which is a truer limit for work
-/// somebody is paying for than a wall clock is. This stays as the backstop for the case money
-/// cannot catch: a job that idles without spending would otherwise hold a worktree and the
-/// project's slot forever. `commissioned_with_an_allowance` is what picks between the two, so a
-/// job with no allowance keeps the four hours and is never left with no bound at all.
+/// How long a job the owner asked for and funded may live. Its real bound is its allowance; this is
+/// the backstop for a job that idles without spending. A job with no allowance keeps the four hours.
 pub const COMMISSIONED_JOB_LIFETIME: chrono::Duration = chrono::Duration::hours(12);
 
 /// How long a live job may have no worktree on record before a pass calls it broken.
 ///
-/// `start` writes the row live, claims the slot, runs `git worktree add` and records the tree, in
-/// that order; until the last step lands the job has nothing to run in, and that is not a fault.
-/// Generous on purpose: a `git worktree add` on a large repository on a busy disk takes minutes,
-/// and failing early costs a job somebody asked for while waiting costs a few idle ticks. Past
-/// it, the start that should have recorded the tree is gone — a request future dropped mid-start,
-/// say — and the job is failed as before, which is what gives its slot back.
+/// `start` writes the row live before `git worktree add` finishes, and that can take minutes on a large
+/// repository; past the grace the start is gone and the job is failed, which frees its slot.
 pub(super) const PROVISIONING_GRACE: chrono::Duration = chrono::Duration::minutes(10);
 
-/// PURE: whether a job with no worktree on record may still be inside `start`.
-///
-/// An unreadable `created_at` answers `false`, the behaviour from before the grace existed: a job
-/// that cannot say how old it is gets no open-ended pass to hold its slot.
+/// PURE: whether a job with no worktree on record may still be inside `start`. An unreadable
+/// `created_at` answers `false`.
 pub(super) fn still_provisioning(created_at: &str, now: DateTime<Utc>) -> bool {
     DateTime::parse_from_rfc3339(created_at)
         .map(|created| now.signed_duration_since(created.with_timezone(&Utc)) <= PROVISIONING_GRACE)
         .unwrap_or(false)
 }
 
-/// How many moves one pass will make for a single job.
-///
-/// A pass stops as soon as it starts a node, so the only steps that chain are the ones that cost no
-/// run: a gate, and the finish that may follow it. The bound is a backstop against a state machine
-/// that decides it can move forever without ever spawning anything.
+/// How many moves one pass will make for a single job. A pass stops once it starts a node, so only
+/// run-free steps chain (a gate and the finish after it); the bound is a backstop against a loop.
 pub(super) const MAX_STEPS_PER_PASS: usize = 4;
 
-/// What a node that cannot get a worktree slot means for the job.
-///
-/// The same refusal is two different facts depending on what else the job has going. With nothing
-/// started, no room means the job cannot move and `waiting` is the honest status. With an item
-/// already running, it means the batch is bigger than the project's ceiling and came out smaller —
-/// which is what `next_step` deliberately left the driver to discover, since a slot count read
-/// inside a pure function is a number somebody else can take before the claim.
+/// What a node that cannot get a worktree slot means for the job: with nothing started the job cannot
+/// move and parks; with an item already running the batch simply comes out smaller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoRoom {
     Park,
@@ -82,19 +45,12 @@ pub(super) enum Pass {
     Stopped,
 }
 
-/// What the reason column says while a job is waiting on a council.
-///
-/// One word, like `budget` and `slot` beside it, because `park` compares it against the reason the
-/// pass started with to decide whether the feed hears about this again. A detail sentence that
-/// changed between ticks would flood the feed with one line every thirty seconds for the whole
-/// deliberation; the id it names does not change, so it does not.
+/// What the reason column says while a job is waiting on a council. One word, because `park` compares
+/// it with the reason the pass started with to decide whether the feed hears of it again.
 pub(super) const WAIT_COUNCIL: &str = "council";
 
-/// What the reason column says while a job's next checkout is refused for want of disk.
-///
-/// Apart from `slot` because the two ask different hands: a held slot clears when another run
-/// ends, and a full disk clears only when somebody deletes something. Like the rest, it is a note
-/// and not a latch — the next pass resumes the job and asks the disk again.
+/// What the reason column says while a job's next checkout is refused for want of disk. Unlike a held
+/// slot it clears only when somebody frees space; the next pass asks the disk again.
 pub(super) const WAIT_DISK: &str = "disk";
 
 /// What the council has to say before a job's review node starts.
@@ -107,14 +63,6 @@ pub(super) enum BeforeReview {
 }
 
 /// The question the council is asked on a job's behalf.
-///
-/// **Written for seats that cannot see the repository, and that is not a limitation being worked
-/// around — it is the honest shape of the thing.** A council seat is spawned with `cwd: None`, so
-/// it has no tree, no diff and no `plan.json`; asking it to review the change would get an answer
-/// invented out of the question's own words. What it CAN do from the task alone is say where a task
-/// of this shape usually goes wrong, and that is a genuinely useful thing to hand somebody who is
-/// about to read a diff — it is the difference between a reviewer scanning and a reviewer looking
-/// somewhere.
 pub(super) fn council_review_question(task: &str) -> String {
     format!(
         "An autonomous coding job was asked to do the task below and has finished it. A reviewer is \
@@ -130,23 +78,9 @@ pub(super) fn council_review_question(task: &str) -> String {
 
 /// Puts the council in front of a job's review node, when the owner asked for one.
 ///
-/// **The council ADVISES the reviewer; it does not replace it.** The `review` node still runs and
-/// still writes the opinion the proposal carries — §5.5 gives ship/no-ship to the deterministic
-/// gate and nothing here moves it. All that changes is that a synthesis may be sitting in the
-/// artifacts directory when the node starts, which is a directory `review_prompt` already sends it
-/// to. `ReviewState` gains no variant and `next_step` stays pure, which is the whole reason this
-/// lives here in the driver rather than in the state machine.
-///
-/// **Every failure walks the job on rather than holding it.** A council that could not start, one
-/// that ended `error` or `cancelled`, one whose row has been pruned, one whose chairman left no
-/// transcript, a file that would not write — each of them answers `Go { council_file: false }`, and
-/// the job reviews exactly as a job with no council configured does. The asymmetry is deliberate:
-/// the cost of proceeding unadvised is a slightly worse review, and the cost of waiting is a job
-/// that holds a worktree and its project's concurrency slot until the lifetime ceiling retires it.
-///
-/// The one thing that DOES hold the job is a council still deliberating, which is bounded by the
-/// council's own `timeout_seconds` and settled at daemon startup by `council::reconcile` — so a
-/// parked job always eventually sees a terminal status, even across a crash.
+/// The council ADVISES the reviewer, it does not replace it: a synthesis may sit in the artifacts
+/// directory when the node starts. Every failure walks the job on unadvised (`Go { council_file:
+/// false }`) rather than holding it; only a council still deliberating parks the job.
 pub(super) async fn council_before_review(
     state: &AppState,
     job: &JobRow,
@@ -174,12 +108,6 @@ pub(super) async fn council_before_review(
     let Some(council_id) = existing else {
         // Asked of the runtime and not of the row: no roster at all and a roster that did not ask
         // for this answer the same way, which is the shipped state and must stay a silent no-op.
-        //
-        // **Read only on this branch, never above the column.** The flag decides whether to CONVENE
-        // a council, not whether to finish reading one. An owner who switches the consumer off — or
-        // restarts a daemon onto an edited roster — while a job is parked on a deliberation already
-        // paid for should get the synthesis it bought, not a job left waiting on a council nothing
-        // will ever look at again.
         if !state.council.advises_job_review() {
             return unadvised;
         }
@@ -246,8 +174,12 @@ pub(super) async fn council_before_review(
         return unadvised;
     };
 
-    let path = std::path::Path::new(artifacts).join(COUNCIL_FILE);
-    if let Err(error) = tokio::fs::write(&path, synthesis.as_bytes()).await {
+    // Through the symlink-safe read, granted the worktree (the artifacts directory's parent): a link
+    // planted at `.nucleos` or at `council.md` lands nowhere outside the tree.
+    let directory = std::path::Path::new(artifacts);
+    let path = directory.join(COUNCIL_FILE);
+    let grant = directory.parent().unwrap_or(directory);
+    if let Err(error) = crate::sandbox::artifacts::write_in(&path, grant, synthesis.as_bytes()) {
         tracing::warn!(
             job_id = job.id,
             council_id,
@@ -259,7 +191,7 @@ pub(super) async fn council_before_review(
     BeforeReview::Go { council_file: true }
 }
 
-/// C6: the workflow walker answers beside the legacy decision on every pass, and a disagreement is
+/// The workflow walker answers beside the legacy decision on every pass, and a disagreement is
 /// said, never acted on. Only the legacy road (`WALKER_DRIVES == false`) runs it: once the walker
 /// is the authority there is nothing left to compare it with.
 const WALKER_SHADOW: bool = true;
@@ -298,10 +230,8 @@ pub(super) async fn shadow_differential(state: &AppState, job: &JobRow, round: i
     .await;
 }
 
-/// C7: the workflow walker is the authority. `engine::decide` answers what a job does next, for
-/// every job (a NULL snapshot is the embedded autopilot). Flipping this to `false` restores the
-/// legacy `next_step` driver, which stays intact beside it as the C6 oracle for one release; the
-/// shadow differential then runs again.
+/// Whether the workflow walker is the authority: `engine::decide` answers what a job does next, for
+/// every job (a NULL snapshot is the embedded autopilot). `false` selects the legacy `next_step` driver.
 const WALKER_DRIVES: bool = true;
 
 /// Performs one move for a job.
@@ -339,16 +269,15 @@ pub(super) async fn advance_with(
     if let Next::Finish(outcome) = &next {
         return finish_the_job(pool, job, *outcome, view.items.len()).await;
     }
-    // The gate is a subprocess, not a run: it starts no CLI, consumes no quota and answers to no
-    // brake. Refusing to measure an item because the owner sat down would leave the tree holding
-    // edits nothing has verified, which is the state decision 10 exists to avoid.
+    // The gate is a subprocess, not a run, so it passes the brakes: refusing to measure an item would
+    // leave the tree holding unverified edits.
     if let Next::RunGate { ordinal } = &next {
         return gate_item(state, job, *ordinal, view.items.len()).await;
     }
     // A merge is a subprocess too, and it goes past the brakes for the same reason plus one of its
     // own: the item's work is already done and paid for, sitting on a branch. Refusing to bring it
-    // in because the owner sat down would leave it there, diverging from the job's branch for as
-    // long as the brake holds — and the divergence is what the retry has to absorb.
+    // in because the owner sat down would leave it there, diverging from the job's branch for as long
+    // as the brake holds.
     if let Next::MergeItem { ordinal } = &next {
         return merge_item(state, job, *ordinal).await;
     }
@@ -393,8 +322,7 @@ pub(super) async fn advance_with(
         Next::SpawnReplan => {
             spawn_autopilot_node(state, job, &view, "replan", worktree, false).await
         }
-        // All five are answered above, before the brakes and before the worktree is resolved.
-        // Reaching one here means the dispatch above stopped covering something it used to.
+        // All five are answered above, before the brakes; reaching one here is a dispatch bug.
         Next::Wait
         | Next::Finish(_)
         | Next::RunGate { .. }
@@ -762,8 +690,7 @@ async fn hold_for_brakes(
                 // "Unfinished" is asked of `claimable_as` rather than spelled out as a list of
                 // states, because that function is already the one place saying which states are
                 // work the queue still owes a run — including `GateRetriable`, an item whose gate
-                // went red with a retry left. Listing the states here would be the same rule in a
-                // second dialect, agreeing only until one of them was edited.
+                // went red with a retry left.
                 &format!(
                     "job {} stopped with {} item(s) unfinished: {detail}",
                     job.id,
@@ -780,11 +707,6 @@ async fn hold_for_brakes(
 }
 
 /// The job's worktree, or the pass that ends this one without it.
-///
-/// Three answers, and only one of them is a broken job. `start` inserts the row live BEFORE it
-/// runs `git worktree add` (the tree is keyed on the job's id, so it cannot come first), and a
-/// tick landing in that window used to fail a job that was still being born. A read that errored
-/// is a database hiccup rather than a fact about the job: this pass is skipped, never the job.
 async fn resolve_worktree(
     state: &AppState,
     job: &JobRow,
@@ -866,8 +788,7 @@ async fn spawn_items(
         // Re-read between items for the reason `drive` re-reads between passes: the item
         // before this one may have parked the job for want of a slot, or ended it because
         // its run could not be created at all, and the next item must not be started on top
-        // of either. `is_paused` as well as the live list, because `waiting` IS live — a
-        // parked job is one that will come back, not one that is over.
+        // of either. `is_paused` as well as the live list, because `waiting` IS live.
         if position > 0 {
             let Ok(current) = load_job(pool, job.id).await else {
                 break;
@@ -897,18 +818,9 @@ async fn spawn_items(
     step
 }
 
-/// The items a replan needs told about: the ones that broke, worst-known-first by ordinal.
-///
-/// `gate_failed` and `failed` and nothing else. `skipped` is deliberately absent — a skipped item is
-/// a proposal waiting for a person, not work that went wrong, and listing it here would ask the
-/// replan to route around a decision that is not its to make. `gate_errored` is absent because it
-/// ends the job outright, so no replan ever runs to read it.
-///
-/// `reverted` is never seen here, because `next_step` settles it into `gate_failed` before any
-/// round can close.
-///
-/// A read that fails costs the replan its context and nothing else, so it answers with an empty
-/// list rather than refusing: the round it is about to open is worth more than the paragraph.
+/// The items a replan needs told about: the ones that broke (`gate_failed` and `failed`), by ordinal.
+/// `skipped` is a proposal for a person and `gate_errored` ends the job, so neither is listed. A read
+/// that fails answers an empty list: the round about to open is worth more than the context.
 pub(super) async fn unfinished_items(pool: &SqlitePool, job_id: i64) -> Vec<Unfinished> {
     sqlx::query_as::<_, (i64, String, Option<String>)>(
         "SELECT ordinal, description, gate_output FROM job_nodes
@@ -929,9 +841,6 @@ pub(super) async fn unfinished_items(pool: &SqlitePool, job_id: i64) -> Vec<Unfi
 }
 
 /// Starts one item's node: the whole of what the batch loop does for one ordinal.
-///
-/// Lifted out of the dispatch rather than left inline, because a batch runs it more than once in a
-/// pass and the alternative was a sixty-line loop body inside a `match` arm.
 pub(super) async fn start_item(
     state: &AppState,
     job: &JobRow,
@@ -944,9 +853,7 @@ pub(super) async fn start_item(
     let pool = &state.pool;
     // What the claim below has to find. Taken from the verdict this pass already reached —
     // `next_step` named this ordinal precisely because `item_state_from` called it `Pending`
-    // or `GateRetriable` — rather than asked of the database a second time. The alternative
-    // is a `WHERE` clause that re-derives which red gates are retriable, which is the same
-    // rule in a second dialect and drifts the first time either side is edited.
+    // or `GateRetriable` — rather than asked of the database a second time, so the retriable rule lives in one place.
     let Some(held) = view
         .items
         .get(ordinal)
@@ -1030,11 +937,7 @@ pub(super) async fn drive(state: &AppState, job: JobRow, now: DateTime<Utc>) {
         }
     }
 
-    // Decision 14, checked before anything is started and while parked, since parked time counts.
-    //
-    // Which ceiling is a question about who asked, exactly as the house budget below is — see
-    // `COMMISSIONED_JOB_LIFETIME`. The message says the number it actually applied rather than a
-    // constant, so a reader is never told four hours by a job that got twelve.
+    // Checked before anything is started and while parked, since parked time counts.
     let ceiling = lifetime_ceiling(&job);
     if let Ok(started) = DateTime::parse_from_rfc3339(&job.created_at)
         && now.signed_duration_since(started.with_timezone(&Utc)) > ceiling
@@ -1103,13 +1006,12 @@ pub(super) async fn drive(state: &AppState, job: JobRow, now: DateTime<Utc>) {
 pub async fn job_tick(state: &AppState, now: DateTime<Utc>) {
     // Counted by the graceful drain: a pass in `run_gate` has no run row the drain could see.
     let _pass = crate::shutdown::JobPassGuard::enter();
-    // Spec D6: before the kill switch, because saying a correction did not finish is not work,
+    // before the kill switch, because saying a correction did not finish is not work,
     // and a notice that waits for the owner to lift the switch arrives too late.
     crate::judge::correction::report_ended_corrections(&state.pool).await;
 
     // The panic button stops the chain, not just the node — and it fails closed, so a switch that
-    // cannot be read holds every job. Deliberately nothing more than that: engaging it does not
-    // mark jobs terminal, because the read fails closed, and a database hiccup that retired every
+    // cannot be read holds every job. It marks no job terminal: a database hiccup that retired every
     // job in flight would be a far worse failure than the one the switch is for.
     if crate::governance::autopilot::kill_switch_engaged(&state.pool)
         .await
@@ -1118,17 +1020,8 @@ pub async fn job_tick(state: &AppState, now: DateTime<Utc>) {
         return;
     }
 
-    // Before the pass, so a slot freed here is available to the very jobs about to be driven.
-    //
-    // For jobs this is a backstop: `retire` gives the slot back the moment one ends, and every
-    // ending funnels there. For RUNS it is the mechanism — `runs` has ten places that write a
-    // terminal status and no funnel like `retire`, so a run's slot is derived from liveness instead
-    // of released by hand, which cannot drift the way ten call sites can. `create_run_inner` sweeps
-    // again immediately before it claims, so the derivation is current at the moment it decides
-    // anything; this pass is what keeps the table honest in between.
-    //
-    // Either way a held slot is silent — it lowers a project's ceiling with no error anywhere — and
-    // that silence is what the sweep bounds to one tick.
+    // Before the pass, so a slot freed here is available to the very jobs about to be driven. Runs
+    // derive their slots from liveness (no single funnel releases them), so this sweep keeps the table honest.
     match crate::execution::concurrency::reconcile_orphaned_slots(&state.pool).await {
         Ok(freed) if freed > 0 => {
             tracing::warn!("freed {freed} concurrency slot(s) whose owner was no longer live");
@@ -1164,19 +1057,9 @@ pub async fn job_tick(state: &AppState, now: DateTime<Utc>) {
     }
 }
 
-/// Puts a live job back on a slot it should never have been off.
-///
-/// The gap this closes is small and real: `start` inserts the row and claims immediately after,
-/// because a slot is keyed on its owner's id, so a daemon that dies in that window leaves a job
-/// live and holding nothing. The sweep cannot heal it — that pass only takes slots AWAY from owners
-/// that died, and there is nothing here to take. Left alone, the project would run one over its
-/// ceiling for as long as the job lasts.
-///
-/// `claim` is idempotent per owner, so a job that already holds one costs a single indexed read.
-///
-/// A full house is logged and no more. This job is already running: refusing it a slot now would
-/// change nothing about what it is doing and would only make the books disagree with the machine.
-/// The ceiling governs what STARTS, and this one already did.
+/// Puts a live job back on a slot it should never have been off: a daemon that died between `start`'s
+/// insert and its claim leaves a live job holding nothing, and the sweep cannot heal that.
+/// `claim` is idempotent per owner. A full house is only logged: this job already runs.
 pub(super) async fn reclaim_the_slot(state: &AppState, job: &JobRow) {
     let owner = crate::execution::worktree::Owner::Job(job.id);
     match crate::execution::concurrency::claim(&state.pool, &job.project_id, owner).await {
@@ -1194,10 +1077,6 @@ pub(super) async fn reclaim_the_slot(state: &AppState, job: &JobRow) {
 }
 
 /// The job tick's own loop.
-///
-/// Separate from the scheduler's, because a pass here can sit inside `run_gate` for the whole gate
-/// timeout, and sharing a loop would stall every scheduled rule in the daemon behind one project's
-/// test suite.
 pub async fn run_job_loop(state: AppState) {
     let mut interval = tokio::time::interval(JOB_TICK);
     loop {

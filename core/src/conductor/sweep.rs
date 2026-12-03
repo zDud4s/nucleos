@@ -1,7 +1,7 @@
 //! Periodic liveness observations and their one-shot feed reports.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, Weak};
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -49,9 +49,65 @@ pub struct SweepReport {
     pub marked_nodes: Vec<String>,
 }
 
-/// The tail buffer has no mtime. This process-local map gives unchanged tails a stable clock.
-type TailClocks = HashMap<(i64, usize), (String, DateTime<Utc>)>;
+/// The tail buffer has no mtime. This process-local map gives unchanged tails a stable clock. The
+/// `Weak` is the entry's lifetime: a run that ends drops its tail from `run_tails`, and
+/// `prune_tail_clocks` then forgets the entry, so the map does not grow with every run ever seen.
+type TailClocks = HashMap<(i64, usize), (String, DateTime<Utc>, Weak<Mutex<String>>)>;
 static TAIL_CLOCKS: LazyLock<Mutex<TailClocks>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Forgets the clocks of tails nothing holds any more (their run finished).
+fn prune_tail_clocks() {
+    TAIL_CLOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|_, (_, _, tail)| tail.strong_count() > 0);
+}
+
+/// Wakes the sweep (and with it the tree-job driver) ahead of its periodic tick. Signalled when a
+/// run ends and when a decision is answered. `Notify` keeps one permit, so a burst of events
+/// collapses into a single early pass and an event during a pass is not lost.
+static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+pub fn wake() {
+    WAKE.notify_one();
+}
+
+/// Resolves when `wake` has been called since the last time it resolved.
+pub async fn woken() {
+    WAKE.notified().await;
+}
+
+/// How many tree jobs the driver advances at once. Each job is serialised by its own lock, so this
+/// only bounds how many jobs' git and database work overlap; no speed.yaml knob exists for it.
+pub(crate) const MAX_PARALLEL_JOBS: usize = 4;
+
+/// Runs `work` for every item, at most `limit` at a time, and returns when all are done. A panic in
+/// one item is logged and does not stop the others.
+pub(crate) async fn for_each_bounded<F, Fut>(items: Vec<String>, limit: usize, work: F)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(limit.max(1)));
+    let mut tasks = tokio::task::JoinSet::new();
+    for item in items {
+        let permit = permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed");
+        let future = work(item);
+        tasks.spawn(async move {
+            future.await;
+            drop(permit);
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(error) = joined {
+            tracing::warn!(%error, "a bounded task ended abnormally");
+        }
+    }
+}
 
 pub async fn tick(
     state: &AppState,
@@ -255,7 +311,7 @@ async fn continue_handoffs(
     Ok(())
 }
 
-/// Parks the parent of a handed-off node whose chain cannot go on (spec B7). Best effort: a failure
+/// Parks the parent of a handed-off node whose chain cannot go on. Best effort: a failure
 /// is logged and the next tick asks again.
 async fn park_chain(state: &AppState, node_id: &str, cause: Cause<'_>) {
     match handoff_park::park_chain(&state.pool, node_id, cause).await {
@@ -325,11 +381,17 @@ async fn terminal_feed(
     report: &mut SweepReport,
 ) -> sqlx::Result<()> {
     let since = now - Duration::hours(TERMINAL_LOOKBACK_HOURS);
-    let runs: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM runs WHERE status = 'timed_out' AND completed_at >= ?")
-            .bind(since.to_rfc3339())
-            .fetch_all(&state.pool)
-            .await?;
+    // The already-announced rows are filtered out in the same query (indexed by `feed_by_subject`),
+    // so a settled pass returns nothing and does no per-node work. Nothing is remembered between
+    // passes, so a restart or a node closed between sweeps cannot be lost.
+    let runs: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM runs WHERE status = 'timed_out' AND completed_at >= ? \
+         AND NOT EXISTS (SELECT 1 FROM feed f WHERE f.kind = 'run_timed_out' \
+                         AND f.subject = 'run:' || runs.id)",
+    )
+    .bind(since.to_rfc3339())
+    .fetch_all(&state.pool)
+    .await?;
     for id in runs {
         let subject = Subject::Run(id).key();
         if insert_feed(
@@ -348,7 +410,9 @@ async fn terminal_feed(
     }
     let nodes: Vec<(String, String)> = sqlx::query_as(
         "SELECT id, status FROM work_nodes WHERE kind != 'root' AND status IN ('done', 'failed', 'handoff') AND closed_at >= ? \
-         AND COALESCE(summary, '') NOT LIKE 'Liveness sweep:%'",
+         AND COALESCE(summary, '') NOT LIKE 'Liveness sweep:%' \
+         AND NOT EXISTS (SELECT 1 FROM feed f WHERE f.kind = 'node_' || work_nodes.status \
+                         AND f.subject = 'node:' || work_nodes.id)",
     ).bind(since.to_rfc3339()).fetch_all(&state.pool).await?;
     for (id, status) in nodes {
         if report.marked_nodes.contains(&id) {
@@ -375,6 +439,7 @@ async fn terminal_feed(
 
 pub async fn daemon_observations(state: &AppState) -> sqlx::Result<Vec<Observed>> {
     let now = Utc::now();
+    prune_tail_clocks();
     let runs: Vec<(i64, String, String, String, Option<String>)> = sqlx::query_as(
         "SELECT id, status, mode, created_at, project_id FROM runs WHERE status = 'running'",
     )
@@ -432,8 +497,7 @@ pub async fn daemon_observations(state: &AppState) -> sqlx::Result<Vec<Observed>
         let (last_transcript_write, tool_in_flight_until) =
             tail.as_ref().map_or((None, None), |tail| {
                 let text = tail.lock().unwrap().clone();
-                let written =
-                    tail_clock(id, std::sync::Arc::as_ptr(tail) as usize, text.clone(), now);
+                let written = tail_clock(id, tail, text.clone(), now);
                 (
                     if text.is_empty() { None } else { Some(written) },
                     open_tool_deadline(&text, started_at, state, &mode),
@@ -465,18 +529,23 @@ fn parse_time(value: &str) -> Option<DateTime<Utc>> {
         .map(|time| time.with_timezone(&Utc))
 }
 
-fn tail_clock(id: i64, pointer: usize, text: String, now: DateTime<Utc>) -> DateTime<Utc> {
+fn tail_clock(
+    id: i64,
+    tail: &std::sync::Arc<Mutex<String>>,
+    text: String,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
     let mut clocks = TAIL_CLOCKS.lock().unwrap();
-    let key = (id, pointer);
+    let key = (id, std::sync::Arc::as_ptr(tail) as usize);
     match clocks.get_mut(&key) {
-        Some((old, time)) if *old == text => *time,
-        Some((old, time)) => {
+        Some((old, time, _)) if *old == text => *time,
+        Some((old, time, _)) => {
             *old = text;
             *time = now;
             now
         }
         None => {
-            clocks.insert(key, (text, now));
+            clocks.insert(key, (text, now, std::sync::Arc::downgrade(tail)));
             now
         }
     }
@@ -1143,8 +1212,8 @@ mod tests {
         assert_eq!(rows(&state, "session_dead", &run_key(id)).await, 1);
     }
 
-    /// A stalled run whose handle is gone (its CLI may still be registered) used to be reported
-    /// as cancelled while its row stayed `running`.
+    /// A stalled run whose handle is gone (its CLI may still be registered) must not be reported
+    /// as cancelled while its row stays `running`.
     #[tokio::test]
     async fn daemon_run_stalled_without_a_handle_ends_cancelled() {
         let state = state().await;
@@ -1468,7 +1537,9 @@ mod tests {
     }
 
     fn commit_in(repo: &std::path::Path, file: &str, text: &str, message: &str) {
-        std::fs::write(repo.join(file), text).expect("write");
+        let path = repo.join(file);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+        std::fs::write(path, text).expect("write");
         git_in(repo, &["add", "-A"]);
         git_in(repo, &["commit", "-q", "-m", message]);
     }
@@ -1484,7 +1555,8 @@ mod tests {
         git_in(&repo, &["checkout", "-q", "-b", "feat/sweep"]);
         commit_in(&repo, "feature.txt", "from the feature\n", "feature");
         git_in(&repo, &["checkout", "-q", "-b", "tree/api"]);
-        commit_in(&repo, "api.txt", "from the branch\n", "api");
+        // Inside `api/**`, the paths the branch declares: the merge step fences anything else.
+        commit_in(&repo, "api/api.txt", "from the branch\n", "api");
         git_in(&repo, &["checkout", "-q", "feat/sweep"]);
         (container, repo)
     }
@@ -1788,6 +1860,47 @@ mod tests {
         assert_one_node_line("handoff", "node_handoff").await;
     }
 
+    /// A settled pass reports nothing and adds no row; a node closed after it is still fed.
+    #[tokio::test]
+    async fn a_node_closed_after_a_settled_pass_is_still_fed() {
+        let state = state().await;
+        let now = Utc::now();
+        for n in 0..5 {
+            seed_closed_node(
+                &state,
+                &format!("old{n}"),
+                "leaf",
+                "done",
+                now - minutes(30),
+            )
+            .await;
+        }
+        tick(&state, &[], &limits(), now).await.unwrap();
+        let total = |state: &AppState| {
+            let pool = state.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM feed WHERE kind = 'node_done'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(total(&state).await, 5);
+
+        let settled = tick(&state, &[], &limits(), now + minutes(1))
+            .await
+            .unwrap();
+        assert!(settled.reported.is_empty());
+        assert_eq!(total(&state).await, 5);
+
+        seed_closed_node(&state, "late", "leaf", "done", now + minutes(1)).await;
+        let next = tick(&state, &[], &limits(), now + minutes(2))
+            .await
+            .unwrap();
+        assert_eq!(next.reported, [("node_done".to_owned(), node_key("late"))]);
+        assert_eq!(total(&state).await, 6);
+    }
+
     /// `work_nodes::feed_line` already announces these as `work_tree_finished`.
     #[tokio::test]
     async fn root_node_done_is_left_to_the_work_tree_line() {
@@ -1984,6 +2097,72 @@ mod tests {
         assert!(clock(&moved_pass) > first, "a new line moves the clock");
     }
 
+    fn has_tail_clock(id: i64) -> bool {
+        TAIL_CLOCKS
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(run, _)| *run == id)
+    }
+
+    /// F5: the clock of a run that ended is forgotten, or the map grows with every run ever seen.
+    #[tokio::test]
+    async fn the_tail_clock_of_a_finished_run_is_pruned() {
+        let state = state().await;
+        let (live, done) = (880_031, 880_032);
+        seed_live_run_with_id(&state, live, Utc::now() - minutes(60)).await;
+        seed_live_run_with_id(&state, done, Utc::now() - minutes(60)).await;
+        let _live_tail = publish_tail(&state, live, "going\n");
+        let done_tail = publish_tail(&state, done, "going\n");
+        daemon_observations(&state).await.unwrap();
+        assert!(has_tail_clock(live) && has_tail_clock(done));
+
+        // What `Registration` does when the run's task ends.
+        state.run_tails.lock().unwrap().remove(&done);
+        drop(done_tail);
+        daemon_observations(&state).await.unwrap();
+        assert!(!has_tail_clock(done), "the finished run's clock is gone");
+        assert!(has_tail_clock(live), "a live run keeps its clock");
+    }
+
+    /// F1: an event wakes the loop at once, well inside the 5 s acceptance bound and far inside
+    /// the 60 s tick. (Not asserted the other way: other tests end runs and signal the same static.)
+    #[tokio::test]
+    async fn wake_resolves_woken_without_waiting_for_a_tick() {
+        wake();
+        tokio::time::timeout(std::time::Duration::from_secs(5), woken())
+            .await
+            .expect("a signalled wake resolves at once");
+    }
+
+    /// F1: the driver's fan-out never runs more than `limit` jobs at once, and runs them all.
+    #[tokio::test]
+    async fn for_each_bounded_caps_concurrency_and_finishes_every_item() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (running, peak, done) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let items: Vec<String> = (0..8).map(|n| n.to_string()).collect();
+        let (r, p, d) = (running.clone(), peak.clone(), done.clone());
+        for_each_bounded(items, 3, move |_| {
+            let (r, p, d) = (r.clone(), p.clone(), d.clone());
+            async move {
+                let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+                p.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                r.fetch_sub(1, Ordering::SeqCst);
+                d.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .await;
+        assert_eq!(done.load(Ordering::SeqCst), 8);
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(peak <= 3, "at most 3 at once, saw {peak}");
+        assert!(peak >= 2, "the items overlapped, saw {peak}");
+    }
+
     /// One tool call streams nothing while it runs, and the runner exempts an open call from its
     /// silence deadline (`unless_silent`). Without the same exemption here a long `cargo test` is
     /// cancelled at ten minutes. A `worktree` run, because a `real` run's wall clock ends no later
@@ -2031,8 +2210,8 @@ mod tests {
         );
     }
 
-    /// 2026-11-06: runs 365, 387, 419 and 457 lost their `run_handles` entry while their CLI kept
-    /// working, and the sweep cancelled them on the strength of the missing handle alone.
+    /// A run that loses its `run_handles` entry while its CLI keeps working must not be cancelled
+    /// on the strength of the missing handle alone.
     #[tokio::test]
     async fn daemon_observations_does_not_call_a_run_dead_while_its_cli_process_lives() {
         let state = state().await;

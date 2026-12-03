@@ -70,20 +70,13 @@ export type Verdict = "allow" | "deny";
 /**
  * One declared shell rule, whole — `ShellRuleView` in `core/src/http.rs`.
  *
- * **A row and not two lists of prefixes, and the difference is the note.** The route used to serve
- * `{ allow: string[], deny: string[] }`, which could carry no note at all — so the column migration
- * `0128` calls "a única defesa contra uma lista que daqui a seis meses ninguém sabe justificar" was
- * write-only, and {@link Note}'s trap had no exit: an editor flipping a verdict has to resend the
- * existing justification and had no way to fetch it.
+ * **A row and not two lists of prefixes, and the difference is the note.** An editor flipping a
+ * verdict has to resend the existing justification, so the GET must carry it.
  *
- * The verdict rides on the rule for the same reason. In the old shape it lived in the CONTAINER, so
- * the moment a page handed one rule to a form the verdict fell off — and the POST rewrites both
- * fields from what it is sent. What comes back here is field-for-field what {@link useDeclareShellRule}
- * takes, so re-declaring is changing one field of a row you are already holding.
- *
- * The allow/deny split is not lost by this: it is on every row instead of being named once at the
- * top, and grouping by `verdict` is a filter. `deny` beats `allow` in the classifier — see
- * {@link Verdict} — which is now a sentence a page can put beside a rule rather than beside a heading.
+ * The verdict rides on the rule, not on a container, because the POST rewrites both fields from
+ * what it is sent. What comes back here is field-for-field what {@link useDeclareShellRule} takes,
+ * so re-declaring is changing one field of a row you are already holding. Grouping by `verdict` is
+ * a filter. `deny` beats `allow` in the classifier — see {@link Verdict}.
  */
 export interface ShellRule {
   /** FOLDED, as stored and as enforced — see {@link foldPrefix} and {@link foldPathPrefix}. */
@@ -176,19 +169,16 @@ export interface DeclarableGitOp {
  * is now in this state", and a note that fell back to the stored one could never be removed. The
  * consequence is that **a second POST of the same prefix carrying no `note` writes `NULL` over the
  * one that was there**: an editor that sends only `prefix` and `verdict` to flip a verdict gets a
- * 204 and silently discards the justification. Migration `0128` calls that column "a única defesa
- * contra uma lista que daqui a seis meses ninguém sabe justificar".
+ * 204 and silently discards the justification.
  *
- * An optional `note?: string` would have made that trap the *default*: leave the field out, lose
- * the note, learn nothing. So the field is not optional and not `string | null` either — `null` is
- * too easy to read as "unchanged", which is the one thing the route cannot do. There are two
- * operations and this type has two members, so the compiler asks which one you meant.
+ * An optional `note?: string` would make that trap the *default*. So the field is not optional and
+ * not `string | null` either — `null` is too easy to read as "unchanged", which the route cannot
+ * do. There are two operations and this type has two members, so the compiler asks which one you
+ * meant.
  *
- * **And the note to resend is now fetchable.** {@link ShellRule} carries it, so preserving a
- * justification through a verdict change is reading it off the row you are already showing — see
- * {@link declaredRule} — and sending it back as `{ write: … }`. It was a discipline while the GET
- * served prefixes only; it is an operation now. The type still asks, because a row whose `note` is
- * `null` maps onto `{ erase: true }` and nothing else, and erasing is a thing somebody may mean.
+ * To preserve a justification through a verdict change, read it off the row ({@link ShellRule},
+ * {@link declaredRule}) and send it back as `{ write: … }`. A row whose `note` is `null` maps onto
+ * `{ erase: true }` and nothing else.
  */
 export type Note =
   /** Store this justification, replacing whatever the rule carried before. */
@@ -268,6 +258,17 @@ export function useProjectGithubOps(projectId: string | null) {
 }
 
 /**
+ * One declared git operation as `GET /projects/{id}/git-ops` lists it: a bare name when it is
+ * unrestricted, or an object carrying the roles and depth it covers when it names them.
+ */
+export type GitOpEntry = string | { op_kind: string; roles?: string[]; max_depth?: number };
+
+/** The operation name of an entry, whichever shape the daemon listed it in. */
+export function gitOpName(entry: GitOpEntry): string {
+  return typeof entry === "string" ? entry : entry.op_kind;
+}
+
+/**
  * Which git operations this project lets the shared queue perform for an autonomous run.
  *
  * A tick does not let the agent run the command in its shell: the tool call is still denied and
@@ -278,7 +279,7 @@ export function useProjectGithubOps(projectId: string | null) {
 export function useProjectGitOps(projectId: string | null) {
   return useQuery({
     queryKey: keys.projects.gitOps(projectId ?? ""),
-    queryFn: () => apiFetch<string[]>(`/projects/${encodeURIComponent(projectId ?? "")}/git-ops`),
+    queryFn: () => apiFetch<GitOpEntry[]>(`/projects/${encodeURIComponent(projectId ?? "")}/git-ops`),
     enabled: projectId !== null,
   });
 }
@@ -287,11 +288,9 @@ export function useProjectGitOps(projectId: string | null) {
  * Every GitHub operation this daemon can build, and whether a project may declare it —
  * `GET /github/declarable-ops`.
  *
- * **The set used to reach the wire only inside a refusal.** `POST /projects/{id}/github-ops`
- * validates against it, and until this route the only place it appeared was `undeclarable_op`'s
- * `detail`. A picker had two options and both were wrong: hardcode the names, which drifts from the
- * compiled ceilings in silence and in the direction that offers something the daemon refuses, or
- * discover the list by POSTing something invalid.
+ * `POST /projects/{id}/github-ops` validates against this set. A picker must read it here, not
+ * hardcode the names, which would drift from the compiled ceilings and offer something the daemon
+ * refuses.
  *
  * **Every operation, with a flag, and the `false` ones are the reason.** An operation outside the
  * ceilings — `api_read` is the standing example, and not even `~/.nucleos/github.yaml` can turn it on — is
@@ -361,16 +360,10 @@ export interface Landing {
 /**
  * Everywhere a `--land` may be sent in this project.
  *
- * **Both halves come from here, and the second half is why the shape changed.** The route used to
- * serve the extra targets alone and the page filled the default in from
- * `GET /projects/{id}/branches` — which is `inspect::Branches::integration`, the branch the main
- * checkout is *parked on*. Its own doc in the núcleo says that field is a heuristic kept from before
- * `land.rs` existed, and that the design creating `land.rs` killed that read *"precisely because a
- * checkout parked on the wrong branch silently redirected every landing"*. So a project whose clone
- * sat on a feature branch showed that branch, captioned admissible, while `--land` refused it by
- * name and the branch that is admissible appeared nowhere on the page.
- *
- * One route now answers both halves, because one module owns the question.
+ * **Both halves come from here.** Do not fill the default in from
+ * `GET /projects/{id}/branches`: that is the branch the main checkout is *parked on*, a heuristic
+ * that would show a feature branch as admissible while `--land` refuses it by name. One route
+ * answers both halves, because one module owns the question.
  */
 export function useProjectLandTargets(projectId: string | null) {
   return useQuery({
@@ -386,12 +379,10 @@ export function useProjectLandTargets(projectId: string | null) {
 /**
  * Every declaration write settles the same way, so it is written once.
  *
- * **The four lists by name, and NOT the `keys.projects.all` prefix they share.** It used to be the
- * prefix, on the argument that the four live under it and one form can move more than one of them —
- * which was true while they were the only things there. `keys.projects.githubRepo` is under it now,
- * and that read spawns `git remote get-url` against the project root; a prefix invalidation made
- * every tick of a checkbox re-run a subprocess for a fact no declaration can change. Naming the
- * four is also the honest statement of what these writes touch.
+ * **The four lists by name, and NOT the `keys.projects.all` prefix they share.**
+ * `keys.projects.githubRepo` is under that prefix, and its read spawns `git remote get-url` against
+ * the project root; a prefix invalidation would re-run a subprocess on every tick of a checkbox
+ * for a fact no declaration can change.
  *
  * `onSettled` rather than `onSuccess` because a 404 or a 423 means the picture on screen is wrong
  * either way.
@@ -462,11 +453,11 @@ export function useDeclareShellRule() {
  * when nothing matched, and its `detail` names the prefix in its FOLDED spelling — which is the
  * answer a caller who typed the wrong case needs to see.
  *
- * **And the tool goes with it, because a prefix alone no longer names a rule.** A project may hold
+ * **And the tool goes with it, because a prefix alone does not name a rule.** A project may hold
  * `deny migrations` and `deny Edit migrations` at the same time; the daemon's `WHERE` matches on
  * `(project_id, tool, prefix)`, so a DELETE that left the tool out would take the command rule
  * while the write rule stayed on screen. Sending it is how a caller says which of the two it meant,
- * and `null` says the command one — the reading every DELETE written before the field existed had.
+ * and `null` says the command one.
  */
 export function useForgetShellRule() {
   return useDeclarationWrite(
@@ -491,9 +482,8 @@ export function useForgetShellRule() {
  * force would be describing a step that has not landed.
  *
  * Gated by the emergency stop, like an `allow`: this widens, immediately. `undeclarable_op` (422)
- * lists the ops the ceilings admit — which is worth putting on screen verbatim, but is no longer
- * the only way to learn the set: {@link useDeclarableGithubOps} serves it, so a picker need never
- * offer something this route will refuse.
+ * lists the ops the ceilings admit — worth putting on screen verbatim. {@link useDeclarableGithubOps}
+ * serves the set, so a picker need never offer something this route will refuse.
  */
 export function useDeclareGithubOp() {
   return useDeclarationWrite(({ projectId, opKind }: { projectId: string; opKind: string }) =>
@@ -638,8 +628,7 @@ export function foldPathPrefix(prefix: string): string {
  * fold follows the tool, exactly as it does in the núcleo: a command goes through
  * {@link foldPrefix} and loses its case, a path through {@link foldPathPrefix} and keeps it.
  *
- * **The tool is part of what is being asked, and defaults to `null` because that is the older
- * question.** `deny migrations` and `deny Edit migrations` are two rules the daemon lets a project
+ * **The tool is part of what is being asked, and defaults to `null` (a command rule).**`deny migrations` and `deny Edit migrations` are two rules the daemon lets a project
  * hold at once, so a lookup that ignored the tool would answer about the wrong one — telling a form
  * that the `Edit` rule it is about to declare already exists, and offering it the command rule's
  * justification to keep.

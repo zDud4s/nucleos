@@ -1,7 +1,5 @@
-//! Workflow engine glue: facts, walk state, decide (M4 C4/C6/C7).
-//!
-//! Sections are appended by the chunks that own them; each starts with a `// ---- Cn ----` banner.
-// The sections sit in the order the chunks landed, with test modules between them.
+//! Workflow engine glue: facts, walk state, decide.
+// Sections are separated by `// ----` banners, with test modules between them.
 #![allow(clippy::items_after_test_module)]
 
 use super::*;
@@ -11,10 +9,9 @@ use std::collections::BTreeMap;
 use crate::workflows::effective::EffectiveGraph;
 use crate::workflows::facts::{self, Emission, Facts};
 
-// ---- C4 ---- emissions, engine facts, plan.json on M1 facts ------------------------------------
+// ---- emissions, engine facts, plan.json ---------------------------------------------------------
 
-/// The one reader of an emission file's raw bytes. `NotFound` is `None`; any other IO error is an
-/// error naming the path, which the old `.ok()` conflated with "no file".
+/// The one reader of an emission file's raw bytes. `NotFound` is `None`; any other IO error names the path.
 pub(super) async fn read_emission_bytes(
     worktree: &Path,
     node_id: &str,
@@ -26,9 +23,14 @@ pub(super) async fn read_emission_bytes(
             PLAN_READS.with(|reads| reads.set(reads.get() + 1));
         }
     }
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    // Through the symlink-safe read: a link planted at `.nucleos` or at the file is refused, not read.
+    // The grant is the worktree, so a junction at `.nucleos` itself resolves outside it.
+    match crate::sandbox::artifacts::read_in(
+        &path,
+        worktree,
+        crate::sandbox::artifacts::ARTIFACT_CAP,
+    ) {
+        Ok(found) => Ok(found.map(crate::sandbox::Untrusted::into_bytes)),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
 }
@@ -53,13 +55,8 @@ fn opaque_for(node_id: &str) -> &'static [&'static str] {
 }
 
 /// The flat-fact reading of the plan node's bytes. The SAME bytes also feed `parse_plan`, so the
-/// two interpretations cannot disagree about which file they saw.
-///
-/// The planner's file is a QUEUE, not a flat emission: the facts only need its scalar keys (`done`,
-/// `why`). A key holding a null, a list or an object, or named in a way no condition could read, is
-/// opaque here (not published) rather than an error, and the size ceiling counts what the facts
-/// keep. `parse_plan` stays the authority on whether the queue itself is usable. Only a file that is
-/// empty or not a JSON object at all is refused.
+/// two interpretations cannot disagree about which file they saw. Only the planner's scalar keys
+/// (`done`, `why`) become facts; other keys are opaque, and a file that is not a JSON object is refused.
 pub(super) fn plan_emission(bytes: Option<&[u8]>) -> Result<Emission, String> {
     let strict = facts::parse_emission("plan", bytes, opaque_for("plan"));
     let raw = match bytes {
@@ -118,7 +115,7 @@ pub(super) fn engine_facts(job: &JobRow, has_team: bool, items_this_round: usize
     facts
 }
 
-/// PURE. M1 option A: `plan.done`. Emitted with `done` -> as written ("true" stays "true", anything
+/// PURE. The `plan.done` fact. Emitted with `done` -> as written ("true" stays "true", anything
 /// else is "false"); emitted without `done` -> "false"; not emitted -> `None` (unpublished, so the
 /// `more` decision is Stuck rather than false).
 pub(super) fn plan_done_fact(emission: &Emission) -> Option<&'static str> {
@@ -175,9 +172,13 @@ pub(super) fn facts_from_rows(
         let emission = if node.id == "plan" {
             // The queue is not a flat emission; see `plan_emission`.
             let path = facts::emission_path(worktree, &node.id)?;
-            match std::fs::read(&path) {
-                Ok(bytes) => plan_emission(Some(&bytes))?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Emission::NotEmitted,
+            match crate::sandbox::artifacts::read_in(
+                &path,
+                worktree,
+                crate::sandbox::artifacts::ARTIFACT_CAP,
+            ) {
+                Ok(Some(bytes)) => plan_emission(Some(bytes.as_bytes()))?,
+                Ok(None) => Emission::NotEmitted,
                 Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
             }
         } else {
@@ -235,7 +236,7 @@ async fn build_facts_typed(
     facts_from_rows(job, team.is_some(), &rows, worktree, graph).map_err(DecideError::Emission)
 }
 
-/// Deletes `<worktree>/.nucleos/<id>.json` before the node is dispatched (M1 S5). NotFound is
+/// Deletes `<worktree>/.nucleos/<id>.json` before the node is dispatched. NotFound is
 /// fine; any other error aborts the dispatch. For the plan/replan node this runs AFTER
 /// `archive_plans` copied the file.
 pub(super) async fn clear_stale_emission(worktree: &Path, node_id: &str) -> std::io::Result<()> {
@@ -248,13 +249,11 @@ pub(super) async fn clear_stale_emission(worktree: &Path, node_id: &str) -> std:
     }
 }
 
-// ---- C5 ---- the graph a job runs: loaded from its snapshot, never re-resolved -----------------
+// ---- the graph a job runs: loaded from its snapshot, never re-resolved --------------------------
 
-/// The graph job `job_id` runs, read from the snapshot frozen on its row at start.
-///
-/// A NULL snapshot (a job that predates the engine) is the embedded autopilot, with nothing
-/// disabled (M2 owner decision 2a). This never consults the pins file or the library: editing
-/// either after the job started must not change the job.
+/// The graph job `job_id` runs, read from the snapshot frozen on its row at start. A NULL snapshot is
+/// the embedded autopilot. It never consults the pins file or the library, so editing either after the
+/// job started cannot change the job.
 pub(super) async fn load_graph(pool: &SqlitePool, job_id: i64) -> Result<EffectiveGraph, String> {
     match load_graph_snapshot(pool, job_id)
         .await
@@ -273,7 +272,7 @@ pub(super) async fn load_graph(pool: &SqlitePool, job_id: i64) -> Result<Effecti
     }
 }
 
-// ---- C6 ---- the real WalkState builder, decide, and the Step -> Action table ------------------
+// ---- the WalkState builder, decide, and the Step -> Action table -------------------------------
 
 use crate::governance::autopilot::Mode;
 use crate::workflows::graph::{Graph as WorkflowGraph, Kind, is_gate};
@@ -283,8 +282,7 @@ use crate::workflows::walk::{self, Disabled, NodeState, Step, WalkState};
 /// never visits the brief or the first plan again.
 const ONCE_PER_JOB: [&str; 2] = ["spec", "plan"];
 
-/// The nodes a project switched off, as the walker wants them. The mode's own set (spec 6, shadow
-/// mode) is empty until the owner decides D2; the two causes stay apart in `Disabled`.
+/// The nodes a project switched off, as the walker wants them; the two causes stay apart in `Disabled`.
 pub(super) fn effective_disabled(
     graph: &EffectiveGraph,
     _mode: Mode,
@@ -297,11 +295,7 @@ pub(super) fn effective_disabled(
 }
 
 /// PURE. A singleton `job_nodes.status` read as the walker's node state; `None` is "not entered".
-///
-/// The words the code writes today are `running`, `passed`, `failed`, `gate_errored` (command
-/// nodes, `command_node.rs`) and `pending`; `done`, `errored`, `cancelled` and `skipped` are the
-/// words the C7 landing may add and are accepted already. A command that FAILED and is a gate has
-/// no retry machinery of its own: it reads as red with no retries left.
+/// A failed command that is a gate has no retry machinery of its own: it reads as red, no retries left.
 pub(super) fn node_state_of_status(status: &str, command: bool, gate: bool) -> Option<NodeState> {
     Some(match status {
         "running" | "awaiting_approval" => NodeState::Running,
@@ -360,9 +354,7 @@ async fn review_from_runs(
         None if passed_this_round == 0 => Some(NodeState::Skipped),
         None => None,
         Some((status, _, _)) if node_in_flight(&status) => Some(NodeState::Running),
-        Some((_, Some(stdout), 1))
-            if crate::execution::runner::failed_on_a_transient_api_error(&stdout) =>
-        {
+        Some((_, Some(stdout), 1)) if failed_on_a_retryable_error(&stdout) => {
             Some(NodeState::RetryOwed)
         }
         // A review that failed is still a review that happened.
@@ -371,13 +363,9 @@ async fn review_from_runs(
 }
 
 /// Rows -> `WalkState`: what `next_step` needs, built from `job_nodes` (fans, command nodes),
-/// `runs` (agent nodes, the replan in flight), `jobs` (rounds, review wanted) and `teams`.
-///
-/// Agent nodes `spec`, `plan` and `review` are still read from their RUNS, the way `load_view`
-/// reads them, because until C7 lands the singleton rows nothing writes a row for `spec` or
-/// `review`; a row, when there is one, is the fallback. `review` is `Skipped` when the round
-/// queued nothing or the replan said done (the loader fact of M3 S7), and switched off in shadow
-/// mode when the job wants no review.
+/// `runs` (agent nodes, the replan in flight), `jobs` (rounds, review wanted) and `teams`. The
+/// autopilot's `spec`, `plan` and `review` are read from their RUNS, a row being only the fallback;
+/// `review` is `Skipped` when the round queued nothing or the replan said done.
 pub(super) async fn walk_state(
     pool: &SqlitePool,
     job: &JobRow,
@@ -711,7 +699,7 @@ pub(super) fn action_of(step: &Step, graph: &WorkflowGraph) -> Action {
     }
 }
 
-// ---- C7a ---- dispatching an agent node: protocol, launcher, row, run ---------------------------
+// ---- dispatching an agent node: protocol, launcher, row, run ------------------------------------
 
 use super::dispatch::{AgentNodeLauncher, resolve_launch_with};
 
@@ -778,6 +766,14 @@ pub(super) async fn before_review(
     view: &JobView,
     artifacts: &str,
 ) -> Result<bool, Pass> {
+    // A review owed again because it died on an account's usage limit: that account is marked
+    // exhausted and another one takes the retry (cold), or, when none is left, the job parks
+    // until the earliest reset instead of retrying blind.
+    if view.review == ReviewState::Retry
+        && let Some(detail) = review_retry_parked_on_limit(&state.pool, job, Utc::now()).await
+    {
+        return Err(park(state, job, WAIT_ACCOUNT_LIMIT, &detail).await);
+    }
     match council_before_review(state, job, artifacts).await {
         BeforeReview::Go { council_file } => {
             // Here, where the node actually starts, and once: a review parked behind a council comes
@@ -841,7 +837,7 @@ pub(super) struct AgentTarget<'a> {
     pub replan: bool,
 }
 
-/// Starts one agent node (spec 3.2), asking the installed launcher what to run.
+/// Starts one agent node, asking the installed launcher what to run.
 pub(super) async fn dispatch_agent_node(
     state: &AppState,
     job: &JobRow,
@@ -854,12 +850,10 @@ pub(super) async fn dispatch_agent_node(
 
 /// [`dispatch_agent_node`] against an explicit launcher (what the tests use).
 ///
-/// Order: council (review only) -> protocol -> stale emission cleared (AFTER the replan's archive,
-/// BEFORE the launch) -> launcher (a refusal fails the node before a run exists) -> the node's
-/// singleton row -> `spawn_node`. The autopilot's own nodes keep no singleton row: the walker reads
-/// them from their runs, as `load_view` always did. A bundle node's row is `running` while its run
-/// exists and is removed again when no run came of it, so a parked node is not left looking in
-/// flight.
+/// Order: council (review only), protocol, stale emission cleared (after a replan's archive, before
+/// the launch), launcher (a refusal fails the node before a run exists), the node's singleton row,
+/// `spawn_node`. The autopilot's own nodes keep no singleton row; a bundle node's row is removed again
+/// when no run came of it, so a parked node does not look in flight.
 pub(super) async fn dispatch_agent_node_with(
     launcher: &dyn AgentNodeLauncher,
     state: &AppState,

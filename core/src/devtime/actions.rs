@@ -1,13 +1,19 @@
-//! The automatic actions' decision step (actions design spec, section 3). `decide_*` are pure
+//! The automatic actions' decision step. `decide_*` are pure
 //! functions: project state and config in, one [`Decision`] out, ready to be written to
 //! `devtime_shadow`. No message text is ever carried here: only ids, counts and milliseconds.
 
 #![allow(dead_code)] // the wiring step (2.4) is the caller
 
+pub mod deliver;
+pub mod holdout;
 pub mod inject;
 pub mod outcome;
 pub mod propose;
 pub mod report;
+pub mod rollback;
+pub mod router_outcome;
+pub mod run_end;
+pub mod summary;
 
 use crate::devtime::precision::{RulePrecision, action_eligible};
 
@@ -96,7 +102,7 @@ pub fn decide_inject(
     } else {
         "fire"
     };
-    Decision {
+    let decision = Decision {
         action: "inject".to_string(),
         rule_id: rule_id.to_string(),
         project_id: state.project_id.clone(),
@@ -112,7 +118,8 @@ pub fn decide_inject(
         expected_saving_ms: median(&mut costs).map(|m| m / 2),
         rule_version: crate::devtime::rules::rule(rule_id).map_or(1, |r| i64::from(r.version)),
         action_version,
-    }
+    };
+    holdout::apply_holdout(decision, cfg.holdout_fraction)
 }
 
 /// The version of the action logic; a bump starts a fresh cooldown history.
@@ -348,7 +355,10 @@ pub async fn run_for_session(
                 cost_ms: f.cost_ms,
                 count: f.count,
             };
-            let d = propose::decide_propose(&state, &candidate, acfg, ACTION_VERSION);
+            let d = holdout::apply_holdout(
+                propose::decide_propose(&state, &candidate, acfg, ACTION_VERSION),
+                acfg.holdout_fraction,
+            );
             if write_decision(
                 pool,
                 acfg,
@@ -367,6 +377,7 @@ pub async fn run_for_session(
             already.push(f.finding_key.clone());
         }
     }
+    deliver::deliver_proposals(pool, acfg, now_ms).await?;
     Ok(written)
 }
 
@@ -399,6 +410,12 @@ async fn write_decision(
         ("inject", "D6") => "inject.d6.v1",
         ("propose", "F1") => "propose.f1.v1",
         ("propose", "F2") => "propose.f2.v1",
+        ("inject", "D4") => "inject.d4.v1",
+        ("inject", "D5") => "inject.d5.v1",
+        ("propose", "E2") => "propose.e2.v1",
+        ("propose", "B6") => "propose.b6.v1",
+        ("propose", "B2") => "propose.b2.v1",
+        ("propose", "B3") => "propose.b3.v1",
         // No template in the closed catalogue: nothing to record.
         _ => return Ok(false),
     };

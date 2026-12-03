@@ -3,6 +3,7 @@ import type { DeclarableGitOp, DeclarableOp, Landing, ShellRule } from "../data/
 import type { ProjectRepo, ReadOutcome } from "../data/project-github";
 import type { TestsMapView } from "../data/project-tests-map";
 import type { Agent } from "../data/agents";
+import type { AreaRowView, AreaSummary, AreaView } from "../data/areas";
 import type { Detected } from "../data/detect";
 import type { Known } from "../data/knowledge";
 import type { ThemeDetail, ThemeMember, ThemeRow, ThemeState } from "../data/themes";
@@ -46,6 +47,7 @@ import type {
   StorageReport,
 } from "../data/system";
 import type { VoiceConfigView } from "../data/voice";
+import type { SchemaNode } from "../settings/schema";
 import type {
   NoteDetail,
   NoteLink,
@@ -62,6 +64,7 @@ import { currentRunsStep, liveRuns } from "./runs-live";
 import type { EmailConfigView, EmailDetail, QueuedEmail } from "../data/mail";
 import type { VcsRequestSummary } from "../data/waiting";
 import type { QuotaReport } from "../data/quota";
+import type { AccountsResponse } from "../data/accounts";
 
 /**
  * A núcleo made of fixtures, for looking at pages with.
@@ -237,6 +240,8 @@ export function previewAnalytics(projectId: string | null, rawDays: string | nul
     },
     top_runs: Array.from({ length: 10 }, (_, n) => ({
       run_id: 4100 + n,
+      machine_id: "m-here",
+      local: true,
       // Globally, one run with no project: `project_id` is nullable in the núcleo's shape.
       project_id: projectId ?? (n === 7 ? null : n % 2 === 0 ? "nucleos" : "alpha"),
       mode: n % 3 === 0 ? "shadow" : "worktree",
@@ -428,6 +433,7 @@ export function previewQuotaHistory(rawDays: string | null): QuotaHistory {
     since: at(0),
     series: [
       {
+        machine_id: "",
         provider: "anthropic",
         window: "5h",
         fidelity: "official",
@@ -439,6 +445,7 @@ export function previewQuotaHistory(rawDays: string | null): QuotaHistory {
         })),
       },
       {
+        machine_id: "",
         provider: "anthropic",
         window: "7d",
         fidelity: "official",
@@ -635,7 +642,7 @@ export function previewDevtime(projectId: string | null, rawDays: string | null)
 }
 
 /**
- * Metric 9 (devtime follow-up B): per-call-class efficiency, scaled by the window. Each class's
+ * Metric 9: per-call-class efficiency, scaled by the window. Each class's
  * `unexplained_turns` counts that class's items in `previewUnexplained`, so the two blocks agree.
  */
 function previewTurnClasses(days: number, projectId: string | null): NonNullable<DevtimeOverview["turn_classes"]> {
@@ -666,8 +673,7 @@ function previewTurnClasses(days: number, projectId: string | null): NonNullable
 
 /**
  * Metric 9: the slow turns no rule explains, within the window. A project view keeps the `nucleos`
- * seeds under its own id. Projects only, never a session id, a worktree, a prompt or a path (spec
- * analytics-devtime §8).
+ * seeds under its own id. Projects only, never a session id, a worktree, a prompt or a path.
  */
 function previewUnexplained(days: number, projectId: string | null): NonNullable<DevtimeOverview["unexplained"]> {
   const at = (daysAgo: number, hour: number) => {
@@ -702,8 +708,8 @@ function previewUnexplained(days: number, projectId: string | null): NonNullable
 }
 
 /**
- * Metric 7 (devtime follow-up A), scaled by the window: programs only, never a path, an argument, a
- * worktree or a session (spec analytics-devtime §8).
+ * Metric 7, scaled by the window: programs only, never a path, an argument, a
+ * worktree or a session.
  */
 function previewToolFailures(days: number): NonNullable<DevtimeOverview["tool_failures"]> {
   const scale = (value: number) => Math.max(0, Math.round(value * days / 30));
@@ -737,8 +743,8 @@ function previewToolFailures(days: number): NonNullable<DevtimeOverview["tool_fa
 }
 
 /**
- * Metric 10 (devtime follow-up C), scaled by the window: agent types, roles and counts only, never a
- * session, an agent id, a worktree, a prompt or a path (spec analytics-devtime §8). Totals are the rows'
+ * Metric 10, scaled by the window: agent types, roles and counts only, never a
+ * session, an agent id, a worktree, a prompt or a path. Totals are the rows'
  * sums; a rate with no denominator is `null`.
  */
 function previewAgents(days: number): NonNullable<DevtimeOverview["agents"]> {
@@ -782,6 +788,27 @@ function ago(ms: number): string {
   return new Date(NOW - ms).toISOString();
 }
 
+/* The council page's fixtures: one finished council with three seats and a verdict, one still deliberating. */
+const COUNCIL_SEAT = (idx: number, ref: string, answer: string) => ({
+  seat_idx: idx, kind: "model", ref, agent_id: null, agent_name: null, role: null,
+  steps: [{ round: 0, phase: "answer", run_id: 900700 + idx, status: "ok", error: null, answer, critique: null, changed: null, why: null }],
+});
+const COUNCILS = [
+  { id: "11", created_at: ago(3 * HOUR), question: "Which of the two designs should the mail sync use: polling or push?", status: "done", rounds: 1, rounds_run: 1, current_round: 1, current_phase: "synthesis" },
+  { id: "12", created_at: ago(9 * MINUTE), question: "Should the week's proposals be ranked before the morning digest?", status: "running", rounds: 2, rounds_run: 0, current_round: 1, current_phase: "critique" },
+];
+const COUNCIL_VIEW = {
+  ...COUNCILS[0], stopped_early: false, error: null, chairman_kind: "model", chairman_ref: "opus", chairman_agent_id: null, chairman_agent_name: null,
+  agreement: null, leaderboard: [], leaderboard_by_round: [], agreement_by_round: [], ballot_rounds: [], synthesis_run_id: null,
+  synthesis: "Use push where the server offers it and fall back to polling every minute.", synthesis_structured: null, synthesis_status: "ok", anon_map: {},
+  seats: [
+    COUNCIL_SEAT(0, "opus", "Push, with a polling fallback."),
+    COUNCIL_SEAT(1, "sonnet", "Polling is simpler and enough."),
+    COUNCIL_SEAT(2, "haiku", "Push, because latency matters."),
+  ],
+};
+const COUNCIL_CONFIG = { configured: true, default_rounds: 1, max_rounds: 3, roles: ["skeptic", "fact_checker"], default_roster: { chairman: { kind: "model", ref: "opus" }, members: [{ kind: "model", ref: "opus" }, { kind: "model", ref: "sonnet" }, { kind: "model", ref: "haiku" }] } };
+
 /* -------------------------------------------------------- the departments -- */
 
 function team(overrides: Partial<TeamView>): TeamView {
@@ -806,7 +833,7 @@ function team(overrides: Partial<TeamView>): TeamView {
 export const TEAMS: TeamView[] = [
   team({
     id: "financas",
-    name: "Finanças",
+    name: "Finance",
     mission:
       "Reconcile what the bank says with what the ledger says, chase the invoices nobody has paid, and be the one who notices before the accountant does.",
     director_agent_id: "controller",
@@ -839,7 +866,7 @@ export const TEAMS: TeamView[] = [
   }),
   team({
     id: "vendas",
-    name: "Vendas",
+    name: "Sales",
     mission: "Answer the people who wrote in, and remember what was promised to whom.",
     director_agent_id: "closer",
     members: ["closer", "researcher", "writer"],
@@ -852,7 +879,7 @@ export const TEAMS: TeamView[] = [
   }),
   team({
     id: "seguranca",
-    name: "Segurança",
+    name: "Security",
     /* No ceiling of its own — the one department where an armed routine can spend
        without bound, which is the case the interlock exists for. */
     budget_usd: null,
@@ -867,10 +894,10 @@ export const TEAMS: TeamView[] = [
   }),
   team({
     id: "informatica",
-    name: "Informática",
+    name: "IT",
     mission: "Keep the machines patched and the backups restorable, and prove the second one.",
     director_agent_id: "sysadmin",
-    /* `closer` directs Vendas and serves here: until this line no director in
+    /* `closer` directs Sales and serves here: until this line no director in
        the fixture served a second department, so two things were never drawn.
        `Who`'s accent ring and dashed outline together — leading one place and
        shared with another — and the catalogue's employment column showing both
@@ -886,7 +913,7 @@ export const TEAMS: TeamView[] = [
   }),
   team({
     id: "operacoes",
-    name: "Operações",
+    name: "Operations",
     /* Created and not yet staffed: a column of empty cells, and the state that
        stops every task it is asked to run. */
     mission: "Just created — nobody on it yet.",
@@ -1014,7 +1041,7 @@ export const JOB: Job = {
   round: 1,
   max_rounds: 3,
   team_id: "financas",
-  team_name: "Finanças",
+  team_name: "Finance",
   team_max_parallel: 2,
 };
 
@@ -1178,7 +1205,7 @@ export const ACTIONS: TeamAction[] = [
     team_run_id: "run-live-1",
     ordinal: null,
     kind: "file_document",
-    payload: JSON.stringify({ path: "financas/2026-10/exceptions.md", title: "October exceptions" }),
+    payload: JSON.stringify({ path: "finance/2026-10/exceptions.md", title: "October exceptions" }),
     why: "The exception list is what the accountant will ask for first.",
     /* Granted `allow`: nobody decides, and it happens on the next tick. */
     proposal_id: null,
@@ -1192,7 +1219,7 @@ export const ACTIONS: TeamAction[] = [
 /** The department the preview's team actions and recruit come from, as the daemon joins it. */
 const DEPARTMENT = {
   team_run_id: "run-live-1",
-  team_name: "Finanças",
+  team_name: "Finance",
   team_request: "Reconcile the October invoices against the bank statement",
 };
 
@@ -1297,7 +1324,7 @@ const PROJECT_KNOWLEDGE: Known[] = [
   known({ id: 3, layer: "episodic", title: "Gate flaked under load", body: "Timing tests in vcs:: failed while another suite ran; each passed alone.", status: "active", observations: 2, created_at: ago(2 * DAY), activated_at: ago(2 * DAY) }),
   known({ id: 4, layer: "semantic", title: "Sidecars own their DB", body: "Each sidecar keeps its own store.", status: "superseded", source: "run", ended_at: ago(4 * DAY), created_at: ago(12 * DAY) }),
   /* Scoped to an agent, a team, another project and the machine: what the Memory section of
-     the Auditor Sénior's editor and of Finanças's Charter shows, and the Brain's queue. */
+     the Senior Auditor's editor and of Finance's Charter shows, and the Brain's queue. */
   known({ id: 5, layer: "semantic", source: "run", generator: null, scope_kind: "agent", scope_id: "auditor", status: "active", activated_at: ago(6 * DAY),
     title: "Reconcile against the bank export, not the ledger", body: "The ledger lags a day; the bank export is the second source that settles a disagreement.", shown_count: 14, outcome_count: 9, green_count: 8 }),
   known({ id: 6, source: "run", generator: null, scope_kind: "agent", scope_id: "auditor", status: "active", activated_at: ago(2 * DAY), layer: "procedural", kind: "skill",
@@ -1482,19 +1509,10 @@ export const TEAM_ACTION_PROPOSALS: Proposal[] = ACTIONS.map((action) => ({
 /* ------------------------------------------------------------- the agents -- */
 
 /**
- * The catalogue, pinned to the app's own type.
+ * The catalogue, pinned to the app's own type: a builder that returns `Agent`, so a field
+ * renamed in the núcleo breaks the build instead of drifting through `answer`'s `unknown` return.
  *
- * It was nine copies of one row built by `NAMES.map` into an untyped object,
- * and every part of it that mattered was wrong: `speciality: ""` on all nine
- * when `agent::validate` refuses an empty one, `prompt: ""` likewise, and
- * `tool_policy: "read_only"` — a value the daemon has never accepted. `tsc`
- * never saw any of it, because the array went into `answer`'s `unknown` return
- * with nothing on the way to check it. That is precisely the drift the note on
- * the budget fixture below warns about, and the fix is the same one: a builder
- * that returns `Agent`, so a field renamed in the núcleo breaks the build.
- *
- * The ids are load-bearing — `TEAMS` above points at them — so they stay as
- * they were. Awkward on purpose, as the header asks: a renamed agent whose id
+ * The ids are load-bearing — `TEAMS` above points at them. Awkward on purpose, as the header asks: a renamed agent whose id
  * no longer matches, four rows with no model of their own, a `local` engine, an
  * agent with no tools, two nobody employs, and a name long enough to test the
  * column.
@@ -1522,15 +1540,17 @@ export const AGENTS: Agent[] = [
     speciality: "Runs the books: reconciles the ledger and decides what is worth chasing.",
     prompt: "You are the controller. Reconcile first, judge second, and never guess at a figure.",
     model: "claude-opus-5",
+    area: "coding",
     updated_at: ago(3 * DAY),
   }),
   /* Renamed after it was created, which is the permanent state of the id and the
      name disagreeing — and the one fact only this page can show. */
   agent({
     id: "auditor",
-    name: "Auditor Sénior",
+    name: "Senior Auditor",
     speciality: "Checks the controller's work and says so plainly when it does not add up.",
     prompt: "You audit. Assume the number is wrong until the second source agrees with it.",
+    area: "review",
     updated_at: ago(11 * DAY),
   }),
   agent({
@@ -1539,6 +1559,7 @@ export const AGENTS: Agent[] = [
     speciality: "Goes and finds the thing nobody has bothered to look up yet.",
     prompt: "You research. Cite where each claim came from, or do not make it.",
     model: "claude-sonnet-5",
+    area: "research",
     updated_at: ago(21 * DAY),
   }),
   /* No tools at all — a policy that decides what the agent can do, and reads as
@@ -1614,8 +1635,8 @@ export const AGENTS: Agent[] = [
   /* A long name, renamed, on nobody's roster: the row that tells you whether the
      column widths were chosen or merely happened. */
   agent({
-    id: "revisor-de-contratos",
-    name: "Revisor de contratos, cláusulas e anexos",
+    id: "contract-reviewer",
+    name: "Reviewer of contracts, clauses and annexes",
     speciality:
       "Reads a contract end to end and lists what changed since the last version, including the annexes nobody opens.",
     prompt: "You review contracts. Quote the clause, then say what it now means.",
@@ -1638,18 +1659,11 @@ export const AGENTS: Agent[] = [
  * project silently, `charlie` has never been given a folder, and `delta` has a
  * folder and no rules at all — which is ordinary and must not read as a fault.
  *
- * **`alpha` is `promotable`, and it is the only one.** Until it was, no fixture
- * here had ever earned the third mode segment, so no shot had ever photographed
- * that segment enabled — and none could photograph what it says once armed. The
- * consequence sentence rode inside the segment as its armed label, wrapped, and
- * grew the roster row from 90.6 to 125.0 pixels under the pointer about to press
- * it again: a regression that shipped precisely because the state it broke had
- * no picture. It is `shadow` with every class clearing the bar and two of them
- * withheld, which is what the núcleo asks for, and it keeps `3 of 4` proposal
- * slots so the armed sentence in the shot is the sentence the tests pin. `delta`
- * took over the 2-of-5 classes, so the "still short of the bar" blocker is still
- * photographed somewhere — a folder with no RULES is not contradicted by having
- * shadow classes short of the bar.
+ * **`alpha` is `promotable`, and it is the only one**, so the third mode segment is photographed
+ * enabled and armed. It is `shadow` with every class clearing the bar and two of them withheld,
+ * which is what the núcleo asks for, and it keeps `3 of 4` proposal slots so the armed sentence
+ * in the shot is the sentence the tests pin. `delta` holds the 2-of-5 classes, so the "still short
+ * of the bar" blocker is still photographed somewhere.
  */
 function project(overrides: Partial<ProjectSummary>): ProjectSummary {
   return {
@@ -1719,11 +1733,6 @@ export const PROJECTS: ProjectSummary[] = [
 /**
  * Three rows through the queue that serialises every push, merge and rebase.
  *
- * There was no branch for this route at all, so every GET fell through to `[]` and the
- * queue photographed as "nothing has been through" on every surface that reads it. That is
- * the worst kind of missing fixture: an empty list is a legitimate state, so the picture
- * looked fine and simply showed a panel nobody had ever seen do anything.
- *
  * Two of the three want a person and one does not, which is the whole shape of the panel:
  * `escalated` means somebody owns a conflict now (the queue working, not breaking),
  * `blocked` is terminal without being a failure, and `succeeded` is the history kept behind
@@ -1768,10 +1777,7 @@ export const VCS_REQUESTS: VcsRequestSummary[] = [
 /**
  * What the classifier has recorded for each project, class by class.
  *
- * The route had no branch, so the daemon fell through to `[]` and `10-project-state` said
- * "Nothing recorded in shadow yet" beside a roster row claiming 5 of 5 classes clearing the
- * bar — the contradiction reached a screen for the first time when round 8 made alpha
- * promotable. The bar is `READINESS_MIN_REVIEWED` reviews at `READINESS_MIN_AGREE_PERCENT`
+ * The bar is `READINESS_MIN_REVIEWED` reviews at `READINESS_MIN_AGREE_PERCENT`
  * agreement, per class; `ClassTally` carries no single "withheld" field, so a class the classifier
  * held back is one with `would_allow: 0` and the total sitting in `would_pend`/`would_deny`;
  * the review-quality fields (stricter/looser/unreviewed/reviewed_*) say how far a human got.
@@ -1798,8 +1804,7 @@ export const SCOREBOARD: Record<string, ClassTally[]> = {
   ],
 };
 
-/** Alpha observes, six distinct actions reviewed, two classes — the panel's half-way state. */
-/** Alpha observes, six units reviewed, all agreeing: the panel's half-way state (spec B D11). */
+/** Alpha observes, six units reviewed, all agreeing: the panel's half-way state. */
 export const JUDGE_RESOLVE_STATUS: Record<string, JudgeResolveStatus> = {
   alpha: {
     project_id: "alpha",
@@ -1808,7 +1813,7 @@ export const JUDGE_RESOLVE_STATUS: Record<string, JudgeResolveStatus> = {
   },
 };
 
-/** Spec B D11: an opt-in, so every other project reads off. */
+/** An opt-in, so every other project reads off. */
 export function judgeResolveFixture(project: string): JudgeResolveStatus {
   return (
     JUDGE_RESOLVE_STATUS[project] ?? {
@@ -2231,7 +2236,7 @@ export const CALENDAR: EventOccurrence[] = [
   /* Wednesday: more than three, so the month has to count the rest. */
   occurrence(8, "Standup", "2026-08-26T09:30:00", 15),
   occurrence(9, "Pairing on the migration", "2026-08-26T10:00:00", 120),
-  occurrence(10, "Lunch with the Vendas team", "2026-08-26T13:00:00", 60),
+  occurrence(10, "Lunch with the Sales team", "2026-08-26T13:00:00", 60),
   occurrence(11, "Security review", "2026-08-26T15:00:00", 60),
   occurrence(12, "Write up the quarter", "2026-08-26T17:00:00", 45),
 
@@ -2306,12 +2311,9 @@ export const CALENDAR_CONFIG: CalendarConfigView = {
 /**
  * Representative feed rows, including the unmapped-device state.
  *
- * Every summary is in the shape the núcleo's own writer builds, and that is the point rather than
- * decoration. Two of the row's readings are PARSED out of the summary — `waitReasonFromSummary`
- * and `readEfficiencySignal` — and the round-10 fixture's generic sentences ("job 40 is waiting",
- * "efficiency observation") parsed to `null`, so neither device had ever appeared in a shot. The
- * generic summaries also made the badge look redundant: six of twelve badge/summary pairs on
- * `06-feed.png` were the same string, which is a fact about this fixture and not about the page.
+ * Every summary is in the shape the núcleo's own writer builds: two of the row's readings are
+ * PARSED out of the summary (`waitReasonFromSummary`, `readEfficiencySignal`), and generic
+ * sentences parse to `null`.
  */
 export const FEED: FeedEntry[] = [
   { id: 14, project_id: "alpha", kind: "job_finished", summary: "job 41 finished `completed` after 6 item(s)", run_id: 41, subject: "job:41", created_at: ago(3 * MINUTE) },
@@ -2339,7 +2341,7 @@ export const FEED: FeedEntry[] = [
  * silence in it, and a week of ordinary work behind it dense enough that a lane has to fold its
  * routine sequences into one row — and fourteen rows cannot photograph either.
  *
- * The night is the one the owner approved the direction on: two lines that went wrong (a gate, a
+ * The night: two lines that went wrong (a gate, a
  * run given up on after three attempts), two held (an item that did not merge, a run the núcleo
  * restarted under), two that ask for you (an urgent e-mail, a project ready for active mode), a
  * four-hour quiet from 02:41, and the seen marker at 21:10 the evening before. Two sequences are
@@ -2359,9 +2361,9 @@ const NIGHT: Omit<FeedEntry, "id">[] = [
   { project_id: "charlie", kind: "shadow_run_completed", summary: "shadow run 900590 completed: would have opened 2 pull requests", run_id: 900590, subject: "run:900590", created_at: ago(561 * MINUTE) },
   { project_id: "charlie", kind: "vcs_request_finished", summary: "vcs request 44 landed job/54-flaky-hunt into main", run_id: null, subject: "vcs:44", created_at: ago(511 * MINUTE) },
   { project_id: null, kind: "email_digest", summary: "digest: 23 e-mails triaged, 1 urgent held for the morning", run_id: null, subject: null, created_at: ago(466 * MINUTE) },
-  { project_id: null, kind: "team_run_started", summary: "team run 31 started: Finanças on the weekly close", run_id: null, subject: "team_run:31", created_at: ago(458 * MINUTE) },
-  { project_id: null, kind: "team_action", summary: "Finanças's `ledger_summary` carried out: the Q3 ledger summary is drafted", run_id: null, subject: "team_run:31", created_at: ago(431 * MINUTE) },
-  { project_id: null, kind: "team_run_finished", summary: "team run 31 done: Finanças delivered the weekly close with 3 action(s)", run_id: null, subject: "team_run:31", created_at: ago(420 * MINUTE) },
+  { project_id: null, kind: "team_run_started", summary: "team run 31 started: Finance on the weekly close", run_id: null, subject: "team_run:31", created_at: ago(458 * MINUTE) },
+  { project_id: null, kind: "team_action", summary: "Finance's `ledger_summary` carried out: the Q3 ledger summary is drafted", run_id: null, subject: "team_run:31", created_at: ago(431 * MINUTE) },
+  { project_id: null, kind: "team_run_finished", summary: "team run 31 done: Finance delivered the weekly close with 3 action(s)", run_id: null, subject: "team_run:31", created_at: ago(420 * MINUTE) },
   { project_id: "charlie", kind: "worktree_removed", summary: "removed worktree C:/repos/charlie/.nucleos/worktrees/run-900577 after its branch merged", run_id: null, subject: "run:900577", created_at: ago(175 * MINUTE) },
   { project_id: "delta", kind: "run_retry", summary: "run 900598 attempt 1 failed, retrying: the sidecar handshake timed out", run_id: 900598, subject: "run:900598", created_at: ago(70 * MINUTE) },
   { project_id: "delta", kind: "run_retry", summary: "run 900598 attempt 2 failed, retrying: the sidecar handshake timed out", run_id: 900598, subject: "run:900598", created_at: ago(62 * MINUTE) },
@@ -2498,18 +2500,10 @@ export const HELD: PendingNotification[] = [
 /**
  * A project the size of this one, so the map can be looked at under load.
  *
- * **Generated rather than written out, and the numbers are measured and not
- * invented.** `GET /projects/nucleos/map` answers with 276 modules and 1067
- * imports -- 3.9 a file -- across communities whose sizes run from forty-odd
- * files down to three. Those are the proportions reproduced here. A tidy
- * fixture of eight boxes would photograph a picture that reads beautifully and
- * that nobody has ever seen, and the whole complaint this exists to reproduce
- * is what the drawing does when it is asked to hold a real project.
- *
- * The file names are plausible rather than real. What decides whether this
- * screen can be read is the geometry -- how many boxes, how wide a label, how
- * many communities down the side of a matrix -- and none of that changes with
- * the words in them.
+ * **Generated rather than written out, and the numbers are measured:**
+ * `GET /projects/nucleos/map` answers with 276 modules and 1067 imports -- 3.9 a file -- across
+ * communities from forty-odd files down to three. The file names are plausible rather than real;
+ * only the geometry matters.
  *
  * Deterministic, like `NOW` above and for the same reason: a screenshot taken
  * twice should be the same screenshot, so the pseudo-random walk that wires the
@@ -2730,10 +2724,7 @@ const SPECS: string[] = [
  * One conversation, so the composer can be photographed.
  *
  * The composer is the densest object in this app -- a text line, a microphone, four menus and a
- * send button inside one border -- and until now it was the one surface no shot covered. It is also
- * the surface where jsdom is least use: `Chats.test.tsx` renders every one of these controls and
- * asserts on all of them, and cannot see that a wrapper lost its rule and dropped the microphone
- * out of the box. That defect shipped and was found by a person looking at the screen.
+ * send button inside one border -- and jsdom cannot see a wrapper losing its rule.
  *
  * Rooted in a project and with tools, because that is the state where every rung of the permission
  * menu is reachable -- an unrooted conversation greys three of them and would photograph as a
@@ -2759,7 +2750,7 @@ export const CHATS: ChatSummary[] = [
     created_at: "2026-08-24T09:00:00Z",
     cwd: "C:/Projects/nucleos",
     ide_session_id: null,
-    first_message: "o que muda entre os cinco degraus?",
+    first_message: "what changes between the five rungs?",
     last_activity: "2026-08-24T09:05:00Z",
     waiting: 0,
   },
@@ -2778,8 +2769,8 @@ CHATS.push(
   {
     ...CHATS[0],
     chat_id: CHAT_RUNNING_ID,
-    title: "rever a página dos chats",
-    first_message: "põe agentes a rever a página dos chats antes do PR",
+    title: "review the chats page",
+    first_message: "put agents on reviewing the chats page before the PR",
     last_activity: "2026-08-24T09:20:00Z",
     working: true,
     activity: "working",
@@ -2847,25 +2838,25 @@ const RUNNING_DID = [
     toolCall("toolu_a1_4", "Read", "core/src/turns.rs", 12, 15),
     toolCall("toolu_a1_5", "Read", "core/src/live.rs", 15, 19),
   ]),
-  helper("toolu_a2", "Rever os testes do shell", "general-purpose", 5, null, 48_900),
+  helper("toolu_a2", "Review the shell tests", "general-purpose", 5, null, 48_900),
   ...inside("toolu_a2", [
     toolCall("toolu_a2_1", "Glob", "shell/src/**/*.test.tsx", 6, 7),
     toolCall("toolu_a2_2", "Read", "shell/src/pages/Chats.test.tsx", 7, 14),
     toolCall("toolu_a2_3", "Grep", "stopping a turn", 14, 15),
     toolCall("toolu_a2_4", "Bash", "npx vitest run src/pages/Chats.test.tsx", 16, null, { status: "running" }),
   ]),
-  helper("toolu_a3", "Procurar regressões no CSS", "Explore", 6, null, 19_200),
+  helper("toolu_a3", "Look for CSS regressions", "Explore", 6, null, 19_200),
   ...inside("toolu_a3", [
     toolCall("toolu_a3_1", "Grep", ".chats-topbar", 7, 8),
     toolCall("toolu_a3_2", "Read", "shell/src/pages/chats.css", 8, null),
   ]),
-  helper("toolu_a4", "Escrever o resumo para o PR", "general-purpose", 8, 30, 12_600),
+  helper("toolu_a4", "Write the summary for the PR", "general-purpose", 8, 30, 12_600),
   ...inside("toolu_a4", [
     toolCall("toolu_a4_1", "Bash", "git log --oneline -20", 9, 10),
     toolCall("toolu_a4_2", "Bash", "git diff --stat master", 10, 12),
     toolCall("toolu_a4_3", "Write", ".ai/local/pr-body.md", 25, 29),
   ]),
-  helper("toolu_a5", "Medir o tempo de arranque", "general-purpose", 9, 22, 8_300),
+  helper("toolu_a5", "Measure the startup time", "general-purpose", 9, 22, 8_300),
   ...inside("toolu_a5", [
     toolCall("toolu_a5_1", "Bash", "scripts/run-daemon.ps1 -NoStart", 10, 21, {
       result: "error: failed to remove file nucleos-core.exe (os error 5)",
@@ -2902,7 +2893,7 @@ const RUNNING_TASKS = [
   ["toolu_a2", "subagent", "general-purpose", "running", null, 48_900, null],
   ["toolu_a3", "subagent", "Explore", "running", null, 19_200, null],
   ["toolu_a4", "subagent", "general-purpose", "completed", 30, 12_600, "Resumo escrito em .ai/local/pr-body.md."],
-  ["toolu_a5", "subagent", "general-purpose", "failed", 22, 8_300, "O executável estava em uso pelo daemon."],
+  ["toolu_a5", "subagent", "general-purpose", "failed", 22, 8_300, "The executable was in use by the daemon."],
   ["toolu_b1", "background_bash", null, "running", null, null, null],
 ].map(([id, kind, type, status, to, tokens, summary], i) => ({
   id: i + 1,
@@ -2924,7 +2915,7 @@ const RUNNING_TASKS = [
 export const CHAT_RUNNING_TURNS = [
   {
     id: 2,
-    asked: "põe agentes a rever a página dos chats antes do PR",
+    asked: "put agents on reviewing the chats page before the PR",
     answer: null,
     error: null,
     status: "running",
@@ -2948,10 +2939,10 @@ export const CHAT_RUNNING_TURNS = [
 export const CHAT_TURNS = [
   {
     id: 1,
-    asked: "o que muda entre os cinco degraus?",
+    asked: "what changes between the five rungs?",
     answer:
-      "Manual pergunta por tudo o que muda alguma coisa. Edit automatically adianta as edições. " +
-      "Plan responde com um plano. Auto corre o que as regras reconhecem. Bypass não pergunta.",
+      "Manual asks before anything that changes something. Edit automatically takes the edits ahead of time. " +
+      "Plan answers with a plan. Auto runs what the rules recognise. Bypass does not ask.",
     error: null,
     status: "completed",
     cost_usd: 0.02,
@@ -3031,6 +3022,12 @@ const RUN_DETAIL = {
   advised_model: "haiku",
   advised_effort: "low",
   route_failed: null,
+  // A loose run is a chain of one: its own leg.
+  lineage: [
+    { id: 1, status: "completed", num_turns: 7, started_at: null, ended_at: null, ended_because: null, gate_status: "passed", gate_exit_code: 0, exit_code: 0 },
+  ],
+  lineage_truncated: false,
+  part_of: null,
 } satisfies RunDetail;
 
 /*
@@ -3100,6 +3097,9 @@ const LIVE_RUN_DETAIL = {
   cost_usd: null,
   num_turns: null,
   session_id: "6ea4f44e-a137-4b99-ae21-211a852c7439",
+  lineage: [
+    { id: 2, status: "running", num_turns: null, started_at: null, ended_at: null, ended_because: null, gate_status: null, gate_exit_code: null, exit_code: null },
+  ],
 } satisfies RunDetail;
 
 const LIVE_TAIL_TEXT = [
@@ -3246,7 +3246,7 @@ const CONTACTS = [
   { address: "noreply@notifications.example.net", contact_id: 2, linked_by: "implicit", display_name: null, messages_in: 3, outbound_ever: 0, first_seen: ago(9 * DAY), last_seen: ago(DAY), verdict: null },
   { address: "ana.silva@example.com", contact_id: 3, linked_by: "human", display_name: "Ana Silva", messages_in: 17, outbound_ever: 1, first_seen: ago(60 * DAY), last_seen: ago(3 * HOUR), verdict: "pin" },
   { address: "ana@silva-arquitectos.example.pt", contact_id: 3, linked_by: "implicit", display_name: "Ana Silva", messages_in: 5, outbound_ever: 0, first_seen: ago(30 * DAY), last_seen: ago(4 * DAY), verdict: null },
-  { address: "accounts.receivable.department@contabilidade-silva-e-associados.example.pt", contact_id: 4, linked_by: "implicit", display_name: "Contabilidade Silva e Associados, Departamento de Contas a Receber", messages_in: 8, outbound_ever: 1, first_seen: ago(200 * DAY), last_seen: ago(2 * HOUR), verdict: null },
+  { address: "accounts.receivable.department@contabilidade-silva-e-associados.example.pt", contact_id: 4, linked_by: "implicit", display_name: "Silva & Associates Accounting, Accounts Receivable Department", messages_in: 8, outbound_ever: 1, first_seen: ago(200 * DAY), last_seen: ago(2 * HOUR), verdict: null },
   { address: "deals@shop.example.com", contact_id: 5, linked_by: "implicit", display_name: "Shop Deals", messages_in: 96, outbound_ever: 0, first_seen: ago(300 * DAY), last_seen: ago(5 * HOUR), verdict: "mute" },
   { address: "joao@example.org", contact_id: 6, linked_by: "implicit", display_name: "João", messages_in: 1, outbound_ever: 0, first_seen: ago(2 * DAY), last_seen: ago(2 * DAY), verdict: null },
 ];
@@ -3280,7 +3280,7 @@ const CONTACT_MERGES = [
  */
 const MAIL_QUEUE = [
   { id: 1, from_addr: "mira.chen@example.com", from_name: "Mira Chen", subject: "Tuesday planning notes", received_at: ago(18 * MINUTE), triage_class: "action", triage_summary: "The team needs a reply with the agreed delivery date.", triaged_at: ago(14 * MINUTE), has_attachments: 1, sender_verdict: "pin" },
-  { id: 2, from_addr: "accounts@contabilidade.pt", from_name: "Contabilidade Silva", subject: "Q3 reconciliation — still blocked on the missing invoices, second request", received_at: ago(2 * HOUR), triage_class: "urgent", triage_summary: "The accountant cannot close Q3 until invoices 2291 and 2304 are sent; this is the second time they have asked.", triaged_at: ago(2 * HOUR - 4 * MINUTE), has_attachments: 0, sender_verdict: null },
+  { id: 2, from_addr: "accounts@contabilidade.pt", from_name: "Silva Accounting", subject: "Q3 reconciliation — still blocked on the missing invoices, second request", received_at: ago(2 * HOUR), triage_class: "urgent", triage_summary: "The accountant cannot close Q3 until invoices 2291 and 2304 are sent; this is the second time they have asked.", triaged_at: ago(2 * HOUR - 4 * MINUTE), has_attachments: 0, sender_verdict: null },
   { id: 3, from_addr: "noreply@github.com", from_name: "GitHub", subject: "[nucleos] Dependabot opened 3 pull requests", received_at: ago(3 * HOUR), triage_class: null, triage_summary: null, triaged_at: null, has_attachments: 0, sender_verdict: null },
   { id: 4, from_addr: "newsletter@rustweekly.dev", from_name: null, subject: "This Week in Rust 612", received_at: ago(5 * HOUR), triage_class: "noise", triage_summary: null, triaged_at: ago(5 * HOUR - 3 * MINUTE), has_attachments: 0, sender_verdict: "mute" },
   { id: 5, from_addr: "joao.pereira@example.pt", from_name: "João Pereira", subject: null, received_at: ago(9 * HOUR), triage_class: "info", triage_summary: "Confirms the office is closed on Friday for the holiday.", triaged_at: ago(9 * HOUR - 2 * MINUTE), has_attachments: 0, sender_verdict: null },
@@ -3302,6 +3302,88 @@ const EMAIL_CONFIG = {
   retain_bodies_days: 30,
   local_triage_disabled: null,
 } satisfies EmailConfigView;
+
+const STRING_LIST_SCHEMA: SchemaNode = { type: "array", items: { type: "string" } };
+
+/**
+ * The machine settings documents the Settings tab and the Channels details edit, with the schema the
+ * núcleo would serve beside each. A PUT stores the body and bumps the version, so a save in the preview
+ * reads back; nothing survives a reload.
+ */
+const PREVIEW_SETTINGS: Record<string, { schema: SchemaNode; body: Record<string, unknown>; version: number }> = {
+  email: {
+    version: 3,
+    body: {
+      enabled: EMAIL_CONFIG.enabled,
+      host: EMAIL_CONFIG.host,
+      username: EMAIL_CONFIG.username,
+      mailbox: EMAIL_CONFIG.mailbox,
+      sent_mailbox: EMAIL_CONFIG.sent_mailbox,
+      poll_interval_secs: EMAIL_CONFIG.poll_interval_secs,
+      notify_classes: EMAIL_CONFIG.notify_classes,
+      digest_hour_utc: EMAIL_CONFIG.digest_hour_utc,
+      retain_bodies_days: EMAIL_CONFIG.retain_bodies_days,
+    },
+    schema: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean", title: "Enabled" },
+        host: { type: "string", title: "Host" },
+        username: { type: "string", title: "Username" },
+        mailbox: { type: "string", title: "Mailbox" },
+        sent_mailbox: { type: ["string", "null"], title: "Sent mailbox" },
+        poll_interval_secs: { type: "integer", title: "Poll interval (s)", minimum: 30 },
+        notify_classes: { ...STRING_LIST_SCHEMA, title: "Notify classes" },
+        digest_hour_utc: { type: "integer", title: "Digest hour (UTC)", minimum: 0, maximum: 23 },
+        retain_bodies_days: { type: "integer", title: "Retain bodies (days)", minimum: 0 },
+      },
+    },
+  },
+  voice: {
+    version: 2,
+    body: {
+      hotkey: "Ctrl+Shift+D",
+      memo_hotkey: "Ctrl+Shift+M",
+      cleanup_model: "local/whisper-cleanup",
+      cleanup_prompt: "Tidy the transcript. Keep the words; drop the ums.",
+      retain_dictations_days: 30,
+      max_capture_seconds: 120,
+      max_body_bytes: 8 * 1024 * 1024,
+      hints: ["NucleOS", "núcleo", "worktree", "autopilot", "sidecar"],
+    },
+    schema: {
+      type: "object",
+      properties: {
+        hotkey: { type: "string", title: "Hotkey" },
+        memo_hotkey: { type: "string", title: "Memo hotkey" },
+        cleanup_model: { type: ["string", "null"], title: "Cleanup model" },
+        cleanup_prompt: { type: "string", title: "Cleanup prompt" },
+        retain_dictations_days: { type: "integer", title: "Retain dictations (days)", minimum: 0 },
+        max_capture_seconds: { type: "integer", title: "Max capture (s)", minimum: 1 },
+        max_body_bytes: { type: "integer", title: "Max body (bytes)", minimum: 1 },
+        hints: { ...STRING_LIST_SCHEMA, title: "Hints" },
+      },
+    },
+  },
+  calendar: {
+    version: 1,
+    body: {
+      default_tz: "Europe/Lisbon",
+      working_hours_start: "09:00",
+      working_hours_end: "18:00",
+      working_weekdays: ["mon", "tue", "wed", "thu", "fri"],
+    },
+    schema: {
+      type: "object",
+      properties: {
+        default_tz: { type: "string", title: "Default timezone" },
+        working_hours_start: { type: "string", title: "Working hours start" },
+        working_hours_end: { type: "string", title: "Working hours end" },
+        working_weekdays: { ...STRING_LIST_SCHEMA, title: "Working weekdays" },
+      },
+    },
+  },
+};
 
 /**
  * Every supervised sidecar, and the second half of `/health/readout`'s story above.
@@ -3561,7 +3643,7 @@ const SIDECARS: SidecarState[] = [
   {
     name: "echo",
     state: "running",
-    started_at: "2026-09-13T06:00:00Z",
+    started_at: ago(26 * 3600_000),
     last_failure: null,
     last_failure_at: null,
     restarts: 0,
@@ -3571,17 +3653,17 @@ const SIDECARS: SidecarState[] = [
   {
     name: "email",
     state: "running",
-    started_at: "2026-09-13T06:00:00Z",
+    started_at: ago(26 * 3600_000),
     last_failure: null,
     last_failure_at: null,
     restarts: 1,
     last_line: "email: polled INBOX, 3 new",
-    last_line_at: "2026-09-13T08:55:00Z",
+    last_line_at: ago(5 * 60_000),
   },
   {
     name: "web",
     state: "running",
-    started_at: "2026-09-13T06:00:00Z",
+    started_at: ago(26 * 3600_000),
     last_failure: null,
     last_failure_at: null,
     restarts: 0,
@@ -3593,7 +3675,7 @@ const SIDECARS: SidecarState[] = [
     state: "down",
     started_at: null,
     last_failure: "could not start: The system cannot find the file specified. (os error 2)",
-    last_failure_at: "2026-09-13T08:58:00Z",
+    last_failure_at: ago(2 * 60_000),
     restarts: 14,
     last_line: null,
     last_line_at: null,
@@ -3603,13 +3685,11 @@ const SIDECARS: SidecarState[] = [
 /**
  * One quota reading, carrying every visual the notch can draw.
  *
- * Deliberately awkward rather than tidy, the rule the fixtures above follow: `claude` is the
- * vendor's own endpoint, read a minute ago, with one comfortable window and one past the warning
- * threshold; `codex` is the derived kind — computed from files on this machine, so hours old is
- * normal rather than a fault — with a window that has since rolled over and no long window at all.
- * Between them that is all four tones (`ok`, `warn`, `stale`, and the dashed `unmeasured` a missing
- * window draws), both fidelities, and a countdown in days beside one in hours. A happy path here
- * would photograph a notch that has never been asked a question.
+ * `claude` is the vendor's own endpoint, read a minute ago, with one comfortable window and one
+ * past the warning threshold; `codex` is the derived kind — computed from files on this machine,
+ * so hours old is normal — with a window that has since rolled over and no long window at all.
+ * Between them that is all four tones (`ok`, `warn`, `stale`, and the dashed `unmeasured`), both
+ * fidelities, and a countdown in days beside one in hours.
  */
 const QUOTA: QuotaReport = {
   source: "sidecar",
@@ -3683,7 +3763,7 @@ const FILES: Record<string, { name: string; is_dir: boolean; size_bytes: number;
 
 /**
  * The knowledge store: what the Brain's queue waits on, and what the Memory
- * section of the Auditor Sénior's editor and of Finanças's Charter shows.
+ * section of the Senior Auditor's editor and of Finance's Charter shows.
  */
 function scopedKnown(row: Partial<Known> & Pick<Known, "id" | "scope_kind" | "scope_id" | "title" | "body" | "status">): Known {
   return {
@@ -3735,6 +3815,102 @@ const LOADOUT_PREVIEW = {
 };
 
 export const KNOWLEDGE: Known[] = [...PROJECT_KNOWLEDGE, ...SCOPED_KNOWLEDGE];
+
+function areaRow(over: Partial<AreaRowView> & Pick<AreaRowView, "id" | "title" | "body">): AreaRowView {
+  return {
+    trial: false,
+    source: "study",
+    evidence: null,
+    trial_started_at: null,
+    shown_count: 0,
+    outcome_count: 0,
+    green_count: 0,
+    exam: null,
+    ...over,
+  };
+}
+
+export const AREA_LIST: AreaSummary[] = [
+  { slug: "coding", display_name: "Coding", permanent: 3, trial: 2, agents: 1, study_in_flight: false, last_study_at: ago(2 * DAY) },
+  { slug: "review", display_name: "Review", permanent: 2, trial: 1, agents: 1, study_in_flight: true, last_study_at: ago(5 * DAY) },
+  { slug: "research", display_name: "Research", permanent: 1, trial: 0, agents: 1, study_in_flight: false, last_study_at: null },
+];
+
+export const AREA_VIEWS: Record<string, AreaView> = {
+  coding: {
+    slug: "coding",
+    display_name: "Coding",
+    study_in_flight: false,
+    last_study_at: ago(2 * DAY),
+    rows: [
+      areaRow({
+        id: 9101,
+        title: "Run the narrowest test first",
+        body: "Start with the single failing test before the suite.",
+        trial: true,
+        trial_started_at: ago(3 * DAY),
+        shown_count: 6,
+        outcome_count: 4,
+        green_count: 3,
+        exam: { rounds: 1, gain: 0.4 },
+      }),
+      areaRow({
+        id: 9102,
+        title: "Read the caller before changing a signature",
+        body: "List every caller first, then edit.",
+        trial: true,
+        trial_started_at: ago(1 * DAY),
+        shown_count: 1,
+        exam: { rounds: 0, gain: null },
+      }),
+      areaRow({
+        id: 9103,
+        title: "Keep a diff small",
+        body: "One concern per commit.",
+        source: "seed",
+        shown_count: 40,
+        outcome_count: 31,
+        green_count: 27,
+      }),
+      areaRow({
+        id: 9104,
+        title: "Name the failing assertion in the commit",
+        body: "State which check was red and why.",
+        source: "distiller",
+        evidence: JSON.stringify([{ t: "run", id: 812 }]),
+        shown_count: 18,
+        outcome_count: 12,
+        green_count: 10,
+      }),
+      areaRow({
+        id: 9105,
+        title: "Prefer a typed builder to a literal",
+        body: "A builder fails the build when the type drifts.",
+        shown_count: 22,
+        outcome_count: 15,
+        green_count: 12,
+      }),
+    ],
+  },
+  review: {
+    slug: "review",
+    display_name: "Review",
+    study_in_flight: true,
+    last_study_at: ago(5 * DAY),
+    rows: [
+      areaRow({ id: 9201, title: "Check the boundary, not the middle", body: "Edge values catch most defects.", trial: true, trial_started_at: ago(2 * DAY), exam: { rounds: 0, gain: null } }),
+      areaRow({ id: 9202, title: "Ask for the failing case", body: "A claim of a bug comes with a reproduction.", shown_count: 9 }),
+      areaRow({ id: 9203, title: "Read the test before the code", body: "The test states the intent.", source: "seed", shown_count: 12 }),
+    ],
+  },
+  research: {
+    slug: "research",
+    display_name: "Research",
+    study_in_flight: false,
+    last_study_at: null,
+    rows: [areaRow({ id: 9301, title: "Cite the source", body: "Every figure names where it came from.", source: "seed" })],
+  },
+};
 
 /*
   The themes the Brain groups notes and knowledge under: two accepted (one carrying its synthesis,
@@ -3796,8 +3972,8 @@ const themeRow = (t: ThemeDetail): ThemeRow => ({
 });
 
 /**
- * The tools beyond the base: what the Tools section of the Auditor Sénior's editor and of
- * Finanças's Charter shows, and what the Brain's "Tools to approve" waits on.
+ * The tools beyond the base: what the Tools section of the Senior Auditor's editor and of
+ * Finance's Charter shows, and what the Brain's "Tools to approve" waits on.
  */
 const LOADOUT_TOOLS: LoadoutTool[] = [
   { id: 1, owner_kind: "agent", owner_id: "auditor", tool: "web_read", status: "active", source: "request",
@@ -3847,9 +4023,43 @@ export function answer(path: string, init?: RequestInit): unknown {
     } satisfies Concurrency;
   }
 
+  // The account pool (System > Accounts): a subscription near its 5h ceiling, an API key that is
+  // paused, and a Codex login that expired, so every state badge and meter has a row to land on.
+  if (path === "/accounts" && init?.method === undefined) {
+    const window = (name: string, used: number | null, resetsInMs: number | null, stale = false) => ({
+      name,
+      used_fraction: used,
+      resets_at: resetsInMs === null ? null : new Date(NOW + resetsInMs).toISOString(),
+      stale,
+    });
+    return {
+      engines: ["claude", "codex"],
+      accounts: [
+        {
+          id: "claude:work", engine: "claude", provider: "anthropic", label: "work", kind: "subscription",
+          state: "active", is_default: true, created_at: ago(40 * DAY), updated_at: ago(2 * MINUTE), live_sessions: 3,
+          usage: { source: "oauth", read_at: ago(2 * MINUTE), windows: [window("5h", 0.82, 70 * MINUTE), window("7d", 0.46, 3 * DAY)] },
+        },
+        {
+          id: "claude:api", engine: "claude", provider: "anthropic", label: "api-overflow", kind: "api_key",
+          state: "paused", is_default: false, created_at: ago(18 * DAY), updated_at: ago(2 * DAY), live_sessions: 0,
+          usage: null,
+        },
+        {
+          id: "codex:personal", engine: "codex", provider: "openai", label: "personal", kind: "subscription",
+          state: "needs_login", is_default: false, created_at: ago(25 * DAY), updated_at: ago(6 * HOUR), live_sessions: 0,
+          usage: { source: "cli", read_at: ago(6 * HOUR), windows: [window("5h", 0.12, null, true), window("7d", null, null, true)] },
+        },
+      ],
+    } satisfies AccountsResponse;
+  }
+  if (path === "/account-pool/default") return { choice: "auto" };
+
   if (path === "/jobs" || path.startsWith("/jobs?")) return [JOB];
   if (/^\/jobs\/\d+$/.test(path)) return JOB_VIEW;
   if (path === "/route/report" || path.startsWith("/route/report?")) return ROUTE_REPORT;
+  // The OS sandbox has no backend yet, which is what the real daemon answers today.
+  if (path === "/sandbox/status") return { state: "no_backend", banner: "sandbox por implementar" };
   if (/^\/runs\/\d+\/stop$/.test(path)) return RUN_STOP;
   if (/^\/runs\/2\/tail\?since=0$/.test(path)) {
     return { text: LIVE_TAIL_TEXT, next: LIVE_TAIL_TEXT.length, live: true } satisfies RunTailChunk;
@@ -4047,7 +4257,30 @@ export function answer(path: string, init?: RequestInit): unknown {
     ];
   }
   if (path === "/system/autostart" && init?.method === undefined) {
-    return { mode: "at-login", at_boot: false, needs_password: true, why_not: null };
+    return { mode: "at-login", at_boot: true, needs_password: true, why_not: null };
+  }
+  if (path === "/settings") {
+    return Object.entries(PREVIEW_SETTINGS).map(([name, doc]) => ({
+      scope: "machine",
+      name,
+      kind: "machine",
+      takes_effect: "when the daemon restarts",
+      present: true,
+      unreadable: false,
+      version: doc.version,
+    }));
+  }
+  const settingsDoc = /^\/settings\/machine\/([^/]+)(\/history)?$/.exec(path);
+  if (settingsDoc !== null && Object.prototype.hasOwnProperty.call(PREVIEW_SETTINGS, settingsDoc[1])) {
+    const doc = PREVIEW_SETTINGS[settingsDoc[1]];
+    if (settingsDoc[2] !== undefined) return [];
+    if (init?.method === "PUT") {
+      const sent = JSON.parse(String(init.body)) as { body: Record<string, unknown> };
+      doc.body = sent.body;
+      doc.version += 1;
+      return { version: doc.version };
+    }
+    return { body: doc.body, version: doc.version, schema: doc.schema };
   }
   if (path === "/config/machine" && init?.method === undefined) return MACHINE_CONFIG;
   if (path === "/config/distiller" && init?.method === undefined) return { model: "cloud" };
@@ -4062,7 +4295,8 @@ export function answer(path: string, init?: RequestInit): unknown {
   }
   if (path === "/config/capture" && init?.method === undefined) return { answer_days: 5, digest_hour: 18 };
   if (path === "/capture-digests") return [];
-  if (path === "/config/embedding" && init?.method === undefined) return { model: "nomic-embed-text" };
+  if (path === "/config/embedding" && init?.method === undefined) return { model: "qwen3-embedding:0.6b" };
+  if (path === "/config/local-models") return { installed: ["qwen3:8b", "llama3.2:3b"] };
   if (path === "/config/secrets" && init?.method === undefined) return { secrets: MACHINE_SECRETS };
   if (route === "/notifications/policy") {
     const channel = query.get("channel");
@@ -4375,8 +4609,8 @@ export function answer(path: string, init?: RequestInit): unknown {
     const op = (JSON.parse(String(init.body ?? "{}")) as { op?: { op?: string } }).op?.op;
     const stdout =
       op === "run_list"
-        ? "completed\tsuccess\tgates\tmaster\ncompleted\tfailure\tgates\tfeat/leitor-de-comandos\n"
-        : "12\tfeat: leitor de comandos\tfeat/leitor-de-comandos\tOPEN\n";
+        ? "completed\tsuccess\tgates\tmaster\ncompleted\tfailure\tgates\tfeat/command-reader\n"
+        : "12\tfeat: command reader\tfeat/command-reader\tOPEN\n";
     return { status: "ran", operation: op ?? "pr_list", exit_code: 0, stdout, output_tail: "" } satisfies ReadOutcome;
   }
   if (route === "/github/declarable-ops") {
@@ -4415,10 +4649,10 @@ export function answer(path: string, init?: RequestInit): unknown {
           behind: 0,
           measured: true,
           last_commit_at: ago(2 * 3_600_000),
-          last_subject: "merge feat/inspector-de-projectos into master",
+          last_subject: "merge feat/project-inspector into master",
         },
         {
-          name: "feat/leitor-de-comandos",
+          name: "feat/command-reader",
           ahead: 7,
           behind: 15,
           measured: true,
@@ -4607,6 +4841,11 @@ export function answer(path: string, init?: RequestInit): unknown {
     );
   }
   if (path === "/knowledge") return KNOWLEDGE;
+  if (path === "/areas" && init?.method === undefined) return AREA_LIST;
+  const areaSlug = /^\/areas\/([^/]+)$/.exec(path);
+  if (areaSlug !== null && init?.method === undefined) return AREA_VIEWS[decodeURIComponent(areaSlug[1])] ?? null;
+  // Stateless write like every other here: the owner's choice answers, changes nothing.
+  if (/^\/agents\/[^/]+\/area$/.test(path) && init?.method === "PUT") return undefined;
   if (splitQuery(path)[0] === "/themes" && init?.method === undefined) {
     const state = splitQuery(path)[1].get("state");
     return THEMES.filter((t) => state === null || t.state === state).map(themeRow);
@@ -4626,6 +4865,9 @@ export function answer(path: string, init?: RequestInit): unknown {
   if (path === "/capture-requests?state=all") return OPEN_CAPTURES;
   const ownerNote = /^\/owner-notes\/(\d+)$/.exec(path);
   if (ownerNote !== null && init?.method === undefined) return noteDetail(Number(ownerNote[1]));
+  if (path === "/council") return COUNCILS;
+  if (path === "/council/config") return COUNCIL_CONFIG;
+  if (path === "/council/11") return COUNCIL_VIEW;
   if (path === "/proposals") return PROPOSALS;
   if (path === "/proposals/team-actions") return TEAM_ACTION_PROPOSALS;
   if (path === "/proposals/recruits") return RECRUITS;
@@ -4701,10 +4943,7 @@ function splitQuery(path: string): [string, URLSearchParams] {
  * The routes that answer with text rather than JSON.
  *
  * `get_project_cat` and `get_project_diff` return a bare `String`, so the shell
- * reads them through `apiText` and not `apiFetch`. Without this split the
- * preview would hand both of them a JSON body and photograph a file whose
- * entire contents were `[]` — which is exactly the defect `Projects.test.tsx`
- * mocks two clients to avoid.
+ * reads them through `apiText` and not `apiFetch`; a JSON body would show a file containing `[]`.
  *
  * `null` means *not a text route*, which is different from a text route with
  * nothing in it: an empty file and a clean tree are both real answers.

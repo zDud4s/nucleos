@@ -2,39 +2,25 @@
 //!
 //! The intention layer of a project's map: what a spec decided, one line at a time.
 //!
-//! **Pure, and that is what makes the hard part testable.** The prompt and the parse are where the
-//! design of this slice actually lives, and a function that needs a model running to be exercised
-//! is a function nobody exercises. Nothing here knows what SQL is, what HTTP is, or which model
-//! answered — it takes text and returns data. `map/store.rs` holds the rows, `http.rs` holds the
-//! routes, and the runner that answers is chosen by whoever calls.
+//! Pure: the prompt and the parse take text and return data, so they are testable without a
+//! model running. Nothing here knows SQL, HTTP or which model answered; `map/store.rs` holds the
+//! rows, `http.rs` the routes, and the caller chooses the runner.
 //!
-//! **The map does not read a decision table; it provokes one.** Two of this repository's 38 specs
-//! carry a numbered decision table, so reading one is not a strategy. A model reads the document
-//! and proposes; the owner approves line by line; nothing reaches the map unapproved — §4.
-//!
-//! **The model compresses, and never certifies.** This is a model reading a document a model
-//! helped write, and that objection is fair. What answers it is the shape of the product: twelve
-//! numbered lines are read in two minutes, and the step that does not happen today — the owner
-//! looking — starts happening. Nothing here decides anything; it makes a thousand lines small
+//! A model reads the document and proposes, the owner approves line by line, and nothing reaches
+//! the map unapproved. The model compresses and never certifies: it makes a long document small
 //! enough that human attention fits again.
 
 use serde::{Deserialize, Serialize};
 
-/// What kind of decision this is, and therefore what it will one day ask of the owner (§4.1).
+/// What kind of decision this is, and so what it will one day ask of the owner.
 ///
-/// **Two variants, and the missing third is the point.** §4.1 names three kinds. Type A — about
-/// scope, process, or the document itself — can be implemented by no code and asks nothing of
-/// anybody, so it is dropped when the extraction is approved and never stored. Giving it a variant
-/// here would make it a row this table can hold, and the whole argument for dropping it is that it
-/// cannot be one.
+/// Two variants on purpose. A third kind (about scope, process or the document itself) can be
+/// implemented by no code and asks nothing of anybody, so it is dropped on approval and never
+/// stored; a variant would make it a row this table can hold.
 ///
-/// **Two wire forms on purpose, and they are not interchangeable.** `as_str`/`from_wire` are the
-/// STORAGE form — `b` and `c` — which is what the `map_decisions.kind` column holds and what its
-/// `CHECK` constrains it to. The derived `Serialize`/`Deserialize` are the JSON form —
-/// `countable` and `character` — which is what the window reads, because a list meant to be
-/// approved at a glance cannot label its two kinds `b` and `c`. Both are pinned by tests below,
-/// so neither can be renamed into agreement with the other by accident: a `Kind` serialised into
-/// the column would fail its `CHECK`, and a column value handed to serde would not parse.
+/// Two wire forms, not interchangeable: `as_str`/`from_wire` are the storage form (`b`, `c`,
+/// constrained by the column's CHECK) and serde is the JSON form (`countable`, `character`) the
+/// window reads. Tests pin both so neither is renamed into agreement with the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -56,11 +42,9 @@ impl Kind {
 
     /// `b` or `c`, and nothing else.
     ///
-    /// Returns `None` rather than falling back the way [`crate::chats::Brain::from_wire`] does, and
-    /// the difference is deliberate: a brain nobody chose has a safe default, and a decision whose
-    /// kind nobody could read has none. Guessing `c` would put a stamp request in front of the
-    /// owner for something no stamp was owed on; guessing `b` would silence something that needed
-    /// looking at. Dropping the line is the only answer that claims nothing.
+    /// Returns `None` rather than falling back as [`crate::chats::Brain::from_wire`] does: a
+    /// brain nobody chose has a safe default, a decision whose kind nobody could read has none.
+    /// Guessing either kind would claim something; dropping the line claims nothing.
     pub fn from_wire(value: &str) -> Option<Self> {
         match value {
             "b" => Some(Self::Countable),
@@ -72,10 +56,6 @@ impl Kind {
 
 /// How much of a document is sent. Beyond this it is cut — at a line boundary where there is one —
 /// and the cut is stated.
-///
-/// Not a token count, because this module does not know which model will answer and the two runners
-/// it feeds count differently. Bytes are the honest unit for a limit whose only job is to keep one
-/// document from being larger than any of them.
 pub const MAX_SPEC_BYTES: usize = 60_000;
 
 /// The document, cut at a line if it must be, and whether it was.
@@ -83,11 +63,9 @@ fn bounded(source: &str) -> (&str, bool) {
     if source.len() <= MAX_SPEC_BYTES {
         return (source, false);
     }
-    // Backed off to a character boundary before slicing at all. These specs are Portuguese, so
-    // byte 60_000 lands inside a `ç`, an `ã` or a `§` often enough, and `&source[..60_000]`
-    // panics there rather than truncating. A daemon that died because a document happened to be
-    // the wrong length would be the worst shape this failure could take — invisible until the one
-    // spec that triggers it, and then fatal.
+    // Backed off to a character boundary before slicing: these specs are Portuguese, so byte
+    // 60_000 often lands inside a `ç`, an `ã` or a `§`, and `&source[..60_000]` would panic
+    // instead of truncating.
     let mut ceiling = MAX_SPEC_BYTES;
     while ceiling > 0 && !source.is_char_boundary(ceiling) {
         ceiling -= 1;
@@ -98,16 +76,13 @@ fn bounded(source: &str) -> (&str, bool) {
 
 /// What to ask a model about one spec.
 ///
-/// **The whole design of this slice is in this string**, so it is worth saying what each rule is
-/// buying. A model that invents produces an approved line nothing decided, and the owner then owes
-/// a stamp on it forever — that is the failure that makes the map worse than no map. A line with no
-/// section can never be anchored to code, so it sits in the list being neither true nor false. And
-/// the three kinds are what decide whether this costs an afternoon a week or thirty seconds a day,
-/// which is why they are spelled out rather than named.
+/// Each rule has a cost behind it. A model that invents produces an approved line nothing
+/// decided, which the owner then owes a stamp on forever. A line with no section can never be
+/// anchored to code. The three kinds are spelled out because they decide how much the owner
+/// has to read.
 ///
-/// Deliberately says nothing about the document's language. These specs are Portuguese and the
-/// decisions must come back in the document's own words: a translated decision is a paraphrase, and
-/// a paraphrase is exactly the thing the owner cannot check at a glance.
+/// Says nothing about the document's language: decisions must come back in the document's own
+/// words, since a translation is a paraphrase the owner cannot check at a glance.
 pub fn extraction_prompt(spec_slug: &str, source: &str) -> String {
     let (body, was_cut) = bounded(source);
     let cut_note = if was_cut {
@@ -157,9 +132,8 @@ pub fn extraction_prompt(spec_slug: &str, source: &str) -> String {
 pub struct Extracted {
     /// The heading it came from, verbatim. Without this it can never be joined to code.
     pub section: String,
-    /// Its place in the list the owner reads, 1-based. Counts what survived the parse, not what
-    /// the model proposed — a list numbered with gaps invites the question "where is 3?", and the
-    /// answer would be "it was malformed", which is not the owner's business.
+    /// Its place in the list the owner reads, 1-based. Counts what survived the parse, so the
+    /// numbering never has gaps for lines that were malformed.
     pub ordinal: i64,
     pub text: String,
     pub kind: Kind,
@@ -167,21 +141,18 @@ pub struct Extracted {
 
 #[derive(Deserialize)]
 struct RawAnswer {
-    /// Untyped elements on purpose. A `Vec<RawDecision>` fails the WHOLE array when one element is
-    /// not an object — `{"decisions":[{...good...}, 42]}` returned nothing at all — and an empty
-    /// list is this module's word for "this document decided nothing". A malformed line must cost
-    /// its own row and no others.
+    /// Untyped elements on purpose: a `Vec<RawDecision>` fails the whole array when one element is
+    /// not an object (`[{...good...}, 42]`), and an empty list means "this document decided
+    /// nothing". A malformed line must cost its own row and no others.
     decisions: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct RawDecision {
-    /// `Option<String>` and not `String`, because `#[serde(default)]` fills in for an ABSENT key
-    /// and does nothing at all for a key present as `null`. The prompt tells the model to "leave it
-    /// out" when it cannot name a heading, and a model constrained to emit JSON answers that with
-    /// `"section": null` at least as readily as by omitting the key. Typed as `String`, that single
-    /// null failed the whole batch: nine good decisions thrown away because a tenth had one odd
-    /// field, and the owner told the document decided nothing.
+    /// `Option<String>`, because `#[serde(default)]` covers an absent key but not one present as
+    /// `null`, and a model told to "leave it out" answers `"section": null` as readily. Typed as
+    /// `String`, that single null failed the whole batch and the owner was told the document
+    /// decided nothing.
     #[serde(default)]
     section: Option<String>,
     #[serde(default)]
@@ -192,15 +163,12 @@ struct RawDecision {
 
 /// The decisions in a model's answer, or none.
 ///
-/// **Never fails, and that is deliberate.** Every failure here — unparseable JSON, prose around it,
-/// a kind nobody can read, a line with no section — means the same thing to the person who pressed
-/// the button: this spec produced nothing, press again or pick another brain. A `Result` would ask
-/// the route to turn four different noises into one sentence anyway, and an error that always
-/// becomes the same sentence is a longer way of writing an empty list.
+/// Never fails, on purpose: unparseable JSON, prose around it, a kind nobody can read and a line
+/// with no section all mean the same to the owner (this spec produced nothing), so a `Result`
+/// would be a longer way of writing an empty list.
 ///
-/// A line missing its section, missing its text, or carrying a kind that is not `b` or `c` is
-/// dropped rather than repaired. §4.1's type A arrives here as `"a"` and is dropped by exactly the
-/// same rule, which is what the missing `Kind` variant buys.
+/// A line missing its section or text, or with a kind other than `b` or `c`, is dropped rather
+/// than repaired; the dropped third kind arrives as `"a"` and goes by the same rule.
 pub fn parse_extraction(answer: &str) -> Vec<Extracted> {
     let Some(raw) =
         json_object(answer).and_then(|slice| serde_json::from_str::<RawAnswer>(slice).ok())
@@ -240,15 +208,6 @@ pub fn parse_extraction(answer: &str) -> Vec<Extracted> {
 ///
 /// Models wrap JSON in prose and in fences, most of them at least sometimes. Refusing those answers
 /// would send the owner back to press the button again for a reason that was never theirs.
-///
-/// Deliberately not a JSON scanner: it takes the first `{` and the last `}`, which is wrong for an
-/// answer containing two separate objects and right for every answer this has actually been handed.
-/// The cost of being wrong is an empty list and a second press.
-///
-/// Shared with `map::triage::parse_answer` rather than respelled there, which is the model's
-/// second entrance (§6) unwrapping the same habit at the other end of the feature. Two spellings of
-/// *find the JSON a model buried in prose* would be two answers to that question, and the one that
-/// drifted would be found by whichever half of the map stopped working.
 pub fn json_object(answer: &str) -> Option<&str> {
     let start = answer.find('{')?;
     let end = answer.rfind('}')?;
@@ -257,16 +216,9 @@ pub fn json_object(answer: &str) -> Option<&str> {
 
 /// The shape a local model is sampled into.
 ///
-/// A grammar the sampler enforces, which the CLI path has no equivalent of — there the shape is
+/// A grammar the sampler enforces, which the CLI path has no equivalent of: there the shape is
 /// asked for in the prompt and checked afterwards by [`parse_extraction`]. Both arms end at that
-/// same parse, so a local answer is not trusted more for having been constrained; it is only
-/// likelier to arrive well-formed. This is the same posture `web::summarise` takes.
-///
-/// **`a` is admitted here on purpose, and dropped afterwards.** §4.1's type A must not become a
-/// row, and a grammar offering only `b` and `c` looks like the way to guarantee that. It is the
-/// opposite: it leaves the model nowhere to put a type A, so one arrives mislabelled as `b` or `c`
-/// rather than dropped. The grammar would be manufacturing the wrong answer instead of preventing
-/// it. [`Kind::from_wire`] drops `a`, in the one place that drop already lives.
+/// same parse, so a constrained answer is likelier to be well-formed but not trusted more.
 fn extraction_format() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -290,47 +242,16 @@ fn extraction_format() -> serde_json::Value {
 }
 
 /// How many `assistant` events one question may emit before the daemon stops reading.
-///
-/// **Both of the model's entrances, and not just this one.** §6 has the model compress twice — a
-/// spec into decisions here, one node into a judgement in `map::triage` — and both go
-/// through [`ask_once`], so this ceiling governs both. It was named for extraction while extraction
-/// was the only caller; the name was corrected rather than left to imply that the triager runs
-/// under a rule nobody wrote down.
-///
-/// **Not `1`, and the reason is that the ceiling counts something other than what "ask once" means.**
-/// [`crate::execution::runner::over_turn_ceiling`] is `turns >= ceiling` and
-/// [`crate::execution::runner::TurnCounter`] counts every new `assistant` message AND every `turn.completed`
-/// event, so `Some(1)` breaks the stream ON the first assistant message — before the `result` event
-/// carrying the answer has been read. The cloud arm would then return a truncated transcript and
-/// `TURN_CEILING_EXIT_CODE` for every run that had in fact succeeded, which the exit-code check
-/// below would turn into a reported failure. `the_turn_ceiling_lets_the_answer_arrive` pins both
-/// halves of that against the runner's own pure functions.
-///
-/// **A margin rather than a budget, and it brakes nothing that could run away.** The ceiling exists
-/// to stop a tool loop, and [`crate::execution::runner::ToolPolicy::None`] leaves no tool to loop on: the model
-/// is handed a document, answers, and the process ends. What this has to survive is one answer
-/// arriving as more than one event — a `turn.completed` beside the `assistant` is already two — not
-/// a run that will not converge. Four is that margin and nothing more; it is not a number this is
-/// expected to approach.
 const MAX_ANSWER_TURNS: i64 = 4;
 
 /// Who is being asked, which is the whole of the owner's choice.
 ///
-/// **Two arms and not one, and the reason is behavioural rather than typed.** Both `OllamaRunner`
-/// and `ClaudeCliRunner` implement [`crate::execution::runner::CommandRunner`], so a single call through the
-/// trait looks like it would serve both — and it does not. `OllamaRunner` is the TRIAGE runner
-/// wearing the trait: it imposes a `{id, class, summary}` grammar on every prompt it is given,
-/// validates the answer as a triage verdict, and pins the context to `triage::LOCAL_NUM_CTX`. An
-/// extraction sent through it comes back a triage array, is judged unusable, and parses to nothing.
-///
-/// So the local brain is asked at the loopback endpoint directly, which is what
-/// [`crate::execution::runner::ollama_chat`] is `pub` for — `web.rs`, `voice.rs` and `pii_shadow.rs` all reach
-/// it that way, and this is the fourth. The cost is one `match` in one function; the alternative
-/// was making the grammar per-request in the runner, which would rewrite shipped mail triage to
-/// serve a feature that had not shipped yet.
-// Copy because it is four references and nothing else, and because `map_triage::ask` is called
-// once per decision in a loop: a choice the owner made once should not have to be rebuilt for every
-// question it governs.
+/// Two arms, because `OllamaRunner` is the triage runner wearing the `CommandRunner` trait: it
+/// imposes a `{id, class, summary}` grammar on every prompt, so an extraction sent through it
+/// would come back a triage array and parse to nothing. The local brain is therefore asked at the
+/// loopback endpoint directly, through [`crate::execution::runner::ollama_chat`].
+// Copy because it is four references, and `map_triage::ask` is called once per decision in a
+// loop, so the owner's choice should not have to be rebuilt for every question.
 #[derive(Clone, Copy)]
 pub enum Extractor<'a> {
     /// The agent CLI, through the trait every runner implements.
@@ -345,15 +266,11 @@ pub enum Extractor<'a> {
 
 /// Ask one brain about one spec.
 ///
-/// **Which brain is the parameter, and that is the whole of the owner's choice.** Not a fallback,
-/// not a heuristic scoring one answer against the other — the owner picked, and the picking is the
-/// argument. What differs between the arms is only how each brain is reached; both end at the same
-/// [`parse_extraction`], so neither is trusted more than the other for the shape of what came back.
+/// The brain is the parameter and the owner's choice, never a fallback or a heuristic. Both arms
+/// end at the same [`parse_extraction`], so neither is trusted more for the shape it returned.
 ///
-/// **An empty list and a failure are different answers and never collapse.** Empty means a model
-/// read the document and found nothing to fix; an error means nobody read anything. Telling the
-/// owner the first when the second happened is precisely the false confidence this feature exists
-/// to cure, in the one place it would be easiest to introduce.
+/// An empty list and an error are different answers and never collapse: empty means a model read
+/// the document and found nothing, an error means nobody read anything.
 pub async fn extract(
     asked: Extractor<'_>,
     spec_slug: &str,
@@ -379,23 +296,13 @@ pub async fn extract(
             // Straight to the same parse the other arm ends at, with no `extract_reply` on the way:
             // there is no stream to unwrap here, because `ollama_chat` returns `message.content`,
             // which is the model's words and nothing else.
+            let source = crate::models::local_ctx::fit_text(source, 2048);
             crate::execution::runner::ollama_chat(
                 client,
                 base_url,
                 model,
-                &extraction_prompt(spec_slug, source),
-                // **A window this machine has not proved it has, and that is a known limit rather
-                // than an oversight.** The startup probe only ever established that the configured
-                // model holds `triage::LOCAL_NUM_CTX` — 8192 — while [`MAX_SPEC_BYTES`] lets a
-                // document reach 60 000. A local model whose real window is smaller will answer
-                // about less of the document than it was handed, and will say nothing about having
-                // done so.
-                //
-                // What keeps that from being a silently wrong answer is the column: `map_decisions`
-                // records WHICH brain answered every row, so a thin local list is attributable
-                // rather than mysterious, and the owner reads the two lists beside each other.
-                // Visibly approximate is the bargain this slice makes; silently wrong is not.
-                serde_json::json!({"num_ctx": 32_768, "temperature": 0}),
+                &extraction_prompt(spec_slug, &source),
+                serde_json::json!({"num_ctx": crate::models::local_ctx::local_num_ctx(), "temperature": 0}),
                 Some(extraction_format()),
                 false,
             )
@@ -407,36 +314,13 @@ pub async fn extract(
 
 /// Ask the agent CLI one question, with no tools, and hand back what it said.
 ///
-/// **One builder for both of the model's entrances (§6), and that is the whole reason it exists.**
-/// The extraction here and the triage in `map::triage` want precisely the same run — one
-/// prompt, no tools, no resume, read the answer, done — and every field below is a decision about
-/// what such a run may do. Spelled out twice, the two copies would agree only while somebody kept
-/// them agreeing, and the fields most likely to drift are the ones it would hurt most to drift on:
-/// `tool_policy`, `steerable` and `env` are what a run CAN do rather than what it happens to do.
+/// A run that failed is an `Err`, never an answer: the CLI runner reports most failures (policy
+/// contradiction, deadline, turn ceiling, dead stream) as `Ok` with a non-zero code, and reading
+/// one as an empty answer would say "this spec decided nothing" when nobody finished reading.
+/// `what` names the run in the failure, and `stderr` travels with it.
 ///
-/// `what` names the run in the failure, and only there — *the extraction run failed* and *the triage
-/// run failed* send whoever reads the log to two different halves of this feature.
-///
-/// **A run that failed says so, rather than arriving as an answer.** The CLI runner reports most
-/// failures as `Ok` with a non-zero code and not as `Err` — a tool policy the `init` event
-/// contradicted, a progress deadline, a turn ceiling, a stream that died mid-transcript, or the
-/// CLI's own non-zero exit. Every one of those means nobody finished reading, and letting them fall
-/// through to a parse would produce an empty answer: for the extraction that is "this spec decided
-/// nothing", which is the collapse `a_runner_that_fails_is_reported_rather_than_read_as_an_empty_spec`
-/// exists to forbid; for the triage it is a decision nobody looked at, reported as one that was.
-///
-/// Safe because a clean run's code is the CLI process's own, which is 0 — every other arm of the
-/// runner's `match` is a named failure. `stderr` travels with it, because "the run failed" and "the
-/// run was stopped after 4 turns" are different things to find in a log.
-///
-/// **`standing` is the nearest thing this door has to a grammar, and that is the whole of why it
-/// is a parameter.** The other entrance to a model in this crate — `ollama_chat` — takes a JSON
-/// schema and gets back something shaped like one. The Claude Code CLI has no such flag, so a
-/// caller that needs an answer in a particular shape has exactly one lever: an instruction the CLI
-/// repeats on every turn. `None` keeps the run exactly as it was, which is what both of the callers
-/// that shipped before this parameter existed pass — a standing instruction is a change to what a
-/// model is told on every turn, and adding one to a shipped feature while wiring up a different
-/// one would be two changes reported as one.
+/// `standing` is the only lever for an answer shape on this path, since the CLI has no schema
+/// flag: an instruction the CLI repeats every turn. `None` leaves the run unchanged.
 pub async fn ask_once(
     runner: &dyn crate::execution::runner::CommandRunner,
     prompt: String,
@@ -455,67 +339,56 @@ pub async fn ask_once_with_model(
     standing: Option<&str>,
     model: Option<&str>,
 ) -> std::io::Result<String> {
-    // Every field is spelled out because `RunRequest` deliberately has no `Default` — its own doc
-    // comment says why: a flag added later must not silently inherit a value nobody chose. Copied
-    // from `council.rs`'s cloud seat, which is the closest neighbour (one question, no tools, no
-    // resume), and changed only where this call differs.
+    // Every field is spelled out because `RunRequest` deliberately has no `Default`: a flag added
+    // later must not silently inherit a value nobody chose.
     let request = crate::execution::runner::RunRequest {
         prompt,
-        // Nothing to reach, so nothing to carry. A run with no tools cannot spend a token, and one
-        // handed a key it has no door for is a key that leaked for no reason.
+        // Nothing to reach, so nothing to carry: a key handed to a run with no door for it is a
+        // key leaked for no reason.
         env: Vec::new(),
-        cwd: None,
+        cwd: crate::sandbox::empty_dir::unique_empty_run_dir("map-intent"),
         permission: crate::execution::runner::Permission::Default,
         resume_session_id: None,
         mcp_config: None,
         mcp_job: None,
         mcp_team_run: None,
-        // The box that server would announce, and there is no server. Beside its pair for the
-        // same reason `allowed_mcp_tools` below carries the sentence it does: this is only ever
-        // read next to an `mcp_config`.
-        // The argument is `local_agent::verdict`'s: a reader that could edit the repository is not
-        // reading it. It is also the only policy `OllamaRunner` accepts at all — it refuses
-        // anything else outright — so the local half of the owner's choice depends on this value.
+        // No tools at all: the policy leaves no tool a run could call.
         tool_policy: crate::execution::runner::ToolPolicy::None,
         progress_timeout: None,
-        // Asks once and reads the answer — but the ceiling counts events, not questions, so the
-        // number that expresses "once" is not `1`. See [`MAX_ANSWER_TURNS`].
+        // Asks once, but the ceiling counts events, not questions, so "once" is not `1`. See
+        // [`MAX_ANSWER_TURNS`].
         max_turns: Some(MAX_ANSWER_TURNS),
         session_id: None,
         fork_session: false,
         // Nobody is watching this stream; the answer is read once, whole, at the end.
         include_partial_messages: false,
         images: Vec::new(),
-        // NOT because anything ever steers this — `messages` is `None` and no second turn is sent —
-        // but because it is the only way to keep the prompt OFF the command line. `cli_args` pushes
-        // the prompt as a positional argument otherwise, and Windows caps a command line at 32 767
-        // characters while [`MAX_SPEC_BYTES`] lets a document reach 60 000. Every spec worth reading
-        // is over that ceiling, so the argv path would fail with `ERROR_FILENAME_EXCED_RANGE` — os
-        // error 206, whose name says filename and whose meaning is argv. `council.rs` records
-        // losing a whole run to exactly this.
+        // Not because anything steers this (`messages` is `None`) but because it keeps the prompt
+        // off the command line: `cli_args` otherwise pushes it as an argument, and Windows caps a
+        // command line at 32 767 characters while [`MAX_SPEC_BYTES`] lets a document reach 60 000,
+        // failing with os error 206.
         steerable: true,
         // Nothing to govern: the policy above leaves no tool for a classifier to judge a call to.
         classifier_governs_tools: false,
         messages: None,
         request_tx: None,
-        // The strict default. A spec is a document, and a document being read is not a reason to
-        // open a connector to it.
+        // The strict default: reading a document is not a reason to open a connector to it.
         mcp_servers: Vec::new(),
-        // `None` keeps whatever the runner was built with, and that is the point of this signature:
-        // the owner chose a brain by choosing which runner arrives here, not by naming a model
-        // string that only one of the two would honour.
+        // `None` keeps whatever the runner was built with: the owner chose a brain by choosing the
+        // runner, not by a model string only one of the two would honour.
         model: model.map(str::to_owned),
         effort: None,
         fallback_model: Vec::new(),
         add_dirs: Vec::new(),
         max_budget_usd: None,
         agents: Vec::new(),
-        // Appended and never substituted — see `RunRequest`'s own field. The caller's, because what
-        // shape an answer has to arrive in is a fact about the question and not about the run.
+        // Appended, never substituted. The caller's, since the shape an answer must take is a fact
+        // about the question and not about the run.
         append_system_prompt: standing.map(str::to_owned),
-        // Empty, and not a belt for the policy's braces: `ToolPolicy::None` already denies every
-        // built-in, and naming some of them here would read as though the rest were allowed.
+        // Empty: `ToolPolicy::None` already denies every built-in, and naming some here would
+        // read as though the rest were allowed.
         denied_tools: Vec::new(),
+        schema_diet: Vec::new(),
         session_name: None,
         context_window: None,
         // Only ever read beside an `mcp_config`, and there is none.
@@ -523,18 +396,15 @@ pub async fn ask_once_with_model(
         background_tasks: false,
     };
 
-    // Throwaways: this reads neither. The receiver is bound rather than dropped on the spot, and
-    // that is deliberate belt-and-braces — both runners send the session id best-effort (`let _ =
-    // session_tx.send(..)`), so a closed channel is already harmless, but a function that relies on
-    // that is relying on a detail of somebody else's error handling.
+    // Throwaways: this reads neither. The receiver is bound rather than dropped so a closed
+    // channel never depends on how the runners handle a failed session-id send.
     let (session_tx, _session_rx) = tokio::sync::mpsc::unbounded_channel();
     let transcript = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
 
     let outcome = runner.run_prompt(request, session_tx, transcript).await?;
 
-    // See this function's doc comment: a non-zero code is the CLI's ordinary way of reporting a
-    // failure, and reading one as an answer is the collapse both of the model's entrances have to
-    // refuse.
+    // A non-zero code is the CLI's ordinary way of reporting a failure; it must not be read as an
+    // answer.
     if outcome.exit_code != 0 {
         return Err(std::io::Error::other(format!(
             "the {what} run failed with exit code {}: {}",
@@ -546,12 +416,9 @@ pub async fn ask_once_with_model(
     // The CLI and a plain-text runner do not answer in the same shape, and this is the seam where
     // that shows. `ClaudeCliRunner` puts the whole `--output-format stream-json` transcript into
     // `stdout`, one event per line, with the answer inside the final `result`. Handed that stream,
-    // a parse that takes the first `{` and the last `}` of the WHOLE thing deserialises nothing —
-    // so every cloud extraction would come back "this spec decided nothing" while the model had in
-    // fact answered, and every cloud triage would come back unreadable. `extract_reply` is what the
-    // rest of this daemon uses for exactly that (`team.rs`, `voice.rs`, `assistant.rs`), and it
-    // returns `None` for an answer that is not a stream, so a runner answering in plain text passes
-    // through it untouched.
+    // a parse of the first `{` to the last `}` of the whole thing deserialises nothing, so every
+    // cloud answer would read as "decided nothing". `extract_reply` unwraps the final `result`
+    // and returns `None` for plain text, which then passes through untouched.
     Ok(crate::execution::runner::extract_reply(&outcome.stdout).unwrap_or(outcome.stdout))
 }
 
@@ -559,20 +426,17 @@ use std::path::Path;
 
 /// Where a project might keep its design documents, in the order they are looked for.
 ///
-/// Probed rather than configured, and rather than detected. A setting would be one more thing to
-/// fill in before the map says anything, and §10 is explicit that day one asks for nothing; a
-/// detector guessing from file contents would call a long README a spec. Three conventions cover
-/// this repository and the two tools that write specs into it, and a project matching none of them
-/// gets §11's sentence instead of a wrong answer.
+/// Probed rather than configured or detected: a setting would be one more thing to fill in before
+/// the map says anything, and a content detector would call a long README a spec. A project
+/// matching none of these gets the "no specs found" answer instead of a wrong one.
 ///
-/// No folder of an AI workflow's own is here: NucleOS reads no workflow's working material, so a
-/// project that keeps its specs inside one gets §11's sentence until they live somewhere above.
+/// No AI workflow's own folder is listed: NucleOS reads no workflow's working material.
 const SPEC_FOLDERS: &[&str] = &["docs/specs", "docs/superpowers/specs"];
 
 /// Every spec of a project, by path from the root, sorted.
 ///
-/// Sorted rather than in filesystem order, for the same reason `map::structure`
-/// sorts: an order the filesystem chose changes between two reads for no reason anybody can see.
+/// Sorted rather than in filesystem order, which can change between two reads for no visible
+/// reason.
 pub fn specs_in(root: &Path) -> Vec<String> {
     let mut found = Vec::new();
     for folder in SPEC_FOLDERS {
@@ -591,11 +455,10 @@ pub fn specs_in(root: &Path) -> Vec<String> {
     found
 }
 
-/// What a spec is called, which is its filename without the extension.
+/// What a spec is called: its filename without the extension.
 ///
-/// Named by the file and not by the path, so that two projects keeping their specs in different
-/// folders produce the same name for the same document — the slug is what the owner reads and what
-/// a decision row carries forever.
+/// Named by the file and not the path, so two projects keeping specs in different folders give
+/// the same name to the same document; the slug is what the owner reads and a decision row carries.
 pub fn spec_slug(path: &str) -> String {
     let file = path.rsplit('/').next().unwrap_or(path);
     file.strip_suffix(".md").unwrap_or(file).to_owned()
@@ -605,6 +468,15 @@ pub fn spec_slug(path: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_map_intent_question_starts_in_an_empty_folder_of_its_own() {
+        let dir = crate::sandbox::empty_dir::unique_empty_run_dir("map-intent")
+            .expect("the folder should be made");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert_ne!(Some(dir.clone()), std::env::current_dir().ok());
+        crate::sandbox::empty_dir::remove_run_dir(&dir);
+    }
 
     /// A toy tree, so no test depends on the shape of the real repository.
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -631,9 +503,9 @@ mod tests {
 
     #[test]
     fn the_kind_that_is_not_about_the_product_has_no_wire_form_at_all() {
-        // §4.1's type A is decisions about scope, process, or the document itself. It is dropped
-        // at extraction and never stored, so there is deliberately no `Kind` for it: a variant
-        // would be a row this table can hold, and it must not be able to.
+        // The decision kind about scope, process or the document itself is dropped at extraction
+        // and never stored, so there is deliberately no `Kind` for it: a variant would be a row
+        // this table can hold, and it must not be able to.
         assert_eq!(Kind::from_wire("a"), None);
         assert_eq!(Kind::from_wire(""), None);
         assert_eq!(Kind::from_wire("countable"), None);
@@ -668,7 +540,7 @@ mod tests {
         assert!(prompt.contains("## 1. Alfa"));
         // The slug, so a model that answers about the wrong file is visibly answering about it.
         assert!(prompt.contains("2026-08-22-workspace-de-projeto-design"));
-        // The three kinds, because §4.1 is the whole of what makes this cheap to approve.
+        // The three kinds, which are what make the list cheap to approve.
         assert!(prompt.contains("scope, process, or the document itself"));
         assert!(prompt.contains(r#""b""#));
         assert!(prompt.contains(r#""c""#));
@@ -681,8 +553,8 @@ mod tests {
         // Inventing is the failure that makes the map worse than no map: an approved line that
         // nothing decided becomes a decision the owner then owes a stamp on forever.
         assert!(prompt.to_lowercase().contains("invent"));
-        // A line with no section can never be anchored to code in slice 3, so it is a line that
-        // will sit in the list forever being neither true nor false.
+        // A line with no section can never be anchored to code, so it would sit in the list
+        // forever being neither true nor false.
         assert!(prompt.contains("leave it out"));
     }
 
@@ -700,7 +572,6 @@ mod tests {
     fn a_long_document_in_the_language_these_specs_are_written_in_does_not_panic() {
         // The test above uses ASCII, where every byte index is a character boundary. These specs
         // are Portuguese, and `&source[..60_000]` panics when byte 60_000 lands inside a `ã`.
-        // Seven bytes per repeat, so it does.
         let long = "çã§x".repeat(MAX_SPEC_BYTES);
         let prompt = extraction_prompt("slug", &long);
         assert!(prompt.contains("truncated"));
@@ -789,8 +660,8 @@ mod tests {
 
     #[test]
     fn a_project_with_nowhere_to_keep_specs_says_so_by_returning_none() {
-        // §11: a project with no specs shows its structure and says what is missing. An empty list
-        // is that sentence's input, and is not an error.
+        // A project with no specs shows its structure and says what is missing; an empty list is
+        // the input to that, not an error.
         let root = scratch("nospecs");
         write(&root, "src/main.rs", "fn main() {}");
 
@@ -813,11 +684,10 @@ mod tests {
 
     #[test]
     fn a_null_field_costs_its_own_line_and_never_the_whole_batch() {
-        // `#[serde(default)]` fills in for an ABSENT key and does nothing for one present as
-        // `null`. The prompt says "leave it out" when the model cannot name a heading, and a model
-        // constrained to emit JSON answers that with `null` at least as readily as by omitting the
-        // key. Typed as `String` this cost the whole batch, and an empty list is this module's word
-        // for "the document decided nothing" — the two must never be the same answer.
+        // `#[serde(default)]` covers an absent key but not one present as `null`, and a model told
+        // to "leave it out" answers `null` as readily. Typed as `String` this cost the whole
+        // batch, and an empty list is this module's word for "the document decided nothing", so
+        // the two must never be the same answer.
         let answer = r###"{"decisions":[
             {"section":"## 1. Alfa","text":"Alfa.","kind":"b"},
             {"section":null,"text":"Beta.","kind":"c"},
@@ -850,8 +720,8 @@ mod tests {
     /// A runner that answers with exactly this stdout and records what it was handed.
     ///
     /// The canned outcome is spelled out rather than defaulted, because `FakeCommandRunner` with
-    /// `canned: None` answers a `result` EVENT — `{"type":"result",...,"result":"fake output"}` —
-    /// and a test of what this module makes of an answer must decide what the answer was.
+    /// `canned: None` answers a `result` event (`"fake output"`), and a test of what this module
+    /// makes of an answer must decide what the answer was.
     fn fake_answering(stdout: &str) -> crate::execution::runner::FakeCommandRunner {
         crate::execution::runner::FakeCommandRunner {
             canned: std::sync::Mutex::new(Some(crate::execution::runner::RunOutcome {
@@ -874,9 +744,8 @@ mod tests {
 
     /// A runner whose launch fails — nobody read anything, as opposed to reading and finding none.
     ///
-    /// `fail_times` is a countdown the fake decrements, so `1` fails the first call and would let a
-    /// second through. One call is all this makes, and a larger number would be a retry budget this
-    /// function does not have.
+    /// `fail_times` is a countdown, so `1` fails the first call and would let a second through.
+    /// One call is all this makes, and a larger number would be a retry budget it does not have.
     fn fake_failing() -> crate::execution::runner::FakeCommandRunner {
         crate::execution::runner::FakeCommandRunner {
             fail_times: std::sync::Mutex::new(1),
@@ -899,7 +768,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_model_that_says_nothing_useful_is_an_empty_list_and_not_an_error() {
-        // The owner pressed a button. "This spec produced nothing, press again or pick another
+        // The owner pressed a button: "this spec produced nothing, press again or pick another
         // brain" is a sentence; a 500 is not.
         let runner = fake_answering("I am unable to help with that.");
         assert!(
@@ -949,13 +818,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_cloud_brain_answers_in_events_and_its_answer_is_still_found() {
-        // Not in the plan, and it is the difference between this working and this appearing to.
-        // `ClaudeCliRunner` — half of the owner's choice — returns the whole `stream-json`
-        // transcript as `stdout`, one event per line. `parse_extraction` reads first-`{`-to-last-`}`
-        // across whatever it is given, so on that stream it deserialises nothing and returns an
-        // empty list: every cloud extraction would say "this spec decided nothing" while the model
-        // had answered in full. That is the exact collapse the test above forbids, arriving by the
-        // other door.
+        // `ClaudeCliRunner` returns the whole `stream-json` transcript as `stdout`, one event per
+        // line. `parse_extraction` reads first-`{`-to-last-`}` of whatever it is given, so on that
+        // stream it would return an empty list: every cloud extraction would say "this spec
+        // decided nothing" while the model had answered in full.
         let runner = fake_answering(
             r#"{"type":"system","subtype":"init","session_id":"s"}
 {"type":"result","subtype":"success","result":"{\"decisions\":[{\"section\":\"§1\",\"text\":\"Alfa.\",\"kind\":\"b\"}]}"}"#,
@@ -975,10 +841,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_cli_run_that_ended_badly_is_an_error_and_not_a_document_that_decided_nothing() {
-        // The CLI runner reports most of its failures as `Ok` with a non-zero code — a tool policy
-        // the `init` event contradicted, a progress deadline, a turn ceiling, a stream that died
-        // mid-transcript. Every one means nobody finished reading the spec, and each would parse to
-        // an empty list: the same collapse as above, through the door that does not look like one.
+        // The CLI runner reports most failures (a contradicted tool policy, a progress deadline,
+        // a turn ceiling, a stream that died mid-transcript) as `Ok` with a non-zero code. Each
+        // would parse to an empty list: the same collapse as above, through the other door.
         let runner = fake_answering("");
         *runner.canned.lock().unwrap() = Some(crate::execution::runner::RunOutcome {
             exit_code: 1,
@@ -1001,20 +866,15 @@ mod tests {
             .expect_err("a non-zero exit is a failure")
             .to_string();
         // The stderr travels with it, because "the run failed" and "the stream died after launch"
-        // are different things to find in a log at three in the morning.
+        // are different things to find in a log.
         assert!(error.contains("stream failed after launch"), "got: {error}");
     }
 
     #[test]
     fn the_turn_ceiling_lets_the_answer_arrive() {
-        // Asserted against the runner's own pure functions, because this is the one property of the
-        // request that no fake can observe: `FakeCommandRunner` records `max_turns` but
-        // enforces no ceiling, so a value that strangles every real run would ship green.
-        //
-        // `Some(1)` reads like "ask once" and is not: `TurnCounter` counts `assistant` messages,
-        // `over_turn_ceiling` is `turns >= ceiling`, and the stream BREAKS at that point — before
-        // the `result` event carrying the answer has been read. Every successful cloud extraction
-        // would come back truncated and non-zero.
+        // Asserted against the runner's own pure functions: no fake can observe this, since
+        // `FakeCommandRunner` records `max_turns` but enforces no ceiling, so a value that
+        // strangles every real run would ship green.
         let assistant =
             r#"{"type":"assistant","message":{"content":[{"type":"text","text":"x"}]}}"#;
         let mut turns = crate::execution::runner::TurnCounter::default();
@@ -1043,11 +903,9 @@ mod tests {
 
     /// A loopback Ollama, answering with this and keeping every body it was posted.
     ///
-    /// Copied from `runner.rs`'s own `ollama_runner_capturing`, which is `#[cfg(test)]` inside that
-    /// module and so cannot be reached from here. Its `/api/show` route is deliberately NOT part of
-    /// the copy: that route exists for the startup context probe, and `ollama_chat` posts straight
-    /// to `/api/chat` without probing anything. A route nothing calls would read as a step this
-    /// path takes and does not.
+    /// Copied from `runner.rs`'s `ollama_runner_capturing`, which is `#[cfg(test)]` there and so
+    /// unreachable from here. Its `/api/show` route is left out on purpose: `ollama_chat` posts
+    /// straight to `/api/chat`, and a route nothing calls would read as a step this path takes.
     async fn loopback_answering(
         answer: &'static str,
     ) -> (
@@ -1120,5 +978,58 @@ mod tests {
                 .is_some_and(|kinds| kinds.iter().any(|kind| kind == "a")),
             "type A is offered so the model has somewhere to put one, and dropped at the parse"
         );
+    }
+
+    /// Posts `source` through the Loopback arm and returns the one body the fake Ollama saw.
+    async fn extraction_body_for(source: &str) -> serde_json::Value {
+        let (base_url, seen) = loopback_answering(r#"{"decisions":[]}"#).await;
+        let client = reqwest::Client::new();
+        extract(
+            Extractor::Loopback {
+                client: &client,
+                base_url: &base_url,
+                model: "qwen2",
+            },
+            "slug",
+            source,
+        )
+        .await
+        .expect("extract");
+        seen.lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("a chat request was posted")
+    }
+
+    #[tokio::test]
+    async fn the_loopback_extraction_carries_the_shared_num_ctx() {
+        let body = extraction_body_for("## §1\nbody").await;
+        assert_eq!(
+            body["options"]["num_ctx"].as_u64(),
+            Some(crate::models::local_ctx::local_num_ctx() as u64)
+        );
+        assert_eq!(body["options"]["num_ctx"].as_u64(), Some(8192));
+    }
+
+    #[tokio::test]
+    async fn the_loopback_extraction_truncates_a_source_larger_than_the_local_window() {
+        let source = format!("## §1\n{}", "word ".repeat(12_000));
+        let body = extraction_body_for(&source).await;
+        let prompt = body["messages"][0]["content"]
+            .as_str()
+            .expect("prompt text");
+        assert!(prompt.contains("[truncated to fit"));
+        assert!(prompt.len() < source.len());
+    }
+
+    #[tokio::test]
+    async fn the_loopback_extraction_sends_a_small_source_unchanged() {
+        let body = extraction_body_for("## §1\nbody").await;
+        let prompt = body["messages"][0]["content"]
+            .as_str()
+            .expect("prompt text");
+        assert!(prompt.contains("## §1\nbody"));
+        assert!(!prompt.contains("[truncated to fit"));
     }
 }

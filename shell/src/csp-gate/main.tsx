@@ -12,15 +12,12 @@ import { SURFACES } from "./surfaces";
  * The page the CSP gate loads. Never part of the app: nothing under `src/` imports this file, and
  * the only entry that reaches it is `csp-gate.html`, which only `csp-gate.vite.config.mjs` builds.
  *
- * **It reports on itself rather than in the console.** A CSP refusal does not throw and does not
- * reject a promise — the only way a page learns it was refused is by listening for
- * `securitypolicyviolation`. A gate that read the browser's console instead would depend on the
- * wording of a message Chromium is free to change, and would have nothing to say about *which*
- * surface produced it.
+ * **It reports on itself rather than in the console.** A CSP refusal does not throw; the only way a
+ * page learns it was refused is `securitypolicyviolation`. Reading the console would depend on
+ * wording Chromium may change and could not say *which* surface produced it.
  *
  * The same six stylesheets the app's own entry imports, in the same order, because the cascade is
- * fixed by import order and a gate that loaded a different document floor would be measuring a
- * different page.
+ * fixed by import order.
  */
 
 interface Violation {
@@ -37,9 +34,8 @@ interface GateWindow {
   /**
    * The per-load style nonce this document found, or null.
    *
-   * Asserted by the driver rather than merely implied by an absence of violations: if the channel
-   * in the HTML were removed, the styles would be refused and the gate would go red for a reason
-   * that reads like the library's fault. Reading it here names the real cause.
+   * Asserted by the driver: if the channel in the HTML were removed, the styles would be refused
+   * and the gate would go red for a reason that reads like the library's fault.
    */
   nonce: string | null;
   /** Set by the surface when it has finished exercising itself. */

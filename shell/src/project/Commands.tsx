@@ -19,6 +19,7 @@ import {
   Quiet,
   SHORTCUT_HINT,
   StaleNote,
+  Switch,
   usePaletteGroup,
   usePaletteOpen,
 } from "../ui";
@@ -27,10 +28,8 @@ import { DAEMON_NAME } from "../copy";
 /**
  * What this project can be asked to do to itself.
  *
- * **This is the section a page like this usually dies of**, and §4.6 names the death: a row of
- * buttons at the foot of the screen with no owner, which is how every dashboard ends up with
- * fourteen of them. Three rules keep it away, and all three are about *placement* rather than about
- * restraint:
+ * Guard against a row of ownerless buttons at the foot of the screen. Three rules about
+ * *placement*:
  *
  * 1. **A command that acts on a thing lives in that thing.** Reviewing a run is an action about
  *    that slot, so it is drawn inside the slot — it is not here and never will be.
@@ -67,10 +66,8 @@ export function Commands({ projectId }: CommandsProps) {
       ),
       match: `${row.name} ${row.command}`,
       disabled: row.last?.outcome === "running",
-      // The outcome belongs to the palette's own trailing slot and is drawn there ONCE. It
-      // used to be in the label as well, left over from the page-local palette this group
-      // replaced: two `margin-left: auto` spans in one flex row split the free space between
-      // them, so the same sentence appeared twice with a gap torn through the middle.
+      // The outcome belongs to the palette's own trailing slot and is drawn there ONCE: two
+      // `margin-left: auto` spans in one flex row split the free space between them.
       hint: outcomeSentence(row.last),
       run: () => run.mutate({ projectId, id: row.id }),
     })),
@@ -101,7 +98,7 @@ export function Commands({ projectId }: CommandsProps) {
   */
   const declare = (
     <Button variant="ghost" onClick={() => setManaging(true)}>
-      declare a command
+      Declare a command
     </Button>
   );
   const manage = (
@@ -141,9 +138,12 @@ export function Commands({ projectId }: CommandsProps) {
                 marked a verdict has nothing to say about being green, and saying nothing is more
                 honest than drawing a bar of verbs that were never claimed to mean anything.
               */
-              <Quiet
-                says={`No command here is marked a gate, so nothing on this page claims to say whether ${projectId} is green.`}
-              />
+              <span
+                className="text-sm text-text-muted"
+                title={`No command here is marked a gate, so nothing on this page claims to say whether ${projectId} is green.`}
+              >
+                No gate marked
+              </span>
             ) : (
               gates.map((row) => (
                 <GateButton
@@ -155,8 +155,10 @@ export function Commands({ projectId }: CommandsProps) {
               ))
             )}
             <Button onClick={openPalette}>
-              all {rows.length} · {SHORTCUT_HINT}
+              All {rows.length} · {SHORTCUT_HINT}
             </Button>
+            {/* The row's one action, on the same line as the gates rather than a line of its own. */}
+            <span className="ml-auto">{declare}</span>
           </div>
 
           {refused !== null ? (
@@ -167,7 +169,6 @@ export function Commands({ projectId }: CommandsProps) {
         </>
       )}
 
-      <div>{declare}</div>
       {manage}
     </div>
   );
@@ -176,13 +177,11 @@ export function Commands({ projectId }: CommandsProps) {
 /**
  * Declaring one, and forgetting one.
  *
- * Behind a disclosure rather than on the page, because this is the rarest thing anybody does here —
- * you declare `gate` once and press it for a year — and a form permanently occupying the foot of
- * the page would be the drawer by another route.
+ * Behind a disclosure rather than on the page: declaring is rare, and a permanent form would be a
+ * drawer by another route.
  *
- * **A form and not a text box**, which is the same call `Settings` makes about the same layer: the
- * app knows the shape, so there is no way to declare a command with no name, and `is_gate` is a
- * checkbox rather than a word somebody has to spell. What the app does NOT know is whether the
+ * **A form and not a text box**, as `Settings` does: there is no way to declare a command with no
+ * name, and `is_gate` is a checkbox. What the app does NOT know is whether the
  * words will spawn — an unbalanced quote, a folder that is not there — and the núcleo answers that
  * with the reason, which is what `detail` carries.
  */
@@ -219,7 +218,7 @@ function Manage({ projectId, rows }: { projectId: string; rows: ProjectCommand[]
               {row.source === "project" ? (
                 <span className="ml-auto">
                   <ConfirmButton
-                    label="forget"
+                    label="Forget"
                     confirmLabel={`Forget ${row.name}`}
                     variant="danger"
                     disabled={forget.isPending}
@@ -239,13 +238,14 @@ function Manage({ projectId, rows }: { projectId: string; rows: ProjectCommand[]
         name and the folder side by side, the command on its own line because it is the long one.
       */}
       <div className="flex flex-col gap-4">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-[10rem_1fr]">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
           <Field label="Command name">
             <input
               placeholder="gate"
               value={name}
               spellCheck={false}
               onChange={(event) => setName(event.target.value)}
+              className="box-border w-full min-w-0"
             />
           </Field>
           <Field label="Folder it runs in">
@@ -254,7 +254,7 @@ function Manage({ projectId, rows }: { projectId: string; rows: ProjectCommand[]
               value={cwd}
               spellCheck={false}
               onChange={(event) => setCwd(event.target.value)}
-              className="font-mono!"
+              className="box-border w-full min-w-0 font-mono!"
             />
           </Field>
           <div className="sm:col-span-2">
@@ -271,30 +271,14 @@ function Manage({ projectId, rows }: { projectId: string; rows: ProjectCommand[]
         </div>
 
         <div className="flex flex-col gap-2 text-sm text-text">
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={isGate}
-              onChange={(event) => setIsGate(event.target.checked)}
-            />
-            its result says whether this project is green
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={agentMayRun}
-              onChange={(event) => setAgentMayRun(event.target.checked)}
-            />
-            an agent may run it on its own
-          </label>
+          <Switch label="Its result says whether this project is green" checked={isGate} onChange={setIsGate} />
+          <Switch label="An agent may run it on its own" checked={agentMayRun} onChange={setAgentMayRun} />
         </div>
 
         <div className="ws-dialog-actions items-center">
-          <span className="mr-auto text-xs text-text-faint">
-            A name already declared is replaced rather than duplicated.
-          </span>
           <Button
             variant="primary"
+            title="A name already declared is replaced rather than duplicated."
             disabled={!ready || declare.isPending}
             onClick={() =>
               declare.mutate(
@@ -320,7 +304,7 @@ function Manage({ projectId, rows }: { projectId: string; rows: ProjectCommand[]
               )
             }
           >
-            {declare.isPending ? "declaring…" : "declare"}
+            {declare.isPending ? "Declaring…" : "Declare"}
           </Button>
         </div>
 

@@ -9,35 +9,26 @@ import { Button, Quiet, Row, Rows, StatCard } from "../ui";
 /**
  * What this reading found, and what it could not see — above every view of the map.
  *
- * It used to be the picture's own header, and the picture is now one of five things this mode
- * draws over the same answer — so a header that stayed with it would be a seam behind a click for
- * the other four. §16.5 is written against exactly that: *descending may hide detail; it may never
- * hide a seam*. The junction, the stamps and the triage are all counted over this same partial
- * reading, and 190 files nothing here can read is as much a caveat on those numbers as it is on
- * the drawing.
+ * It sits above every view of the map: descending may hide detail, but it may never hide a seam.
+ * The junction, the stamps and the triage are all counted over this same partial reading, so the
+ * files nothing here can read are a caveat on those numbers as much as on the drawing.
  *
- * **It answers "is everything fine?" first, and in one line.** The first version of this header
- * led with the size of the project and three paragraphs of explanation, and the exceptions — the
- * imports that cross sides, the files nothing reads, the calls that miss — sat inside the prose at
- * the same weight as the caveats around them. The owner opens this to verify, and had to read an
- * essay to find three numbers. So: a verdict, then one counted row per exception, each opening its
- * own proof, and the reasoning one click away rather than on every open. Nothing was cut; it moved
- * to where it is asked for.
+ * **It answers "is everything fine?" first, and in one line:** a verdict, then one counted row per
+ * exception, each opening its own proof, and the reasoning one click away rather than on every
+ * open.
  *
- * Building `sides` here rather than taking them as a prop is the same rule as the seam's: this
- * component is the one thing that reads them, so the derivation stays where it is used and no
- * caller can hand it a `Sides` built from a different answer than the `Seam` beside it.
+ * `sides` is built here rather than taken as a prop, so no caller can hand it a `Sides` built from
+ * a different answer than the `Seam` beside it.
  */
 
 /**
- * §16.4's L0 — the sides of the product, and the boundary that runs between them.
+ * The sides of the product, and the boundary that runs between them.
  *
  * **Two facts sit here that look like one and are not.** *No import crosses between the sides* is
- * about source files and is trivially true — a Rust file cannot import a TypeScript module, and the
+ * about source files and is trivially true: a Rust file cannot import a TypeScript module, and the
  * núcleo resolves an import only inside a file's own folder. Drawn alone it reads as independence,
  * which nobody measured. *These are the routes one side serves and the other calls* is the boundary
- * itself, read from both ends by `map_seam`, and it is the one that can be wrong: a screen asking
- * for a route nobody serves compiles, ships, and fails in front of whoever opened it.
+ * itself, read from both ends by `map_seam`, and it is the one that can be wrong.
  *
  * So the panel says both, in that order, and never lets the first stand in for the second.
  */
@@ -52,8 +43,7 @@ export interface BoundaryProps {
    * to have read it.
    *
    * Comes off `GET /map` beside the structure rather than from a query of its own, so the sides
-   * and the seam are one reading of one project. Two requests could answer about a folder that
-   * moved between them, and the disagreement would show up as routes that stopped existing.
+   * and the seam are one reading (two requests could straddle a folder that moved).
    */
   seam: Seam | undefined;
   /**
@@ -262,18 +252,16 @@ function collect(
       action:
         onMatrix === undefined ? undefined : (
           <Button variant="quiet" onClick={onMatrix}>
-            show them
+            Show them
           </Button>
         ),
     });
   }
 
-  // Two reasons a folder earns a row, and they are different facts. A folder with no box is a
-  // piece of the product this map is blind to. A folder that has a box and still holds files
-  // nothing reads is a side with something behind it — `core/`'s 131 are its SQL migrations, and 15
-  // of them name a section. Only the repository root is left out when it cites nothing: five config
-  // files are not a side of anything, and calling them one next to `sidecars/` flattens the
-  // difference this level exists to draw.
+  // Two reasons a folder earns a row, and they are different facts: a folder with no box is a
+  // piece of the product this map is blind to; a folder with a box that still holds files nothing
+  // reads is a side with something behind it (`core/`'s are its SQL migrations). Only the
+  // repository root is left out when it cites nothing: config files are not a side of anything.
   const quiet = sides.unread.filter(
     (folder) =>
       folder.citing > 0 || (isBlindSpot(sides, folder.folder) && folder.folder !== "(root)"),
@@ -301,24 +289,28 @@ function collect(
       key: "seam",
       weight: "limit",
       line: (
-        <span className="text-text-muted">
-          This daemon does not report the boundary, so what runs between these sides is unread here.
+        <span
+          className="text-text-muted"
+          title="This daemon does not report the boundary, so what runs between these sides is unread here."
+        >
+          Boundary not reported
         </span>
       ),
     });
   } else if (seam.served.length === 0) {
     // **A false green is the one thing this panel must never show.** With no route found, nothing
-    // can fail to match, `unmatched` is empty, and the line below the sides would announce that
-    // nothing asks for a route that does not exist — about a project whose daemon this map simply
-    // cannot read. The núcleo already refuses to compare against an empty list; this says so where
-    // somebody can see it.
+    // can fail to match and `unmatched` is empty, so the line below the sides would announce a
+    // green about a daemon this map cannot read. The núcleo already refuses to compare against an
+    // empty list; this says so where somebody can see it.
     found.push({
       key: "seam",
       weight: "limit",
       line: (
-        <span className="text-text-muted">
-          Nothing here registers a route this map knows how to read, so the boundary could not be
-          read from the daemon&apos;s side.
+        <span
+          className="text-text-muted"
+          title="Nothing here registers a route this map knows how to read, so the boundary could not be read from the daemon's side."
+        >
+          No route found
         </span>
       ),
       detail:
@@ -375,21 +367,18 @@ function ImportList({ lines, label }: { lines: MapImport[]; label: string }) {
 /**
  * The sides, one short line each, and what runs between them.
  *
- * They were four-line cards the width of a column, the second-largest thing on the page, carrying
- * context rather than an answer. A line apiece keeps every number and gives the space back to the
- * rows above, which are the answer.
+ * One line apiece: the sides are context, not the answer, so the space goes to the rows above.
  */
 function SidesLine({ sides, seam }: { sides: Sides; seam: Seam | undefined }) {
   const served = seam !== undefined && seam.served.length > 0 ? seam : null;
   const says = [
-    sides.crossing === 0 && sides.sides.length > 1 ? "These sides share no source." : null,
+    sides.crossing === 0 && sides.sides.length > 1 ? "No shared source" : null,
     served === null
       ? null
-      : `What passes between them is HTTP: ${served.served.length} ${pluralWord(served.served.length, "route", "routes")}, and ${served.matched} of the shell's ${served.calls} ${pluralWord(served.calls, "call", "calls")} match one exactly.` +
-        (served.unmatched.length === 0 ? " Nothing asks for a route that does not exist." : ""),
+      : `HTTP: ${served.served.length} ${pluralWord(served.served.length, "route", "routes")} · ${served.matched}/${served.calls} matched`,
   ]
     .filter((part) => part !== null)
-    .join(" ");
+    .join(" · ");
 
   /*
     One card per side, in the strip the State page's readings use: the folder is the label, its
@@ -436,9 +425,9 @@ function SidesLine({ sides, seam }: { sides: Sides; seam: Seam | undefined }) {
 /**
  * The reasoning behind the line under the sides, asked for rather than shown on every open.
  *
- * The three lists that used to hide in `title` tooltips — calls whose path is built at run time,
- * calls handing the path in from elsewhere, routes no screen calls — are here as lists, because a
- * hover is not something a keyboard or a screen reader can do.
+ * The three lists (calls whose path is built at run time, calls handing the path in from
+ * elsewhere, routes no screen calls) are lists, not `title` tooltips: a hover is not something a
+ * keyboard or a screen reader can do.
  */
 function SeamWhy({ sides, seam }: { sides: Sides; seam: Seam | null }) {
   return (
@@ -452,6 +441,12 @@ function SeamWhy({ sides, seam }: { sides: Sides; seam: Seam | null }) {
       ) : null}
       {seam === null ? null : (
         <>
+          <p className="m-0">
+            What passes between the sides is HTTP: {seam.served.length}{" "}
+            {pluralWord(seam.served.length, "route", "routes")}, and {seam.matched} of the
+            shell&apos;s {seam.calls} {pluralWord(seam.calls, "call", "calls")} match one exactly.
+            {seam.unmatched.length === 0 ? " Nothing asks for a route that does not exist." : ""}
+          </p>
           <p className="m-0">
             Matching is a measurement and not a property: it is checked every time this is read, and
             the day somebody renames a route without renaming its caller it stops being true here

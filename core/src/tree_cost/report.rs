@@ -276,7 +276,7 @@ mod tests {
 
         let report = cache_report(&pool).await.unwrap();
 
-        // Spec 6.1: per chat turn, so the two non-chat runs are not two more unknowns.
+        // Per chat turn, so the two non-chat runs are not two more unknowns.
         assert_eq!(
             report.ttl_distribution,
             TtlDistribution {

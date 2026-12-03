@@ -10,7 +10,7 @@
 //! newline-terminated lines are consumed, so a line the CLI is still writing is left for the next
 //! cycle. Each chunk's events, its offset and its running counters commit in ONE transaction.
 //!
-//! Choices the spec leaves open:
+//! Choices:
 //! - An unmapped or daemon-worktree file keeps its offset untouched and only gets a status. An
 //!   unmapped cwd is looked at again after an hour (`devtime_map`), which is when a roster change
 //!   makes its sessions ingestible.
@@ -19,6 +19,7 @@
 //! - A `bg_ref` is looked for by comparing short string values of a tool call's input against the
 //!   background task ids the session already holds. The values are compared, never stored.
 
+pub mod account;
 pub mod actions;
 pub mod lanes;
 pub mod map;
@@ -129,9 +130,8 @@ fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Agent files whose launch link already sits on its attempt row, by [`path_key`]. Such a file needs
-/// neither its meta read again nor the link re-applied, so it is checked like any other file. Without
-/// this every agent file re-read its meta and re-ran the UPDATE on every cycle: 1949 of 2125 on the
-/// owner's machine (2026-10-17), all of them already linked.
+/// neither its meta read again nor the link re-applied. Without this every agent file would re-read
+/// its meta and re-run the UPDATE on every cycle.
 fn settled_links() -> &'static Mutex<HashSet<String>> {
     static SETTLED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     SETTLED.get_or_init(Mutex::default)
@@ -717,11 +717,14 @@ async fn set_status(pool: &SqlitePool, key: &str, status: &str) {
     }
 }
 
+// Eight arguments: the per-file identity (project, worktree, account) plus the cycle accumulators.
+#[allow(clippy::too_many_arguments)]
 async fn ingest_file(
     pool: &SqlitePool,
     file: &Found,
     project: &str,
     worktree: Option<&str>,
+    account_id: Option<&str>,
     vocab: &Arc<ParseVocab>,
     stats: &mut CycleStats,
     touched: &mut BTreeSet<String>,
@@ -805,7 +808,8 @@ async fn ingest_file(
         counters.lines_failed += chunk.lines_failed;
         counters.unknown_records += chunk.unknown;
         devtime_store::save_offset(&mut tx, &key, offset, size, Some(&mtime), &counters).await?;
-        devtime_store::set_file_identity(&mut tx, &key, &file.session, &file.lane).await?;
+        devtime_store::set_file_identity(&mut tx, &key, &file.session, &file.lane, account_id)
+            .await?;
         if needs_ok {
             devtime_store::mark_file_status(&mut tx, &key, "ok").await?;
         }
@@ -854,6 +858,10 @@ pub async fn ingest_cycle(
                 Vec::new()
             }
         };
+
+    // The scan root is `<config dir>/projects`; its parent stands for the default account's dir.
+    // A failed read leaves the account column NULL, never blocks the ingest.
+    let (accounts, default_dir) = account::load(pool, projects_dir).await;
 
     let dir = projects_dir.to_path_buf();
     let found = tokio::task::spawn_blocking(move || walk(&dir))
@@ -905,6 +913,11 @@ pub async fn ingest_cycle(
             }
         };
         let key = path_key(&file.path);
+        let node = match mapping.as_ref() {
+            Some(m) => devtime_map::tree_node_for_session(pool, &file.session, m).await,
+            None => None,
+        };
+        let mapping = node.as_ref().map(|n| n.mapping.clone()).or(mapping);
         match mapping.as_ref() {
             Some(m) if m.kind == "daemon_worktree" => {
                 if counted.insert(file.main.clone()) {
@@ -917,19 +930,25 @@ pub async fn ingest_cycle(
                 project_id: Some(project),
                 worktree,
                 ..
-            }) if kind == "project" || kind == "worktree" => {
+            }) if kind == "project" || kind == "worktree" || kind == "tree_node" => {
+                let account_id = account::resolve_account(&key, &default_dir, &accounts);
                 match ingest_file(
                     pool,
                     file,
                     project,
                     worktree.as_deref(),
+                    account_id.as_deref(),
                     &vocab,
                     &mut stats,
                     &mut touched,
                 )
                 .await
                 {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if let Some(n) = &node {
+                            n.stamp(pool, &file.session).await;
+                        }
+                    }
                     Err(Fail::Io(error)) => {
                         tracing::warn!(%error, file = %key, "devtime: a transcript could not be read");
                         stats.files_failed += 1;
@@ -997,7 +1016,7 @@ pub async fn ingest_cycle(
 
 // ---- closing the actions' outcomes ----------------------------------------------------------
 
-/// The periodic closing step of the automatic actions (plan chunk 3.4), run in every ingestion
+/// The periodic closing step of the automatic actions, run in every ingestion
 /// cycle after the ingest itself: closes every due `pending` row of `devtime_shadow`, `inject` rows
 /// through `actions::outcome::close_inject_outcomes` and `propose` rows through
 /// `close_propose_outcomes`, both at `now_ms` (unix milliseconds). Returns how many rows left
@@ -1064,6 +1083,7 @@ pub async fn run_ingest_loop(pool: SqlitePool, cfg: DevtimeConfig, projects_dir:
         }
         return;
     };
+    account::backfill(&pool, &projects_dir).await;
     let mut ticker = tokio::time::interval(Duration::from_secs(cfg.cycle_seconds.max(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut totals = CycleStats::default();
@@ -1081,6 +1101,11 @@ pub async fn run_ingest_loop(pool: SqlitePool, cfg: DevtimeConfig, projects_dir:
             let now_ms = chrono::Utc::now().timestamp_millis();
             if let Err(error) = close_due_outcomes(&pool, now_ms).await {
                 tracing::warn!(%error, "devtime: closing the actions' outcomes failed");
+            }
+            if let Err(error) =
+                devtime_actions::rollback::run_rollback_pass(&pool, &live, now_ms).await
+            {
+                tracing::warn!(%error, "devtime: the actions' rollback pass failed");
             }
         }
         let row = status_row(true, &cfg, &stats, &totals);
@@ -1672,6 +1697,25 @@ mod tests {
         assert_eq!(dump(&h.pool).await, first);
     }
 
+    /// The derived tables outlive the transcript. The CLI deletes old transcripts; a cycle
+    /// that no longer finds one must leave every row it produced, offsets included, as it was.
+    #[tokio::test]
+    async fn derived_data_survives_the_deletion_of_its_transcript() {
+        let h = harness(&["background", "parallel"]).await;
+        let cfg = cycle_config();
+        ingest_cycle(&h.pool, &cfg, &h.projects).await;
+        let before = dump(&h.pool).await;
+        assert!(before.iter().any(|l| l.starts_with("devtime_spans")));
+        assert!(before.iter().any(|l| l.starts_with("devtime_attempts")));
+
+        let file = proj_file(&h, "s-par.jsonl");
+        std::fs::remove_file(&file).unwrap();
+        let after = ingest_cycle(&h.pool, &cfg, &h.projects).await;
+        assert_eq!(after.lines_read, 0);
+        assert_eq!(after.files_failed, 0);
+        assert_eq!(dump(&h.pool).await, before, "nothing was derived away");
+    }
+
     #[tokio::test]
     async fn unmapped_and_daemon_sessions_are_counted_not_ingested() {
         let h = harness(&["daemon", "unmapped"]).await;
@@ -2094,7 +2138,7 @@ mod tests {
         }
     }
 
-    // ---- rules end to end (sub-project 2) -------------------------------------------------------
+    // ---- rules end to end -------------------------------------------------------
     //
     // The transcripts below are built in code and carry structure only: placeholder words, no
     // project text. One session is a failing check, an edit, the same check passing (A1), then a
@@ -2192,6 +2236,74 @@ mod tests {
         .fetch_one(pool)
         .await
         .unwrap()
+    }
+
+    /// A leaf run's transcript (daemon worktree cwd) bound to a tree node is ingested, and the
+    /// findings the unchanged rules write for it carry the run and node; a daemon transcript of a
+    /// run with no node stays skipped.
+    #[tokio::test]
+    async fn a_tree_node_run_is_ingested_and_its_findings_carry_run_and_node() {
+        let h = harness(&[]).await;
+        let (node_sid, plain_sid) = ("s-leaf-node", "s-leaf-plain");
+        for (run, sid, node) in [(7_i64, node_sid, Some("n-leaf")), (8, plain_sid, None)] {
+            let file = write_rules_session(&h, sid, 10);
+            let body = std::fs::read_to_string(&file).unwrap().replace(
+                &format!("\"cwd\":\"{ROOT}\""),
+                &format!("\"cwd\":\"{ROOT}/.nucleos/worktrees/run-{run}\""),
+            );
+            std::fs::write(&file, body).unwrap();
+            sqlx::query(
+                "INSERT INTO runs (id, project_id, prompt, status, session_id, created_at)
+                 VALUES (?, 'p1', 'x', 'completed', ?, '2026-11-12T00:00:00.000Z')",
+            )
+            .bind(run)
+            .bind(sid)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+            if let Some(node) = node {
+                sqlx::query("INSERT INTO work_node_runs (node_id, run_id) VALUES (?, ?)")
+                    .bind(node)
+                    .bind(run)
+                    .execute(&h.pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        let stats = ingest_cycle(&h.pool, &cycle_config(), &h.projects).await;
+        assert_eq!(stats.files_failed, 0);
+
+        let findings: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT rule_id, run_id, node_id FROM devtime_findings WHERE session_id = ?",
+        )
+        .bind(node_sid)
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+        assert!(
+            findings.iter().any(|(rule, ..)| rule == "A1"),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .all(|(_, run, node)| *run == Some(7) && node.as_deref() == Some("n-leaf")),
+            "{findings:?}"
+        );
+        let project: Option<String> =
+            sqlx::query_scalar("SELECT project_id FROM devtime_sessions WHERE session_id = ?")
+                .bind(node_sid)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        assert_eq!(project.as_deref(), Some("p1"));
+        let plain: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM devtime_sessions WHERE session_id = ?")
+                .bind(plain_sid)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        assert_eq!(plain, 0, "a daemon run with no node stays skipped");
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-//! Tree job routes (`/trees*`): the local RPC through which nodes record their state (spec R4).
+//! Tree job routes (`/trees*`): the local RPC through which nodes record their state.
 //!
 //! Every refusal is `{error}`, and a field sent as `null` reads as an absent one, the conventions
 //! of `http/nodes.rs`. A transition is idempotent per node, transition and key. A manifest is
@@ -24,10 +24,12 @@ use serde_json::{Value, json};
 use crate::execution::admission::{AdmissionBook, default_capacity, installed};
 use crate::execution::runs::CreateRunError;
 use crate::state::AppState;
-use crate::tree_job::budget::{Admission, check_admission, layer_cost_gb};
+use crate::tree_job::budget::{Admission, check_admission, global_leaf_gate, layer_cost_gb};
 use crate::tree_job::docs_paths::is_allowed_docs_path;
 use crate::tree_job::engine::{apply_transition, overlapping_branch};
-use crate::tree_job::model::{BRANCH_STATES, Branch, JOB_TERMINAL_STATE, Manifest};
+use crate::tree_job::model::{
+    BRANCH_STATES, Branch, JOB_TERMINAL_STATE, Manifest, TERMINAL_STATES,
+};
 use crate::tree_job::node_run::{self, NodeRunError};
 use crate::tree_job::root::ROOT_BRANCH;
 use crate::tree_job::store::{self, StoreError, TreeJob, launch_recovering};
@@ -36,7 +38,7 @@ use crate::work_nodes::{self, NodeError, NodeLimits, OpenArgs};
 const DOCS_LAYER: &str = "docs";
 /// The feed kind of the line that says a new job's root run did not start.
 const ROOT_START_FAILED_KIND: &str = "work_tree_root_start_failed";
-/// The states of a branch that hold a slot and grow on disk (`OPEN_STATES` in `tree_resources.py`).
+/// The states of a branch that hold a slot and grow on disk.
 /// `queued` and `parked` are not among them.
 const LIVE_STATES: [&str; 7] = [
     "open",
@@ -47,9 +49,14 @@ const LIVE_STATES: [&str; 7] = [
     "reviewing",
     "fixing",
 ];
+/// The states in which a leaf really consumes build/test capacity. `green`, `red`, `reviewing` and
+/// `open` wait on a reviewer or an owner and hold no CPU, so they take no global slot.
+const ACTIVE_STATES: [&str; 3] = ["building", "gating", "fixing"];
 /// The defaults of `tree:` in `speed.yaml`, used when a project has no config.
 const DEFAULT_FLOOR_GB: f64 = 15.0;
 const DEFAULT_MAX_LIVE_BRANCHES: usize = 4;
+/// The heavy broker's target slots: the project-wide default for live leaves over all trees.
+const DEFAULT_MAX_LIVE_BRANCHES_GLOBAL: usize = 4;
 const BYTES_PER_GB: f64 = 1_073_741_824.0;
 
 pub fn routes() -> Router<AppState> {
@@ -62,7 +69,7 @@ pub fn routes() -> Router<AppState> {
         .merge(super::branch_start::routes())
 }
 
-type Refusal = (StatusCode, Json<Value>);
+pub(super) type Refusal = (StatusCode, Json<Value>);
 
 pub(super) fn refuse(status: StatusCode, message: impl Into<String>) -> Refusal {
     (status, Json(json!({ "error": message.into() })))
@@ -106,9 +113,11 @@ fn run_refusal(error: NodeRunError) -> Refusal {
         NodeRunError::NodeNotFound(_) => StatusCode::NOT_FOUND,
         NodeRunError::Unresolved { .. } => StatusCode::CONFLICT,
         NodeRunError::Create(CreateRunError::Invalid(_)) => StatusCode::UNPROCESSABLE_ENTITY,
-        NodeRunError::Create(CreateRunError::Busy | CreateRunError::NoRoomOnDisk(_)) => {
-            StatusCode::CONFLICT
-        }
+        NodeRunError::Create(
+            CreateRunError::Busy
+            | CreateRunError::NoRoomOnDisk(_)
+            | CreateRunError::AccountLimit(_),
+        ) => StatusCode::CONFLICT,
         _ => {
             tracing::warn!(%error, "tree job node run failed");
             StatusCode::INTERNAL_SERVER_ERROR
@@ -142,7 +151,7 @@ fn now() -> String {
 
 // ----- budget -----
 
-fn live_code_branches(manifest: &Manifest) -> impl Iterator<Item = &Branch> {
+pub(super) fn live_code_branches(manifest: &Manifest) -> impl Iterator<Item = &Branch> {
     manifest
         .branches
         .values()
@@ -172,7 +181,12 @@ pub fn branch_admission(
             (layer_cost_gb(manifest, &branch.layer) - size).max(0.0)
         })
         .sum();
-    let live = live_code_branches(manifest).count();
+    // A branch whose gate waits out a load backoff runs nothing, for hours at most: it still grows
+    // on disk (counted above) but holds no slot, or a gate re-measuring under load starves every
+    // other start.
+    let live = live_code_branches(manifest)
+        .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
+        .count();
     let mut reasons = Vec::new();
     let capped = live >= max_live_branches;
     if capped {
@@ -182,6 +196,7 @@ pub fn branch_admission(
     }
     let checked = check_admission(book, manifest, layer, free_disk_gb - growth_gb, floor_gb);
     let disk_only = checked.disk_only && !capped;
+    let waitable = checked.waitable && !capped; // the cap lifts only when a branch ends
     reasons.extend(checked.reasons);
     if !reasons.is_empty() && growth_gb > 0.0 {
         reasons.push(format!(
@@ -193,6 +208,7 @@ pub fn branch_admission(
         cost_gb: checked.cost_gb,
         reasons,
         disk_only,
+        waitable,
     }
 }
 
@@ -250,6 +266,105 @@ pub(super) fn tree_limits(project_root: &str) -> (f64, usize) {
         .and_then(|cap| usize::try_from(cap).ok())
         .unwrap_or(DEFAULT_MAX_LIVE_BRANCHES);
     (floor, cap)
+}
+
+/// `tree.max_live_branches_global` of a `speed.yaml` text, else the default.
+pub(super) fn global_cap_from_yaml(text: &str) -> usize {
+    serde_yaml::from_str::<serde_yaml::Value>(text)
+        .ok()
+        .as_ref()
+        .and_then(|doc| doc.get("tree"))
+        .and_then(|tree| tree.get("max_live_branches_global"))
+        .and_then(serde_yaml::Value::as_u64)
+        .and_then(|cap| usize::try_from(cap).ok())
+        .unwrap_or(DEFAULT_MAX_LIVE_BRANCHES_GLOBAL)
+}
+
+/// The project-wide cap on live leaves across all its trees (`tree.max_live_branches_global`).
+pub(crate) fn global_cap(project_root: &str) -> usize {
+    std::fs::read_to_string(FsPath::new(project_root).join(".nucleos/workflow/speed.yaml"))
+        .map(|text| global_cap_from_yaml(&text))
+        .unwrap_or(DEFAULT_MAX_LIVE_BRANCHES_GLOBAL)
+}
+
+/// Live leaves of `manifest` that hold a slot: the root only plans and delegates, so it is not a
+/// leaf, an orchestrator that only waits for its live children builds nothing (counting it would
+/// deadlock a nested tree), and a gate waiting out a load backoff runs nothing.
+pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
+    // A parent of any non-terminal branch (queued children included) is an orchestrator, whatever
+    // its own state.
+    let parents: BTreeSet<&str> = manifest
+        .branches
+        .values()
+        .filter(|branch| !TERMINAL_STATES.contains(&branch.state.as_str()))
+        .filter_map(|branch| branch.parent.as_deref())
+        .collect();
+    live_code_branches(manifest)
+        .filter(|branch| ACTIVE_STATES.contains(&branch.state.as_str()))
+        .filter(|branch| branch.name != ROOT_BRANCH)
+        .filter(|branch| !parents.contains(branch.name.as_str()))
+        .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
+        .count()
+}
+
+/// A project root for comparison: forward slashes, no trailing slash, ASCII-lowercase on Windows.
+pub(crate) fn normalize_root(root: &str) -> String {
+    let text = root.replace('\\', "/");
+    let text = text.trim_end_matches('/');
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Slot-holding live branches over every unfinished tree of `project_root`. A job that cannot be
+/// listed counts as 0: the global cap is a throttle, it must not turn a storage error into a
+/// refusal.
+pub(crate) async fn project_live_branches(pool: &sqlx::SqlitePool, project_root: &str) -> usize {
+    // A manifest keeps its root with forward slashes (`Manifest::new`); a caller may hold a native
+    // Windows path.
+    let project_root = normalize_root(project_root);
+    store::list_non_terminal(pool)
+        .await
+        .map(|jobs| {
+            jobs.iter()
+                .filter(|job| normalize_root(&job.manifest.project_root) == project_root)
+                .map(|job| slot_holding_branches(&job.manifest))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Whether the project already runs `cap` or more leaves.
+pub(crate) fn global_cap_reached(project_live: usize, cap: usize) -> bool {
+    project_live >= cap
+}
+
+/// Adds the project-wide cap to an admission: at the cap a code branch is refused with a reason
+/// that starts with `max_live_branches_global`. Unlike the per-tree cap it is a wait: a leaf of any
+/// tree that ends frees it. A docs branch takes no slot and is untouched.
+// Soft cap: two simultaneous starts can both read the same count and overshoot by one.
+pub fn apply_global_cap(
+    mut admission: Admission,
+    layer: &str,
+    project_live: usize,
+    cap: usize,
+) -> Admission {
+    if layer == DOCS_LAYER || !global_cap_reached(project_live, cap) {
+        return admission;
+    }
+    // A refusal that was already not waitable (the per-tree cap) stays so.
+    admission.waitable = admission.admit || admission.waitable;
+    admission.admit = false;
+    admission.disk_only = false;
+    admission.reasons.insert(
+        0,
+        format!(
+            "max_live_branches_global: {project_live} leaves are live in the project, the limit is {cap}"
+        ),
+    );
+    admission
 }
 
 fn dir_size_bytes(root: &FsPath) -> u64 {
@@ -320,12 +435,40 @@ struct TreeBody {
     dirty_owner_files: Option<Vec<String>>,
     /// `hold` (default) or `integration`: whether the driver may land the job into master.
     land: Option<String>,
+    /// The Claude Code session that launched the tree (`work_nodes.launching_session_id` of the root).
+    launching_session_id: Option<String>,
+    /// A tree that must land before this one starts (blank counts as absent).
+    after: Option<String>,
+    /// The engine the tree's nodes are pinned to: a runner name (every node) or a per-role map.
+    /// Stored in the manifest (`extra["engine"]`) so a relaunch resolves the same pins.
+    #[serde(default)]
+    engine: Option<crate::engines::choice::EngineArg>,
+}
+
+/// The manifest key the launch's engine map is stored under.
+pub(super) const ENGINE_KEY: &str = "engine";
+
+/// The role map a body's `engine` asks for, checked: an invalid one is the caller's to fix (400).
+/// `None` when the body names no engine or an empty map, which stores nothing.
+fn engine_of(
+    engine: Option<crate::engines::choice::EngineArg>,
+) -> Result<Option<crate::engines::choice::RoleMap>, Refusal> {
+    let Some(engine) = engine else {
+        return Ok(None);
+    };
+    let map = engine.into_role_map();
+    map.validate()
+        .map_err(|error| refuse(StatusCode::BAD_REQUEST, format!("engine: {error}")))?;
+    Ok((!map.empty()).then_some(map))
 }
 
 /// The values of `land`, the first one being the default (no tree moves master unless asked).
 const LAND_MODES: [&str; 2] = ["hold", "integration"];
 
 fn summary(job: &TreeJob, replayed: bool) -> Value {
+    if let Some(waiting) = crate::tree_job::after::summary(job, replayed) {
+        return waiting;
+    }
     if let Some(reason) = crate::tree_job::root_pending::reason_of(job) {
         return json!({
             "id": job.id,
@@ -383,13 +526,13 @@ async fn post_tree(
     let goal = required("goal", body.goal)?;
     let feature_branch = required("feature_branch", body.feature_branch)?;
     let project_root = required("project_root", body.project_root)?;
-    // A job without a project would answer 422 at every node close, so it is refused here, where
-    // the owner can still fix it. A body that names only the root gets its project the way
-    // `spec_finish` finds one: by the root the project is registered with.
+    // A job without a project would answer 422 at every node close, so it is refused here. A body
+    // that names only the root gets its project by the root the project is registered with.
     let project_id = match required("project_id", body.project_id) {
         Ok(project_id) => project_id,
         Err(_) => project_of_root(&state, &project_root).await?,
     };
+    let launching_session = body.launching_session_id.clone();
     let land = match body.land.as_deref().map(str::trim) {
         None | Some("") => LAND_MODES[0].to_owned(),
         Some(mode) if LAND_MODES.contains(&mode) => mode.to_owned(),
@@ -400,12 +543,22 @@ async fn post_tree(
             ));
         }
     };
+    // Refused before any node is opened, so a bad engine leaves nothing behind.
+    let engine = engine_of(body.engine)?;
 
     let lock = job_lock(&id);
     let guard = lock.lock().await;
     if let Some(job) = store::load(&state.pool, &id).await.map_err(store_refusal)? {
         return Ok(Json(summary(&job, true)));
     }
+    let waiting_reason = crate::tree_job::after::at_launch(
+        &state,
+        &id,
+        body.after.as_deref(),
+        &project_id,
+        &feature_branch,
+    )
+    .await?;
 
     let opened = work_nodes::open(
         &state.pool,
@@ -424,6 +577,15 @@ async fn post_tree(
     let created = now();
     let mut manifest = Manifest::new(&id, &feature_branch, &goal, &project_root, &dirty);
     manifest.extra.insert("landing".to_owned(), json!(land));
+    if let Some(engine) = &engine {
+        manifest.extra.insert(ENGINE_KEY.to_owned(), json!(engine));
+    }
+    if let Some((pred_id, reason)) = &waiting_reason {
+        manifest.extra.insert(
+            crate::tree_job::after::MARKER.to_owned(),
+            crate::tree_job::after::mark_value(pred_id, &now(), reason),
+        );
+    }
     let job = TreeJob {
         id: id.clone(),
         root_node_id: opened.id.clone(),
@@ -439,14 +601,24 @@ async fn post_tree(
     store::save(&state.pool, &job)
         .await
         .map_err(store_refusal)?;
-    sqlx::query("UPDATE work_nodes SET tree_job_id = ? WHERE id = ?")
+    // The Claude Code session that launched the tree, stamped by its hook into the MCP call; a value
+    // that is not a plain session id is dropped, and the root is a root all the same.
+    let launching_session =
+        launching_session.filter(|session| crate::daemon_client::valid_session_id(session));
+    sqlx::query("UPDATE work_nodes SET tree_job_id = ?, launching_session_id = ? WHERE id = ?")
         .bind(&id)
+        .bind(launching_session)
         .bind(&opened.id)
         .execute(&state.pool)
         .await
         .map_err(db_refusal)?;
     // `start` takes the job lock in `open_branch` and `bind_branch`, and the mutex is not reentrant.
     drop(guard);
+    // A job that waits for another tree starts no root: the driver releases it once that tree lands.
+    if let Some((pred_id, reason)) = &waiting_reason {
+        crate::tree_job::after::announce_waiting(&state, &id, pred_id, reason).await;
+        return Ok(Json(summary(&job, false)));
+    }
     // A root that cannot start never fails the request: the job exists and stays open, the answer
     // is `root_pending` with the reason, the feed says why, and the driver retries each sweep.
     if let Err(reason) = crate::tree_job::root_pending::start(&state, &job).await {
@@ -455,8 +627,13 @@ async fn post_tree(
             "tree job {} is open but its root run did not start: {reason}",
             job.id
         );
-        let _ =
-            crate::feed::append(&state.pool, None, ROOT_START_FAILED_KIND, &line, None, None).await;
+        // A locked database or an exhausted pool is not a root run that cannot start: held kind.
+        let kind =
+            crate::execution::runs::transient::feed_kind_for(ROOT_START_FAILED_KIND, &reason);
+        let _ = crate::execution::runs::transient::retry_transient(|| {
+            crate::feed::append(&state.pool, None, kind, &line, None, None)
+        })
+        .await;
         // Reload so the answer carries the marker `root_pending::start` stored.
         let stored = store::load(&state.pool, &id).await.ok().flatten();
         return Ok(Json(summary(stored.as_ref().unwrap_or(&job), false)));
@@ -464,14 +641,17 @@ async fn post_tree(
     Ok(Json(summary(&job, false)))
 }
 
-/// `GET /trees/{id}`: the job with its manifest.
+/// `GET /trees/{id}`: the job with its manifest, each parked branch's question (`park.question`,
+/// and `park.last_run` after repeated ends) and the tree's `open_decisions`.
 async fn get_tree(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Refusal> {
     let job = load_job(&state, &id).await?;
-    let manifest = serde_json::to_value(&job.manifest)
+    let mut manifest = serde_json::to_value(&job.manifest)
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let open_decisions =
+        super::decisions_view::decisions_view(&state.pool, &job, &mut manifest).await?;
     let nodes = crate::tree_job::nesting::describe_nodes(&state.pool, &job.manifest)
         .await
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
@@ -489,12 +669,15 @@ async fn get_tree(
         "goal": job.goal,
         "state": job.state,
         "root_start_failure": crate::tree_job::root_pending::reason_of(&job),
+        "waiting_after": crate::tree_job::after::view(&job),
         "contract": job.contract,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
         "manifest": manifest,
         "nodes": nodes,
         "start_refusals": start_refusals,
+        "pending_starts": crate::tree_job::start_log::pending_starts_view(&job.manifest),
+        "open_decisions": open_decisions,
     })))
 }
 
@@ -506,8 +689,13 @@ struct AbandonBody {
     force: Option<bool>,
 }
 
-/// Ends a stuck job: the job becomes `finished` with `finish.status = "abandoned"` (no new column,
-/// the terminal state is the existing one), queued branches and pending starts are dropped with
+/// An opened branch that no node was ever bound to (a start refused after its open): nothing runs
+/// in it, so it is no live work and abandon drops it like a queued one.
+fn never_bound(branch: &Branch) -> bool {
+    branch.state == "open" && branch.node_id.is_none()
+}
+
+/// Ends a stuck job: the job becomes `finished` with `finish.status = "abandoned"`, queued branches and pending starts are dropped with
 /// the reason. Merged branches stay merged, no worktree or git branch is touched, and a branch at
 /// work refuses the call with 409 unless `force` is true (it is then left as it is).
 async fn post_abandon(
@@ -539,7 +727,7 @@ async fn post_abandon(
         .manifest
         .branches
         .values()
-        .filter(|branch| LIVE_STATES.contains(&branch.state.as_str()))
+        .filter(|branch| LIVE_STATES.contains(&branch.state.as_str()) && !never_bound(branch))
         .map(|branch| branch.name.clone())
         .collect();
     if !live.is_empty() && !force {
@@ -555,7 +743,7 @@ async fn post_abandon(
     let at = now();
     let mut dropped = Vec::new();
     for branch in job.manifest.branches.values_mut() {
-        if branch.state == "queued" {
+        if branch.state == "queued" || never_bound(branch) {
             branch.state = "dropped".to_owned();
             branch.extra.insert("drop_reason".to_owned(), json!(reason));
             branch.extra.insert("dropped_at".to_owned(), json!(at));
@@ -579,12 +767,18 @@ async fn post_abandon(
     job.manifest
         .extra
         .insert("finish".to_owned(), finish.clone());
+    // A waiting job that is abandoned is no longer waiting for anything.
+    job.manifest.extra.remove(super::after::MARKER);
     job.manifest.state = JOB_TERMINAL_STATE.to_owned();
     job.state = JOB_TERMINAL_STATE.to_owned();
     job.updated_at = at;
     store::update(&state.pool, &job)
         .await
         .map_err(store_refusal)?;
+    super::obsolete::close_tree_logged(&state.pool, &id, &super::obsolete::tree_end_reason(&job))
+        .await;
+    // An abandoned `fix/ticket-N` tree gives ticket N back to the launcher.
+    super::ticket_end::on_tree_abandoned(&state.pool, &job).await;
     Ok(Json(json!({
         "id": id, "state": job.state, "finish": finish,
         "dropped_branches": dropped, "dropped_pending_starts": pending,
@@ -601,6 +795,9 @@ struct BranchBody {
     layer: Option<String>,
     base: Option<String>,
     parent: Option<String>,
+    /// The node whose start adds the branch (`branch_start` sends it); kept on the branch so that
+    /// a later start of the same caller may replace it if no node is ever bound to it.
+    caller: Option<String>,
 }
 
 /// `POST /trees/{id}/branches`: adds a `queued` branch. Checked in this order: replay, finished
@@ -618,6 +815,7 @@ async fn post_branch(
     let layer = required("layer", body.layer)?;
     let base = body.base.filter(|base| !base.trim().is_empty());
     let parent = body.parent.filter(|parent| !parent.trim().is_empty());
+    let caller = body.caller.filter(|caller| !caller.trim().is_empty());
 
     let lock = job_lock(&id);
     let _guard = lock.lock().await;
@@ -711,9 +909,18 @@ async fn post_branch(
         max_live,
         &sizes,
     );
+    let project_live = project_live_branches(&state.pool, &job.manifest.project_root).await;
+    let admission = apply_global_cap(
+        admission,
+        &layer,
+        project_live,
+        global_cap(&job.manifest.project_root),
+    );
+    let admission = global_leaf_gate(&state.pool, &job.manifest, &name, &layer, admission).await;
     if !admission.admit {
         let error = format!("branch not admitted: {}", admission.reasons.join("; "));
-        let mut refusal = json!({ "error": error, "reasons": admission.reasons });
+        let mut refusal =
+            json!({"error": error, "reasons": admission.reasons, "waitable": admission.waitable});
         if admission.disk_only {
             // `branch_start` reads this to remember the start for the driver to retry.
             refusal["disk_only"] = json!(true);
@@ -723,6 +930,11 @@ async fn post_branch(
 
     let mut branch = Branch::new(&name, &paths, &layer, base.as_deref());
     branch.parent = parent.clone();
+    if let Some(caller) = caller {
+        branch
+            .extra
+            .insert(super::ghosts::START_CALLER_KEY.to_owned(), json!(caller));
+    }
     let queued = branch.state.clone();
     job.manifest.branches.insert(name.clone(), branch);
     job.updated_at = now();
@@ -750,6 +962,8 @@ pub(super) async fn current_admission(
             .map_err(|error| format!("could not read the free disk space: {error}"))?
     };
     let sizes = live_sizes_gb(manifest).await;
+    // The project-wide caps are not checked here: the replayed start goes through the add and open
+    // routes, which answer it as still queued, and the driver then keeps the record.
     Ok(branch_admission(
         &admission_book(),
         manifest,
@@ -858,6 +1072,7 @@ async fn post_transition(
         ));
     };
     let from = branch.state.clone();
+    let park_before = branch.park.clone();
     apply_transition(branch, &transition)
         .map_err(|error| refuse(StatusCode::CONFLICT, error.to_string()))?;
     if transition == "parked" {
@@ -879,6 +1094,26 @@ async fn post_transition(
     store::update(&state.pool, &job)
         .await
         .map_err(store_refusal)?;
+    if from == "parked" && transition != "parked" {
+        // The branch left its park: the decision it waited on can no longer act on an answer.
+        super::obsolete::close_parked_decision_logged(
+            &state.pool,
+            park_before.as_ref(),
+            &format!("branch {name} left the park ({transition})"),
+        )
+        .await;
+    }
+    if transition == "dropped" {
+        // A dropped branch leaves no open decision: the park record names only the last one, and
+        // the branch may not even have been parked.
+        super::obsolete::close_node_decisions_logged(
+            &state.pool,
+            &id,
+            &node,
+            &format!("branch {name} dropped"),
+        )
+        .await;
+    }
     let applied = node_run::apply(&state.pool, &node, &transition, &key, &transition)
         .await
         .map_err(run_refusal)?;
@@ -961,13 +1196,17 @@ mod tests {
     use tokio::task::JoinHandle;
     use tower::ServiceExt;
 
-    use super::{branch_admission, overlap_outside_base_chain, routes};
+    use super::{
+        apply_global_cap, branch_admission, global_cap, global_cap_from_yaml,
+        overlap_outside_base_chain, project_live_branches, routes, slot_holding_branches,
+    };
     use crate::execution::admission::AdmissionBook;
     use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
     use crate::state::AppState;
     use crate::tree_job::budget::{Admission, check_admission};
     use crate::tree_job::model::{Branch, Manifest};
     use crate::tree_job::node_run::NodeRunError;
+    use crate::tree_job::root::ROOT_BRANCH;
     use crate::tree_job::store::{self, TreeJob, launch_recovering};
 
     const CREATED: &str = "2026-10-30T10:00:00+00:00";
@@ -996,7 +1235,7 @@ mod tests {
     /// `budget::SEED_COST_GB`, spelled out so that these sums read on their own.
     const SEED_GB: f64 = 8.0;
 
-    /// `OPEN_STATES` in `tree_resources.py`: the states that hold a slot and grow on disk.
+    /// The states that hold a slot and grow on disk.
     const LIVE_STATES: [&str; 7] = [
         "open",
         "building",
@@ -1501,10 +1740,136 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_waiting_out_a_gate_load_backoff_holds_no_slot() {
+        let until = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+        let mut branches = live_branches(CAP, "gating", CORE);
+        branches[0]
+            .extra
+            .insert(super::super::retry::GATE_LOAD_WAITS.to_owned(), json!(1));
+        branches[0].extra.insert(
+            super::super::retry::GATE_BACKOFF_UNTIL.to_owned(),
+            json!(until),
+        );
+        let manifest = manifest_of("tree-1", branches, &[]);
+
+        assert_admitted(&admit(&manifest, PLENTY_GB, &[]));
+    }
+
+    #[test]
     fn admission_admits_one_below_the_cap() {
         let manifest = manifest_of("tree-1", live_branches(CAP - 1, "building", CORE), &[]);
 
         assert_admitted(&admit(&manifest, PLENTY_GB, &[]));
+    }
+
+    #[test]
+    fn a_global_count_over_two_trees_blocks_a_third_trees_branch() {
+        let one = manifest_of("tree-1", live_branches(2, "building", CORE), &[]);
+        let two = manifest_of("tree-2", live_branches(2, "gating", CORE), &[]);
+        let live = slot_holding_branches(&one) + slot_holding_branches(&two);
+        let third = manifest_of("tree-3", Vec::new(), &[]);
+
+        // Alone, the third tree is far below its own per-tree cap.
+        assert_admitted(&admit(&third, PLENTY_GB, &[]));
+        let admission = apply_global_cap(admit(&third, PLENTY_GB, &[]), CORE, live, 4);
+
+        assert_eq!(live, 4);
+        assert_refused_naming(&admission, "max_live_branches_global");
+        // A wait, unlike the per-tree cap: a leaf of another tree that ends frees it.
+        assert!(admission.waitable);
+        assert!(admission.reasons[0].starts_with("max_live_branches_global:"));
+    }
+
+    #[test]
+    fn the_global_cap_leaves_a_per_tree_refusal_non_waitable() {
+        let full = manifest_of("tree-1", live_branches(CAP, "building", CORE), &[]);
+
+        let admission = apply_global_cap(admit(&full, PLENTY_GB, &[]), CORE, 9, 4);
+
+        assert!(!admission.admit);
+        assert!(!admission.waitable);
+    }
+
+    #[test]
+    fn the_global_cap_admits_below_it_and_never_touches_docs() {
+        let third = manifest_of("tree-3", Vec::new(), &[]);
+
+        assert_admitted(&apply_global_cap(admit(&third, PLENTY_GB, &[]), CORE, 3, 4));
+        let docs = branch_admission(&book(8), &third, DOCS, 0.0, FLOOR_GB, CAP, &BTreeMap::new());
+        assert!(apply_global_cap(docs, DOCS, 9, 4).admit);
+    }
+
+    #[test]
+    fn the_global_count_skips_the_root_and_queued_branches() {
+        let mut branches = live_branches(2, "building", CORE);
+        branches.push(branch(ROOT_BRANCH, "building", CORE, &[], None));
+        branches.push(branch("waiting", "queued", CORE, &[], None));
+        let manifest = manifest_of("tree-1", branches, &[]);
+
+        assert_eq!(slot_holding_branches(&manifest), 2);
+    }
+
+    #[test]
+    fn a_parent_with_only_queued_children_holds_no_slot() {
+        let mut child = branch("kid", "queued", CORE, &[], None);
+        child.parent = Some("orch".to_owned());
+        let manifest = manifest_of(
+            "tree-1",
+            vec![branch("orch", "building", CORE, &[], None), child],
+            &[],
+        );
+
+        assert_eq!(slot_holding_branches(&manifest), 0);
+    }
+
+    #[test]
+    fn parked_red_and_waiting_leaves_hold_no_slot() {
+        let mut branches = live_branches(1, "building", CORE);
+        for (name, state) in [
+            ("p", "parked"),
+            ("r", "red"),
+            ("g", "green"),
+            ("v", "reviewing"),
+        ] {
+            branches.push(branch(name, state, CORE, &[], None));
+        }
+        let manifest = manifest_of("tree-1", branches, &[]);
+
+        assert_eq!(slot_holding_branches(&manifest), 1);
+    }
+
+    #[tokio::test]
+    async fn the_project_root_compares_after_normalising() {
+        let state = test_state().await;
+        seed_job(
+            &state.pool,
+            JOB,
+            "open",
+            live_branches(2, "building", CORE),
+            &[],
+        )
+        .await;
+        // Native separators, a trailing slash and (on Windows) another case of the same root.
+        let mut spelled = project_root().replace('/', "\\").to_ascii_uppercase();
+        spelled.push('\\');
+        if !cfg!(windows) {
+            spelled = project_root() + "/";
+        }
+
+        let live = project_live_branches(&state.pool, &spelled).await;
+
+        assert_eq!(live, 2);
+    }
+
+    #[test]
+    fn the_global_cap_knob_defaults_to_four_and_parses() {
+        assert_eq!(global_cap_from_yaml(""), 4);
+        assert_eq!(global_cap_from_yaml("tree:\n  max_live_branches: 9\n"), 4);
+        assert_eq!(
+            global_cap_from_yaml("tree:\n  max_live_branches_global: 7\n"),
+            7
+        );
+        assert_eq!(global_cap("Z:/no/such/project"), 4);
     }
 
     #[test]
@@ -1759,6 +2124,44 @@ mod tests {
         assert_eq!(tree_job_id.as_deref(), Some(JOB));
     }
 
+    /// The Claude Code session that launched the tree lands on the root node's
+    /// `launching_session_id`; a value that is not a plain session id is dropped.
+    #[tokio::test]
+    async fn post_trees_records_the_launching_session_on_the_root() {
+        let state = test_state().await;
+        let app = app(&state);
+        let mut body = tree_body(JOB);
+        body["launching_session_id"] = json!("sess-9");
+        let response = post(&app, "/trees", body).await;
+        let root = response.1["root_node_id"]
+            .as_str()
+            .expect("a root")
+            .to_owned();
+
+        let mut bad = tree_body("job-bad-session");
+        bad["launching_session_id"] = json!("not a session id!");
+        let bad_response = post(&app, "/trees", bad).await;
+        let bad_root = bad_response.1["root_node_id"]
+            .as_str()
+            .expect("a root")
+            .to_owned();
+
+        let stored = |id: String| {
+            let pool = state.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT launching_session_id FROM work_nodes WHERE id = ?",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(stored(root).await.as_deref(), Some("sess-9"));
+        assert_eq!(stored(bad_root).await, None);
+    }
+
     #[tokio::test]
     async fn post_trees_keeps_the_optional_fields() {
         let state = test_state().await;
@@ -1774,6 +2177,71 @@ mod tests {
         assert_eq!(job.project_id.as_deref(), Some("project-1"));
         assert_eq!(job.contract.as_deref(), Some("the contract"));
         assert_eq!(job.manifest.dirty_owner_files, strings(&["notes.txt"]));
+    }
+
+    #[tokio::test]
+    async fn an_invalid_engine_in_the_tree_body_is_a_400() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        body["engine"] = json!("no-such-engine");
+
+        let response = post(&app(&state), "/trees", body).await;
+
+        assert_error_naming(&response, StatusCode::BAD_REQUEST, "engine");
+        let nodes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_nodes")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(nodes, 0, "a refused body opens no node");
+    }
+
+    #[tokio::test]
+    async fn the_engine_survives_a_relaunch() {
+        let state = test_state().await;
+        let app = app(&state);
+        let mut body = tree_body(JOB);
+        body["engine"] = json!({"leaf": "codex"});
+        assert_first_call(&post(&app, "/trees", body.clone()).await);
+
+        let stored = loaded(&state.pool, JOB)
+            .await
+            .manifest
+            .extra
+            .get("engine")
+            .cloned();
+        let map: crate::engines::choice::RoleMap =
+            serde_json::from_value(stored.expect("the engine is stored")).unwrap();
+        assert!(!map.empty());
+        assert_eq!(
+            map.leaf,
+            Some(crate::engines::choice::EngineSpec::Short("codex".into()))
+        );
+        // A replay answers with the stored job and leaves the stored map as it was.
+        assert_replayed(&post(&app, "/trees", body).await);
+        let again = loaded(&state.pool, JOB)
+            .await
+            .manifest
+            .extra
+            .get("engine")
+            .cloned();
+        assert_eq!(
+            serde_json::from_value::<crate::engines::choice::RoleMap>(again.unwrap())
+                .unwrap()
+                .leaf,
+            map.leaf
+        );
+
+        // An empty map stores nothing.
+        let mut empty = tree_body("tree-empty");
+        empty["engine"] = json!({});
+        assert_first_call(&post(&app, "/trees", empty).await);
+        assert!(
+            !loaded(&state.pool, "tree-empty")
+                .await
+                .manifest
+                .extra
+                .contains_key("engine")
+        );
     }
 
     #[tokio::test]
@@ -1856,8 +2324,8 @@ mod tests {
     // ----- POST /trees: the root run and the landing mode -----
 
     /// A temp git repository with one commit on `master` and a zero disk floor. The root branch is
-    /// still charged its 8 GB seed cost; what admits it whatever the disk holds is the test build's
-    /// fixed free disk (`open::free_disk_gb`). The layout `open.rs`'s `Checkout` has.
+    /// still charged its seed cost; what admits it whatever the disk holds is the test build's
+    /// fixed free disk (`open::free_disk_gb`).
     struct Repo {
         _container: tempfile::TempDir,
         path: std::path::PathBuf,
@@ -2139,6 +2607,16 @@ mod tests {
 
         // The floor is lowered: the next retry starts the root exactly once.
         set_floor(&repo, 0);
+        // An admission refusal backs the retry off; age the marker past that window.
+        let mut pending = loaded(&state.pool, JOB).await;
+        if let Some(marker) = pending
+            .manifest
+            .extra
+            .get_mut(crate::tree_job::root_pending::MARKER)
+        {
+            marker["at"] = json!("2000-01-01T00:00:00+00:00");
+        }
+        store::update(&state.pool, &pending).await.expect("update");
         crate::tree_job::driver::advance_job(&state, JOB).await;
 
         assert_eq!(run_rows(&state.pool).await, 1);
@@ -2177,6 +2655,476 @@ mod tests {
         );
     }
 
+    // ----- `after`: a tree that waits for another to land -----
+
+    fn after_body(id: &str, pred: &str) -> Value {
+        let mut body = tree_body(id);
+        body["after"] = json!(pred);
+        body
+    }
+
+    fn landed_extra() -> Vec<(&'static str, Value)> {
+        vec![
+            ("landing", json!("integration")),
+            ("land_sha", json!("abc123")),
+        ]
+    }
+
+    /// An open job of `project-0` on `branch`, the predecessor a test waits for.
+    async fn seed_predecessor(pool: &SqlitePool, id: &str, branch: &str) {
+        seed_job(pool, id, "open", vec![], &[]).await;
+        let mut job = loaded(pool, id).await;
+        job.project_id = Some("project-0".to_owned());
+        job.feature_branch = Some(branch.to_owned());
+        // `store::update` writes only state and manifest, so the two columns go in directly.
+        sqlx::query("UPDATE tree_jobs SET project_id = ?, feature_branch = ? WHERE id = ?")
+            .bind(&job.project_id)
+            .bind(&job.feature_branch)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Ends a stored job the way the driver or `abandon` would, with `extra` on its manifest.
+    async fn end_job(pool: &SqlitePool, id: &str, extra: &[(&str, Value)]) {
+        let mut job = loaded(pool, id).await;
+        job.state = "finished".to_owned();
+        job.manifest.state = "finished".to_owned();
+        for (key, value) in extra {
+            job.manifest.extra.insert((*key).to_owned(), value.clone());
+        }
+        store::update(pool, &job).await.unwrap();
+    }
+
+    async fn decisions_on(pool: &SqlitePool, node: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM decisions WHERE node_id = ?")
+            .bind(node)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn is_waiting_after(pool: &SqlitePool, id: &str) -> bool {
+        crate::tree_job::after::is_waiting(&loaded(pool, id).await)
+    }
+
+    #[tokio::test]
+    async fn post_tree_with_after_unmet_stores_the_job_and_starts_no_root() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+
+        let response = post(&app, "/trees", after_body(JOB, "pred")).await;
+
+        assert_first_call(&response);
+        assert_eq!(
+            response.1["state"],
+            json!("waiting_after"),
+            "{:?}",
+            response.1
+        );
+        assert_eq!(response.1["after"], json!("pred"));
+        assert!(response.1["reason"].is_string(), "{:?}", response.1);
+        assert_eq!(run_rows(&state.pool).await, 0);
+        let job = loaded(&state.pool, JOB).await;
+        assert_eq!(job.state, "open");
+        assert!(
+            job.manifest.branches.is_empty(),
+            "a waiting job holds no branch"
+        );
+        assert!(is_waiting_after(&state.pool, JOB).await);
+        let lines = feed_lines_naming(&state.pool, "waits for tree").await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let (_, shown) = get(&app, &format!("/trees/{JOB}")).await;
+        assert_eq!(shown["waiting_after"]["tree"], json!("pred"), "{shown:?}");
+        assert!(shown["waiting_after"]["since"].is_string(), "{shown:?}");
+        assert!(shown["waiting_after"]["reason"].is_string(), "{shown:?}");
+    }
+
+    #[tokio::test]
+    async fn post_tree_with_after_already_landed_starts_at_once() {
+        let state = test_state().await;
+        let app = app(&state);
+        let repo = Repo::new();
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        end_job(&state.pool, "pred", &landed_extra()).await;
+        let mut body = repo_tree_body(JOB, &repo);
+        body["after"] = json!("pred");
+
+        let response = post(&app, "/trees", body).await;
+
+        assert_first_call(&response);
+        assert_eq!(response.1["state"], json!("open"), "{:?}", response.1);
+        assert_eq!(run_rows(&state.pool).await, 1);
+        assert!(!is_waiting_after(&state.pool, JOB).await);
+        let (_, shown) = get(&app, &format!("/trees/{JOB}")).await;
+        assert!(shown["waiting_after"].is_null(), "{shown:?}");
+    }
+
+    #[tokio::test]
+    async fn post_tree_with_a_blank_after_is_a_plain_launch() {
+        let state = test_state().await;
+        let response = post(&app(&state), "/trees", after_body(JOB, "   ")).await;
+
+        assert_first_call(&response);
+        assert_ne!(
+            response.1["state"],
+            json!("waiting_after"),
+            "{:?}",
+            response.1
+        );
+        assert!(!is_waiting_after(&state.pool, JOB).await);
+    }
+
+    #[tokio::test]
+    async fn post_tree_after_unknown_is_404() {
+        let state = test_state().await;
+        let response = post(&app(&state), "/trees", after_body(JOB, "nobody")).await;
+
+        assert_error_naming(&response, StatusCode::NOT_FOUND, "nobody");
+        assert_eq!(job_rows(&state.pool).await, 0);
+        assert_eq!(node_rows(&state.pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn post_tree_after_self_is_400() {
+        let state = test_state().await;
+        let response = post(&app(&state), "/trees", after_body(JOB, JOB)).await;
+
+        assert_error(&response, StatusCode::BAD_REQUEST);
+        assert_eq!(job_rows(&state.pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn post_tree_after_other_project_is_400() {
+        let state = test_state().await;
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        // `store::update` writes only state and manifest, so the column goes in directly.
+        sqlx::query("UPDATE tree_jobs SET project_id = ? WHERE id = ?")
+            .bind("project-9")
+            .bind("pred")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let response = post(&app(&state), "/trees", after_body(JOB, "pred")).await;
+
+        assert_error_naming(&response, StatusCode::BAD_REQUEST, "project");
+        assert_eq!(job_rows(&state.pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn post_tree_after_a_held_tree_with_work_and_another_feature_branch_is_409() {
+        let state = test_state().await;
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        end_job(&state.pool, "pred", &[("landing", json!("held"))]).await;
+
+        let response = post(&app(&state), "/trees", after_body(JOB, "pred")).await;
+
+        assert_error_naming(&response, StatusCode::CONFLICT, "pred");
+        assert_eq!(job_rows(&state.pool).await, 1);
+        assert_eq!(node_rows(&state.pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn post_tree_after_a_held_tree_on_the_same_feature_branch_is_accepted() {
+        let state = test_state().await;
+        seed_predecessor(&state.pool, "pred", "feat/tree").await;
+        end_job(&state.pool, "pred", &[("landing", json!("held"))]).await;
+
+        let response = post(&app(&state), "/trees", after_body(JOB, "pred")).await;
+
+        assert_first_call(&response);
+        assert_ne!(
+            response.1["state"],
+            json!("waiting_after"),
+            "{:?}",
+            response.1
+        );
+        assert!(!is_waiting_after(&state.pool, JOB).await);
+    }
+
+    #[tokio::test]
+    async fn post_tree_after_an_abandoned_tree_is_409() {
+        let state = test_state().await;
+        seed_predecessor(&state.pool, "pred", "feat/tree").await;
+        end_job(
+            &state.pool,
+            "pred",
+            &[("finish", json!({"status": "abandoned", "reason": "x"}))],
+        )
+        .await;
+
+        let response = post(&app(&state), "/trees", after_body(JOB, "pred")).await;
+
+        assert_error_naming(&response, StatusCode::CONFLICT, "abandoned");
+    }
+
+    #[tokio::test]
+    async fn release_starts_the_root_once_the_predecessor_lands() {
+        let state = test_state().await;
+        let app = app(&state);
+        let repo = Repo::new();
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        let mut body = repo_tree_body(JOB, &repo);
+        body["after"] = json!("pred");
+        assert_first_call(&post(&app, "/trees", body).await);
+
+        // The predecessor is still open: the sweeps start nothing and say nothing.
+        crate::tree_job::driver::advance_job(&state, JOB).await;
+        crate::tree_job::driver::advance_job(&state, JOB).await;
+        assert_eq!(run_rows(&state.pool).await, 0);
+        assert!(is_waiting_after(&state.pool, JOB).await);
+        assert!(feed_lines_naming(&state.pool, "released").await.is_empty());
+
+        end_job(&state.pool, "pred", &landed_extra()).await;
+        crate::tree_job::driver::advance_job(&state, JOB).await;
+        crate::tree_job::driver::advance_job(&state, JOB).await;
+
+        assert_eq!(run_rows(&state.pool).await, 1);
+        assert!(!is_waiting_after(&state.pool, JOB).await);
+        let job = loaded(&state.pool, JOB).await;
+        assert!(job.manifest.branches.contains_key("root"));
+        let released = feed_lines_naming(&state.pool, "released").await;
+        assert_eq!(released.len(), 1, "one line per transition: {released:?}");
+        let (_, shown) = get(&app, &format!("/trees/{JOB}")).await;
+        assert!(shown["waiting_after"].is_null(), "{shown:?}");
+    }
+
+    #[tokio::test]
+    async fn the_feature_branch_is_cut_after_the_landing() {
+        let state = test_state().await;
+        let app = app(&state);
+        let repo = Repo::new();
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        let mut body = repo_tree_body(JOB, &repo);
+        body["after"] = json!("pred");
+        assert_first_call(&post(&app, "/trees", body).await);
+        assert!(
+            repo.git(&["branch", "--list", "feat/tree"])
+                .trim()
+                .is_empty(),
+            "the feature branch was cut while the job waits"
+        );
+
+        end_job(&state.pool, "pred", &landed_extra()).await;
+        crate::tree_job::driver::advance_job(&state, JOB).await;
+
+        assert!(
+            repo.git(&["branch", "--list", "feat/tree"])
+                .contains("feat/tree"),
+            "the feature branch was not cut at the release"
+        );
+    }
+
+    #[tokio::test]
+    async fn release_waits_while_the_predecessor_land_is_refused_and_keeps_the_reason() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        assert_first_call(&post(&app, "/trees", after_body(JOB, "pred")).await);
+        let mut pred = loaded(&state.pool, "pred").await;
+        pred.manifest
+            .extra
+            .insert("land_refusal".to_owned(), json!("the gate is red"));
+        store::update(&state.pool, &pred).await.unwrap();
+
+        crate::tree_job::driver::advance_job(&state, JOB).await;
+        crate::tree_job::driver::advance_job(&state, JOB).await;
+
+        assert!(is_waiting_after(&state.pool, JOB).await);
+        assert_eq!(run_rows(&state.pool).await, 0);
+        let root = loaded(&state.pool, JOB).await.root_node_id;
+        assert_eq!(decisions_on(&state.pool, &root).await, 0);
+        let (_, shown) = get(&app, &format!("/trees/{JOB}")).await;
+        let reason = shown["waiting_after"]["reason"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(reason.contains("the gate is red"), "{shown:?}");
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_predecessor_asks_the_owner_once_and_the_job_does_not_start() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        assert_first_call(&post(&app, "/trees", after_body(JOB, "pred")).await);
+        end_job(
+            &state.pool,
+            "pred",
+            &[("finish", json!({"status": "abandoned", "reason": "x"}))],
+        )
+        .await;
+        let root = loaded(&state.pool, JOB).await.root_node_id;
+
+        for _ in 0..3 {
+            crate::tree_job::driver::advance_job(&state, JOB).await;
+        }
+
+        assert_eq!(decisions_on(&state.pool, &root).await, 1);
+        assert_eq!(run_rows(&state.pool).await, 0);
+        assert!(is_waiting_after(&state.pool, JOB).await);
+        assert_eq!(loaded(&state.pool, JOB).await.state, "open");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_predecessor_asks_the_owner_once() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        assert_first_call(&post(&app, "/trees", after_body(JOB, "pred")).await);
+        sqlx::query("DELETE FROM tree_jobs WHERE id = 'pred'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let root = loaded(&state.pool, JOB).await.root_node_id;
+
+        for _ in 0..2 {
+            crate::tree_job::driver::advance_job(&state, JOB).await;
+        }
+
+        assert_eq!(decisions_on(&state.pool, &root).await, 1);
+        assert_eq!(run_rows(&state.pool).await, 0);
+        assert!(is_waiting_after(&state.pool, JOB).await);
+    }
+
+    #[tokio::test]
+    async fn chain_a_b_c_releases_in_order() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_predecessor(&state.pool, "tree-a", "feat/a").await;
+        assert_first_call(&post(&app, "/trees", after_body("tree-b", "tree-a")).await);
+        assert_first_call(&post(&app, "/trees", after_body("tree-c", "tree-b")).await);
+
+        // Nothing has landed: neither waits less.
+        for id in ["tree-b", "tree-c"] {
+            crate::tree_job::driver::advance_job(&state, id).await;
+            assert!(is_waiting_after(&state.pool, id).await, "{id} left early");
+        }
+
+        // A lands: B is released, C still waits for B.
+        end_job(&state.pool, "tree-a", &landed_extra()).await;
+        for id in ["tree-c", "tree-b"] {
+            crate::tree_job::driver::advance_job(&state, id).await;
+        }
+        assert!(!is_waiting_after(&state.pool, "tree-b").await);
+        assert!(is_waiting_after(&state.pool, "tree-c").await);
+
+        // B lands: C is released.
+        end_job(&state.pool, "tree-b", &landed_extra()).await;
+        crate::tree_job::driver::advance_job(&state, "tree-c").await;
+        assert!(!is_waiting_after(&state.pool, "tree-c").await);
+        assert_eq!(feed_lines_naming(&state.pool, "released").await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn replay_of_a_waiting_job_keeps_the_mark_and_opens_no_second_root() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        let first = post(&app, "/trees", after_body(JOB, "pred")).await;
+        assert_first_call(&first);
+        let nodes = node_rows(&state.pool).await;
+
+        let replay = post(&app, "/trees", after_body(JOB, "pred")).await;
+
+        assert_replayed(&replay);
+        assert_eq!(replay.1["state"], json!("waiting_after"), "{:?}", replay.1);
+        assert_eq!(replay.1["after"], json!("pred"));
+        assert_eq!(node_rows(&state.pool).await, nodes);
+        assert_eq!(run_rows(&state.pool).await, 0);
+        assert_eq!(job_rows(&state.pool).await, 2);
+        assert!(is_waiting_after(&state.pool, JOB).await);
+    }
+
+    #[tokio::test]
+    async fn replay_after_the_predecessor_landed_is_not_409() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        assert_first_call(&post(&app, "/trees", after_body(JOB, "pred")).await);
+        // The predecessor ends held with work on another branch: a fresh launch would be a 409.
+        end_job(&state.pool, "pred", &[("landing", json!("held"))]).await;
+
+        let replay = post(&app, "/trees", after_body(JOB, "pred")).await;
+
+        assert_replayed(&replay);
+    }
+
+    #[tokio::test]
+    async fn abandon_of_a_waiting_job_finishes_it_and_asks_about_its_successor() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_predecessor(&state.pool, "tree-a", "feat/a").await;
+        assert_first_call(&post(&app, "/trees", after_body("tree-b", "tree-a")).await);
+        assert_first_call(&post(&app, "/trees", after_body("tree-c", "tree-b")).await);
+
+        let abandoned = post(
+            &app,
+            "/trees/tree-b/abandon",
+            json!({ "reason": "not needed" }),
+        )
+        .await;
+
+        assert_eq!(abandoned.0, StatusCode::OK, "{:?}", abandoned.1);
+        let b = loaded(&state.pool, "tree-b").await;
+        assert_eq!(b.state, "finished");
+        assert!(!crate::tree_job::after::is_waiting(&b));
+        let c_root = loaded(&state.pool, "tree-c").await.root_node_id;
+        for _ in 0..2 {
+            crate::tree_job::driver::advance_job(&state, "tree-c").await;
+        }
+        assert_eq!(decisions_on(&state.pool, &c_root).await, 1);
+        assert!(is_waiting_after(&state.pool, "tree-c").await);
+        assert_eq!(run_rows(&state.pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_job_is_not_reported_as_stalled() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        assert_first_call(&post(&app, "/trees", after_body(JOB, "pred")).await);
+        let later = chrono::Utc::now() + chrono::Duration::days(2);
+
+        crate::tree_job::stalled::check(&state, JOB, later)
+            .await
+            .unwrap();
+
+        assert!(
+            feed_lines_naming(&state.pool, "has not moved")
+                .await
+                .is_empty(),
+            "a waiting job was reported as stalled"
+        );
+        assert_eq!(
+            decisions_on(&state.pool, &loaded(&state.pool, JOB).await.root_node_id).await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn the_mark_survives_a_restart() {
+        let state = test_state().await;
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        assert_first_call(&post(&app(&state), "/trees", after_body(JOB, "pred")).await);
+        let before = loaded(&state.pool, JOB).await.manifest.extra["after"].clone();
+
+        // A restart keeps the database and nothing else: a new router, a new read of the job.
+        let restarted = app(&state);
+        let (_, shown) = get(&restarted, &format!("/trees/{JOB}")).await;
+
+        assert_eq!(shown["waiting_after"]["tree"], json!("pred"), "{shown:?}");
+        assert_eq!(
+            loaded(&state.pool, JOB).await.manifest.extra["after"],
+            before
+        );
+        end_job(&state.pool, "pred", &landed_extra()).await;
+        crate::tree_job::driver::advance_job(&state, JOB).await;
+        assert!(!is_waiting_after(&state.pool, JOB).await);
+    }
+
     #[tokio::test]
     async fn post_tree_with_land_hold_stores_the_landing_mode() {
         let state = test_state().await;
@@ -2196,7 +3144,7 @@ mod tests {
             landing(loaded(&state.pool, OTHER_JOB).await),
             Some(json!("integration"))
         );
-        // Decision D1: no tree moves master unless its body says so.
+        // No tree moves master unless its body says so.
         assert_eq!(
             landing(loaded(&state.pool, "job-3").await),
             Some(json!("hold"))
@@ -2362,6 +3310,129 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK, "{body:?}");
         assert_eq!(body["start_refusals"], json!([refusal]));
+        assert_eq!(body["pending_starts"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn get_tree_lists_pending_starts_oldest_first() {
+        let state = test_state().await;
+        seed_one_branch(&state.pool, "queued").await;
+        let mut job = loaded(&state.pool, JOB).await;
+        job.manifest.extra.insert(
+            "pending_starts".to_owned(),
+            json!({
+                "no-stamp": { "layer": "code" },
+                "late": { "queued_at": "2026-11-21T10:00:00Z", "reason": "no free slot" },
+                "early": { "queued_at": "2026-11-21T09:00:00Z" },
+            }),
+        );
+        store::update(&state.pool, &job).await.unwrap();
+
+        let (status, body) = get(&app(&state), &format!("/trees/{JOB}")).await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(
+            body["pending_starts"],
+            json!([
+                { "name": "early", "since": "2026-11-21T09:00:00Z", "reason": null },
+                { "name": "late", "since": "2026-11-21T10:00:00Z", "reason": "no free slot" },
+                { "name": "no-stamp", "since": null, "reason": null },
+            ])
+        );
+    }
+
+    async fn seed_decision(pool: &SqlitePool, id: &str, node: &str, question: &str, status: &str) {
+        sqlx::query(
+            "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
+             VALUES (?, ?, ?, ?, NULL, 'agent', ?, ?)",
+        )
+        .bind(id)
+        .bind(JOB)
+        .bind(node)
+        .bind(question)
+        .bind(CREATED)
+        .bind(status)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Parks the branch `BRANCH` on decision `decision`, as `decisions::park` leaves it.
+    async fn park_on(pool: &SqlitePool, decision: &str) {
+        let mut job = loaded(pool, JOB).await;
+        let branch = job.manifest.branches.get_mut(BRANCH).unwrap();
+        branch.state = "parked".to_owned();
+        branch.park = Some(json!({ "prev_state": "building", "decision_id": decision }));
+        store::update(pool, &job).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_tree_shows_a_parked_branch_question_and_the_open_decisions() {
+        let state = test_state().await;
+        seed_one_branch(&state.pool, "queued").await;
+        let question = "Should the api keep the old route?";
+        seed_decision(&state.pool, "d-api", NODE, question, "open").await;
+        seed_decision(&state.pool, "d-old", NODE, "An answered one", "answered").await;
+        park_on(&state.pool, "d-api").await;
+
+        let (status, body) = get(&app(&state), &format!("/trees/{JOB}")).await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let park = &body["manifest"]["branches"][BRANCH]["park"];
+        assert_eq!(park["decision_id"], json!("d-api"));
+        assert_eq!(park["question"], json!(question));
+        assert!(park.get("last_run").is_none(), "{park:?}");
+        assert_eq!(
+            body["open_decisions"],
+            json!([{ "id": "d-api", "branch": BRANCH, "node_id": NODE, "question": question }])
+        );
+    }
+
+    #[tokio::test]
+    async fn get_tree_shows_how_the_last_run_ended_beside_a_repeated_end_park() {
+        let state = test_state().await;
+        seed_one_branch(&state.pool, "queued").await;
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, exit_code, created_at, completed_at)
+             VALUES (41, 'node', 'failed', 137, ?, ?)",
+        )
+        .bind(CREATED)
+        .bind(CREATED)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE work_nodes SET run_id = '41' WHERE id = ?")
+            .bind(NODE)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let question = format!(
+            "Node {NODE} ended 3 times in a row without finishing; how should the branch go on?"
+        );
+        seed_decision(&state.pool, "d-ended", NODE, &question, "open").await;
+        park_on(&state.pool, "d-ended").await;
+
+        let (status, body) = get(&app(&state), &format!("/trees/{JOB}")).await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let park = &body["manifest"]["branches"][BRANCH]["park"];
+        assert_eq!(park["question"], json!(question));
+        assert_eq!(park["last_run"]["run_id"], json!(41));
+        assert_eq!(park["last_run"]["status"], json!("failed"));
+        assert_eq!(park["last_run"]["exit_code"], json!(137));
+        assert_eq!(body["open_decisions"][0]["id"], json!("d-ended"));
+    }
+
+    #[tokio::test]
+    async fn get_tree_of_a_tree_with_no_decisions_has_an_empty_open_list() {
+        let state = test_state().await;
+        seed_one_branch(&state.pool, "queued").await;
+
+        let (status, body) = get(&app(&state), &format!("/trees/{JOB}")).await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["open_decisions"], json!([]));
+        assert_eq!(body["manifest"]["branches"][BRANCH]["park"], Value::Null);
     }
 
     #[tokio::test]
@@ -2400,8 +3471,7 @@ mod tests {
 
     /// A code branch is admitted through the handler's own sources: the project's limits, the live
     /// sizes and the free disk. The disk is the test build's fixed figure (`open::free_disk_gb`), not
-    /// the volume's: the default `FLOOR_GB` plus the cost is more room than a machine running trees
-    /// keeps, and this test failed on exactly that in daemon gates.
+    /// the volume's, which may be too full for the default `FLOOR_GB` plus the cost.
     #[tokio::test]
     async fn post_branch_admits_a_code_branch_through_the_handler_sources() {
         let state = test_state().await;
@@ -2798,6 +3868,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn abandon_takes_an_open_branch_with_no_node_as_no_live_work_and_drops_it() {
+        let state = test_state().await;
+        let app = app(&state);
+        // A start refused after its open left this one: opened, never bound to a node.
+        let branches = vec![branch("ghost", "open", CORE, &[CODE_PATH], None)];
+        seed_job(&state.pool, JOB, "open", branches, &[]).await;
+
+        let (status, body) = post(
+            &app,
+            &format!("/trees/{JOB}/abandon"),
+            json!({ "reason": "stuck" }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["live_branches_left"], json!([]));
+        assert_eq!(body["dropped_branches"], json!(["ghost"]));
+        let job = loaded(&state.pool, JOB).await;
+        assert_eq!(job.manifest.branches["ghost"].state, "dropped");
+        assert_eq!(job.manifest.extra["finish"]["forced"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn post_branch_keeps_the_caller_that_added_the_branch() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_job(&state.pool, JOB, "open", Vec::new(), &[]).await;
+
+        let (status, body) = post(
+            &app,
+            &branches_uri(JOB),
+            json!({ "name": "notes", "paths": [SHARED], "layer": DOCS, "caller": "node-x" }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let job = loaded(&state.pool, JOB).await;
+        assert_eq!(
+            job.manifest.branches["notes"].extra["start_caller"],
+            json!("node-x")
+        );
+    }
+
+    #[tokio::test]
     async fn abandon_needs_a_reason_and_a_known_job() {
         let state = test_state().await;
         let app = app(&state);
@@ -2856,7 +3970,7 @@ mod tests {
         assert!(loaded(&state.pool, JOB).await.manifest.branches.is_empty());
     }
 
-    /// The retired `.ai/` layout is no longer a path a docs branch may write.
+    /// The retired `.ai/` layout is not a path a docs branch may write.
     #[tokio::test]
     async fn post_branch_of_the_docs_layer_with_a_retired_ai_path_is_422() {
         let state = test_state().await;
@@ -2949,10 +4063,10 @@ mod tests {
             .unwrap()
     }
 
-    /// Gap 3. A start the disk alone refuses is remembered and asked about once, without parking
-    /// the caller; the agent still gets its 409.
+    /// A start the disk alone refuses is a congestion wait: remembered and answered 200 `pending`,
+    /// with no owner decision and nobody parked.
     #[tokio::test]
-    async fn branch_start_refused_for_disk_alone_records_a_pending_start_and_asks_once() {
+    async fn branch_start_refused_for_disk_alone_records_a_pending_start_without_asking() {
         let state = test_state().await;
         seed_job(
             &state.pool,
@@ -2971,7 +4085,8 @@ mod tests {
             branch_start_body("big", HUGE_LAYER),
         )
         .await;
-        assert_error(&first, StatusCode::CONFLICT);
+        assert_eq!(first.0, StatusCode::OK, "{:?}", first.1);
+        assert_eq!(first.1["pending"], json!(true), "{:?}", first.1);
 
         // The pending start is stored under the manifest, with the body to replay.
         let job = loaded(&state.pool, JOB).await;
@@ -2983,33 +4098,18 @@ mod tests {
         assert_eq!(record["prompt"], json!("Do not run."), "{record}");
         assert_eq!(record["paths"], json!([CODE_PATH]), "{record}");
 
-        // One open decision on this tree and one feed line; nobody is parked.
-        assert_eq!(
-            table_rows(&state.pool, "decisions").await,
-            decisions_before + 1
-        );
-        let open: Vec<(String, String)> =
-            sqlx::query_as("SELECT tree_id, status FROM decisions WHERE tree_id IS NOT NULL")
-                .fetch_all(&state.pool)
-                .await
-                .unwrap();
-        assert_eq!(open, vec![(JOB.to_owned(), "open".to_owned())]);
-        let lines: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM feed WHERE kind = 'work_tree_parked'")
-                .fetch_one(&state.pool)
-                .await
-                .unwrap();
-        assert_eq!(lines, 1);
+        // No decision is opened and nobody is parked.
+        assert_eq!(table_rows(&state.pool, "decisions").await, decisions_before);
         assert!(job.manifest.branches.values().all(|b| b.state != "parked"));
 
-        // The same refusal again keeps one record and asks no second time.
+        // The same refusal again keeps one record.
         let again = post(
             &app,
             &branch_start_uri(JOB),
             branch_start_body("big", HUGE_LAYER),
         )
         .await;
-        assert_error(&again, StatusCode::CONFLICT);
+        assert_eq!(again.0, StatusCode::OK, "{:?}", again.1);
         let job = loaded(&state.pool, JOB).await;
         assert_eq!(
             job.manifest.extra["pending_starts"]
@@ -3018,13 +4118,10 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(
-            table_rows(&state.pool, "decisions").await,
-            decisions_before + 1
-        );
+        assert_eq!(table_rows(&state.pool, "decisions").await, decisions_before);
     }
 
-    /// A refusal that is not the disk's alone stays exactly as it is today: nothing is stored.
+    /// A refusal that is not the disk's alone stores nothing.
     #[tokio::test]
     async fn branch_start_refused_for_the_cap_records_nothing() {
         let state = test_state().await;
@@ -3180,7 +4277,7 @@ mod tests {
         assert_eq!(transition_rows(&state.pool).await, 2);
     }
 
-    /// Spec R4: the key is per node and transition, so one key may serve two transitions.
+    /// The key is per node and transition, so one key may serve two transitions.
     #[tokio::test]
     async fn transition_with_the_same_key_and_another_transition_is_no_replay() {
         let state = test_state().await;
@@ -3237,6 +4334,34 @@ mod tests {
         let (status, body) = move_branch(&app, JOB, NODE, "building", KEY).await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
         assert_eq!(branch_state(&state.pool, JOB, BRANCH).await, "building");
+    }
+
+    /// A dropped branch leaves no open decision: the park record names only the last one, so an
+    /// earlier park of the same node must not stay open in `open_decisions`.
+    #[tokio::test]
+    async fn transition_to_dropped_closes_every_open_park_decision_of_the_node() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_one_branch(&state.pool, "queued").await;
+        seed_decision(&state.pool, "d-first", NODE, "First park?", "open").await;
+        seed_decision(&state.pool, "d-last", NODE, "Second park?", "open").await;
+        park_on(&state.pool, "d-last").await;
+
+        let (status, body) = move_branch(&app, JOB, NODE, "dropped", KEY).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(branch_state(&state.pool, JOB, BRANCH).await, "dropped");
+
+        let open: Vec<(String,)> = sqlx::query_as(
+            "SELECT id FROM decisions WHERE tree_id = ? AND node_id = ? AND status = 'open'",
+        )
+        .bind(JOB)
+        .bind(NODE)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+        assert!(open.is_empty(), "open decisions left: {open:?}");
+        let (_, tree) = get(&app, &format!("/trees/{JOB}")).await;
+        assert_eq!(tree["open_decisions"], json!([]));
     }
 
     /// `done` is no member of `BRANCH_STATES`, yet the engine knows it for the docs layer alone.
@@ -3337,8 +4462,8 @@ mod tests {
         json!({ "transition": "launch", "key": key, "prompt": "do it", "mode": "shadow" })
     }
 
-    /// `create.rs:388`: worktree mode with no project and no cwd is `CreateRunError::Invalid`,
-    /// raised before any run row exists.
+    /// Worktree mode with no project and no cwd is `CreateRunError::Invalid`, raised before any run
+    /// row exists.
     fn failing_launch_body(key: &str) -> Value {
         json!({ "transition": "launch", "key": key, "prompt": "do it", "mode": "worktree" })
     }
@@ -3388,7 +4513,7 @@ mod tests {
         assert_eq!(run_rows(&state.pool).await, 1);
     }
 
-    /// Decision 4: plain `apply` or `launch` would leave an empty reservation and poison the key.
+    /// A plain `apply` or `launch` would leave an empty reservation and poison the key.
     #[tokio::test]
     async fn launch_whose_create_fails_refuses_and_the_same_key_then_starts_the_run() {
         let state = test_state().await;
@@ -3476,7 +4601,7 @@ mod tests {
     }
 
     /// The route and the recovering launch must read one key space, or a route replay could start a
-    /// second run. This is also what types the sibling leaf's signature.
+    /// second run.
     #[tokio::test]
     async fn launch_route_and_launch_recovering_share_the_key() {
         let state = test_state().await;

@@ -18,29 +18,38 @@
 
 pub use nucleos_base::agent;
 pub mod accounts;
+pub mod agent_report;
 pub mod agents;
+pub mod area;
 pub mod assistant_types;
 pub mod assistants;
 pub mod attention;
 pub mod auth;
+pub mod automations;
+pub mod backfill;
+pub mod fts_kinds;
 pub use nucleos_base::autostart;
 pub use nucleos_base::backup;
+pub mod backoff_store;
 pub mod brief;
 pub mod browser;
 pub use nucleos_base::browser_client;
 pub use nucleos_base::browser_policy;
 pub mod capabilities;
 pub mod capture;
+pub mod central;
 pub mod channels;
 pub mod chats;
 pub use nucleos_base::command_reader;
 pub use nucleos_base::commands;
 pub mod conductor;
 pub mod config;
+pub mod context_fit;
 pub mod context_refs;
 pub mod council;
 pub mod daemon_client;
 pub mod data_dir;
+pub mod db;
 pub use nucleos_base::detect;
 pub mod distill;
 pub mod door;
@@ -54,6 +63,7 @@ pub mod governance;
 pub use nucleos_base::handoff;
 pub mod health;
 pub use nucleos_base::inspect;
+pub use nucleos_base::instance_lock;
 pub mod integrations;
 pub use nucleos_base::join;
 pub use nucleos_base::keep_awake;
@@ -77,6 +87,7 @@ pub use nucleos_base::notify_policy;
 pub mod onboarding;
 pub mod owner_notes;
 pub mod ownership;
+pub mod phase_prompt;
 pub use nucleos_base::pressure;
 pub use nucleos_base::process_tree;
 pub mod project;
@@ -91,6 +102,8 @@ pub mod repo_trigger;
 pub mod resolver;
 pub mod restart_cli;
 pub mod role_policy;
+pub mod sandbox;
+pub mod sandbox_cli;
 pub use nucleos_base::router_client;
 pub use nucleos_base::search;
 pub use nucleos_base::secrets;
@@ -120,6 +133,8 @@ pub mod tool_loadout;
 pub use nucleos_base::transcribe;
 pub mod tree_cost;
 pub mod tree_job;
+pub mod tree_journal;
+pub mod tree_overview;
 pub use nucleos_base::trust;
 pub mod verify;
 pub use nucleos_base::verify_sched;
@@ -132,23 +147,6 @@ pub mod workflow_records;
 pub mod workflows;
 pub mod write_pool;
 
-// The module-map check only reads files, so it runs inside this library's test binary. As an
-// integration test under `tests/` it made every `cargo test` build the daemon executable too, a
-// second full compile of `http.rs` that no test used.
-#[cfg(test)]
-#[path = "../tests/module_map.rs"]
-mod module_map;
-
-// Same reason, same place: the size check only reads files.
-#[cfg(test)]
-#[path = "../tests/file_size.rs"]
-mod file_size;
-
-// The phase-4 guards only read files too: no v1 Telegram plumbing left, shared routes still used.
-#[cfg(test)]
-#[path = "../tests/no_legacy_telegram.rs"]
-mod no_legacy_telegram;
-
-#[cfg(test)]
-#[path = "../tests/routes_still_used.rs"]
-mod routes_still_used;
+// The file-reading guards under `core/tests/` (module map, file size, no legacy Telegram, shared
+// routes) are compiled into the daemon binary's unit tests, in `main.rs`, not here: they read every
+// crate's sources, and only the daemon is gated on every core diff.

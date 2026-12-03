@@ -4,9 +4,8 @@ use super::*;
 
 #[derive(Deserialize)]
 pub struct PreToolUsePayload {
-    // The run this decision is for (spec §3.3). `run_id == runs.id` — injected into the CLI's
-    // environment as NUCLEOS_RUN_ID (Step 5) and echoed back by the hook script; there is no second
-    // identifier.
+    // The run this decision is for. `run_id == runs.id` — injected into the CLI's environment as
+    // NUCLEOS_RUN_ID and echoed back by the hook script; there is no second identifier.
     pub run_id: i64,
     pub tool_name: String,
     #[serde(default)]
@@ -17,11 +16,13 @@ pub struct PreToolUsePayload {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub agent_type: Option<String>,
+    /// The hook saw subagent markers on a call that has no usable `agent_id`.
+    #[serde(default)]
+    pub subagent: bool,
 }
 
 /// What arrives with a `PostToolUse`/`PostToolUseFailure` report: the OUTCOME of a call this
-/// daemon already decided about (spec-adjacent to `PreToolUsePayload`, but never a second
-/// decision).
+/// daemon already decided about, never a second decision.
 #[derive(Deserialize)]
 pub struct PostToolUsePayload {
     // Same claim-vs-key relationship `posttooluse_outcome` resolves for `PreToolUsePayload::run_id`
@@ -31,9 +32,8 @@ pub struct PostToolUsePayload {
     pub tool_name: String,
     #[serde(default)]
     pub tool_input: Value,
-    // The field `PreToolUsePayload` has no reason to carry, and the entire reason this payload
-    // exists: measured against the installed CLI (2.1.260), the CLI's own embedded hook
-    // documentation marks `tool_response` a `PostToolUse`-only field. It is what turns a barrier
+    // The field `PreToolUsePayload` has no reason to carry, and the reason this payload exists:
+    // `tool_response` is a `PostToolUse`-only field of the CLI's hook protocol. It turns a barrier
     // that only judges INTENT into a ledger that also knows the RESULT.
     #[serde(default)]
     pub tool_response: Value,
@@ -65,9 +65,9 @@ pub struct PreToolUseAnswer {
     pub additional_context: Option<String>,
 }
 
-/// Spec B: what the hook already read about the run, as the resolver's request needs it. A struct
-/// and not positional arguments: three of them are `i64`-ish and in a row, and swapped at the call
-/// they would compile and record the wrong lineage.
+/// What the hook already read about the run, as the resolver's request needs it. A struct and not
+/// positional arguments: several are `i64`-ish and in a row, and swapped at the call they would
+/// compile and record the wrong lineage.
 pub(super) struct RunSnapshot<'a> {
     pub(super) run_id: i64,
     pub(super) lineage_root: i64,
@@ -76,7 +76,7 @@ pub(super) struct RunSnapshot<'a> {
     pub(super) cwd: &'a str,
 }
 
-/// Spec B: the block this call is, as the resolver is asked about it.
+/// The block this call is, as the resolver is asked about it.
 pub(super) fn resolve_asked(
     event: crate::judge::resolve::Event,
     run: &RunSnapshot<'_>,
@@ -109,35 +109,27 @@ pub(super) fn deny_with(reason: &str) -> Decision {
 /// A run's project shell rules as they reached the decision — the case where they could not be read
 /// included.
 ///
-/// That second case is why this is a type and not a bare `ShellRules`. `classify` takes its rules by
-/// reference and has no vocabulary for "I could not read them": handed an empty pair it answers
-/// exactly as it would for a project that declared nothing, and for a project that declared a
-/// `deny` that is the wrong answer in the one direction that costs something.
+/// That second case is why this is a type and not a bare `ShellRules`: `classify` has no
+/// vocabulary for "I could not read them", and handed an empty pair it answers as for a project
+/// that declared nothing, which is wrong for a project that declared a `deny`.
 pub(super) enum ProjectRules {
     /// What the project declared — and an empty pair when there was no project to ask, or when the
     /// call is one no rule could reach. Both of those are the whole truth rather than a stand-in.
     Declared(crate::project::policy::ShellRules),
-    /// The table would not answer. Carries NO lists, because a state that held both "unreadable"
-    /// and a set of rules would be a state nothing can act on — and the struct this replaces could
-    /// represent it.
+    /// The table would not answer. Carries NO lists: a state holding both "unreadable" and a set of
+    /// rules is one nothing can act on.
     Unreadable,
 }
 
 /// The empty pair `declared()` hands back when there is nothing to hand back.
 ///
-/// A `static` because that method returns a reference; `Vec::new()` is a `const fn`, so this costs
-/// no allocation and no initialisation.
+/// A `static` because that method returns a reference, and a `const` will not do: a `const` is
+/// inlined at each use site, so `&NO_SHELL_RULES` borrows a temporary, and rvalue static promotion
+/// refuses any type with drop glue (`ShellRules` holds three `Vec`s), so `declared()` would fail
+/// with `E0515`.
 ///
-/// **And a `const` will not do, which is the half that is easy to try and undo.** A `const` is
-/// inlined as a value at each use site, so `&NO_SHELL_RULES` borrows a temporary; that temporary
-/// lives for `'static` only if rvalue static promotion applies, and promotion refuses any type with
-/// drop glue. `ShellRules` holds three `Vec`s, so it has drop glue, so the borrow is a local and
-/// `declared()` stops compiling with `E0515: cannot return value referencing temporary value`. The
-/// `static` has one address with the program's lifetime and nothing to promote.
-///
-/// It is also why `ShellRules::deny_writes` is a `Vec` of pairs and not a map keyed by tool: a
-/// `HashMap::new()` is not a `const fn`, so a shape chosen for the read side would have taken this
-/// `static` away and the `E0515` above with it.
+/// It is also why `ShellRules::deny_writes` is a `Vec` of pairs and not a map keyed by tool:
+/// `HashMap::new()` is not a `const fn`.
 pub(super) static NO_SHELL_RULES: crate::project::policy::ShellRules =
     crate::project::policy::ShellRules {
         allow: Vec::new(),
@@ -147,8 +139,7 @@ pub(super) static NO_SHELL_RULES: crate::project::policy::ShellRules =
 
 impl ProjectRules {
     /// Nothing declared and nothing failed: a run with no project, or a tool call whose verdict the
-    /// rules could not change anyway. Distinct from `Unreadable` in exactly the way that matters —
-    /// there is nothing here that needs repairing afterwards.
+    /// rules could not change anyway. Unlike `Unreadable`, nothing here needs repairing afterwards.
     pub(super) fn none() -> Self {
         Self::Declared(crate::project::policy::ShellRules::default())
     }
@@ -156,17 +147,16 @@ impl ProjectRules {
     pub(super) fn declared(&self) -> &crate::project::policy::ShellRules {
         match self {
             Self::Declared(rules) => rules,
-            // Classified under an empty pair and repaired afterwards: `downgrade_if_unreadable` is
-            // the other half of this answer, and neither half is right on its own.
+            // Classified under an empty pair and repaired afterwards by `downgrade_if_unreadable`;
+            // neither half is right on its own.
             Self::Unreadable => &NO_SHELL_RULES,
         }
     }
 
     /// Whether the project's refusals are actually in hand.
     ///
-    /// Read by the grant lookup as well as by the downgrade, which is why it is a question and not
-    /// a private field test: an authorization taken out earlier is not a key to a refusal nobody
-    /// can read.
+    /// Read by the grant lookup as well as by the downgrade: an authorization taken out earlier is
+    /// not a key to a refusal nobody can read.
     pub(super) fn were_read(&self) -> bool {
         matches!(self, Self::Declared(_))
     }
@@ -174,30 +164,19 @@ impl ProjectRules {
     /// Repairs the one answer an empty stand-in could have got wrong.
     ///
     /// An unreadable list is an unreadable `deny`, and a refusal nobody can read must not be spent
-    /// as a free pass — so a command that came back `allow` costs an approval prompt instead. The
-    /// direction is `shell_rules`' own: it returns a `Result` precisely so that this cannot be read
-    /// as "the project denied nothing".
+    /// as a free pass — so a command that came back `allow` costs an approval prompt instead.
     ///
-    /// **Only the `allow` is touched, and that is what stops this doing harm of its own.** A `deny`
-    /// downgraded to `pending_approval` would turn a refusal into something a person can approve,
-    /// which is the very defect that put a project's `deny` ahead of the approval list one layer
-    /// down. An existing `pending_approval` is already the answer this gives.
+    /// **Only the `allow` is touched.** A `deny` downgraded to `pending_approval` would turn a
+    /// refusal into something a person can approve. An existing `pending_approval` is already the
+    /// answer this gives.
     ///
-    /// **The class is left exactly as the classifier named it, and that is only safe because the
-    /// grant lookup is gated on `were_read`.** A class is a fact about the COMMAND — `read-local`,
-    /// `vcs-local` — where this is a fact about a database read, so a class invented here would put
-    /// a row on the scoreboard naming an error rather than an action. But preserving the real class
-    /// does not by itself avoid the problem it avoids for an invented one; it only narrows it from
-    /// "everything" to "everything of that class", and `read-local` is the widest class there is.
-    ///
-    /// This method is the first thing in the codebase to emit a `pending_approval` carrying an
-    /// allow-only class, which is what puts `read-local` and its siblings within reach of the grant
-    /// table at all: every other producer of those classes answers `allow`, and the grant check
-    /// only runs for a `pending_approval`. Measured before the gate went in — an outage, one prior
-    /// approval of class `read-local`, and `ls -la` came back
-    /// `("allow", "approved authorization for the read-local action class")` under a project that
-    /// denies `ls`. The gate at the grant lookup is what makes the paragraph above true rather than
-    /// nearly true; the two belong together and neither is correct alone.
+    /// **The class is left exactly as the classifier named it, which is only safe because the
+    /// grant lookup is gated on `were_read`.** A class is a fact about the COMMAND (`read-local`,
+    /// `vcs-local`), so one invented here would put a row on the scoreboard naming an error rather
+    /// than an action. But this method emits a `pending_approval` carrying an allow-only class,
+    /// which puts `read-local` and its siblings within reach of the grant table (the grant check
+    /// only runs for a `pending_approval`): without the gate, one prior approval of `read-local`
+    /// would let `ls -la` through under a project that denies `ls` while its rules are unreadable.
     pub(super) fn downgrade_if_unreadable(
         &self,
         classification: classifier::Classification,
@@ -214,6 +193,11 @@ impl ProjectRules {
                 reason: reason.clone(),
             },
             action_class: classification.action_class,
+            culprit: Some(classifier::Culprit {
+                segment: String::new(),
+                reason: reason.clone(),
+            }),
+            segments: classification.segments,
             reason,
         }
     }
@@ -224,15 +208,13 @@ impl ProjectRules {
 /// for as long as the cache lives.
 ///
 /// **No project is not a failed read.** A run whose row names no project has no project `deny` that
-/// could be lost, so an empty pair is the whole truth there rather than a stand-in for something
-/// missing — which is why only the `Err` arm answers `Unreadable`.
+/// could be lost, so an empty pair is the whole truth there; only the `Err` arm answers
+/// `Unreadable`.
 ///
-/// **Asked only about a call whose verdict the rules could reach**, which is `classifier` question
-/// `reads_shell_rules` and the caller's job rather than this function's. Not for the cost of the
-/// read — it is an index scan of one project's prefixes, nothing like the git subprocesses
-/// `session_git_decision` warns about — but for the cost of its FAILURE: `Unreadable` turns every
-/// `allow` into an approval prompt, and a transient `SQLITE_BUSY` that parked a run on its next
-/// `Read` would be this chunk's own autonomy loss arriving through a different door.
+/// **Asked only about a call whose verdict the rules could reach** (`classifier::reads_shell_rules`,
+/// the caller's check). Not for the cost of the read but of its FAILURE: `Unreadable` turns every
+/// `allow` into an approval prompt, and a transient `SQLITE_BUSY` would park a run on its next
+/// `Read`.
 pub(super) async fn shell_rules_of(state: &AppState, project_id: Option<&str>) -> ProjectRules {
     let Some(project_id) = project_id else {
         return ProjectRules::none();
@@ -253,24 +235,19 @@ pub(super) async fn shell_rules_of(state: &AppState, project_id: Option<&str>) -
 /// The GitHub policy this decision is taken under: the machine default from `~/.nucleos/github.yaml` with
 /// the project's declared operations laid over it, read at decision time and never cached.
 ///
-/// The sentence `shell_rules_of` makes, about the other table, and §4.4 of
-/// `<state_dir>/specs/2026-09-03-alcada-por-projecto-design.md` is where it was decided for both.
-/// The run's project comes off the row that already named it — one more column on a query that
-/// already ran — and never off `vcs::project_for_worktree`, which spawns a `git rev-parse` in front
-/// of a person's keystrokes.
+/// Like `shell_rules_of` for the other table. The run's project comes off the row that already
+/// named it, never off `vcs::project_for_worktree`, which spawns a `git rev-parse` in front of a
+/// person's keystrokes.
 ///
-/// **A failed read costs autonomy and can cost nothing else, which is why the SWALLOWING reader is
-/// the right one here and there is no `ProjectRules::Unreadable` shape to go with it.**
-/// `project_policy::github_ops` turns an unreadable table into an empty `Vec`; an empty overlay is
-/// the machine default, because `for_project` adds rather than replaces. So the worst a database
-/// hiccup can do is withhold operations the project declared — fewer things running unasked, never
-/// more, and nothing that was written down is lost in a direction that grants. The shell rules run
-/// the other way: an unreadable list is an unreadable `deny`, and losing THAT would be an allow, so
-/// that side needs the `Result` reader and the downgrade. `project_policy` carries both halves for
-/// exactly this reason and this is the consumer the swallowing one was written for.
+/// **A failed read costs autonomy and nothing else, so the SWALLOWING reader is right here and
+/// there is no `ProjectRules::Unreadable` shape.** `project_policy::github_ops` turns an unreadable
+/// table into an empty `Vec`, and an empty overlay is the machine default because `for_project`
+/// adds rather than replaces: the worst a database hiccup does is withhold declared operations. The
+/// shell rules run the other way (an unreadable list is an unreadable `deny`, and losing that would
+/// be an allow), so that side needs the `Result` reader and the downgrade.
 ///
-/// Borrowed when there is nothing to lay over. A run with no project has no rows, so the machine
-/// default is the whole answer and not a stand-in for one.
+/// Borrowed when there is nothing to lay over: a run with no project has no rows, so the machine
+/// default is the whole answer.
 pub(super) async fn github_policy_of<'a>(
     state: &'a AppState,
     project_id: Option<&str>,
@@ -286,10 +263,15 @@ pub(super) async fn github_policy_of<'a>(
     }
 }
 
-/// What `core/hooks/ask_daemon.py` gives the daemon for the whole call (its `urlopen(..., timeout=5)`
-/// on `/hooks/pretooluse-decision`); past it the hook refuses, "failing closed", and whatever the
-/// daemon decided afterwards is never delivered. Keep in step with that file.
-pub(super) const HOOK_BUDGET: Duration = Duration::from_secs(5);
+/// The time this daemon spends on one decision request, counted from when the request began.
+/// `core/hooks/ask_daemon.py` waits longer than this: `GATE_TIMEOUT_SECONDS` (20 s) per attempt on
+/// `/hooks/pretooluse-decision`, with `GATE_TIMEOUT_RETRIES` (one) retry as a fresh request. Past
+/// the hook's timeout it refuses ("fails closed") and an answer decided afterwards is never
+/// delivered. The budget stays inside the hook's wait on purpose, so a slow judge or git probe is
+/// cut short here and the decision still arrives; keep it strictly below `GATE_TIMEOUT_SECONDS`
+/// (a test in `hooks.rs` reads that literal and pins the order). The hook entry's own timeout is
+/// thirty days (`autopilot::HOOK_TIMEOUT_SECONDS`), so the CLI is never the first to give up.
+pub(super) const HOOK_BUDGET: Duration = Duration::from_secs(15);
 
 /// What still has to happen after the judge returns: pausing for approval, recording, answering.
 pub(super) const AFTER_JUDGE_MARGIN: Duration = Duration::from_secs(1);

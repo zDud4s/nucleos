@@ -11,8 +11,14 @@ mod tests {
 
     use crate::settings::{doc_type, documents};
 
-    /// The closed set of widget hints (spec §8).
-    const WIDGETS: [&str; 4] = ["model-picker", "cron", "command", "secret-ref"];
+    /// The closed set of widget hints.
+    const WIDGETS: [&str; 5] = [
+        "model-picker",
+        "local-model",
+        "cron",
+        "command",
+        "secret-ref",
+    ];
 
     fn snapshot_path(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -140,10 +146,15 @@ mod tests {
         the_schema_of_verify_is_stable => "verify",
         the_schema_of_keep_awake_is_stable => "keep_awake",
         the_schema_of_background_is_stable => "background",
+        the_schema_of_git_is_stable => "git",
+        the_schema_of_central_is_stable => "central",
         the_schema_of_machine_is_stable => "machine",
         the_schema_of_devtime_is_stable => "devtime",
         the_schema_of_autopilot_is_stable => "autopilot",
         the_schema_of_workflow_pins_is_stable => "workflow_pins",
+        the_schema_of_automations_is_stable => "automations",
+        the_schema_of_browser_project_is_stable => "browser_project",
+        the_schema_of_engine_choice_is_stable => "engine_choice",
     }
 
     /// One snapshot per production channel (`channels__telegram.json`); the test-only `fake` channel shares the type.

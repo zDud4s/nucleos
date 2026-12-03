@@ -2,7 +2,7 @@
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::Deserialize;
@@ -23,6 +23,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/cost/wait-advice",
             get(crate::tree_cost::wait_policy::wait_advice_handler),
+        )
+        .route(
+            "/cost/wait-advice/{id}/outcome",
+            post(crate::tree_cost::wait_policy::wait_outcome_handler),
         )
 }
 
@@ -314,6 +318,52 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK, "{report:?}");
         assert!(report["effective_ttl"].is_null(), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn wait_advice_records_the_decision_and_its_outcome() {
+        let state = state().await;
+        let app = app(&state);
+
+        let (status, advice) = request(
+            &app,
+            "GET",
+            "/cost/wait-advice?context_tokens=100000&expected_wait_s=900&session_id=s1",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{advice:?}");
+        assert_eq!(advice["action"], "rotate", "{advice:?}");
+        let id = advice["wait_id"].as_i64().expect("wait_id");
+
+        let (status, _) = request(
+            &app,
+            "POST",
+            &format!("/cost/wait-advice/{id}/outcome"),
+            json!({"returned": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let row: (String, i64, Option<i64>) = sqlx::query_as(
+            "SELECT action, expected_wait_s, returned FROM cache_waits WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(row, ("rotate".to_string(), 900, Some(1)));
+    }
+
+    #[tokio::test]
+    async fn wait_advice_without_a_wait_records_nothing() {
+        let state = state().await;
+        request(&app(&state), "GET", "/cost/wait-advice", Value::Null).await;
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cache_waits")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[tokio::test]

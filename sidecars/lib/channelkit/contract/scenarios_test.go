@@ -165,6 +165,11 @@ func TestScenariosMissingSet(t *testing.T) {
 		}
 	}
 	sort.Strings(got)
+	for _, s := range scenarios(t) {
+		if (s.Name == "full" || s.Name == "progress-edits") && s.Missing != nil {
+			t.Errorf("%s: missing = %q, want null (control row)", s.Name, *s.Missing)
+		}
+	}
 	want := []string{"buttons", "edit", "media_out", "reply_to", "threads", "typing"} // the six rows of spec 6.5
 	if len(got) != len(want) {
 		t.Fatalf("missing set = %v, want %v", got, want)

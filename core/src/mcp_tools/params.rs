@@ -6,6 +6,21 @@ use super::*;
 pub(super) struct RunParams {
     pub(super) project_id: String,
     pub(super) prompt: String,
+    /// The phase this run plays: plan, execute, review, rescue, maintenance, bootstrap, red, green
+    /// or refactor. Resolves the engine through the project's engine choice; plan, review and
+    /// rescue run read-only where the engine can enforce it.
+    #[serde(default)]
+    pub(super) phase: Option<String>,
+    /// The engine to run on: `"<runner>"`, `"<runner>/<model>"` or `{runner, model, effort}`. A pin
+    /// has no fallback: only that engine may run it.
+    #[serde(default)]
+    pub(super) engine: Option<crate::engines::choice::EngineSpec>,
+    /// The run that asked for this one. Defaults to the calling run, so the Fleet shows this run
+    /// as its child.
+    #[serde(default)]
+    pub(super) parent_run_id: Option<i64>,
+    /// Filled in by the NucleOS hook. Leave empty.
+    pub(super) session_id: Option<String>,
 }
 
 /// The body of `POST /trees`, field for field (`TreeBody` in `tree_job/http.rs`).
@@ -23,11 +38,20 @@ pub(super) struct TreeLaunchParams {
     /// `integration` (the default here) lands the finished work into the project's integration
     /// branch; `hold` leaves it on `feature_branch` for the owner to land.
     pub(super) land: Option<String>,
+    /// id of the tree that must land before this one starts
+    pub(super) after: Option<String>,
+    /// The engine every node runs on. A runner name pins every node of the tree to it; an object
+    /// pins per role (`root`, `orchestrator`, `leaf`, or `all`). A pin has no fallback: a node whose
+    /// engine cannot take its run fails with the reason.
+    #[serde(default)]
+    pub(super) engine: Option<crate::engines::choice::EngineArg>,
+    /// Filled in by the NucleOS hook. Leave empty.
+    pub(super) session_id: Option<String>,
 }
 
-/// What `tree_launch` sends when the caller names no landing mode. Owner, 2026-11-04: a tree must
-/// carry the work to the end, so the conductor's tree lands unless asked to hold. Sent explicitly,
-/// because the route's own default stays `hold` (a body that does not say so never moves master).
+/// What `tree_launch` sends when the caller names no landing mode: a tree carries the work to the
+/// end, so the conductor's tree lands unless asked to hold. Sent explicitly, because the route's own
+/// default stays `hold` (a body that does not say so never moves master).
 pub(super) const TREE_LAUNCH_DEFAULT_LAND: &str = "integration";
 
 impl TreeLaunchParams {
@@ -46,13 +70,33 @@ impl TreeLaunchParams {
             "contract": self.contract,
             "dirty_owner_files": self.dirty_owner_files,
             "land": land,
+            "after": self.after,
+            "engine": self.engine,
+            "launching_session_id": self.session_id,
         })
     }
 }
 
+/// `tree_status`: the tree job, how much to answer, and optionally one node.
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
-pub(super) struct TreeIdParams {
+pub(super) struct TreeStatusParams {
+    /// The tree job id it was launched with.
     pub(super) id: String,
+    /// "summary" (default): a bounded answer. "full": the whole job, uncapped.
+    #[serde(default)]
+    pub(super) detail: Option<String>,
+    /// Answer only the branch bound to this node id (or named this), finished or not.
+    #[serde(default)]
+    pub(super) node_id: Option<String>,
+}
+
+/// `get_run`: the run, and how much to answer.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct RunGetParams {
+    pub(super) id: i64,
+    /// "summary" (default): id, status, timestamps, outcome, long text cut. "full": the whole run.
+    #[serde(default)]
+    pub(super) detail: Option<String>,
 }
 
 /// The body of `POST /trees/{id}/abandon`, with the job id lifted out into the path.
@@ -64,6 +108,37 @@ pub(super) struct TreeAbandonParams {
     pub(super) reason: String,
     /// Abandon even though branches are at work; they are left as they are. Absent is false.
     pub(super) force: Option<bool>,
+}
+
+/// The body of `POST /tree-decisions/{id}/answer`, with the decision id lifted out into the path.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct DecisionAnswerParams {
+    /// The decision to answer (`d-…`, as `decision_list` or `tree_status` shows it).
+    pub(super) id: String,
+    /// The answer: it is handed to the parked branch's node when it resumes.
+    #[serde(default)]
+    pub(super) answer: String,
+    /// Drop the branch parked on the decision instead of resuming it (the answer is then optional).
+    #[serde(default)]
+    pub(super) drop: bool,
+    /// Paths to add to the `paths` of the branch parked on a path-fence refusal, so the merge is
+    /// retried with them allowed. Absent or empty widens nothing: then only an answer whose text
+    /// starts with `widen` widens, and any other answer leaves the fence unchanged.
+    #[serde(default)]
+    pub(super) widen: Option<Vec<String>>,
+}
+
+/// The query of `GET /tree-decisions`.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct DecisionListParams {
+    /// Only the decisions of this tree job. Absent is every tree.
+    pub(super) tree_id: Option<String>,
+    /// `open` (the default) or `answered`; `all` lists both.
+    pub(super) status: Option<String>,
+    /// Page size: the newest `limit` decisions (default 100, at most 500).
+    pub(super) limit: Option<i64>,
+    /// The id of the oldest decision already seen: the page holds the ones before it.
+    pub(super) before: Option<String>,
 }
 
 /// The body of `POST /trees/{id}/branch_start`, with the job id lifted out into the path.
@@ -91,6 +166,9 @@ pub(super) struct TreeBranchStartParams {
     /// Your estimate of the tokens building this piece takes: a positive number. Pass it on every
     /// piece; it decides leaf or orchestrator and is kept on the branch.
     pub(super) estimate_tokens: Option<i64>,
+    /// Files the branch's agent should start from (paths). Default none.
+    #[serde(default)]
+    pub(super) pointers: Vec<String>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -101,6 +179,43 @@ pub(super) struct SpecFinishParams {
     pub(super) project_id: Option<String>,
     /// Finish every spec of the project with this root: your session's project root.
     pub(super) project_root: Option<String>,
+}
+
+/// What `spec_backlog` answers: a summary by default, one spec in full, or the full list.
+#[derive(Default, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct SpecBacklogParams {
+    /// Only the specs in this status (e.g. `blocked`, `in_progress`, `done`).
+    pub(super) status: Option<String>,
+    /// One spec, by id, in full. Wins over `status` and `full`.
+    pub(super) spec_id: Option<String>,
+    /// The full list of specs (one per line) instead of the summary; `status` still filters it.
+    pub(super) full: Option<bool>,
+}
+
+/// The body of `POST /backlog/finish/cancel`: at least one of the two.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct SpecFinishCancelParams {
+    /// Cancel the pending finish work of every spec of the project with this root.
+    pub(super) project_root: Option<String>,
+    /// Cancel the pending finish work of these specs.
+    pub(super) spec_ids: Option<Vec<String>>,
+}
+
+impl SpecFinishCancelParams {
+    /// PURE: the route's body, holding only the fields given; refused when it names nothing.
+    pub(super) fn into_body(self) -> Result<serde_json::Value, String> {
+        let mut body = serde_json::Map::new();
+        if let Some(root) = self.project_root.filter(|root| !root.trim().is_empty()) {
+            body.insert("project_root".to_owned(), serde_json::Value::String(root));
+        }
+        if let Some(ids) = self.spec_ids.filter(|ids| !ids.is_empty()) {
+            body.insert("spec_ids".to_owned(), serde_json::json!(ids));
+        }
+        if body.is_empty() {
+            return Err("spec_finish_cancel needs `project_root` or `spec_ids`".to_owned());
+        }
+        Ok(serde_json::Value::Object(body))
+    }
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -163,6 +278,17 @@ pub(super) struct JobsListParams {
     pub(super) live: Option<bool>,
 }
 
+/// Which runs to list. All three optional; absent narrows nothing.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct RunsListParams {
+    /// Narrow to one project. Absent lists every project's runs.
+    pub(super) project_id: Option<String>,
+    /// Only the runs still going. Absent or false includes the finished ones.
+    pub(super) live: Option<bool>,
+    /// How many runs, newest first. Default 20, at most 100.
+    pub(super) limit: Option<i64>,
+}
+
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct KillParams {
     pub(super) engaged: bool,
@@ -204,14 +330,22 @@ pub(super) struct BrowserOpenParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct BrowserSessionParams {
-    /// The session id browser_open gave back.
-    pub(super) session_id: i64,
+    /// The session id browser_open gave back. Leave it out when you pass `tab`.
+    #[serde(default)]
+    pub(super) session_id: Option<i64>,
+    /// A tab id browser_tabs listed: works the person's own tab instead of a session of yours.
+    #[serde(default)]
+    pub(super) tab: Option<String>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct BrowserSnapshotParams {
-    /// The session id browser_open gave back.
-    pub(super) session_id: i64,
+    /// The session id browser_open gave back. Leave it out when you pass `tab`.
+    #[serde(default)]
+    pub(super) session_id: Option<i64>,
+    /// A tab id browser_tabs listed: reads the person's own tab instead of a session of yours.
+    #[serde(default)]
+    pub(super) tab: Option<String>,
     /// Ask for what changed since your last snapshot of this session instead of the whole page.
     /// Refs stay the same across snapshots, so what you already know stays true.
     #[serde(default)]
@@ -236,8 +370,13 @@ pub(super) struct BrowserSnapshotParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct BrowserActParams {
-    /// The session id browser_open gave back.
-    pub(super) session_id: i64,
+    /// The session id browser_open gave back. Leave it out when you pass `tab`.
+    #[serde(default)]
+    pub(super) session_id: Option<i64>,
+    /// A tab id browser_tabs listed: acts on the person's own tab instead of a session of yours.
+    /// Upload is not available there.
+    #[serde(default)]
+    pub(super) tab: Option<String>,
     /// One of: click, type, scroll, select, press, back, goto, upload.
     pub(super) kind: String,
     /// A ref from the most recent snapshot, such as "e5". Never a CSS selector, and never a ref
@@ -265,8 +404,12 @@ pub(super) struct BrowserActParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct BrowserHandoffParams {
-    /// The session id browser_open gave back.
-    pub(super) session_id: i64,
+    /// The session id browser_open gave back. Leave it out when you pass `tab`.
+    #[serde(default)]
+    pub(super) session_id: Option<i64>,
+    /// A tab id browser_tabs listed: asks a person about the person's own tab.
+    #[serde(default)]
+    pub(super) tab: Option<String>,
     /// Why a person is needed, in one sentence. They read this before deciding.
     pub(super) reason: String,
 }
@@ -326,6 +469,17 @@ pub(super) struct VcsRequestParams {
     pub(super) source: Option<String>,
     /// The branch being merged INTO.
     pub(super) target: Option<String>,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VcsDiscardParams {
+    /// Which project's repository. Call list_projects if you do not know it.
+    pub(super) project_id: String,
+    /// The branch to discard (a finished or abandoned `nucleos/*` branch). Give this, the
+    /// worktree, or both.
+    pub(super) branch: Option<String>,
+    /// The worktree directory to discard together with its branch.
+    pub(super) worktree: Option<String>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -419,6 +573,8 @@ pub(super) struct ProposeTeammateParams {
     pub(super) tool_policy: Option<String>,
     /// Why this department needed somebody it does not have. Required — it is what the owner reads.
     pub(super) why: String,
+    /// The craft area, one of the existing slugs (e.g. coding, review, research); a new slug only if none fits. Required.
+    pub(super) area: String,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -484,11 +640,31 @@ pub(super) struct RecordParams {
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VerifyCancelParams {
+    /// The verify unit's id (a `verify_runs` row, as listed in a ticket's units).
+    pub(super) id: i64,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct VerifyStatusParams {
     /// The ticket `verify` gave back.
     pub(super) ticket: i64,
     /// Block until it finishes, up to about 45 seconds. Absent means block.
     pub(super) wait: Option<bool>,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VerifyQueueParams {
+    /// Only units of this project.
+    pub(super) project: Option<String>,
+    /// Only units of this worktree (absolute path).
+    pub(super) worktree: Option<String>,
+    /// Only units in this status: queued, running, passed, failed, errored or skipped.
+    pub(super) status: Option<String>,
+    /// Also list recently finished units. Absent means only queued and running ones.
+    pub(super) include_finished: Option<bool>,
+    /// At most this many units (default 50, at most 200).
+    pub(super) limit: Option<i64>,
 }
 
 /// Shared shape of three of the four project reads: a listing, a file's contents, and a diff all
@@ -567,6 +743,9 @@ pub(super) struct NodeOpenParams {
     /// Paths this node owns. They may not overlap a running sibling. Default none.
     #[serde(default)]
     pub(super) owned_paths: Vec<String>,
+    /// Files this node should start from (paths). Default none.
+    #[serde(default)]
+    pub(super) pointers: Vec<String>,
     /// The token budget for this node. Absent takes the daemon default.
     pub(super) budget_tokens: Option<i64>,
     /// The workflow task this node belongs to.
@@ -594,6 +773,19 @@ pub(super) struct NodeUpdateParams {
     /// Globs you need beyond your owned paths; accepted unless a sibling owns them. A glob you
     /// already own, or a shared file, is dropped.
     pub(super) widen_paths: Option<Vec<String>>,
+    /// Files this node should start from (paths); replaces the stored list.
+    pub(super) pointers: Option<Vec<String>>,
+    /// One line for the tree's journal. Optional; a node may write at most 50.
+    pub(super) log: Option<NodeLogParam>,
+}
+
+/// One journal line a node writes with `node_update`.
+#[derive(serde::Deserialize, serde::Serialize, rmcp::schemars::JsonSchema)]
+pub(super) struct NodeLogParam {
+    /// One of "tentei" (I tried), "falhou" (it failed), "decidi" (I decided) or "nota" (a note).
+    pub(super) kind: String,
+    /// The line itself, at most 300 characters. A longer text is refused, never shortened.
+    pub(super) text: String,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -606,6 +798,13 @@ pub(super) struct NodeCloseParams {
     pub(super) summary: String,
     /// A path to the handoff file. It must exist.
     pub(super) handoff_path: String,
+    /// What this work is for, in one sentence of at most 300 characters. Required in every status.
+    pub(super) para_que_serve: String,
+    /// What you did, in one sentence of at most 300 characters. Required in every status.
+    pub(super) o_que_fez: String,
+    /// What changes for the owner, in one sentence of at most 300 characters. Required in every
+    /// status.
+    pub(super) o_que_muda_para_ti: String,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -614,6 +813,9 @@ pub(super) struct NodeTreeParams {
     pub(super) root_id: String,
     /// "brief" (default) or "full".
     pub(super) view: Option<String>,
+    /// "summary" (default): a bounded answer, done nodes counted not listed. "full": uncapped.
+    #[serde(default)]
+    pub(super) detail: Option<String>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -629,6 +831,14 @@ pub(super) struct NodeActiveParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct TaskListParams {
+    /// A task id: only that task, in full (parked ones too).
+    pub(super) id: Option<i64>,
+    /// `true`: full rows (detail cut to 2000 chars) instead of one line each.
+    pub(super) detail: Option<bool>,
+    /// Comma-separated extras: `tasks` adds the declared tasks, `parked` the parked tickets.
+    pub(super) include: Option<String>,
+    /// At most this many lines or rows (default 50).
+    pub(super) limit: Option<u32>,
     /// Filled in by the NucleOS hook. Leave empty.
     pub(super) session_id: Option<String>,
 }

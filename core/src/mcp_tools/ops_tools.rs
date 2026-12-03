@@ -95,12 +95,32 @@ impl NucleosTools {
         &self,
         Parameters(BrowserSnapshotParams {
             session_id,
+            tab,
             changes_only,
             text_from,
             controls_from,
             find,
         }): Parameters<BrowserSnapshotParams>,
     ) -> String {
+        if let Some(tab) = tab {
+            return json_result(
+                self.client
+                    .browser_tab_verb(
+                        &tab,
+                        "snapshot",
+                        serde_json::json!({
+                            "changes_only": changes_only.unwrap_or(false),
+                            "text_from": text_from.unwrap_or(0),
+                            "controls_from": controls_from.unwrap_or(0),
+                            "find": find.as_deref().unwrap_or(""),
+                        }),
+                    )
+                    .await,
+            );
+        }
+        let Some(session_id) = session_id else {
+            return error_json("pass `session_id` or `tab`".to_owned());
+        };
         json_result(
             self.client
                 .browser_snapshot(
@@ -158,12 +178,32 @@ impl NucleosTools {
         &self,
         Parameters(BrowserActParams {
             session_id,
+            tab,
             kind,
             element_ref,
             text,
             filename,
         }): Parameters<BrowserActParams>,
     ) -> String {
+        if let Some(tab) = tab {
+            return json_result(
+                self.client
+                    .browser_tab_verb(
+                        &tab,
+                        "act",
+                        serde_json::json!({
+                            "kind": kind,
+                            "ref": element_ref,
+                            "text": text.unwrap_or_default(),
+                            "filename": filename.unwrap_or_default(),
+                        }),
+                    )
+                    .await,
+            );
+        }
+        let Some(session_id) = session_id else {
+            return error_json("pass `session_id` or `tab`".to_owned());
+        };
         json_result(
             self.client
                 .browser_act(session_id, &kind, &element_ref, text, filename)
@@ -193,9 +233,18 @@ impl NucleosTools {
     )]
     pub(super) async fn browser_look(
         &self,
-        Parameters(BrowserSessionParams { session_id }): Parameters<BrowserSessionParams>,
+        Parameters(BrowserSessionParams { session_id, tab }): Parameters<BrowserSessionParams>,
     ) -> rmcp::model::CallToolResult {
-        let answer = match self.client.browser_look(session_id).await {
+        let looked = match (tab, session_id) {
+            (Some(tab), _) => {
+                self.client
+                    .browser_tab_verb(&tab, "look", serde_json::json!({}))
+                    .await
+            }
+            (None, Some(session_id)) => self.client.browser_look(session_id).await,
+            (None, None) => Err("pass `session_id` or `tab`".to_owned()),
+        };
+        let answer = match looked {
             Ok(answer) => answer,
             Err(message) => {
                 return rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(
@@ -247,9 +296,37 @@ impl NucleosTools {
     )]
     pub(super) async fn browser_handoff(
         &self,
-        Parameters(BrowserHandoffParams { session_id, reason }): Parameters<BrowserHandoffParams>,
+        Parameters(BrowserHandoffParams {
+            session_id,
+            tab,
+            reason,
+        }): Parameters<BrowserHandoffParams>,
     ) -> String {
+        if let Some(tab) = tab {
+            return json_result(
+                self.client
+                    .browser_tab_verb(&tab, "handoff", serde_json::json!({ "reason": reason }))
+                    .await,
+            );
+        }
+        let Some(session_id) = session_id else {
+            return error_json("pass `session_id` or `tab`".to_owned());
+        };
         json_result(self.client.browser_handoff(session_id, &reason).await)
+    }
+
+    #[tool(
+        description = "List the tabs of the person's own browser window that they have lent to \
+                       you: each is {tab, title, url, site, state}. `state` says whether you can \
+                       work it now (`idle`, `leased`) or a person has the wheel (`human`). Work a \
+                       tab by passing its `tab` id to browser_snapshot, browser_act, browser_look, \
+                       browser_handoff or browser_close instead of a session_id. It is the \
+                       person's real tab with their real logins: it is attached when you use it \
+                       and let go after a short idle, and while they have taken it back your \
+                       commands answer `owner_has_control`. An empty list means nothing is lent."
+    )]
+    pub(super) async fn browser_tabs(&self) -> String {
+        json_result(self.client.browser_tabs().await)
     }
 
     #[tool(
@@ -259,8 +336,18 @@ impl NucleosTools {
     )]
     pub(super) async fn browser_close(
         &self,
-        Parameters(BrowserSessionParams { session_id }): Parameters<BrowserSessionParams>,
+        Parameters(BrowserSessionParams { session_id, tab }): Parameters<BrowserSessionParams>,
     ) -> String {
+        if let Some(tab) = tab {
+            return json_result(
+                self.client
+                    .browser_tab_verb(&tab, "close", serde_json::json!({}))
+                    .await,
+            );
+        }
+        let Some(session_id) = session_id else {
+            return error_json("pass `session_id` or `tab`".to_owned());
+        };
         json_result(self.client.browser_close(session_id).await)
     }
 
@@ -330,6 +417,31 @@ impl NucleosTools {
                     source.as_deref(),
                     target.as_deref(),
                 )
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Discard a finished or abandoned branch and/or its worktree through the \
+                       NucleOS queue. Nothing is lost: the tip is first saved under \
+                       refs/nucleos/discarded/<name>-<time>, and the answer carries that `ref`, its \
+                       `oid`, and `ahead` (commits not yet in the integration branch). To undo: \
+                       `git branch <name> <ref>`. Refused — and nothing changed — for master/main, \
+                       the integration or release branch, the main checkout, a branch with a live \
+                       owner, or one a queued request still names. Status is `discarded`, \
+                       `already_gone`, or a failure with its reason."
+    )]
+    pub(super) async fn vcs_discard(
+        &self,
+        Parameters(VcsDiscardParams {
+            project_id,
+            branch,
+            worktree,
+        }): Parameters<VcsDiscardParams>,
+    ) -> String {
+        json_result(
+            self.client
+                .vcs_discard(&project_id, branch.as_deref(), worktree.as_deref())
                 .await,
         )
     }
@@ -499,7 +611,8 @@ impl NucleosTools {
                        (6 by default), at most 6 open siblings, and owned_paths may not overlap a running sibling. The \
                        owned_paths of a child must be contained in its parent's; `..` is \
                        refused. A violation \
-                       is refused with the reason. Returns {id, root_id, depth}."
+                       is refused with the reason. `pointers` are optional files the node starts from. \
+                       Returns {id, root_id, depth}."
     )]
     pub(super) async fn node_open(
         &self,
@@ -509,6 +622,7 @@ impl NucleosTools {
             title,
             goal,
             owned_paths,
+            pointers,
             budget_tokens,
             task_id,
             session_id,
@@ -524,6 +638,7 @@ impl NucleosTools {
                     "title": title,
                     "goal": goal,
                     "owned_paths": owned_paths,
+                    "pointers": pointers,
                     "budget_tokens": budget_tokens,
                     "task_id": task_id,
                     "session_id": session_id,
@@ -537,7 +652,10 @@ impl NucleosTools {
     #[tool(
         description = "Update a work node: its status, a decision to record, or the peak context \
                        size it has reached. Only the fields you pass change. widen_paths: globs \
-                       you need beyond your owned paths; accepted unless a sibling owns them."
+                       you need beyond your owned paths; accepted unless a sibling owns them. \
+                       log: one optional journal line {kind: tentei|falhou|decidi|nota, text of \
+                       at most 300 characters}; a longer text is refused, never shortened, and a \
+                       node may write at most 50."
     )]
     pub(super) async fn node_update(
         &self,
@@ -547,6 +665,8 @@ impl NucleosTools {
             decision,
             context_peak,
             widen_paths,
+            pointers,
+            log,
         }): Parameters<NodeUpdateParams>,
     ) -> String {
         json_result(
@@ -558,6 +678,8 @@ impl NucleosTools {
                         "decision": decision,
                         "context_peak": context_peak,
                         "widen_paths": widen_paths,
+                        "pointers": pointers,
+                        "log": log,
                     }),
                 )
                 .await,
@@ -566,7 +688,10 @@ impl NucleosTools {
 
     #[tool(
         description = "Close a work node with a final status and a summary of at most 1500 \
-                       characters (longer is refused). handoff_path must be a file that exists."
+                       characters (longer is refused). handoff_path must be a file that exists. \
+                       Every status also needs para_que_serve, o_que_fez and o_que_muda_para_ti, \
+                       one sentence each of at most 300 characters; a missing or longer one is \
+                       refused by name and you repeat the call."
     )]
     pub(super) async fn node_close(
         &self,
@@ -575,6 +700,9 @@ impl NucleosTools {
             status,
             summary,
             handoff_path,
+            para_que_serve,
+            o_que_fez,
+            o_que_muda_para_ti,
         }): Parameters<NodeCloseParams>,
     ) -> String {
         json_result(
@@ -585,6 +713,9 @@ impl NucleosTools {
                         "status": status,
                         "summary": summary,
                         "handoff_path": handoff_path,
+                        "para_que_serve": para_que_serve,
+                        "o_que_fez": o_que_fez,
+                        "o_que_muda_para_ti": o_que_muda_para_ti,
                     }),
                 )
                 .await,
@@ -594,17 +725,34 @@ impl NucleosTools {
     #[tool(
         description = "Read a work tree from its root. view \"brief\" (default) returns a markdown \
                        `text` ready to paste into a fresh context for rehydration; \"full\" \
-                       returns every node in detail."
+                       returns every node in detail. Answers a bounded SUMMARY by default \
+                       (about 8000 characters: counts per status, every node that is not done, \
+                       done nodes counted, text cut, with a `note` saying what was cut). Pass \
+                       `detail: \"full\"` for the whole answer, which `tree.py` and \
+                       `tree_record.py` need to read each node's `owned_paths`."
     )]
     pub(super) async fn node_tree(
         &self,
-        Parameters(NodeTreeParams { root_id, view }): Parameters<NodeTreeParams>,
+        Parameters(NodeTreeParams {
+            root_id,
+            view,
+            detail,
+        }): Parameters<NodeTreeParams>,
     ) -> String {
-        json_result(
-            self.client
-                .node_tree(&root_id, view.as_deref().unwrap_or("brief"))
-                .await,
-        )
+        let detail = match Detail::parse(detail.as_deref()) {
+            Ok(detail) => detail,
+            Err(msg) => return error_json(msg),
+        };
+        match self
+            .client
+            .node_tree(&root_id, view.as_deref().unwrap_or("brief"))
+            .await
+        {
+            Ok(tree) if detail == Detail::Summary => {
+                json_result(Ok::<_, String>(summarize_node_tree(tree)))
+            }
+            other => json_result(other),
+        }
     }
 
     #[tool(
@@ -626,10 +774,25 @@ impl NucleosTools {
     }
 
     #[tool(
+        description = "Cancel one verification unit by its id. A queued unit is ended before it \
+                       runs; a running one has its process tree killed; a running row nothing \
+                       drives is closed. Every case ends `errored` with a `cancelled:` note. A \
+                       unit that already finished is refused with its status."
+    )]
+    pub(super) async fn verify_cancel(
+        &self,
+        Parameters(VerifyCancelParams { id }): Parameters<VerifyCancelParams>,
+    ) -> String {
+        json_result(self.client.verify_cancel(id).await)
+    }
+
+    #[tool(
         description = "Read a verification ticket once: per-unit status, durations and output \
                        tails. It returns within seconds, finished or not. It is for reading a \
                        ticket, not for waiting: do not call it in a loop. A ticket that is not \
-                       done carries a wait_with field saying how to wait for it without polling."
+                       done carries a wait_with field saying how to wait for it without polling. \
+                       A queue field gives the daemon-wide verify queue depth: queued by \
+                       priority, oldest queued age in seconds, and running count."
     )]
     pub(super) async fn verify_status(
         &self,
@@ -641,6 +804,40 @@ impl NucleosTools {
                 .await
                 .and_then(|answer| ticket_for_box(&self.served, ticket, answer))
                 .map(|answer| with_wait_hint(&self.served, answer)),
+        )
+    }
+
+    #[tool(
+        description = "The verify queue as the daemon sees it: one row per unit with its unit id, \
+                       ticket (null for a unit that did not come from `verify`), project, \
+                       worktree, command, status, age and `overdue`. Only queued and running \
+                       units unless include_finished. `overdue` means running past its timeout \
+                       PLUS the orphan reaper's grace (4 minutes): it is exactly the units the \
+                       reaper would mark errored (\"the result was lost\") if no live \
+                       executor owns them, not merely units past their own timeout. The list is \
+                       bounded (default 50, at most 200); `truncated` says there are more. Owner \
+                       only."
+    )]
+    pub(super) async fn verify_queue(
+        &self,
+        Parameters(VerifyQueueParams {
+            project,
+            worktree,
+            status,
+            include_finished,
+            limit,
+        }): Parameters<VerifyQueueParams>,
+    ) -> String {
+        json_result(
+            self.client
+                .verify_queue(&serde_json::json!({
+                    "project": project,
+                    "worktree": worktree,
+                    "status": status,
+                    "include_finished": include_finished.unwrap_or(false),
+                    "limit": limit,
+                }))
+                .await,
         )
     }
 }

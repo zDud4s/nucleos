@@ -1,17 +1,16 @@
-//! `/compact` on the assistant's side (spec §7): starting the compaction turn, settling it when it
-//! ends, and carrying a done handoff into the turns that follow it.
+//! `/compact` on the assistant's side: starting the compaction turn, settling it when it ends, and
+//! carrying a done handoff into the turns that follow it.
 //!
-//! The rows themselves are `chats::compactions`. This module adds what a settled compaction does:
-//! a `done` one forgets the session, consumes any older pending root rotation and posts a notice;
-//! a `failed` one only posts a notice. After a `done` compaction both turn paths read the history
-//! floored at its run and lead with the handoff, until the next compaction or `/clear`.
+//! The rows are `chats::compactions`. A `done` compaction forgets the session, consumes any older
+//! pending root rotation and posts a notice; a `failed` one only posts a notice. After `done`, both
+//! turn paths read history floored at its run and lead with the handoff, until the next
+//! compaction or `/clear`.
 //!
-//! **`settle` runs from two places** — the end of both turn paths and right after `start` files
-//! the `pending` row — because a fast engine can end the turn before the row exists. The store
-//! guards the transition, so exactly one caller sees `Done`/`Failed`; a caller that finds the row
-//! already `done` forgets the session again, since the turn's own session upsert may land after
-//! the route's forget. A turn aborted before its own settle (a cancel, `/stop`, a daemon restart)
-//! leaves its row `pending`; `settle_stale` settles those, from `start` and from `/stop`.
+//! **`settle` runs from two places** (the end of both turn paths and right after `start` files the
+//! `pending` row) because a fast engine can end the turn before the row exists. The store guards
+//! the transition, so exactly one caller sees `Done`/`Failed`; a caller that finds the row already
+//! `done` forgets the session again, since the turn's session upsert may land after the route's
+//! forget. A turn aborted before its settle leaves its row `pending`; `settle_stale` settles those.
 
 use sqlx::SqlitePool;
 
@@ -150,7 +149,16 @@ pub(super) async fn maybe_auto_compact(
             return;
         }
     };
-    let soft = super::rotation::soft_fill();
+    // A failed read is the default brain, which is the hosted behaviour.
+    let brain = crate::chats::brain_of(pool, chat_id)
+        .await
+        .unwrap_or_default();
+    let (soft, window) = auto_limits(
+        brain,
+        super::rotation::soft_fill(),
+        window,
+        crate::models::local_ctx::local_chat_window(),
+    );
     // A fill that cannot fire needs none of the reads below.
     if !should_auto_compact(fill, soft, window, AutoCompactGuards::default()) {
         return;
@@ -217,6 +225,19 @@ pub(super) async fn maybe_auto_compact(
         asked_question,
     };
     if !should_auto_compact(fill, soft, window, guards) {
+        return;
+    }
+    // An automatic compaction is not a turn the user typed: while the plan limit pauses claude
+    // launches it waits. A pause that cannot be read lets it through (the brake fails open).
+    let paused = crate::execution::runs::limit_brake::paused_until(pool)
+        .await
+        .unwrap_or(None)
+        .is_some_and(|until| until > chrono::Utc::now());
+    if paused {
+        tracing::debug!(
+            chat_id,
+            "automatic compaction skipped: claude runs are paused"
+        );
         return;
     }
     match start_as(state, chat_id, AUTO_TYPED, None, true).await {
@@ -379,7 +400,7 @@ pub(super) async fn replay_window(
 ) -> sqlx::Result<(Option<String>, Vec<(String, String)>, Vec<(String, String)>)> {
     let active = active(pool, chat_id).await;
     let floor = active.as_ref().map_or(0, |a| a.run_id);
-    let (older, tail) = super::send::history_window_after(pool, chat_id, floor).await?;
+    let (older, tail) = super::history::history_window_after(pool, chat_id, floor).await?;
     Ok((active.map(|a| a.summary), older, tail))
 }
 
@@ -401,7 +422,7 @@ pub(super) async fn local_history(
 ) -> (Vec<(String, String)>, Option<String>) {
     let active = active(pool, chat_id).await;
     let floor = active.as_ref().map_or(0, |a| a.run_id);
-    let tail = match super::send::history_window_after(pool, chat_id, floor).await {
+    let tail = match super::history::history_window_after(pool, chat_id, floor).await {
         Ok((_, tail)) => tail,
         Err(error) => {
             tracing::warn!(%error, "could not read chat history; answering without it");
@@ -435,6 +456,30 @@ pub(super) fn local_fill_estimate(history: &[(String, String)], prompt: &str, an
         + prompt.chars().count()
         + answer.chars().count();
     (chars / 4) as i64
+}
+
+/// The `(soft, window)` pair [`should_auto_compact`] reads for a chat.
+///
+/// Hosted chats keep both untouched. A local chat runs in the engine's real window (`local_window`,
+/// 8192 for Ollama), so `soft` is scaled to that window by the ratio the hosted default keeps
+/// (`soft` over [`crate::assistant::CONTEXT_WINDOW_TOKENS`]), which leaves room for the system prompt
+/// and the reply; the chat's stored hosted window no longer applies. An unknown local window falls
+/// back to the hosted behaviour.
+pub(super) fn auto_limits(
+    brain: Option<crate::chats::Brain>,
+    soft: i64,
+    window: Option<i64>,
+    local_window: Option<i64>,
+) -> (i64, Option<i64>) {
+    match (brain, local_window) {
+        (Some(crate::chats::Brain::Local), Some(local)) if local > 0 => {
+            let scaled = (i128::from(local) * i128::from(soft)
+                / i128::from(crate::assistant::CONTEXT_WINDOW_TOKENS))
+            .clamp(1, i128::from(i64::MAX)) as i64;
+            (scaled, None)
+        }
+        _ => (soft, window),
+    }
 }
 
 /// What the caller knows about the chat when a turn has just completed. Every field is a fact read
@@ -1057,6 +1102,35 @@ mod tests {
     }
 
     #[test]
+    fn a_local_chat_compacts_against_the_8192_window_not_the_hosted_one() {
+        let (soft, window) = auto_limits(Some(Brain::Local), 120_000, None, Some(8192));
+        assert_eq!(soft, 7021);
+        // Over the scaled limit: compacts, though far under the hosted 120k.
+        assert!(should_auto_compact(Some(7022), soft, window, open()));
+        // Under it: does not.
+        assert!(!should_auto_compact(Some(7021), soft, window, open()));
+        assert!(!should_auto_compact(Some(3000), soft, window, open()));
+        // A stored hosted window does not override it.
+        let (soft, window) = auto_limits(Some(Brain::Local), 120_000, Some(500_000), Some(8192));
+        assert_eq!((soft, window), (7021, None));
+    }
+
+    #[test]
+    fn hosted_and_unknown_local_window_limits_are_unchanged() {
+        for brain in [None, Some(Brain::Cloud), Some(Brain::OpenRouter)] {
+            assert_eq!(
+                auto_limits(brain, 120_000, Some(50_000), Some(8192)),
+                (120_000, Some(50_000))
+            );
+        }
+        assert_eq!(
+            auto_limits(Some(Brain::Local), 120_000, Some(50_000), None),
+            (120_000, Some(50_000))
+        );
+        assert!(!should_auto_compact(Some(7022), 120_000, None, open()));
+    }
+
+    #[test]
     fn auto_compact_uses_a_smaller_context_window_as_the_limit() {
         assert!(should_auto_compact(
             Some(50_001),
@@ -1341,6 +1415,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(runs, 1, "an engaged kill switch starts no turn at all");
+    }
+
+    #[tokio::test]
+    async fn auto_compaction_skipped_while_paused() {
+        let (state, c, run) = auto_chat(true).await;
+        crate::execution::runs::limit_brake::record_pause(
+            &state.pool,
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .unwrap();
+
+        maybe_auto_compact(
+            &state,
+            &c,
+            run,
+            Some(super::super::rotation::DEFAULT_SOFT_FILL + 1),
+        )
+        .await;
+
+        assert_eq!(compaction_rows(&state.pool, &c, None).await, 0);
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE chat_id = ?")
+            .bind(&c)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 1, "a paused claude starts no compaction turn");
     }
 
     /// The tool policy the runner saw for a compaction turn of a chat rooted in a directory with

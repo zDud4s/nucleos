@@ -23,6 +23,7 @@ import {
   useForgetLandTarget,
   useForgetShellRule,
   useProjectGitOps,
+  gitOpName,
   useProjectGithubOps,
   useProjectLandTargets,
   useProjectShellRules,
@@ -41,51 +42,34 @@ import {
   Inset,
   Quiet,
   RefusalNote,
-  Section,
   Select,
   Tip,
 } from "../ui";
 import { DAEMON_NAME } from "../copy";
 import { Settings } from "./Settings";
+// The shared frame first, so this tab's own sheet always lands after it in the cascade.
+import "../pages/workspace.css";
+import "./mode-github.css";
 
 /**
  * "What may this project do without asking?" — the Authority mode.
  *
- * The fifth mode, and it earns the tab by the rule the other four are held to: it has a subject of
- * its own — this project's authority, which is four tables (GitHub operations, git operations,
- * shell rules, landing targets) and not a setting — and a shape of its own, a status line over five
- * sections read top to bottom rather than a grid of panels. §5 of
- * `<state_dir>/specs/2026-09-03-alcada-por-projecto-design.md` and §7 of
- * `<state_dir>/specs/2026-09-06-git-ops-declaraveis-design.md` fix the order and the reason for it: the
- * remote first, because that is what somebody arrives to look at, and the government under it.
- *
- * **The tab was called "GitHub" and only its first section was.** Four of the five sections govern
- * local authority — the queue, the worktrees' shell, where work lands — so the label promised a
- * page someone who does not use GitHub would never open, although it governs their worktrees too.
- * `Workspace.tsx` still answers the old `github` segment.
- *
- * **The order below is a slot map, and it is written down because the page is about to grow.** The
- * status line answers "is everything fine?" first (Product Principle 1). Then the remote. Then the
- * tables, broadest first: GitHub, the queue, the shell, where work lands. The mode and the proposal
- * ceiling (today in State › Settings) and the inspector's "On its own" block (Judge, WIP ceiling,
- * rules) are meant to move here; they are broader than any one table, so they belong between the
- * remote and "GitHub operations without asking", and the status line should count them once they
- * arrive.
+ * The page is four tables (GitHub operations, git operations, shell rules, landing targets) under a
+ * status line, read top to bottom: the remote first, then the authority under it. `Workspace.tsx`
+ * still answers the old `github` segment.
  *
  * **Everything below the first section is a live autonomy control and not a configuration edit.**
  * `hooks.rs` reads the shell table per tool call, with no cache and no restart, so a rule declared
- * here binds the very next tool call of every in-flight run of this project. That is what the page
- * says first, and the asymmetry it implies is drawn in the controls rather than argued in prose:
- * **narrowing is one press, widening is two.** Withdrawing, refusing, un-granting all happen at
- * once. Granting an operation, allowing a prefix, flipping a refusal to a permission and
- * withdrawing a refusal all go through `ConfirmButton`, whose armed label says what is about to
- * be widened. The emergency stop refuses the widening writes, so while it is engaged those
- * controls are unavailable and the status line says why, instead of letting each one earn a 423.
+ * here binds the very next tool call of every in-flight run of this project. Hence **narrowing is
+ * one press, widening is two**: withdrawing, refusing and un-granting happen at once; granting an
+ * operation, allowing a prefix, flipping a refusal to a permission and withdrawing a refusal go
+ * through `ConfirmButton`, whose armed label says what is about to be widened. The emergency stop
+ * refuses the widening writes, so while it is engaged those controls are unavailable and the status
+ * line says why, instead of letting each one earn a 423.
  *
- * **Not polled**, like the data layer under it: a declaration changes when a person edits it and at
- * no other time, and a timer here would ask three questions every three seconds to watch a list
- * only this window can change. The kill switch is the exception, and it is already polled for the
- * whole app; this page reads the same cache entry.
+ * **Not polled**, like the data layer under it: a declaration changes only when a person edits it.
+ * The kill switch is the exception, already polled for the whole app; this page reads the same
+ * cache entry.
  */
 
 export interface ModeGithubProps {
@@ -102,30 +86,41 @@ export function ModeGithub({ projectId }: ModeGithubProps) {
     <div className="ws-page ws-authority">
       <Standing projectId={projectId} stopped={stopped} />
 
-      {/* Autonomy first: the mode, the proposal ceiling and the action classes (six sections). */}
-      <Section label="Autonomy">
-        <Settings projectId={projectId} />
-      </Section>
+      {/*
+        Readings first, then two columns: the controls that decide what runs may do (autonomy and
+        the three tables) on the main side, the quieter facts (landing, the remote, the queue) beside.
+      */}
+      <div className="ws-split">
+        <div className="ws-split-main">
+          {/* Autonomy first: the mode, the proposal ceiling and the action classes. */}
+          <TipSection label="Autonomy" tip={STANDING_TIP}>
+            <Settings projectId={projectId} />
+          </TipSection>
 
-      <Section label="The remote">
-        <Remote projectId={projectId} />
-      </Section>
+          <TipSection label="GitHub operations without asking" tip={GITHUB_OPS_TIP}>
+            <AutonomousOps projectId={projectId} stopped={stopped} />
+          </TipSection>
 
-      <Section label="GitHub operations without asking">
-        <AutonomousOps projectId={projectId} stopped={stopped} />
-      </Section>
+        </div>
 
-      <Section label="Git operations the queue may perform">
-        <GitOps projectId={projectId} stopped={stopped} />
-      </Section>
+        <div className="ws-split-side">
+          <TipSection label="Where the work lands" tip={LAND_TIP}>
+            <LandTargets projectId={projectId} />
+          </TipSection>
 
-      <Section label="What the worktrees may run">
-        <ShellRules projectId={projectId} stopped={stopped} />
-      </Section>
+          <TipSection label="Git operations the queue may perform" tip={GIT_OPS_TIP}>
+            <GitOps projectId={projectId} stopped={stopped} />
+          </TipSection>
 
-      <Section label="Where the work lands">
-        <LandTargets projectId={projectId} />
-      </Section>
+          <TipSection label="What the worktrees may run" tip={RULES_TIP}>
+            <ShellRules projectId={projectId} stopped={stopped} />
+          </TipSection>
+
+          <TipSection label="The remote">
+            <Remote projectId={projectId} />
+          </TipSection>
+        </div>
+      </div>
     </div>
   );
 }
@@ -137,13 +132,10 @@ export function ModeGithub({ projectId }: ModeGithubProps) {
  *
  * **One line of counts, read from the caches the sections below fill.** Every hook here is one a
  * section also calls, with the same key, so this adds readers and never requests: the line and the
- * tables cannot disagree about what is declared. A count whose query has not answered is the em
- * dash, which in this app means "a reading nobody took" — a nought there would be claiming a
- * measurement.
+ * tables cannot disagree. A count whose query has not answered is the em dash ("a reading nobody
+ * took"); a nought would claim a measurement.
  *
- * **Exceptions take the rest of the block, and only when there is one.** The stop engaged, and CI
- * with a run that did not succeed. A calm project gets the counts and nothing else, which is
- * Principle 2 — the normal recedes.
+ * Exceptions (stop engaged, a failed CI run) take the rest of the block, and only when there is one.
  */
 function Standing({ projectId, stopped }: { projectId: string; stopped: boolean }) {
   const githubCatalogue = useDeclarableGithubOps();
@@ -168,7 +160,7 @@ function Standing({ projectId, stopped }: { projectId: string; stopped: boolean 
   const gitGranted =
     gitCatalogue.data === undefined || gitMine.data === undefined
       ? undefined
-      : gitCatalogue.data.filter((op) => op.declarable && gitMine.data.includes(op.kind)).length;
+      : gitCatalogue.data.filter((op) => op.declarable && gitMine.data.some((entry) => gitOpName(entry) === op.kind)).length;
   // A tool-carrying `allow` decides nothing (see `RuleList`), so it is not a command allowed.
   const allowed = rules.data?.filter(
     (rule) => rule.verdict === "allow" && rule.tool === null,
@@ -195,13 +187,7 @@ function Standing({ projectId, stopped }: { projectId: string; stopped: boolean 
 
   return (
     <div className="flex flex-col gap-3" aria-label="Standing" role="group">
-      <Quiet says="Changes here reach the very next tool call of every run already working in this project.">
-        The {DAEMON_NAME} reads these tables at the moment it decides, with no cache and no restart, so
-        this is a live control and not a preference. Narrowing takes effect at the first press;
-        anything that widens what runs may do on their own asks you to press twice.
-      </Quiet>
-
-      <dl className="flex flex-wrap items-baseline gap-x-6 gap-y-2 text-sm">
+      <dl className="ws-stats">
         <Fact term="GitHub reads" value={githubReads} />
         <Fact term="Git operations" value={gitGranted} />
         <Fact term="Commands allowed" value={allowed} />
@@ -210,7 +196,7 @@ function Standing({ projectId, stopped }: { projectId: string; stopped: boolean 
         {ci === null || ci.listed === 0 ? null : (
           <Fact
             term="CI"
-            value={ci.failed === 0 ? "no failures listed" : `${ci.failed} did not succeed`}
+            value={ci.failed === 0 ? "passing" : `${ci.failed} failed`}
             wrong={ci.failed > 0}
           />
         )}
@@ -223,6 +209,107 @@ function Standing({ projectId, stopped }: { projectId: string; stopped: boolean 
         </ConflictNote>
       ) : null}
     </div>
+  );
+}
+
+/* The ⓘ texts of the five tips below. Module-level so a section's heading can carry its own. */
+
+const STANDING_TIP = (
+  <>
+    <p>Changes here reach the very next tool call of every run already working in this project.</p>
+    <p>
+      The {DAEMON_NAME} reads these tables at the moment it decides, with no cache and no restart,
+      so this is a live control and not a preference. Narrowing takes effect at the first press;
+      anything that widens what runs may do on their own asks you to press twice.
+    </p>
+  </>
+);
+
+const GITHUB_OPS_TIP = (
+  <>
+    <p>Each grant lets this project's runs do that on GitHub without stopping to ask you.</p>
+    <p>
+      A granted read is used when an agent types <span className="font-mono">gh …</span> in one
+      of this project's worktrees, and only while GitHub is switched on for this machine:{" "}
+      <span className="font-mono">enabled: false</span> in{" "}
+      <span className="font-mono">~/.nucleos/github.yaml</span> (System › Settings) makes the{" "}
+      {DAEMON_NAME} ignore every project's grants, and nothing on this page overrides that. A
+      granted action is stored and does nothing yet. An operation this build does not allow is
+      listed so you know it exists; nothing on this machine can grant it.
+    </p>
+  </>
+);
+
+const GIT_OPS_TIP = (
+  <>
+    <p>
+      A granted operation is carried out by the queue for an autonomous run, without waiting for
+      you.
+    </p>
+    <p>
+      The agent's own command still comes back denied, with a ticket id: the queue runs it
+      instead. A person running a command never waited for approval, so these grants change
+      nothing for them. A matching refusal under "What the worktrees may run" wins and makes the
+      grant do nothing. Only spellings the queue can build are covered: bare{" "}
+      <span className="font-mono">git push</span>, <span className="font-mono">-u</span>,{" "}
+      <span className="font-mono">--force</span> and{" "}
+      <span className="font-mono">git branch -D</span> still stop and ask. A{" "}
+      <span className="font-mono">rebase</span> a run asks for comes back as a blocked ticket,
+      because that run holds the branch, and the ticket says which worktree holds it.
+    </p>
+  </>
+);
+
+const RULES_TIP = (
+  <>
+    <p>
+      {`A refusal here beats a permission here, and beats one compiled into the ${DAEMON_NAME}. A permission never lifts a refusal.`}
+    </p>
+    <p>
+      A permission only widens what the {DAEMON_NAME} would otherwise have <em>asked</em> about.
+      So <span className="font-mono">rm</span> allowed here leaves{" "}
+      <span className="font-mono">rm -rf /</span> refused, and a line carrying{" "}
+      <span className="font-mono">$( )</span> stays refused whatever these lists say. A project
+      with no rules at all classifies exactly as it did before there were any.
+    </p>
+  </>
+);
+
+const LAND_TIP = (
+  <>
+    <p>
+      A landing may go to the integration branch or to a branch added here; any other name is
+      refused.
+    </p>
+    <p>
+      <span className="font-mono">nucleos-core --land &lt;branch&gt;</span> sends what is in the
+      worktree it is called from, and a refused name comes back with the list of what would have
+      been admissible. A branch that does not exist yet can be added: it is often made by the run
+      that lands into it.
+    </p>
+  </>
+);
+
+/**
+ * A section whose ⓘ sits inline right after its heading text, never at the far edge.
+ *
+ * Same markup as `Section` (same region name, same heading) with the tip beside the heading.
+ */
+function TipSection({ label, tip, children }: { label: string; tip?: ReactNode; children: ReactNode }) {
+  // A card in the contract's recipe (`ui-panel`, head with a hairline, body), built by hand because
+  // `Panel` does not carry the region name this page's sections are found by.
+  return (
+    <section aria-label={label} className="ui-panel ws-sec">
+      <div className="ui-panel-head">
+        <div className="ws-headline">
+          <h2 className="ui-panel-title">{label}</h2>
+          {tip === undefined ? null : (
+            <Tip name={`About ${label}`} tip={<div className="flex flex-col gap-2">{tip}</div>} persist />
+          )}
+        </div>
+      </div>
+      <div className="ui-panel-body ws-sec-body">{children}</div>
+    </section>
   );
 }
 
@@ -243,17 +330,9 @@ function Fact({
   wrong?: boolean;
 }) {
   return (
-    <div className="flex items-baseline gap-1.5">
-      <dt className="text-text-muted">{term}</dt>
-      <dd
-        className={
-          wrong
-            ? "rounded-sm border border-tone-danger-border bg-tone-danger-bg px-1.5 font-mono text-xs tabular-nums text-tone-danger-fg"
-            : "font-mono text-xs tabular-nums text-text"
-        }
-      >
-        {value === undefined ? "—" : value}
-      </dd>
+    <div className={wrong ? "ws-stat ws-stat-wrong" : "ws-stat"}>
+      <dt>{term}</dt>
+      <dd>{value === undefined ? "—" : value}</dd>
     </div>
   );
 }
@@ -264,33 +343,22 @@ function Fact({
  * Open pull requests and the last CI runs, read by the daemon with the token from Credential
  * Manager.
  *
- * **Nothing in this section may ever be blank, and that is the requirement it is built around.**
- * §5.1: *«Sem token ou sem `gh` encontrado, explicado e não em branco — um painel vazio é
- * indistinguível de um repositório sem PRs»*. So there are two questions asked in order and eleven
- * answers between them, and every one of the ten that is not a listing says what is wrong and, where
+ * **Nothing in this section may ever be blank.** An empty panel is indistinguishable from a
+ * repository without PRs, so every outcome that is not a listing says what is wrong and, where
  * there is one, what to do about it.
  *
- * **The mapping comes first, and it is the fact this section waited on.** A typed read carries the
- * repository it reads as `owner/name`, and until `GET /projects/{id}/github-repo` landed nothing in
- * the daemon could produce one for a project — `Repo::new` was reachable from `ReadOp::from_request`
- * alone, so the repository was always something the caller named. This page could have chained
- * `GET /projects/detect` and parsed a URL into a slug; that would have been the app inventing a
- * mapping the daemon does not hold, and getting it subtly wrong would have shown somebody another
- * repository's pull requests under their project's name. The daemon holds it now.
+ * **The mapping comes first.** A typed read carries the repository as `owner/name`, and the daemon
+ * holds that mapping (`GET /projects/{id}/github-repo`). Do not parse a remote URL into a slug here:
+ * a subtly wrong guess would show another repository's pull requests under this project's name.
  *
- * **What comes back is `gh`'s PROSE and it is rendered as prose.** `--json` is in the núcleo's
- * `REFUSED_READ_FLAGS` on purpose, and so are `--limit` and `-L`: `github.rs` grades `pr_list` and
- * `run_list` `ReadsOwn` — the grading that lets a run read them without latching its turn — on the
- * strength of `gh`'s own thirty-row cap, which it calls *"not a performance detail, it is half of
- * this grading"*. Parsing this into a sorted table would mean asking for `--json`, which would mean
- * spending that argument on a layout. What is on screen is what the owner would see at a terminal.
+ * **What comes back is `gh`'s PROSE and it is rendered as prose.** `--json`, `--limit` and `-L` are
+ * in the núcleo's `REFUSED_READ_FLAGS` on purpose: `github.rs` grades `pr_list` and `run_list`
+ * `ReadsOwn` (readable without latching the turn) on the strength of `gh`'s own thirty-row cap.
+ * Parsing into a table would mean spending `--json` on a layout.
  *
  * **Asked once, never polled — and so it says WHEN it was asked.** Each listing is a subprocess and
- * a network call, and a three-second timer would have this window running `gh` for ever to redraw
- * a panel nobody is looking at. The remote does change without anybody here touching it, though —
- * that is what CI is — and a window stays open for hours. So the read's own time sits beside the
- * one control that asks again: a listing from three hours ago shown without a time is currency this
- * page does not have (Principle 4).
+ * a network call, and a window stays open for hours, so the read's own time sits beside the one
+ * control that asks again.
  */
 function Remote({ projectId }: { projectId: string }) {
   const mapping = useProjectRepo(projectId);
@@ -368,7 +436,7 @@ function Remote({ projectId }: { projectId: string }) {
             }}
             disabled={asking}
           >
-            {asking ? "asking GitHub…" : "ask again"}
+            {asking ? "Asking GitHub…" : "Ask again"}
           </Button>
         </span>
       </p>
@@ -382,9 +450,8 @@ function Remote({ projectId }: { projectId: string }) {
 /**
  * Why this project has no repository on GitHub, in a sentence and a paragraph.
  *
- * **Five states and five sentences, because five different things are wrong and four of them are
- * fixable in four different places.** This is the table §5.1's rule reduces to: a mapping that
- * answered "no repository" five times would be a panel that is blank with extra steps.
+ * Five states and five sentences, because five different things are wrong and four of them are
+ * fixable in four different places.
  *
  * None of these is an error. A project in `off` mode has had its root cleared, a checkout can be
  * moved, `set_project_mode` only insists on a repository for `active`, a local-only project is a
@@ -436,13 +503,10 @@ function Reading({ children }: { children: ReactNode }) {
  * One listing, or the reason there is not one.
  *
  * **Four outcomes and none of them is an empty box.** The daemon refused; `gh` ran and failed; `gh`
- * ran, succeeded and printed nothing; `gh` printed a listing. The third is the one worth naming: a
- * repository with no open pull requests and a `gh` that answered with silence look identical in a
- * panel, which is the sentence §5.1 is built out of, so the empty case says out loud that it is an
- * answer rather than an absence.
+ * ran, succeeded and printed nothing; `gh` printed a listing. The empty case says out loud that it
+ * is an answer rather than an absence.
  *
- * The title is an `h3`: somebody walking this page by headings found only the five sections, and
- * the two listings are what the first of them is for.
+ * The title is an `h3` so a screen reader walking by headings finds the listings.
  */
 function Listing({
   title,
@@ -453,8 +517,7 @@ function Listing({
   read: UseQueryResult<ReadOutcome>;
   ci?: boolean;
 }) {
-  // A CI listing with a run that did not succeed says so in its title: the count replaces the
-  // banner that used to sit over the text.
+  // A CI listing with a run that did not succeed says so in its title.
   const verdict = ci && read.data !== undefined ? ciVerdict(read.data) : null;
   const heading =
     verdict !== null && verdict.failed > 0
@@ -533,13 +596,10 @@ function ListingBody({ read, ci }: { read: UseQueryResult<ReadOutcome>; ci: bool
 /**
  * The CI listing, with the runs that did not succeed standing out of it.
  *
- * **Still `gh`'s text, and still never laid out again.** The argument above against parsing holds:
- * nothing here sorts, drops or re-columns a line. What changed is that a red run looked exactly like
- * a green one, at the one place on the page an exception is most likely (Principle 2). `gh run
- * list` prints one run per line with the status and the conclusion as its first two tab-separated
- * fields, so reading the second word of a `completed` line is enough to mark the line — and a line
- * that does not have that shape is left unmarked rather than guessed at, which is the one answer
- * that cannot be wrong.
+ * **Still `gh`'s text, and never laid out again:** nothing here sorts, drops or re-columns a line.
+ * `gh run list` prints one run per line with the status and the conclusion as its first two
+ * tab-separated fields, so reading the second field of a `completed` line is enough to mark it; a
+ * line without that shape is left unmarked rather than guessed at.
  *
  * The lines are joined by the same newlines they came with, so the `pre`'s text is byte for byte
  * what `gh` printed.
@@ -605,28 +665,19 @@ function ciVerdict(outcome: ReadOutcome): { listed: number; failed: number } | n
 /**
  * What to do about a refusal from `POST /github/requests`, said on top of what the daemon said.
  *
- * **Built from the refusal rather than written as a constant, because the daemon's own sentence is
- * the better half and `RefusalNote` shows only one.** Its fallback order is page copy, then the
- * shared floor, then the daemon's prose — and the floor has an entry for both statuses this route
- * uses, so page copy that ignored the detail would replace *"gh is not on this machine's PATH"* with
- * *"the part of the núcleo this needs is not available"*. So the detail is quoted and the advice is
- * added to it.
+ * **Built from the refusal rather than written as a constant**, because `RefusalNote` falls back
+ * page copy, then the shared floor, then the daemon's prose, and the floor would replace *"gh is
+ * not on this machine's PATH"* with a vaguer sentence. So the detail is quoted and the advice added.
  *
  * **The 503 covers two different faults and this does not guess which.** A switched-off GitHub
- * setting and a missing `gh` are both 503 — the núcleo keeps them apart in words and not in the
- * status — and sniffing the prose to tell them apart would be a `switch` over sentences, which is
- * the one thing `client.ts` says never to build. So the advice names both places to look and the
- * daemon's sentence above it says which.
+ * setting and a missing `gh` are both 503, and sniffing the prose would be a `switch` over
+ * sentences, which `client.ts` says never to build. The advice names both places to look.
  */
 function sentencesFor(refusal: ApiRefusal): Record<string, string> {
   const said = refusal.detail.trim();
   const advice = ADVICE[refusal.status];
-  // **An empty map would have thrown the daemon's sentence away, which is the opposite of the
-  // intent.** `RefusalNote` falls back page copy → shared floor → daemon prose, so returning nothing
-  // for a status with no advice hands the sentence to the FLOOR, not to the daemon: a 500 read "the
-  // núcleo hit an error of its own handling this" in place of "the github task did not finish". The
-  // daemon's words are always at least as good, so they are always passed on; the advice, when there
-  // is any, is added to them.
+  // An empty map would hand the sentence to the shared FLOOR instead of the daemon, whose words are
+  // always at least as good; so they are always passed on, with the advice added when there is any.
   if (said === "") return advice === undefined ? {} : { [refusal.code]: advice };
   return { [refusal.code]: advice === undefined ? said : `${said}. ${advice}` };
 }
@@ -640,12 +691,10 @@ const ADVICE: Record<number, string> = {
 /**
  * Whether GitHub is unreachable from this machine at all, read off the remote's own listing.
  *
- * **The status line's missing half, and the reason it is a 503 and nothing finer.** The daemon has
- * no route that says whether GitHub is switched on for this machine, and the Reads grants below are
- * moot while it is off — `GithubRuntime::policy_for_project` returns `Policy::empty()` whatever a
- * project declared. The remote's listing is the one read that finds out, and it answers 503 both
- * for a switched-off setting and for a missing `gh`. Either way a granted read has nothing to run
- * against, so the Reads group can say so before somebody grants one, without guessing which.
+ * The daemon has no route that says whether GitHub is switched on for this machine, and Reads grants
+ * are moot while it is off (`GithubRuntime::policy_for_project` returns `Policy::empty()`). The
+ * remote's listing is the one read that finds out, answering 503 both for a switched-off setting and
+ * for a missing `gh`; either way a granted read has nothing to run against.
  */
 function useGithubUnreachable(projectId: string): boolean {
   const mapping = useProjectRepo(projectId);
@@ -657,20 +706,13 @@ function useGithubUnreachable(projectId: string): boolean {
 /**
  * A section whose own read refused, saying so instead of waiting for ever.
  *
- * **§5.1's rule applied to the three sections below it, which is where it was missing.** *«um painel
- * vazio é indistinguível de um repositório sem PRs»* — and a guard written as `data === undefined`
- * cannot tell "still loading" from "refused", so with `retry: false` (the house default, and argued
- * for at every one of these hooks) the loading line was permanent. Three sections that decide what
- * an autonomous run may do sat reading *"Reading this project's rules…"* for ever, which is the same
- * failure the first section is built to avoid, in the panels where it costs most.
- *
- * `try_github_ops` and `try_land_targets` exist so this can be said: both were given a `Result`
- * rather than swallowing to an empty list, on the argument that to a display `[]` is a positive
- * claim that nothing is declared. A page that then discarded the error threw away the distinction
- * they were built for.
+ * A guard written as `data === undefined` cannot tell "still loading" from "refused", and with
+ * `retry: false` the loading line would be permanent. `try_github_ops` and `try_land_targets` return
+ * a `Result` rather than swallowing to an empty list, because to a display `[]` is a positive claim
+ * that nothing is declared; do not discard that error.
  *
  * The refusal's own words are shown. These routes refuse with a bare 500 and no body, so
- * `RefusalNote`'s floor supplies the sentence — which for an unnamed internal error is the true one.
+ * `RefusalNote`'s floor supplies the sentence.
  */
 function ReadFailed({ read, says }: { read: UseQueryResult<unknown>; says: string }) {
   if (isApiRefusal(read.error)) {
@@ -691,10 +733,8 @@ const NO_SUCH_PROJECT = `the ${DAEMON_NAME} has no project by this name.`;
 /**
  * A group's name inside a section, as a heading.
  *
- * These were `<p>`s, so a screen reader walking by headings found the five sections and none of
- * the groups inside them — "Reads", "Refused", "Add a rule" — which are what a person is looking
- * for once they are in the right section. The label rank (11px, 500, tracked, uppercase) in Muted,
- * one rank under the section title so the two do not read as siblings.
+ * A heading (not a `<p>`) so a screen reader walking by headings finds the groups inside a section.
+ * One rank under the section title so the two do not read as siblings.
  */
 function GroupTitle({ children, about }: { children: ReactNode; about?: ReactNode }) {
   // The tip sits beside the heading and not in it, so the heading's name stays the group's name.
@@ -719,12 +759,10 @@ interface Stamp {
 /**
  * The writes a section makes, tracked per ROW rather than per section.
  *
- * **Why not the mutation's own `isPending` and `error`.** Those describe the hook, not the row: one
- * pending grant used to disable every checkbox in the section, and a refusal landed at the foot of
- * the section, below six rows and saying nothing about which of them it was about. A second write
- * started while the first was in flight also replaced the first's state, so its outcome was lost.
- * `mutateAsync` settles once per call, so each row can keep its own pending flag, its own receipt
- * ("granted · 14:02") and its own refusal.
+ * **Why not the mutation's own `isPending` and `error`.** Those describe the hook, not the row: a
+ * second write started while the first is in flight would replace the first's state. `mutateAsync`
+ * settles once per call, so each row keeps its own pending flag, receipt ("granted · 14:02") and
+ * refusal.
  *
  * The receipt is this window's memory and not the daemon's: it says what THIS page did and when,
  * and it is gone on reload, where the table itself is the only truth.
@@ -827,18 +865,13 @@ const GITHUB_OP_LABEL: Record<string, string> = {
 /**
  * The single list of GitHub operations, and the ceiling drawn around it.
  *
- * **What is outside the ceiling is a fact and never a control.** `Settings.tsx` already applies this
- * rule to action classes — its chips are `span`s, and its header says why: *"nothing in the núcleo
- * lets a person grant a class by hand and a chip that looked clickable would be a lie about who
- * decides"*. The same reading holds here, and the design says it in the same words: there is no box
- * to switch `api_read` on because there is no way to switch it on, and `declarable: false` is a fact
- * about the build that no route, no file and no owner can change. So an undeclarable operation gets
- * no control and nothing that can be pressed — only its name and the reason it is out of reach.
+ * **What is outside the ceiling is a fact and never a control.** As in `Settings.tsx` (chips are
+ * `span`s): `declarable: false` is a fact about the build that no route, file or owner can change,
+ * so an undeclarable operation gets only its name and the reason it is out of reach.
  *
  * **The two halves are not drawn as one list**, because they are not in force in the same way. A
  * declared READ is consulted when an agent types `gh` in a worktree. A declared ACTION is recorded
- * and inert — the route stores it and answers the same 204, and a later step wires it. Telling an
- * owner their declared action is in force would be describing a step that has not landed.
+ * and inert (the route stores it and answers the same 204), so it must not be shown as in force.
  */
 function AutonomousOps({ projectId, stopped }: { projectId: string; stopped: boolean }) {
   const catalogue = useDeclarableGithubOps();
@@ -886,15 +919,6 @@ function AutonomousOps({ projectId, stopped }: { projectId: string; stopped: boo
 
   return (
     <div className="flex flex-col gap-4">
-      <Quiet says="Each grant lets this project's runs do that on GitHub without stopping to ask you.">
-        A granted read is used when an agent types <span className="font-mono">gh …</span> in one of
-        this project's worktrees, and only while GitHub is switched on for this machine:{" "}
-        <span className="font-mono">enabled: false</span> in{" "}
-        <span className="font-mono">~/.nucleos/github.yaml</span> (System › Settings) makes the
-        {DAEMON_NAME} ignore every project's grants, and nothing on this page overrides that. A granted
-        action is stored and does nothing yet. An operation this build does not allow is listed so
-        you know it exists; nothing on this machine can grant it.
-      </Quiet>
 
       <Inset>
         <GroupTitle
@@ -1007,10 +1031,8 @@ const GIT_OP_SENTENCES: Record<string, string> = {
 /**
  * One operation table — GitHub's halves and the queue's single list are drawn by the same rows.
  *
- * **Narrowing is one press and widening is two, and that asymmetry is the whole control.** These
- * were checkboxes: a tick widened what every in-flight run of the project may do, with the same
- * weight as an untick, and the page then spent a paragraph saying it was serious. Now the state is
- * a word ("without asking" / "asks first"), withdrawing is a plain button, and granting is a
+ * **Narrowing is one press and widening is two, and that asymmetry is the whole control.** The state
+ * is a word ("without asking" / "asks first"), withdrawing is a plain button, and granting is a
  * `ConfirmButton` whose armed label says what is about to be widened.
  *
  * `declarable: false` is still handled for the queue's list even though this build's six rows are
@@ -1062,7 +1084,7 @@ function OpList({
       {rows.length === 0 ? (
         // A caller that folds the outside line elsewhere would leave this group's title over
         // nothing; say why in the group itself.
-        foldOutside || stranded ? null : <Quiet says="None of these is allowed by this build." />
+        foldOutside || stranded ? null : <Quiet says="None allowed" />
       ) : (
         <ul className="ws-items">
           {rows.map((op) => {
@@ -1091,7 +1113,11 @@ function OpList({
                         <span>asks first</span>
                       )
                     ) : stranded ? null : (
-                      <span>{has ? OUTSIDE_AND_DECLARED : OUTSIDE_THE_CEILING}</span>
+                      has ? (
+                        <span title={OUTSIDE_AND_DECLARED}>Granted, not in build</span>
+                      ) : (
+                        <span title={OUTSIDE_TITLE}>{OUTSIDE_THE_CEILING}</span>
+                      )
                     )}
                   </span>
                 </div>
@@ -1101,14 +1127,14 @@ function OpList({
                     <Receipt stamp={writes.stamp(op.kind)} />
                     {has ? (
                       <Button variant="quiet" disabled={busy} onClick={() => onWithdraw(op.kind)}>
-                        withdraw
+                        Withdraw
                       </Button>
                     ) : (
                       <>
                         <ConfirmButton
                           variant="quiet"
-                          label="grant"
-                          confirmLabel="grant without asking"
+                          label="Grant"
+                          confirmLabel="Grant without asking"
                           subject={op.kind}
                           disabled={busy}
                           unavailable={stopped}
@@ -1141,7 +1167,7 @@ function OpList({
                       <span className="ws-trail">
                         <Receipt stamp={writes.stamp(op.kind)} />
                         <Button variant="quiet" disabled={busy} onClick={() => onWithdraw(op.kind)}>
-                          withdraw
+                          Withdraw
                         </Button>
                       </span>
                     ) : null}
@@ -1177,7 +1203,7 @@ function OutsideLine({ ops }: { ops: { kind: string }[] }) {
           <span className="font-mono">{op.kind}</span>
         </span>
       ))}{" "}
-      — {OUTSIDE_THE_CEILING}
+      <span title={OUTSIDE_TITLE}>{OUTSIDE_THE_CEILING}</span>
     </p>
   );
 }
@@ -1187,18 +1213,15 @@ function outsideOps(ops: { kind: string; declarable: boolean }[], declared: Set<
   return ops.filter((op) => !op.declarable && !declared.has(op.kind));
 }
 
-/**
- * The caption for an operation the build does not admit. "Compiled ceiling" was the núcleo's word
- * for it; what somebody deciding needs is the consequence.
- */
-const OUTSIDE_THE_CEILING = "not allowed by this build, so nothing on this machine can grant it";
+/** The caption for an operation the build does not admit: the consequence, not the núcleo's term. */
+const OUTSIDE_THE_CEILING = "Not in build";
+const OUTSIDE_TITLE = "Not allowed by this build, so nothing on this machine can grant it";
 
 /**
- * The row that used to be a contradiction: stored, and captioned as though it were not.
+ * A row that is stored but outside the build.
  *
- * `Policy::for_project` narrows it away, so the AUTHORITY is right and this operation does not run —
- * but the row is in the project's table, the owner cannot see that from the old caption, and the
- * withdraw is the only thing that makes the table agree with the page again.
+ * `Policy::for_project` narrows it away, so the operation does not run, but the row is still in the
+ * project's table and withdrawing is the only thing that makes the table agree with the page.
  */
 const OUTSIDE_AND_DECLARED = "granted here, but this build does not allow it, so it does not run";
 
@@ -1211,6 +1234,7 @@ const GIT_OP_LABEL: Record<string, string> = {
   tag: "create a tag",
   fetch: "fetch from the remote",
   rebase: "rebase a branch",
+  "rebase-own-worktree": "rebase in the requester's own worktree",
   "branch-delete": "delete a branch",
   // The build's kind is `branch-delete`. The underscore spelling is an alias kept for a project
   // table or fixture that still stores it; nothing in the shell sends it any more.
@@ -1225,11 +1249,9 @@ const GIT_OP_LABEL: Record<string, string> = {
  * The project list is still served raw, so a declaration this build no longer constructs is drawn
  * below the catalogue and remains withdrawable instead of disappearing from its owner's view.
  *
- * **The caveats are one press away, not gone.** A grant changes who the queue waits for, not who
- * runs the command, and only after both parsing and shell-rule precedence have admitted that path.
- * The spellings and the rebase case are the ones most likely to make a truthful grant look broken
- * when an autonomous run meets one, so they are behind "why?" on the section's one sentence rather
- * than in a paragraph every opening has to read past.
+ * A grant changes who the queue waits for, not who runs the command, and only after both parsing and
+ * shell-rule precedence have admitted that path. The caveats (spellings, the rebase case) live in
+ * the section's tip rather than in a paragraph on the page.
  */
 function GitOps({ projectId, stopped }: { projectId: string; stopped: boolean }) {
   const catalogue = useDeclarableGitOps();
@@ -1251,9 +1273,9 @@ function GitOps({ projectId, stopped }: { projectId: string; stopped: boolean })
     );
   }
 
-  const declared = new Set(mine.data);
+  const declared = new Set(mine.data.map(gitOpName));
   const built = new Set(catalogue.data.map((operation) => operation.kind));
-  const stranded = mine.data.filter((kind) => !built.has(kind)).sort();
+  const stranded = mine.data.map(gitOpName).filter((kind) => !built.has(kind)).sort();
 
   const rowProps = {
     declared,
@@ -1270,17 +1292,6 @@ function GitOps({ projectId, stopped }: { projectId: string; stopped: boolean })
 
   return (
     <div className="flex flex-col gap-4">
-      <Quiet says="A granted operation is carried out by the queue for an autonomous run, without waiting for you.">
-        The agent's own command still comes back denied, with a ticket id: the queue runs it
-        instead. A person running a command never waited for approval, so these grants change
-        nothing for them. A matching refusal under "What the worktrees may run" wins and makes the
-        grant do nothing. Only spellings the queue can build are covered: bare{" "}
-        <span className="font-mono">git push</span>, <span className="font-mono">-u</span>,{" "}
-        <span className="font-mono">--force</span> and{" "}
-        <span className="font-mono">git branch -D</span> still stop and ask. A{" "}
-        <span className="font-mono">rebase</span> a run asks for comes back as a blocked ticket,
-        because that run holds the branch, and the ticket says which worktree holds it.
-      </Quiet>
 
       <Inset>
         <OpList
@@ -1319,14 +1330,13 @@ function GitOps({ projectId, stopped }: { projectId: string; stopped: boolean })
 /**
  * The two lists, `allow` and `deny`, with the rule that orders them written on the page.
  *
- * §5.3 asks for the precedence *«escrita na página e não só no código»*, and it is not decoration:
- * the two lists are not mirror images, and somebody reading them as two ends of one switch will
- * write an `allow` expecting it to lift a refusal. So the rule is the section's one visible
- * sentence, and its worked example is behind "why?".
+ * The precedence is written on the page, not only in the code: the two lists are not mirror images,
+ * and somebody reading them as two ends of one switch will write an `allow` expecting it to lift a
+ * refusal.
  *
  * **One row per rule, grouped here rather than served grouped.** `useProjectShellRules` answers
- * `ShellRule[]` — prefix, verdict, note, and the day it was first written down — because the note is
- * the column the whole table exists for and a pair of prefix lists could not carry one.
+ * `ShellRule[]` (prefix, verdict, note, first-written day) because a pair of prefix lists could not
+ * carry the note.
  */
 function ShellRules({ projectId, stopped }: { projectId: string; stopped: boolean }) {
   const rules = useProjectShellRules(projectId);
@@ -1349,15 +1359,12 @@ function ShellRules({ projectId, stopped }: { projectId: string; stopped: boolea
   /**
    * Change a rule's verdict and KEEP its justification.
    *
-   * The route rewrites `verdict` and `note` from what it is sent, and does it deliberately — a note
-   * that fell back to the stored one could never be removed. So the note has to be resent, and it is
-   * read off the row already on screen. A rule that carried none is `{ erase: true }`, which is the
-   * honest way to say there was nothing to keep, and never an empty `write`.
+   * The route rewrites `verdict` and `note` from what it is sent, deliberately (a note that fell back
+   * to the stored one could never be removed). So the note is resent, read off the row on screen. A
+   * rule with none is `{ erase: true }`, never an empty `write`.
    *
-   * **Never reached from a write rule, and `RuleList` is where that is enforced rather than here.**
-   * The opposite verdict of a `deny Edit …` is an `allow` the route answers 422 to — a page that
-   * offered the gesture would be making a request it already knows the answer to, and putting a
-   * refusal on screen that says nothing about anything the owner did wrong.
+   * **Never reached from a write rule; `RuleList` enforces that.** The opposite verdict of a
+   * `deny Edit …` is an `allow` the route answers 422 to.
    */
   function flip(rule: ShellRule) {
     const note: Note = rule.note === null ? { erase: true } : { write: rule.note };
@@ -1383,13 +1390,6 @@ function ShellRules({ projectId, stopped }: { projectId: string; stopped: boolea
         rule; the worked example behind "why?" is the half nobody guesses, and it stays one press
         away rather than one paragraph in the way of every opening.
       */}
-      <Quiet says={`A refusal here beats a permission here, and beats one compiled into the ${DAEMON_NAME}. A permission never lifts a refusal.`}>
-        A permission only widens what the {DAEMON_NAME} would otherwise have <em>asked</em> about. So{" "}
-        <span className="font-mono">rm</span> allowed here leaves{" "}
-        <span className="font-mono">rm -rf /</span> refused, and a line carrying{" "}
-        <span className="font-mono">$( )</span> stays refused whatever these lists say. A project
-        with no rules at all classifies exactly as it did before there were any.
-      </Quiet>
 
       {/*
         **Both captions say only what is true of EVERY row beneath them**, which is a smaller claim
@@ -1480,14 +1480,9 @@ function ruleKey(rule: ShellRule): string {
 /**
  * PURE: how one row names itself, to a screen reader and to a test.
  *
- * **A prefix stopped being a name the moment two rules could share one.** `deny migrations` and
- * `deny Edit migrations` are two rules a project may hold at once, and both drawn as "rule
- * migrations" is one name given to two rows — a label somebody navigating by voice cannot use to
- * pick between them, and a query that finds whichever came first.
- *
- * So a write rule says the whole claim and not the prefix: it is not a rule *about* `migrations`,
- * it is a rule about `Edit` writing to `migrations`. A command rule keeps the name it has always
- * had, because it is still the only rule of its kind that can carry that prefix.
+ * A prefix is not a unique name: `deny migrations` and `deny Edit migrations` can coexist, and one
+ * label for both rows breaks voice navigation and test queries. So a write rule says the whole
+ * claim (`Edit` writing to `migrations`); a command rule keeps `rule <prefix>`.
  */
 function ruleLabel(rule: ShellRule): string {
   return rule.tool === null ? `rule ${rule.prefix}` : `rule ${rule.tool} writing to ${rule.prefix}`;
@@ -1511,16 +1506,57 @@ function RuleList({
   /** The whole rule and not its prefix: the DELETE needs the tool to name the row — see {@link useForgetShellRule}. */
   onWithdraw: (rule: ShellRule) => void;
 }) {
+  /*
+    A long list starts folded and gets a filter: forty rows drawn at once was a page of scrolling
+    to reach the next section. The list is the scroll container itself (capped in CSS) and stays
+    the direct child of the group, so nothing is wrapped between a row and its title.
+  */
+  const long = rows.length > LONG_RULE_LIST;
+  const [expanded, setExpanded] = useState(!long);
+  const [filter, setFilter] = useState("");
+  const needle = filter.trim().toLowerCase();
+  const shown =
+    needle === ""
+      ? rows
+      : rows.filter((rule) =>
+          `${rule.tool ?? ""} ${rule.prefix} ${rule.note ?? ""}`.toLowerCase().includes(needle),
+        );
   return (
     <Inset>
-      <GroupTitle about={says}>{title}</GroupTitle>
+      <div className="ws-rule-head">
+        <GroupTitle about={says}>{title}</GroupTitle>
+        <span className="ws-rule-count">{rows.length}</span>
+        {long ? (
+          <Button
+            variant="quiet"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((now) => !now)}
+          >
+            {expanded ? "Hide" : "Show"}
+          </Button>
+        ) : null}
+      </div>
       {rows.length === 0 ? (
         <Quiet says="None declared." />
-      ) : (
-        <ul className="ws-items">
-          {rows.map((rule) => {
+      ) : !expanded ? null : (
+        <>
+          {long ? (
+            <input
+              type="search"
+              className="ws-rule-filter"
+              aria-label={`Filter ${title.toLowerCase()} rules`}
+              placeholder="Filter"
+              value={filter}
+              spellCheck={false}
+              onChange={(event) => setFilter(event.target.value)}
+            />
+          ) : null}
+          {shown.length === 0 ? <Quiet says="No rule matches this filter." /> : null}
+        <ul className="ws-items ws-rule-list">
+          {shown.map((rule) => {
             const key = ruleKey(rule);
             const busy = writes.isPending(key);
+            const inert = rule.tool !== null && rule.verdict === "allow";
             return (
               <li
                 /*
@@ -1531,7 +1567,7 @@ function RuleList({
                 */
                 key={key}
                 aria-label={ruleLabel(rule)}
-                className="ws-item"
+                className={inert ? "ws-item ws-rule ws-rule-wrap" : "ws-item ws-rule"}
               >
                 {/*
                   A write rule wears its tool and a command rule does not, and that IS the visual
@@ -1553,6 +1589,12 @@ function RuleList({
                 */}
                 <div className="ws-item-main">
                   <span className="ws-item-name">
+                    {/* The effect, as a badge: a row read alone says what it does. */}
+                    <span
+                      className={`ws-rule-effect ${inert ? "ws-rule-effect-inert" : rule.verdict === "allow" ? "ws-rule-effect-allow" : "ws-rule-effect-deny"}`}
+                    >
+                      {inert ? "Inert" : rule.verdict === "allow" ? "Allow" : "Deny"}
+                    </span>
                     {rule.tool === null ? null : rule.verdict === "deny" ? (
                       <span className="text-xs text-text-muted">
                         <span className="font-mono text-text">{rule.tool}</span> may not write to
@@ -1577,7 +1619,7 @@ function RuleList({
                   the rule was meant and was written with the wrong verdict — and this page cannot
                   know which.
                 */}
-                  <span className="ws-item-sub">
+                  <span className="ws-item-sub" title={rule.note ?? undefined}>
                     {rule.tool !== null && rule.verdict === "allow" ? (
                       <span className="text-text">
                         a rule about a tool can only refuse; withdraw it, or declare it as a refusal
@@ -1614,13 +1656,13 @@ function RuleList({
                   */}
                   {rule.tool !== null ? null : rule.verdict === "allow" ? (
                     <Button variant="quiet" disabled={busy} onClick={() => onFlip(rule)}>
-                      refuse it instead
+                      Refuse it instead
                     </Button>
                   ) : (
                     <ConfirmButton
                       variant="quiet"
-                      label="allow it instead"
-                      confirmLabel="allow without asking"
+                      label="Allow it instead"
+                      confirmLabel="Allow without asking"
                       subject={rule.prefix}
                       disabled={busy}
                       unavailable={stopped}
@@ -1639,16 +1681,16 @@ function RuleList({
                   */}
                   {rule.verdict === "allow" ? (
                     <Button variant="quiet" disabled={busy} onClick={() => onWithdraw(rule)}>
-                      withdraw
+                      Withdraw
                     </Button>
                   ) : (
                     <ConfirmButton
                       variant="quiet"
-                      label="withdraw"
+                      label="Withdraw"
                       confirmLabel={
                         rule.note === null
-                          ? "stop refusing this"
-                          : "stop refusing this, and drop its justification"
+                          ? "Stop refusing this"
+                          : "Stop refusing this, and drop its justification"
                       }
                       subject={rule.prefix}
                       disabled={busy}
@@ -1661,10 +1703,14 @@ function RuleList({
             );
           })}
         </ul>
+        </>
       )}
     </Inset>
   );
 }
+
+/** More rules than this in one group start folded and get a filter box. */
+const LONG_RULE_LIST = 10;
 
 /**
  * PURE: the day half of the daemon's `datetime('now')` text.
@@ -1682,26 +1728,20 @@ function declaredDay(createdAt: string): string {
 /**
  * Declaring a rule, and re-declaring one that exists.
  *
- * **The identity of a rule is its tool and its FOLDED prefix**, so this form folds before it looks:
- * asking with the typed spelling is how a form offers to create a rule that already exists and then
- * overwrites it without saying so. What will be stored is previewed under the box for the same
- * reason — and WHICH fold is previewed follows the tool, because a path keeps its case and a
- * command does not.
+ * **The identity of a rule is its tool and its FOLDED prefix**, so this form folds before it looks
+ * up an existing rule, or it would overwrite one without saying so. What will be stored is previewed
+ * under the box, and WHICH fold follows the tool: a path keeps its case, a command does not.
  *
  * **Choosing a tool takes `allow` off the form rather than letting the route refuse it.** A rule
- * about a tool can only deny — `unenforceable_allow`, and the two silent enforcements behind it —
- * so a form that still offered the button would be inviting somebody to a 422 it could have
- * answered itself. The control is removed and the reason put in its place.
+ * about a tool can only deny (`unenforceable_allow`), so the control is removed and the reason put
+ * in its place.
  *
- * **A `<form>`, and Enter submits the REFUSAL.** Enter did nothing before, so the only way to
- * declare was the mouse. The key now does the one thing that is safe to do by reflex: refusing
- * narrows, and is undone by one flip. Allowing is never the default action of a keystroke — it arms
- * and asks for a second press, like every other widening on this page.
+ * **Enter submits the REFUSAL.** Refusing narrows and is undone by one flip; allowing is never the
+ * default action of a keystroke, it arms and asks for a second press.
  *
- * **And the note is the trap.** A second declaration of a prefix rewrites its note from what is
- * sent, so submitting this form with the box empty ERASES the justification that was there. The form
- * says so in front of the person about to do it, and offers the existing note back — which
- * `declaredRule` can hand over because the row carries it.
+ * **The note is the trap.** A second declaration of a prefix rewrites its note from what is sent,
+ * so submitting with the box empty ERASES the existing justification. The form says so and offers
+ * the existing note back (`declaredRule` can hand it over because the row carries it).
  */
 function DeclareRule({
   projectId,
@@ -1716,7 +1756,7 @@ function DeclareRule({
 }) {
   const [prefix, setPrefix] = useState("");
   const [note, setNote] = useState("");
-  /** `null` is a rule about a command prefix, which is what this form could only declare before. */
+  /** `null` is a rule about a command prefix. */
   const [tool, setTool] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [failed, setFailed] = useState<unknown>(null);
@@ -1745,10 +1785,8 @@ function DeclareRule({
         note: note.trim() === "" ? { erase: true } : { write: note.trim() },
       })
       .then(() => {
-        // Cleared only on success, so a refused declaration leaves what was typed in front of the
-        // person who typed it — the rule `Commands` already follows. The TOOL is deliberately not
-        // cleared: it is the kind of rule somebody is writing, not the rule, and a project closing
-        // three directories to `Edit` should not have to say `Edit` three times.
+        // Cleared only on success, so a refused declaration leaves what was typed in place. The TOOL
+        // is deliberately not cleared: it is the kind of rule being written, not the rule.
         setPrefix("");
         setNote("");
         // Success closes the form; a rejection keeps it open with what was typed.
@@ -1774,7 +1812,7 @@ function DeclareRule({
     // Wrapped like LandTargets' button: a bare Button stretches across a column-flex parent.
     return (
       <div ref={focus.trigger} className="flex flex-wrap items-center gap-3">
-        <Button onClick={() => setOpen(true)}>add a rule</Button>
+        <Button onClick={() => setOpen(true)}>Add a rule</Button>
       </div>
     );
   }
@@ -1824,7 +1862,7 @@ function DeclareRule({
           </Field>
           <Field label="Why it is here">
             <input
-              placeholder="the gate installs before it runs"
+              placeholder="Why it is here"
               value={note}
               onChange={(event) => setNote(event.target.value)}
             />
@@ -1862,7 +1900,7 @@ function DeclareRule({
               ) : null}
             </p>
             {existing.note !== null && note.trim() === "" ? (
-              <Button onClick={() => setNote(existing.note ?? "")}>keep its justification</Button>
+              <Button onClick={() => setNote(existing.note ?? "")}>Keep its justification</Button>
             ) : null}
           </div>
         ) : null}
@@ -1876,8 +1914,8 @@ function DeclareRule({
           {tool === null ? (
             <ConfirmButton
               variant="ghost"
-              label="allow it here"
-              confirmLabel="allow without asking"
+              label="Allow it here"
+              confirmLabel="Allow without asking"
               subject={folded === "" ? undefined : folded}
               disabled={!ready}
               unavailable={stopped}
@@ -1890,20 +1928,20 @@ function DeclareRule({
             />
           ) : null}
           <Button type="submit" disabled={!ready}>
-            refuse it here
+            Refuse it here
           </Button>
           <Button type="button" onClick={cancel}>
-            cancel
+            Cancel
           </Button>
           {tool === null ? (
-            <Quiet says="A refusal can name a pipe or a redirection; a permission cannot.">
+            <Quiet says="Refusal versus permission">
               A refusal answers at the whole line and needs no shape the classifier can read, so a
               pipe, a redirection or an <span className="font-mono">-exec</span> is fine in one. A
               permission has to match a command the {DAEMON_NAME} can take apart. Enter declares a refusal;
               allowing always asks for a second press.
             </Quiet>
           ) : (
-            <Quiet says="A rule about a tool can only refuse.">
+            <Quiet says="Refuse only">
               There is nothing to allow: a write the {DAEMON_NAME} does not refuse is already local work it
               does not stop for, so a permission here would widen nothing and be enforced by
               nothing. The path is read from the project root, and everything under it is refused
@@ -1951,25 +1989,21 @@ function useFormFocus(open: boolean) {
  * The integration branch, and the branches a `--land` may name besides it.
  *
  * **The integration branch is admissible with no row, and is drawn as a fact.** It is never in the
- * table — an empty table means "nowhere but the usual place" and not "nowhere" — so a withdraw
- * button beside it would be a control whose only possible answer is `no_such_target`. That is the
- * reading the operation tables take about an operation outside the ceiling.
+ * table (an empty table means "nowhere but the usual place"), so a withdraw button beside it could
+ * only answer `no_such_target`.
  *
- * **Adding a target is one press, like narrowing, and deliberately not interlocked.** A target binds
- * nothing until a landing is attempted, and a landing goes through the queue, which the stop and
- * the queue's own grants already govern — the route is not stop-gated for the same reason.
+ * **Adding a target is one press and deliberately not interlocked.** A target binds nothing until a
+ * landing is attempted, and a landing goes through the queue, which the stop and the queue's own
+ * grants already govern; the route is not stop-gated for the same reason.
  *
- * **A branch that does not exist yet is accepted, and this form does not "help" by checking.** The
- * branch is often made by the very run that will land into it; whether it exists is
- * `land::resolve_target`'s question, asked at the moment of landing, where the refusal has somebody
- * to tell. What the route checks here is the NAME.
+ * **A branch that does not exist yet is accepted, and this form does not check.** The branch is
+ * often made by the very run that will land into it; existence is `land::resolve_target`'s question
+ * at landing time. The route checks only the NAME.
  *
- * **The default comes from the route that owns landings, and never from the checkout's HEAD.** This
- * panel used to read `GET /projects/{id}/branches` for it — `inspect::Branches::integration`, which
- * is `current_branch(project_root)` — and that field's own doc in the núcleo says the 2026-08-27
- * design killed that read *"precisely because a checkout parked on the wrong branch silently
- * redirected every landing"*. It is the defect `land.rs` exists to abolish, and a page is not a
- * safe place to reintroduce it.
+ * **The default comes from the route that owns landings, never from the checkout's HEAD.** Do not
+ * read `GET /projects/{id}/branches` (`inspect::Branches::integration` is
+ * `current_branch(project_root)`) for it: a checkout parked on the wrong branch would silently
+ * redirect every landing, the defect `land.rs` exists to abolish.
  */
 function LandTargets({ projectId }: { projectId: string }) {
   const landing = useProjectLandTargets(projectId);
@@ -2011,12 +2045,6 @@ function LandTargets({ projectId }: { projectId: string }) {
 
   return (
     <div className="flex flex-col gap-4">
-      <Quiet says="A landing may go to the integration branch or to a branch added here; any other name is refused.">
-        <span className="font-mono">nucleos-core --land &lt;branch&gt;</span> sends what is in the
-        worktree it is called from, and a refused name comes back with the list of what would have
-        been admissible. A branch that does not exist yet can be added: it is often made by the run
-        that lands into it.
-      </Quiet>
 
       <Inset>
         <ul className="ws-items">
@@ -2033,7 +2061,12 @@ function LandTargets({ projectId }: { projectId: string }) {
                   default at all, so borrowing the caption would assert exactly what the {DAEMON_NAME} would
                   refuse.
                 */}
-                <span className="text-xs text-text-muted">{CAPTION[integration.state]}</span>
+                <span
+                  className="text-xs text-text-muted"
+                  title={integration.state === "declared" ? INTEGRATION_TITLE : undefined}
+                >
+                  {CAPTION[integration.state]}
+                </span>
               </>
             )}
           </li>
@@ -2051,7 +2084,7 @@ function LandTargets({ projectId }: { projectId: string }) {
                     )
                   }
                 >
-                  withdraw
+                  Withdraw
                 </Button>
               </span>
               <RowFailure error={writes.failure(target)} sentences={TARGET_SENTENCES} />
@@ -2062,7 +2095,7 @@ function LandTargets({ projectId }: { projectId: string }) {
 
       {!open ? (
         <div ref={focus.trigger} className="flex flex-wrap items-center gap-3">
-          <Button onClick={() => setOpen(true)}>add a landing target</Button>
+          <Button onClick={() => setOpen(true)}>Add a landing target</Button>
           <Receipt stamp={writes.stamp("+")} />
         </div>
       ) : (
@@ -2080,10 +2113,10 @@ function LandTargets({ projectId }: { projectId: string }) {
                 />
               </Field>
               <Button type="submit" disabled={wanted === "" || adding}>
-                add
+                Add
               </Button>
               <Button type="button" onClick={cancel}>
-                cancel
+                Cancel
               </Button>
               <Receipt stamp={writes.stamp("+")} />
             </div>
@@ -2102,14 +2135,14 @@ function LandTargets({ projectId }: { projectId: string }) {
 /**
  * What each arm of the default means, in the one line beside the branch name.
  *
- * **Only `declared` gets the claim, and that is the point of having three.** A branch name reads as
- * equally admissible in all three, so the caption is the only thing on screen that separates *this
- * is where work goes* from *this is what is recorded and it does not resolve* and *this is what
- * would be derived if anything landed*. `unknown` has no entry because it names no branch — it
- * renders the daemon's own sentence instead.
+ * Only `declared` gets the claim: a branch name reads as equally admissible in all three, so the
+ * caption is the only thing separating "this is where work goes" from "recorded but does not
+ * resolve" and "would be derived". `unknown` has no entry because it names no branch.
  */
+const INTEGRATION_TITLE = "Always admissible, with or without a row";
+
 const CAPTION: Record<"declared" | "stale" | "derived", string> = {
-  declared: "the integration branch, always admissible with or without a row",
+  declared: "integration branch",
   stale:
     "declared as the integration branch, and git cannot find that ref, so nothing lands by default until it is corrected",
   derived:

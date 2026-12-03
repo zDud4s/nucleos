@@ -2,18 +2,22 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+mod central;
 mod council;
 mod devtime;
 mod machine;
 mod models;
 mod pillars;
+mod run_cost;
 mod voice;
 
+pub use self::central::*;
 pub use self::council::*;
 pub use self::devtime::*;
 pub use self::machine::*;
 pub use self::models::*;
 pub use self::pillars::*;
+pub use self::run_cost::*;
 #[cfg(test)]
 use self::voice::DEFAULT_HOTKEYS;
 pub use self::voice::*;
@@ -167,7 +171,7 @@ fn default_true() -> bool {
 pub struct GraphConfig {
     #[serde(default = "default_max_items")]
     max_items: usize,
-    // Off unless a rule asks (owner decision, 2026-10-02): one core suite per intermediate item paid
+    // Off unless a rule asks (owner decision): one core suite per intermediate item paid
     // for states nobody ships. The last item's gate runs regardless, over the merged job branch.
     #[serde(default)]
     pub gate_after_each_item: bool,
@@ -237,7 +241,7 @@ pub struct RepoTrigger {
     pub prompt: String,
 }
 
-/// Spec A D7: the judge's thresholds for this project. Both absent means the measured defaults.
+/// The judge's thresholds for this project. Both absent means the measured defaults.
 #[derive(Debug, Clone, Default, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct JudgeConfig {
@@ -252,8 +256,8 @@ pub const DEFAULT_STEP_TIMEOUT_SECS: u64 = 600;
 /// Names a `builtin:<name>` step may carry. The daemon knows nothing else.
 pub const KNOWN_BUILTIN_STEPS: &[&str] = &["renumber-sequence"];
 
-/// One step the VCS queue runs on the merged tree, after the merge and before the gate (spec
-/// 2026-11-09 passos de integracao §3). Steps run in the order they are declared.
+/// One step the VCS queue runs on the merged tree, after the merge and before the gate.
+/// Steps run in the order they are declared.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct IntegrationStep {
@@ -285,7 +289,7 @@ fn step_enabled() -> bool {
     true
 }
 
-/// Spec B D4: the resolver's thresholds for this project. All absent means 0.85 everywhere.
+/// The resolver's thresholds for this project. All absent means 0.85 everywhere.
 #[derive(Debug, Clone, Default, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct JudgeResolveConfig {
@@ -315,6 +319,31 @@ pub enum VerifyGuardMode {
     Refuse,
 }
 
+/// Where a gate target runs. `Ci` means "not run locally"; CI itself always runs everything.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Deserialize,
+    serde::Serialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GatePlace {
+    Local,
+    Ci,
+}
+
+/// The targets `scripts/gate-diff.sh` can select, in its order. Hardcoded because validation runs
+/// at document load, in any cwd, without a reliable `scripts/gates.sh`; a parity test keeps it in
+/// step with both scripts. `security` and `all` are accepted by `gates.sh` but not selected by
+/// `gate-diff.sh`, so they are deliberately absent.
+pub const GATE_TARGETS: [&str; 6] = ["core", "sidecars", "shell", "tauri", "hooks", "broker"];
+
 // `PartialEq` without `Eq`, transitively: a `ScheduleRule`'s `graph:` block holds a float now.
 #[derive(Debug, Clone, Default, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -326,6 +355,15 @@ pub struct AutopilotRules {
     #[serde(default)]
     #[schemars(extend("x-widget" = "command"))]
     pub gate_command: Option<String>,
+    /// Where each `scripts/gates.sh` target runs: `local` (the postgate runs it) or `ci` (only CI
+    /// does). Keys are drawn from [`GATE_TARGETS`]; at least one must be `local`.
+    ///
+    /// **Absent means the postgate runs `gate_command` whole, exactly as before this key existed.**
+    /// It only affects the postgate: the merge queue, `gate_before_publish`, bisect probes and
+    /// `gate_retry` keep running `gate_command`. Leaving every target `ci` is not expressible here;
+    /// omit the key for that.
+    #[serde(default)]
+    pub gate_targets: Option<BTreeMap<String, GatePlace>>,
     /// How many turns one autonomous run of this project's work may take before it is stopped.
     ///
     /// **Absent means [`crate::execution::runner::DEFAULT_MAX_TURNS`]**, which is what every project
@@ -386,15 +424,15 @@ pub struct AutopilotRules {
     /// `active_integration_steps()` and `merge_gate_required()`.
     #[serde(default)]
     pub integration_steps: Vec<IntegrationStep>,
-    /// Whether the daemon runs the full gate on the target after a merge lands (spec
-    /// 2026-10-05 §6.1). Off by default — a project that says nothing behaves exactly as before
+    /// Whether the daemon runs the full gate on the target after a merge lands.
+    /// Off by default — a project that says nothing behaves exactly as before
     /// this key existed. Read by the post-merge worker (`verify_postgate_worker`) and by
     /// `git_exec::gate_the_merge`, which decides what the gate before publish measures once this is
     /// on. Turning it on is the owner's decision (F3-8).
     #[serde(default)]
     pub gate_after_land: bool,
     /// Whether the daemon reverts a merge the post-merge gate bisected to a confirmed culprit
-    /// (spec 2026-10-05 §6.2, D4). Off by default — a project that says nothing behaves exactly as
+    /// Off by default — a project that says nothing behaves exactly as
     /// before this key existed. The post-merge worker reads it only when `gate_after_land` is on as
     /// well, since without that gate there is no culprit. Turning it on is the owner's decision
     /// (F3-8); nothing in the daemon sets it.
@@ -421,6 +459,9 @@ pub struct AutopilotRules {
     /// daemon sets it.
     #[serde(default)]
     pub postgate_idle_command: Option<String>,
+    /// The branch that only receives promotions of a commit the post-merge gate proved green; absent means off.
+    #[serde(default)]
+    pub release_branch: Option<String>,
     /// Whether a job asks if the owner is at the keyboard before it starts its next node.
     ///
     /// `Option`, and the absent case is the brake ON. That is deliberately not the same as
@@ -435,12 +476,12 @@ pub struct AutopilotRules {
     /// autonomous node may move the worktree under a person who is working in it.
     #[serde(default)]
     pub attention_brake: Option<bool>,
-    /// Spec A D7: `judge: { allow_at, deny_at }`. Read through `judge_thresholds()` only, for the
+    /// `judge: { allow_at, deny_at }`. Read through `judge_thresholds()` only, for the
     /// reason `gate_retries()` gives: a caller reading the raw numbers would honour a loosening
     /// the daemon promises never to honour.
     #[serde(default)]
     pub judge: JudgeConfig,
-    /// Spec B D4: read through `resolve_thresholds()` only, for the reason `judge_thresholds()`
+    /// Read through `resolve_thresholds()` only, for the reason `judge_thresholds()`
     /// gives: a caller reading the raw numbers would honour a loosening the daemon never honours.
     #[serde(default)]
     pub judge_resolve: JudgeResolveConfig,
@@ -458,6 +499,51 @@ pub struct AutopilotRules {
     pub command_kinds: CommandKinds,
 }
 
+/// The preconditions for switching `release_branch` on, each refused with its own message. Pure:
+/// the caller measures the git facts and passes them in. Without `release_branch` it passes.
+pub fn release_activation_preconditions(
+    rules: &AutopilotRules,
+    integration: &str,
+    release_exists: bool,
+    integration_exists: bool,
+    release_is_ancestor: bool,
+) -> Result<(), String> {
+    let Some(release) = rules.release_branch() else {
+        return Ok(());
+    };
+    if !rules.gate_after_land {
+        return Err("release_branch needs gate_after_land to be on".to_string());
+    }
+    if rules
+        .gate_command
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        return Err(
+            "release_branch needs gate_command to be set: without it no gate runs and a promotion would wait forever"
+                .to_string(),
+        );
+    }
+    if release == integration.trim() {
+        return Err(format!(
+            "release_branch must differ from the integration branch (both are `{release}`)"
+        ));
+    }
+    if !release_exists {
+        return Err(format!("release branch `{release}` does not exist"));
+    }
+    if !integration_exists {
+        return Err(format!("integration branch `{integration}` does not exist"));
+    }
+    if !release_is_ancestor {
+        return Err(format!(
+            "release branch `{release}` is not an ancestor of integration branch `{integration}`"
+        ));
+    }
+    Ok(())
+}
+
 /// The `command_kinds:` key. Absent means only the compiled defaults; each entry is a command
 /// prefix matched like a project shell rule.
 #[derive(Debug, Clone, Default, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
@@ -472,6 +558,35 @@ pub struct CommandKinds {
 }
 
 impl AutopilotRules {
+    /// Local targets in `GATE_TARGETS` order; empty when `gate_targets` is `None`.
+    pub fn local_targets(&self) -> Vec<String> {
+        let Some(targets) = &self.gate_targets else {
+            return Vec::new();
+        };
+        GATE_TARGETS
+            .iter()
+            .filter(|name| targets.get(**name) == Some(&GatePlace::Local))
+            .map(|name| (*name).to_string())
+            .collect()
+    }
+
+    /// `bash scripts/gate-diff.sh --only a,b scripts/gates.sh` when `gate_targets` is set, else
+    /// `None`. `--only` takes a comma-separated list.
+    pub fn composed_gate_command(&self) -> Option<String> {
+        self.gate_targets.as_ref()?;
+        Some(format!(
+            "bash scripts/gate-diff.sh --only {} scripts/gates.sh",
+            self.local_targets().join(",")
+        ))
+    }
+
+    /// The command the post-land gate runs: the composed one when `gate_targets` is set, else
+    /// `gate_command`. Other callers keep reading `gate_command`.
+    pub fn postgate_command(&self) -> Option<String> {
+        self.composed_gate_command()
+            .or_else(|| self.gate_command.clone())
+    }
+
     /// Whether the final gate of a job or a run is scoped: the switch AND `gate_after_land`.
     /// A reader rather than a field read, because a caller that took `scoped_final_gate` straight
     /// off the struct would skip the full gate with no post-merge gate behind it.
@@ -490,7 +605,17 @@ impl AutopilotRules {
     /// A reader and not a field read: with one active step the merge is gated whatever
     /// `gate_before_publish` says, because a step's output must never be published unmeasured.
     pub fn merge_gate_required(&self) -> bool {
-        self.gate_before_publish || self.integration_steps.iter().any(|s| s.enabled)
+        let forced_by_steps =
+            self.release_branch().is_none() && self.integration_steps.iter().any(|s| s.enabled);
+        self.gate_before_publish || forced_by_steps
+    }
+
+    /// The release branch when one is configured and not blank.
+    pub fn release_branch(&self) -> Option<&str> {
+        self.release_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
     }
 
     /// Whether the attention brake applies, resolving the unconfigured case to ON.
@@ -503,7 +628,7 @@ impl AutopilotRules {
         self.attention_brake.unwrap_or(true)
     }
 
-    /// The thresholds the judge decides with, after D7's tightening, with a `warn` for every value
+    /// The thresholds the judge decides with, after tightening, with a `warn` for every value
     /// pulled back. Warned on every read and not once: it is read per consultation, and a loosened
     /// safety threshold is the one line in this file that should keep being loud.
     pub fn judge_thresholds(&self) -> crate::judge::Thresholds {
@@ -591,6 +716,36 @@ pub(crate) fn validate_rules(rules: &AutopilotRules) -> std::io::Result<()> {
             "verify_disk_cap_gb must be at least 1; a zero cap would evict all warm state on \
              every unit — leave the key out to use the machine default",
         ));
+    }
+    if let Some(targets) = &rules.gate_targets {
+        let invalid = |reason: String| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("gate_targets: {reason}"),
+            )
+        };
+        for name in targets.keys() {
+            if name == "security" || name == "all" {
+                return Err(invalid(format!(
+                    "`{name}` cannot be placed: gate-diff.sh does not select it, so marking it \
+                     local would silently do nothing; valid targets are {}",
+                    GATE_TARGETS.join(", ")
+                )));
+            }
+            if !GATE_TARGETS.contains(&name.as_str()) {
+                return Err(invalid(format!(
+                    "unknown target `{name}`; valid targets are {}",
+                    GATE_TARGETS.join(", ")
+                )));
+            }
+        }
+        if !targets.values().any(|place| *place == GatePlace::Local) {
+            return Err(invalid(
+                "at least one target must be `local`, or the postgate would have nothing to run; \
+                 to leave everything to CI, omit gate_targets"
+                    .to_string(),
+            ));
+        }
     }
     validate_integration_steps(&rules.integration_steps)?;
     for rule in &rules.schedules {
@@ -750,6 +905,47 @@ fn repo_relative_fault(path: &str) -> Option<&'static str> {
         return Some("must not climb out of the repo with `..`");
     }
     None
+}
+
+/// Setting key: how many per-chat sandbox repos may exist at once.
+pub const SANDBOX_POOL_SIZE_KEY: &str = "sandbox.pool_size";
+/// Setting key: days a chat repo may sit unused before it is closed.
+pub const SANDBOX_CHAT_IDLE_DAYS_KEY: &str = "sandbox.chat_idle_days";
+const DEFAULT_SANDBOX_POOL_SIZE: usize = 16;
+const DEFAULT_SANDBOX_CHAT_IDLE_DAYS: u64 = 1;
+
+/// The sandbox's pool limits, read from the settings rows named above. A value that is missing,
+/// not a number or zero keeps the default: a typo must not make every chat repo expire at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxLimits {
+    pub pool_size: usize,
+    pub chat_idle_days: u64,
+}
+
+impl Default for SandboxLimits {
+    fn default() -> Self {
+        Self {
+            pool_size: DEFAULT_SANDBOX_POOL_SIZE,
+            chat_idle_days: DEFAULT_SANDBOX_CHAT_IDLE_DAYS,
+        }
+    }
+}
+
+impl SandboxLimits {
+    /// Builds the limits from the raw values of the two settings.
+    pub fn from_values(pool_size: Option<&str>, chat_idle_days: Option<&str>) -> Self {
+        let default = Self::default();
+        let number = |raw: Option<&str>| raw.and_then(|v| v.trim().parse::<u64>().ok());
+        Self {
+            pool_size: number(pool_size)
+                .filter(|n| *n > 0)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(default.pool_size),
+            chat_idle_days: number(chat_idle_days)
+                .filter(|n| *n > 0)
+                .unwrap_or(default.chat_idle_days),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -923,7 +1119,7 @@ mod tests {
     /// `brain: "local"` entry -- the whole point of this packet: a machine with a dozen models
     /// pulled offers more than the one name in the config file.
     #[test]
-    fn o_catalogo_lista_os_modelos_instalados_nesta_maquina() {
+    fn the_catalogue_lists_the_models_installed_on_this_machine() {
         let config = ModelsConfig {
             local_assistant_model: Some("qwen3.5:4b".to_string()),
             ..ModelsConfig::default()
@@ -952,7 +1148,7 @@ mod tests {
     /// rather than a hand-written expectation, so "no behaviour change without a reachable Ollama"
     /// is a fact this test enforces rather than a claim in a comment.
     #[test]
-    fn um_api_tags_mudo_degrada_para_o_configurado_e_nunca_para_um_menu_vazio() {
+    fn a_silent_api_tags_degrades_to_the_configured_model_and_never_to_an_empty_menu() {
         let config = ModelsConfig {
             local_assistant_model: Some("qwen3.5:4b".to_string()),
             ..ModelsConfig::default()
@@ -966,7 +1162,7 @@ mod tests {
     /// A model can be configured and not yet pulled. The daemon must not hide the one entry it was
     /// explicitly told about just because Ollama's own list disagrees with the config file.
     #[test]
-    fn o_modelo_configurado_aparece_mesmo_que_o_api_tags_nao_o_liste() {
+    fn the_configured_model_appears_even_if_api_tags_does_not_list_it() {
         let config = ModelsConfig {
             local_assistant_model: Some("qwen3.5:4b".to_string()),
             ..ModelsConfig::default()
@@ -986,7 +1182,7 @@ mod tests {
     /// The configured model and an installed model can name the same id. That must produce ONE
     /// entry, not two rows a person cannot tell apart in the picker.
     #[test]
-    fn um_modelo_instalado_que_ja_e_o_configurado_nao_aparece_duas_vezes() {
+    fn an_installed_model_that_is_already_the_configured_one_does_not_appear_twice() {
         let config = ModelsConfig {
             local_assistant_model: Some("qwen3.5:4b".to_string()),
             ..ModelsConfig::default()
@@ -1011,7 +1207,7 @@ mod tests {
     /// ship-dark true, and exactly what `assistants::resolve_model` needs to stay correct, since it
     /// refuses `RouteNotConfigured` whatever a pin says when the route itself has no model.
     #[test]
-    fn sem_modelo_local_configurado_os_instalados_nao_entram_no_menu() {
+    fn with_no_local_model_configured_the_installed_ones_do_not_enter_the_menu() {
         let config = ModelsConfig::default();
         let installed = vec!["qwen3.5:4b".to_string(), "llama3.2:3b".to_string()];
 
@@ -1032,7 +1228,7 @@ mod tests {
     /// guarantee has to survive the SAME models arriving in a DIFFERENT order, not just the same
     /// slice handed back twice.
     #[test]
-    fn a_ordem_dos_modelos_no_menu_nao_muda_entre_duas_leituras_iguais() {
+    fn the_order_of_the_models_in_the_menu_does_not_change_between_two_identical_reads() {
         let config = ModelsConfig {
             local_assistant_model: Some("qwen3.5:4b".to_string()),
             ..ModelsConfig::default()
@@ -1535,6 +1731,114 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
     }
 
     #[test]
+    fn gate_targets_absent_parses_as_none() {
+        let rules = rules_from("gate_command: bash scripts/gates.sh\n").unwrap();
+        assert_eq!(rules.gate_targets, None);
+        assert!(rules.local_targets().is_empty());
+        assert_eq!(rules.composed_gate_command(), None);
+    }
+
+    #[test]
+    fn gate_targets_parse_and_order() {
+        let rules = rules_from("gate_targets: {shell: ci, hooks: local, core: local}\n").unwrap();
+        assert_eq!(rules.local_targets(), vec!["core", "hooks"]);
+        assert_eq!(
+            rules.composed_gate_command().as_deref(),
+            Some("bash scripts/gate-diff.sh --only core,hooks scripts/gates.sh")
+        );
+    }
+
+    #[test]
+    fn postgate_command_prefers_the_composed_one() {
+        let rules =
+            rules_from("gate_command: \"git --version\"\ngate_targets: {core: local}\n").unwrap();
+        assert_eq!(
+            rules.postgate_command().as_deref(),
+            Some("bash scripts/gate-diff.sh --only core scripts/gates.sh")
+        );
+    }
+
+    #[test]
+    fn postgate_command_falls_back_to_gate_command() {
+        let rules = rules_from("gate_command: \"git --version\"\n").unwrap();
+        assert_eq!(rules.postgate_command().as_deref(), Some("git --version"));
+    }
+
+    #[test]
+    fn gate_targets_unknown_name_is_refused() {
+        let error = rules_from("gate_targets: {cargo: local}\n").unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("cargo"), "{message}");
+        assert!(message.contains("core, sidecars, shell"), "{message}");
+    }
+
+    #[test]
+    fn gate_targets_refuses_security_and_all() {
+        for name in ["security", "all"] {
+            let error = rules_from(&format!("gate_targets: {{{name}: local}}\n")).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(name), "{message}");
+            assert!(message.contains("gate-diff.sh"), "{message}");
+        }
+    }
+
+    #[test]
+    fn gate_targets_needs_a_local_target() {
+        assert!(rules_from("gate_targets: {core: ci}\n").is_err());
+        assert!(rules_from("gate_targets: {}\n").is_err());
+    }
+
+    #[test]
+    fn gate_targets_bad_place_is_refused() {
+        assert!(rules_from("gate_targets: {core: remote}\n").is_err());
+    }
+
+    #[test]
+    fn gate_target_list_matches_the_scripts() {
+        let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts");
+        let gates = std::fs::read_to_string(scripts.join("gates.sh")).unwrap();
+        let diff = std::fs::read_to_string(scripts.join("gate-diff.sh")).unwrap();
+
+        // gates.sh: the `core|sidecars|...|all) ;;` arm that follows `case "$target" in`.
+        let gate_lines: Vec<&str> = gates.lines().map(str::trim).collect();
+        let case_at = gate_lines
+            .iter()
+            .position(|line| *line == "case \"$target\" in")
+            .expect("gates.sh has the target case");
+        let arm = gate_lines[case_at + 1]
+            .strip_suffix(") ;;")
+            .expect("the first arm lists the valid targets");
+        let accepted: Vec<&str> = arm.split('|').collect();
+
+        // gate-diff.sh: the `for t in ...; do` loop that builds `targets`.
+        let diff_lines: Vec<&str> = diff.lines().map(str::trim).collect();
+        let loop_at = diff_lines
+            .iter()
+            .position(|line| line.starts_with("for t in ") && line.ends_with("; do"))
+            .and_then(|_| {
+                diff_lines.iter().enumerate().position(|(i, line)| {
+                    line.starts_with("for t in ")
+                        && line.ends_with("; do")
+                        && diff_lines
+                            .get(i + 1)
+                            .is_some_and(|next| next.contains("targets=\"$targets $t\""))
+                })
+            })
+            .expect("gate-diff.sh has the targets loop");
+        let selected: Vec<&str> = diff_lines[loop_at]
+            .strip_prefix("for t in ")
+            .and_then(|rest| rest.strip_suffix("; do"))
+            .unwrap()
+            .split_whitespace()
+            .collect();
+
+        for name in GATE_TARGETS {
+            assert!(accepted.contains(&name), "gates.sh does not accept {name}");
+        }
+        assert_eq!(selected, GATE_TARGETS.to_vec());
+    }
+
+    #[test]
     fn a_named_turn_ceiling_is_read_from_the_file() {
         let rules = rules_from(
             "max_turns: 500
@@ -1702,9 +2006,8 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
 
     /// The overnight case is the one this field exists for. A job fired at 03:00 with nobody
     /// watching is precisely the job that can eat the whole house allowance before morning, and
-    /// until now it was the only kind that could not be given a ceiling of its own: `POST /jobs`
-    /// has taken `budget_usd` since the column did, and the scheduler hard-coded `None` because
-    /// there was nowhere in a rule to write one.
+    /// it needs a ceiling of its own: `POST /jobs` takes `budget_usd`, and a rule is the only way a
+    /// scheduled job can carry one.
     ///
     /// A PUBLIC field, unlike `max_items` and `gate_retries`. Those two are private behind an
     /// accessor because the accessor applies a CEILING; a budget has no ceiling to apply, because
@@ -1862,7 +2165,7 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
     }
 
     #[test]
-    fn sem_pasta_de_enviados_o_pilar_arranca() {
+    fn without_a_sent_folder_the_pillar_starts() {
         let config = email_config_from("enabled: true\nhost: imap.example.com\n");
 
         assert!(
@@ -1887,7 +2190,7 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
         );
     }
 
-    /// A window starting after 21:00 UTC would cross midnight and emit two digests (§6.3).
+    /// A window starting after 21:00 UTC would cross midnight and emit two digests.
     #[test]
     fn a_digest_hour_that_would_cross_midnight_is_corrected() {
         assert_eq!(
@@ -1901,7 +2204,7 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
         assert_eq!(email_config_from("digest_hour_utc: 0\n").digest_hour_utc, 0);
     }
 
-    /// Above 30 days the row itself is gone, so a larger value would keep nothing extra (§7.2).
+    /// Above 30 days the row itself is gone, so a larger value would keep nothing extra.
     #[test]
     fn retention_is_capped_at_the_row_pruning_horizon() {
         assert_eq!(
@@ -2153,7 +2456,7 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
     /// guessed. The difference is money: rounding `rounds: 4` down to 3 still buys a third round
     /// nobody asked for, and rounding it up is not a shape this file knows how to run at all.
     ///
-    /// Three is the ceiling since the owner chose 1-3 rounds with an early stop (spec 2026-10-02),
+    /// Three is the ceiling since the owner chose 1-3 rounds with an early stop,
     /// so `rounds: 3` moves from the refused list to the accepted one and `rounds: 4` takes its
     /// place as the first value past the edge.
     ///
@@ -2600,7 +2903,7 @@ resolve_effort: \"  \"
         assert!(load_models_config(&path).is_err());
     }
 
-    /// Spec A D7: a project's judge thresholds are read, pulled to the measured limits, and a
+    /// A project's judge thresholds are read, pulled to the measured limits, and a
     /// misspelt key is a startup error like every other key in this file.
     #[test]
     fn a_projects_judge_thresholds_only_tighten() {
@@ -2628,7 +2931,7 @@ resolve_effort: \"  \"
         assert!(parse_schedule_rules("judge:\n  allow: 0.9\n").is_err());
     }
 
-    /// Spec B D4: a project's resolver thresholds are read, pulled toward caution, and a misspelt
+    /// A project's resolver thresholds are read, pulled toward caution, and a misspelt
     /// key is a startup error like every other key in this file.
     #[test]
     fn a_projects_resolver_thresholds_only_move_toward_caution() {
@@ -2985,6 +3288,99 @@ resolve_effort: \"  \"
     }
 
     #[test]
+    fn release_branch_is_absent_by_default_and_parses_when_set() {
+        assert!(AutopilotRules::default().release_branch.is_none());
+        assert_eq!(AutopilotRules::default().release_branch(), None);
+        let rules = parse_schedule_rules("release_branch: master\n").unwrap();
+        assert_eq!(rules.release_branch(), Some("master"));
+    }
+
+    #[test]
+    fn release_branch_moves_the_step_forced_gate_to_the_promotion() {
+        let steps = "gate_command: x\n\
+             integration_steps:\n\
+             \x20 - id: on\n\
+             \x20   kind: builtin:renumber-sequence\n";
+        let without = parse_schedule_rules(steps).unwrap();
+        assert!(without.merge_gate_required());
+        let with = parse_schedule_rules(&format!("{steps}release_branch: master\n")).unwrap();
+        assert!(!with.merge_gate_required());
+        // An explicit gate_before_publish is still honoured.
+        let explicit = AutopilotRules {
+            gate_before_publish: true,
+            ..with
+        };
+        assert!(explicit.merge_gate_required());
+    }
+
+    fn release_rules() -> AutopilotRules {
+        AutopilotRules {
+            gate_after_land: true,
+            gate_command: Some("gate".into()),
+            release_branch: Some("master".into()),
+            ..AutopilotRules::default()
+        }
+    }
+
+    #[test]
+    fn release_activation_passes_when_every_precondition_holds_or_unset() {
+        assert_eq!(
+            release_activation_preconditions(&release_rules(), "integration", true, true, true),
+            Ok(())
+        );
+        // No release_branch: nothing to activate, whatever the facts say.
+        assert_eq!(
+            release_activation_preconditions(
+                &AutopilotRules::default(),
+                "master",
+                false,
+                false,
+                false
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn each_release_activation_precondition_refuses_with_its_own_message() {
+        let ok = release_rules();
+        let msg = |r: &AutopilotRules, i: &str, re: bool, ie: bool, an: bool| {
+            release_activation_preconditions(r, i, re, ie, an).unwrap_err()
+        };
+        let no_gate_after = AutopilotRules {
+            gate_after_land: false,
+            ..release_rules()
+        };
+        let no_command = AutopilotRules {
+            gate_command: None,
+            ..release_rules()
+        };
+        let messages = [
+            msg(&no_gate_after, "integration", true, true, true),
+            msg(&no_command, "integration", true, true, true),
+            msg(&ok, "master", true, true, true),
+            msg(&ok, "integration", false, true, true),
+            msg(&ok, "integration", true, false, true),
+            msg(&ok, "integration", true, true, false),
+        ];
+        assert!(messages[0].contains("gate_after_land"), "{}", messages[0]);
+        assert!(messages[1].contains("gate_command"), "{}", messages[1]);
+        assert!(messages[2].contains("differ"), "{}", messages[2]);
+        assert!(messages[3].contains("release branch"), "{}", messages[3]);
+        assert!(
+            messages[4].contains("integration branch"),
+            "{}",
+            messages[4]
+        );
+        assert!(messages[5].contains("ancestor"), "{}", messages[5]);
+        for (i, a) in messages.iter().enumerate() {
+            for b in &messages[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
     fn a_disabled_step_is_not_active_and_does_not_force_the_gate() {
         let rules = parse_schedule_rules(
             "integration_steps:\n  - id: s1\n    kind: program\n    program: fmt\n    enabled: false\n",
@@ -3141,7 +3537,7 @@ resolve_effort: \"  \"
     /// `Some(true)` for a model that declared tools, `Some(false)` for one that explicitly did
     /// not — never guessed for either, and never the same answer for two different models.
     #[test]
-    fn o_catalogo_marca_quem_nao_declara_ferramentas() {
+    fn the_catalogue_flags_whoever_does_not_declare_tools() {
         let choices = vec![
             unmarked_choice("qwen3.5:4b"),
             unmarked_choice("llama3.2:3b"),
@@ -3191,7 +3587,7 @@ resolve_effort: \"  \"
     /// broken. `AssistantChoice::tools`'s own doc is the reason: "declares no tools" and "we have
     /// not asked" are different facts, and only one of them is worth warning anybody about.
     #[test]
-    fn um_modelo_de_capacidades_desconhecidas_nao_e_marcado_de_lado_nenhum() {
+    fn a_model_of_unknown_capabilities_is_flagged_on_neither_side() {
         let choices = vec![unmarked_choice("novo-modelo")];
         let declared = std::collections::HashMap::new();
 
@@ -3475,7 +3871,7 @@ cycle_seconds: 30
         );
         let defaults = VerifyConfig::default();
         assert_eq!(defaults.capacity, 4);
-        assert_eq!(defaults.aging_seconds, 300);
+        assert_eq!(defaults.aging_seconds, 1800);
         assert_eq!(defaults.unit_timeout_seconds, 1800);
         assert_eq!(defaults.disk_cap_gb, 60);
         assert!(defaults.broker_prefix.is_empty());
@@ -3805,11 +4201,11 @@ cycle_seconds: 30
         }
     }
 
-    /// Embeddings are always local (spec 5.4, D6): the key names an Ollama model, and a file that
+    /// Embeddings are always local: the key names an Ollama model, and a file that
     /// predates it must keep working, so absence is the small default rather than an error.
     #[test]
     fn embedding_model_defaults_to_a_small_ollama_model_and_can_be_overridden() {
-        assert_eq!(DEFAULT_EMBEDDING_MODEL, "nomic-embed-text");
+        assert_eq!(DEFAULT_EMBEDDING_MODEL, "qwen3-embedding:0.6b");
         assert_eq!(
             ModelsConfig::default().embedding_model,
             DEFAULT_EMBEDDING_MODEL
@@ -3851,7 +4247,7 @@ gpt-5.5: { input: 1.25, output: 10.0, cache_read: 0.125, cache_write: null, sour
 
     #[test]
     fn model_prices_drop_only_a_bad_entry() {
-        // Owner, 2026-10-18 (open decision 3): one bad price must not take model routing down with it.
+        // Owner decision: one bad price must not take model routing down with it.
         for bad in ["-1.0", ".nan", ".inf"] {
             let text = format!(
                 "claude_model: opus\ncodex_model: gpt\nmodel_prices:\n  m: {{ input: {bad}, output: 1.0 }}\n  \
