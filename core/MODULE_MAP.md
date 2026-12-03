@@ -71,6 +71,7 @@ the contract, not a snapshot.
 | `area/exam.rs` | The exam task bank: key validation and the exam constants. Parent of `exam/`. |
 | `area/exam/coding.rs` | Hidden coding tests of the area exam, run in a throw-away directory through the sandbox door. An infrastructure failure is `Scored::Infra`, never a score. |
 | `area/exam/design.rs` | The exam's design draws: the task reuse cap, the seeded fair pair order and the seeded uniform task draw. |
+| `area/exam/filter.rs` | The cheap decision filter: each task's question asked without and with the principle, replies classified without a judge, and the set moved to calibration or filtered out. |
 | `area/exam/real_use.rs` | Real use of an area's trial rows: the expiry the consolidate sweep applies to them (never examined, never proved in time) and the demotion when the target failure recurs. |
 | `area/exam/restore.rs` | Causal restoration of exam tasks retired on invalid results alone: runs the data-only migration 0361 text, records the original retirement before clearing it, never deletes. |
 | `area/exam/round.rs` | One exam round: the same sample of tasks answered by the area's subject agent with and without the principle on trial, scored mechanically and written one result row at a time. |
@@ -78,7 +79,6 @@ the contract, not a snapshot.
 | `area/exam/sprt.rs` | Wald's sequential probability ratio test over the exam's pair outcomes: constants, boundaries and the pure decision. |
 | `area/exam/stats.rs` | Exact binomial and Fisher tests, and the A/A verdict and infrastructure-asymmetry predicates built on them. |
 | `area/exam/taskgen.rs` | Probe tasks written per principle: the generator prompt, candidate validation and the task set stored under the principle text's hash; changed text invalidates it. |
-| `area/exam/filter.rs` | The cheap decision filter: each task's question asked without and with the principle, replies classified without a judge, and the set moved to calibration or filtered out. |
 | `area/exam/tests.rs` | Parent of the exam's tests: the fixtures more than one of them needs (scripted runner and executor, seeded agents, trial rows). |
 | `area/exam/tests/design.rs` | The reuse cap, the seeded pair order and the seeded task draw. |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |

@@ -328,7 +328,7 @@ pub async fn ensure_task_set(
 
     let audit = output.audit.unwrap_or_default();
     let now = chrono::Utc::now().to_rfc3339();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     // A text that returns to an earlier wording reuses that wording's superseded row.
     let written = sqlx::query(
         "INSERT INTO area_exam_task_sets
