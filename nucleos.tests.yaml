@@ -71,6 +71,7 @@ tests:
         - scripts/test-gate-seed.py
         - scripts/build-slot.sh
         - scripts/test-build-slot.py
+        - scripts/tests/test_gates_sandbox_group.py
         - scripts/run-daemon.ps1
         - scripts/test-run-daemon.py
         - scripts/refresh-models.py
