@@ -10,5 +10,6 @@ pub mod install;
 pub mod job;
 pub mod launch;
 pub mod registry;
+pub mod scan;
 pub mod wfp;
 pub mod winsta;
