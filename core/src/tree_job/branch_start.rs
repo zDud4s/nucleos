@@ -128,13 +128,14 @@ fn node_refusal(error: NodeError) -> Refusal {
     refuse(error.status_code(), error.to_string())
 }
 
-/// Whether admission reasons are all transient: a slot or the disk frees up by itself, the cap on
-/// live branches lifts only when a branch ends (and is named `max_live_branches`).
+/// Whether admission reasons are all transient: a slot, the disk or the project-wide cap
+/// (`max_live_branches_global`) frees up by itself. The tree's own cap (`max_live_branches`) counts
+/// its orchestrators too, so waiting on it could deadlock a nested tree.
 fn reasons_are_waitable(reasons: &[String]) -> bool {
     !reasons.is_empty()
         && !reasons
             .iter()
-            .any(|reason| reason.starts_with("max_live_branches"))
+            .any(|reason| reason.starts_with("max_live_branches:"))
 }
 
 /// A 409 from the open route that is an admission refusal (it carries `reasons`) and transient.
@@ -1169,6 +1170,10 @@ mod tests {
         assert!(open_refusal_is_waitable(StatusCode::CONFLICT, &slot));
         let capped = json!({"reasons": ["max_live_branches: 4 branches are live, the limit is 4"]});
         assert!(!open_refusal_is_waitable(StatusCode::CONFLICT, &capped));
+        let project = json!({"reasons": [
+            "max_live_branches_global: 4 leaves are live in the project, the limit is 4"
+        ]});
+        assert!(open_refusal_is_waitable(StatusCode::CONFLICT, &project));
         // Not an admission refusal (no reasons), or not a conflict: never queued.
         assert!(!open_refusal_is_waitable(
             StatusCode::CONFLICT,

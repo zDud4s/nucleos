@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,9 @@ use crate::verify::runs::{self as verify_runs, Claimed, Request, State, Submitte
 use crate::verify::{live, resolve};
 use crate::verify_sched::{self, Candidate};
 use crate::warm;
+
+mod warm_sweep;
+use warm_sweep::{Sweeping, sweep_once};
 
 /// A project's warm-state ceiling when its stored rules set none.
 pub const DEFAULT_PROJECT_DISK_CAP_GB: u64 = 30;
@@ -1151,84 +1154,6 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     drop(reservation);
 }
 
-/// The caps the sweep enforces: the machine's, and each project's from its stored rules (the
-/// settings snapshot). The projects are enumerated under `warm_home`; `_machine_root` is kept in the
-/// signature but no longer read, since the caps are not files any more.
-fn sweep_caps(warm_home: &Path, _machine_root: &Path, config: &VerifyConfig) -> warm::Caps {
-    let mut project_bytes = HashMap::new();
-    if let Ok(entries) = std::fs::read_dir(warm_home.join("warm")) {
-        for entry in entries.flatten() {
-            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let Some(project) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let cap = crate::project::rules::autopilot(&project)
-                .ok()
-                .and_then(|rules| rules.verify_disk_cap_gb)
-                .unwrap_or(DEFAULT_PROJECT_DISK_CAP_GB);
-            project_bytes.insert(project, cap.saturating_mul(GIB));
-        }
-    }
-    warm::Caps {
-        machine_bytes: config.disk_cap_gb.saturating_mul(GIB),
-        project_bytes,
-        default_project_bytes: DEFAULT_PROJECT_DISK_CAP_GB.saturating_mul(GIB),
-    }
-}
-
-/// Marks a sweep as running; clears the mark when dropped, a panic included.
-struct Sweeping(Arc<Executor>);
-
-impl Sweeping {
-    /// `None` while another sweep is still running.
-    fn start(executor: &Arc<Executor>) -> Option<Self> {
-        executor
-            .sweeping
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| Self(Arc::clone(executor)))
-    }
-}
-
-impl Drop for Sweeping {
-    fn drop(&mut self) {
-        self.0.sweeping.store(false, Ordering::Release);
-    }
-}
-
-/// One warm-state sweep, off the async threads. `_running` is released when it ends.
-async fn sweep_once(executor: Arc<Executor>, _running: Sweeping) {
-    let (Some(home), Some(machine_root)) =
-        (executor.warm_home.clone(), executor.machine_root.clone())
-    else {
-        return;
-    };
-    let config = executor.config.clone();
-    let guard = Arc::clone(&executor);
-    let result = tokio::task::spawn_blocking(move || {
-        let caps = sweep_caps(&home, &machine_root, &config);
-        warm::sweep(
-            &home,
-            &caps,
-            &|dir| guard.try_reserve_removal(dir),
-            &|dir| guard.release_removal(dir),
-        )
-    })
-    .await;
-    match result {
-        Ok(removed) if !removed.is_empty() => {
-            tracing::info!(
-                count = removed.len(),
-                "verify executor: warm sweep removed dirs"
-            );
-        }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "verify executor: warm sweep panicked"),
-    }
-}
-
 impl Executor {
     /// One orphan-reaper pass, logging its outcome.
     async fn reap_and_log(&self) {
@@ -1281,6 +1206,7 @@ pub async fn run_executor(executor: Arc<Executor>) {
 
 #[cfg(test)]
 mod tests {
+    use super::warm_sweep::sweep_caps;
     use super::*;
     use crate::execution::admission::{AdmissionBook, Poll};
 
