@@ -83,7 +83,8 @@ async fn pair_outcomes_ignore_half_pairs_invalid_rows_old_versions_and_old_princ
         .await
         .unwrap();
     sqlx::query(
-        "UPDATE area_exam_results SET invalidated_at = 't' WHERE pair_seq = 3 AND condition = 'with'",
+        "UPDATE area_exam_results SET invalidated_at = 't', invalidated_reason = 'r'
+         WHERE pair_seq = 3 AND condition = 'with'",
     )
     .execute(&pool)
     .await
