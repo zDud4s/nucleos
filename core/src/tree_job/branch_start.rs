@@ -129,8 +129,9 @@ fn node_refusal(error: NodeError) -> Refusal {
 }
 
 /// Whether admission reasons are all transient: a slot, the disk or a project-wide cap
-/// (`max_live_leaves`, `max_live_branches_global`) frees up by itself. The tree's own cap on live
-/// branches is not a wait; the colon tells `max_live_branches:` from the global one.
+/// (`max_live_leaves`, `max_live_branches_global`) frees up by itself. The tree's own cap
+/// (`max_live_branches`) is not a wait: it counts its orchestrators too, so waiting on it could
+/// deadlock a nested tree. The colon tells `max_live_branches:` from the global one.
 fn reasons_are_waitable(reasons: &[String]) -> bool {
     !reasons.is_empty()
         && !reasons
