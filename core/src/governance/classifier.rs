@@ -12,6 +12,7 @@ pub struct Decision {
     pub reason: String,
 }
 
+mod approvable;
 mod approval;
 mod area;
 mod culprit;
@@ -26,6 +27,7 @@ mod shell_shape;
 mod verify_client;
 mod write_guards;
 
+pub use self::approvable::{approvable_relative_path, approvable_target, same_approved_path};
 use self::approval::*;
 pub use self::area::{Area, conversation_area, within};
 pub use self::culprit::Culprit;

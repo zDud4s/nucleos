@@ -17,7 +17,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::{ApiTokenLevel, Scope};
+use crate::governance::classifier;
 use crate::state::AppState;
+use crate::task_claims::approved_paths;
 use crate::task_claims::list_compact::{CompactQuery, list_compact};
 use crate::task_claims::{
     ClaimOutcome, Closer, Holder, HolderKind, NewTask, Reporter, Status, TaskKind, TaskRow,
@@ -806,6 +808,10 @@ pub(super) fn routes() -> Router<AppState> {
             post(post_project_release),
         )
         .route("/projects/{id}/tasks/{task}/done", post(post_project_done))
+        .route(
+            "/projects/{id}/tasks/{task}/approve-paths",
+            post(post_project_approve_paths),
+        )
 }
 
 /// `locate` then `holder_for`: the two lookups every claim route starts with.
@@ -1041,6 +1047,59 @@ async fn post_project_done(
     )
     .await
     .map(Json)
+}
+
+#[derive(Deserialize)]
+struct ApprovePathsBody {
+    paths: Vec<String>,
+}
+
+/// The owner approves the exact skill/agent files a ticket may write (#483). Replaces the list; an
+/// empty one revokes. Run keys are refused by `auth` and again here.
+async fn post_project_approve_paths(
+    State(state): State<AppState>,
+    Extension(scope): Extension<Scope>,
+    axum::extract::Path((id, task)): axum::extract::Path<(String, i64)>,
+    Json(body): Json<ApprovePathsBody>,
+) -> Reply {
+    if !matches!(
+        scope,
+        Scope::Control | Scope::ApiToken(ApiTokenLevel::Admin)
+    ) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "only the owner approves a ticket's paths".to_owned(),
+        ));
+    }
+    let mut paths = Vec::with_capacity(body.paths.len());
+    for path in &body.paths {
+        let approved = classifier::approvable_relative_path(path).ok_or_else(|| {
+            bad_request(&format!(
+                "{path}: only worktree-relative files under .claude/skills/ or .claude/agents/ \
+                 can be approved"
+            ))
+        })?;
+        paths.push(approved);
+    }
+    if !approved_paths::replace(&state.pool, &id, task, &paths, chrono::Utc::now())
+        .await
+        .map_err(internal)?
+    {
+        return Err(no_such_ticket(task));
+    }
+    let _ = crate::feed::append(
+        &state.pool,
+        Some(&id),
+        "action_authorized",
+        &format!(
+            "the owner approved {} path(s) for ticket #{task}",
+            paths.len()
+        ),
+        None,
+        None,
+    )
+    .await;
+    Ok(Json(json!({ "id": task, "paths": paths })))
 }
 
 #[cfg(test)]
