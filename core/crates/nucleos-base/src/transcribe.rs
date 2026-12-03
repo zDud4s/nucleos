@@ -150,11 +150,21 @@ pub fn extension_for(requested: Option<&str>) -> Option<&'static str> {
 /// the pinned GNU/MinGW host is a toolchain saga, and it would fuse it into the núcleo.
 pub struct CommandTranscriber {
     command: String,
+    prompt: String,
 }
 
 impl CommandTranscriber {
     pub fn new(command: String) -> Self {
-        Self { command }
+        Self {
+            command,
+            prompt: String::new(),
+        }
+    }
+
+    /// The initial prompt that biases decoding (whisper.cpp's `--prompt`). Empty sends nothing.
+    pub fn with_prompt(mut self, prompt: String) -> Self {
+        self.prompt = prompt;
+        self
     }
 }
 
@@ -184,8 +194,11 @@ impl Transcriber for CommandTranscriber {
         created?;
 
         let mut command = Command::new(program);
+        command.args(args);
+        if !self.prompt.is_empty() {
+            command.arg("--prompt").arg(&self.prompt);
+        }
         command
-            .args(args)
             .arg(&audio_file.path)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -266,9 +279,16 @@ pub struct HttpTranscriber {
     base_url: String,
     /// Built once and held: with one request per revision, this is most of what is left to save.
     client: reqwest::Client,
+    prompt: String,
 }
 
 impl HttpTranscriber {
+    /// The initial prompt that biases decoding, sent as the `prompt` field. Empty sends nothing.
+    pub fn with_prompt(mut self, prompt: String) -> Self {
+        self.prompt = prompt;
+        self
+    }
+
     pub fn new(base_url: String) -> Self {
         Self {
             // Trimmed rather than trusted, for the reason `HttpSpeaker` trims: `{base}//inference`
@@ -276,6 +296,7 @@ impl HttpTranscriber {
             // others, and a config file is exactly where a trailing slash gets typed.
             base_url: base_url.trim().trim_end_matches('/').to_string(),
             client: reqwest::Client::new(),
+            prompt: String::new(),
         }
     }
 }
@@ -294,9 +315,12 @@ impl Transcriber for HttpTranscriber {
             .file_name(format!("capture.{extension}"))
             .mime_str("application/octet-stream")
             .map_err(std::io::Error::other)?;
-        let form = reqwest::multipart::Form::new()
+        let mut form = reqwest::multipart::Form::new()
             .part("file", part)
             .text("response_format", "text");
+        if !self.prompt.is_empty() {
+            form = form.text("prompt", self.prompt.clone());
+        }
 
         let response = self
             .client
