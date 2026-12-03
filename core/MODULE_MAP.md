@@ -69,9 +69,11 @@ the contract, not a snapshot.
 | `area/block.rs` | The area principles block of a specialist's prompt: the area's permanent principles ordered by exam gain, a few trial ones, and a titles-only index of the rest. |
 | `area/classify.rs` | Puts user-made agents into an area by a keyword match on their speciality. No LLM, no network: what the table does not recognise stays unset. |
 | `area/exam.rs` | The exam task bank: key validation and the exam constants. Parent of `exam/`. |
+| `area/exam/calibration.rs` | Calibration of the probe tasks: base runs without the principle, admission by mean score, the set closed as ready or without discriminating tasks, and retirement of tasks whose baseline drifted. |
 | `area/exam/coding.rs` | Hidden coding tests of the area exam, run in a throw-away directory through the sandbox door. An infrastructure failure is `Scored::Infra`, never a score. |
 | `area/exam/design.rs` | The exam's design draws: the task reuse cap, the seeded fair pair order and the seeded uniform task draw. |
 | `area/exam/filter.rs` | The cheap decision filter: each task's question asked without and with the principle, replies classified without a judge, and the set moved to calibration or filtered out. |
+| `area/exam/gate.rs` | The exam's infra-failure log and the owner decisions it raises, one open decision per question. |
 | `area/exam/real_use.rs` | Real use of an area's trial rows: the expiry the consolidate sweep applies to them (never examined, never proved in time) and the demotion when the target failure recurs. |
 | `area/exam/restore.rs` | Causal restoration of exam tasks retired on invalid results alone: runs the data-only migration 0361 text, records the original retirement before clearing it, never deletes. |
 | `area/exam/round.rs` | One exam round: the same sample of tasks answered by the area's subject agent with and without the principle on trial, scored mechanically and written one result row at a time. |
@@ -80,9 +82,11 @@ the contract, not a snapshot.
 | `area/exam/stats.rs` | Exact binomial and Fisher tests, and the A/A verdict and infrastructure-asymmetry predicates built on them. |
 | `area/exam/taskgen.rs` | Probe tasks written per principle: the generator prompt, candidate validation and the task set stored under the principle text's hash; changed text invalidates it. |
 | `area/exam/tests.rs` | Parent of the exam's tests: the fixtures more than one of them needs (scripted runner and executor, seeded agents, trial rows). |
+| `area/exam/tests/calibration.rs` | Calibration: the admission and retirement bands, base runs and resumption, the set's final status and drift retirement. |
 | `area/exam/tests/design.rs` | The reuse cap, the seeded pair order and the seeded task draw. |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
 | `area/exam/tests/filter.rs` | The decision filter: letter classification, the net count, the set's status, pinning and resumption. |
+| `area/exam/tests/gate.rs` | The infra-failure row and the idempotent owner decision. |
 | `area/exam/tests/history.rs` | Exam result history: the validity migrations (0360-0362) and the v2 audit constraint on result rows. Also the ignored integrated check of migrations 0358..0362 on a copy of a production history snapshot; the source is only read. |
 | `area/exam/tests/kit.rs` | Fixtures of the v3 exam: a scripted runner with checkable replies, and seeders for probe tasks, candidates, v3 pairs and A/A pairs. |
 | `area/exam/tests/launch.rs` | The real `RunExamRunner` against a fake CLI: what the two conditions hand the runner (the principle reaches the prompt, and only it differs). |
@@ -98,8 +102,9 @@ the contract, not a snapshot.
 | `area/exam/tests/taskgen.rs` | The per-principle task generator: candidate validation, one generator run per principle text and superseded sets. |
 | `area/exam/tests/tasks.rs` | The task bank: key validation, scoring and the coding harness. |
 | `area/exam/tests/validity.rs` | Exam result validity: old rows kept but ignored by every reader, causal task restoration, the migration flow, and the suspended automatic effects. |
+| `area/exam/tests/verdict_v3.rs` | The pair verdict: graded outcomes, the SPRT decision, the per-kind tally, the tie-rate notice and the persisted verdict record. |
 | `area/exam/tests/verdicts.rs` | The verdict over rounds, `run_due`, and the retirement of tasks that do not discriminate. |
-| `area/exam/verdict.rs` | The verdict of the exam: gain per finished round, the promote / expire / continue decision, and the retirement of tasks that stopped discriminating. |
+| `area/exam/verdict.rs` | The verdict of the exam: gain per finished round, the promote / expire / continue decision, the retirement of tasks that stopped discriminating, and the v3 pair verdict with its tally, tie-rate notice and persisted record. |
 | `area/study.rs` | The study queue: which areas wait for a research pass, and the in-flight guard that keeps one area from being studied twice at once. Each is one SQLite transaction. |
 | `area/study/ingest.rs` | Writes a parsed study into the library: judged principles as area trial rows in one transaction, exam tasks before it, rejections after it. |
 | `area/study/parse.rs` | **Pure.** Reads the researcher's reply into principles and exam tasks. |

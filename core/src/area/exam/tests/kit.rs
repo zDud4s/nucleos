@@ -266,10 +266,56 @@ pub(super) async fn seed_unadmitted_candidates(
     seed_set(pool, area, knowledge_id, n, "research", "generated", None).await
 }
 
-/// The two valid v3 rows of one pair; the arm `order` runs first has `arm_pos` 1.
+/// The two valid v3 rows of one pair, on a task of the principle's current set (a bare admitted one
+/// is created when the set has none); the arm `order` runs first has `arm_pos` 1.
 pub(super) async fn seed_v3_pair(
     pool: &sqlx::SqlitePool,
     knowledge_id: i64,
+    pair_seq: i64,
+    order: PairOrder,
+    kind: &str,
+    with_score: f64,
+    without_score: f64,
+) {
+    let current: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM area_exam_tasks WHERE knowledge_id = ? AND principle_hash = ?
+         ORDER BY id LIMIT 1",
+    )
+    .bind(knowledge_id)
+    .bind(principle_hash_of(pool, knowledge_id).await)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    let task_id = match current {
+        Some(id) => id,
+        None => {
+            let area: String = sqlx::query_scalar("SELECT scope_id FROM knowledge WHERE id = ?")
+                .bind(knowledge_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            seed_probe_set(pool, &area, knowledge_id, 1, kind).await[0]
+        }
+    };
+    seed_v3_pair_on_task(
+        pool,
+        knowledge_id,
+        task_id,
+        pair_seq,
+        order,
+        kind,
+        with_score,
+        without_score,
+    )
+    .await;
+}
+
+/// [`seed_v3_pair`] on a chosen task.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn seed_v3_pair_on_task(
+    pool: &sqlx::SqlitePool,
+    knowledge_id: i64,
+    task_id: i64,
     pair_seq: i64,
     order: PairOrder,
     kind: &str,
@@ -286,11 +332,11 @@ pub(super) async fn seed_v3_pair(
             "INSERT INTO area_exam_results
                (knowledge_id, task_id, round, condition, score, created_at, protocol_version,
                 subject_agent_id, principle_knowledge_id, principle_hash, runner, model,
-                prompt_hash, pair_seq, pair_order, arm_pos, seed, context_hash)
-             VALUES (?, ?, 1, ?, ?, ?, ?, 'subject', ?, ?, 'kit', 'kit-model', ?, ?, ?, ?, 0, ?)",
+                prompt_hash, pair_seq, pair_order, arm_pos, seed, context_hash, kind)
+             VALUES (?, ?, 1, ?, ?, ?, ?, 'subject', ?, ?, 'kit', 'kit-model', ?, ?, ?, ?, 0, ?, ?)",
         )
         .bind(knowledge_id)
-        .bind(pair_seq)
+        .bind(task_id)
         .bind(condition)
         .bind(score)
         .bind(NOW)
@@ -302,6 +348,7 @@ pub(super) async fn seed_v3_pair(
         .bind(order.as_str())
         .bind(arm_pos)
         .bind(context_hash(kind))
+        .bind(kind)
         .execute(pool)
         .await
         .unwrap();

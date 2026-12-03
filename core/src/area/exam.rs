@@ -303,6 +303,10 @@ mod taskgen;
 pub use taskgen::*;
 mod filter;
 pub use filter::*;
+mod calibration;
+pub use calibration::*;
+mod gate;
+pub use gate::*;
 
 /// What one `run_due` pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
