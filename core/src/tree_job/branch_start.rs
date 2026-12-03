@@ -1772,7 +1772,6 @@ mod tests {
         .await;
     }
 
-    /// The root branch, opened by the replay, counts against this cap: hence two fillers.
     #[tokio::test]
     async fn a_full_leaf_limit_queues_the_start_until_leaves_end() {
         a_full_project_cap_queues_the_start(
