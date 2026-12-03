@@ -602,8 +602,8 @@ tests:
         let changed = ["core/src/models/openai_compatible.rs"];
         let selection = select(&map, &paths(&changed), &all_fillable(&changed), true);
         assert!(!selection.full);
-        assert_eq!(selection.units.len(), 1, "{:?}", selection.units);
-        assert_eq!(selection.units[0].group, "core");
+        let groups: Vec<&str> = selection.units.iter().map(|u| u.group.as_str()).collect();
+        assert_eq!(groups, ["core", "hooks"], "{:?}", selection.units);
         assert_eq!(
             selection.units[0].argv.last().map(String::as_str),
             Some("test(/^models::/)"),
