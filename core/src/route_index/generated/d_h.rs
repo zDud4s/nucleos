@@ -19,10 +19,24 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/decisions/triage/rules/run",
+        purpose: "Runs every triage rule once.",
+        body: Body::None,
+        handler: "post_triage_rules_run",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/decisions/{id}",
         purpose: "Post decision.",
         body: Body::Shapeless("DecisionRequest"),
         handler: "post_decision",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/decisions/{id}/reopen",
+        purpose: "Puts a decision a rule closed back to open.",
+        body: Body::None,
+        handler: "post_decision_reopen",
     },
     RouteEntry {
         method: "GET",

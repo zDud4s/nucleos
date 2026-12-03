@@ -299,6 +299,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/trees/overview",
+        purpose: "`{ \"trees\": [TreeOverview] }`, see `crate::tree_overview` for the shape.",
+        body: Body::None,
+        handler: "get_overview",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/trees/{id}",
         purpose: "Get tree.",
         body: Body::None,
@@ -373,6 +380,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Get tree diff.",
         body: Body::None,
         handler: "get_tree_diff",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/trees/{id}/journal",
+        purpose: "Lists the journal of a tree, or of one branch with `?branch=`.",
+        body: Body::None,
+        handler: "get_tree_journal",
     },
     RouteEntry {
         method: "POST",
