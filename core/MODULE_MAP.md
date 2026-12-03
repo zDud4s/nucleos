@@ -77,6 +77,7 @@ the contract, not a snapshot.
 | `area/exam/scoring.rs` | Judge-free scoring: K deterministic checks per task (score = passed / total), the final-answer and echo-stripping rules, the context hash, and the legacy scorer of tasks without checks. |
 | `area/exam/sprt.rs` | Wald's sequential probability ratio test over the exam's pair outcomes: constants, boundaries and the pure decision. |
 | `area/exam/stats.rs` | Exact binomial and Fisher tests, and the A/A verdict and infrastructure-asymmetry predicates built on them. |
+| `area/exam/taskgen.rs` | Probe tasks written per principle: the generator prompt, candidate validation and the task set stored under the principle text's hash; changed text invalidates it. |
 | `area/exam/tests.rs` | Parent of the exam's tests: the fixtures more than one of them needs (scripted runner and executor, seeded agents, trial rows). |
 | `area/exam/tests/design.rs` | The reuse cap, the seeded pair order and the seeded task draw. |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
@@ -92,6 +93,7 @@ the contract, not a snapshot.
 | `area/exam/tests/sprt_sim.rs` | Seeded Monte Carlo check of the SPRT rule's alpha and power with ties, the pair cap and task reuse. |
 | `area/exam/tests/stats.rs` | Known values and edges of the exact tests, and the thresholds of the A/A and infrastructure predicates. |
 | `area/exam/tests/suspension.rs` | The exam-promotion switch: suspended keeps status, results and trial slots (no promotion, no expiry by age), active promotes, and the revalidation backfill. |
+| `area/exam/tests/taskgen.rs` | The per-principle task generator: candidate validation, one generator run per principle text and superseded sets. |
 | `area/exam/tests/tasks.rs` | The task bank: key validation, scoring and the coding harness. |
 | `area/exam/tests/validity.rs` | Exam result validity: old rows kept but ignored by every reader, causal task restoration, the migration flow, and the suspended automatic effects. |
 | `area/exam/tests/verdicts.rs` | The verdict over rounds, `run_due`, and the retirement of tasks that do not discriminate. |

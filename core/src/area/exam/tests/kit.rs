@@ -13,7 +13,7 @@ const NOW: &str = "2026-12-01T00:00:00+00:00";
 pub(super) struct Call {
     /// 1-based, over all calls.
     pub n: usize,
-    /// The `i` of "question i" in the prompt.
+    /// The `i` of "question i" in the prompt; 0 for a generator call.
     pub task_index: usize,
     /// 1-based, over the calls of this task.
     pub nth_for_task: usize,
@@ -30,6 +30,21 @@ pub(super) enum Reply {
     Infra(String),
     /// A right answer whose audit reports another context.
     SkewedContext,
+    /// A generator reply holding this many valid candidates.
+    Generated(usize),
+}
+
+/// The `i`-th valid candidate of a generator reply.
+pub(super) fn candidate_json(i: usize) -> serde_json::Value {
+    let checks: Vec<_> = (1..=CHECKS)
+        .map(|k| json!({"kind": "regex", "spec": format!("ok-{i}-{k}")}))
+        .collect();
+    json!({
+        "prompt": format!("scenario {i}: a file arrives, what do you do?"),
+        "checks": checks,
+        "question": {"text": "What comes first?", "options": ["read", "check", "ship"],
+                     "principle_option": "B"},
+    })
 }
 
 type Script = Box<dyn Fn(&Call) -> Reply + Send + Sync>;
@@ -62,11 +77,16 @@ impl KitRunner {
         task_prompt: &str,
         pinned: bool,
     ) -> Result<ExamOutput, String> {
-        let task_index = task_prompt
-            .split_once("question ")
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .and_then(|i| i.parse().ok())
-            .expect("a kit task prompt");
+        let generator = task_prompt.starts_with(crate::area::exam::taskgen::GENERATOR_PROMPT_HEAD);
+        let task_index = if generator {
+            0
+        } else {
+            task_prompt
+                .split_once("question ")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .and_then(|i| i.parse().ok())
+                .expect("a kit task prompt")
+        };
         let call = {
             let mut seen = self.seen.lock().unwrap();
             let call = Call {
@@ -94,6 +114,9 @@ impl KitRunner {
             Reply::Wrong => "nope".to_string(),
             Reply::Empty => String::new(),
             Reply::Infra(why) => return Err(why),
+            Reply::Generated(n) => {
+                serde_json::Value::Array((0..n).map(candidate_json).collect()).to_string()
+            }
         };
         Ok(ExamOutput {
             text,

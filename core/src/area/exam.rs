@@ -299,6 +299,8 @@ mod design;
 pub use design::*;
 mod scoring;
 pub use scoring::*;
+mod taskgen;
+pub use taskgen::*;
 
 /// What one `run_due` pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
