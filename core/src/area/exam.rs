@@ -287,6 +287,8 @@ mod calibration;
 pub use calibration::*;
 mod gate;
 pub use gate::*;
+mod aa;
+pub use aa::*;
 
 /// What one call of the exam did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
