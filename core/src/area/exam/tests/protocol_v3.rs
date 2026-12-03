@@ -1,4 +1,4 @@
-//! Protocol v3 schema (0378) and the probe-task tables (0379): the pair columns are part of the
+//! Protocol v3 schema (0381) and the probe-task tables (0382): the pair columns are part of the
 //! validity predicate, the older rows stay readable but never count, and both migrations only add.
 
 use super::validity::expected_predicate;
@@ -264,14 +264,14 @@ async fn an_aa_pair_lives_in_its_own_table() {
 }
 
 #[tokio::test]
-async fn migration_0378_is_additive() {
-    let pool = crate::testdb::pool_migrated_through(377).await;
+async fn migration_0381_is_additive() {
+    let pool = crate::testdb::pool_migrated_through(380).await;
     seed_legacy_tasks(&pool).await;
     insert_v2_row(&pool, 1).await;
     insert_v2_row(&pool, 2).await;
     let results = rows_of(&pool, RESULT_ROWS).await;
     let tasks = rows_of(&pool, TASK_ROWS).await;
-    crate::testdb::apply_migration(&pool, 378).await;
+    crate::testdb::apply_migration(&pool, 381).await;
     assert_eq!(rows_of(&pool, RESULT_ROWS).await, results);
     assert_eq!(rows_of(&pool, TASK_ROWS).await, tasks);
     for table in [
@@ -295,9 +295,9 @@ async fn migration_0378_is_additive() {
 
 #[tokio::test]
 async fn v2_rows_are_not_rewritten() {
-    let pool = crate::testdb::pool_migrated_through(377).await;
+    let pool = crate::testdb::pool_migrated_through(380).await;
     insert_v2_row(&pool, 1).await;
-    crate::testdb::apply_migration(&pool, 378).await;
+    crate::testdb::apply_migration(&pool, 381).await;
     let invalidated: Option<String> =
         sqlx::query_scalar("SELECT invalidated_at FROM area_exam_results")
             .fetch_one(&pool)
@@ -363,11 +363,11 @@ async fn graded_score_columns_exist_and_are_nullable() {
 }
 
 #[tokio::test]
-async fn migration_0379_is_additive_and_adds_the_probe_tables() {
-    let pool = crate::testdb::pool_migrated_through(378).await;
+async fn migration_0382_is_additive_and_adds_the_probe_tables() {
+    let pool = crate::testdb::pool_migrated_through(381).await;
     seed_legacy_tasks(&pool).await;
     let tasks = rows_of(&pool, TASK_ROWS).await;
-    crate::testdb::apply_migration(&pool, 379).await;
+    crate::testdb::apply_migration(&pool, 382).await;
     assert_eq!(rows_of(&pool, TASK_ROWS).await, tasks);
     let filled: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM area_exam_tasks
