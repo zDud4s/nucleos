@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -79,10 +80,13 @@ class Client:
             self._token = out or None
         return self._token
 
-    def get(self, path: str, timeout: float = 1.0):
+    def _call(self, method: str, path: str, body=None, timeout: float = 1.0):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
         for attempt in (0, 1):
             headers = {"Authorization": f"Bearer {self.token()}"} if self.token() else {}
-            req = urllib.request.Request(self.url + path, headers=headers)
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(self.url + path, data=data, headers=headers, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     return json.loads(resp.read().decode("utf-8"))
@@ -92,6 +96,13 @@ class Client:
                     continue
                 raise
         return None
+
+    def get(self, path: str, timeout: float = 1.0):
+        return self._call("GET", path, None, timeout)
+
+    def post(self, path: str, body: dict, timeout: float = 30.0):
+        """POST a JSON body; the parsed JSON reply. HTTP errors are raised (`HTTPError`)."""
+        return self._call("POST", path, body, timeout)
 
     def reachable(self) -> bool:
         try:
@@ -878,7 +889,7 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
     jobs = jobs or []
     ui = ui or {}
     if ui.get("screen") == "detail" and ui.get("sel"):
-        return render_detail(snap, ui["sel"], cols, rows, jobs, now)
+        return render_detail(snap, ui["sel"], cols, rows, jobs, now, ui)
     out = [tabs("trees")]
     out.extend(f"{hw.DIM}{l}{hw.RESET}" for l in status_lines(snap, now))
     trees = snap.get("overview")
@@ -997,8 +1008,32 @@ def wrap(text: str, width: int, indent: str = "", limit: int | None = None) -> l
     return [indent + l for l in lines]
 
 
+def detail_hint(ui: dict, qs: list[dict]) -> list[str]:
+    """The last lines of the detail screen: the prompt of the current mode, else the notice and
+    the keys that work now."""
+    hw = _hw()
+    mode = ui.get("mode")
+    if mode == "text":
+        return [f"answer: {ui.get('text') or ''}█", f"{hw.DIM}Enter submit · Esc cancel{hw.RESET}"]
+    if mode == "pick":
+        return [f"{hw.DIM}↑↓ or 1-9 choose · Enter pick · Esc cancel{hw.RESET}"]
+    if mode == "confirm":
+        c = ui.get("confirm") or {}
+        q = trunc(one_line(c.get("question")), 60)
+        if c.get("drop"):
+            return [f"{hw.YELLOW}drop branch {c.get('branch') or '?'} for {q}? y/n{hw.RESET}"]
+        return [f"{hw.YELLOW}answer \"{trunc(one_line(c.get('answer')), 60)}\" to {q}? y/n{hw.RESET}"]
+    keys = ["[Esc] back"]
+    if qs:
+        keys = ["↑↓ question", "a answer", "d drop", "Esc back"]
+    out = [f"{hw.DIM}{' · '.join(keys)} · q quit{hw.RESET}"]
+    if ui.get("notice"):
+        out.insert(0, str(ui["notice"]))
+    return out
+
+
 def render_detail(snap: dict, tree_id: str, cols: int, rows: int, jobs: list[dict],
-                  now: float) -> list[str]:
+                  now: float, ui: dict | None = None) -> list[str]:
     """One tree full screen: questions in full, branches with their gate state, every node."""
     hw = _hw()
     tree = next((t for t in snap.get("overview") or [] if t.get("id") == tree_id), None)
@@ -1023,14 +1058,28 @@ def render_detail(snap: dict, tree_id: str, cols: int, rows: int, jobs: list[dic
     if goal:
         top += [f"{hw.DIM}{l}{hw.RESET}" for l in wrap(goal, cols, "", 3)]
     lines = top
+    ui = ui or {}
+    done = set(ui.get("done") or ())
+    qs = questions_of(tree, done)
+    cur = next((q["id"] for q in qs if q["id"] == ui.get("qsel")), qs[0]["id"] if qs else None)
     waiting = tree.get("waiting") or []
     if waiting:
-        lines += ["", f"{hw.YELLOW}WAITING ON YOU ({len(waiting)}){hw.RESET}"]
+        lines += ["", f"{hw.YELLOW}WAITING ON YOU ({len(waiting) - len(done & {str(w.get('decision_id')) for w in waiting})}){hw.RESET}"]
         for w in waiting:
             age = fmt_age(w["wait_secs"]) if isinstance(w.get("wait_secs"), (int, float)) else ""
             reason = classify_question(w.get("question"), tree)[1]
-            lines.append(f"  {hw.BOLD}{w.get('branch') or ''}{hw.RESET}  {reason}  {hw.DIM}{age}{hw.RESET}".rstrip())
+            did = str(w.get("decision_id") or "")
+            mark = "› " if did and did == cur else "  "
+            tail = f"  {hw.GREEN}answered{hw.RESET}" if did in done else ""
+            lines.append(f"{mark}{hw.BOLD}{w.get('branch') or ''}{hw.RESET}  {reason}  {hw.DIM}{age}{hw.RESET}{tail}".rstrip())
             lines += wrap(w.get("question") or "", cols, "    ")
+            if ui.get("mode") == "pick" and did == cur:
+                pick = ui.get("pick") or {}
+                opts = list(pick.get("options") or []) + ["type an answer…"]
+                for n, o in enumerate(opts):
+                    sel_ = n == int(pick.get("i") or 0)
+                    num = f"{n + 1}" if n < len(opts) - 1 else "·"
+                    lines.append(f"    {'›' if sel_ else ' '} {num} {trunc(o, max(10, cols - 10))}")
     branches = tree.get("branches") or []
     if branches:
         lines += ["", f"{hw.BOLD}BRANCHES{hw.RESET}"]
@@ -1059,20 +1108,134 @@ def render_detail(snap: dict, tree_id: str, cols: int, rows: int, jobs: list[dic
     if not nodes:
         lines.append(f"  {hw.DIM}loading…{hw.RESET}")
     lines += node_lines(tree, nodes, jobs, now, cols, collapse=False, detail=True)
-    return [hw.clip(l, cols) for l in hw.fit("\n".join(lines), rows)]
+    hint = detail_hint(ui, qs) if rows >= HINT_MIN_ROWS - 4 else []
+    body = hw.fit("\n".join(lines), max(1, rows - len(hint)))
+    return [hw.clip(l, cols) for l in body + hint]
 
 
 # ------------------------------------------------------------------ key state
 
-def handle_key(state: dict, key: str | None, order: list[str]) -> dict:
+ACTION_KEYS = ("qsel", "mode", "text", "pick", "confirm", "act")
+OPTION_RE = re.compile(r"^\s*(?:[-*\u2022]\s*)?(?:\(?([0-9]{1,2}|[A-Za-z])[.):]|\[([0-9A-Za-z])\])\s+(\S.*)$")
+
+
+def parse_options(question) -> list[str]:
+    """The choices a question lists on lines of their own (`1) x`, `A. x`, `(b) x`, `[c] x`), each
+    as `<marker>) <text>`. The daemon takes free text only, so an answer is that text; fewer than
+    two lines like this is no choice list."""
+    out = []
+    for line in str(question or "").splitlines():
+        m = OPTION_RE.match(line)
+        if m:
+            out.append(f"{m.group(1) or m.group(2)}) {m.group(3).strip()}")
+    return out if len(out) >= 2 else []
+
+
+def questions_of(tree: dict | None, done=()) -> list[dict]:
+    """The open questions of a tree overview entry that can be answered (they carry a decision id)."""
+    out = []
+    for w in (tree or {}).get("waiting") or []:
+        did = w.get("decision_id")
+        if did and str(did) not in done:
+            out.append({"id": str(did), "branch": w.get("branch") or "", "question": w.get("question") or ""})
+    return out
+
+
+def _clear_action(state: dict) -> dict:
+    return {k: v for k, v in state.items() if k not in ACTION_KEYS}
+
+
+def _detail_action_key(state: dict, key: str | None, qs: list[dict]) -> dict:
+    """Detail-screen keys with questions: select one, `a` answer (pick an option or type text),
+    `d` drop the parked branch, y/n on the confirmation. A finished confirmation leaves the
+    request in `act` for the caller to send; nothing here touches the network."""
+    state = {k: v for k, v in state.items() if k != "act"}
+    mode = state.get("mode")
+    by_id = {q["id"]: q for q in qs}
+    cur = by_id.get(state.get("qsel")) or (qs[0] if qs else None)
+
+    def cancel(note: str | None = None) -> dict:
+        out = _clear_action(state)
+        if note:
+            out["notice"] = note
+        else:
+            out.pop("notice", None)
+        return out
+
+    def confirm(q: dict, answer: str, drop: bool = False) -> dict:
+        return {**state, "mode": "confirm", "qsel": q["id"], "notice": None,
+                "confirm": {"id": q["id"], "answer": answer, "drop": drop,
+                            "branch": q["branch"], "question": q["question"]}}
+
+    if mode == "text":
+        if key == "esc":
+            return cancel()
+        if key == "enter":
+            text = str(state.get("text") or "").strip()
+            return confirm(cur, text) if text and cur else state
+        if key == "backspace":
+            return {**state, "text": str(state.get("text") or "")[:-1]}
+        if isinstance(key, str) and len(key) == 1 and key.isprintable():
+            return {**state, "text": str(state.get("text") or "") + key}
+        return state
+    if mode == "pick":
+        opts = list(state.get("pick", {}).get("options") or [])
+        i = int(state.get("pick", {}).get("i") or 0)
+        if key == "esc":
+            return cancel()
+        if key in ("down", "j"):
+            i = min(len(opts), i + 1)
+        elif key in ("up", "k"):
+            i = max(0, i - 1)
+        elif isinstance(key, str) and key.isdigit() and 1 <= int(key) <= len(opts) and cur:
+            return confirm(cur, opts[int(key) - 1])
+        elif key == "enter" and cur:
+            if i >= len(opts):
+                return {**_clear_action(state), "mode": "text", "text": "", "qsel": cur["id"]}
+            return confirm(cur, opts[i])
+        return {**state, "pick": {"options": opts, "i": i}}
+    if mode == "confirm":
+        c = state.get("confirm") or {}
+        if key == "y":
+            return {**_clear_action(state), "act": {"kind": "answer", **c}, "qsel": c.get("id")}
+        if key in ("n", "esc"):
+            return cancel("cancelled")
+        return state
+    if key in ("esc", "backspace"):
+        return {**_clear_action(state), "screen": "list", "notice": None}
+    if not qs:
+        return state
+    if key in ("down", "j", "up", "k"):
+        ids = [q["id"] for q in qs]
+        at = ids.index(cur["id"]) if cur else 0
+        at = min(len(ids) - 1, at + 1) if key in ("down", "j") else max(0, at - 1)
+        return {**state, "qsel": ids[at], "notice": None}
+    if key == "a" and cur:
+        opts = parse_options(cur["question"])
+        if opts:
+            return {**state, "mode": "pick", "qsel": cur["id"], "notice": None, "pick": {"options": opts, "i": 0}}
+        return {**state, "mode": "text", "qsel": cur["id"], "notice": None, "text": ""}
+    if key == "d" and cur:
+        return confirm(cur, "", drop=True)
+    return state
+
+
+def handle_key(state: dict, key: str | None, order: list[str], tree: dict | None = None) -> dict:
     """The next key state for a key. `state` is {screen: list|detail, sel: tree id|None}; `order`
-    is the selectable tree ids top to bottom. Pure, so tests drive it without a terminal."""
+    is the selectable tree ids top to bottom; `tree` is the overview entry of the open tree, whose
+    questions the detail screen can answer. Pure, so tests drive it without a terminal."""
     screen, sel = state.get("screen", "list"), state.get("sel")
     if sel not in order:
         sel = order[0] if order else None
     if screen == "detail":
+        qs = questions_of(tree, state.get("done") or ())
+        if qs or state.get("mode"):
+            out = _detail_action_key(state, key, qs)
+            if out.get("screen") == "list":
+                return {**out, "screen": "list", "sel": sel}
+            return {**out, "screen": "detail", "sel": state.get("sel")}
         if key in ("esc", "backspace"):
-            return {**state, "screen": "list", "sel": sel}
+            return {**_clear_action(state), "screen": "list", "sel": sel}
         return {**state, "screen": "detail", "sel": state.get("sel")}
     if key in ("down", "j") and sel is not None:
         sel = order[min(len(order) - 1, order.index(sel) + 1)]
@@ -1086,12 +1249,51 @@ def handle_key(state: dict, key: str | None, order: list[str]) -> dict:
     return {**state, "screen": "list", "sel": sel}
 
 
+def text_mode(ui: dict) -> bool:
+    """True while a typed answer is being entered: every printable key is text, none is a command."""
+    return ui.get("mode") == "text"
+
+
+def error_text(exc: BaseException) -> str:
+    """The daemon's own message of an HTTP error (`{"error": ...}`), else the status line."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+            msg = body.get("error") if isinstance(body, dict) else None
+        except (OSError, ValueError):
+            msg = None
+        return f"daemon refused ({exc.code}): {msg or exc.reason}"
+    if is_timeout(exc):
+        return "daemon slow: the request timed out, check the tree before retrying"
+    return f"daemon not reachable ({type(exc).__name__}: {exc})"
+
+
+def perform(client, act: dict) -> tuple[bool, str]:
+    """Send a confirmed action: `POST /tree-decisions/{id}/answer` with {answer, drop}
+    (core/src/tree_job/decision_tools.rs). Returns (ok, the daemon's reply or error as one line)."""
+    body: dict = {"answer": act.get("answer") or ""}
+    if act.get("drop"):
+        body["drop"] = True
+    try:
+        out = client.post(f"/tree-decisions/{urllib.parse.quote(str(act['id']), safe='')}/answer", body)
+    except Exception as exc:  # shown to the owner, never fatal to the screen
+        return False, error_text(exc)
+    out = out if isinstance(out, dict) else {}
+    msg = "dropped the branch" if act.get("drop") else "answered"
+    if out.get("relaunched"):
+        msg += f"; relaunched {one_line(out['relaunched'])}"
+    if out.get("note"):
+        msg += f". {one_line(out['note'])}"
+    return True, msg
+
+
 # ------------------------------------------------------------------ keys
 
-def decode_key(ch: str, nxt, sequences: bool = True) -> str | None:
+def decode_key(ch: str, nxt, sequences: bool = True, keep_case: bool = False) -> str | None:
     """A raw key as a name. Windows console arrows come as a prefix (NUL or 0xE0) and then
     'H'/'P'; a VT terminal (POSIX, or Windows under ConPTY) sends ESC [ A / ESC O A (`sequences`);
-    a bare ESC is `esc`. `nxt()` reads the next char or None (it waits a few ms)."""
+    a bare ESC is `esc`. `nxt()` reads the next char or None (it waits a few ms). `keep_case`
+    (typing an answer) keeps a letter as typed instead of lower case."""
     if ch in ("\x00", "\xe0"):
         return {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn"}.get(nxt() or "")
     if ch == "\x1b":
@@ -1119,7 +1321,7 @@ def decode_key(ch: str, nxt, sequences: bool = True) -> str | None:
         return "enter"
     if ch in ("\x08", "\x7f"):
         return "backspace"
-    return ch.lower()
+    return ch if keep_case else ch.lower()
 
 
 class Keys:
@@ -1130,6 +1332,7 @@ class Keys:
 
     def __init__(self):
         self.tty = False
+        self.keep_case = False  # set while a text answer is typed
         self._old = None
         self._log_path = os.environ.get("HEAVY_WATCH_KEYLOG")
 
@@ -1187,7 +1390,7 @@ class Keys:
             ch = self._getch()
             if ch is None:
                 return keys
-            k = decode_key(ch, lambda: self._getch(self.ESC_WAIT))
+            k = decode_key(ch, lambda: self._getch(self.ESC_WAIT), keep_case=self.keep_case)
             self.log(f"key {k!r}")
             if k:
                 keys.append(k)
