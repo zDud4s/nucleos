@@ -117,6 +117,22 @@ export interface ChannelIdentities {
   projects: { project_id: string; conversation_ref: string }[];
 }
 
+export type TopicCategory = "trabalho" | "verificacao" | "limpeza" | "falhas" | "outros";
+
+export interface ChannelTopic {
+  category: TopicCategory;
+  /** `null` while the category has no topic yet. */
+  state: "creating" | "active" | "stale" | "unavailable" | null;
+  reason: "not_forum" | "no_rights" | "deleted" | null;
+}
+
+/** `GET /channels/{channel}/topics`. `supported` is false for a channel without topics and threads. */
+export interface ChannelTopics {
+  supported: boolean;
+  topics_auto: boolean;
+  topics: ChannelTopic[];
+}
+
 /* ------------------------------------------------------------------ hooks -- */
 
 const channelPath = (channel: string) => `/channels/${encodeURIComponent(channel)}`;
@@ -249,6 +265,28 @@ export function useRemoveIdentity(channel: string) {
       ),
     retry: false,
     onSettled: () => invalidateIdentities(queryClient, channel),
+  });
+}
+
+/** `GET /channels/{channel}/topics`. The daemon creates and loses topics on its own, hence the slow poll. */
+export function useChannelTopics(channel: string) {
+  return useQuery({
+    queryKey: keys.channels.topics(channel),
+    queryFn: () => apiFetch<ChannelTopics>(`${channelPath(channel)}/topics`),
+    refetchInterval: POLL.slow,
+  });
+}
+
+/** `POST /channels/{channel}/topics/{category}/recreate`. */
+export function useRecreateTopic(channel: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (category: TopicCategory) =>
+      apiFetch<void>(`${channelPath(channel)}/topics/${category}/recreate`, { method: "POST" }),
+    retry: false,
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: keys.channels.topics(channel) });
+    },
   });
 }
 
