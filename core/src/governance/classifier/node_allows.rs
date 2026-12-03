@@ -8,6 +8,8 @@
 //! - the broker and the invariant checker run from the worktree's OWN `scripts/` (the form
 //!   `write_guards::heavy_wrapper_inner` refuses, because the run could have rewritten the
 //!   script), admitted only when the copy is byte-identical to the main checkout's;
+//! - the route index gate, checking or with `--write`, bare or broker-wrapped, under the same
+//!   comparison;
 //! - a redirect whose target is a file the Write chain would accept;
 //! - `sed -i` with several plain scripts, and a `python` body that stays in the workspace;
 //! - `git fetch` of a named remote, which updates remote-tracking refs and nothing else;
@@ -94,12 +96,14 @@ pub(super) fn own_heavy_inner(segment: &str, cwd: Option<&Path>) -> Option<Strin
     if !plain || !only_simple_variables(options) {
         return None;
     }
-    // The broker may not wrap another workspace script: only the invariant checker, judged itself.
+    // The broker may not wrap another workspace script: only the invariant checker and the route
+    // index gate, each judged itself.
     let wrapped = shell_words(inner);
     if let [program, script, ..] = wrapped.as_slice()
         && is_python(program)
         && script.ends_with(".py")
         && !is_own_invariants_run(inner, Some(cwd))
+        && !is_own_route_index_run(inner, Some(cwd))
     {
         return None;
     }
@@ -122,7 +126,40 @@ pub(super) fn runs_own_script(segment: &str, cwd: Option<&Path>) -> bool {
     is_python(&program)
         && (is_own_script(&script, cwd, "heavy.py")
             || is_own_script(&script, cwd, "check_invariants.py")
-            || is_tree_script_absent_from_main_checkout(&script, cwd))
+            || is_tree_script_absent_from_main_checkout(&script, cwd)
+            || runs_a_rewritten_route_index_gate(segment, cwd))
+}
+
+/// Whether a python line names the worktree's route index gate while that copy cannot be trusted,
+/// wherever on the line it stands (`python -u scripts/route_index_gate.py`).
+fn runs_a_rewritten_route_index_gate(segment: &str, cwd: &Path) -> bool {
+    shell_words(segment)
+        .iter()
+        .any(|word| is_own_script(word, cwd, "route_index_gate.py"))
+        && !route_index_gate_intact(segment, cwd)
+}
+
+/// The comparison picks the scripts by the names the line spells, so a spelling that hides the name
+/// (quotes inside it, other case) is not trusted.
+fn route_index_gate_intact(segment: &str, cwd: &Path) -> bool {
+    segment.contains("route_index_gate.py") && leaf_self_check_scripts_intact(cwd, segment)
+}
+
+/// `python scripts/route_index_gate.py`, alone or with `--write`, the script being the worktree's
+/// own copy and unmodified. It writes only `core/src/route_index/generated*`.
+pub(super) fn is_own_route_index_run(segment: &str, cwd: Option<&Path>) -> bool {
+    let Some(cwd) = cwd else {
+        return false;
+    };
+    let words = shell_words(segment);
+    let (py, script) = match words.as_slice() {
+        [py, script] => (py, script),
+        [py, script, flag] if flag == "--write" => (py, script),
+        _ => return false,
+    };
+    is_python(py)
+        && is_own_script(script, cwd, "route_index_gate.py")
+        && route_index_gate_intact(segment, cwd)
 }
 
 /// Whether `script` lies under the worktree's `scripts/` but the same relative path does not exist
@@ -748,6 +785,53 @@ mod tests {
             &tree,
             "python scripts/heavy.py -- python scripts/check_invariants.py",
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Ticket #569: the only fix for a drifted route index is the gate's own `--write`.
+    #[test]
+    fn the_route_index_gate_runs_while_it_matches_the_main_checkouts() {
+        let (dir, tree) = fixture("route-index");
+        for root in [&dir.join("main"), &tree] {
+            std::fs::write(root.join("scripts/route_index_gate.py"), "gate").unwrap();
+        }
+        let bare = [
+            "python scripts/route_index_gate.py",
+            "python scripts/route_index_gate.py --write",
+        ];
+        let wrapped = [
+            "python scripts/heavy.py python scripts/route_index_gate.py",
+            "python scripts/heavy.py -- python scripts/route_index_gate.py --write",
+            "python scripts/heavy.py --agent leaf-x -- python scripts/route_index_gate.py --write 2>&1",
+            "python scripts/heavy.py --agent leaf-x python scripts/route_index_gate.py --write",
+        ];
+        for command in bare.iter().chain(&wrapped) {
+            allowed(&tree, command);
+        }
+        for command in bare.iter().chain(&wrapped) {
+            let (decision, class) = judge(&tree, command, Unrecognized::AsksAPerson);
+            assert_ne!(decision, "allow", "{command} -> {class}");
+        }
+        for command in [
+            "python scripts/heavy.py -- python scripts/route_index_gate.py --self-test",
+            "python scripts/heavy.py -- python scripts/route_index_gate.py --write extra",
+            "python scripts/heavy.py -- python scripts/other.py --write",
+        ] {
+            refused(&tree, command);
+        }
+        let rewritten = [
+            "python scripts/route_index_gate.py --self-test",
+            "python -u scripts/route_index_gate.py --write",
+        ];
+        std::fs::write(tree.join("scripts/route_index_gate.py"), "rewritten").unwrap();
+        for command in bare.iter().chain(&wrapped).chain(&rewritten) {
+            refused(&tree, command);
+        }
+        std::fs::write(tree.join("scripts/route_index_gate.py"), "gate").unwrap();
+        std::fs::write(tree.join("scripts/heavy.py"), "rewritten").unwrap();
+        for command in wrapped {
+            refused(&tree, command);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

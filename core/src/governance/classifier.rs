@@ -1191,7 +1191,9 @@ fn classify_segment(
         if let Some(inner) = node_allows::own_heavy_inner(segment, cwd) {
             return classify_segment(&inner, cwd, policy, rules, shell, unrecognized);
         }
-        if node_allows::is_own_invariants_run(segment, cwd) || node_allows::is_status_echo(segment)
+        if node_allows::is_own_invariants_run(segment, cwd)
+            || node_allows::is_own_route_index_run(segment, cwd)
+            || node_allows::is_status_echo(segment)
         {
             return Segment::ReadLocal;
         }
