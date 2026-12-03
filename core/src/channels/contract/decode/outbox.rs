@@ -8,6 +8,7 @@ pub enum OutActionType {
     Send,
     Edit,
     AnswerAction,
+    CreateTopic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,8 +46,8 @@ pub struct ButtonWire {
     pub token: String,
 }
 
-/// The raw outbound action: `send`, `edit` and `answer_action` flattened into optional fields;
-/// `validate_out_action` demands the right ones per type.
+/// The raw outbound action: `send`, `edit`, `answer_action` and `create_topic` flattened into
+/// optional fields; `validate_out_action` demands the right ones per type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutActionWire {
@@ -72,6 +73,9 @@ pub struct OutActionWire {
     pub action_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The topic name of a `create_topic`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The lease generation of this delivery (contract 1.1), at least 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<i64>,
@@ -100,7 +104,7 @@ pub struct OutboxWire {
 }
 
 /// The delivery lane of an outbox action (§6.1): `answer_action` is `Immediate` (it expires
-/// quickly and never waits behind the conversation's queue), `send` and `edit` are `Ordered`.
+/// quickly and never waits behind the conversation's queue), every other type is `Ordered`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
     Ordered,
@@ -111,7 +115,7 @@ impl OutActionWire {
     pub fn lane(&self) -> Lane {
         match self.kind {
             OutActionType::AnswerAction => Lane::Immediate,
-            OutActionType::Send | OutActionType::Edit => Lane::Ordered,
+            OutActionType::Send | OutActionType::Edit | OutActionType::CreateTopic => Lane::Ordered,
         }
     }
 }
@@ -219,6 +223,7 @@ fn validate_out_action(action: &OutActionWire, base: &str) -> Result<(), Contrac
         ("silent", action.silent),
         ("action_ref", action.action_ref.is_some()),
         ("text", action.text.is_some()),
+        ("name", action.name.is_some()),
     ];
     let (allowed, required): (&[&str], &[&str]) = match action.kind {
         OutActionType::Send => (
@@ -236,6 +241,7 @@ fn validate_out_action(action: &OutActionWire, base: &str) -> Result<(), Contrac
             &["target", "target_platform_refs", "parts"],
         ),
         OutActionType::AnswerAction => (&["action_ref", "text"], &["action_ref", "text"]),
+        OutActionType::CreateTopic => (&["name"], &["name"]),
     };
     for &(name, here) in present.iter() {
         check(
@@ -279,10 +285,13 @@ fn validate_out_action(action: &OutActionWire, base: &str) -> Result<(), Contrac
     if let Some(reference) = &action.action_ref {
         check_ref(reference, &at("action_ref"))?;
     }
+    if let Some(name) = &action.name {
+        check_ref(name, &at("name"))?;
+    }
     Ok(())
 }
 
-/// Shape `action`: one outbound action (`send`, `edit` or `answer_action`).
+/// Shape `action`: one outbound action (`send`, `edit`, `answer_action` or `create_topic`).
 pub struct OutActionShape;
 
 impl Shape for OutActionShape {
@@ -646,6 +655,11 @@ mod tests {
                     action_ref: "551".to_string(),
                     text: "Already handled.".to_string(),
                 },
+                OutAction::CreateTopic {
+                    id: 60,
+                    conversation: "-100123".to_string(),
+                    name: "nucleos".to_string(),
+                },
             ]
             .into_iter()
             .map(|action| LeasedAction {
@@ -660,7 +674,7 @@ mod tests {
         let bytes = serde_json::to_vec(&poll).unwrap();
         let valid = decode::<OutboxResponseShape>(&bytes)
             .expect("what the núcleo emits must pass its own validation");
-        assert_eq!(valid.actions.len(), 3);
+        assert_eq!(valid.actions.len(), 4);
         assert!(valid.actions.iter().all(|a| a.generation == Some(3)));
         assert_eq!(valid.ephemeral.len(), 1);
     }

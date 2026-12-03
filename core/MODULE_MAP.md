@@ -211,7 +211,8 @@ the contract, not a snapshot.
 | `channels/replies.rs` | Turn cycle and queue notices sent back to a channel. |
 | `channels/routing.rs` | Notifications to the primary channel. |
 | `channels/routing/alerts.rs` | Kill switch and budget pause/resume announcements to the primary channel, and the gate that spaces spend-driven budget evaluations. |
-| `channels/routing/announce.rs` | Feed lines to the primary channel's outbox (policy, project thread or prefix, 24 h TTL). |
+| `channels/routing/announce.rs` | Feed lines to the primary channel's outbox (policy, category topic, project prefix, 24 h TTL). |
+| `channels/routing/category.rs` | Which topic category a feed kind belongs to (`category_of`, pure). |
 | `channels/routing/policy.rs` | Per-channel notification policy: resolving, merging and storing it. |
 | `channels/routing/seed.rs` | Routing cursors per channel (seed, reseed, turn watermark) and the routing state readout. |
 | `channels/schema.rs` | Test-only: checks that migrations 0220-0227, 0230 and 0237 create the channel tables, indexes and CHECKs. |
@@ -221,6 +222,10 @@ the contract, not a snapshot.
 | `channels/telegram_switch.rs` | The Telegram channel switch. |
 | `channels/testkit.rs` | Test-only: helpers that build a real `AppState` over a fresh pool. |
 | `channels/tokens.rs` | Button action tokens and their housekeeping. |
+| `channels/topics.rs` | `channel_topics` read side: the per-pass `TopicMap` and its fallback destination. |
+| `channels/topics/http.rs` | Shell routes: topic status per category and forced recreation. |
+| `channels/topics/lifecycle.rs` | Eager topic creation, `create_topic` ack, deleted-topic re-route and the owner notice. |
+| `channels/topics/lifecycle_tests.rs` | Topic creation, refusal, timeout and deletion behaviour. |
 | `chats.rs` | The conversations the app itself opened: the table that IS the window's list, and nothing beyond it. A row is born from opening a chat in the window, so the channels' conversations (Telegram among them, `channel:<id>` origins) are absent without anything having to filter them out. Owns `Brain` (cloud/local); `brain_of` returns an `Option` and the `None` is load-bearing — it separates "this chat chose cloud" from "nobody chose", which is the whole of the precedence rule in `assistant.rs`. `waiting` is COUNTED AT READ TIME against `last_seen_turn_id` rather than written as a flag when a turn ends: a flag would need five ending paths to agree, and one of them runs no code at all (the daemon killed mid-turn), whereas a watermark compared at read time is correct after a crash without anything having been written. The watermark is chosen by the daemon and is the last SETTLED turn — a client naming its own could mark a turn it had not drawn yet, and opening a chat mid-turn would swallow the answer still being written. |
 | `chats/auto_resume.rs` | A chat turn a restart interrupted resumes itself: the `chats.auto_resumes` count (migration 0281), `AUTO_RESUME_LIMIT`, and the queued resume `reconcile_orphaned_runs` asks for. SQL on `chats`/`chat_queue` only. |
 | `chats/codex_mcp_install.rs` | Writes the `[mcp_servers.nucleos]` table into `~/.codex/config.toml` (comment-preserving `toml_edit`, `.bak` once, atomic rename); env as names only. No SQL. |

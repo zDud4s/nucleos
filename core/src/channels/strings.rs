@@ -1,6 +1,7 @@
 //! Single table of user-visible text. Every sentence the hub sends lives here,
 //! in English like the shell. Ported from the Telegram sidecar's `pipe/` and `notifier/`.
 
+use crate::channels::routing::Category;
 use crate::governance::budget::BudgetSnapshot;
 
 /// Every user-visible sentence the hub sends.
@@ -108,6 +109,11 @@ pub enum Text {
         kind: String,
         summary: String,
     },
+    /// Why a channel's category topics cannot be used; the one notice that names its channel.
+    TopicsUnavailable {
+        channel: String,
+        cause: String,
+    },
     /// A tree decision took this answer.
     DecisionApplied {
         question: String,
@@ -125,6 +131,18 @@ pub enum Text {
     NoOpenDecision,
     /// An owner answering a decision from a channel that may not approve one.
     DecisionWrongChannel,
+}
+
+/// The name a category's topic is created with, in the owner's language.
+pub fn topic_name(category: Category) -> &'static str {
+    match category {
+        Category::Geral => "Geral",
+        Category::Trabalho => "Trabalho",
+        Category::Verificacao => "Verificação",
+        Category::Limpeza => "Limpeza",
+        Category::Falhas => "Falhas",
+        Category::Outros => "Outros",
+    }
 }
 
 /// Longest progress snippet, in chars; keeps the whole message far below any channel's piece limit.
@@ -259,6 +277,14 @@ pub fn render(text: &Text) -> String {
         Text::ProjectPrefix { project } => format!("[{project}] "),
         Text::MailNotArmed => "Mail is not armed.".to_string(),
         Text::Feed { kind, summary } => format!("{kind}: {summary}"),
+        Text::TopicsUnavailable { channel, cause } => {
+            let why = match cause.as_str() {
+                "not_forum" => "the home chat has no topics enabled",
+                "no_rights" => "the bot may not manage topics",
+                _ => "a topic was deleted",
+            };
+            format!("[{channel}] Topics unavailable: {why}. Messages still arrive without it.")
+        }
         Text::DecisionApplied { question, answer } => {
             format!("Decision recorded. {question}\nAnswer: {answer}")
         }
@@ -511,6 +537,10 @@ mod tests {
                 project: "alpha".into(),
             },
             Text::MailNotArmed,
+            Text::TopicsUnavailable {
+                channel: "telegram".into(),
+                cause: "not_forum".into(),
+            },
             Text::Feed {
                 kind: "job_done".into(),
                 summary: "built".into(),

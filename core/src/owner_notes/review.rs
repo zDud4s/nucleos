@@ -388,6 +388,7 @@ mod tests {
                 doctrine: None,
                 projects: BTreeMap::new(),
                 stream_edits: None,
+                ..Default::default()
             },
         );
         state.channels = Arc::new(ChannelsRuntime::with_configs(configs));
