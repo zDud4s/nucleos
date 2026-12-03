@@ -254,14 +254,34 @@ if [ -z "$NUCLEOS_QUEUE_EXEC" ] && [ -n "$NUCLEOS_ALLOW_DIRECT_GIT" ] && [ "$sta
   logging=1
   common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || logging=""
 fi
+# True when the update leaves the ref's value alone, which is what `git pack-refs` (also run by git's
+# own maintenance after a commit) does in its two steps. Only meaningful at "prepared", where the ref
+# still holds its old value.
+unmoved() {
+  current="$(git rev-parse --verify --quiet "$3" 2>/dev/null)" || return 1
+  case "$2" in
+    # Writing packed-refs: new is the current value (old may arrive as zeros).
+    *[!0]*) [ "$2" = "$current" ]; return ;;
+  esac
+  # new is zeros: a delete, unless it only prunes the loose copy of an already packed value. A real
+  # delete holds packed-refs.lock at this point; the prune does not.
+  [ "$1" = "$current" ] || return 1
+  packed="$(git rev-parse --git-path packed-refs 2>/dev/null)" || return 1
+  [ ! -e "$packed.lock" ] && grep -qxF "$current $3" "$packed" 2>/dev/null
+}
 while read -r old new name; do
   matched=""
   if [ -n "$target" ] && [ "$name" = "refs/heads/$target" ]; then
-    hit="$old $new"; ref="$name"; target_name="$target"; matched=1
+    matched="$target"
   elif [ -n "$release" ] && [ "$name" = "refs/heads/$release" ]; then
-    hit="$old $new"; ref="$name"; target_name="$release"; matched=1
+    matched="$release"
   fi
-  if [ -n "$matched" ] && [ -n "$logging" ]; then
+  [ -n "$matched" ] || continue
+  if [ "$state" = "prepared" ] && unmoved "$old" "$new" "$name"; then
+    continue
+  fi
+  hit="$old $new"; ref="$name"; target_name="$matched"
+  if [ -n "$logging" ]; then
     printf 'bypass %s %s %s\n' "$(date +%s)" "$hit" "$ref" >> "$common/nucleos-direct-writes.log"
   fi
 done
