@@ -2,12 +2,12 @@
 //! OWN worktree branch.
 //!
 //! A leaf whose gate is red only because its branch lacks fixes already on the base has exactly one
-//! cure: merge the base in. Without this grant the merge would park like any other and a person
-//! would have to merge by hand through the queue.
+//! cure: merge the base in. Without this grant nothing queues that merge (it parks, or git's own
+//! hook refuses it) and a person would have to merge by hand through the queue.
 //!
 //! This is an implicit grant, narrower than a declared `merge` and independent of it, and it still
 //! goes THROUGH the queue: the caller submits the merge as a declared one, so the run is refused the
-//! command and told the ticket. Every one of these must hold, or the merge keeps asking:
+//! command and told the ticket. Every one of these must hold, or the merge keeps its verdict:
 //!
 //! - the run is a node of a tree job (`work_nodes.tree_job_id`);
 //! - the merge's checkout is the run's own worktree;
