@@ -175,6 +175,64 @@ async fn exam_runs_carry_no_seeded_machine_knowledge() {
     assert!(!without.contains("Principle:"));
 }
 
+// Guards: the principle entered the context hash, so no pair could show an identical context.
+#[tokio::test]
+async fn both_arms_of_a_pair_share_one_context_hash() {
+    let (state, runner) = state_with_package_subject().await;
+    let exam = RunExamRunner { state: &state };
+
+    let with = exam
+        .run("subject", Some(&principle(1)), TASK)
+        .await
+        .unwrap()
+        .audit
+        .expect("the real runner records an audit");
+    let without = exam
+        .run("subject", None, TASK)
+        .await
+        .unwrap()
+        .audit
+        .expect("the real runner records an audit");
+
+    assert_eq!(with.context_hash, without.context_hash);
+    assert_ne!(with.prompt_hash, without.prompt_hash);
+    assert_eq!(with.context_hash, context_hash(&prompt(&runner)));
+}
+
+// Guards: a briefing or project context was added around the exam prompt, in one arm or both.
+#[tokio::test]
+async fn exam_prompt_carries_neither_briefing_nor_project_context() {
+    let (state, runner) = state_with_package_subject().await;
+    let exam = RunExamRunner { state: &state };
+
+    exam.run("subject", Some(&principle(1)), TASK)
+        .await
+        .unwrap();
+    let with = prompt(&runner);
+    exam.run("subject", None, TASK).await.unwrap();
+    let without = prompt(&runner);
+
+    assert!(without.starts_with(TASK), "{without}");
+    assert!(!with.contains(MARKER) && !without.contains(MARKER));
+    assert!(with.starts_with(&without), "{with}");
+    assert_eq!(with[without.len()..].trim(), principle(1).line());
+    assert!(!without.contains("Principle"));
+}
+
+// Guards: the context hash was a constant and could never expose a skewed pair.
+#[tokio::test]
+async fn a_different_task_prompt_changes_the_context_hash() {
+    let (state, _runner) = state_with_package_subject().await;
+    let exam = RunExamRunner { state: &state };
+
+    let mut hashes = Vec::new();
+    for task in [TASK, "Answer the task Y"] {
+        let out = exam.run("subject", None, task).await.unwrap();
+        hashes.push(out.audit.expect("an audit").context_hash);
+    }
+    assert_ne!(hashes[0], hashes[1]);
+}
+
 // Guards: result rows could not show that a pair differed only by the principle.
 #[tokio::test]
 async fn result_rows_carry_the_launch_audit_and_the_pair_shares_one_engine() {

@@ -68,21 +68,26 @@ the contract, not a snapshot.
 | `area/agent_run.rs` | The seam between the area pipeline and the agents it asks for text: everything that runs an agent goes through `AgentText`, so the pipeline is testable without an `AppState`. |
 | `area/block.rs` | The area principles block of a specialist's prompt: the area's permanent principles ordered by exam gain, a few trial ones, and a titles-only index of the rest. |
 | `area/classify.rs` | Puts user-made agents into an area by a keyword match on their speciality. No LLM, no network: what the table does not recognise stays unset. |
-| `area/exam.rs` | The exam task bank: key validation, pure scoring and the exam constants. Parent of `exam/`. |
+| `area/exam.rs` | The exam task bank: key validation and the exam constants. Parent of `exam/`. |
 | `area/exam/coding.rs` | Hidden coding tests of the area exam, run in a throw-away directory through the sandbox door. An infrastructure failure is `Scored::Infra`, never a score. |
+| `area/exam/design.rs` | The exam's design draws: the task reuse cap, the seeded fair pair order and the seeded uniform task draw. |
 | `area/exam/real_use.rs` | Real use of an area's trial rows: the expiry the consolidate sweep applies to them (never examined, never proved in time) and the demotion when the target failure recurs. |
 | `area/exam/restore.rs` | Causal restoration of exam tasks retired on invalid results alone: runs the data-only migration 0361 text, records the original retirement before clearing it, never deletes. |
 | `area/exam/round.rs` | One exam round: the same sample of tasks answered by the area's subject agent with and without the principle on trial, scored mechanically and written one result row at a time. |
+| `area/exam/scoring.rs` | Judge-free scoring: K deterministic checks per task (score = passed / total), the final-answer and echo-stripping rules, the context hash, and the legacy scorer of tasks without checks. |
 | `area/exam/sprt.rs` | Wald's sequential probability ratio test over the exam's pair outcomes: constants, boundaries and the pure decision. |
 | `area/exam/stats.rs` | Exact binomial and Fisher tests, and the A/A verdict and infrastructure-asymmetry predicates built on them. |
 | `area/exam/tests.rs` | Parent of the exam's tests: the fixtures more than one of them needs (scripted runner and executor, seeded agents, trial rows). |
+| `area/exam/tests/design.rs` | The reuse cap, the seeded pair order and the seeded task draw. |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
 | `area/exam/tests/history.rs` | Exam result history: the validity migrations (0360-0362) and the v2 audit constraint on result rows. Also the ignored integrated check of migrations 0358..0362 on a copy of a production history snapshot; the source is only read. |
+| `area/exam/tests/kit.rs` | Fixtures of the v3 exam: a scripted runner with checkable replies, and seeders for probe tasks, candidates, v3 pairs and A/A pairs. |
 | `area/exam/tests/launch.rs` | The real `RunExamRunner` against a fake CLI: what the two conditions hand the runner (the principle reaches the prompt, and only it differs). |
 | `area/exam/tests/launch_config.rs` | The two conditions of a pair run on one recorded engine/model/effort/tool configuration, with no machine knowledge, and the result rows carry that audit. |
 | `area/exam/tests/protocol_v3.rs` | Exam protocol v3 schema (migrations 0378, 0379): the pair identity a valid result row must carry, the probe-task tables, and v2 rows staying readable without counting. |
 | `area/exam/tests/recurrence.rs` | Demotion of an area row by real use: the target failure recurring in runs that showed it. |
 | `area/exam/tests/rounds.rs` | One exam round: subject choice, which tasks, what each condition carries. |
+| `area/exam/tests/scoring.rs` | The graded scorer: each check kind, the final answer line, prompt-echo stripping and coding checks from the sandbox totals. |
 | `area/exam/tests/sprt.rs` | The pure SPRT decision: boundaries, fastest promotion and expiry, ties and the pair cap. |
 | `area/exam/tests/sprt_sim.rs` | Seeded Monte Carlo check of the SPRT rule's alpha and power with ties, the pair cap and task reuse. |
 | `area/exam/tests/stats.rs` | Known values and edges of the exact tests, and the thresholds of the A/A and infrastructure predicates. |

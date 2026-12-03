@@ -5,13 +5,16 @@ use super::*;
 use chrono::{TimeZone, Utc};
 use serde_json::json;
 
+mod design;
 mod expiry;
 mod history;
+mod kit;
 mod launch;
 mod launch_config;
 mod protocol_v3;
 mod recurrence;
 mod rounds;
+mod scoring;
 mod sprt;
 mod sprt_sim;
 mod stats;
@@ -290,6 +293,7 @@ impl ExamRunner for ScriptedRunner {
                 model: Some("scripted-model".to_string()),
                 effort: None,
                 prompt_hash: format!("prompt-{}-{}", principle.is_some(), task_prompt),
+                context_hash: context_hash(task_prompt),
             }),
         })
     }

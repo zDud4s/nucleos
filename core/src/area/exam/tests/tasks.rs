@@ -80,36 +80,6 @@ async fn add_task_stores_a_valid_key_and_live_tasks_hides_retired() {
 }
 
 #[test]
-fn research_score_is_case_and_whitespace_insensitive_cited_match() {
-    let key = json!({"answers": ["Paris  France"], "quote": "q"});
-    assert_eq!(
-        score(TaskKind::Research, &key, "It is  PARIS\nfrance."),
-        1.0
-    );
-    assert_eq!(score(TaskKind::Research, &key, "Lyon"), 0.0);
-}
-
-#[test]
-fn review_score_is_found_over_seeded() {
-    let key = json!({"seeded": [{"id":"d1","match":"off-by-one"},{"id":"d2","match":"(?i)null deref"},{"id":"d3","match":"leak"}]});
-    assert!(
-        (score(
-            TaskKind::Review,
-            &key,
-            "Found an off-by-one and a NULL deref"
-        ) - 2.0 / 3.0)
-            .abs()
-            < 1e-9
-    );
-    assert_eq!(score(TaskKind::Review, &key, ""), 0.0);
-}
-
-#[test]
-fn coding_pure_score_is_zero_never_a_judge() {
-    assert_eq!(score(TaskKind::Coding, &json!({}), "print(1)"), 0.0);
-}
-
-#[test]
 fn extract_code_takes_the_first_fenced_block() {
     assert_eq!(
         extract_code("x\n```python\nprint(1)\n```\ny\n```\nno\n```").as_deref(),
@@ -151,7 +121,7 @@ async fn a_missing_code_block_scores_zero_without_running_anything() {
     let key = json!({"tests":[{"input":"1","expected":"1"}],"language":"python"});
     let exec = FakeExec::panicking();
     assert!(
-        matches!(score_coding(&key, "I think the answer is 1", &exec).await, Scored::Score(s) if s == 0.0)
+        matches!(score_coding(&key, "I think the answer is 1", "p", None, &exec).await, Scored::Score(s) if s == 0.0)
     );
 }
 
@@ -160,7 +130,7 @@ async fn harness_result_line_becomes_passed_over_total() {
     let key = json!({"tests":[{"input":"1","expected":"1"},{"input":"2","expected":"2"}],"language":"python"});
     let exec = FakeExec::replying("noise\n{\"passed\":1,\"total\":2}");
     assert!(
-        matches!(score_coding(&key, "```python\nx\n```", &exec).await, Scored::Score(s) if (s - 0.5).abs() < 1e-9)
+        matches!(score_coding(&key, "```python\nx\n```", "p", None, &exec).await, Scored::Score(s) if (s - 0.5).abs() < 1e-9)
     );
 }
 
@@ -172,7 +142,7 @@ async fn an_infra_failure_is_never_a_score() {
         FakeExec::replying("harness crashed, no result line"),
     ] {
         assert!(matches!(
-            score_coding(&key, "```python\nx\n```", &exec).await,
+            score_coding(&key, "```python\nx\n```", "p", None, &exec).await,
             Scored::Infra(_)
         ));
     }
@@ -183,7 +153,7 @@ async fn a_broken_key_is_infra_not_zero() {
     let exec = FakeExec::panicking();
     let key = json!({"tests":[],"language":"python"});
     assert!(matches!(
-        score_coding(&key, "```python\nx\n```", &exec).await,
+        score_coding(&key, "```python\nx\n```", "p", None, &exec).await,
         Scored::Infra(_)
     ));
 }
@@ -192,7 +162,7 @@ async fn a_broken_key_is_infra_not_zero() {
 async fn the_work_dir_is_removed_and_lives_under_the_os_temp_dir() {
     let key = json!({"tests":[{"input":"1","expected":"1"}],"language":"python"});
     let exec = FakeExec::recording_dir();
-    let _ = score_coding(&key, "```python\nx\n```", &exec).await;
+    let _ = score_coding(&key, "```python\nx\n```", "p", None, &exec).await;
     let dir = exec.seen_dir().unwrap();
     assert!(dir.starts_with(std::env::temp_dir().join("nucleos-exam")));
     assert!(!dir.exists(), "removed after scoring");
@@ -203,9 +173,10 @@ async fn real_python_passes_a_correct_solution_when_available() {
     // Skips (Infra) when no interpreter is on PATH or the door cannot drive the child.
     let key = json!({"tests":[{"input":"3\n","expected":"6"}],"language":"python"});
     let out = "```python\nn=int(input())\nprint(n*2)\n```";
-    match score_coding(&key, out, &SandboxPython).await {
+    match score_coding(&key, out, "p", None, &SandboxPython).await {
         Scored::Score(s) => assert_eq!(s, 1.0),
         Scored::Infra(_) => {}
+        Scored::Graded(g) => panic!("a task without checks was graded: {g:?}"),
     }
 }
 
@@ -217,8 +188,9 @@ async fn real_python_candidate_cannot_read_the_expected_answers() {
 import os
 print(open('tests.json').read() if os.path.exists('tests.json') else 'nope')
 ```";
-    match score_coding(&key, out, &SandboxPython).await {
+    match score_coding(&key, out, "p", None, &SandboxPython).await {
         Scored::Score(s) => assert_eq!(s, 0.0),
         Scored::Infra(_) => {}
+        Scored::Graded(g) => panic!("a task without checks was graded: {g:?}"),
     }
 }
