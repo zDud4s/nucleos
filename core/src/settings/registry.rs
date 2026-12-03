@@ -656,6 +656,22 @@ mod tests {
         assert!(prepared_text("channels/telegram", &json!({"stream_edits": "maybe"})).is_err());
     }
 
+    /// A topic key that names no category refuses the write, and automatic topics default to on.
+    #[test]
+    fn the_channel_document_refuses_unknown_topic_keys() {
+        let text = prepared_text(
+            "channels/telegram",
+            &json!({"topics": {"falhas": "-100:4"}}),
+        )
+        .expect("a known category is accepted");
+        let config: ChannelConfig = serde_json::from_str(&text).unwrap();
+        assert!(config.topics_auto());
+        assert_eq!(config.topics["falhas"], "-100:4");
+        assert!(
+            prepared_text("channels/telegram", &json!({"topics": {"geral": "-100:1"}})).is_err()
+        );
+    }
+
     #[test]
     fn the_router_is_stored_in_its_canonical_form() {
         let text = prepared_text("router", &json!({"mode": " shadow ", "timeout_ms": 5})).unwrap();

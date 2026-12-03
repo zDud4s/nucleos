@@ -49,6 +49,11 @@ struct AnswerPayload {
     text: String,
 }
 
+#[derive(Deserialize)]
+struct CreateTopicPayload {
+    name: String,
+}
+
 /// The adapter-facing copy of a stored row, before degradation. `None` when the stored payload does
 /// not decode.
 fn build(id: i64, conversation: String, action: &str, payload: &str) -> Option<OutAction> {
@@ -83,6 +88,14 @@ fn build(id: i64, conversation: String, action: &str, payload: &str) -> Option<O
                 conversation,
                 action_ref: p.action_ref,
                 text: p.text,
+            })
+        }
+        "create_topic" => {
+            let p: CreateTopicPayload = serde_json::from_str(payload).ok()?;
+            Some(OutAction::CreateTopic {
+                id,
+                conversation,
+                name: p.name,
             })
         }
         _ => None,
@@ -179,7 +192,7 @@ async fn lease_once(
     // The oldest unsettled ordered row of each conversation, only if it is pending (a live lease
     // blocks its conversation), plus every due immediate row.
     let due: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT o.id, o.conversation, o.action, o.payload FROM channel_outbox o \
+        "SELECT o.id, o.conversation, COALESCE(o.verb, o.action), o.payload FROM channel_outbox o \
          WHERE o.channel = ?1 AND o.state = 'pending' AND o.due_at <= ?2 \
          AND (o.lane = 'immediate' OR (o.lane = 'ordered' AND o.id = \
               (SELECT MIN(x.id) FROM channel_outbox x \
@@ -317,7 +330,8 @@ mod tests {
         match action {
             OutAction::Send { id, .. }
             | OutAction::Edit { id, .. }
-            | OutAction::AnswerAction { id, .. } => *id,
+            | OutAction::AnswerAction { id, .. }
+            | OutAction::CreateTopic { id, .. } => *id,
         }
     }
 

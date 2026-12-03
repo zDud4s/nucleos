@@ -168,6 +168,8 @@ pub enum NewAction {
     },
     /// Immediate lane, expires in 60 s.
     AnswerAction { action_ref: String, text: String },
+    /// Immediate lane: a creation that is retrying must not hold back the home's messages.
+    CreateTopic { name: String, category: String },
 }
 
 /// Inserts a `pending` row, due now, inside the caller's transaction (the action and the mark that
@@ -180,6 +182,8 @@ pub async fn enqueue(
     subject: Option<Subject>,
     now: DateTime<Utc>,
 ) -> sqlx::Result<i64> {
+    // `verb` names what the `action` column cannot hold (see migration 0380).
+    let verb = matches!(action, NewAction::CreateTopic { .. }).then_some("create_topic");
     let (name, lane, payload, ttl) = match &action {
         NewAction::Send {
             reply_to,
@@ -217,6 +221,12 @@ pub async fn enqueue(
             serde_json::json!({ "action_ref": action_ref, "text": text }),
             Some(ANSWER_ACTION_TTL),
         ),
+        NewAction::CreateTopic { name, category } => (
+            "answer_action",
+            "immediate",
+            serde_json::json!({ "name": name, "category": category }),
+            None,
+        ),
     };
     let ttl: Option<Duration> = ttl.or(match class {
         Class::Notification => Some(NOTIFICATION_TTL),
@@ -234,8 +244,8 @@ pub async fn enqueue(
     }
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO channel_outbox (channel, conversation, lane, action, payload, class, \
-         subject, state, due_at, expires_at, attempts, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?) RETURNING id",
+         subject, state, due_at, expires_at, attempts, created_at, verb) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?) RETURNING id",
     )
     .bind(key.channel)
     .bind(&key.reference)
@@ -247,6 +257,7 @@ pub async fn enqueue(
     .bind(stamp(now))
     .bind(expires_at)
     .bind(stamp(now))
+    .bind(verb)
     .fetch_one(&mut *conn)
     .await?;
     Ok(id)
@@ -307,8 +318,8 @@ pub async fn release_all_and_wake(state: &AppState, channel: &str) -> sqlx::Resu
 
 /// Inside the caller's transaction (`access::forget`): every `pending` or `leased` action of
 /// `channel` addressed to a conversation that is no longer allowed becomes `failed` with reason
-/// `revoked`. Allowed = a remaining `channel_identities.conversation_ref` or one of
-/// `project_conversations`. Conservative: the outbox row does not know its parent, so the caller
+/// `revoked`. Allowed = a remaining `channel_identities.conversation_ref`, a category topic of
+/// such a chat, or one of `project_conversations`. Conservative: the outbox row does not know its parent, so the caller
 /// lists the threads still covered by a surviving parent in `project_conversations`.
 pub async fn revoke_unallowed(
     conn: &mut SqliteConnection,
@@ -324,12 +335,18 @@ pub async fn revoke_unallowed(
          WHERE channel = ? AND state IN ('pending', 'leased') \
          AND conversation NOT IN \
              (SELECT conversation_ref FROM channel_identities WHERE channel = ?) \
-         AND conversation NOT IN (SELECT value FROM json_each(?))",
+         AND conversation NOT IN (SELECT value FROM json_each(?)) \
+         AND conversation NOT IN \
+             (SELECT t.conversation_ref FROM channel_topics t JOIN channel_identities i \
+                  ON i.channel = t.channel \
+                 AND instr(t.conversation_ref, i.conversation_ref || ':') = 1 \
+              WHERE t.channel = ? AND t.conversation_ref IS NOT NULL)",
     )
     .bind(stamp(now))
     .bind(channel)
     .bind(channel)
     .bind(projects)
+    .bind(channel)
     .execute(&mut *conn)
     .await?;
     Ok(revoked.rows_affected())

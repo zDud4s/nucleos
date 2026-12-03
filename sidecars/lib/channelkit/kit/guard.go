@@ -26,6 +26,8 @@ func violates(caps contract.Capabilities, a contract.Action) bool {
 			mediaUnsupported(caps, v.Parts)
 	case contract.Edit:
 		return !caps.Edit || (len(v.Buttons) > 0 && !caps.Buttons) || mediaUnsupported(caps, v.Parts)
+	case contract.CreateTopic:
+		return !caps.Topics
 	}
 	return false
 }

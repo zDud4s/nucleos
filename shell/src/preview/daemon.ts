@@ -18,7 +18,7 @@ import type {
 } from "../data/projects";
 import type { CalendarConfigView, EventOccurrence } from "../data/calendar";
 import type { ChannelNotifyPolicy, FeedEntry, FeedSeen, FeedTimeline, NotifyPolicy, PendingNotification } from "../data/feed";
-import type { ChannelIdentities, ChannelsReadout, PairingCode, PairingStatus } from "../data/channels";
+import type { ChannelIdentities, ChannelsReadout, ChannelTopics, PairingCode, PairingStatus } from "../data/channels";
 import type { MachineSecret } from "../data/secrets";
 import type { Branches } from "../data/project-git";
 import type { ProjectReadings } from "../data/project-readings";
@@ -3552,6 +3552,21 @@ export const CHANNELS: ChannelsReadout = {
   ],
 };
 
+/** Telegram shows one category in each state; any other channel does not support topics. */
+export const CHANNEL_TOPICS: Record<string, ChannelTopics> = {
+  telegram: {
+    supported: true,
+    topics_auto: true,
+    topics: [
+      { category: "trabalho", state: "active", reason: null },
+      { category: "verificacao", state: "creating", reason: null },
+      { category: "limpeza", state: "stale", reason: null },
+      { category: "falhas", state: "unavailable", reason: "no_rights" },
+      { category: "outros", state: null, reason: null },
+    ],
+  },
+};
+
 export const CHANNEL_IDENTITIES: Record<string, ChannelIdentities> = {
   telegram: {
     channel: "telegram",
@@ -4314,6 +4329,15 @@ export function answer(path: string, init?: RequestInit): unknown {
     const body = JSON.parse(init.body as string) as { channel: string | null };
     // Clearing the primary only leaves `no_primary`; it never reseeds.
     return { primary: body.channel, reseeded: body.channel !== null && body.channel !== "telegram" };
+  }
+  const topicsRoute = /^\/channels\/([^/]+)\/topics(\/[^/]+\/recreate)?$/.exec(route);
+  if (topicsRoute !== null) {
+    if (topicsRoute[2] !== undefined) return undefined;
+    return CHANNEL_TOPICS[decodeURIComponent(topicsRoute[1])] ?? { supported: false, topics_auto: true, topics: [] };
+  }
+  if (path === "/settings/machine/channels%2Ftelegram") {
+    if (init?.method === "PUT") return { version: 2 };
+    return { body: { topics_auto: true }, version: 1, schema: { type: "object", properties: { topics_auto: { type: "boolean" } } } };
   }
   const channelRoute = /^\/channels\/([^/]+)\/(pairing|identities)(?:\/([^/]+)(\/home)?)?$/.exec(route);
   if (channelRoute !== null) {

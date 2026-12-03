@@ -53,6 +53,7 @@ fn hello_of(adapter: &AdapterHello) -> Hello {
             typing: caps.typing,
             threads: caps.threads,
             reply_to: caps.reply_to,
+            topics: caps.topics,
             // `HelloShape` already bounded it to 1..=1_000_000.
             max_text: u32::try_from(caps.max_text).unwrap_or(u32::MAX),
             media_in: caps.media_in.clone(),

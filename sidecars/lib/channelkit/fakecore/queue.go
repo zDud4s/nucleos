@@ -320,6 +320,8 @@ func conversationOf(a contract.Action) string {
 		return v.Conversation
 	case contract.AnswerAction:
 		return v.Conversation
+	case contract.CreateTopic:
+		return v.Conversation
 	}
 	return ""
 }
@@ -335,6 +337,9 @@ func withGeneration(a contract.Action, gen uint64) contract.Action {
 	case contract.AnswerAction:
 		v.Generation = gen
 		return v
+	case contract.CreateTopic:
+		v.Generation = gen
+		return v
 	}
 	return a
 }
@@ -348,6 +353,9 @@ func withID(a contract.Action, id uint64) contract.Action {
 		v.ID = id
 		return v
 	case contract.AnswerAction:
+		v.ID = id
+		return v
+	case contract.CreateTopic:
 		v.ID = id
 		return v
 	}
