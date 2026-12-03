@@ -242,6 +242,31 @@ export interface AnswerOwnerDecisionInput {
   widen_paths?: string[];
 }
 
+export interface AcceptProposalsResult {
+  accepted: number;
+  skipped: number;
+  failed: { id: string; reason: string }[];
+}
+
+/**
+ * Accept the proposed answer of every listed decision in one request. Not retried. Invalidates on
+ * failure too: the daemon may have answered some rows before the request broke.
+ */
+export function useAcceptProposals() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (ids: string[]) =>
+      apiFetch<AcceptProposalsResult>("/decisions/accept-proposals", {
+        method: "POST",
+        body: JSON.stringify({ ids }),
+      }),
+    retry: false,
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: keys.ownerDecisions.all });
+    },
+  });
+}
+
 /** Answer one decision. Not retried: a refused answer does not become a different one. */
 export function useAnswerOwnerDecision() {
   const queryClient = useQueryClient();

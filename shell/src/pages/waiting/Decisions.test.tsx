@@ -55,12 +55,48 @@ beforeEach(() => {
 });
 
 describe("DecisionsSection", () => {
-  it("groups by spec and tree, and has no bulk action", async () => {
+  it("groups by spec and tree, offering a bulk accept only where there are proposals", async () => {
     renderSection();
     await screen.findByTestId("owner-decision-d1");
     expect(screen.queryAllByText(/spec-x/).length).toBeGreaterThan(0);
     expect(screen.queryAllByText(/tree-a/).length).toBeGreaterThan(0);
-    expect(screen.queryByRole("button", { name: /accept all|answer all|every|bulk/i })).toBeNull();
+    // Only spec-x has a proposal.
+    expect(screen.getAllByRole("button", { name: /^Accept \d+ proposals?$/ })).toHaveLength(1);
+    const accept = screen.getByRole("button", { name: "Accept 1 proposal" });
+    expect(accept.parentElement?.closest("button")).toBeNull();
+  });
+
+  it("sends nothing when the confirmation is cancelled", async () => {
+    renderSection();
+    fireEvent.click(await screen.findByRole("button", { name: "Accept 1 proposal" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).queryByText("Which one?")).not.toBeNull();
+    expect(within(dialog).queryByText("Option A")).not.toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(apiFetch).not.toHaveBeenCalledWith("/decisions/accept-proposals", expect.anything());
+  });
+
+  it("accepts the listed proposals and keeps the outcome after the group is gone", async () => {
+    let accepted = false;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === "/decisions/accept-proposals") {
+        accepted = true;
+        return { accepted: 1, skipped: 2, failed: [{ id: "sq-9", reason: "already answered" }] };
+      }
+      if (path.startsWith("/decisions?status=open")) return accepted ? [] : open;
+      return [];
+    });
+    renderSection();
+    fireEvent.click(await screen.findByRole("button", { name: "Accept 1 proposal" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(screen.queryByTestId("owner-decision-sq-1")).toBeNull());
+    expect(apiFetch).toHaveBeenCalledWith("/decisions/accept-proposals", {
+      method: "POST",
+      body: JSON.stringify({ ids: ["sq-1"] }),
+    });
+    expect(screen.queryByText("Accepted 1 · Skipped 2 · Failed 1")).not.toBeNull();
+    expect(screen.queryByText("sq-9: already answered")).not.toBeNull();
   });
 
   it("filters by kind", async () => {
