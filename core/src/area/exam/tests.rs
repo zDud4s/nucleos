@@ -7,6 +7,7 @@ use serde_json::json;
 
 mod design;
 mod expiry;
+mod filter;
 mod history;
 mod kit;
 mod launch;
@@ -19,6 +20,7 @@ mod sprt;
 mod sprt_sim;
 mod stats;
 mod suspension;
+mod taskgen;
 mod tasks;
 mod validity;
 mod verdicts;
