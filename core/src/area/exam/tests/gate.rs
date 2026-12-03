@@ -66,7 +66,7 @@ async fn a_closed_decision_can_be_raised_again() {
 // ---- the effects gate ---------------------------------------------------------------------------
 
 use super::kit::{Call, KitRunner, Reply, seed_aa_fail, seed_aa_pass, seed_probe_set};
-use super::kit::{candidate_json, seed_unadmitted_candidates, seed_v3_pair};
+use super::kit::{candidate_json, seed_aa_pair, seed_unadmitted_candidates, seed_v3_pair};
 
 async fn blocked_reason(pool: &sqlx::SqlitePool) -> String {
     match effects_gate(pool, "research").await.unwrap() {
@@ -456,7 +456,11 @@ async fn aa_top_up_runs_before_principle_pairs_while_insufficient() {
         scalar(&pool, "SELECT COUNT(*) FROM area_exam_results").await,
         0
     );
-    seed_aa_pass(&pool, "research").await;
+    // A passing split, numbered past the pairs the first tick recorded.
+    for seq in 101..=140 {
+        let (a, b) = if seq <= 120 { (1.0, 0.0) } else { (0.0, 1.0) };
+        seed_aa_pair(&pool, "research", seq, seq, a, b, "kit", "kit-model").await;
+    }
     let second = tick(&pool, &runner, ExamPromotion::Suspended).await;
     assert!(second.pairs_run > 0);
     assert_eq!(second.aa_pairs, 0);
