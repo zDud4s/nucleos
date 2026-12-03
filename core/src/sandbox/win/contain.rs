@@ -133,7 +133,8 @@ fn group() -> GroupSid {
 #[ignore = "needs an elevated session and the installed sandbox"]
 async fn a_write_outside_the_grant_is_denied_at_every_listed_site() {
     let sid = WindowsOs.group_sid(GROUP).expect("the installed group");
-    let targets = super::grants::discover(&sid).expect("scan");
+    let program_data = super::grants::program_data().expect("ProgramData");
+    let targets = super::grants::discover(&sid, &[program_data], &[], &[]).expect("scan");
     let mut sites = super::grants::toolchain_paths();
     sites.extend(targets.write_open);
     sites.push(owner_profile());

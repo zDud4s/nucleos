@@ -588,14 +588,14 @@ fn launch(mut command: Command, profile: &Profile) -> io::Result<Contained> {
 }
 
 /// The daemon binary's door to `win::grants::grant_project_objects`, which says what it does:
-/// nothing when the sandbox is not installed. Blocking.
+/// nothing when the sandbox is not installed. `Ok(true)` only when the entry is in place.
+/// Blocking.
 #[cfg(windows)]
 pub fn grant_project_objects(
     data_dir: &std::path::Path,
     project_root: &std::path::Path,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     win::grants::grant_project_objects(data_dir, project_root)
-        .map(|_| ())
         .map_err(|e| io::Error::other(e.to_string()))
 }
 
