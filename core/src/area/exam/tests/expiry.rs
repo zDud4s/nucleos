@@ -1,6 +1,18 @@
 //! Expiry of area rows by area runs, idleness and age, and the exemptions.
 
+use super::kit::seed_probe_set;
 use super::*;
+
+#[tokio::test]
+async fn an_exhausted_in_flight_row_waits_180_days_not_60() {
+    let pool = crate::testdb::fresh_pool().await;
+    let k = trial_row_at(&pool, "coding", "x", "2026-08-01T00:00:00+00:00").await;
+    let now = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap(); // ~121 days
+    assert_eq!(expire_live(&pool, now).await.unwrap(), 0);
+    assert_eq!(row_status(&pool, k).await, "active");
+    let later = Utc.with_ymd_and_hms(2027, 2, 15, 0, 0, 0).unwrap();
+    assert_eq!(expire_live(&pool, later).await.unwrap(), 1);
+}
 
 /// `n` real runs of `agent` in `project`, created after every fixture trial start.
 async fn seed_area_runs(pool: &sqlx::SqlitePool, agent: &str, n: usize, project: &str) {
@@ -66,6 +78,7 @@ async fn an_in_flight_row_never_shown_in_100_area_runs_expires_counting_all_proj
     let pool = crate::testdb::fresh_pool().await;
     seed_agent(&pool, "c1", Some("coding"), "package").await;
     let k = trial_row_at(&pool, "coding", "x", "2026-11-01T00:00:00+00:00").await;
+    seed_probe_set(&pool, "coding", k, 1, "coding").await;
     seed_area_runs(&pool, "c1", 60, "projA").await;
     seed_area_runs(&pool, "c1", 40, "projB").await;
     let now = Utc.with_ymd_and_hms(2026, 11, 20, 0, 0, 0).unwrap();
@@ -78,12 +91,14 @@ async fn ninety_nine_area_runs_do_not_expire_it_and_a_shown_row_is_exempt_from_i
     let pool = crate::testdb::fresh_pool().await;
     seed_agent(&pool, "c1", Some("coding"), "package").await;
     let idle = trial_row_at(&pool, "coding", "x", "2026-11-01T00:00:00+00:00").await;
+    seed_probe_set(&pool, "coding", idle, 1, "coding").await;
     seed_area_runs(&pool, "c1", 99, "projA").await;
     let now = Utc.with_ymd_and_hms(2026, 11, 20, 0, 0, 0).unwrap();
     assert_eq!(expire_live(&pool, now).await.unwrap(), 0);
     assert_eq!(row_status(&pool, idle).await, "active");
     let shown = trial_row_at(&pool, "coding", "y", "2026-11-01T00:00:00+00:00").await;
     set_shown_count(&pool, shown, 1).await;
+    seed_probe_set(&pool, "coding", shown, 1, "coding").await;
     seed_area_runs(&pool, "c1", 5, "projB").await; // 104 runs total
     expire_live(&pool, now).await.unwrap();
     assert_eq!(row_status(&pool, shown).await, "active");
@@ -121,6 +136,9 @@ async fn age_expires_in_flight_rows_at_60_days_and_waiting_rows_only_at_180() {
         trial_row_at(&pool, "coding", "c", old).await,
         trial_row_at(&pool, "coding", "d", old).await,
     ];
+    for k in &rows[..3] {
+        seed_probe_set(&pool, "coding", *k, 1, "coding").await;
+    }
     let now = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap();
     assert_eq!(expire_live(&pool, now).await.unwrap(), 3);
     assert_eq!(row_status(&pool, rows[3]).await, "active"); // a waiting row survives 121 days

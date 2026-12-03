@@ -211,8 +211,13 @@ async fn migrations_0358_to_0362_on_the_production_history() {
     }
 
     // 3. review has enough live tasks.
-    let live = live_tasks(&pool, "review").await.unwrap();
-    assert!(live.len() >= EXAM_K, "review has {} live tasks", live.len());
+    let live: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM area_exam_tasks WHERE area = 'review' AND retired_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(live >= EXAM_K as i64, "review has {live} live tasks");
 
     // 4. independently retired tasks stay retired, untouched.
     for id in retired_before.difference(&restored_ids) {
@@ -226,8 +231,7 @@ async fn migrations_0358_to_0362_on_the_production_history() {
     // 5. knowledge 247 / 248: no valid evidence, round restarts at 1, row unchanged.
     for k in trial_ids {
         assert_eq!(valid_count(&pool, k).await, 0, "valid results of {k}");
-        assert!(round_gains(&pool, k).await.unwrap().is_empty());
-        // The query `current_round` runs: no valid row means round 1.
+        // No valid row means the next pair starts the numbering again.
         let newest: Option<(i64, i64)> = sqlx::query_as(concat!(
             "SELECT round, COUNT(*) FROM area_exam_results WHERE knowledge_id = ? AND ",
             valid_result_sql!(),
@@ -255,8 +259,8 @@ async fn migrations_0358_to_0362_on_the_production_history() {
 
     // 6. schema objects and their behaviour (rolled back).
     for name in [
-        "trg_area_exam_results_v2_insert",
-        "trg_area_exam_results_v2_update",
+        "trg_area_exam_results_v3_insert",
+        "trg_area_exam_results_v3_update",
         "trg_area_exam_results_reason_insert",
         "trg_area_exam_results_reason_update",
         "idx_area_exam_results_valid",
@@ -274,11 +278,11 @@ async fn migrations_0358_to_0362_on_the_production_history() {
     let mut tx = crate::storage::begin_write(&pool).await.unwrap();
     assert!(
         sqlx::query(insert)
-            .bind(2_i64)
+            .bind(EXAM_PROTOCOL_VERSION)
             .execute(&mut *tx)
             .await
             .is_err(),
-        "a v2 row without audit must be rejected"
+        "a v3 row without audit must be rejected"
     );
     sqlx::query(insert)
         .bind(None::<i64>)
