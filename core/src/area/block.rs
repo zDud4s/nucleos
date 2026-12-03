@@ -46,11 +46,29 @@ fn line(prefix: &str, row: &Row) -> String {
 }
 
 /// Builds the block for area `slug`. `task_text` is accepted for the contract; the order does not
-/// depend on the task (the principles are always in the prompt).
+/// depend on the task (the principles are always in the prompt). Principles on trial are included
+/// only while the owner's study setting is on.
 pub async fn build_block(
     pool: &SqlitePool,
     slug: &str,
+    task_text: &str,
+) -> sqlx::Result<AreaBlock> {
+    build_block_with(
+        pool,
+        slug,
+        task_text,
+        crate::area::settings::study_enabled(),
+    )
+    .await
+}
+
+/// [`build_block`] with the study switch passed in: permanent principles are always injected, the
+/// trial ones (up to `AREA_TRIAL_LINES`) only when `include_trial`.
+pub async fn build_block_with(
+    pool: &SqlitePool,
+    slug: &str,
     _task_text: &str,
+    include_trial: bool,
 ) -> sqlx::Result<AreaBlock> {
     // Exam gain first (0 when the row has no exam), then recency, then id. Green rate is not used.
     let permanent_sql = format!(
@@ -63,15 +81,19 @@ pub async fn build_block(
         .bind(slug)
         .fetch_all(pool)
         .await?;
-    let trial: Vec<Row> = sqlx::query_as(
-        "SELECT id, title, body FROM knowledge
-         WHERE scope_kind = 'area' AND scope_id = ? AND status = 'active' AND trial = 1
-         ORDER BY COALESCE(trial_started_at, created_at), id LIMIT ?",
-    )
-    .bind(slug)
-    .bind(AREA_TRIAL_LINES as i64)
-    .fetch_all(pool)
-    .await?;
+    let trial: Vec<Row> = if include_trial {
+        sqlx::query_as(
+            "SELECT id, title, body FROM knowledge
+             WHERE scope_kind = 'area' AND scope_id = ? AND status = 'active' AND trial = 1
+             ORDER BY COALESCE(trial_started_at, created_at), id LIMIT ?",
+        )
+        .bind(slug)
+        .bind(AREA_TRIAL_LINES as i64)
+        .fetch_all(pool)
+        .await?
+    } else {
+        Vec::new()
+    };
     if permanent.is_empty() && trial.is_empty() {
         return Ok(AreaBlock::default());
     }
