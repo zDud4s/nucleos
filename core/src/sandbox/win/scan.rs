@@ -266,7 +266,8 @@ pub struct Targets {
     pub secret_files: Vec<PathBuf>,
     /// `.ssh` and `.aws` directories outside the profile: they need a read denial.
     pub secret_dirs: Vec<PathBuf>,
-    /// Objects whose explicit or protected DACL lets the group write: they need a write denial.
+    /// Directories whose explicit or protected DACL lets the group write: they need a write
+    /// denial.
     pub write_open: Vec<PathBuf>,
     pub skipped: u64,
 }
@@ -302,16 +303,36 @@ fn is_forbidden_target(path: &Path, profile: &Path) -> bool {
     path.parent().is_none() || within(profile, path)
 }
 
-/// Finds the targets under `roots`. Secrets are looked for outside `profile` (which is protected by
-/// default) and outside noise directories; write-open objects are looked for everywhere.
+/// A write denial on `path` would be inherited by a `protected` directory (the daemon's data and
+/// units folders), and a denial beats the write grant a unit gets there.
+fn covers_protected(path: &Path, protected: &[PathBuf]) -> bool {
+    protected.iter().any(|p| within(p, path))
+}
+
+/// Finds the targets of model C. Write-open directories are looked for under `write_roots` only,
+/// never on a `protected` directory or above one. Secrets are looked for under `write_roots` and
+/// `secret_roots`, outside `profile` (which is protected by default) and noise directories.
 pub fn discover_targets(
-    roots: &[PathBuf],
+    write_roots: &[PathBuf],
+    secret_roots: &[PathBuf],
     profile: &Path,
+    protected: &[PathBuf],
     check: &mut dyn FnMut(&Path) -> Inspected,
 ) -> Targets {
     let mut targets = Targets::default();
-    let unreadable = walk(roots, &mut |path, is_dir, noisy| {
-        if is_forbidden_target(path, profile) {
+    let secret = |targets: &mut Targets, path: &Path, is_dir: bool, noisy: bool| {
+        if noisy || is_forbidden_target(path, profile) || within(path, profile) {
+            return;
+        }
+        if is_dir && matches!(lower_name(path).as_str(), ".ssh" | ".aws") {
+            targets.secret_dirs.push(path.to_path_buf());
+        } else if !is_dir && is_secret_file(path) {
+            targets.secret_files.push(path.to_path_buf());
+        }
+    };
+    let unreadable = walk(write_roots, &mut |path, is_dir, noisy| {
+        secret(&mut targets, path, is_dir, noisy);
+        if !is_dir || is_forbidden_target(path, profile) || covers_protected(path, protected) {
             return;
         }
         match check(path) {
@@ -321,13 +342,10 @@ pub fn discover_targets(
             }
             Ok(_) => {}
         }
-        if !noisy && !within(path, profile) {
-            if is_dir && matches!(lower_name(path).as_str(), ".ssh" | ".aws") {
-                targets.secret_dirs.push(path.to_path_buf());
-            } else if !is_dir && is_secret_file(path) {
-                targets.secret_files.push(path.to_path_buf());
-            }
-        }
+    });
+    targets.skipped += unreadable;
+    let unreadable = walk(secret_roots, &mut |path, is_dir, noisy| {
+        secret(&mut targets, path, is_dir, noisy);
     });
     targets.skipped += unreadable;
     for list in [
@@ -755,7 +773,8 @@ mod tests {
             std::fs::write(path, "").unwrap();
         }
 
-        let targets = discover_targets(&[root.to_path_buf()], &profile, &mut |_| Ok(None));
+        let targets =
+            discover_targets(&[], &[root.to_path_buf()], &profile, &[], &mut |_| Ok(None));
 
         assert_eq!(
             targets.secret_files,
@@ -772,10 +791,33 @@ mod tests {
         let profile = root.join("users").join("owner");
         std::fs::create_dir_all(profile.join("open")).unwrap();
 
-        let targets = discover_targets(&[root.to_path_buf()], &profile, &mut |_| Ok(Some(MODIFY)));
+        let targets = discover_targets(&[root.to_path_buf()], &[], &profile, &[], &mut |_| {
+            Ok(Some(MODIFY))
+        });
 
         assert_eq!(targets.write_open, vec![profile.join("open")]);
         assert!(is_forbidden_target(Path::new(r"C:\"), &profile));
+    }
+
+    #[test]
+    fn the_units_folder_and_what_is_above_it_never_get_a_write_denial() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let units = root.join("app").join("sandbox").join("units");
+        std::fs::create_dir_all(&units).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("other").join("file"), "").unwrap();
+
+        let targets = discover_targets(
+            &[root.to_path_buf()],
+            &[],
+            &root.join("profile"),
+            std::slice::from_ref(&units),
+            &mut |_| Ok(Some(MODIFY)),
+        );
+
+        // Neither the units folder nor an ancestor, and no plain file.
+        assert_eq!(targets.write_open, vec![root.join("other")]);
     }
 
     #[test]

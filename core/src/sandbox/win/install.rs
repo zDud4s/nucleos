@@ -9,8 +9,8 @@
 use std::path::Path;
 
 use super::accounts::{self, DEFAULT_POOL_SIZE};
-use super::acl::{self, AceRecord, AceSpec};
-use super::registry::{Change, InstallRegistry};
+use super::acl::{self, AceRecord, AceSpec, Applied};
+use super::registry::{self, Change, InstallRegistry};
 use super::wfp;
 use crate::secrets::SecretStore;
 
@@ -43,8 +43,8 @@ pub trait SandboxOs {
     fn group_sid(&self, name: &str) -> Result<String, OsError>;
     /// Whether exactly this entry is already on its object.
     fn has_ace(&self, record: &AceRecord) -> Result<bool, OsError>;
-    /// Writes the entry `spec` describes on `path`.
-    fn add_ace(&self, path: &Path, spec: &AceSpec) -> Result<(), OsError>;
+    /// Writes the entry `spec` describes on `path`, and says whether it was already there.
+    fn add_ace(&self, path: &Path, spec: &AceSpec) -> Result<Applied, OsError>;
     /// Removes the entry; one that is not there is not an error.
     fn remove_ace(&self, record: &AceRecord) -> Result<(), OsError>;
     /// Creates every persistent WFP object of [`wfp::items`] for `group`, all or none.
@@ -163,6 +163,8 @@ pub fn install(
     pool_size: usize,
     password: &mut dyn FnMut() -> String,
 ) -> Result<(), InstallError> {
+    // Held to the end: no other writer may save the list while this one is in memory.
+    let _lock = registry::lock(data_dir).map_err(list_err)?;
     let mut list = InstallRegistry::load(data_dir).map_err(list_err)?;
     registered(
         &mut list,
@@ -221,6 +223,7 @@ pub fn uninstall(
     secrets: &dyn SecretStore,
     data_dir: &Path,
 ) -> Result<Vec<InstallError>, InstallError> {
+    let _lock = registry::lock(data_dir).map_err(list_err)?;
     let mut list = InstallRegistry::load(data_dir).map_err(list_err)?;
     let mut failed = Vec::new();
     let mut kept = Vec::new();
@@ -459,10 +462,8 @@ impl SandboxOs for WindowsOs {
         acl::is_present(record).map_err(|e| OsError::Other(e.to_string()))
     }
 
-    fn add_ace(&self, path: &Path, spec: &AceSpec) -> Result<(), OsError> {
-        acl::apply(path, spec)
-            .map(drop)
-            .map_err(|e| OsError::Other(e.to_string()))
+    fn add_ace(&self, path: &Path, spec: &AceSpec) -> Result<Applied, OsError> {
+        acl::apply(path, spec).map_err(|e| OsError::Other(e.to_string()))
     }
 
     fn remove_ace(&self, record: &AceRecord) -> Result<(), OsError> {
@@ -497,6 +498,72 @@ mod tests {
         members: Mutex<BTreeSet<(String, String)>>,
         wfp: Mutex<BTreeSet<String>>,
         aces: Mutex<Vec<AceRecord>>,
+        /// `has_ace` misses what is there, as when someone writes the entry right after it.
+        blind: Mutex<bool>,
+        /// Appended to the list by "another writer" during the next `add_ace`.
+        foreign: Mutex<Option<Change>>,
+    }
+
+    #[test]
+    fn an_entry_found_already_present_when_written_is_taken_off_the_list() {
+        use super::super::grants::{self, Plan};
+
+        let data = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let secrets = InMemorySecrets::default();
+        let os = FakeOs::new(data.path());
+        let mut password = || "password".to_string();
+        install(&os, &secrets, data.path(), 1, &mut password).unwrap();
+
+        let sid = super::super::acl::GroupSid::new(&os.group_sid(GROUP).unwrap()).unwrap();
+        let before = acl::record_for(tools.path(), &AceSpec::toolchain_grant(&sid)).unwrap();
+        os.aces.lock().unwrap().push(before.clone());
+        *os.blind.lock().unwrap() = true;
+        let plan = Plan {
+            toolchain: vec![tools.path().to_path_buf()],
+            ..Plan::default()
+        };
+        assert!(
+            grants::add_aces(&os, data.path(), &plan)
+                .unwrap()
+                .added
+                .is_empty()
+        );
+
+        assert!(uninstall(&os, &secrets, data.path()).unwrap().is_empty());
+        assert_eq!(*os.aces.lock().unwrap(), vec![before]);
+    }
+
+    #[test]
+    fn the_list_is_reloaded_before_each_append() {
+        use super::super::grants::{self, Plan};
+
+        let data = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let secrets = InMemorySecrets::default();
+        let os = FakeOs::new(data.path());
+        let mut password = || "password".to_string();
+        install(&os, &secrets, data.path(), 1, &mut password).unwrap();
+
+        let other = Change::Other {
+            what: "written by another process".into(),
+        };
+        *os.foreign.lock().unwrap() = Some(other.clone());
+        let plan = Plan {
+            toolchain: vec![first.path().to_path_buf(), second.path().to_path_buf()],
+            ..Plan::default()
+        };
+        assert_eq!(
+            grants::add_aces(&os, data.path(), &plan)
+                .unwrap()
+                .added
+                .len(),
+            2
+        );
+
+        let list = InstallRegistry::load(data.path()).unwrap();
+        assert!(list.entries.contains(&other));
     }
 
     #[test]
@@ -566,6 +633,8 @@ mod tests {
                 members: Default::default(),
                 wfp: Default::default(),
                 aces: Default::default(),
+                blind: Default::default(),
+                foreign: Default::default(),
             }
         }
 
@@ -627,17 +696,25 @@ mod tests {
             Ok("S-1-5-21-1-2-3-1001".into())
         }
         fn has_ace(&self, record: &AceRecord) -> Result<bool, OsError> {
-            Ok(self.aces.lock().unwrap().contains(record))
+            Ok(!*self.blind.lock().unwrap() && self.aces.lock().unwrap().contains(record))
         }
-        fn add_ace(&self, path: &Path, spec: &AceSpec) -> Result<(), OsError> {
+        fn add_ace(&self, path: &Path, spec: &AceSpec) -> Result<Applied, OsError> {
             let record = acl::record_for(path, spec).unwrap();
             self.assert_listed(Change::Ace {
                 record: record.clone(),
             });
             let op = format!("+ace {}", record.path.display());
             self.ops.lock().unwrap().push(op);
-            self.aces.lock().unwrap().push(record);
-            Ok(())
+            if let Some(change) = self.foreign.lock().unwrap().take() {
+                let mut list = InstallRegistry::load(self.data_dir).unwrap();
+                list.append_and_save(self.data_dir, change).unwrap();
+            }
+            let mut aces = self.aces.lock().unwrap();
+            if aces.contains(&record) {
+                return Ok(Applied::AlreadyPresent(record));
+            }
+            aces.push(record.clone());
+            Ok(Applied::Added(record))
         }
         fn remove_ace(&self, record: &AceRecord) -> Result<(), OsError> {
             let op = format!("-ace {}", record.path.display());

@@ -887,22 +887,21 @@ fn sandbox_data_dir() -> Option<PathBuf> {
 /// failure is logged and never fails the registration.
 #[cfg(windows)]
 async fn grant_sandbox_objects(data_dir: Option<PathBuf>, root: PathBuf) {
-    // The install list has no lock of its own, so two registrations must not write it at once.
-    static INSTALL_LIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     let Some(data_dir) = data_dir else {
         return;
     };
+    // The install list has its own cross-process lock, so no guard is needed here.
     let granted = tokio::task::spawn_blocking(move || {
-        let _guard = INSTALL_LIST
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::sandbox::grant_project_objects(&data_dir, &root)
     })
     .await
     .unwrap_or_else(|error| Err(std::io::Error::other(error)));
-    if let Err(error) = granted {
-        tracing::warn!(%error, "the sandbox grant on a project's git objects was not added");
+    match granted {
+        Ok(true) => {}
+        Ok(false) => tracing::debug!("no sandbox grant on a project's git objects"),
+        Err(error) => {
+            tracing::warn!(%error, "the sandbox grant on a project's git objects was not added");
+        }
     }
 }
 

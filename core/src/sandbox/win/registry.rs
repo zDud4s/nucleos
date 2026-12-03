@@ -5,11 +5,33 @@
 //! here touches an account, a group or the registry.
 
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// File name of the list inside the data dir.
 pub const FILE: &str = "sandbox-install.json";
+
+/// File name of the lock every writer of the list holds around load, change and save.
+pub const LOCK_FILE: &str = "sandbox-install.lock";
+
+/// The exclusive, cross-process hold on the list. Released on drop.
+#[derive(Debug)]
+pub struct ListLock {
+    _file: std::fs::File,
+}
+
+/// Takes the lock under `data_dir`, waiting for whoever holds it. Not reentrant: a second call
+/// while this process already holds it blocks.
+pub fn lock(data_dir: &Path) -> io::Result<ListLock> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join(LOCK_FILE))?;
+    file.lock()?;
+    Ok(ListLock { _file: file })
+}
 
 /// One change the installer makes (or is about to make).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,10 +90,12 @@ impl InstallRegistry {
     pub fn save(&self, data_dir: &Path) -> io::Result<()> {
         let path = Self::path(data_dir);
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(self).map_err(io::Error::other)?,
-        )?;
+        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        // On disk before the rename, so a crash cannot leave an empty list under the real name.
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, &path)
     }
 
