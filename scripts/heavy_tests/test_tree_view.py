@@ -216,7 +216,7 @@ class TreeViewTests(unittest.TestCase):
 
     def test_status_before_first_overview_is_loading_with_elapsed_seconds(self):
         s = dict(snap(None), started_at=NOW - 42)
-        self.assertEqual(T.status_lines(s, NOW), ["loading trees… (overview takes ~1 min) 42s"])
+        self.assertEqual(T.status_lines(s, NOW), ["loading trees… (overview takes ~3 min) 42s"])
         out = self.render(s)
         self.assertIn("loading trees…", out[1])
 
@@ -426,13 +426,110 @@ class AttentionTests(unittest.TestCase):
         self.assertTrue(any("BROKER  jobs 1" in l for l in out))
 
 
+class WindowsRecordTests(unittest.TestCase):
+    """KEY_EVENT records -> key names, with fabricated records (no real console)."""
+
+    def test_arrows_and_navigation_keys_map_by_virtual_key_code(self):
+        for vk, name in ((0x26, "up"), (0x28, "down"), (0x21, "pgup"), (0x22, "pgdn"),
+                         (0x0D, "enter"), (0x1B, "esc"), (0x08, "backspace")):
+            self.assertEqual(T.record_keys(True, vk, "\x00", 1), [name])
+        # the char of an arrow record is NUL or a control code: the vk wins
+        self.assertEqual(T.record_keys(True, 0x28, "P", 1), ["down"])
+
+    def test_key_up_modifiers_and_nul_make_no_key(self):
+        self.assertEqual(T.record_keys(False, 0x28, "\x00", 1), [])
+        self.assertEqual(T.record_keys(True, 0x10, "\x00", 1), [])  # Shift
+        self.assertEqual(T.record_keys(True, 0x11, "", 1), [])
+
+    def test_letters_and_digits_use_the_char_and_case_follows_keep_case(self):
+        self.assertEqual(T.record_keys(True, 0x4A, "J", 1), ["j"])
+        self.assertEqual(T.record_keys(True, 0x4A, "J", 1, keep_case=True), ["J"])
+        self.assertEqual(T.record_keys(True, 0x31, "1", 1), ["1"])
+        self.assertEqual(T.record_keys(True, 0xBF, "à", 1, keep_case=True), ["à"])  # typed a-grave
+
+    def test_repeat_count_repeats_the_key(self):
+        self.assertEqual(T.record_keys(True, 0x28, "\x00", 3), ["down"] * 3)
+        self.assertEqual(T.record_keys(True, 0x28, "\x00", 0), ["down"])
+
+    def test_keys_reads_a_burst_of_records_in_order_and_logs_vk_and_char(self):
+        import os
+        import tempfile
+        fd, path = tempfile.mkstemp()
+        os.close(fd)
+        try:
+            with mock.patch.dict(os.environ, {"HEAVY_WATCH_KEYLOG": path}):
+                keys = T.Keys()
+            keys.tty = True
+
+            class Fake:
+                calls = 0
+
+                def wait(self, ms):
+                    return True
+
+                def pending(self):
+                    Fake.calls += 1
+                    if Fake.calls > 1:
+                        return []
+                    return [(True, 0x28, "\x00", 1), (False, 0x28, "\x00", 1), (True, 0x28, "\x00", 1),
+                            (True, 0x26, "\x00", 1), (True, 0x51, "q", 1)]
+            keys._win = Fake()
+            self.assertEqual(keys.read_all(), ["down", "down", "up", "q"])
+            text = open(path, encoding="utf-8").read()
+            self.assertIn("vk=0x28", text)
+            self.assertIn("'q'", text)
+            self.assertEqual(keys.wait_keys(0.05), [])  # nothing pending: returns at the deadline
+        finally:
+            os.unlink(path)
+
+
+class SelectionStepTests(unittest.TestCase):
+    def press(self, ui, order, *keys):
+        for k in keys:
+            ui = T.handle_key(ui, k, order)
+        return ui
+
+    def test_each_key_steps_exactly_one_item(self):
+        order = [f"i{n}" for n in range(8)]
+        ui = {"screen": "list", "sel": "i3"}
+        self.assertEqual(self.press(ui, order, "down")["sel"], "i4")
+        self.assertEqual(self.press(ui, order, "up")["sel"], "i2")
+        self.assertEqual(self.press(ui, order, "down", "down", "up")["sel"], "i4")
+
+    def test_selection_follows_the_id_across_a_reorder_then_steps_one(self):
+        ui = self.press({"screen": "list", "sel": "i3"}, ["i0", "i1", "i2", "i3", "i4"], None)
+        shuffled = ["i4", "i3", "i0", "i2", "i1"]
+        ui = self.press(ui, shuffled, None)
+        self.assertEqual(ui["sel"], "i3")
+        self.assertEqual(self.press(ui, shuffled, "down")["sel"], "i0")
+
+    def test_a_vanished_selection_moves_to_the_nearest_neighbour_not_the_top(self):
+        order = ["a", "b", "c", "d", "e"]
+        ui = self.press({"screen": "list", "sel": "c"}, order, None)
+        ui = self.press(ui, ["a", "b", "d", "e"], None)  # c finished
+        self.assertEqual(ui["sel"], "d")
+        ui = self.press({"screen": "list", "sel": "e"}, order, None)
+        ui = self.press(ui, ["a", "b", "c", "d"], None)  # the last one vanished: the one above
+        self.assertEqual(ui["sel"], "d")
+        # a neighbour that vanished too is skipped
+        ui = self.press({"screen": "list", "sel": "b"}, order, None)
+        ui = self.press(ui, ["a", "e"], None)
+        self.assertEqual(ui["sel"], "e")
+
+    def test_the_next_press_after_a_vanish_steps_from_the_neighbour(self):
+        order = ["a", "b", "c", "d", "e"]
+        ui = self.press({"screen": "list", "sel": "c"}, order, None)
+        ui = self.press(ui, ["a", "b", "d", "e"], "down")
+        self.assertEqual(ui["sel"], "e")
+
+
 class KeyStateTests(unittest.TestCase):
     ORDER = ["a", "b", "c"]
 
     def step(self, state, *keys):
         for k in keys:
             state = T.handle_key(state, k, self.ORDER)
-        return state
+        return {k: v for k, v in state.items() if k != "_order"}  # the remembered list is not under test
 
     def test_selection_moves_and_clamps(self):
         s = {"screen": "list", "sel": None}
@@ -455,8 +552,8 @@ class KeyStateTests(unittest.TestCase):
         self.assertEqual(s["sel"], "a")
 
     def test_enter_with_nothing_to_select_stays_on_the_list(self):
-        self.assertEqual(T.handle_key({"screen": "list", "sel": None}, "enter", []),
-                         {"screen": "list", "sel": None})
+        out = T.handle_key({"screen": "list", "sel": None}, "enter", [])
+        self.assertEqual((out["screen"], out["sel"]), ("list", None))
 
     def test_decode_windows_and_posix_arrows(self):
         feed = lambda *c: iter(c).__next__  # noqa: E731
@@ -778,6 +875,102 @@ class WaitingTreeTests(unittest.TestCase):
     def test_progress_without_nodes_ignores_dropped_branches(self):
         t = tree("t1", branches=("merged", "dropped", "dropped", "building"))
         self.assertEqual(T.leaf_stats(t, []), (1, 2))
+
+
+def parked_tree(tid, secs):
+    t = tree(tid, branches=("parked", "merged"), ago=40 * 3600)
+    t["waiting"] = [waitq("Tree x had only parked branches", secs=secs)]
+    t["waiting_on_owner"] = True
+    return t
+
+
+class KeyInputTests(unittest.TestCase):
+    """Windows console and VT key forms, a lone ESC, queued keys and selection across a reorder."""
+
+    @staticmethod
+    def feed(*chars):
+        it = iter(chars)
+        return lambda: next(it, None)
+
+    def test_windows_prefix_arrows_and_page_keys(self):
+        for pre in ("\x00", "\xe0"):
+            for ch, name in (("H", "up"), ("P", "down"), ("I", "pgup"), ("Q", "pgdn")):
+                self.assertEqual(T.decode_key(pre, self.feed(ch)), name)
+        self.assertIsNone(T.decode_key("\xe0", self.feed("K")))  # left arrow: ignored
+
+    def test_vt_sequences_as_sent_under_conpty(self):
+        d = lambda *c: T.decode_key("\x1b", self.feed(*c))  # noqa: E731
+        self.assertEqual(d("[", "A"), "up")
+        self.assertEqual(d("[", "B"), "down")
+        self.assertEqual(d("O", "A"), "up")
+        self.assertEqual(d("O", "B"), "down")
+        self.assertEqual(d("[", "5", "~"), "pgup")
+        self.assertEqual(d("[", "6", "~"), "pgdn")
+        self.assertEqual(d("[", "1", ";", "5", "A"), "up")  # with a modifier
+        self.assertIsNone(d("[", "C"))  # right arrow: ignored, and no stray letter
+
+    def test_lone_escape_is_back(self):
+        self.assertEqual(T.decode_key("\x1b", self.feed()), "esc")
+        self.assertEqual(T.decode_key("\x1b", self.feed("x")), "esc")
+
+    def test_keys_read_all_keeps_a_burst_in_order(self):
+        keys = T.Keys()
+        keys.tty = True
+        chars = iter(["\xe0", "P", "\x1b", "[", "B", "j", "\x1b"])
+        keys._getch = lambda timeout=0.0, after_prefix=False: next(chars, None)
+        self.assertEqual(keys.read_all(), ["down", "down", "j", "esc"])
+
+    def test_keylog_records_raw_chars_and_decoded_keys(self):
+        import os
+        import tempfile
+        fd, path = tempfile.mkstemp()
+        os.close(fd)
+        try:
+            with mock.patch.dict(os.environ, {"HEAVY_WATCH_KEYLOG": path}):
+                keys = T.Keys()
+            keys.log("raw 'x'")
+            keys.log("key 'x'")
+            text = open(path, encoding="utf-8").read()
+            self.assertIn("raw 'x'", text)
+            self.assertIn("key 'x'", text)
+        finally:
+            os.unlink(path)
+
+    def test_queued_keys_are_all_applied_before_one_redraw(self):
+        ui = {"screen": "list", "sel": "a"}
+        screen, ui, quit_ = W.apply_keys(["down", "down", "up", "down"], "trees", ui, ["a", "b", "c", "d"])
+        self.assertEqual((screen, ui["sel"], quit_), ("trees", "c", False))
+        screen, ui, quit_ = W.apply_keys(["enter", "esc", "b"], "trees", ui, ["a", "b", "c", "d"])
+        self.assertEqual((screen, ui["screen"], quit_), ("broker", "list", False))
+        self.assertTrue(W.apply_keys(["down", "q", "down"], "trees", ui, ["a"])[2])
+
+    def test_keys_work_with_no_selection_yet(self):
+        ui = {"screen": "list", "sel": None}
+        _, ui, _ = W.apply_keys(["down"], "trees", ui, ["a", "b"])
+        self.assertIsNotNone(ui["sel"])
+        _, ui, _ = W.apply_keys(["enter"], "trees", {"screen": "list", "sel": None}, ["a", "b"])
+        self.assertEqual(ui["screen"], "detail")
+
+    def test_selection_stays_and_is_in_view_when_the_snapshot_reorders(self):
+        trees = [parked_tree(f"p{i:03}", 10000 - i) for i in range(60)]
+        order = T.selectable_ids(snap(trees), None, NOW)
+        ui = {"screen": "list", "sel": order[40]}
+        _, ui, _ = W.apply_keys([], "trees", ui, order)
+        # a new, older wait appears at the head: every row shifts, the id stays selected
+        trees2 = [parked_tree("p999", 99999)] + trees
+        order2 = T.selectable_ids(snap(trees2), None, NOW)
+        self.assertNotEqual(order.index(ui["sel"]), order2.index(ui["sel"]))
+        _, ui, _ = W.apply_keys([], "trees", ui, order2)
+        self.assertEqual(ui["sel"], order[40])
+        out = plain(T.render_trees(snap(trees2), 120, 20, None, NOW, ui))
+        self.assertTrue(any(l.startswith("› " + ui["sel"]) for l in out), out)
+
+    def test_key_hint_shows_when_there_is_room_and_drops_when_tight(self):
+        roomy = plain(T.render_trees(snap([tree("t1")], {"t1": NODES}), 120, 30, None, NOW))
+        self.assertEqual(roomy[-1], T.KEY_HINT)
+        tight = plain(T.render_trees(snap([tree("t1")], {"t1": NODES}), 120, 8, None, NOW))
+        self.assertNotIn(T.KEY_HINT, tight)
+        self.assertLessEqual(len(tight), 8)
 
 
 if __name__ == "__main__":
