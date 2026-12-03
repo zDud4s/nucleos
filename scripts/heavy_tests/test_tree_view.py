@@ -643,6 +643,57 @@ class DetailTests(unittest.TestCase):
 
 
 
+class FullQuestionTests(unittest.TestCase):
+    FULL = "Which way?\n1) take the first road\n2) take the second road, which is longer"
+
+    def _tree(self):
+        t = tree("t1")
+        t["waiting"] = [{"decision_id": "d1", "branch": "b0", "question": "Which way?\n1) take the fi...",
+                         "wait_secs": 5}]
+        return t
+
+    def test_detail_shows_the_full_question_one_option_per_line(self):
+        s = snap([self._tree()], {})
+        s["questions"] = {"d1": self.FULL}
+        out = plain(T.render_trees(s, 100, 40, None, NOW, {"screen": "detail", "sel": "t1"}))
+        self.assertTrue(any(l.strip() == "1) take the first road" for l in out))
+        self.assertTrue(any(l.strip() == "2) take the second road, which is longer" for l in out))
+        self.assertFalse(any("fi..." in l for l in out))
+
+    def test_falls_back_to_the_short_text_without_a_full_one(self):
+        out = "\n".join(plain(T.render_trees(snap([self._tree()], {}), 100, 40, None, NOW,
+                                              {"screen": "detail", "sel": "t1"})))
+        self.assertIn("take the fi...", out)
+
+    def test_answer_flow_uses_the_full_options(self):
+        s = {"questions": {"d1": self.FULL}}
+        tr = T.with_full_questions(self._tree(), s)
+        st = T.handle_key({"screen": "detail", "sel": "t1"}, "a", ["t1"], tr)
+        self.assertEqual(st["pick"]["options"], ["1) take the first road", "2) take the second road, which is longer"])
+
+    def test_poller_stores_and_keeps_the_questions(self):
+        client = mock.Mock(url="u")
+        state = {"fail": False}
+
+        def get(path, timeout=1.0):
+            if path == "/trees/t1":
+                return {"root_node_id": "r"}
+            if path.startswith("/tree-decisions"):
+                if state["fail"]:
+                    raise OSError("down")
+                return {"decisions": [{"id": "d1", "question": FullQuestionTests.FULL}]}
+            return {"nodes": [], "goal": "g"}
+        client.get.side_effect = get
+        p = T.Poller(client)
+        p.select("t1")
+        p.poll_detail()
+        client.get.assert_any_call("/tree-decisions?tree_id=t1", T.NODES_TIMEOUT)
+        self.assertEqual(p.snapshot()["questions"], {"d1": self.FULL})
+        state["fail"] = True
+        p.poll_detail()
+        self.assertEqual(p.snapshot()["questions"], {"d1": self.FULL})
+
+
 class DetailPolishTests(unittest.TestCase):
     def test_branches_hide_dropped_dim_merged_and_blank_gates(self):
         t = tree("t1", branches=("building", "merged", "dropped", "dropped"))
