@@ -19,9 +19,10 @@ pub(super) enum Reaudit {
     Continue,
 }
 
-/// Audits `spec` again when its tree `tree_id` is stuck. Unlike the audit before a first tree it
-/// has no "same content as last time" shortcut: the tree is stuck because master moved. Anything
-/// but a clean `Done` (an audit that errs, a failed supersede) leaves the tree to be waited on.
+/// Audits `spec` again, on the integration branch, when its tree `tree_id` is stuck. Unlike the
+/// audit before a first tree it has no "same content as last time" shortcut: the tree is stuck
+/// because master moved. Anything but a clean `Done` (an audit that errs, a failed supersede)
+/// leaves the tree to be waited on.
 pub(super) async fn reaudit_if_stuck(
     pool: &SqlitePool,
     launcher: &dyn TreeLauncher,
