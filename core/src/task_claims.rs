@@ -14,6 +14,7 @@
 
 use serde::Serialize;
 
+pub mod approved_paths;
 pub mod autoclose;
 pub mod branch_gc;
 pub mod competence;
