@@ -100,8 +100,9 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
     }
 }
 
-/// Whether the scripts a self-check would run are byte-identical to the main checkout's (the
-/// worktree's copy could have been rewritten by the run): the broker, every `heavy_*` module it
+/// Whether the scripts a self-check would run are byte-identical to the main checkout's, or else
+/// the copy the tree inherited from the trunk (see `inherited_from_trunk`); the worktree's copy
+/// could have been rewritten by the run: the broker, every `heavy_*` module it
 /// imports, directly or through another, and the checker, route index gate and module map fixer
 /// when `command` names them (the fixer loads the checker, so naming it compares both). A
 /// `heavy_*.py` nothing imports is not run, so it is not compared: the main checkout may sit on a branch that
@@ -134,10 +135,10 @@ pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
         ) else {
             return false;
         };
-        if a != b {
+        if a != b && !inherited_from_trunk(tree, Path::new(&main), name, &b) {
             return false;
         }
-        for import in heavy_imports(&String::from_utf8_lossy(&a)) {
+        for import in heavy_imports(&String::from_utf8_lossy(&b)) {
             if !names.contains(&import) {
                 names.push(import);
             }
@@ -145,6 +146,67 @@ pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
         next += 1;
     }
     true
+}
+
+/// Whether the tree's copy of `scripts/<name>` (`tree_bytes`) is the one it inherited from the
+/// trunk: unmodified in its working tree relative to its own HEAD, and equal to the blob at the
+/// merge-base of the tree's HEAD and the main checkout's HEAD. That admits a tree cut before the
+/// trunk changed the script, and refuses a script the leaf edited or committed a change to. Any git
+/// failure is `false`.
+fn inherited_from_trunk(tree: &Path, main: &Path, name: &str, tree_bytes: &[u8]) -> bool {
+    let path = format!("scripts/{name}");
+    let Some(clean) = git_stdout(tree, &["status", "--porcelain", "--", &path]) else {
+        return false;
+    };
+    if !clean.stdout.is_empty() {
+        return false;
+    }
+    let (Some(tree_head), Some(main_head)) = (
+        git_stdout(tree, &["rev-parse", "HEAD"]),
+        git_stdout(main, &["rev-parse", "HEAD"]),
+    ) else {
+        return false;
+    };
+    let (tree_head, main_head) = (text_of(&tree_head), text_of(&main_head));
+    if tree_head.is_empty() || main_head.is_empty() {
+        return false;
+    }
+    let Some(base) = git_stdout(tree, &["merge-base", &tree_head, &main_head]) else {
+        return false;
+    };
+    let base = text_of(&base);
+    if base.is_empty() {
+        return false;
+    }
+    git_stdout(tree, &["show", &format!("{base}:{path}")])
+        .is_some_and(|blob| blob.stdout == tree_bytes)
+}
+
+/// The captured stdout of a successful git run.
+struct GitOut {
+    stdout: Vec<u8>,
+}
+
+fn text_of(out: &GitOut) -> String {
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Runs `git -C <dir> <args>` synchronously with the repository-redirecting environment cleared;
+/// `None` when it cannot start or exits non-zero.
+fn git_stdout(dir: &Path, args: &[&str]) -> Option<GitOut> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    output.status.success().then_some(GitOut {
+        stdout: output.stdout,
+    })
 }
 
 /// PURE: the files of the `heavy_*` modules a Python source imports, wherever the statement sits
@@ -171,3 +233,6 @@ fn heavy_imports(source: &str) -> Vec<String> {
     }
     files
 }
+
+#[cfg(test)]
+mod tests;
