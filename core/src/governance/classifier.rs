@@ -1197,11 +1197,15 @@ fn classify_segment(
         {
             return Segment::ReadLocal;
         }
+        // Writes `core/MODULE_MAP.md` in the node's own worktree.
+        if node_allows::is_own_module_map_fix(segment, cwd) {
+            return Segment::Confined;
+        }
         // Not admitted above, so the copy differs from the main checkout's or the options are not
         // plain: never let the confinement rule run it for pointing at a file in the workspace.
         if node_allows::runs_own_script(segment, cwd) {
             return Segment::Unrecognized(format!(
-                "`{segment}` runs a broker or checker script that is not the main checkout's"
+                "`{segment}` runs a workspace script in a form or copy a tree node is not trusted with"
             ));
         }
         // `git fetch <remote>` for a tree node: remote-tracking refs only (`node_allows`). Asked

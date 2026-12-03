@@ -102,9 +102,9 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
 
 /// Whether the scripts a self-check would run are byte-identical to the main checkout's (the
 /// worktree's copy could have been rewritten by the run): the broker, every `heavy_*` module it
-/// imports, directly or through another, and the checker and route index gate when `command` names
-/// them. A `heavy_*.py`
-/// nothing imports is not run, so it is not compared: the main checkout may sit on a branch that
+/// imports, directly or through another, and the checker, route index gate and module map fixer
+/// when `command` names them (the fixer loads the checker, so naming it compares both). A
+/// `heavy_*.py` nothing imports is not run, so it is not compared: the main checkout may sit on a branch that
 /// changed one. Any failure to resolve or read is `false`.
 pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
     let Some(main) = main_checkout_of(cwd) else {
@@ -115,7 +115,11 @@ pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
     };
     let (main_scripts, tree_scripts) = (Path::new(&main).join("scripts"), tree.join("scripts"));
     let mut names = vec!["heavy.py".to_owned()];
-    if command.contains("check_invariants") {
+    let fixes_map = command.contains("fix_module_map");
+    if fixes_map {
+        names.push("fix_module_map.py".to_owned());
+    }
+    if fixes_map || command.contains("check_invariants") {
         names.push("check_invariants.py".to_owned());
     }
     if command.contains("route_index_gate") {
