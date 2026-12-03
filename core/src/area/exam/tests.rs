@@ -24,6 +24,7 @@ mod sprt;
 mod sprt_sim;
 mod stats;
 mod suspension;
+mod switches;
 mod taskgen;
 mod tasks;
 mod validity;
