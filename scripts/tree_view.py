@@ -224,15 +224,38 @@ def max_wait(tree: dict) -> float:
     return max(waits, default=0)
 
 
-def split_sections(trees: list[dict], now: float) -> dict:
-    """The three sections of the list. `waiting`: every tree with an open decision, longest wait
-    first; `running`: open trees with a branch not at rest, newest first; `finished`: every other
-    tree (`finished_all`), of which `finished` are the ones active inside the window, newest first.
-    The three counts always add up to the number of trees."""
+def branch_running(tree: dict) -> bool:
+    """Fallback while a tree's nodes are not loaded: an open tree with a branch in a running-like
+    state (not at rest, not merely queued)."""
+    return tree.get("state") != "finished" and any(
+        b.get("state") not in TERMINAL_BRANCH and b.get("state") != "queued"
+        for b in tree.get("branches") or [])
+
+
+def is_running(tree: dict, nodes: list[dict] | None, jobs: list[dict]) -> bool:
+    """A leaf is truly working: running, not parked and not named by an open question; or a held
+    broker job matches one of its leaves. Without loaded leaves, the branch states decide."""
+    if tree.get("state") == "finished":
+        return False
+    leaves = [n for n in nodes or [] if is_leaf(n)]
+    if not leaves:
+        return branch_running(tree)
+    return any(n.get("status") == "running" and (leaf_job(tree, n, jobs) or not waits_on_owner(tree, n))
+               for n in leaves)
+
+
+def split_sections(trees: list[dict], now: float, running_pred=None) -> dict:
+    """The three sections of the list. `running`: trees with a leaf really working (`running_pred`,
+    default: the branch-state fallback), newest first; `waiting`: every other tree with an open
+    decision, longest wait first; `finished`: every other tree (`finished_all`), of which `finished`
+    are the ones active inside the window, newest first. The counts add up to the number of trees."""
     key = lambda t: last_activity(t) or 0  # noqa: E731
-    waiting = sorted((t for t in trees if is_waiting(t)), key=lambda t: (-max_wait(t), -key(t)))
-    running = sorted((t for t in trees if not is_waiting(t) and is_active(t)), key=key, reverse=True)
-    rest = [t for t in trees if not is_waiting(t) and not is_active(t)]
+    pred = running_pred or branch_running
+    run_ids = {t["id"] for t in trees if pred(t)}
+    waiting = sorted((t for t in trees if t["id"] not in run_ids and is_waiting(t)),
+                     key=lambda t: (-max_wait(t), -key(t)))
+    running = sorted((t for t in trees if t["id"] in run_ids), key=key, reverse=True)
+    rest = [t for t in trees if t["id"] not in run_ids and not is_waiting(t)]
     recent = sorted((t for t in rest if key(t) >= now - FINISHED_WINDOW_S), key=key, reverse=True)
     return {"waiting": waiting, "running": running, "finished": recent, "finished_all": len(rest)}
 
@@ -240,7 +263,7 @@ def split_sections(trees: list[dict], now: float) -> dict:
 def split_trees(trees: list[dict], now: float) -> tuple[list[dict], list[dict]]:
     """(trees with something to do or answer, recently finished trees)."""
     sec = split_sections(trees, now)
-    return sec["waiting"] + sec["running"], sec["finished"]
+    return sec["running"] + sec["waiting"], sec["finished"]
 
 
 # ------------------------------------------------------------------ drawing
@@ -482,15 +505,13 @@ def order_by_attention(active: list[dict], snap: dict, jobs: list[dict], now: fl
                                          -max_wait(t), -(last_activity(t) or 0)))
 
 
-def list_groups(snap: dict, jobs: list[dict], now: float) -> tuple[dict, list[dict], list[dict], int]:
-    """(sections, running, queue, both). `running`: every open tree with a branch not at rest, those
-    needing attention first, including the ones that also wait on the owner (`both` of them);
-    `queue`: the trees that only wait, oldest wait first."""
-    sec = split_sections(snap["overview"], now)
-    both = [t for t in sec["waiting"] if is_active(t)]
-    running = order_by_attention(sec["running"] + both, snap, jobs, now)
-    queue = [t for t in sec["waiting"] if not is_active(t)]
-    return sec, running, queue, len(both)
+def list_groups(snap: dict, jobs: list[dict], now: float) -> tuple[dict, list[dict], list[dict]]:
+    """(sections, running, queue). `running`: trees with a leaf really working, those needing
+    attention first; `queue`: the other trees with an open decision, oldest wait first."""
+    nodes = snap.get("nodes", {})
+    sec = split_sections(snap["overview"], now, lambda t: is_running(t, nodes.get(t["id"]), jobs))
+    running = order_by_attention(sec["running"], snap, jobs, now)
+    return sec, running, sec["waiting"]
 
 
 def selectable_ids(snap: dict, jobs: list[dict] | None = None, now: float | None = None) -> list[str]:
@@ -498,7 +519,7 @@ def selectable_ids(snap: dict, jobs: list[dict] | None = None, now: float | None
     now = time.time() if now is None else now
     if snap.get("overview") is None:
         return []
-    _, running, queue, _ = list_groups(snap, jobs or [], now)
+    _, running, queue = list_groups(snap, jobs or [], now)
     return [t["id"] for t in running + queue]
 
 
@@ -770,15 +791,14 @@ def waiting_row(tree: dict, cells: dict[str, str], widths: dict[str, int], selec
     return f"{prefix}  {hw.DIM}{trunc(reason, room)}{tail}{hw.RESET}"
 
 
-def totals_line(running: int, also: int, waiting: int, finished: int, questions: int) -> str:
-    """`TREES 840  ·  13 running (8 also waiting on you)  ·  101 only waiting on you  ·  719 finished
-    ·  209 open questions`. The three tree counts add up to the total."""
+def totals_line(running: int, waiting: int, finished: int, questions: int) -> str:
+    """`TREES 840  ·  5 running  ·  112 waiting on you  ·  723 finished  ·  209 open questions`.
+    The three tree counts add up to the total."""
     hw = _hw()
     total = running + waiting + finished
-    run = f"{running} running" + (f" ({also} also waiting on you)" if also else "")
     dot = f"  {hw.DIM}·{hw.RESET}  "
-    return (f"{hw.BOLD}TREES {total}{hw.RESET}{dot}{hw.CYAN}{run}{hw.RESET}{dot}"
-            f"{hw.YELLOW if waiting else hw.DIM}{waiting} only waiting on you{hw.RESET}{dot}"
+    return (f"{hw.BOLD}TREES {total}{hw.RESET}{dot}{hw.CYAN}{running} running{hw.RESET}{dot}"
+            f"{hw.YELLOW if waiting else hw.DIM}{waiting} waiting on you{hw.RESET}{dot}"
             f"{hw.DIM}{finished} finished{hw.RESET}{dot}"
             f"{hw.YELLOW if questions else hw.DIM}{questions} open questions{hw.RESET}")
 
@@ -829,10 +849,10 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
         if not snap.get("error"):
             out.append(f"{hw.DIM}loading…{hw.RESET}")
     else:
-        sec, running, queue, both = list_groups(snap, jobs, now)
-        waiting = sec["waiting"]
+        sec, running, queue = list_groups(snap, jobs, now)
+        waiting = queue + [t for t in running if is_waiting(t)]  # the tally counts every open question
         questions = sum(len(t.get("waiting") or []) or 1 for t in waiting)
-        out.append(totals_line(len(running), both, len(queue), sec["finished_all"], questions))
+        out.append(totals_line(len(running), len(queue), sec["finished_all"], questions))
         node_map = snap.get("nodes", {})
         widths = head_widths([head_cells(t, node_map.get(t["id"], [])) for t in running])
         wcells = {t["id"]: waiting_cells(t) for t in queue}

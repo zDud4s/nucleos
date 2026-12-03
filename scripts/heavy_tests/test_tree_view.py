@@ -76,7 +76,7 @@ class TreeViewTests(unittest.TestCase):
         out = self.render(snap([tree("t1", waiting=2, usd=4.1)], {"t1": NODES}))
         text = "\n".join(out)
         self.assertIn("[b] broker   [t] trees", out[0])
-        self.assertRegex(text, r"TREES 1 +· +1 running \(1 also waiting on you\) +· +0 only waiting on you +· +0 finished +· +2 open questions")
+        self.assertRegex(text, r"TREES 1 +· +1 running +· +0 waiting on you +· +0 finished +· +2 open questions")
         self.assertIn("RUNNING (1)", text)
         self.assertNotIn("WAITING ON YOU", text)
         self.assertRegex(text, r"▾ t1 +1/3 +\$4\.10")
@@ -94,18 +94,20 @@ class TreeViewTests(unittest.TestCase):
         nodes = [node("r", None, "root", "root", "running"),
                  node("o", "r", "orch", "orchestrator", "running"),
                  node("l1", "o", "leaf1", "leaf", "planned"),
-                 node("l2", "o", "leaf2", "leaf", "failed")]
+                 node("l2", "o", "leaf2", "leaf", "failed"),
+                 node("l3", "o", "leaf3", "leaf", "running")]
         out = self.render(snap([tree("t1")], {"t1": nodes}))
         text = "\n".join(out)
         self.assertRegex(text, r"└ ● orch +orch +running")
         self.assertRegex(text, r"\s{2}├ ○ leaf1")
-        self.assertRegex(text, r"\s{2}└ ✗ leaf2")
+        self.assertRegex(text, r"\s{2}├ ✗ leaf2")
 
     def test_no_leaf_kind_cell_and_running_tree_has_no_state_word(self):
         text = "\n".join(self.render(snap([tree("t1")], {"t1": NODES})))
         self.assertNotIn("leaf", text)
         self.assertNotIn("running   ", text.split("\n")[2])  # the header
-        failed = [node("r", None, "root", "root", "running"), node("a", "r", "x", "leaf", "failed")]
+        failed = [node("r", None, "root", "root", "running"), node("a", "r", "x", "leaf", "failed"),
+                  node("b", "r", "y", "leaf", "running")]
         self.assertRegex("\n".join(self.render(snap([tree("t2")], {"t2": failed}))), r"▾ t2 +failed")
 
     def test_colours_follow_status(self):
@@ -136,7 +138,7 @@ class TreeViewTests(unittest.TestCase):
                  tree("live", ago=10)]
         out = self.render(snap(trees, {"live": NODES}))
         text = "\n".join(out)
-        self.assertRegex(text, r"TREES 4 +· +1 running +· +1 only waiting on you +· +2 finished +· +3 open questions")
+        self.assertRegex(text, r"TREES 4 +· +1 running +· +1 waiting on you +· +2 finished +· +3 open questions")
         self.assertLess(text.index("▾ live"), text.index("▸ fin"))
         self.assertRegex(text, r"▸ fin +finished +\$2\.50")
         self.assertNotIn("▸ old", text)
@@ -214,10 +216,10 @@ def gated(t, status=None, failure=None, green=1, total=3):
     return t
 
 
-def ask(t, question="should I go on?", secs=3600, branch="b0"):
+def ask(t, question="should I go on?", secs=3600, branch="b0", node_id=None):
     t["waiting_on_owner"] = True
     t["waiting"] = [{"decision_id": "d1", "question": question, "wait_secs": secs, "branch": branch,
-                     "node_id": "n0"}]
+                     "node_id": node_id}]
     return t
 
 
@@ -227,7 +229,7 @@ class AttentionTests(unittest.TestCase):
 
     def test_attention_order_waiting_then_problem_then_rest(self):
         ok = leafnodes(("a", "running", 30))
-        bad = leafnodes(("a", "failed", 30))
+        bad = leafnodes(("a", "failed", 30), ("b", "running", 30))
         trees = [tree("calm", ago=10), tree("red", ago=20), tree("ask", ago=900)]
         ask(trees[2])
         text = "\n".join(self.lines(trees, {"calm": ok, "red": bad, "ask": ok}))
@@ -249,8 +251,9 @@ class AttentionTests(unittest.TestCase):
         self.assertRegex(text, r"▾ t1 +3/4")
         self.assertRegex(text, r"└ ✓ 3 done")
         self.assertNotIn("d1", text)
-        alldone = self.lines([tree("t2")], {"t2": leafnodes(("d1", "done", 5), ("d2", "done", 5))})
-        self.assertEqual([l for l in alldone if "done" in l], ["  └ ✓ 2 done"])
+        alldone = T.node_lines(tree("t2"), leafnodes(("d1", "done", 5), ("d2", "done", 5)), [], NOW, 120,
+                               collapse=True)
+        self.assertEqual([plain([l])[0] for l in alldone if "done" in l], ["  └ ✓ 2 done"])
 
     def test_done_orchestrator_subtree_collapses_but_open_one_stays(self):
         nodes = [node("r", None, "root", "root", "running"),
@@ -514,32 +517,40 @@ class WaitingTreeTests(unittest.TestCase):
     def test_parked_only_tree_with_a_decision_is_shown_and_counted(self):
         out = "\n".join(self.lines([self.parked("p1"), tree("run", ago=5), tree("fin", state="finished",
                                     branches=("merged",), ago=60)], {"run": NODES}))
-        self.assertRegex(out, r"TREES 3 +· +1 running +· +1 only waiting on you +· +1 finished +· +1 open questions")
+        self.assertRegex(out, r"TREES 3 +· +1 running +· +1 waiting on you +· +1 finished +· +1 open questions")
         self.assertIn("WAITING ON YOU (1)", out)
         self.assertRegex(out, r"\? p1 .*parked >24h: keep or drop\?")
         self.assertLess(out.index("RUNNING (1)"), out.index("WAITING ON YOU"))
         self.assertLess(out.index("WAITING ON YOU"), out.index("FINISHED (1)"))
 
-    def test_running_and_waiting_tree_goes_in_waiting_only(self):
-        t = ask(tree("both"))
-        sec = T.split_sections([t, tree("run")], NOW)
+    def test_tree_with_every_leaf_waiting_goes_in_waiting(self):
+        t = ask(tree("both"), node_id="n0")
+        sec = T.split_sections([t, tree("run")], NOW, lambda x: T.is_running(x, NODES if x["id"] == "run" else
+                                                                           leafnodes(("a", "running", 5)), []))
         self.assertEqual([x["id"] for x in sec["waiting"]], ["both"])
         self.assertEqual([x["id"] for x in sec["running"]], ["run"])
+        out = chr(10).join(self.lines([t, self.parked("p1")],{"both": leafnodes(("a", "running", 5))}))
+        self.assertRegex(out, r"TREES 2 +· +0 running +· +2 waiting on you +· +0 finished")
+        self.assertNotIn("RUNNING", out)
 
-    def test_running_and_waiting_tree_is_drawn_running_and_counted_waiting(self):
-        out = "\n".join(self.lines([ask(tree("both")), tree("run"), self.parked("p1")],
-                                  {"both": NODES, "run": NODES}))
+    def test_tree_with_a_running_and_a_waiting_leaf_is_running_with_its_question(self):
+        out = chr(10).join(self.lines([ask(tree("both"), node_id="n0"), tree("run"), self.parked("p1")],
+                                  {"both": leafnodes(("a", "running", 5), ("b", "running", 5)), "run": NODES}))
         self.assertIn("RUNNING (2)", out)
         self.assertIn("WAITING ON YOU (1)", out)
-        self.assertNotIn("shown above", out)
-        self.assertRegex(out, r"TREES 3 +· +2 running \(1 also waiting on you\) +· +1 only waiting on you +· +0 finished")
-        self.assertEqual(out.count("both"), 1)
+        self.assertRegex(out, r"TREES 3 +· +2 running +· +1 waiting on you +· +0 finished +· +2 open questions")
+        self.assertEqual(out.count("▾ both"), 1)
         self.assertIn("  ? b0: ", out)
+
+    def test_unloaded_nodes_fall_back_to_branch_states(self):
+        out = chr(10).join(self.lines([tree("busy", branches=("building",)), tree("q", branches=("queued",)),
+                                    self.parked("p1")]))
+        self.assertRegex(out, r"TREES 3 +· +1 running +· +1 waiting on you +· +1 finished")
 
     def test_totals_cover_every_tree_even_those_cut_by_rows(self):
         trees = [self.parked(f"p{i}") for i in range(20)] + [tree("run")]
         out = self.lines(trees, rows=12)
-        self.assertRegex(out[1], r"TREES 21 +· +1 running +· +20 only waiting on you +· +0 finished")
+        self.assertRegex(out[1], r"TREES 21 +· +1 running +· +20 waiting on you +· +0 finished")
         self.assertRegex(out[-1], r"… \d+ waiting below")
         self.assertEqual(len(out), 12)
         shown = len([l for l in out if l.startswith("? ")])
@@ -547,15 +558,15 @@ class WaitingTreeTests(unittest.TestCase):
 
     def test_header_counts_add_up_and_agree_with_sections(self):
         trees = ([self.parked(f"p{i}", waitq("a"), waitq("b")) for i in range(4)]
-                 + [ask(tree("both")), tree("run")]
+                 + [ask(tree("both"), node_id="n0"), tree("run")]
                  + [tree(f"f{i}", state="finished", branches=("merged",), ago=3600 * 10 + i) for i in range(7)])
-        out = "\n".join(self.lines(trees, {"both": NODES, "run": NODES}, rows=80))
-        m = re.search(r"TREES (\d+) +· +(\d+) running \((\d+) also waiting on you\) +· +(\d+) only waiting on you"
+        out = "\n".join(self.lines(trees, {"both": leafnodes(("a", "running", 5)), "run": NODES}, rows=80))
+        m = re.search(r"TREES (\d+) +· +(\d+) running +· +(\d+) waiting on you"
                       r" +· +(\d+) finished +· +(\d+) open questions", out)
-        total, a, k, w, f, q = map(int, m.groups())
+        total, a, w, f, q = map(int, m.groups())
         self.assertEqual(a + w + f, total)
         self.assertEqual(total, len(trees))
-        self.assertEqual((a, k, w, f, q), (2, 1, 4, 7, 9))
+        self.assertEqual((a, w, f, q), (1, 5, 7, 9))
         self.assertIn(f"RUNNING ({a})", out)
         self.assertIn(f"WAITING ON YOU ({w})", out)
         self.assertIn(f"FINISHED ({f})", out)
@@ -608,7 +619,7 @@ class WaitingTreeTests(unittest.TestCase):
         t["branches"][0]["name"] = "quiet"
         t["waiting_on_owner"] = True
         t["waiting"] = [waitq("node n0 of branch quiet reported blocked", "quiet", 3 * 3600, "n0")]
-        nodes = leafnodes(("quiet", "running", 5 * 60))
+        nodes = leafnodes(("quiet", "running", 5 * 60), ("busy", "running", 5))
         line = [l for l in self.lines([t], {"t1": nodes}) if "quiet" in l and "waiting" in l and "?" in l][0]
         self.assertRegex(line, r"waiting +3h00")
 
