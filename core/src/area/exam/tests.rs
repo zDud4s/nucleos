@@ -24,6 +24,7 @@ mod suspension;
 mod taskgen;
 mod tasks;
 mod validity;
+mod verdict_v3;
 mod verdicts;
 
 /// `run_due_with_promotion` with the exam effects live: the tests of promotion, expiry and retirement exercise

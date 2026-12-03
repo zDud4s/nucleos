@@ -100,8 +100,9 @@ the contract, not a snapshot.
 | `area/exam/tests/taskgen.rs` | The per-principle task generator: candidate validation, one generator run per principle text and superseded sets. |
 | `area/exam/tests/tasks.rs` | The task bank: key validation, scoring and the coding harness. |
 | `area/exam/tests/validity.rs` | Exam result validity: old rows kept but ignored by every reader, causal task restoration, the migration flow, and the suspended automatic effects. |
+| `area/exam/tests/verdict_v3.rs` | The pair verdict: graded outcomes, the SPRT decision, the per-kind tally, the tie-rate notice and the persisted verdict record. |
 | `area/exam/tests/verdicts.rs` | The verdict over rounds, `run_due`, and the retirement of tasks that do not discriminate. |
-| `area/exam/verdict.rs` | The verdict of the exam: gain per finished round, the promote / expire / continue decision, and the retirement of tasks that stopped discriminating. |
+| `area/exam/verdict.rs` | The verdict of the exam: gain per finished round, the promote / expire / continue decision, the retirement of tasks that stopped discriminating, and the v3 pair verdict with its tally, tie-rate notice and persisted record. |
 | `area/study.rs` | The study queue: which areas wait for a research pass, and the in-flight guard that keeps one area from being studied twice at once. Each is one SQLite transaction. |
 | `area/study/ingest.rs` | Writes a parsed study into the library: judged principles as area trial rows in one transaction, exam tasks before it, rejections after it. |
 | `area/study/parse.rs` | **Pure.** Reads the researcher's reply into principles and exam tasks. |
