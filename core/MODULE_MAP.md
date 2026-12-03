@@ -640,7 +640,7 @@ the contract, not a snapshot.
 | `hooks/asks.rs` | Questions a hook puts to a person and waits on: the ask window, the pending table and its answers. |
 | `hooks/contexts.rs` | Decisions for the other kinds of caller: the assistant, the council and teams, and the record of a refused action. |
 | `hooks/denials.rs` | What follows a denial: counting them, stopping a prober, hard denies, parks and pausing for approval. |
-| `hooks/devtime.rs` | The devtime side of the Claude Code hooks; declares and re-exports its parts. |
+| `hooks/devtime.rs` | The devtime side of the Claude Code hooks; declares and re-exports its parts, and holds `POST /hooks/devtime-summary` (the summary alone, by cwd) and its per-project switch (off by default). |
 | `hooks/devtime/session_start.rs` | `POST /hooks/devtime-session` and its per-project opt-in (off by default): the summary and pending deliveries for an opted-in project, empty text otherwise. |
 | `hooks/gate.rs` | The engine-neutral node gate: `POST /hooks/node-gate` and `/hooks/node-gate-post` take `{run_id, engine, tool_name, tool_input,..}`, refuse an engine outside `SUPPORTED_ENGINES` (`claude`, `codex`) and delegate to `pretooluse_decision` / `posttooluse_outcome` (the run comes from the key, never the body); Claude's answer is unchanged. `engine_answer` (an owner decision) turns a Codex `asking`/`pending_approval` into `deny`. The post half taints the run on a `ReadsUntrusted` call. |
 | `hooks/judge.rs` | Asking the judge: the per-turn verdict cache, the prompt and the spawned judge run. |
