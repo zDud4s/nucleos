@@ -176,6 +176,7 @@ async fn real_python_passes_a_correct_solution_when_available() {
     match score_coding(&key, out, "p", None, &SandboxPython).await {
         Scored::Score(s) => assert_eq!(s, 1.0),
         Scored::Infra(_) => {}
+        Scored::Graded(g) => panic!("a task without checks was graded: {g:?}"),
     }
 }
 
@@ -190,5 +191,6 @@ print(open('tests.json').read() if os.path.exists('tests.json') else 'nope')
     match score_coding(&key, out, "p", None, &SandboxPython).await {
         Scored::Score(s) => assert_eq!(s, 0.0),
         Scored::Infra(_) => {}
+        Scored::Graded(g) => panic!("a task without checks was graded: {g:?}"),
     }
 }
