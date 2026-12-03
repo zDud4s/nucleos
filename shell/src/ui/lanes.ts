@@ -104,6 +104,7 @@ const LANE_OF: Record<string, FeedLane> = {
   spec_tree_superseded: "jobs",
   tree_needs_owner: "jobs",
   spec_audit_unavailable: "machine",
+  channel_topics_unavailable: "machine",
 
   run_retry: "runs",
   run_failed_final: "runs",

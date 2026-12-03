@@ -6933,6 +6933,8 @@ mod tests {
         ("GET", "/channels/telegram/identities"),
         ("DELETE", "/channels/telegram/identities/4242"),
         ("PUT", "/channels/telegram/home"),
+        ("GET", "/channels/telegram/topics"),
+        ("POST", "/channels/telegram/topics/falhas/recreate"),
     ];
 
     /// Stand-ins for the contract routes, the management routes and a few control routes, behind
@@ -6953,6 +6955,11 @@ mod tests {
             .route("/channels/{channel}/identities", get(|| async {}))
             .route("/channels/{channel}/identities/{id}", delete(|| async {}))
             .route("/channels/{channel}/home", put(|| async {}))
+            .route("/channels/{channel}/topics", get(|| async {}))
+            .route(
+                "/channels/{channel}/topics/{category}/recreate",
+                post(|| async {}),
+            )
             .route("/runs", get(|| async {}).post(|| async {}))
             .route("/proposals/{id}/approve", post(|| async {}))
             .route("/autopilot/kill", get(|| async {}).post(|| async {}))
