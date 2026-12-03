@@ -319,6 +319,12 @@ pub async fn run_study_loop(state: AppState) {
         if let Err(error) = reset_stale(&state.pool, Utc::now()).await {
             tracing::warn!("could not reset stale studies: {error}");
         }
+        // The owner's switches are read at each tick. Study off: nothing is queued or launched, and
+        // the exam (which is only effective with study on) does not run either.
+        let config = crate::area::settings::current();
+        if !config.study_on() {
+            continue;
+        }
         // Studies run on cloud agents, so queueing them must not depend on the distill model.
         // Idempotent and a cheap read: the guards keep a study from being queued twice.
         if let Err(error) = crate::area::study_trigger::tick(&state.pool, Utc::now()).await {
@@ -327,7 +333,10 @@ pub async fn run_study_loop(state: AppState) {
         if let Err(error) = run_next_study(&state).await {
             tracing::warn!("the study loop could not run a study: {error}");
         }
-        if let Err(error) = crate::area::exam::run_due(&state).await {
+        // Study on, exam off: `run_due` itself does nothing.
+        if config.exam_on()
+            && let Err(error) = crate::area::exam::run_due(&state).await
+        {
             tracing::warn!(%error, "area exam: round failed");
         }
     }
