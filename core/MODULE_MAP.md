@@ -283,7 +283,7 @@ the contract, not a snapshot.
 | `config/devtime.rs` | Developer-time configuration and validation. |
 | `config/machine.rs` | The daemon's machine-scoped name and Primary/Secondary role. `startup.rs` owns the pure startup decisions that consume this role. |
 | `config/models.rs` | Model selection and assistant catalogue configuration. |
-| `config/pillars.rs` | Configuration for the email, calendar, verification, web, browser, and GitHub pillars (Telegram is a channel now: its settings live in the `channels/telegram` settings document, read by the channels registry; the `channels/telegram.yaml` file is superseded). |
+| `config/pillars.rs` | Configuration for the email, calendar, verification, web, browser, and GitHub pillars (Telegram is a channel now: its settings live in the `channels/telegram` settings document, read by the channels registry; the `channels/telegram.yaml` file is superseded). `load_email_config` never returns an error: an absent, unreadable or malformed file is the defaults, with a warning. |
 | `config/run_cost.rs` | What one run cost from its tokens against the model price table: `cost_from_usage` (Codex's input includes the cache, Claude's does not), `price_outcome` for a model name, `stored_cost` (the engine's own figure first, the table only when it reports none). Pure, no SQL. |
 | `config/voice.rs` | Voice transcription configuration and hotkeys. |
 | `consolidate.rs` | In `nucleos-app`. The periodic consolidation pass measures each project's gate history and refused-action history, then writes only episodic measurements from its two fixed-template generators. It skips any project with a live job or running run. Detection stays in SQL and the body is a template; no model interprets the histories. |
