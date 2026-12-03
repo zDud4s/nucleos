@@ -4,6 +4,7 @@ pub mod audit;
 mod backoff;
 pub mod criteria;
 mod daemon;
+mod dep_path;
 pub mod deps;
 pub mod estado;
 pub mod extract;
