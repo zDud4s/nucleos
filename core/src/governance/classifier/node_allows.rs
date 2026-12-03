@@ -73,8 +73,8 @@ fn only_simple_variables(text: &str) -> bool {
 }
 
 /// PURE but for reading the scripts: the command a `python scripts/heavy.py [options] [--] <argv>`
-/// line runs, when the script is the worktree's own copy AND that copy (with its `heavy_*.py`
-/// siblings) is byte-identical to the main checkout's. Only the known options are unwrapped, and
+/// line runs, when the script is the worktree's own copy AND that copy (with the `heavy_*`
+/// modules it imports) is byte-identical to the main checkout's. Only the known options are unwrapped, and
 /// their values may be plain words or plain variables (`--agent leaf-$N`).
 pub(super) fn own_heavy_inner(segment: &str, cwd: Option<&Path>) -> Option<String> {
     let cwd = cwd?;
@@ -748,6 +748,38 @@ mod tests {
             &tree,
             "python scripts/heavy.py -- python scripts/check_invariants.py",
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Ticket #566: the main checkout sat on a branch that changed `heavy_watch.py`, a script the
+    /// broker never imports, and every node's self-check was refused as unrecognized.
+    #[test]
+    fn a_script_the_broker_never_imports_may_differ_from_the_main_checkouts() {
+        let (dir, tree) = fixture("unimported");
+        let command = "python scripts/heavy.py --agent leaf-x -- cargo fmt -p nucleos-core";
+        let broker = "def main():\n    if True: import heavy_cache  # type: ignore\n";
+        let cache = "def f():\n    from heavy_failfirst import g\n";
+        let failfirst = "import os\n";
+        for root in [&dir.join("main"), &tree] {
+            std::fs::write(root.join("scripts/heavy.py"), broker).unwrap();
+            std::fs::write(root.join("scripts/heavy_cache.py"), cache).unwrap();
+            std::fs::write(root.join("scripts/heavy_failfirst.py"), failfirst).unwrap();
+            std::fs::write(root.join("scripts/heavy_watch.py"), "import heavy\n").unwrap();
+        }
+        std::fs::write(dir.join("main/scripts/heavy_watch.py"), "moved on\n").unwrap();
+        std::fs::write(dir.join("main/scripts/heavy_new.py"), "only in main\n").unwrap();
+        allowed(&tree, command);
+        for (imported, original) in [
+            ("scripts/heavy_cache.py", cache),
+            ("scripts/heavy_failfirst.py", failfirst),
+        ] {
+            std::fs::write(tree.join(imported), "rewritten").unwrap();
+            refused(&tree, command);
+            std::fs::remove_file(tree.join(imported)).unwrap();
+            refused(&tree, command);
+            std::fs::write(tree.join(imported), original).unwrap();
+        }
+        allowed(&tree, command);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
