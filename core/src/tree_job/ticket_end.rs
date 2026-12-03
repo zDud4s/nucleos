@@ -44,7 +44,7 @@ fn ticket_id_of(tree_id: &str) -> Option<i64> {
 }
 
 /// Every `<n>` that `text` names as `Fix ticket #<n>`, in any letter case.
-fn tickets_named(text: &str) -> BTreeSet<i64> {
+pub fn tickets_named(text: &str) -> BTreeSet<i64> {
     const PHRASE: &str = "fix ticket #";
     let text = text.to_ascii_lowercase();
     let in_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
