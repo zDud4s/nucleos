@@ -344,11 +344,7 @@ async fn a_non_active_or_non_trial_principle_gets_no_set() {
         "UPDATE knowledge SET trial = 0 WHERE id = ?",
     ] {
         let (pool, k) = setup().await;
-        sqlx::query(change)
-            .bind(k)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(change).bind(k).execute(&pool).await.unwrap();
         let runner = generating(12);
         let out = ensure_task_set(&pool, &runner, "research", k)
             .await
