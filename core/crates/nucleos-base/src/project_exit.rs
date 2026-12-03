@@ -147,6 +147,8 @@ const VIA_PARENT: &[(&str, &str, &str)] = &[
     ("run_knowledge", "run_id", "runs"),
     // The CASCADE would take it anyway; listing it keeps the forget explicit.
     ("run_loadout", "run_id", "runs"),
+    // The owner's path approvals on a ticket (migration 0383). The CASCADE would take them too.
+    ("task_approved_paths", "task_id", "task_claims"),
     // A task claim's event log, owned through its task.
     ("task_claim_events", "task_id", "task_claims"),
     ("task_claim_reports", "task_id", "task_claims"),
