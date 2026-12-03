@@ -1,4 +1,4 @@
-//! The exam task bank: key validation, pure scoring and the exam constants.
+//! The exam task bank: key validation and the exam constants.
 
 use sqlx::SqlitePool;
 
@@ -218,54 +218,10 @@ pub fn key_is_mechanical(kind: TaskKind, key: &serde_json::Value) -> bool {
                         && answers.iter().all(|a| {
                             non_blank(Some(a))
                                 && a.as_str()
-                                    .is_some_and(|s| normalise(s).chars().count() >= 3)
+                                    .is_some_and(|s| normalize_answer(s).chars().count() >= 3)
                         })
                 })
                 && non_blank(obj.get("quote"))
-        }
-    }
-}
-
-fn normalise(text: &str) -> String {
-    text.to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// The pure (judge-free) score in `[0, 1]`. Coding is scored by running tests, never here.
-pub fn score(kind: TaskKind, answer_key: &serde_json::Value, output: &str) -> f64 {
-    match kind {
-        TaskKind::Coding => 0.0,
-        TaskKind::Review => {
-            let Some(seeded) = answer_key.get("seeded").and_then(|v| v.as_array()) else {
-                return 0.0;
-            };
-            if seeded.is_empty() {
-                return 0.0;
-            }
-            let found = seeded
-                .iter()
-                .filter(|s| {
-                    s.get("match")
-                        .and_then(|v| v.as_str())
-                        .and_then(|m| regex::Regex::new(m).ok())
-                        .is_some_and(|re| re.is_match(output))
-                })
-                .count();
-            found as f64 / seeded.len() as f64
-        }
-        TaskKind::Research => {
-            let Some(answers) = answer_key.get("answers").and_then(|v| v.as_array()) else {
-                return 0.0;
-            };
-            let haystack = normalise(output);
-            let hit = answers
-                .iter()
-                .filter_map(|a| a.as_str())
-                .map(normalise)
-                .any(|a| !a.is_empty() && haystack.contains(&a));
-            if hit { 1.0 } else { 0.0 }
         }
     }
 }
@@ -341,6 +297,8 @@ mod stats;
 pub use stats::*;
 mod design;
 pub use design::*;
+mod scoring;
+pub use scoring::*;
 
 /// What one `run_due` pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

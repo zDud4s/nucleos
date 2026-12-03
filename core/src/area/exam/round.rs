@@ -376,12 +376,13 @@ pub async fn run_round(
     }
 
     for (task_index, task_id) in tasks.into_iter().enumerate() {
-        let row: Option<(String, String, String)> =
-            sqlx::query_as("SELECT kind, prompt, answer_key FROM area_exam_tasks WHERE id = ?")
-                .bind(task_id)
-                .fetch_optional(pool)
-                .await?;
-        let Some((kind, prompt, key)) = row else {
+        let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT kind, prompt, answer_key, checks FROM area_exam_tasks WHERE id = ?",
+        )
+        .bind(task_id)
+        .fetch_optional(pool)
+        .await?;
+        let Some((kind, prompt, key, checks)) = row else {
             continue;
         };
         let parsed =
@@ -451,8 +452,10 @@ pub async fn run_round(
                     effort: audit.effort.clone(),
                 });
             }
-            let score = match score_task(kind, &key, &output.text, exec).await {
+            let scored = score_task(kind, &key, &output.text, &prompt, checks.as_deref(), exec);
+            let score = match scored.await {
                 Scored::Score(s) => s,
+                Scored::Graded(graded) => graded.score(),
                 Scored::Infra(why) => return Ok(RoundOutcome::Infra(why)),
             };
             // INTERIM: replaced by the pair loop. The order is fixed ("with" first), the seed is
