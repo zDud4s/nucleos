@@ -130,11 +130,11 @@ fn now() -> String {
 // ----- budget -----
 
 use super::slots::LIVE_STATES;
-pub(super) use super::slots::{live_code_branches, tree_limits};
+pub use super::slots::{apply_global_cap, branch_admission, overlap_outside_base_chain};
+pub(crate) use super::slots::{global_cap, global_cap_reached, project_live_branches};
 #[cfg(test)]
 use super::slots::{global_cap_from_yaml, slot_holding_branches};
-pub(crate) use super::slots::{global_cap, global_cap_reached, project_live_branches};
-pub use super::slots::{apply_global_cap, branch_admission, overlap_outside_base_chain};
+pub(super) use super::slots::{live_code_branches, tree_limits};
 
 use super::branch_size::dir_size_bytes;
 

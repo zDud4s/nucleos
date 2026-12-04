@@ -82,7 +82,10 @@ mod tests {
         let root = tmp.path().join("root");
         filled(&root, 1000);
         // A cycle back to the root, and a link to a big directory elsewhere.
-        assert!(link_dir(&root, &root.join("loop")), "could not create the link");
+        assert!(
+            link_dir(&root, &root.join("loop")),
+            "could not create the link"
+        );
         let elsewhere = tmp.path().join("elsewhere");
         filled(&elsewhere, 5000);
         assert!(
