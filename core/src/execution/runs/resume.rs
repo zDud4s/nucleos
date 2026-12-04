@@ -167,19 +167,23 @@ pub(super) enum Continuation {
 /// The launch brake for a run continued from `origin_run_id`: the engine is the one that run used,
 /// so a codex continuation is never gated. `Err` carries the "try later" text.
 pub(super) async fn gate_resume(pool: &sqlx::SqlitePool, origin_run_id: i64) -> Result<(), String> {
-    let runner: Option<String> =
-        sqlx::query_scalar("SELECT COALESCE(runner, 'claude') FROM runs WHERE id = ?")
-            .bind(origin_run_id)
-            .fetch_optional(pool)
-            .await
-            .unwrap_or(None);
     super::limit_brake::gate(
         pool,
         chrono::Utc::now(),
-        runner.as_deref().unwrap_or("claude"),
+        &engine_of(pool, origin_run_id).await,
         crate::accounts::settings::current().max_claude_runs_per_hour,
     )
     .await
+}
+
+/// The engine `run_id` ran on; claude when unrecorded or unreadable.
+async fn engine_of(pool: &sqlx::SqlitePool, run_id: i64) -> String {
+    sqlx::query_scalar("SELECT COALESCE(runner, 'claude') FROM runs WHERE id = ?")
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or(None)
+        .unwrap_or_else(|| "claude".to_owned())
 }
 
 pub async fn resume_approved_run(state: &AppState, proposal_id: i64) -> Result<i64, ResumeError> {
@@ -523,13 +527,13 @@ pub(super) async fn continue_paused_run(
     if how == Continuation::Decline && job_id.is_some() {
         return Err(ResumeError::BelongsToAJob);
     }
-    // The launch brake, before any write: a refusal here consumes nothing, and the proposal stays
-    // pending so the approval can be repeated once the pause or the hourly window has passed.
-    if gate_resume(&state.pool, original_run_id).await.is_err() {
-        return Err(ResumeError::NotResumable(
-            "claude runs are paused or capped (plan limit); try later",
-        ));
-    }
+    // The launch brake, before the proposal or any run is written: a refusal consumes nothing, and
+    // the approval can be repeated once the pause has passed. Both ways here are the owner's own
+    // decision, so the launch caps do not apply; a pause or the breaker does.
+    let engine = engine_of(&state.pool, original_run_id).await;
+    super::limit_brake::gate_owner_approval(&state.pool, chrono::Utc::now(), &engine)
+        .await
+        .map_err(ResumeError::Braked)?;
     // Read here, outside the transaction opened below, because `original_task` walks the run table
     // with its own connection and doing that while holding SQLite's write lock is a deadlock
     // waiting for a busy night.
@@ -845,76 +849,79 @@ pub(super) async fn continue_paused_run(
     );
     // Taken before `prompt` moves into the launch.
     let prompt_for_route = prompt.clone();
-    spawn_run(
-        state,
-        state.runner.clone(),
-        resume_id,
-        prompt,
-        Some(wt_project_id),
-        Some(std::path::PathBuf::from(&wt_path)),
-        // A resume is never planning: it continues approved autopilot work. So the rung is the
-        // classifier's or none at all.
-        if governed_by_classifier {
-            crate::execution::runner::Permission::Bypass
-        } else {
-            crate::execution::runner::Permission::Default
-        },
-        Some(session_id.clone()),
-        session_id,
-        false,
-        Some((
-            "worktree_run_completed".to_owned(),
-            format!("resumed run completed on nucleos/run-{original_run_id}"),
-        )),
-        gate_config,
-        1,
-        // A resume continues an approved worktree run, which is autopilot work: the hook and the
-        // classifier govern it, exactly as they governed the run being resumed.
-        crate::execution::runner::ToolPolicy::Unrestricted,
-        // A resumed job node keeps its handoff directory: it is the same node, in the same tree,
-        // finishing the same item, and the review node after it still reads `plan.json` from there.
-        run_env(
-            &daemon_token,
+    // This launch is the owner's answer, so the exec gate holds it to a pause and not to the caps.
+    super::limit_brake::in_owner_approval(|| {
+        spawn_run(
+            state,
+            state.runner.clone(),
             resume_id,
-            job_id
-                .map(|_| {
-                    std::path::PathBuf::from(&wt_path)
-                        .join(crate::execution::worktree::ARTIFACTS_DIR)
-                })
-                .as_deref(),
-            crate::speed::Capacity::solo(),
-        ),
-        // Inherited from the run being resumed, like the handoff successor's. The row above carries
-        // the same value, so the launch listens exactly when `post_run_message` will admit a turn.
-        steerable != 0,
-        // A resume is a worktree run, so it gets the worktree clock — the same one the run it
-        // continues was given.
-        run_timeout_for_mode(state.run_timeout, "worktree"),
-        // And the worktree silence deadline, for the same reason: a resume goes straight back into
-        // the work its predecessor was doing, which on this workspace means compiling.
-        progress_timeout_for_mode(state.progress_timeout, "worktree"),
-        governed_by_classifier,
-        // The resume row carries the node's stage forward, so an approved plan node resumes on the
-        // plan model rather than dropping back to the runner's own.
-        state.runner.model_for_stage(stage.as_deref()),
-        None,
-        // Asked like any launch, but as a resume: only the runner that holds the session is
-        // eligible, and the advice is recorded in shadow and never applied — the session keeps the
-        // model and effort it started with (`route_advice::resolve`).
-        Some(crate::models::route_advice::RouteQuery {
-            task: prompt_for_route,
-            stage: stage.clone(),
-            item: None,
-            resume: true,
-            restrict_runners: None,
-            pin: None,
-            judged_later: false,
-            effort: None,
-            codex_profile: None,
-        }),
-        JobNodeMcp::for_run(resume_id, job_id),
-        max_turns,
-    );
+            prompt,
+            Some(wt_project_id),
+            Some(std::path::PathBuf::from(&wt_path)),
+            // A resume is never planning: it continues approved autopilot work. So the rung is the
+            // classifier's or none at all.
+            if governed_by_classifier {
+                crate::execution::runner::Permission::Bypass
+            } else {
+                crate::execution::runner::Permission::Default
+            },
+            Some(session_id.clone()),
+            session_id,
+            false,
+            Some((
+                "worktree_run_completed".to_owned(),
+                format!("resumed run completed on nucleos/run-{original_run_id}"),
+            )),
+            gate_config,
+            1,
+            // A resume continues an approved worktree run, which is autopilot work: the hook and the
+            // classifier govern it, exactly as they governed the run being resumed.
+            crate::execution::runner::ToolPolicy::Unrestricted,
+            // A resumed job node keeps its handoff directory: it is the same node, in the same tree,
+            // finishing the same item, and the review node after it still reads `plan.json` from there.
+            run_env(
+                &daemon_token,
+                resume_id,
+                job_id
+                    .map(|_| {
+                        std::path::PathBuf::from(&wt_path)
+                            .join(crate::execution::worktree::ARTIFACTS_DIR)
+                    })
+                    .as_deref(),
+                crate::speed::Capacity::solo(),
+            ),
+            // Inherited from the run being resumed, like the handoff successor's. The row above carries
+            // the same value, so the launch listens exactly when `post_run_message` will admit a turn.
+            steerable != 0,
+            // A resume is a worktree run, so it gets the worktree clock — the same one the run it
+            // continues was given.
+            run_timeout_for_mode(state.run_timeout, "worktree"),
+            // And the worktree silence deadline, for the same reason: a resume goes straight back into
+            // the work its predecessor was doing, which on this workspace means compiling.
+            progress_timeout_for_mode(state.progress_timeout, "worktree"),
+            governed_by_classifier,
+            // The resume row carries the node's stage forward, so an approved plan node resumes on the
+            // plan model rather than dropping back to the runner's own.
+            state.runner.model_for_stage(stage.as_deref()),
+            None,
+            // Asked like any launch, but as a resume: only the runner that holds the session is
+            // eligible, and the advice is recorded in shadow and never applied — the session keeps the
+            // model and effort it started with (`route_advice::resolve`).
+            Some(crate::models::route_advice::RouteQuery {
+                task: prompt_for_route,
+                stage: stage.clone(),
+                item: None,
+                resume: true,
+                restrict_runners: None,
+                pin: None,
+                judged_later: false,
+                effort: None,
+                codex_profile: None,
+            }),
+            JobNodeMcp::for_run(resume_id, job_id),
+            max_turns,
+        )
+    });
 
     Ok(resume_id)
 }
