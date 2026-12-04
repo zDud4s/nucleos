@@ -24,7 +24,9 @@ use rand::RngExt;
 use sqlx::SqlitePool;
 
 use super::audit::{AuditReport, SpecLineage};
+pub use super::cancel::{CancelReport, CancelTarget, cancel_finish, lift_cancel};
 use super::deps::{Cycle, topological_order};
+use super::gate;
 use super::model::{CriterionStatus, Spec, SpecKind, SpecStatus};
 use super::scan::ScanRoots;
 use super::store::{self, StoreError};
@@ -269,6 +271,8 @@ struct SpecRun {
     /// Held for a later pass instead of ended: the spec keeps its status and tree id, so the next
     /// pass adopts what it has. Never `finished`.
     postponed: bool,
+    /// Another pass settled the spec while this one waited for it: nothing to announce here.
+    elsewhere: bool,
 }
 
 impl SpecRun {
@@ -277,6 +281,21 @@ impl SpecRun {
             trees,
             finished,
             postponed: false,
+            elsewhere: false,
+        }
+    }
+
+    fn elsewhere(finished: bool) -> Self {
+        Self {
+            elsewhere: true,
+            ..Self::ended(Vec::new(), finished)
+        }
+    }
+
+    fn held(trees: Vec<String>) -> Self {
+        Self {
+            postponed: true,
+            ..Self::ended(trees, false)
         }
     }
 }
@@ -335,7 +354,7 @@ fn is_transient_db_error(reason: &str) -> bool {
 /// The tree an `in_progress` spec already has, which a restart adopts instead of replacing. One with
 /// no tree id has none to adopt: `drive_spec` records the id before the launch creates the tree, so
 /// a crash that left the id null left no tree behind, and round 1 runs as for any other spec.
-fn adoptable_tree(spec: &Spec) -> Option<String> {
+pub(super) fn adoptable_tree(spec: &Spec) -> Option<String> {
     if spec.status == SpecStatus::InProgress {
         spec.tree_id.clone()
     } else {
@@ -517,6 +536,7 @@ fn is_infra_error(reason: &str) -> bool {
     let reason = reason.to_ascii_lowercase();
     [
         "pool timed out",
+        "pooltimedout",
         "database is locked",
         "infrastructure failure",
     ]
@@ -553,6 +573,22 @@ async fn drive_spec(
     spec: Spec,
     nonce: String,
 ) -> Result<SpecRun, FinishError> {
+    // One driver per spec, from the launch decision to the closing audit; the row is read again
+    // under it, as another pass may have moved the spec since this one planned it.
+    let (_drive, waited_for_it) = gate::drive_lock(pool, &spec.id).await;
+    let Some(spec) = store::get_spec(pool, &spec.id).await? else {
+        return Ok(SpecRun::elsewhere(false));
+    };
+    if spec.status == SpecStatus::Done {
+        return Ok(SpecRun::elsewhere(true));
+    }
+    if matches!(spec.status, SpecStatus::NeedsOwner | SpecStatus::Abandoned)
+        || (waited_for_it
+            && adoptable_tree(&spec).is_none()
+            && store::finish_cancelled(pool, &spec.id).await?)
+    {
+        return Ok(SpecRun::elsewhere(false));
+    }
     let branch = derived_branch(&spec.path);
     let short: String = spec.id.chars().take(12).collect();
     let mut outcomes: Vec<TreeOutcome> = Vec::new();
@@ -581,7 +617,10 @@ async fn drive_spec(
                 // The machine, not the tree, failed the wait (a DB pool timeout): the spec is not
                 // handed to the owner for good. It stays `in_progress` with its tree id and an
                 // explicit infrastructure reason, and the next pass adopts the tree again.
-                Err(reason) if is_infra_error(&reason) => {
+                // Bounded: one that lasts through every backoff goes to the owner below.
+                Err(reason)
+                    if is_infra_error(&reason) && !gate::resume_failed(pool, &spec.id).await =>
+                {
                     tracing::warn!(spec = %spec.id, %tree_id, %reason, "waiting on the tree hit infrastructure");
                     store::set_status(
                         pool,
@@ -593,11 +632,7 @@ async fn drive_spec(
                         )),
                     )
                     .await?;
-                    return Ok(SpecRun {
-                        trees,
-                        finished: false,
-                        postponed: true,
-                    });
+                    return Ok(SpecRun::held(trees));
                 }
                 Err(reason) => {
                     mark_needs_owner(
@@ -608,7 +643,10 @@ async fn drive_spec(
                     .await?;
                     return Ok(SpecRun::ended(trees, false));
                 }
-                waited => Some((tree_id, waited)),
+                waited => {
+                    gate::resume_ok(pool, &spec.id).await;
+                    Some((tree_id, waited))
+                }
             }
         } else {
             None
@@ -641,11 +679,7 @@ async fn drive_spec(
                 // A live tree at the ceiling is not a verdict: the spec stays `in_progress` with
                 // its tree id, and the next pass adopts the tree.
                 tracing::warn!(spec = %spec.id, %tree_id, "the tree is still live at the ceiling");
-                return Ok(SpecRun {
-                    trees,
-                    finished: false,
-                    postponed: true,
-                });
+                return Ok(SpecRun::held(trees));
             }
             Ok(outcome) => outcomes.push(outcome),
             Err(reason) => {
@@ -657,11 +691,7 @@ async fn drive_spec(
                 if !accepted {
                     tracing::warn!(spec = %spec.id, %reason, "the tree could not be launched");
                     trees.retain(|launched| *launched != tree_id);
-                    return Ok(SpecRun {
-                        trees,
-                        finished: false,
-                        postponed: true,
-                    });
+                    return Ok(SpecRun::held(trees));
                 }
                 last = Some(format!("round {round}: the tree failed: {reason}"));
                 continue;
@@ -698,11 +728,7 @@ async fn drive_spec(
             // `needs_owner`; the spec keeps its tree and the next pass audits it again.
             Err(reason) if is_transient_db_error(&reason) => {
                 tracing::warn!(spec = %spec.id, %reason, "the audit hit a busy database; retried on the next pass");
-                return Ok(SpecRun {
-                    trees,
-                    finished: false,
-                    postponed: true,
-                });
+                return Ok(SpecRun::held(trees));
             }
             Err(reason) => last = Some(format!("round {round}: the audit failed: {reason}")),
         }
@@ -926,13 +952,16 @@ pub async fn finish_with<'a>(
                 .find(|dep| stopped.contains(*dep))
                 .cloned()
                 .unwrap_or_default();
-            store::set_status(
-                pool,
-                &blocked.spec.id,
-                SpecStatus::Blocked,
-                Some(&format!("waiting on {dep}, which did not finish")),
-            )
-            .await?;
+            // A spec another pass is driving is that pass's to write.
+            if !gate::driven(pool, &blocked.spec.id) {
+                store::set_status(
+                    pool,
+                    &blocked.spec.id,
+                    SpecStatus::Blocked,
+                    Some(&format!("waiting on {dep}, which did not finish")),
+                )
+                .await?;
+            }
             stopped.insert(blocked.spec.id.clone());
             report.blocked.push(blocked.spec.id);
         }
@@ -985,7 +1014,11 @@ pub async fn finish_with<'a>(
                 index += 1;
             }
         }
-        let Some((id, outcome)) = next_finished(&mut running).await else {
+        if running.is_empty() {
+            break;
+        }
+        // The claim is not held while waiting, so another request can be served meanwhile.
+        let Some((id, outcome)) = gate::unclaimed(next_finished(&mut running)).await else {
             break;
         };
         running_paths.retain(|(running_id, _)| *running_id != id);
@@ -1000,7 +1033,14 @@ pub async fn finish_with<'a>(
             }
         };
         report.trees.extend(outcome.trees);
-        if outcome.postponed {
+        if outcome.elsewhere {
+            if outcome.finished {
+                done_ids.insert(id.clone());
+                report.skipped.push(id);
+            } else {
+                stopped.insert(id);
+            }
+        } else if outcome.postponed {
             report.retry.push(id);
         } else if outcome.finished {
             done_ids.insert(id.clone());
@@ -1035,6 +1075,13 @@ pub async fn finish_with<'a>(
     // The rest were never ready: they wait on something that is neither done nor stopped.
     // Unfinished, and said so.
     for left in queue {
+        let moved = gate::driven(pool, &left.spec.id)
+            || store::get_spec(pool, &left.spec.id)
+                .await?
+                .is_some_and(|spec| spec.status == SpecStatus::Done);
+        if moved {
+            continue;
+        }
         store::set_status(
             pool,
             &left.spec.id,
@@ -1121,13 +1168,20 @@ pub async fn announce_failure(pool: &SqlitePool, subject: &str, error: &str) {
     post_feed(pool, "spec_blocked", error, subject).await;
 }
 
-/// Projects with a finish under way in this process.
+/// Projects with a finish deciding what to do in this process; a pass that only waits on its trees
+/// holds no claim (`gate`).
 static CLAIMS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-/// Held while a finish runs for a project; released on drop.
+/// Held while a finish decides for a project; released on drop.
 #[derive(Debug)]
 pub struct FinishClaim {
     project_id: String,
+}
+
+impl FinishClaim {
+    pub(super) fn project_id(&self) -> &str {
+        &self.project_id
+    }
 }
 
 impl Drop for FinishClaim {
@@ -1146,79 +1200,6 @@ pub fn claim_project(project_id: &str) -> Option<FinishClaim> {
     claims.insert(project_id.to_owned()).then(|| FinishClaim {
         project_id: project_id.to_owned(),
     })
-}
-
-/// What a finish cancel names: every spec of a project, some specs by id, or both.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CancelTarget {
-    pub project_id: Option<String>,
-    pub spec_ids: Vec<String>,
-}
-
-/// How a finish cancel landed, each list sorted.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
-pub struct CancelReport {
-    /// No finish pass launches these until a later finish request names them again.
-    pub cancelled: Vec<String>,
-    /// Already have an open tree, which the cancel leaves alone.
-    pub already_launched: Vec<String>,
-}
-
-/// Stops every finish pass, the running one and the sweeper's included, from launching the named
-/// specs that have no tree yet. A spec with an open tree is only reported. A project cancel takes
-/// its done, abandoned, review and note specs out of the count (none is ever launched) and drops
-/// the project's finish intent, so the sweeper does not come back for it. An unknown spec id is
-/// refused before anything is written.
-pub async fn cancel_finish(
-    pool: &SqlitePool,
-    target: &CancelTarget,
-) -> Result<CancelReport, StoreError> {
-    let mut specs: Vec<Spec> = Vec::new();
-    if let Some(project_id) = &target.project_id {
-        for spec in store::list_specs_by_project(pool, Some(project_id)).await? {
-            if !matches!(spec.status, SpecStatus::Done | SpecStatus::Abandoned)
-                && !matches!(spec.kind, SpecKind::Review | SpecKind::Note)
-            {
-                specs.push(spec);
-            }
-        }
-    }
-    for spec_id in &target.spec_ids {
-        let spec = store::get_spec(pool, spec_id)
-            .await?
-            .ok_or_else(|| StoreError::NotFound(format!("spec {spec_id}")))?;
-        specs.push(spec);
-    }
-    let mut report = CancelReport::default();
-    for spec in specs {
-        if adoptable_tree(&spec).is_some() {
-            report.already_launched.push(spec.id);
-        } else {
-            report.cancelled.push(spec.id);
-        }
-    }
-    for list in [&mut report.cancelled, &mut report.already_launched] {
-        list.sort();
-        list.dedup();
-    }
-    store::cancel_finish(pool, &report.cancelled).await?;
-    if let Some(project_id) = &target.project_id {
-        store::drop_finish_intent(pool, project_id).await?;
-    }
-    Ok(report)
-}
-
-/// Lifts the finish cancel of the specs a new finish request names: the one spec, or every spec of
-/// the project. Only a request lifts it; a sweeper pass never does.
-pub async fn lift_cancel(pool: &SqlitePool, scope: &FinishScope) -> Result<(), StoreError> {
-    match scope {
-        FinishScope::All { project_id } => {
-            store::clear_project_finish_cancels(pool, project_id.as_deref()).await
-        }
-        FinishScope::One { spec_id } => {
-            store::clear_finish_cancels(pool, std::slice::from_ref(spec_id)).await
-        }
-    }
 }
 
 #[cfg(test)]

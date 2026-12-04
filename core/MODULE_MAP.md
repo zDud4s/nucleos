@@ -37,7 +37,7 @@ the contract, not a snapshot.
 | `agents/output.rs` | The shape an agent's answer must have and the deterministic check of it: `output.md` is both sent to the model and parsed into the validator's spec. |
 | `agents/package.rs` | The agent package format and its reader: `<name>/<version>/` with `agent.md` (frontmatter + prompt body), `output.md` and the `knowledge/` files the frontmatter names. |
 | `agents/prefix.rs` | The Codex prefix of an agent package, generated to a file per agent: the stable prompt prefix, the sandbox and web-search switch (through the capability translation, never a second table) and the capabilities Codex cannot enforce. |
-| `agents/prompt.rs` | Assembles a catalogue agent's prompt from the most stable layer to the most volatile (body, injected knowledge, on-demand index, ...) so the provider's prompt cache keeps the longest prefix. |
+| `agents/prompt.rs` | Assembles a catalogue agent's prompt from the most stable layer to the most volatile (body, injected knowledge, on-demand index,...) so the provider's prompt cache keeps the longest prefix. |
 | `analytics.rs` | Parent of `analytics/`. Trends over the daemon's own history for the analytics page: daily series over a 7/30/90-day UTC window, each with the window before it — cost (summed run by run, measured and time-estimated apart, the judge as its own `judge` key), tokens (largest per session, on the day of its last run), gate outcomes, merges, the ten costliest sessions — plus the quota history. Computed on request from one read of `runs`; no rollup. |
 | `analytics/accounts.rs` | The `accounts` block of the analytics report: token and cost totals `GROUP BY account_id` over the window, from `runs` (measured cost) and from `devtime_messages` joined to `devtime_files.account_id` (no cost), kept apart; a NULL account is its own group. Opaque ids only. |
 | `analytics/cost.rs` | The cost block of the analytics page: per-day cost by project (global, eight at most plus `__other__`) or by mode (project), measured and time-estimated apart, the judge as its own last key bucketed by the verdict's own day. |
@@ -922,12 +922,15 @@ the contract, not a snapshot.
 | `source_scan.rs` | Where the core's Rust sources live, for the tests that scan them. `source_roots()` is `core/src` plus the `src/` of every crate under `core/crates/*/`, and `rust_files()` / `top_level_rust_files()` list the `*.rs` under them (`is_top_level` tells a root's own files from a nested one). The core is being split into crates, and a scan that joined `"src"` itself would keep passing after a module moved out of it, because it would stop seeing that file: so the source-scanning tests (`redact.rs`, `brief.rs`, `owner_notes.rs`) ask this module for their files. `#[cfg(any(test, feature = "testkit"))]`, so it is compiled out of the daemon. |
 | `spec_backlog/audit.rs` | Independent review and verification of extracted specs. |
 | `spec_backlog/backoff.rs` | The sweep's per-project backoff after a failed finish pass, on `backoff_store` (kind `spec_backlog`, key project id): 60 s doubling to 1 h, so a restart keeps it. |
+| `spec_backlog/cancel.rs` | Cancelling a finish and lifting the cancel on a new request; re-exported by `finish`. |
 | `spec_backlog/criteria.rs` | Validation of what the extraction agent returns: a spec's kind, criteria, dependencies and open questions. |
 | `spec_backlog/daemon.rs` | The finish plan's daemon-side wiring: the launcher, preparer, verify and reviewer adapters, and how a project's root is resolved. |
 | `spec_backlog/deps.rs` | Pure dependency planning for specs: a topological order, cycles reported as owner questions, and parallel groups. |
 | `spec_backlog/estado.rs` | A spec's `Estado:` line, generated from the database (an owner decision, migration 0304): the line left out of `content_sha`, its pure rewrite, the landing recorded on a landed tree's specs and the line written from that record. |
 | `spec_backlog/extract.rs` | Criteria extraction over registered, immutable spec files. |
 | `spec_backlog/finish.rs` | Finishing the backlog: one tree per spec, in dependency order, audited as each tree closes. |
+| `spec_backlog/gate.rs` | Overlapping finish passes (#587): the project claim given back while a pass waits, the per-spec drive lock, the queue of single-spec requests (`spec_finish_spec_intents`) and the bound on transient tree-resume failures. |
+| `spec_backlog/gate_tests.rs` | Tests of overlapping finish passes, queued single-spec requests and resume retries. |
 | `spec_backlog/http.rs` | HTTP routes for the spec backlog. |
 | `spec_backlog/mod.rs` | Spec backlog (migration 0264): a registry of spec files, their criteria, dependencies and owner questions. Module root; declares the submodules. |
 | `spec_backlog/model.rs` | The spec backlog's closed vocabularies, the stable spec id and the registry's row types. |
