@@ -668,6 +668,8 @@ pub async fn answer_widening(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
+    // A paused landing's question: only the owner's `approve` or `reject` is written.
+    let land = super::land_owner::check_answer(pool, &decision, text, origin, widen).await?;
     let at = now();
     let (resumed, widened) = resumed_manifest(pool, &decision, text, origin, widen, &at).await?;
 
@@ -694,6 +696,9 @@ pub async fn answer_widening(
         write_manifest(&mut tx, tree_id, manifest, &at).await?;
     }
     tx.commit().await?;
+    if let Some((request, approve)) = land {
+        super::land_owner::carry_out(pool, request, approve).await;
+    }
     // "Allow <origin> in this project": the owner's yes is what adds the origin to the project's
     // list. A refusal, or any other decision, does nothing here.
     crate::browser::local_origins::on_answered(pool, decision_id, text).await;

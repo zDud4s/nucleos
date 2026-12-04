@@ -874,6 +874,8 @@ pub async fn land_job(
         Ok(id) => {
             job.manifest.extra.insert("land_id".to_owned(), json!(id));
             job.manifest.extra.remove("land_refusal");
+            // An earlier request's failure is not this one's.
+            job.manifest.extra.remove("land_failure");
             persist(pool, job).await?;
             Ok(id)
         }
