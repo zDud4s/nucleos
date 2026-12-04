@@ -1490,6 +1490,45 @@ def test_probe_writes_payload_keys():
             raise AssertionError("the probe wrote without NUCLEOS_HOOK_PROBE")
 
 
+# --- docs and mirrors (spec 2.4) ----------------------------------------------------------------
+
+BUNDLE_SKILLS = os.path.join(ROOT, "core", "assets", "nucleos-dev", ".claude", "skills")
+CONDUCTOR_LINE = "the top-level session does not execute"
+
+
+def _read_bytes(path):
+    with open(path, "rb") as handle:
+        return handle.read().replace(b"\r\n", b"\n")
+
+
+def test_hook_mirror_is_identical():
+    if _read_bytes(HOOK) != _read_bytes(os.path.join(ROOT, ".claude", "hooks", "ask_daemon.py")):
+        raise AssertionError(".claude/hooks/ask_daemon.py differs from core/hooks/ask_daemon.py")
+
+
+def test_skills_open_with_the_conductor_line():
+    # Only the bundle copies are checked. `.claude/skills` and `.agents/skills` are gitignored,
+    # installed from whatever bundle the machine last materialized, and absent from a fresh
+    # checkout: no commit can bring them into agreement, so they are not this suite's to assert.
+    for name in ("orchestrate", "orchestrate-tdd", "orchestrate-node", "conduct"):
+        path = os.path.join(BUNDLE_SKILLS, name, "SKILL.md")
+        text = _read_bytes(path).decode("utf-8")
+        body = text.split("\n---\n", 1)[1] if text.startswith("---") else text
+        opening = body.lower()
+        index = opening.find(CONDUCTOR_LINE)
+        if index < 0 or index > 800:
+            raise AssertionError(f"{name}/SKILL.md must open with 'the top-level session does not execute'")
+
+
+def test_decision_table_in_agents_block_and_conduct_skill():
+    block = _read_bytes(os.path.join(ROOT, "core", "assets", "nucleos-dev", "agents-block.md")).decode("utf-8")
+    skill = _read_bytes(os.path.join(BUNDLE_SKILLS, "conduct", "SKILL.md")).decode("utf-8")
+    for label, text in (("agents-block.md", block), ("conduct skill", skill)):
+        for needle in ("wf-leaf", "orchestrate", "tree_launch", "spec_finish", "manual:"):
+            if needle not in text:
+                raise AssertionError(f"{label} lacks {needle!r} in the decision table")
+
+
 # --- small bounded reads by the root ------------------------------------------------------------
 
 
@@ -1760,6 +1799,9 @@ TESTS = [
     test_conductor_json_allow_commands_and_read_roots,
     test_conductor_json_bad_keys_are_ignored,
     test_user_prompt_submit_injects_the_conductor_reminder,
+    test_hook_mirror_is_identical,
+    test_skills_open_with_the_conductor_line,
+    test_decision_table_in_agents_block_and_conduct_skill,
 ]
 
 

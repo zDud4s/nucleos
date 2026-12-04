@@ -966,9 +966,15 @@ async fn close_with(
         )));
     }
     // A node of a tree job answers the three owner questions on every close; the `tree.py` route
-    // (no tree job) is exempt.
+    // (no tree job) is exempt. Read on the open write transaction: a second pool connection here
+    // waits on the one this close holds, and a single-connection pool times out.
+    let tree_job: Option<Option<String>> =
+        sqlx::query_scalar("SELECT tree_job_id FROM work_nodes WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let checked = match owner {
-        Some(fields) if tree_job_id_of(pool, id).await?.is_some() => Some(fields.check(limits)?),
+        Some(fields) if tree_job.flatten().is_some() => Some(fields.check(limits)?),
         _ => None,
     };
     let now = chrono::Utc::now().to_rfc3339();
