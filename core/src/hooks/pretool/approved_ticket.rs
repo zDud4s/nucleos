@@ -1,31 +1,162 @@
-//! The one lift a tree or resolver run has over `self-governing-file` (#483): it may write a skill
-//! or agent file the owner approved on a ticket bound to the run or its tree. Everything else, and
-//! every lookup error, leaves the refusal standing.
+//! The one lift a tree or resolver run has over `self-governing-file` (#483): it may write a file
+//! the owner approved on a ticket bound to the run or its tree, when that file is also inside the
+//! paths its work node declares (a run with no declared paths needs only the approval). Every
+//! other case, and every lookup error, is refused with the condition that failed.
 
 use super::*;
 use crate::task_claims::{HolderKind, Status, approved_paths, store};
 
-/// The caller has established that the call is a `pending_approval` of class `self-governing-file`
-/// in a run that cannot wait. `Some` is the allow; `None` keeps the refusal.
-pub(super) async fn allow(
+type LookupError = Box<dyn std::error::Error + Send + Sync>;
+
+const ROUTE: &str = "/projects/{id}/tasks/{task}/approve-paths";
+
+/// The condition that kept the lift from applying.
+enum Failed {
+    NeverApprovable,
+    NoApprovedTicket(String),
+    NotListed(String),
+    OutsideScope(String),
+    Lookup(String),
+}
+
+impl Failed {
+    /// What a refusal ends with: the condition that failed and what the owner must grant.
+    fn sentence(&self) -> String {
+        let grant = |path: &str| {
+            format!(
+                "The owner must approve exactly `{path}` through {ROUTE} on a ticket bound to this \
+                 run or its tree."
+            )
+        };
+        match self {
+            Failed::NeverApprovable => "Condition failed: this file can never be approved (or \
+                                        this tool cannot use an approval)."
+                .to_owned(),
+            Failed::NoApprovedTicket(path) => format!(
+                "Condition failed: no approved ticket bound to this tree. {}",
+                grant(path)
+            ),
+            Failed::NotListed(path) => format!(
+                "Condition failed: the ticket does not list this file. {}",
+                grant(path)
+            ),
+            Failed::OutsideScope(path) => format!(
+                "Condition failed: path outside the node's declared paths. The node needs `{path}` \
+                 in its owned paths (node_update widen_paths) besides the approval through {ROUTE}."
+            ),
+            Failed::Lookup(path) => format!(
+                "Condition failed: lookup failed, so no approval could be checked for `{path}` \
+                 ({ROUTE})."
+            ),
+        }
+    }
+}
+
+/// The answer for a `pending_approval` of class `self-governing-file` in a tree or resolver run,
+/// which cannot wait; `None` for any other run. The caller asks before the branches that would
+/// turn the park into a refusal of their own, so none of them preempts an approval.
+pub(super) async fn gate(
     state: &AppState,
     payload: &PreToolUsePayload,
     run_id: i64,
     cwd: Option<&str>,
     project_id: Option<&str>,
+    reason: &str,
 ) -> Option<Decision> {
-    if !matches!(payload.tool_name.as_str(), "Write" | "Edit" | "MultiEdit") {
+    let sentence = if node_context::is_tree_run(state, run_id).await {
+        node_context::TREE_RUN_CANNOT_WAIT_FOR_APPROVAL
+    } else if node_context::is_resolution_run(state, run_id).await {
+        node_context::RESOLVER_RUN_CANNOT_WAIT_FOR_APPROVAL
+    } else {
         return None;
-    }
-    let file_path = payload.tool_input.get("file_path")?.as_str()?;
-    let target = classifier::approvable_target(file_path, Path::new(cwd?))?;
-    let ticket = match approving_ticket(&state.pool, run_id, project_id?, &target).await {
-        Ok(ticket) => ticket?,
-        Err(error) => {
-            tracing::warn!(run_id, %error, "approved-ticket lookup failed: refusing the write");
-            return None;
-        }
     };
+    match judge(state, payload, run_id, cwd, project_id).await {
+        Ok((target, ticket)) => Some(allow(state, payload, run_id, &target, ticket).await),
+        Err(failed) => {
+            tracing::info!(
+                run_id,
+                tool_name = %payload.tool_name,
+                action_class = "self-governing-file",
+                "pretooluse-decision: refused rather than parked — this run has nobody to ask"
+            );
+            record_refused_action(state, payload, &payload.tool_name, reason).await;
+            Some(Decision {
+                decision: "deny".to_owned(),
+                reason: format!("{reason} {sentence} {}", failed.sentence()),
+            })
+        }
+    }
+}
+
+/// The approved target and its ticket, or the first condition that does not hold.
+async fn judge(
+    state: &AppState,
+    payload: &PreToolUsePayload,
+    run_id: i64,
+    cwd: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<(String, i64), Failed> {
+    if !matches!(payload.tool_name.as_str(), "Write" | "Edit" | "MultiEdit") {
+        return Err(Failed::NeverApprovable);
+    }
+    let Some(file_path) = payload.tool_input.get("file_path").and_then(|v| v.as_str()) else {
+        return Err(Failed::NeverApprovable);
+    };
+    let (Some(cwd), Some(project_id)) = (cwd, project_id) else {
+        return Err(Failed::Lookup(file_path.to_owned()));
+    };
+    let Some(target) = classifier::approvable_target(file_path, Path::new(cwd)) else {
+        return Err(Failed::NeverApprovable);
+    };
+    let lookup = |error: LookupError| {
+        tracing::warn!(run_id, %error, "approved-ticket lookup failed: refusing the write");
+        Failed::Lookup(target.clone())
+    };
+    let bound = approved_by_bound_tickets(&state.pool, run_id, project_id)
+        .await
+        .map_err(lookup)?;
+    if bound.is_empty() {
+        return Err(Failed::NoApprovedTicket(target));
+    }
+    let Some(ticket) = bound
+        .iter()
+        .find(|(_, path)| classifier::same_approved_path(path, &target))
+        .map(|(ticket, _)| *ticket)
+    else {
+        return Err(Failed::NotListed(target));
+    };
+    let owned = declared_paths(&state.pool, run_id)
+        .await
+        .map_err(lookup)?;
+    let shared = crate::node_scope::project_limits(&state.pool, Some(project_id))
+        .await
+        .shared_files;
+    match crate::node_scope::check(&owned, &shared, cwd, file_path) {
+        crate::node_scope::ScopeVerdict::Allowed => Ok((target, ticket)),
+        crate::node_scope::ScopeVerdict::Outside { .. } => Err(Failed::OutsideScope(target)),
+    }
+}
+
+/// The paths the run's work node declares; empty when it has no node or declares none.
+async fn declared_paths(pool: &sqlx::SqlitePool, run_id: i64) -> Result<Vec<String>, LookupError> {
+    let stored: Option<Option<String>> =
+        sqlx::query_scalar("SELECT owned_paths FROM work_nodes WHERE run_id = ? LIMIT 1")
+            .bind(run_id.to_string())
+            .fetch_optional(pool)
+            .await?;
+    match stored.flatten() {
+        Some(json) => Ok(serde_json::from_str(&json)?),
+        None => Ok(Vec::new()),
+    }
+}
+
+async fn allow(
+    state: &AppState,
+    payload: &PreToolUsePayload,
+    run_id: i64,
+    target: &str,
+    ticket: i64,
+) -> Decision {
     tracing::info!(
         run_id,
         tool = %payload.tool_name,
@@ -46,27 +177,21 @@ pub(super) async fn allow(
         Some(&crate::feed::run_subject(&state.pool, run_id).await),
     )
     .await;
-    Some(Decision {
+    Decision {
         decision: "allow".to_owned(),
         reason: format!("the owner approved {target} on ticket #{ticket}"),
-    })
+    }
 }
 
-/// The live ticket that both lists `target` as approved and is bound to the run or its tree.
-async fn approving_ticket(
+/// The `(ticket, approved path)` rows of the live tickets bound to the run or its tree.
+async fn approved_by_bound_tickets(
     pool: &sqlx::SqlitePool,
     run_id: i64,
     project_id: &str,
-    target: &str,
-) -> Result<Option<i64>, Box<dyn std::error::Error + Send + Sync>> {
-    let listed: Vec<i64> = approved_paths::of_project(pool, project_id)
-        .await?
-        .into_iter()
-        .filter(|(_, path)| classifier::same_approved_path(path, target))
-        .map(|(ticket, _)| ticket)
-        .collect();
-    if listed.is_empty() {
-        return Ok(None);
+) -> Result<Vec<(i64, String)>, LookupError> {
+    let approved = approved_paths::of_project(pool, project_id).await?;
+    if approved.is_empty() {
+        return Ok(Vec::new());
     }
 
     let job: Option<Option<String>> =
@@ -87,10 +212,10 @@ async fn approving_ticket(
     }
 
     let live = store::list_live(pool, project_id, chrono::Utc::now()).await?;
-    Ok(live
+    let bound: Vec<i64> = live
         .into_iter()
-        .filter(|row| listed.contains(&row.id) && row.status != Status::Probing)
-        .find(|row| {
+        .filter(|row| row.status != Status::Probing)
+        .filter(|row| {
             named.contains(&row.id)
                 || row.holder().is_some_and(|holder| {
                     holders
@@ -98,7 +223,12 @@ async fn approving_ticket(
                         .any(|(kind, id)| *kind == holder.kind && *id == holder.id)
                 })
         })
-        .map(|row| row.id))
+        .map(|row| row.id)
+        .collect();
+    Ok(approved
+        .into_iter()
+        .filter(|(ticket, _)| bound.contains(ticket))
+        .collect())
 }
 
 /// The tree the run is a node of, and, for a conflict resolver, the tree of the branch whose merge
@@ -107,7 +237,7 @@ async fn trees_of(
     pool: &sqlx::SqlitePool,
     run_id: i64,
     project_id: &str,
-) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Vec<String>, LookupError> {
     let own: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT COALESCE(n.tree_job_id, t.id) FROM work_nodes n
            LEFT JOIN tree_jobs t ON t.root_node_id = n.id
