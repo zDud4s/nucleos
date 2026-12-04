@@ -12,23 +12,20 @@ import { createAppQueryClient } from "./app/queryClient";
 import { NotchWindow } from "./app/NotchWindow";
 import { windowKind } from "./app/notch-mode";
 import { adoptStyleNonce } from "./lib/style-nonce";
+import { startTheme } from "./app/theme";
+import { startDocsProbe } from "./app/docs-link";
 
 /**
- * Import order is the cascade order, and it is fixed here rather than by
- * stylesheets importing one another: fonts, tokens, the token bridge, the
- * document floor, the design system, then the shell. A feature's own sheet
- * comes after all of it.
+ * Import order is the cascade order, fixed here rather than by stylesheets importing one
+ * another: fonts, tokens, the token bridge, the document floor, the design system, then the
+ * shell. A feature's own sheet comes after all of it.
  *
- * `tailwind.css` sits next to `tokens.css` because that is what it is — the
- * same tokens, exposed as utilities. Its position among these five barely
- * matters: everything it emits lives in a cascade layer, and layered rules lose
- * to unlayered ones, so a utility can never quietly outrank a stylesheet that
- * has not been migrated yet.
+ * `tailwind.css` sits next to `tokens.css`; everything it emits lives in a cascade layer, so a
+ * utility can never outrank a stylesheet that has not been migrated yet.
  *
- * One cache for the life of the window, built out here and handed down (the
- * router is built once too, in `app/main-window.tsx`). Building either inside
- * a component would throw the app's entire state away on any re-render of the
- * root.
+ * One cache for the life of the window, built out here and handed down (the router is built
+ * once too, in `app/main-window.tsx`). Building either inside a component would throw the
+ * app's state away on any re-render of the root.
  */
 /*
   Before anything renders, because the first modal can open before any effect would have run. What
@@ -37,6 +34,12 @@ import { adoptStyleNonce } from "./lib/style-nonce";
   refuses one in a packaged build and nowhere else.
 */
 adoptStyleNonce();
+
+// Every window, before its first render, so the first paint is already in the chosen theme.
+startTheme();
+
+// Cached before any popup opens, so a "Learn more" link is never added to an open one.
+startDocsProbe();
 
 const queryClient = createAppQueryClient();
 const root = ReactDOM.createRoot(document.getElementById("root") as HTMLElement);

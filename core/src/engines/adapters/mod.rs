@@ -1,10 +1,10 @@
-//! Engine-specific code, one directory per engine, and the open registry that lists them (spec
-//! `2026-11-18-motor-por-contrato-design.md` §6.5): one entry per adapter, so adding a CLI is an
+//! Engine-specific code, one directory per engine, and the open registry that lists them: one entry per adapter, so adding a CLI is an
 //! adapter plus one registration. Callers ask a capability, not a name.
 
 pub mod capabilities;
 pub mod claude;
 pub mod codex;
+pub mod engine_facts;
 
 use crate::accounts::provider::ProviderAdapter;
 use crate::engines::events::EngineEvent;
@@ -21,6 +21,11 @@ pub trait ExecutionAdapter: Sync {
     fn wire_posttool(&self, command: &str) -> Result<HookWiring, WireRefusal>;
     /// The name of the directory, under a unit's config root, that holds this CLI's config.
     fn unit_config_dir_name(&self) -> &'static str;
+    /// Whether the pretool hook can be relied on right now. An engine whose hook depends on the
+    /// installed CLI refuses here (with the reason) when it cannot be relied on; the default trusts it.
+    fn pretool_ready(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// One registered engine.

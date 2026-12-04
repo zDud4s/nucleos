@@ -17,7 +17,7 @@ from tree_state import TreeError
 
 MAX_ATTEMPTS = 2  # the second invalid report fails the node
 
-# --- Node list (output of the mcp node_tree tool, see the chunk 6 notes) ---
+# --- Node list (output of the mcp node_tree tool) ---
 
 def load_nodes(path):
     """Read the node_tree JSON (object, flat list or nested tree) -> (root_id, flat node list)."""

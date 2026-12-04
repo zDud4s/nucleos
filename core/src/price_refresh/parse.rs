@@ -1,5 +1,5 @@
 //! The prices half of `scripts/refresh-models.py`, ported line for line and kept pure. The script
-//! no longer writes prices; the refresh this feeds is their only writer now.
+//! does not write prices; the refresh this feeds is their only writer.
 //!
 //! Two bodies come in (Anthropic's pricing page as markdown, OpenRouter's `/api/v1/models` as JSON)
 //! and the typed prices go out, for the caller to put in the `models` document. The odd corners of

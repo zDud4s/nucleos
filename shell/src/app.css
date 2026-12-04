@@ -162,12 +162,11 @@
 /* On a light page the soft shadow alone leaves the notch's edge under 3:1 against the ground, so
    the drawing gets a 1px --border-strong outline: four 1px drop-shadows, one per side, because a
    filter cannot spread and the rail is three boxes that must read as one shape. */
-@media (prefers-color-scheme: light) {
-  .quota-notch-rail {
-    filter: drop-shadow(1px 0 0 var(--border-strong)) drop-shadow(-1px 0 0 var(--border-strong))
-      drop-shadow(0 1px 0 var(--border-strong)) drop-shadow(0 -1px 0 var(--border-strong))
-      drop-shadow(0 6px 18px rgba(0, 0, 0, 0.2));
-  }
+
+:root[data-theme="light"] .quota-notch-rail {
+  filter: drop-shadow(1px 0 0 var(--border-strong)) drop-shadow(-1px 0 0 var(--border-strong))
+    drop-shadow(0 1px 0 var(--border-strong)) drop-shadow(0 -1px 0 var(--border-strong))
+    drop-shadow(0 6px 18px rgba(0, 0, 0, 0.2));
 }
 
 /* The rail is the notch's handle (`QuotaNotch`, the drag); the cursor is how that is found out. */
@@ -837,7 +836,6 @@
 .quota-notch-global {
   position: static;
 }
-
 
 /**
  * The page, centred in whatever room the rail leaves it.
@@ -1764,7 +1762,7 @@
   width: 0.4rem;
   height: 0.4rem;
   padding: 0;
-  background: var(--tone-pending-fg);
+  background: var(--accent);
 }
 
 /* The alert dot goes to the same corner the count goes to, and for the same
@@ -1867,7 +1865,6 @@
   border: none;
   border-top: 1px solid var(--border);
 }
-
 
 /**
  * The stop's two sentences lose their words and keep their boxes.
@@ -2077,21 +2074,20 @@
   padding: 0;
   overflow: hidden;
   text-indent: -100vw;
-  background: var(--tone-pending-fg);
+  background: var(--accent);
 }
 
 /**
- * How many the calendar is holding. The pending tone, because that is the one
- * tone that means "this is waiting for a person" — the same colour the nav
- * badge uses, so two counts in one footer agree with each other.
+ * How many the calendar is holding. The accent, solid — the same colour the
+ * nav badge uses, so two counts in one sidebar agree with each other.
  */
 .app-notify-count {
   flex: none;
   min-width: 1.25rem;
   padding: 0 var(--space-1);
   border-radius: var(--radius-pill);
-  background: var(--tone-pending-bg);
-  color: var(--tone-pending-fg);
+  background: var(--accent);
+  color: var(--accent-ink);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   letter-spacing: 0;

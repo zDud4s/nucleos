@@ -6,13 +6,13 @@
 //! the point: the shell re-binds on its next poll, and a lent tab must never outlive the person's
 //! intent.
 //!
-//! Rules kept here (spec `2026-11-18-agente-nas-abas-do-dono-design` §2, §3, §7):
+//! Rules kept here:
 //! - one lease per tab, also between the nodes of one tree (`tab_busy`);
 //! - a lease idles out after [`LEASE_IDLE`]; expiry is lazy (checked on access), with no reaper;
 //! - **pause marks the tab human BEFORE the sidecar is told to detach**, so a command that races the
 //!   detach is refused with `owner_has_control` instead of reaching a page the person has taken back;
 //! - the daemon is the source of truth for all of it;
-//! - **sites** (§4): a binding starts authorized for the tab's own eTLD+1 only. A cross-site top-level
+//! - **sites**: a binding starts authorized for the tab's own eTLD+1 only. A cross-site top-level
 //!   navigation the sidecar suspends becomes an [`Approval`] (tab visible: the owner answers within
 //!   [`APPROVAL_WAIT`], silence is a refusal) or a `site_pending` record tied to a decision of the
 //!   inbox (tab hidden or owner absent). An approved site joins the binding until it ends.
@@ -62,8 +62,8 @@ impl Caller {
 #[derive(Debug, Clone)]
 pub struct Binding {
     pub tab: String,
-    /// The registration key the tab's shell registered under ([`super::NO_PROJECT_KEY`] for none).
-    pub project: String,
+    /// The scope the tab's shell registered under (`None` for no project).
+    pub project: Option<String>,
     pub holder: Holder,
     pub target_id: String,
     pub url: String,
@@ -191,7 +191,8 @@ pub enum TabState {
 #[derive(Debug, Clone, Serialize)]
 pub struct TabView {
     pub tab: String,
-    pub project: String,
+    /// `null` for no project.
+    pub project: Option<String>,
     pub conversation_id: Option<String>,
     pub tree_id: Option<String>,
     pub title: String,
@@ -227,10 +228,10 @@ pub fn host_of(url: &str) -> String {
 
 impl Registry {
     /// Binds (or re-binds) a tab. Returns the lease the change invalidated, to be detached.
-    pub fn bind_tab(
+    pub fn bind_tab<'a>(
         &self,
         tab: &str,
-        project: &str,
+        project: impl Into<Option<&'a str>>,
         holder: Holder,
         target_id: &str,
         url: &str,
@@ -252,7 +253,7 @@ impl Registry {
             tab.to_owned(),
             Binding {
                 tab: tab.to_owned(),
-                project: project.to_owned(),
+                project: project.into().map(str::to_owned),
                 holder,
                 target_id: target_id.to_owned(),
                 url: url.to_owned(),
@@ -473,7 +474,7 @@ impl Registry {
     }
 
     // -----------------------------------------------------------------------------------------
-    // Sites and approvals (spec §4)
+    // Sites and approvals
     // -----------------------------------------------------------------------------------------
 
     /// The sites the binding may navigate to, sorted. Starts with the tab's own eTLD+1 (recorded at
@@ -853,7 +854,10 @@ mod tests {
         let (registry, _) = registry();
         bind(&registry, "t1", Holder::Chat("c1".into()));
         lease(&registry, "t1", &chat("c1"));
-        registry.lock().tabs.drop_where(|b| b.project == "p");
+        registry
+            .lock()
+            .tabs
+            .drop_where(|b| b.project.as_deref() == Some("p"));
         assert!(registry.binding_of("t1").is_none());
         assert!(registry.lease_of("t1").is_none());
     }

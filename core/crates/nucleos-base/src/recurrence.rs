@@ -1,17 +1,14 @@
 //! Pure recurrence expansion: a rule and a window in, the occurrences that fall inside it out.
 //!
-//! Nothing here reads a clock, opens a database or knows what an event means. That is the whole
-//! point of the file existing separately from `calendar.rs`: every genuinely hard question a
-//! calendar has — what happens to a weekly 09:00 when the clocks change, which Thursday is "the
-//! third one" in a month that starts on a Friday, what a cancelled occurrence does to the ones
-//! after it — becomes a table test with no infrastructure. It is the same split `classifier.rs`
-//! has from `hooks.rs`, and `job.rs::next_step` has from the rest of `job.rs`, for the same reason.
+//! Nothing here reads a clock, opens a database or knows what an event means, so every hard
+//! calendar question (DST changes, "the third Thursday", what a cancelled occurrence does to the
+//! ones after it) is a table test with no infrastructure — the same split `classifier.rs` has from
+//! `hooks.rs`.
 //!
 //! The supported subset is daily/weekly/monthly with an interval, `BYDAY`, and either a `COUNT` or
-//! an `UNTIL`. This is not RFC 5545 and does not pretend to be: `BYSETPOS`, `BYYEARDAY` and `WKST`
-//! are absent because a personal calendar has never needed them. If importing a third party's
-//! `.ics` ever becomes a goal, this file is the one that gets replaced by a real RRULE crate — the
-//! boundary is drawn so that nothing else would have to change.
+//! an `UNTIL`. This is not RFC 5545: `BYSETPOS`, `BYYEARDAY` and `WKST` are absent. If importing a
+//! third party's `.ics` becomes a goal, this file is the one to replace with a real RRULE crate;
+//! the boundary is drawn so that nothing else would have to change.
 
 use std::collections::BTreeMap;
 

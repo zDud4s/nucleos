@@ -47,9 +47,9 @@ function rules(overrides: Partial<ProjectRules> = {}): ProjectRules {
 /**
  * The component on its own, under a router that knows nothing about the inspector.
  *
- * That is the whole claim this file tests: the view is going to be mounted in the project
- * workspace, which passes a project id and nothing else. If it only worked beneath the inspector —
- * because the page read the rules for it, or threaded a prop through — this is where that shows.
+ * The view is mounted in the project workspace, which passes a project id and nothing else; if it
+ * only worked beneath the inspector (the page reading the rules for it, or threading a prop), this
+ * is where that shows.
  */
 async function mount(served: ProjectRules) {
   daemon.apiFetch.mockImplementation(async (path: string) => {
@@ -75,7 +75,7 @@ describe("OnItsOwn", () => {
   it("reads the rules itself from nothing but a project id", async () => {
     await mount(rules());
 
-    // Named where the daemon says it is, and not in the project's `.ai/`, where it no longer lives.
+    // Named where the daemon says it is, not in the project's `.ai/`.
     expect(await screen.findByText("~/.nucleos/projects/alpha/autopilot.yaml")).toBeDefined();
     expect(await screen.findByRole("heading", { name: "Judge" })).toBeDefined();
     expect(screen.getByRole("heading", { name: "Work-in-progress ceiling" })).toBeDefined();

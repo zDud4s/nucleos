@@ -1,4 +1,4 @@
-//! Embeddings of the owner's notes (second-brain v2, contract A2).
+//! Embeddings of the owner's notes.
 //!
 //! Best-effort and asynchronous: creating or editing a note never waits for an embedding and never
 //! fails because of one. A periodic pass (`run_loop`) fills the notes that have no vector, whose
@@ -6,7 +6,7 @@
 //!
 //! The vectors come from the embedder installed for knowledge (`embed::installed()`) and use its
 //! `encode`/`decode`/`cosine`; `embed.rs` is not touched. Nothing here logs a note's text or a
-//! vector: ids and counts only. SQL on `owner_notes` is allowed in this module (§5 boundary).
+//! vector: ids and counts only. SQL on `owner_notes` is allowed in this module.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};

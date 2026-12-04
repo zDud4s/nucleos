@@ -1,7 +1,7 @@
 //! The analytics routes (`/analytics`, `/analytics/quota`, `/projects/{id}/analytics`): parse
 //! `days`, refuse anything but 7/30/90, and hand the window to `crate::analytics`.
 //!
-//! Development time (spec analytics-devtime §5.3) beside them: `/analytics/devtime` and
+//! Development time beside them: `/analytics/devtime` and
 //! `/analytics/devtime/findings`, each also under `/projects/{id}/…`, and the global
 //! `POST /analytics/devtime/findings/{key}/mark`, handed to `crate::analytics::devtime`, and
 //! `POST /analytics/devtime/prices/refresh`, the "refresh prices" button, handed to
@@ -10,6 +10,7 @@
 use axum::response::Response;
 
 use super::*;
+use crate::devtime::actions::summary::{DevtimeSummary, top_leaks};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -44,6 +45,10 @@ pub(super) fn routes() -> Router<AppState> {
             "/projects/{id}/analytics/devtime/findings",
             get(get_project_devtime_findings),
         )
+        .route(
+            "/projects/{id}/analytics/devtime/summary",
+            get(get_project_devtime_summary),
+        )
 }
 
 /// `days` read as text, so `days=abc` gets this module's 400 and not the extractor's.
@@ -69,7 +74,7 @@ pub(super) type Refusal = (StatusCode, &'static str);
 const BAD_DAYS: Refusal = (StatusCode::BAD_REQUEST, "days must be 7, 30 or 90");
 
 /// No clamp, unlike `/readings`: an unexpected window here is a client bug, and clamping it would
-/// hide it (spec §4.1).
+/// hide it.
 pub(super) fn window_of(
     query: &DaysQuery,
     now: chrono::DateTime<chrono::Utc>,
@@ -86,9 +91,8 @@ pub(super) fn failed(error: sqlx::Error, what: &'static str) -> Refusal {
     (StatusCode::INTERNAL_SERVER_ERROR, "analytics failed")
 }
 
-/// A 404 for a project not on the roster (shared by the F1, F2 and pipeline project routes) —
-/// unlike `/readings`, whose panel lives inside a project page that already exists; these routes
-/// are reachable by URL alone.
+/// A 404 for a project not on the roster (shared by the project routes); these are reachable by
+/// URL alone, unlike `/readings`.
 pub(super) async fn known_project(
     state: &AppState,
     id: &str,
@@ -161,12 +165,12 @@ pub(super) async fn get_analytics_quota(
 const DEFAULT_FINDINGS: i64 = 50;
 const MAX_FINDINGS: i64 = 200;
 
-/// The JSON refusals of the findings routes (`{"error": code}`), beside F1's plain-text ones.
+/// The JSON refusals of the findings routes (`{"error": code}`), beside the plain-text ones.
 fn refuse(status: StatusCode, code: &'static str) -> Response {
     (status, Json(serde_json::json!({ "error": code }))).into_response()
 }
 
-/// The window first, then the roster — F1's order, so a bad `days` is a 400 for any project.
+/// The window first, then the roster, so a bad `days` is a 400 for any project.
 async fn devtime(
     state: &AppState,
     scope: crate::analytics::Scope<'_>,
@@ -177,8 +181,7 @@ async fn devtime(
     if let crate::analytics::Scope::Project(id) = scope {
         known_project(state, id, "devtime analytics").await?;
     }
-    // Re-read per request, so a price refresh (or a hand edit of the file) needs no restart
-    // (spec §4.4).
+    // Re-read per request, so a price refresh (or a hand edit of the file) needs no restart.
     let models = crate::config::models_config_now();
     let (rules, _) = devtime_rules();
     let mut overview = crate::analytics::devtime::devtime_overview(
@@ -226,6 +229,7 @@ pub(super) struct FindingsParams {
     order: Option<String>,
     limit: Option<String>,
     cursor: Option<String>,
+    machine: Option<String>,
 }
 
 async fn devtime_findings(
@@ -235,14 +239,11 @@ async fn devtime_findings(
 ) -> Result<Json<crate::analytics::devtime::DevtimeFindings>, Response> {
     use crate::devtime::store::FindingOrder;
     let now = chrono::Utc::now();
-    let window = window_of(
-        &DaysQuery {
-            days: params.days,
-            machine: None,
-        },
-        now,
-    )
-    .map_err(IntoResponse::into_response)?;
+    let days = DaysQuery {
+        days: params.days,
+        machine: params.machine,
+    };
+    let window = window_of(&days, now).map_err(IntoResponse::into_response)?;
     let order = match params.order.as_deref() {
         None | Some("cost") => FindingOrder::Cost,
         Some("recent") => FindingOrder::Recent,
@@ -283,6 +284,7 @@ async fn devtime_findings(
         window,
         now,
         &query,
+        days.machine(),
     )
     .await
     .map(Json)
@@ -335,7 +337,7 @@ pub(super) async fn post_devtime_prices_refresh() -> Json<crate::price_refresh::
 }
 
 /// Global: a finding's key names it in every project, so there is no per-project variant
-/// (spec §5.3). `?days=` only chooses the window the returned rule precision is computed over (the
+/// `?days=` only chooses the window the returned rule precision is computed over (the
 /// list's).
 pub(super) async fn post_devtime_mark(
     State(state): State<AppState>,
@@ -355,7 +357,7 @@ pub(super) async fn post_devtime_mark(
             MarkError::BadVerdict => refuse(StatusCode::BAD_REQUEST, "bad_verdict"),
             MarkError::BadCause => refuse(StatusCode::BAD_REQUEST, "bad_cause"),
             MarkError::UnknownFinding => refuse(StatusCode::NOT_FOUND, "unknown_finding"),
-            // Generic, no SQL echoed (spec §6.8).
+            // Generic, no SQL echoed.
             MarkError::Db(error) => failed(error, "devtime mark").into_response(),
         })
 }
@@ -392,7 +394,7 @@ fn action_refusal(error: crate::analytics::devtime::ActionError) -> Response {
         ActionError::UnknownRule => refuse(StatusCode::NOT_FOUND, "unknown_rule"),
         ActionError::UnknownShadow => refuse(StatusCode::NOT_FOUND, "unknown_shadow"),
         ActionError::NotReady => refuse(StatusCode::CONFLICT, "not_ready"),
-        // Generic, no SQL echoed (spec §6.8).
+        // Generic, no SQL echoed.
         ActionError::Db(error) => failed(error, "devtime actions").into_response(),
     }
 }
@@ -456,7 +458,7 @@ pub(super) async fn post_devtime_shadow_verdict(
         .map_err(action_refusal)
 }
 
-/// D2, manual: promotes a pair to `live` as `owner`. 400 `bad_action`, 404 `unknown_rule`, 409
+/// Manual: promotes a pair to `live` as `owner`. 400 `bad_action`, 404 `unknown_rule`, 409
 /// `not_ready` (nothing written); answers the pair.
 pub(super) async fn post_devtime_action_promote(
     State(state): State<AppState>,
@@ -468,6 +470,22 @@ pub(super) async fn post_devtime_action_promote(
         .await
         .map(Json)
         .map_err(action_refusal)
+}
+
+/* ------------------------------------------------------ devtime summary -- */
+
+/// `GET /projects/{id}/analytics/devtime/summary`: the short top-leaks summary an app chat or the
+/// SessionStart hook hands the agent. 404 for a project off the roster.
+pub(super) async fn get_project_devtime_summary(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<DevtimeSummary>, Refusal> {
+    known_project(&state, &id, "devtime summary").await?;
+    let (rules, _) = devtime_rules();
+    top_leaks(&state.pool, &rules, &id, chrono::Utc::now())
+        .await
+        .map(Json)
+        .map_err(|error| failed(error, "devtime summary"))
 }
 
 #[cfg(test)]

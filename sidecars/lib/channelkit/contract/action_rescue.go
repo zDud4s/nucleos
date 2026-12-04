@@ -6,7 +6,7 @@ import (
 	"strconv"
 )
 
-// Lane is the delivery lane of an outbox action (spec section 6.1).
+// Lane is the delivery lane of an outbox action.
 type Lane int
 
 const (
@@ -30,10 +30,13 @@ func (Send) Lane() Lane { return Ordered }
 // Lane returns Ordered for edit.
 func (Edit) Lane() Lane { return Ordered }
 
+// Lane returns Ordered for create_topic.
+func (CreateTopic) Lane() Lane { return Ordered }
+
 // Lane returns Immediate for answer_action.
 func (AnswerAction) Lane() Lane { return Immediate }
 
-// Rescue ack reasons (T11).
+// Rescue ack reasons.
 const (
 	ReasonInvalidAction     = "invalid_action"
 	ReasonUnsupportedAction = "unsupported_action"
@@ -65,7 +68,7 @@ func DecodeAction(raw []byte) (Action, *Ack, error) {
 	var typ string
 	if json.Unmarshal(head.Type, &typ) == nil {
 		switch ActionType(typ) {
-		case ActionSend, ActionEdit, ActionAnswerAction:
+		case ActionSend, ActionEdit, ActionAnswerAction, ActionCreateTopic:
 		default:
 			reason = ReasonUnsupportedAction
 		}

@@ -17,10 +17,9 @@ vi.mock("./data/client", async (original) => ({
   ...daemon,
 }));
 
-// The lazy pages in `router.tsx` pull their whole module graph through vite's
-// transform on first import. Under full-suite load that cold import, not the
-// render, is what outran `findByRole`'s timeout. Import them once, here, with a
-// budget of their own: `lazy()` then resolves from the module cache.
+// The lazy pages in `router.tsx` pull their module graph through vite's transform on first
+// import; under full-suite load that cold import outran `findByRole`'s timeout. Import them once
+// here with their own budget so `lazy()` resolves from the module cache.
 beforeAll(async () => {
   await Promise.all([import("./pages/Brain"), import("./pages/Fleet")]);
 }, 120_000);
@@ -64,7 +63,7 @@ describe("the app router", () => {
   it("navigates between two pages with the shell intact", async () => {
     const { router } = await renderApp({ initialPath: "/fleet" });
 
-    // A cold lazy page import can exceed the 3 s default under full-suite load.
+    // A cold lazy page import is slow under full-suite load.
     expect(await screen.findByRole("heading", { level: 1, name: "Fleet" }, { timeout: 10_000 })).toBeDefined();
     expect(screen.getByRole("navigation", { name: "Sections" })).toBeDefined();
 
@@ -91,10 +90,8 @@ describe("the app router", () => {
    */
   it("keeps the rail and the kill switch when a page throws", async () => {
     const router = createAppRouter("/files");
-    // The same loose view the cases above use, for the same reason: the tree is
-    // built from an array, so the library's inference has nothing literal to
-    // hand back and a direct reach into `routesById` is a type error about a
-    // value that is really there.
+    // The same loose view as above: the tree is built from an array, so inference has nothing
+    // literal to return.
     const byId = router.routesById as unknown as Record<
       string,
       { options: { component: unknown } }
@@ -125,9 +122,7 @@ describe("the app router", () => {
   });
 
   it("has a real page for every navigation item, with no placeholder left", () => {
-    // The end state S1 wrote down: the roaming "unbuilt page" example ran out
-    // of pages to point at, so the example was retired and the invariant it
-    // stood in for is asserted directly instead. `/teams` was the last one.
+    // The invariant asserted directly: every nav path has a real page.
     for (const path of NAV_PATHS) expect(PAGES[path]).toBeDefined();
 
     // And the two detail routes this slice added, which no NAV_PATH covers —
@@ -142,13 +137,8 @@ describe("the app router", () => {
   /**
    * The bench is its own component, and the console is not it.
    *
-   * `/teams/$teamId` used to be a second mounting of `Teams`, which served both
-   * routes in the Council pattern. Splitting them is the whole point of the
-   * redesign, and it is the kind of change that is easy to make in one file and
-   * forget in the other: `Bench.test.tsx` builds its own router — for the
-   * reasons it states — so its whole suite passes whether or not the real tree
-   * ever reaches `Bench`. This is the assertion that file cannot make about
-   * itself.
+   * `Bench.test.tsx` builds its own router, so its suite passes whether or not the real tree
+   * ever reaches `Bench`. This is the assertion that file cannot make about itself.
    */
   it("sends /teams/$teamId to the bench and /teams to the console", () => {
     const router = createAppRouter();
@@ -182,12 +172,8 @@ describe("the app router", () => {
   /**
    * The two project routes, and the fact that they are two.
    *
-   * `Projects.test.tsx` builds a router of its own — for good reasons it states —
-   * which means its whole suite passes whether or not the real tree registers
-   * the inspector at all. That is exactly what happened when the workspace took
-   * the shorter path over: every inspector test stayed green while the tabs on
-   * screen led somewhere else. This is the assertion that file cannot make about
-   * itself.
+   * `Projects.test.tsx` builds a router of its own, so its suite passes whether or not the real
+   * tree registers the inspector at all. This is the assertion that file cannot make.
    */
   it("registers the workspace and the inspector as two different routes", () => {
     const router = createAppRouter();
@@ -201,14 +187,11 @@ describe("the app router", () => {
   /**
    * The fifth mode, reached by its own segment.
    *
-   * `/projects/$projectId/$view` takes any word, so nothing in `router.tsx` had to change for this
-   * — which is exactly why it wants an assertion here. `Workspace` answers an unrecognised mode
-   * with `state` rather than a dead end, so a `github` that was never added to `MODES` would leave
-   * this route resolving, the shell rendering, and the State mode on screen under a URL that says
-   * otherwise. Nothing would be red.
+   * `/projects/$projectId/$view` takes any word, and `Workspace` answers an unrecognised mode with
+   * `state` rather than a dead end, so a `github` never added to `MODES` would leave the route
+   * resolving and the State mode on screen under a URL that says otherwise. Nothing would be red.
    *
-   * Asserted through the whole app rather than by mounting `Workspace`: the tab strip, the segment
-   * and the page have to agree, and a component test cannot see the router that carries them.
+   * Asserted through the whole app: the tab strip, the segment and the page have to agree.
    */
   /*
     The mode was "GitHub" until it was renamed "Authority": its subject is what the agent may do

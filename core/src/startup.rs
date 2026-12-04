@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// The configured role controls shared-machine work, independently of development-instance mode.
+pub(super) fn starts_channel_sidecar(
+    is_primary_instance: bool,
+    machine: &config::MachineConfig,
+) -> bool {
+    is_primary_instance && machine.role == config::MachineRole::Primary
+}
+
+/// Scheduled routine loops belong to the configured primary machine, not the development instance.
+pub(super) fn runs_scheduled_routine(machine: &config::MachineConfig) -> bool {
+    machine.role == config::MachineRole::Primary
+}
+
 /// The workflow library, with the built-in autopilot in it.
 ///
 /// **Seeding failing does not stop the daemon**, and that is the whole of the error handling here.
@@ -9,7 +22,10 @@ use super::*;
 /// over it would take away email, chats, runs and the autopilot itself because a picture could not
 /// be drawn. It is said out loud and then let go — the same shape [`crate::backup`] uses for a
 /// restore that could not be applied.
-pub(super) fn seeded_library() -> Option<std::path::PathBuf> {
+///
+/// A seed or a restore also leaves one feed line, so the person sees it where they look; failing
+/// to write that line is logged and let go like the seed itself.
+pub(super) async fn seeded_library(pool: &sqlx::SqlitePool) -> Option<std::path::PathBuf> {
     let root = workflows::library_root()?;
     match seed::seed(&root) {
         // The ordinary case, on every start after the first, and it says nothing.
@@ -19,20 +35,50 @@ pub(super) fn seeded_library() -> Option<std::path::PathBuf> {
                 name = seed::NAME,
                 version = seed::VERSION,
                 "seeded the built-in workflow"
+            );
+            seed_feed_line(
+                pool,
+                &format!(
+                    "Installed the built-in workflow {}/{}",
+                    seed::NAME,
+                    seed::VERSION
+                ),
             )
+            .await;
         }
         // The one case a person needs told: their disk changed under a name that means one thing.
-        Ok(seed::Seeded::Restored) => tracing::warn!(
-            name = seed::NAME,
-            version = seed::VERSION,
-            "the built-in workflow had been changed on disk and was restored; publish a new version \
-             to keep your own"
-        ),
+        Ok(seed::Seeded::Restored) => {
+            tracing::warn!(
+                name = seed::NAME,
+                version = seed::VERSION,
+                "the built-in workflow had been changed on disk and was restored; publish a new version \
+                 to keep your own"
+            );
+            seed_feed_line(
+                pool,
+                &format!(
+                    "The built-in workflow {}/{} had been changed on disk and was restored; publish a new version to keep your own",
+                    seed::NAME,
+                    seed::VERSION
+                ),
+            )
+            .await;
+        }
         Err(error) => {
             tracing::warn!(%error, "could not seed the built-in workflow; the library is short one")
         }
     }
     Some(root)
+}
+
+const WORKFLOW_SEEDED_KIND: &str = "workflow_seeded";
+
+async fn seed_feed_line(pool: &sqlx::SqlitePool, summary: &str) {
+    if let Err(error) =
+        crate::feed::append(pool, None, WORKFLOW_SEEDED_KIND, summary, None, None).await
+    {
+        tracing::warn!(%error, "could not write the built-in workflow feed line");
+    }
 }
 
 pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
@@ -58,7 +104,7 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
         );
     }
 
-    // Spec 2026-10-04 §4.2 item 5: a task caught mid-flight by a restart is `orphaned`, beside the
+    // A task caught mid-flight by a restart is `orphaned`, beside the
     // turns marked `interrupted` above. Best effort: a stale task row must not stop the daemon.
     match chats::tasks::orphan_running(pool).await {
         Ok(0) => {}
@@ -134,7 +180,7 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
     // after `verify::runs::MAX_INTERRUPTIONS` instead of looping.
     match verify::runs::requeue_interrupted(pool).await {
         Ok((requeued, given_up)) if requeued + given_up > 0 => tracing::warn!(
-            "requeued {requeued} verification unit(s) interrupted by the restart; gave up on {given_up}"
+            "requeued {requeued} verification unit(s) interrupted by the restart (they wait their turn under the concurrent-unit cap); gave up on {given_up}"
         ),
         Ok(_) => {}
         Err(error) => tracing::error!(%error, "verification queue reconciliation failed"),

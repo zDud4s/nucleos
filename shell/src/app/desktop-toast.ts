@@ -9,8 +9,8 @@ import { isRemote } from "../remote/host";
 /**
  * Whether the page is running inside the desktop host.
  *
- * Read off the global Tauri sets rather than imported from `@tauri-apps/api/core`: this answer
- * gates a side effect, and a test that mocks `core` for its own reasons must not have to know it.
+ * Read off the global Tauri sets, not imported from `@tauri-apps/api/core`, so a test that mocks
+ * `core` for its own reasons need not know about this gate.
  */
 export function inTauri(): boolean {
   return (globalThis as { isTauri?: boolean }).isTauri === true;
@@ -22,8 +22,7 @@ let permission: Promise<boolean> | null = null;
 function allowed(): Promise<boolean> {
   permission ??= (async () => {
     if (await isPermissionGranted()) return true;
-    // A browser only lets a click ask; a prompt out of the blue is refused or ignored, and it is
-    // rude. So a remote tab uses what a click in System already got, and never asks here.
+    // A browser only lets a click ask: a remote tab uses what a click in System already got.
     if (isRemote()) return false;
     return (await requestPermission()) === "granted";
   })();
@@ -38,9 +37,8 @@ function allowed(): Promise<boolean> {
  * the notifier renders is the notice. With no tab open there is no page to notify from; that case
  * is the channels' (Telegram, mail), not this one's.
  *
- * A failure is swallowed: a notification is a nudge, and the thing it nudges about is on screen
- * the moment the window opens. The permission is asked again after a failure, so a plugin that was
- * not ready on the first call is not written off for the whole run.
+ * A failure is swallowed: a notification is only a nudge. The permission is asked again after a
+ * failure, so a plugin not ready on the first call is not written off for the run.
  */
 export async function sendDesktopToast(toast: Toast): Promise<void> {
   if (!inTauri() && !isRemote()) return;
@@ -48,7 +46,7 @@ export async function sendDesktopToast(toast: Toast): Promise<void> {
     // A remote answer can change while the tab lives (the person clicks Allow), so it is not cached.
     if (isRemote()) permission = null;
     if (!(await allowed())) return;
-    // `to` is read only by the browser stand-in; the desktop call stays exactly as it was.
+    // `to` is read only by the browser stand-in.
     sendNotification(
       isRemote()
         ? ({ title: toast.title, body: toast.body, to: toast.to } as Parameters<typeof sendNotification>[0])

@@ -117,8 +117,7 @@ export interface DaemonState {
   /**
    * `GET /analytics` and `GET /projects/{id}/analytics`, one payload for both — like `readings`, no
    * test needs two scopes to differ in the same render. The project route answers it with `scope`,
-   * `project_id` and `cost.by_label` rewritten, and a 404 for a project the roster does not have
-   * (spec §8).
+   * `project_id` and `cost.by_label` rewritten, and a 404 for a project the roster does not have.
    */
   analytics: AnalyticsReport;
   /** `GET /analytics/quota`. Empty by default: a history that has not started (`since: null`). */
@@ -267,8 +266,7 @@ export interface DaemonState {
    * The three lists a project declares about itself, and the catalogue the second is picked from.
    *
    * Whole rows for the shell rules, because the note and the day a prefix was first declared are on
-   * the row and a fake serving two lists of prefixes could not carry either — which is the shape the
-   * route deliberately stopped having.
+   * the row and a fake serving plain lists of prefixes could not carry either.
    *
    * `declarableOps` is machine-wide and takes no project id: the set is compiled into the daemon by
    * intersecting the operations it can build with two ceilings, so it is the same answer for every
@@ -295,10 +293,9 @@ export interface DaemonState {
   /**
    * What the three declaration READS refuse with, or `null` to answer.
    *
-   * **Its own field, and its absence is why a bug shipped.** `policyRefusal` covers the writes only,
-   * so nothing here could make a GET fail — and the page's three sections guarded on
-   * `data === undefined`, which with `retry: false` meant a refused read showed the loading line for
-   * ever. A state the fake cannot produce is a state no test can forbid.
+   * **Its own field:** `policyRefusal` covers the writes only. Without this a GET could never fail,
+   * and a page guarding on `data === undefined` would show the loading line for ever on a refused
+   * read. A state the fake cannot produce is a state no test can forbid.
    */
   policyReadRefusal: { status: number; code: string; detail: string } | null;
   /** Every declaration the shell sent, in order, as it sent it. */
@@ -329,7 +326,7 @@ export interface DaemonState {
   /**
    * What `POST /github/requests` refuses with, or `null` to answer.
    *
-   * The half of this route worth testing hardest. §5.1 asks for no token and no `gh` to be
+   * The half of this route worth testing hardest. No token and no `gh` have to be
    * *explained and not blank*, and those are a 403 and a 503 that only a fake can produce — no
    * arrangement of the other fields reaches them.
    */
@@ -705,7 +702,7 @@ export function analyticsDays(days: number, last = "2026-08-24"): string[] {
 }
 
 /**
- * An analytics answer with nothing in it — §8's "no data in the window": every series present with
+ * An analytics answer with nothing in it — "no data in the window": every series present with
  * explicit zeros, totals zero, ratio and median `null`, `top_runs: []`, and the `judge` key that is
  * always there — with its zero part on every day, because `by` has one part per key (the core's
  * as-built shape). Overrides replace whole blocks; `days` alone resizes the series.
@@ -974,8 +971,7 @@ export function devtimeTurnClasses(overrides: Partial<DevtimeTurnClasses> = {}):
 
 /**
  * A metric-9 slow-turn block, consistent with `devtimeTurnClasses()`: 3 listed turns (one c3, two c1),
- * all in project `nucleos`, summing to `active_ms`. No session id, no worktree (spec analytics-devtime
- * §8). `devtimeOverview()` never adds it; pass it as `unexplained`.
+ * all in project `nucleos`, summing to `active_ms`. No session id, no worktree. `devtimeOverview()` never adds it; pass it as `unexplained`.
  */
 export function devtimeUnexplained(overrides: Partial<DevtimeUnexplained> = {}): DevtimeUnexplained {
   return {
@@ -997,7 +993,7 @@ export function devtimeUnexplained(overrides: Partial<DevtimeUnexplained> = {}):
 /**
  * A metric-10 block (spec follow-up C), the plan contract's numbers: 42 agent runs, 4 failed, 2 interrupted;
  * `wf-executor` (implementer, 10 of 14 checks passed) and `Explore` (no role, never checked). No session,
- * agent id, worktree or prompt (spec analytics-devtime §8). `devtimeOverview()` never adds it; pass it as `agents`.
+ * agent id, worktree or prompt. `devtimeOverview()` never adds it; pass it as `agents`.
  */
 export function devtimeAgents(overrides: Partial<DevtimeAgents> = {}): DevtimeAgents {
   return {
@@ -1034,7 +1030,7 @@ export function devtimeFindings(overrides: Partial<DevtimeFindings> = {}): Devti
   };
 }
 
-/** `GET /analytics/quota` before anything was recorded (§8: `points: []`, `since: null`). */
+/** `GET /analytics/quota` before anything was recorded (`points: []`, `since: null`). */
 export function quotaHistory(overrides: Partial<QuotaHistory> = {}): QuotaHistory {
   return { days: 30, timezone: "UTC", since: null, series: [], ...overrides };
 }
@@ -1499,7 +1495,7 @@ export function daemonFetch(state: DaemonState): (path: string, init?: RequestIn
 
     // Parameterised before the exact matches: the readings route carries a project id, which a
     // `switch` over literals cannot express.
-    // Analytics (spec analytics-fundacao §6). Matched on the path before its `?days=`: the window is
+    // Analytics. Matched on the path before its `?days=`: the window is
     // the caller's business, and the fake answers whatever the test put in the state.
     // Devtime analytics (spec analytics-devtime; core plan "JSON contract (pinned)"). Ahead of the F1
     // matchers because `/analytics/devtime` also starts with `/analytics`.

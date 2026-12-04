@@ -17,7 +17,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::{ApiTokenLevel, Scope};
+use crate::governance::classifier;
 use crate::state::AppState;
+use crate::task_claims::approved_paths;
 use crate::task_claims::list_compact::{CompactQuery, list_compact};
 use crate::task_claims::{
     ClaimOutcome, Closer, Holder, HolderKind, NewTask, Reporter, Status, TaskKind, TaskRow,
@@ -28,10 +30,8 @@ use crate::task_claims::{
 /// project on the roster is rooted there.
 type Resolved = Option<(String, String)>;
 
-/// `cwd -> project`, remembered between hook calls. Resolving costs a git subprocess and a
-/// canonicalisation of every roster root (`vcs::project_for_worktree`), and the hook fires on every
-/// tool call of every session. A refusal is cached too, but briefly: registering a project must
-/// start working within a minute, and an unregistered one must not cost a subprocess per tool call.
+/// `cwd -> project`, remembered between hook calls (resolving costs a git subprocess). A refusal is
+/// cached too, but briefly, so registering a project takes effect within a minute.
 #[derive(Default)]
 pub(super) struct CwdCache {
     entries: HashMap<String, (Instant, Resolved)>,
@@ -78,8 +78,7 @@ pub(super) fn holder_label(holder: &Holder) -> String {
     }
 }
 
-/// A notice as the agent reads it. One renderer, shared with the PreToolUse hook
-/// (`sessions::take_run_notices`), so the HTTP and hook wordings cannot drift.
+/// A notice as the agent reads it; shared with the PreToolUse hook so the wordings match.
 pub(super) use crate::task_claims::sessions::render_notice;
 
 /// Where a request acts: the project, the worktree's canonical root, and the project's own root
@@ -94,11 +93,9 @@ type Fail = (StatusCode, String);
 
 const NEEDS_SESSION_OR_RUN: &str = "task claims need a session or a run";
 
-/// Resolves the worktree a request acts in, with the fence `verify` and `record` use
-/// (`verify::resolve_worktree`): a run is held to its own worktree, the owner may name any
-/// registered worktree of a known project. A refusal that says the project or the worktree is not
-/// known becomes "claims unavailable", which the caller must read as "carry on, nothing is
-/// claimed", not as a failure.
+/// Resolves the worktree a request acts in (`verify::resolve_worktree`): a run is held to its own
+/// worktree, the owner may name any registered worktree of a known project. An unknown project or
+/// worktree becomes "claims unavailable", which the caller reads as "carry on", not as a failure.
 pub(super) async fn locate(
     pool: &sqlx::SqlitePool,
     scope: &Scope,
@@ -124,7 +121,6 @@ pub(super) async fn locate(
     let root = crate::execution::git_exec::canonical(&root)
         .await
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    // `crate::inspect`, as `verify.rs` reads it; it answers `Option<String>`.
     let project_root = crate::inspect::project_root(pool, &project_id)
         .await
         .map_err(internal)?
@@ -158,9 +154,7 @@ fn claim_error(error: sqlx::Error) -> Fail {
 }
 
 /// How long `SessionStart` waits for the re-proof of a stale `master-red` before listing the
-/// incident as it stands (spec §3 Verify, "Também no SessionStart"). The whole refresh (git
-/// included) runs detached and this bounds the wait for it: the hook's own budget,
-/// `CLAIMS_TIMEOUT_SECONDS` = 2 s in `ask_daemon.py`, also covers up to 1 s of token discovery.
+/// incident as it stands; must fit the hook's budget (`CLAIMS_TIMEOUT_SECONDS` in `ask_daemon.py`).
 const SESSION_REFRESH_WAIT: Duration = Duration::from_millis(500);
 
 /// The shape the hook also checks (`SESSION_ID_SHAPE` in `ask_daemon.py`).
@@ -168,10 +162,8 @@ fn valid_session_id(id: &str) -> bool {
     crate::daemon_client::valid_session_id(id)
 }
 
-/// Who the caller is, as a claim holder. The run's identity comes from the key's scope, the
-/// session's from the id the hook stamped, and only if `session_seen_in` has seen it in this very
-/// project, which catches an id copied wrong or left over from another session. The worktree is not
-/// compared: the session's last hook cwd may be another worktree of the project.
+/// Who the caller is, as a claim holder: a run by its key's scope, a session by the hook's id, and
+/// only if `session_seen_in` has seen it in this project. The worktree is not compared.
 pub(super) async fn holder_for(
     pool: &sqlx::SqlitePool,
     scope: &Scope,
@@ -275,8 +267,7 @@ pub(super) struct CloseBody {
     note: Option<String>,
 }
 
-/// A listing asks for no session: a `session_id` the hook sends anyway is an unknown field, which serde
-/// skips.
+/// A listing asks for no session: a `session_id` the hook sends anyway is skipped by serde.
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct ListBody {
     worktree: Option<String>,
@@ -297,13 +288,12 @@ fn age_seconds(created_at: &str, now: Now) -> i64 {
         .unwrap_or(0)
 }
 
-/// How many tickets of a listing carry a `context`: the newest `open`/`claimed` ones. Building one
-/// can ask git about live sessions, so the list stays cheap however many tickets are live.
+/// How many tickets of a listing carry a `context` (the newest `open`/`claimed` ones); building one
+/// can ask git.
 const LISTED_CONTEXTS: usize = 20;
 
-/// A ticket's `competence::context`, or `null` when it cannot be read: the answer it rides on (a
-/// claim already committed, a listing) stands either way. `diffs` is the request's git cache: one
-/// listing shares one, so its git work is bounded once for all its tickets.
+/// A ticket's `competence::context`, or `null` when it cannot be read; the answer it rides on stands
+/// either way. `diffs` is the request's git cache, shared by all tickets of a listing.
 async fn context_of(
     pool: &sqlx::SqlitePool,
     task: &TaskRow,
@@ -363,9 +353,8 @@ fn bad_request(message: &str) -> Fail {
     (StatusCode::BAD_REQUEST, message.to_owned())
 }
 
-/// Runs `make` against the caller's worktree root first, then the project root: an absolute path
-/// is under one or the other (or the worktree sits outside the repo), and either way it must end
-/// up as the same project-relative text, so one file claimed from two worktrees is one key.
+/// Runs `make` against the worktree root first, then the project root, so an absolute path ends up
+/// as the same project-relative text and one file claimed from two worktrees is one key.
 fn under_either_root<T>(
     at: &Located,
     make: impl Fn(&std::path::Path) -> Result<T, keys::KeyError>,
@@ -384,8 +373,7 @@ fn normalize_paths(raw: Option<&[String]>, at: &Located) -> Result<Vec<String>, 
         .collect()
 }
 
-/// `task_claim`. Losing is an answer, not an error: `won: false` with the holder, so the agent
-/// can carry on with its own work.
+/// `task_claim`. Losing is an answer, not an error: `won: false` with the holder.
 pub(super) async fn claim_task(
     pool: &sqlx::SqlitePool,
     at: &Located,
@@ -399,7 +387,6 @@ pub(super) async fn claim_task(
         .map(str::trim)
         .filter(|key| !key.is_empty())
         .ok_or_else(|| bad_request("key is required"))?;
-    // `KeyError`'s message lists the accepted prefixes; it goes to the agent as it is.
     let key = under_either_root(at, |root| keys::normalize(raw, root))?;
     let title = body
         .title
@@ -492,8 +479,7 @@ pub(super) async fn report_task(
     )
     .await
     .map_err(claim_error)?;
-    // Only a new ticket is routed ("this ticket is yours"); one more report leaves the offer as it is.
-    // The answer's `task` is the row as reported, from before the offer.
+    // Only a new ticket is routed; the answer's `task` is the row from before the offer.
     if outcome.created {
         offers::route_or_warn(pool, outcome.task.id, now).await;
     }
@@ -521,10 +507,9 @@ fn no_such_ticket(id: i64) -> Fail {
     )
 }
 
-/// The holder a decline suggests: a session, believed only if it has been seen in this project, and
-/// placed in the worktree it was last seen in (`task_sessions` keeps one row per session). An unknown
-/// session is a 400, as an unseen session is refused for a claim: the suggestion must name somebody
-/// the offer can reach. A run's pseudo-session (`run-<id>`) is not a session.
+/// The holder a decline suggests: a session seen in this project, placed in the worktree it was
+/// last seen in. An unknown session is a 400, so the offer can always reach the suggestion. A run's
+/// pseudo-session (`run-<id>`) is not a session.
 async fn suggested_holder(
     pool: &sqlx::SqlitePool,
     at: &Located,
@@ -558,7 +543,7 @@ async fn suggested_holder(
 }
 
 /// `task_decline`: turns down a ticket ("not mine"), optionally handing it to another session. The
-/// message is required: it is the history people read. The answer says where the ticket went.
+/// message is required: it is the history people read.
 pub(super) async fn decline_task(
     pool: &sqlx::SqlitePool,
     at: &Located,
@@ -612,8 +597,7 @@ fn required_note(note: &str) -> Result<&str, Fail> {
     }
 }
 
-/// One answer for "no such task", "not yours" and "no longer live": it must not tell which, or the
-/// route would let a caller probe task ids.
+/// One answer for "no such task", "not yours" and "not live", so a caller cannot probe task ids.
 fn not_held(id: i64) -> Fail {
     (
         StatusCode::CONFLICT,
@@ -660,12 +644,10 @@ pub(super) async fn done_task(
     }
 }
 
-/// The database half of `POST /tasks/session`: register the session (which renews every live
-/// claim it holds), then hand over what happened to its claims since the last call. Notices are
-/// delivered once: `take_notices` advances the session's cursor, so a hook reply that is lost in
-/// transit loses its notices — the price of never repeating them, accepted because every notice
-/// is also visible to `task_list`. So they are taken last, after the (bounded) `master-red`
-/// refresh: a reply that runs out of the hook's time there has not consumed any.
+/// The database half of `POST /tasks/session`: register the session (renewing its live claims),
+/// then hand over what happened to its claims. Notices are delivered once (`take_notices` advances
+/// the cursor; a lost reply loses them, `task_list` still shows them). They are taken last, after
+/// the bounded `master-red` refresh, so a reply that runs out of time has consumed none.
 pub(super) async fn session_step(
     pool: &sqlx::SqlitePool,
     session_id: &str,
@@ -677,11 +659,9 @@ pub(super) async fn session_step(
 ) -> sqlx::Result<Value> {
     sessions::touch_session(pool, session_id, root, project_id, now).await?;
     let incidents: Vec<String> = if want_incidents {
-        // Re-prove a stale `master-red` before the list, so only what is still live is told.
-        // The executor is a process global (`verify::installed`); without one (early startup,
-        // tests) the list goes out as it stands. The refresh runs as its own task so that a
-        // wait that runs out leaves it to finish (and settle the re-proof flight) in the
-        // background, instead of dropping it halfway.
+        // Re-prove a stale `master-red` first, so only what is still live is told. Without a
+        // `verify::installed` executor the list goes out as it stands. The refresh is its own task
+        // so a wait that runs out leaves it to finish.
         if let Some(executor) = executor {
             let (pool, executor, project) = (pool.clone(), executor.clone(), project_id.to_owned());
             let refresh = tokio::spawn(async move {
@@ -733,8 +713,7 @@ pub(super) struct SessionBody {
     want_incidents: bool,
 }
 
-/// `cwd → project`, shared by every hook call of the process. The lock is taken and released inside
-/// the two small helpers below, never held across an `.await`.
+/// `cwd → project`, shared by every hook call. The lock is never held across an `.await`.
 static CWD_CACHE: std::sync::LazyLock<std::sync::Mutex<CwdCache>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(CwdCache::default()));
 
@@ -752,9 +731,8 @@ fn remember_cwd(cwd: &str, resolved: Resolved, now: Instant) {
         .put(cwd, resolved, now);
 }
 
-/// The roster project a hook's `cwd` belongs to, as `fleet.rs:683-696` finds it: the git toplevel,
-/// then `vcs::project_for_worktree`. Any refusal (not a checkout, not on the roster, roster
-/// unreadable) is `None`: for a hook that means "claims do not apply here", never an error.
+/// The roster project a hook's `cwd` belongs to: the git toplevel, then `vcs::project_for_worktree`.
+/// Any refusal is `None`: for a hook that means "claims do not apply here", never an error.
 async fn resolve_cwd(pool: &sqlx::SqlitePool, cwd: &str) -> Resolved {
     let now = Instant::now();
     if let Some(known) = cached_cwd(cwd, now) {
@@ -830,6 +808,10 @@ pub(super) fn routes() -> Router<AppState> {
             post(post_project_release),
         )
         .route("/projects/{id}/tasks/{task}/done", post(post_project_done))
+        .route(
+            "/projects/{id}/tasks/{task}/approve-paths",
+            post(post_project_approve_paths),
+        )
 }
 
 /// `locate` then `holder_for`: the two lookups every claim route starts with.
@@ -860,8 +842,8 @@ async fn post_list(
         .map(Json)
 }
 
-/// A listing is a read: it needs the worktree, never a registered session or a holder. It is the
-/// compact one (`task_claims::list_compact`); the shell's full listing is `list_tasks`.
+/// A listing is a read: it needs the worktree, never a session or a holder. Compact form; the
+/// shell's full listing is `list_tasks`.
 async fn list_in(
     pool: &sqlx::SqlitePool,
     scope: &Scope,
@@ -988,7 +970,7 @@ fn ensure_project(at: &Located, project_id: &str) -> Result<(), Fail> {
     }
 }
 
-/// Reading, for the shell and future hooks: no holder needed.
+/// Reading, for the shell: no holder needed.
 async fn get_project_tasks(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1065,6 +1047,59 @@ async fn post_project_done(
     )
     .await
     .map(Json)
+}
+
+#[derive(Deserialize)]
+struct ApprovePathsBody {
+    paths: Vec<String>,
+}
+
+/// The owner approves the exact skill/agent files a ticket may write (#483). Replaces the list; an
+/// empty one revokes. Run keys are refused by `auth` and again here.
+async fn post_project_approve_paths(
+    State(state): State<AppState>,
+    Extension(scope): Extension<Scope>,
+    axum::extract::Path((id, task)): axum::extract::Path<(String, i64)>,
+    Json(body): Json<ApprovePathsBody>,
+) -> Reply {
+    if !matches!(
+        scope,
+        Scope::Control | Scope::ApiToken(ApiTokenLevel::Admin)
+    ) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "only the owner approves a ticket's paths".to_owned(),
+        ));
+    }
+    let mut paths = Vec::with_capacity(body.paths.len());
+    for path in &body.paths {
+        let approved = classifier::approvable_relative_path(path).ok_or_else(|| {
+            bad_request(&format!(
+                "{path}: only worktree-relative files under .claude/skills/ or .claude/agents/ \
+                 can be approved"
+            ))
+        })?;
+        paths.push(approved);
+    }
+    if !approved_paths::replace(&state.pool, &id, task, &paths, chrono::Utc::now())
+        .await
+        .map_err(internal)?
+    {
+        return Err(no_such_ticket(task));
+    }
+    let _ = crate::feed::append(
+        &state.pool,
+        Some(&id),
+        "action_authorized",
+        &format!(
+            "the owner approved {} path(s) for ticket #{task}",
+            paths.len()
+        ),
+        None,
+        None,
+    )
+    .await;
+    Ok(Json(json!({ "id": task, "paths": paths })))
 }
 
 #[cfg(test)]
@@ -1797,9 +1832,8 @@ mod tests {
             .unwrap();
         assert!(init.success());
         let cwd = dir.path().to_string_lossy().into_owned();
-        // Owner, no session: the refusal is about the checkout (not on the roster), never about a
-        // missing session. Registering a project in a unit test is not available here, so this
-        // pins the error `list_in` can raise.
+        // Owner, no session: the refusal is about the checkout (not on the roster), never a
+        // missing session; pins the error `list_in` can raise.
         let refused = list_in(&pool, &Scope::Control, Some(&cwd), &CompactQuery::default())
             .await
             .unwrap_err();
@@ -1927,9 +1961,8 @@ mod tests {
             key: Some("file:core/a.rs".into()),
             ..Default::default()
         };
-        // The session registers BEFORE it claims, as the hook makes it: `touch_session` starts a
-        // new session's notice cursor at the newest event id, so a session first seen after the
-        // takeover would (rightly) hear nothing about it.
+        // The session registers BEFORE it claims, as the hook does: `touch_session` starts the
+        // notice cursor at the newest event id, so a later-seen session hears nothing of it.
         sessions::touch_session(&pool, "s1", "/w", "alpha", t0)
             .await
             .unwrap();

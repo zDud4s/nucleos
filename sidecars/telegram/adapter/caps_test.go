@@ -25,6 +25,8 @@ func TestCapsMatchSharedFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := Capabilities()
+	// The shared fixture predates topics, which this adapter declares on top of it.
+	want.Capabilities.Topics = true
 	if !reflect.DeepEqual(got, *want.Capabilities) {
 		t.Fatalf("capabilities differ from fixture:\n got %+v\nwant %+v", got, *want.Capabilities)
 	}
@@ -50,7 +52,17 @@ func TestCapsHello(t *testing.T) {
 	// older minor), while the adapter always announces contract.Version, so the
 	// version is asserted above and left out of this comparison.
 	want.Version = h.Version
+	want.Capabilities.Topics = true
 	if !reflect.DeepEqual(h, want) {
 		t.Fatalf("hello differs from fixture")
+	}
+	var wire struct {
+		Capabilities map[string]any `json:"capabilities"`
+	}
+	if err := json.Unmarshal(b, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.Capabilities["topics"] != true {
+		t.Fatalf("hello does not declare topics: %s", b)
 	}
 }

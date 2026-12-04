@@ -227,8 +227,24 @@ fn branch_entry(name: &str, branch: &Value, nodes: &[Value], deep: bool) -> Valu
             entry.insert(key.to_owned(), value.clone());
         }
     }
+    let waiting = branch
+        .get("gate_progress")
+        .and_then(Value::as_array)
+        .filter(|views| {
+            views
+                .iter()
+                .any(|view| view.get("waiting_on_verify") == Some(&json!(true)))
+        });
     if let Some(reason) = reason_of(branch) {
         entry.insert("reason".to_owned(), json!(reason));
+    } else if waiting.is_some() {
+        entry.insert("reason".to_owned(), json!("waiting_on_verify"));
+    }
+    if let Some(views) = branch.get("gate_progress").filter(|v| !v.is_null()) {
+        entry.insert(
+            "gate_progress".to_owned(),
+            compact_value(views.clone(), 400, 6, 3000, FULL_HINT),
+        );
     }
     entry.insert("last_gate".to_owned(), last_of(branch, "gates"));
     entry.insert("last_review".to_owned(), last_of(branch, "reviews"));
@@ -383,6 +399,19 @@ pub fn summarize_tree(status: Value, node_id: Option<&str>) -> Value {
         );
     }
     cap_value(Value::Object(out), DEFAULT_CAP, FULL_HINT)
+}
+
+/// Adds `spent_usd` (from `GET /trees/{id}/cost`) to a tree summary. A cost that is absent, an
+/// error, or without a number leaves the summary as it was: the endpoint may not exist yet.
+/// The field is one small number, added after the cap, so the summary stays well under 16000.
+pub fn with_spent_usd(mut summary: Value, cost: Option<&Value>) -> Value {
+    let spent = cost
+        .and_then(|cost| cost.get("spent_usd"))
+        .filter(|spent| spent.is_number());
+    if let (Some(spent), Some(map)) = (spent, summary.as_object_mut()) {
+        map.insert("spent_usd".to_owned(), spent.clone());
+    }
+    summary
 }
 
 // ----- node_tree -----
@@ -549,6 +578,19 @@ mod tests {
         assert!(Detail::parse(Some("everything")).is_err());
     }
 
+    #[test]
+    fn a_branch_waiting_on_a_gate_ticket_says_so_and_shows_its_units() {
+        let status = json!({"manifest": {"branches": {"api": {
+            "state": "green",
+            "gate_progress": [{"ticket": 9, "waiting_on_verify": true,
+                "units": [{"status": "queued"}], "last_failing_output_tail": "Diff in a.rs"}],
+        }}}, "nodes": []});
+        let out = summarize_tree(status, None);
+        let text = out.to_string();
+        assert!(text.contains("waiting_on_verify"), "{text}");
+        assert!(text.contains("Diff in a.rs"), "{text}");
+    }
+
     fn big_tree() -> Value {
         let mut branches = Map::new();
         for i in 0..60 {
@@ -611,12 +653,57 @@ mod tests {
     }
 
     #[test]
+    fn spent_usd_is_added_when_the_cost_answers_and_skipped_otherwise() {
+        let base = summarize_tree(big_tree(), None);
+        let with = with_spent_usd(base.clone(), Some(&json!({"spent_usd": 1.5, "budget": {}})));
+        assert_eq!(with["spent_usd"], json!(1.5));
+        assert!(size(&with) <= 16_000);
+        assert_eq!(with_spent_usd(base.clone(), None), base);
+        assert_eq!(
+            with_spent_usd(base.clone(), Some(&json!({"error": "gone"}))),
+            base
+        );
+        assert_eq!(
+            with_spent_usd(base.clone(), Some(&json!({"spent_usd": "x"}))),
+            base
+        );
+    }
+
+    #[test]
     fn tree_summary_filters_to_one_node_even_when_finished() {
         let out = summarize_tree(big_tree(), Some("n3"));
         let branches = out["branches"].as_array().unwrap();
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0]["branch"], json!("done-3"));
         assert!(out.get("finished_collapsed").is_none());
+    }
+
+    #[test]
+    fn tree_summary_shows_each_branchs_depth_and_why_it_descended() {
+        let reason = "piece api-x estimated 180000 tokens > leaf_budget 120000";
+        let status = json!({
+            "id": "tree-1", "state": "running", "goal": "g",
+            "manifest": {"branches": {
+                "api": {"state": "running", "node_id": "n1"},
+                "api-x": {"state": "running", "node_id": "n2", "parent": "api"},
+            }},
+            "nodes": [
+                {"branch": "api", "kind": "leaf", "depth": 1, "descent": null},
+                {"branch": "api-x", "kind": "orchestrator", "depth": 2,
+                 "descent": {"kind": "orchestrator", "depth": 2, "reason": reason}},
+            ],
+            "open_decisions": [],
+        });
+
+        let out = summarize_tree(status, None);
+
+        let branches = out["branches"].as_array().unwrap();
+        let find = |name: &str| branches.iter().find(|b| b["branch"] == name).unwrap();
+        assert_eq!(find("api")["depth"], json!(1));
+        assert!(find("api").get("descent_reason").is_none(), "a plain leaf");
+        assert_eq!(find("api-x")["depth"], json!(2));
+        assert_eq!(find("api-x")["kind"], json!("orchestrator"));
+        assert_eq!(find("api-x")["descent_reason"], json!(reason));
     }
 
     fn big_node_tree() -> Value {

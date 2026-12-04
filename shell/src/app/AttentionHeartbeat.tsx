@@ -8,21 +8,16 @@ const HEARTBEAT_MS = 30000;
  * Tells the núcleo that a person is at the machine — and, far more importantly,
  * stops telling it the moment they are not.
  *
- * The autopilot reads this to decide whether it may work unattended. A
- * heartbeat that ignored visibility would mark the owner present for as long as
- * the app was running, which for a tray app is *always* — and the night work
- * this whole system exists to do would never start again. The silence when the
- * window is hidden is not an optimisation; it is the signal.
+ * The autopilot reads this to decide whether it may work unattended. A heartbeat that ignored
+ * visibility would mark the owner present for as long as the app runs, which for a tray app is
+ * *always*, and unattended work would never start. The silence when the window is hidden is the
+ * signal, not an optimisation.
  *
- * So: nothing is posted while `document.visibilityState` is anything but
- * `visible`, and the interval is torn down rather than skipped, so a window
- * hidden for eight hours makes exactly zero requests. Coming back posts
- * immediately rather than up to thirty seconds later, because the first thing
- * someone does on returning is expect the machine to notice.
+ * So nothing is posted while `document.visibilityState` is not `visible`, and the interval is torn
+ * down rather than skipped. Coming back posts immediately rather than up to thirty seconds later.
  *
- * It renders nothing. It lives in the AppShell rather than on a page because it
- * is a fact about the *window*, and a page that owned it would stop the
- * heartbeat by being navigated away from.
+ * It renders nothing, and lives in the AppShell because it is a fact about the *window*: a page
+ * that owned it would stop the heartbeat by being navigated away from.
  */
 export function AttentionHeartbeat() {
   useEffect(() => {

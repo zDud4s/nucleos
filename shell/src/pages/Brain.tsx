@@ -6,6 +6,7 @@ import { BrainPanel } from "../brain/BrainPanel";
 import { CapturePanel } from "../brain/CapturePanel";
 import { CapturesWaiting } from "../brain/CapturesWaiting";
 import { AboutYou } from "../brain/knowledge/AboutYou";
+import { AreasView } from "../brain/knowledge/AreasView";
 import { KnowledgePanel } from "../brain/knowledge/KnowledgePanel";
 import { ToolRequests } from "../brain/knowledge/ToolRequests";
 import { WaitingPanel } from "../brain/knowledge/WaitingPanel";
@@ -42,23 +43,24 @@ import "./brain.css";
  * same thing, and "back" walks from item to item.
  */
 export function Brain() {
-  const { view, item } = useBrainSearch();
+  const { view, item, area } = useBrainSearch();
   const navigate = useNavigate();
   const rawView = (useSearch({ strict: false }) as Record<string, unknown>).view;
 
-  // A bare /brain opens on the last view chosen (spec U7). Only on arrival: the address then
+  // A bare /brain opens on the last view chosen. Only on arrival: the address then
   // carries it, so back/forward and shared links keep meaning what they say.
   useEffect(() => {
-    if (rawView !== undefined || rememberedView() !== "graph") return;
+    const remembered = rememberedView();
+    if (rawView !== undefined || remembered === null || remembered === "list") return;
     void navigate({
       to: "/brain",
-      search: (prev: Record<string, unknown>) => brainSearch({ ...validateBrainSearch(prev), view: "graph" }),
+      search: (prev: Record<string, unknown>) => brainSearch({ ...validateBrainSearch(prev), view: remembered }),
       replace: true,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- arrival only
   }, []);
 
-  // Switching view replaces the entry; picking an item pushes one (spec §3.2).
+  // Switching view replaces the entry; picking an item pushes one.
   const showView = (next: BrainView) => {
     rememberView(next);
     void navigate({
@@ -67,6 +69,12 @@ export function Brain() {
       replace: true,
     });
   };
+  const showArea = (next: string) =>
+    void navigate({
+      to: "/brain",
+      search: (prev: Record<string, unknown>) => brainSearch({ ...validateBrainSearch(prev), area: next }),
+      replace: true,
+    });
   const showItem = (next: string) =>
     void navigate({
       to: "/brain",
@@ -96,6 +104,10 @@ export function Brain() {
         // move into the canvas's own tool overlay instead of pushing it down.
         <div className="brain-page brain-page-graph">
           <BrainGraphView item={item} onItem={showItem} onClose={closeItem} />
+        </div>
+      ) : view === "areas" ? (
+        <div className="brain-page">
+          <AreasView slug={area} onSlug={showArea} />
         </div>
       ) : (
         <div className="brain-page">
@@ -167,6 +179,7 @@ const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(naviga
 const VIEWS: readonly (readonly [BrainView, string])[] = [
   ["list", "List"],
   ["graph", "Graph"],
+  ["areas", "Areas"],
 ];
 
 /** What goes back into the address: no empty keys, and the default view left out. */
@@ -175,6 +188,8 @@ function brainSearch(search: BrainSearch): Record<string, unknown> {
   if (search.capture !== undefined) out.capture = search.capture;
   if (search.view !== "list") out.view = search.view;
   if (search.item !== undefined) out.item = search.item;
+  // The area belongs to the areas view alone; leaving it must not leave the slug behind.
+  if (search.area !== undefined && search.view === "areas") out.area = search.area;
   return out;
 }
 
@@ -282,7 +297,7 @@ const EMPTY_KNOWLEDGE: Known[] = [];
 const ALL_ARCHIVED: GFilters = { ...defaultGraphFilters(), showArchived: true };
 
 /**
- * What the graph is drawn without, in words: only the notes graph failing is an error (spec §3.3);
+ * What the graph is drawn without, in words: only the notes graph failing is an error;
  * knowledge or the project roster missing just leaves their part out.
  */
 function missingSentence(

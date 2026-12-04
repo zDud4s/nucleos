@@ -23,4 +23,26 @@ describe("useCentralProjects", () => {
     await waitFor(() => expect(result.current.data?.pending).toBe(0));
     expect(daemon.apiFetch).toHaveBeenCalledWith("/central/projects");
   });
+
+  it("a_central_project_carries_its_holder", async () => {
+    daemon.apiFetch.mockResolvedValue({
+      projects: [
+        {
+          project_uid: "u1",
+          slug: "alpha",
+          remote: null,
+          machines: [],
+          holder: { machine_id: "m1", epoch: 4 },
+        },
+      ],
+      synced_at: null,
+      pending: 0,
+      outdated: false,
+    });
+    const client = createAppQueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client }, children);
+    const { result } = renderHook(() => useCentralProjects(), { wrapper });
+    await waitFor(() => expect(result.current.data?.projects[0].holder).toEqual({ machine_id: "m1", epoch: 4 }));
+  });
 });

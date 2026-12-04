@@ -13,10 +13,8 @@ import (
 
 // TestAStreamIsRefusedAtOnceAndNotAtTheTimeout.
 //
-// The ferry read the whole body before answering, so a page fetching a stream sat until the outer
-// bound — thirty seconds — and only then failed. A refusal that arrives that late is not read as a
-// rule; it is read as a network that is broken, and the agent's reasonable next move is to retry it
-// and spend another thirty.
+// A refusal that arrives only at the outer bound (thirty seconds) is not read as a rule; it is read
+// as a broken network, and the agent's reasonable next move is to retry and spend another thirty.
 //
 // What is asserted is the TIME. That the fetch fails is true either way, and true is not the claim.
 func TestAStreamIsRefusedAtOnceAndNotAtTheTimeout(t *testing.T) {

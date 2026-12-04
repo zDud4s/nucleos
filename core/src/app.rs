@@ -88,6 +88,10 @@ pub mod channels {
                 ("outbox", outbox::prune(pool, now).await),
                 ("tokens", tokens::prune(pool, now).await),
                 ("replies", replies::prune(pool, now).await),
+                (
+                    "decisions",
+                    crate::tree_job::decisions::prune_obsolete(pool, now).await,
+                ),
             ];
             for (what, result) in results {
                 if let Err(e) = result {

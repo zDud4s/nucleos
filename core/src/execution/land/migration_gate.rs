@@ -1,4 +1,4 @@
-//! The land gate of repeated migration numbers (spec 2026-11-06 tickets-globais). A branch that adds
+//! The land gate of repeated migration numbers. A branch that adds
 //! `core/migrations/NNNN_x.sql` when the target already has a different file numbered NNNN is refused
 //! with a `migration:<target>:<NNNN>` ticket, owned by whoever renumbers. Fail-open like `claim_gate`:
 //! a git or database error lets the landing through.
@@ -48,6 +48,10 @@ pub async fn check(
     if let Ok(rules) = crate::project::rules::autopilot(landing.project_id)
         && renumber_step_covers(&rules, MIGRATIONS_DIR)
     {
+        return Verdict::Clear;
+    }
+    // A tree's own feature branch is renumbered by the implicit land step, not by an owner.
+    if super::is_tree_branch(pool, landing.project_id, landing.source.as_str()).await {
         return Verdict::Clear;
     }
     let (source, target) = (landing.source.as_str(), landing.target.as_str());
@@ -272,6 +276,47 @@ mod tests {
         )
         .await;
         assert_eq!(open, 1);
+    }
+
+    #[tokio::test]
+    async fn a_tree_branch_collision_is_left_to_the_land_step() {
+        let (_keep, repo) = repo();
+        add_migration(&repo, "0276_target.sql");
+        branch_adding(&repo, "feat/a", "0276_branch.sql");
+        let pool = crate::testdb::fresh_pool().await;
+        crate::execution::land::seed_tree(&pool, "t1", "feat/a", "running").await;
+        assert!(matches!(
+            run_check(&pool, &repo, "feat/a", false).await,
+            Verdict::Clear
+        ));
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM task_claims WHERE task_key LIKE 'migration:%'"
+            )
+            .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plain_branch_collision_is_still_refused() {
+        let (_keep, repo) = repo();
+        add_migration(&repo, "0276_target.sql");
+        branch_adding(&repo, "feat/a", "0276_branch.sql");
+        let pool = crate::testdb::fresh_pool().await;
+        // A live tree on another branch does not exempt this one.
+        crate::execution::land::seed_tree(&pool, "t1", "feat/other", "running").await;
+        let message = refusal(run_check(&pool, &repo, "feat/a", false).await);
+        assert!(message.contains("migration:master:0276"), "{message}");
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM task_claims WHERE task_key = 'migration:master:0276' AND status = 'open'"
+            )
+            .await,
+            1
+        );
     }
 
     #[tokio::test]

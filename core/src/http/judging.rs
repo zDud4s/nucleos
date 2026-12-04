@@ -14,6 +14,12 @@ pub(super) fn routes() -> Router<AppState> {
             "/workflow/records",
             post(crate::workflow_records::post_record),
         )
+        // The memory and decision tools' route: appends an entry for the caller's own project and
+        // regenerates its files; POST for the same literal-path reason.
+        .route(
+            "/context/entries",
+            post(crate::central::context::api::post_context),
+        )
         // Control/admin only, on purpose: absent from the `auth.rs` scope tables, so a run key
         // cannot keep a worktree's verify box alive.
         .route(
@@ -91,9 +97,8 @@ pub(super) async fn post_shadow_verdict(
         None => false,
     };
 
-    // Uncancellable: the verdict lands first and the crossing is announced second, and a verdict is
-    // recorded once — replaying it answers 404, so an announcement dropped in between is lost for
-    // good, and the promotion bar is the one thing this endpoint exists to surface.
+    // Uncancellable: the verdict lands first and the crossing is announced second; replaying a
+    // verdict answers 404, so an announcement dropped in between is lost for good.
     let pool = state.pool.clone();
     let verdict = body.verdict.clone();
     uncancellable(async move {
@@ -184,7 +189,7 @@ pub(super) struct OutcomeRequest {
     pub(super) outcome: String,
 }
 
-/// Spec B D11: the resolver's review queue, one entry per unit.
+/// The resolver's review queue, one entry per unit.
 pub(super) async fn get_unreviewed_judge_resolutions(
     State(state): State<AppState>,
     Query(query): Query<ProjectQuery>,
@@ -202,7 +207,7 @@ pub(super) async fn post_judge_resolution_outcome(
     Json(body): Json<OutcomeRequest>,
 ) -> Result<StatusCode, StatusCode> {
     // The review and the demotion it may cause are ONE write: a review is what moves readiness, so
-    // it is where the bar is held, as `post_judge_verdict` does for spec A.
+    // it is where the bar is held, as in `post_judge_verdict`.
     let recorded = async {
         let mut tx = state.pool.begin().await?;
         if !crate::judge::resolve_review::set_outcome(&mut tx, id, &body.outcome).await? {
@@ -227,9 +232,8 @@ pub(super) async fn post_judge_resolution_outcome(
     }
 }
 
-/// The §8.2 promotion nudge: a feed entry the moment a project's last outstanding action class
-/// clears the bar. Without it the gate solves promotion-by-impatience but leaves the opposite
-/// failure — a project that quietly became promotable and nobody noticed.
+/// The promotion nudge: a feed entry the moment a project's last outstanding action class clears
+/// the bar, so a project that quietly became promotable does not go unnoticed.
 ///
 /// Best-effort and idempotent by construction: it fires only on the false→true crossing, so a
 /// project already promotable before the verdict stays silent. Feed failures never fail the verdict.

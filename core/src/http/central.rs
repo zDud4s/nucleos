@@ -8,12 +8,16 @@ use axum::routing::{post, put};
 
 use crate::central::role::{self, Role};
 
+mod context;
+mod handoff;
 mod hello;
+mod holder;
 mod ingest;
 mod join;
 mod machines;
 mod registry;
 mod rules;
+mod take;
 
 /// Role bodies are a single word.
 const ROLE_BODY_LIMIT: usize = 1024;
@@ -27,14 +31,18 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .merge(rules::routes())
         .merge(join::routes())
+        .merge(context::routes())
         .merge(hello::routes())
+        .merge(holder::routes())
         .merge(ingest::routes())
         .merge(registry::routes())
         .merge(machines::routes())
+        .merge(take::routes())
+        .merge(handoff::routes())
 }
 
 /// Only the control token: not an API key of any level, not a run, not a paired device. The same
-/// lock as `/remote/setup`, so a device level added later cannot reach these routes.
+/// lock as `/remote/setup`.
 fn require_control(scope: &Scope) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if *scope == Scope::Control {
         Ok(())
@@ -44,6 +52,24 @@ fn require_control(scope: &Scope) -> Result<(), (StatusCode, Json<serde_json::Va
             "refused a caller other than the control token on /central"
         );
         Err(refusal(StatusCode::FORBIDDEN, "control_only"))
+    }
+}
+
+/// The control token, or an owner device: for the two routes that act only on this daemon.
+/// Never a node device (it is a machine, not the owner), an admin device without the owner flag, an
+/// API key, or a run.
+fn require_control_or_owner_device(
+    scope: &Scope,
+    device: Option<&crate::auth::RemoteDevice>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if *scope == Scope::Control || device.is_some_and(|device| device.owner && !device.node) {
+        Ok(())
+    } else {
+        tracing::warn!(
+            ?scope,
+            "refused a caller that is neither the control token nor an owner device on /central"
+        );
+        Err(refusal(StatusCode::FORBIDDEN, "owner_only"))
     }
 }
 
@@ -115,9 +141,9 @@ mod tests {
     use std::sync::Arc;
     use tower::ServiceExt;
 
-    const CONTROL: &str = "control-token";
+    pub(super) const CONTROL: &str = "control-token";
 
-    async fn test_state() -> AppState {
+    pub(super) async fn test_state() -> AppState {
         let pool = crate::testdb::fresh_pool().await;
         AppState {
             startup_config: Default::default(),
@@ -154,7 +180,7 @@ mod tests {
     }
 
     /// This file's routes behind the real token check, as `build_router` mounts them.
-    fn router(state: AppState) -> Router {
+    pub(super) fn router(state: AppState) -> Router {
         routes()
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
@@ -163,7 +189,7 @@ mod tests {
             .with_state(state)
     }
 
-    async fn send(
+    pub(super) async fn send(
         app: &Router,
         method: &str,
         uri: &str,
@@ -197,12 +223,12 @@ mod tests {
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    fn json(text: &str) -> serde_json::Value {
+    pub(super) fn json(text: &str) -> serde_json::Value {
         serde_json::from_str(text).unwrap_or(serde_json::Value::Null)
     }
 
     /// Pairs an admin device through the domain module and returns its session secret.
-    async fn pair_admin(state: &AppState) -> String {
+    pub(super) async fn pair_admin(state: &AppState) -> String {
         let created = crate::remote::create_pairing_code(
             &state.pool,
             ApiTokenLevel::Admin,
@@ -255,7 +281,7 @@ mod tests {
     }
 
     /// Pairs a node device (read-only, kind `node`) and returns its session secret.
-    async fn pair_node(state: &AppState) -> String {
+    pub(super) async fn pair_node(state: &AppState) -> String {
         let created = crate::remote::create_pairing_code_of_kind(
             &state.pool,
             ApiTokenLevel::ReadOnly,
@@ -293,7 +319,7 @@ mod tests {
                     "/central/hello",
                     &key,
                     Some(&session),
-                    Some(serde_json::json!({ "machine_id": id, "protocol": 1 })),
+                    Some(serde_json::json!({ "machine_id": id, "protocol": crate::central::PROTOCOL_VERSION })),
                 )
                 .await
             }
@@ -327,7 +353,7 @@ mod tests {
         // A node that has not said hello yet is not bound: refused.
         let (status, _) = send(&app, "GET", "/central/rules", &key, Some(&node), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": 1 });
+        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": crate::central::PROTOCOL_VERSION });
         let (status, _) = send(
             &app,
             "POST",
@@ -360,7 +386,7 @@ mod tests {
         let session = pair_node(&state).await;
         let app = router(state);
         let batch = serde_json::json!({
-            "protocol": 1,
+            "protocol": crate::central::PROTOCOL_VERSION,
             "items": [{ "kind": "runs", "source_id": "1", "seq": 1,
                         "payload": { "status": "done", "cost_usd": 0.5 } }],
         });
@@ -382,7 +408,7 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json(&text)["refusal"], "not_bound");
 
-        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": 1 });
+        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": crate::central::PROTOCOL_VERSION });
         let (status, _) = send(
             &app,
             "POST",
@@ -428,6 +454,7 @@ mod tests {
                 slug: "app".into(),
                 remote: None,
                 machines: Vec::new(),
+                holder: None,
             }],
             synced_at: None,
         };
@@ -483,12 +510,14 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{text}");
         let body = json(&text);
         assert_eq!(body["projects"][0]["machines"][0]["machine_id"], "node-a");
+        assert_eq!(body["projects"][0]["holder"]["machine_id"], "node-a");
+        assert_eq!(body["projects"][0]["holder"]["epoch"], 1);
         assert_eq!(body["pending"], 0);
         assert!(body["synced_at"].is_string());
 
         let (status, _) = send(&app, "GET", "/central/registry", &key, Some(&node), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "not bound yet");
-        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": 1 });
+        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": crate::central::PROTOCOL_VERSION });
         send(
             &app,
             "POST",
@@ -519,6 +548,145 @@ mod tests {
         let (status, text) = send(&app, "GET", "/central/registry", CONTROL, None, None).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(json(&text)["projects"][0]["slug"], "own-app");
+    }
+
+    /// A central with project `app` registered by `node-a` then `node-b`, and a node device bound
+    /// to each. Returns the state, the gateway key, the two sessions and the project uid.
+    pub(super) async fn holder_fixture() -> (AppState, String, String, String, String) {
+        let state = test_state().await;
+        role::set(&state.pool, Role::Central).await.unwrap();
+        let remote = Some("https://h/x/app");
+        let stamp = "2026-11-22T10:00:00.000Z";
+        let uid = crate::central::registry::assign(&state.pool, "app", remote, "node-a", stamp)
+            .await
+            .unwrap();
+        crate::central::registry::assign(&state.pool, "app", remote, "node-b", stamp)
+            .await
+            .unwrap();
+        let key = mint_service_token(&state.pool, Service::Remote)
+            .await
+            .unwrap();
+        let a = pair_node(&state).await;
+        let b = pair_node(&state).await;
+        let app = router(state.clone());
+        for (session, id) in [(&a, "node-a"), (&b, "node-b")] {
+            let hello = serde_json::json!({ "machine_id": id, "protocol": crate::central::PROTOCOL_VERSION });
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/central/hello",
+                &key,
+                Some(session),
+                Some(hello),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        (state, key, a, b, uid)
+    }
+
+    fn move_body(uid: &str, to: &str, epoch: i64) -> serde_json::Value {
+        serde_json::json!({ "project_uid": uid, "to_machine_id": to, "expected_epoch": epoch })
+    }
+
+    #[tokio::test]
+    async fn a_node_device_cannot_move_the_holder_to_another_machine() {
+        let (state, key, a, _b, uid) = holder_fixture().await;
+        let pool = state.pool.clone();
+        let app = router(state);
+        let (status, text) = send(
+            &app,
+            "POST",
+            "/central/holder/move",
+            &key,
+            Some(&a),
+            Some(move_body(&uid, "node-b", 1)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+        assert_eq!(json(&text)["refusal"], "own_machine_only");
+        let holder = crate::central::holder::central_holder(&pool, &uid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((holder.machine_id.as_str(), holder.epoch), ("node-a", 1));
+    }
+
+    #[tokio::test]
+    async fn a_node_device_moves_the_holder_to_its_own_machine() {
+        let (state, key, _a, b, uid) = holder_fixture().await;
+        let app = router(state);
+        let (status, text) = send(
+            &app,
+            "POST",
+            "/central/holder/move",
+            &key,
+            Some(&b),
+            Some(move_body(&uid, "node-b", 1)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(json(&text)["machine_id"], "node-b");
+        assert_eq!(json(&text)["epoch"], 2);
+        // The same take again is stale and names the current holder.
+        let (status, text) = send(
+            &app,
+            "POST",
+            "/central/holder/move",
+            &key,
+            Some(&b),
+            Some(move_body(&uid, "node-b", 1)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert_eq!(json(&text)["refusal"], "stale_epoch");
+        assert_eq!(json(&text)["holder"]["epoch"], 2);
+    }
+
+    #[tokio::test]
+    async fn the_control_token_may_name_any_machine() {
+        let (state, _key, _a, _b, uid) = holder_fixture().await;
+        let app = router(state);
+        let (status, text) = send(
+            &app,
+            "POST",
+            "/central/holder/move",
+            CONTROL,
+            None,
+            Some(move_body(&uid, "node-b", 1)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(json(&text)["machine_id"], "node-b");
+        let (status, text) = send(
+            &app,
+            "POST",
+            "/central/holder/move",
+            CONTROL,
+            None,
+            Some(move_body(&uid, "node-z", 2)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert_eq!(json(&text)["refusal"], "unknown_machine");
+    }
+
+    #[tokio::test]
+    async fn the_holder_move_is_refused_on_a_node_daemon() {
+        let state = test_state().await;
+        role::set(&state.pool, Role::Node).await.unwrap();
+        let app = router(state);
+        let (status, text) = send(
+            &app,
+            "POST",
+            "/central/holder/move",
+            CONTROL,
+            None,
+            Some(move_body("u1", "node-a", 1)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert_eq!(json(&text)["refusal"], "not_central");
     }
 
     #[tokio::test]

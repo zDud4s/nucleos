@@ -5,7 +5,7 @@ import { ChannelCardBox } from "./ChannelDetail";
 type MediaKind = "image" | "file" | "audio";
 const MEDIA_OUT: MediaKind[] = ["image", "file", "audio"];
 
-// These sentences paraphrase §6.5 for presentation only. The authoritative
+// These sentences paraphrase the bot's wording for presentation only. The authoritative
 // wording lives in the núcleo's `strings.rs`; what the bot actually says to the
 // owner may differ from what is shown here.
 const FALLBACK = {

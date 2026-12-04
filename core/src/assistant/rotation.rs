@@ -23,11 +23,11 @@ pub fn soft_fill() -> i64 {
 /// The work-tree node store, as rotation needs to see it.
 #[async_trait]
 pub trait RootNodes: Send + Sync {
-    /// Id of the `running` root node bound to this chat (A: GET /nodes/active?chat_id=), or None.
+    /// Id of the `running` root node bound to this chat, or None.
     async fn active_root_for_chat(&self, chat_id: &str) -> Option<String>;
     /// True when some child of this root is in synchronous wait (rotation must not happen then).
     async fn has_waiting_child(&self, root_id: &str) -> bool;
-    /// The `text` field of GET /nodes/tree/{root_id}?view=brief (<= 16000 chars), or None.
+    /// The root tree's brief text (<= 16000 chars), or None.
     async fn brief_text(&self, root_id: &str) -> Option<String>;
 }
 
@@ -48,7 +48,7 @@ impl RootNodes for NoRootNodes {
     }
 }
 
-/// The production adapter: [`RootNodes`] over front A's store (`work_nodes`).
+/// The production adapter: [`RootNodes`] over the `work_nodes` store.
 ///
 /// A store error reads as "no root" / "not waiting" / "no brief": rotation then simply does not
 /// fire, which is the safe side (the session keeps running).
@@ -116,7 +116,7 @@ pub fn root_nodes(_pool: &SqlitePool) -> Box<dyn RootNodes> {
 }
 
 /// Test-only stand-in for the node store behind [`root_nodes`], keyed by chat id so tests running in
-/// parallel never see one another's roots. A chat not registered has no root, like production today.
+/// parallel never see one another's roots. A chat not registered has no root.
 #[cfg(test)]
 pub mod test_nodes {
     use super::RootNodes;

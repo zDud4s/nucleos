@@ -16,7 +16,7 @@ describe("vscodeUrl", () => {
   });
 
   /**
-   * Not hypothetical: this machine's home is `C:\Users\PC Multimedia`, and a
+   * Windows home folders commonly contain a space (`C:\Users\First Last`), and a
    * link that breaks at the first space would break on every path under it.
    */
   it("encodes a space without encoding the separators", () => {
@@ -41,15 +41,13 @@ describe("vscodeUrl", () => {
   });
 
   /**
-   * The daemon reports whatever the platform gave it, and the same shell will
-   * one day read a project on a machine that spells paths the other way — so
-   * what matters is what VS Code does with the URL, not what looks symmetrical.
+   * The daemon reports whatever the platform gave it, so what matters is what
+   * VS Code does with the URL, not what looks symmetrical.
    * Its shipped handler (`getWindowOpenableFromProtocolUrl`) passes the URL's
    * `fsPath` to `URI.file()`, and `URI.file("//home/x/a.rs")` reads the leading
    * `//` as a UNC authority: the host becomes `home` and the file is never asked
    * for locally. One slash after `file/` gives `file:///home/x/a.rs`, which is
-   * the local file. Measured 2026-09-18 against Linux VS Code 1.138.0 and the
-   * `vscode-uri` module VS Code itself uses. Windows paths are unaffected —
+   * the local file. Windows paths are unaffected —
    * there the drive letter follows that single slash, so the authority stays
    * empty either way, which is why one shape cannot serve both.
    */

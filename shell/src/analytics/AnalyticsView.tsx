@@ -17,14 +17,15 @@ import { PipelineSection } from "./PipelineSection";
 import { DevtimeSection } from "./DevtimeSection";
 import { ContextFitSection } from "./ContextFitSection";
 import { MachineFilter } from "../ui/MachineFilter";
+import { DevtimeView } from "./DevtimeView";
 import "./analytics.css";
 
 /**
- * Trends, for the whole machine or one project (spec analytics-fundacao §9).
+ * Trends, for the whole machine or one project.
  *
  * One component in two places: the `/analytics` page (global, window in `?days=`) and a project's
  * Analytics mode (`projectId` set, window in local state). Global breaks cost down by project and
- * adds quota; a project breaks it down by mode and has no quota (§9.8).
+ * adds quota; a project breaks it down by mode and has no quota.
  *
  * The window and the section are each controlled when their value and change handler are passed
  * (the page, which keeps both in the address) and local otherwise (the Workspace mode). One section
@@ -53,7 +54,7 @@ const SECTION_OPTIONS: { value: AnalyticsSection; label: string }[] = [
 ];
 
 /**
- * §9.6. The totals here and the autonomy ceiling's are built differently, on purpose. Behind the
+ * The totals here and the autonomy ceiling's are built differently, on purpose. Behind the
  * "About these numbers" disclosure beside the range, rather than a paragraph over the numbers.
  */
 const COVERAGE =
@@ -79,7 +80,7 @@ export function AnalyticsView({ projectId, days: asked, onDaysChange, section: a
   const runsId = `${base}-runs`;
 
   return (
-    <div className="an-view">
+    <div className={global ? "an-view" : "an-view ws-page an-project"}>
       <div className="an-head">
         <Segmented
           label="Section"
@@ -138,7 +139,12 @@ export function AnalyticsView({ projectId, days: asked, onDaysChange, section: a
       {/* Its own query and its own failure: the pipeline never goes down with the run analytics. */}
       {section === "pipeline" ? <PipelineSection projectId={projectId} days={days} /> : null}
       {/* Likewise development time. */}
-      {section === "devtime" ? <DevtimeSection projectId={projectId} days={days} machine={machine} /> : null}
+      {section === "devtime" ? (
+        <>
+          <DevtimeSection projectId={projectId} days={days} machine={machine} />
+          <DevtimeView projectId={projectId} days={days} />
+        </>
+      ) : null}
       {/* Likewise context fit; its route is global, so a project's view has no such section. */}
       {section === "context-fit" && global ? <ContextFitSection days={days} /> : null}
     </div>
@@ -165,7 +171,7 @@ interface ReadoutProps {
   onRetryQuota: () => void;
 }
 
-/** Absent, refused, stale and read are four different answers (§9.7), and never render as one. */
+/** Absent, refused, stale and read are four different answers, and never render as one. */
 function Readout({ data, failed, missing, updatedAt, global, quota, quotaFailed, quotaUpdatedAt, open, onOpen, onRetry, onRetryQuota }: ReadoutProps) {
   const panelId = `an-detail-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const showSkeleton = useDelayedLoading(data === undefined && !failed && !missing);
@@ -218,18 +224,21 @@ function Readout({ data, failed, missing, updatedAt, global, quota, quotaFailed,
           />
         ))}
       </div>
-      <DetailPanel id={panelId} report={data} metric={open} />
-      <div className={global ? "an-lower an-lower-split" : "an-lower"}>
-        <TopRunsSection report={data} />
-        {global ? (
-          <QuotaSection
-            report={data}
-            history={quota}
-            failed={quotaFailed}
-            staleSince={quota !== undefined && quotaFailed ? quotaUpdatedAt : undefined}
-            onRetry={onRetryQuota}
-          />
-        ) : null}
+      {/* A project's chart and its costliest sessions share a row (`.an-board`); the global page stacks them as before. */}
+      <div className={global ? "an-flat" : "an-board"}>
+        <DetailPanel id={panelId} report={data} metric={open} />
+        <div className={global ? "an-lower an-lower-split" : "an-lower"}>
+          <TopRunsSection report={data} />
+          {global ? (
+            <QuotaSection
+              report={data}
+              history={quota}
+              failed={quotaFailed}
+              staleSince={quota !== undefined && quotaFailed ? quotaUpdatedAt : undefined}
+              onRetry={onRetryQuota}
+            />
+          ) : null}
+        </div>
       </div>
     </>
   );

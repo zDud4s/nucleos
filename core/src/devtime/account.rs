@@ -137,7 +137,7 @@ mod tests {
     fn account(id: &str, locator: Option<&str>) -> Account {
         Account {
             id: AccountId(id.to_owned()),
-            engine: "claude".into(),
+            engine: crate::accounts::adapters::claude::ENGINE.into(),
             provider: "anthropic".into(),
             label: id.into(),
             kind: AccountKind::Subscription,

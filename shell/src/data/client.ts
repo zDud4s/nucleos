@@ -11,22 +11,17 @@ export { DAEMON_URL };
 /**
  * The daemon answered, and the answer was no.
  *
- * A refusal is a *value*: it has a name, and a page that knows the name can say
- * something true ("the kill switch is engaged; nothing autonomous starts")
- * instead of something useless ("request failed"). Collapsing these into a
- * generic error is how a UI ends up offering a retry for a decision that will
- * never change its mind.
+ * A refusal is a *value* with a name a page can switch on; do not collapse it
+ * into a generic error, or the UI offers a retry for a decision that will
+ * never change.
  */
 export class ApiRefusal extends Error {
   /** The HTTP status the daemon refused with. */
   readonly status: number;
   /**
-   * A stable name for this refusal.
-   *
-   * Either the daemon's own (`{"refusal":"kill_switch"}`) or, when the route
-   * refused without naming itself, a derivation of the status that is stable
-   * enough for a page to switch on. Never a free-text sentence: sentences get
-   * reworded, and a `switch` over them rots silently.
+   * A stable name for this refusal: the daemon's own (`{"refusal":"kill_switch"}`)
+   * or a derivation of the status. Never a free-text sentence: sentences get
+   * reworded and a `switch` over them rots silently.
    */
   readonly code: string;
   /** Whatever prose the daemon sent, for the cases where it wrote a better sentence than we would. */
@@ -47,16 +42,12 @@ export class ApiRefusal extends Error {
 /**
  * There was no answer to refuse with.
  *
- * Deliberately a different class from {@link ApiRefusal}, because the two want
- * opposite responses from a page: a refusal is settled and a retry is
- * pointless; an absence clears by waiting and a retry is the whole treatment.
- * A page that cannot tell them apart either nags the user about a decision or
- * gives up on an outage.
+ * Deliberately a different class from {@link ApiRefusal}: a refusal is settled
+ * and a retry is pointless; an absence clears by waiting and a retry is the
+ * treatment.
  *
- * `kind` keeps the two ways of having no answer apart for the same reason:
- * `transport` means the daemon is not there, `token` means we never got a
- * credential to ask with — a locked keychain, not a dead process. One of those
- * is fixed by starting the daemon and the other is not.
+ * `kind`: `transport` means the daemon is not there, `token` means we never got
+ * a credential (a locked keychain, not a dead process).
  */
 export class ApiUnavailable extends Error {
   readonly kind: "transport" | "token";
@@ -93,10 +84,8 @@ export function isApiUnavailable(error: unknown): error is ApiUnavailable {
  * without naming themselves.
  *
  * A derivation and not an interpretation: `429` becomes `too_many_requests`,
- * not `budget`, because only the route knows whether a 429 was the budget or
- * something else. Pages that need the sharper meaning match on the daemon's
- * own `refusal` name; this is the floor under them, and its only promise is
- * that the same status always yields the same string.
+ * not `budget`, because only the route knows which. Pages that need the sharper
+ * meaning match on the daemon's own `refusal` name.
  */
 const STATUS_CODES: Record<number, string> = {
   400: "bad_request",
@@ -118,16 +107,12 @@ function codeForStatus(status: number): string {
 /**
  * Read a refusal out of whatever the route chose to send.
  *
- * The núcleo refuses in three shapes — `{"refusal":"name"}` from the routes
- * that named their refusals, `{"error":"sentence"}` from a few others, and
- * bare `(StatusCode, String)` prose from most of the rest — plus a fourth,
- * empty, from the handlers that return a status and nothing else. All four
- * have to become the same value here, or every page would have to know which
- * shape its route picked.
+ * The núcleo refuses in four shapes — `{"refusal":"name"}`, `{"error":"sentence"}`,
+ * bare `(StatusCode, String)` prose, and an empty body. All four become the same
+ * value here.
  *
  * Nothing in here may throw: this runs on the failure path, and a parse error
- * while explaining a failure would replace a refusal we understand with an
- * exception we do not.
+ * would replace an understood refusal with an unknown exception.
  */
 async function refusalFrom(res: Response): Promise<ApiRefusal> {
   let text = "";
@@ -153,15 +138,9 @@ async function refusalFrom(res: Response): Promise<ApiRefusal> {
   if (typeof parsed === "object" && parsed !== null) {
     const body = parsed as Record<string, unknown>;
     if (typeof body.refusal === "string" && body.refusal !== "") {
-      // The daemon named it. Its name wins over anything we could derive.
-      //
-      // A `detail` beside the name wins as the sentence, and that pair is not
-      // decoration: a route that refuses a document with
-      // `{refusal:"invalid", detail:"...line 3, column 5"}` has already located the
-      // problem, and a page that showed only "invalid" would send somebody off to
-      // find out where. Without a
-      // detail the name is still the sentence, which is what every route that
-      // sends only a name has always got.
+      // The daemon named it; its name wins over a derived one. A `detail` beside
+      // the name wins as the sentence (`{refusal:"invalid", detail:"...line 3,
+      // column 5"}` already locates the problem); without one the name is the sentence.
       const detail = typeof body.detail === "string" && body.detail !== "" ? body.detail : body.refusal;
       return new ApiRefusal(res.status, body.refusal, detail, body);
     }
@@ -292,14 +271,12 @@ export function withIdempotencyKey(init: RequestInit, idempotencyKey: string | u
 /**
  * One authenticated JSON call.
  *
- * There are no automatic retries anywhere below this line, on reads or on
- * writes. Refusals are semantic — a second identical request gets the same
- * answer — and a retried mutation is a second attempt at an action a person
- * asked for once. Retry policy is a decision each hook makes out loud.
+ * No automatic retries anywhere below this line: refusals are semantic, and a
+ * retried mutation is a second attempt at an action asked for once. Retry
+ * policy is each hook's decision.
  *
- * A `204` is a real answer and not a body: the routes that mutate and return
- * nothing (`POST /autopilot/kill`, `POST /autopilot/attention`) would throw a
- * parse error out of a success. Callers of those type `T` as `void`.
+ * A `204` is a real answer and not a body (`POST /autopilot/kill`): callers of
+ * those type `T` as `void`.
  */
 export async function apiFetch<T>(path: string, init?: RequestInit, machine: MachineId = "here"): Promise<T> {
   const res = await request(path, init, machine);
@@ -316,10 +293,8 @@ export async function apiFetch<T>(path: string, init?: RequestInit, machine: Mac
 /**
  * One authenticated call whose answer is text.
  *
- * `GET /status` is a status *line*, not a document — it predates the JSON
- * routes and stayed text because a person reads it. It exists here so that the
- * one endpoint shaped differently cannot tempt a caller into `res.json()` on
- * prose.
+ * `GET /status` is a status *line*, not a document; this keeps callers from
+ * `res.json()` on prose.
  */
 export async function apiText(path: string, init?: RequestInit, machine: MachineId = "here"): Promise<string> {
   const res = await request(path, init, machine);
@@ -329,14 +304,9 @@ export async function apiText(path: string, init?: RequestInit, machine: Machine
 /**
  * One authenticated call whose answer is bytes.
  *
- * Three routes answer this way: one attachment (`GET
- * /email/{id}/attachments/{position}`), a file download, and the browser
- * screenshot route. All three are `application/octet-stream`, and neither
- * {@link apiFetch} nor {@link apiText} is safe over them — `res.json()` throws
- * on a body that was never JSON, and `res.text()` decodes the bytes as UTF-8
- * and hands back a string that has silently lost whatever was not valid text.
- * A `Blob` is the one shape a caller can hand to `URL.createObjectURL` or write
- * to disk without either failure mode.
+ * Used by the email attachment, file download and browser screenshot routes
+ * (`application/octet-stream`). Neither {@link apiFetch} nor {@link apiText} is
+ * safe over them: `res.json()` throws and `res.text()` silently loses non-UTF-8 bytes.
  */
 export async function apiBlob(path: string, init?: RequestInit, machine: MachineId = "here"): Promise<Blob> {
   const res = await request(path, init, machine);
@@ -367,10 +337,8 @@ function probeFetch(): Promise<Response> {
 /**
  * Is the daemon there?
  *
- * The one call that carries no token — it is what the shell asks *before* it
- * has a credential, so it cannot need one. `res.ok` is the entire answer, and
- * a thrown fetch is a `false` rather than an exception because "not there" is
- * the expected reading, not an error: the daemon is allowed to be starting up.
+ * Carries no token: the shell asks *before* it has a credential. A thrown fetch
+ * is a `false`, not an exception: the daemon is allowed to be starting up.
  */
 export async function probeHealth(): Promise<boolean> {
   try {

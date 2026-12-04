@@ -1,7 +1,7 @@
 //! The daemon-side branch budget: the admission book's slots and the measured cost per layer.
 
 use crate::execution::admission::AdmissionBook;
-use crate::tree_job::model::Manifest;
+use crate::tree_job::model::{Manifest, TERMINAL_STATES};
 use serde_json::Value;
 
 /// What an unmeasured layer is assumed to cost, in GB (`seed_gb_per_layer` in the python).
@@ -60,7 +60,7 @@ pub struct Admission {
 /// Whether a new branch of `layer` may start: the book needs a free slot and the disk must keep
 /// at least `floor_gb` after the layer's cost. Takes no slot. Docs are always admitted.
 ///
-/// The wave 6 caller subtracts the growth of live branches from `free_disk_gb` and applies
+/// The caller subtracts the growth of live branches from `free_disk_gb` and applies
 /// `max_live_branches`; book units are not live-branch slots.
 pub fn check_admission(
     book: &AdmissionBook,
@@ -101,6 +101,141 @@ pub fn check_admission(
         reasons,
         disk_only: short_disk && !no_slot,
     }
+}
+
+/// Starts every refusal of the global leaf limit.
+pub const LEAF_LIMIT_REASON: &str = "max_live_leaves";
+
+/// Live leaves allowed across all of a project's trees when `speed.yaml` sets no
+/// `tree.max_live_leaves`. It equals the per-tree default, so one tree behaves as it always did.
+pub const DEFAULT_MAX_LIVE_LEAVES: usize = 4;
+
+/// `tree.max_live_leaves` of the project's `speed.yaml`, else [`DEFAULT_MAX_LIVE_LEAVES`]. A zero,
+/// a wrong type or a missing file keep the default.
+pub fn max_live_leaves(project_root: &str) -> usize {
+    std::fs::read_to_string(std::path::Path::new(project_root).join(".nucleos/workflow/speed.yaml"))
+        .ok()
+        .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok())
+        .and_then(|doc| doc.get("tree")?.get("max_live_leaves")?.as_u64())
+        .and_then(|cap| usize::try_from(cap).ok())
+        .filter(|cap| *cap > 0)
+        .unwrap_or(DEFAULT_MAX_LIVE_LEAVES)
+}
+
+fn same_root(a: &str, b: &str) -> bool {
+    let norm = |root: &str| root.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    !a.is_empty() && norm(a) == norm(b)
+}
+
+/// The live leaves of one tree for the project-wide leaf limit: code branches in a live state,
+/// without a gate waiting on load, the root, or a parent of an unfinished or queued child. Those
+/// two only wait on children, so counting them could fill the limit for good.
+pub fn live_leaves_in(manifest: &Manifest) -> usize {
+    let queued = manifest
+        .extra
+        .get("pending_starts")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|starts| starts.values())
+        .filter_map(|record| record["parent"].as_str());
+    let waiting: std::collections::BTreeSet<&str> = manifest
+        .branches
+        .values()
+        .filter(|branch| !TERMINAL_STATES.contains(&branch.state.as_str()))
+        .filter_map(|branch| branch.parent.as_deref())
+        .chain(queued)
+        .collect();
+    super::http::live_code_branches(manifest)
+        .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
+        .filter(|branch| branch.name != super::root::ROOT_BRANCH)
+        .filter(|branch| !waiting.contains(branch.name.as_str()))
+        .count()
+}
+
+/// Live leaves of every tree of `project_root` in `manifests`, except the tree `skip_tree`.
+pub fn live_leaves_elsewhere<'a>(
+    manifests: impl IntoIterator<Item = &'a Manifest>,
+    project_root: &str,
+    skip_tree: Option<&str>,
+) -> usize {
+    manifests
+        .into_iter()
+        .filter(|other| same_root(&other.project_root, project_root))
+        .filter(|other| skip_tree != Some(other.tree_id.as_str()))
+        .map(live_leaves_in)
+        .sum()
+}
+
+/// Live leaves across the project's other trees, read from the store. Fails open: an unreadable
+/// store counts as nothing live, so the limit never blocks on a fault.
+async fn stored_live_leaves(
+    pool: &sqlx::SqlitePool,
+    project_root: &str,
+    skip_tree: Option<&str>,
+) -> usize {
+    let jobs = super::store::list_non_terminal(pool)
+        .await
+        .unwrap_or_default();
+    live_leaves_elsewhere(
+        jobs.iter().map(|job| &job.manifest),
+        project_root,
+        skip_tree,
+    )
+}
+
+/// Whether the project already holds its limit of live leaves across all trees. The launchers of
+/// automatic work ask this and wait their turn. A project without a root answers `false`.
+pub async fn global_leaves_full(pool: &sqlx::SqlitePool, project_root: &str) -> bool {
+    if project_root.is_empty() {
+        return false;
+    }
+    let live = stored_live_leaves(pool, project_root, None).await;
+    live >= max_live_leaves(project_root)
+}
+
+/// The pure half of [`global_leaf_gate`]: refuses a new code branch when `live` leaves already
+/// fill `limit`. Docs, the root (the owner's `tree_launch` and the launchers open it) and an
+/// already refused start pass unchanged. The reason is added in front of the others.
+pub fn leaf_limit_verdict(
+    mut admission: Admission,
+    branch_name: &str,
+    layer: &str,
+    live: usize,
+    limit: usize,
+) -> Admission {
+    if layer == DOCS_LAYER || branch_name == super::root::ROOT_BRANCH || live < limit {
+        return admission;
+    }
+    admission.reasons.insert(
+        0,
+        format!(
+            "{LEAF_LIMIT_REASON}: {live} leaves are live across the project's trees, the limit is {limit}"
+        ),
+    );
+    // A leaf that ends frees the limit, so it alone is a wait; a refusal that was already not
+    // waitable (the per-tree cap) stays so.
+    admission.waitable = admission.admit || admission.waitable;
+    admission.admit = false;
+    admission.disk_only = false;
+    admission
+}
+
+/// Applies the global leaf limit to the verdict of the per-tree admission, at the same points.
+/// `manifest` is the tree asking, taken from memory so its own count is the freshest one.
+pub async fn global_leaf_gate(
+    pool: &sqlx::SqlitePool,
+    manifest: &Manifest,
+    branch_name: &str,
+    layer: &str,
+    admission: Admission,
+) -> Admission {
+    if layer == DOCS_LAYER || branch_name == super::root::ROOT_BRANCH {
+        return admission;
+    }
+    let others = stored_live_leaves(pool, &manifest.project_root, Some(&manifest.tree_id)).await;
+    let live = others + live_leaves_in(manifest);
+    let limit = max_live_leaves(&manifest.project_root);
+    leaf_limit_verdict(admission, branch_name, layer, live, limit)
 }
 
 #[cfg(test)]
@@ -370,6 +505,172 @@ mod tests {
         assert!(!admitted.waitable);
         let docs = check_admission(&full_book(2), &manifest(), "docs", 1.0, FLOOR_GB);
         assert!(!docs.waitable);
+    }
+
+    // ----- global leaf limit -----
+
+    const PROJECT: &str = "C:/Projects/nucleos";
+
+    /// A tree of `project` with `live` building code branches and one merged one.
+    fn tree_with_leaves(tree_id: &str, project: &str, live: usize) -> Manifest {
+        let mut tree = Manifest::new(tree_id, "feat/tree", "Ship it", project, &[]);
+        for index in 0..live {
+            let name = format!("leaf-{index}");
+            let mut branch = crate::tree_job::model::Branch::new(&name, &[], LAYER, None);
+            branch.state = "building".to_owned();
+            tree.branches.insert(name, branch);
+        }
+        let mut done = crate::tree_job::model::Branch::new("done", &[], LAYER, None);
+        done.state = "merged".to_owned();
+        tree.branches.insert("done".to_owned(), done);
+        tree
+    }
+
+    fn admitted() -> Admission {
+        check_admission(&free_book(2), &manifest(), LAYER, PLENTY_GB, FLOOR_GB)
+    }
+
+    #[test]
+    fn the_global_leaf_limit_defaults_to_four() {
+        assert_eq!(DEFAULT_MAX_LIVE_LEAVES, 4);
+        assert_eq!(max_live_leaves("C:/no/such/project/root"), 4);
+    }
+
+    #[test]
+    fn the_global_leaf_limit_is_read_from_speed_yaml() {
+        let dir = std::env::temp_dir().join(format!("leaf-limit-{}", std::process::id()));
+        let workflow = dir.join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "tree:\n  max_live_branches: 4\n  max_live_leaves: 6\n",
+        )
+        .unwrap();
+
+        let limit = max_live_leaves(dir.to_str().unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(limit, 6);
+    }
+
+    #[test]
+    fn leaves_are_counted_across_trees_of_the_same_project() {
+        let first = tree_with_leaves("t1", PROJECT, 2);
+        let second = tree_with_leaves("t2", PROJECT, 2);
+        let other_project = tree_with_leaves("t3", "C:/Projects/other", 3);
+
+        // Seen from the second tree, the first one's two leaves are the others'.
+        let elsewhere = live_leaves_elsewhere(
+            [&first, &second, &other_project],
+            "C:\\Projects\\Nucleos\\",
+            Some("t2"),
+        );
+
+        assert_eq!(elsewhere, 2);
+        assert_eq!(live_leaves_in(&second), 2);
+    }
+
+    #[test]
+    fn nodes_that_only_wait_on_children_hold_no_leaf() {
+        let mut tree = tree_with_leaves("t1", PROJECT, 1);
+        let root = crate::tree_job::root::ROOT_BRANCH;
+        for (name, parent) in [
+            (root, None),
+            ("splitter", None),
+            ("child", Some("splitter")),
+            ("queuer", None),
+        ] {
+            let mut branch = crate::tree_job::model::Branch::new(name, &[], LAYER, None);
+            branch.state = "building".to_owned();
+            branch.parent = parent.map(str::to_owned);
+            tree.branches.insert(name.to_owned(), branch);
+        }
+        tree.extra.insert(
+            "pending_starts".to_owned(),
+            serde_json::json!({ "later": { "parent": "queuer" } }),
+        );
+
+        // `leaf-0` and `child` work; the root, `splitter` and `queuer` only wait.
+        assert_eq!(live_leaves_in(&tree), 2);
+    }
+
+    #[test]
+    fn a_leaf_in_one_tree_waits_when_other_trees_fill_the_global_limit() {
+        // Each tree is under the per-tree cap of 4; together they hold 4.
+        let live = live_leaves_in(&tree_with_leaves("t2", PROJECT, 2))
+            + live_leaves_elsewhere([&tree_with_leaves("t1", PROJECT, 2)], PROJECT, Some("t2"));
+
+        let verdict = leaf_limit_verdict(admitted(), "next", LAYER, live, 4);
+
+        assert!(!verdict.admit);
+        assert!(verdict.waitable, "a leaf that ends frees the limit");
+        assert!(verdict.reasons[0].starts_with(LEAF_LIMIT_REASON));
+    }
+
+    #[test]
+    fn the_global_limit_does_not_make_a_non_waitable_refusal_waitable() {
+        let mut refused = admitted();
+        refused.admit = false;
+        refused.waitable = false;
+
+        let verdict = leaf_limit_verdict(refused, "next", LAYER, 4, 4);
+
+        assert!(!verdict.waitable);
+    }
+
+    #[test]
+    fn a_leaf_is_admitted_while_the_global_limit_has_room() {
+        let verdict = leaf_limit_verdict(admitted(), "next", LAYER, 3, 4);
+
+        assert_eq!(verdict, admitted());
+    }
+
+    #[test]
+    fn the_root_and_docs_are_never_refused_by_the_global_limit() {
+        // The root is what `tree_launch` and the launchers open: it is never refused.
+        let root = leaf_limit_verdict(admitted(), crate::tree_job::root::ROOT_BRANCH, LAYER, 9, 4);
+        let docs = leaf_limit_verdict(admitted(), "notes", "docs", 9, 4);
+
+        assert!(root.admit);
+        assert!(docs.admit);
+        assert!(root.reasons.is_empty() && docs.reasons.is_empty());
+    }
+
+    #[test]
+    fn the_global_limit_keeps_the_other_reasons_of_a_refusal() {
+        let full = check_admission(&full_book(2), &manifest(), LAYER, PLENTY_GB, FLOOR_GB);
+
+        let verdict = leaf_limit_verdict(full, "next", LAYER, 4, 4);
+
+        assert!(verdict.reasons.len() >= 2);
+        assert!(verdict.reasons[0].starts_with(LEAF_LIMIT_REASON));
+        assert!(names_slots(&verdict));
+        assert!(verdict.waitable);
+    }
+
+    #[tokio::test]
+    async fn auto_launch_defers_when_the_global_limit_is_full() {
+        let pool = crate::testdb::fresh_pool().await;
+        let root = format!("C:/Projects/leaf-limit-{}", std::process::id());
+        for (id, leaves) in [("t1", 2), ("t2", 2)] {
+            let job = crate::tree_job::store::TreeJob {
+                id: id.to_owned(),
+                root_node_id: format!("{id}-root"),
+                project_id: None,
+                feature_branch: Some("feat/tree".to_owned()),
+                goal: "Ship it".to_owned(),
+                state: "open".to_owned(),
+                manifest: tree_with_leaves(id, &root, leaves),
+                contract: None,
+                created_at: "2026-11-29T10:00:00+00:00".to_owned(),
+                updated_at: "2026-11-29T10:00:00+00:00".to_owned(),
+            };
+            crate::tree_job::store::save(&pool, &job).await.unwrap();
+        }
+
+        assert!(global_leaves_full(&pool, &root).await);
+        assert!(!global_leaves_full(&pool, "C:/Projects/another").await);
+        assert!(!global_leaves_full(&pool, "").await);
     }
 
     #[test]

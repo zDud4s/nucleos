@@ -8,7 +8,7 @@
 2. **Plan**: planner produces execution packet(s) using the schemas in `.nucleos/workflow/packets/`
 3. **Execute**: executor follows packet steps literally, fills Handoff section when done
 4. **Review**: reviewer checks Handoff output after the controller's single final verification (runs when Risk is `elevated` or Size is `medium`/`large` — see Rules 3 and 6)
-5. **Maintain**: update `<state_dir>/memory.md` and `<state_dir>/decisions.md` with discoveries
+5. **Maintain**: record discoveries with the `memory_append` and `decision_append` tools
 
 When an intent was required, review compares the execution Handoff against its `Outcome`. Any deviation is recorded as a `scope_creep` rework row (`mcp__nucleos__record`, kind `rework`) before the reviewer returns its verdict.
 
@@ -24,7 +24,7 @@ Role assignments live in `<state_dir>/models.yaml`. Every node of a task tree ha
 - Go deeper only until each leaf fits `leaf_budget`, counting its reads with exact line ranges. A big file read whole does not justify more splitting: the packet gives line ranges.
 - Limits come from `speed.yaml` `nodes:` (`max_depth`, `max_width`, `leaf_budget`, `orchestrator_budget`, `ceiling`).
 - A node closed `handoff` because of the ceiling generates a rework row (`mcp__nucleos__record`, kind `rework`, `caught_by` `budget`, payload kind `decomposition`): a session past the threshold is a decomposition defect.
-- Rule 3 stands: exactly ONE final verify, by the ROOT. Nodes never run build or test tools; they return the commands in their handoff. The RED proof and the final verify stay with the root.
+- Rule 3 stands: exactly ONE final verify, by the ROOT. Nodes never run build or test tools; they return the commands in their handoff. The RED proof and the final verify stay with the root. The full suite runs once per tree, on the final integrated HEAD; a non-root branch gate runs only Check plus the tests that branch added or changed (and re-checks its earlier failures), and land does not repeat the suite on the same tree content.
 - Optional `subtree_verify` (`speed.yaml`, default `false`): when `true`, a sub-orchestrator MAY call `verify` with a scope restricted to its branch as an intermediate gate. The root's final verify remains the only ship/no-ship decision.
 
 ## Dispatch
@@ -39,7 +39,7 @@ Two paths are not fixed in this text and are read from `.nucleos/workflow/projec
 |---|---|---|
 | **Workflow core** | `.nucleos/workflow/*.md` and `*.yaml`, `.claude/skills/*/SKILL.md`, `.claude/agents/wf-*.md` (the phase cockpits — the `tools:` line in each is the wall the harness enforces), `.agents/skills/*/SKILL.md` (the mirror a Codex controller reads FIRST, generated from `.claude/skills/` when the bundle is packaged; bridge skills `codex`/`claude` intentionally differ) | Read-only — materialized by the daemon from the bundle; changes only when the bundle version changes. |
 | **Packet schemas** | `.nucleos/workflow/packets/*.md` | **Read-only templates.** Phases READ + EMIT filled copies; never edit. |
-| **Project state** | `<state_dir>/project.yaml`, `<state_dir>/models.yaml`, `<state_dir>/pricing.yaml`, `<state_dir>/memory.md`, `<state_dir>/decisions.md` (+ `<state_dir>/memory-archive.md`, append-only by consolidation, never read by phases) | Mutable per task by `maintenance` + human edits. |
+| **Project state** | `<state_dir>/project.yaml`, `<state_dir>/models.yaml`, `<state_dir>/pricing.yaml`, `<state_dir>/memory.md`, `<state_dir>/decisions.md` (`memory.md`, `decisions.md` and `memory-archive.md` are generated from the entries store; the only writers are the `memory_append` and `decision_append` tools; the archive is never read by phases) | Mutable per task by `maintenance` + human edits (memory and decisions only through the tools). |
 | **Task instances** | `<state_dir>/plans/<date>-<slug>.md`, `<state_dir>/specs/<date>-<slug>.md` | New-file persistent copies for medium/large tasks; never overwrite. |
 
 Filled packets flow via stdin/temp files (see `dispatch.md`); never Edit/Write `.nucleos/workflow/packets/*.md` during a task — workflow violation.
@@ -69,6 +69,16 @@ Metrics, rework, intent and event rows are not files you write: the controller r
 7. **Shared problems have one owner.** You are given tickets; you do not pick them. If a ticket is assigned to you, work it or `task_decline` it. Claim a problem yourself only if you tripped over it in your own task (`master-red`, `test:<path>::<name>`, `file:<path>`); a claim on any other key, or on one offered to someone else, is refused. If `won` is false, do not fix it: carry on with your task and re-verify once the task closes. `mcp__nucleos__task_list` is compact; use `id=` for detail. `task_done` or `task_release` when you finish or give up.
 
 The resolved speed can add review, never remove it: `review_required` from `python <bundle_dir>/scripts/resolve_speed.py` is `true` under `thorough` whatever the size and risk, and under every other speed it is exactly this rule.
+
+## Recovering a discarded branch or worktree
+
+A vcs Discard does not destroy work: before deleting a branch or worktree it pins the tip under `refs/nucleos/discarded/<name>-<unix secs>`, and, when the worktree held uncommitted changes, a snapshot commit of that state. Recover with plain git:
+
+- Branch only: `git branch <name> refs/nucleos/discarded/<name>-<unix secs>`
+- Branch and worktree: `git worktree add <path> -b <name> <ref>`
+- Uncommitted state: the snapshot commit is reachable from the same ref family; check it out (`git checkout <snapshot commit>`, or branch from it as above) to get the files that were never committed.
+
+List the candidates with `git for-each-ref refs/nucleos/discarded/`. The refs are kept for 30 days by default and then pruned; set `NUCLEOS_DISCARDED_RETENTION_DAYS` to change that. Recover inside the window: a pruned ref leaves the commits to ordinary `git gc`.
 
 ## Spec sessions: exit criteria and closing report
 

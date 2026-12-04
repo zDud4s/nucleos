@@ -1,4 +1,4 @@
-//! Tree job routes (`/trees*`): the local RPC through which nodes record their state (spec R4).
+//! Tree job routes (`/trees*`): the local RPC through which nodes record their state.
 //!
 //! Every refusal is `{error}`, and a field sent as `null` reads as an absent one, the conventions
 //! of `http/nodes.rs`. A transition is idempotent per node, transition and key. A manifest is
@@ -7,7 +7,7 @@
 //! **Who reaches them.** No route here is in any `auth.rs` table, so, as for `/nodes*`, only the
 //! control token and an Admin API key get in.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path as FsPath;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
@@ -24,32 +24,17 @@ use serde_json::{Value, json};
 use crate::execution::admission::{AdmissionBook, default_capacity, installed};
 use crate::execution::runs::CreateRunError;
 use crate::state::AppState;
-use crate::tree_job::budget::{Admission, check_admission, layer_cost_gb};
+use crate::tree_job::budget::global_leaf_gate;
 use crate::tree_job::docs_paths::is_allowed_docs_path;
-use crate::tree_job::engine::{apply_transition, overlapping_branch};
+use crate::tree_job::engine::apply_transition;
 use crate::tree_job::model::{BRANCH_STATES, Branch, JOB_TERMINAL_STATE, Manifest};
 use crate::tree_job::node_run::{self, NodeRunError};
-use crate::tree_job::root::ROOT_BRANCH;
 use crate::tree_job::store::{self, StoreError, TreeJob, launch_recovering};
 use crate::work_nodes::{self, NodeError, NodeLimits, OpenArgs};
 
-const DOCS_LAYER: &str = "docs";
+pub(super) const DOCS_LAYER: &str = "docs";
 /// The feed kind of the line that says a new job's root run did not start.
 const ROOT_START_FAILED_KIND: &str = "work_tree_root_start_failed";
-/// The states of a branch that hold a slot and grow on disk (`OPEN_STATES` in `tree_resources.py`).
-/// `queued` and `parked` are not among them.
-const LIVE_STATES: [&str; 7] = [
-    "open",
-    "building",
-    "gating",
-    "green",
-    "red",
-    "reviewing",
-    "fixing",
-];
-/// The defaults of `tree:` in `speed.yaml`, used when a project has no config.
-const DEFAULT_FLOOR_GB: f64 = 15.0;
-const DEFAULT_MAX_LIVE_BRANCHES: usize = 4;
 const BYTES_PER_GB: f64 = 1_073_741_824.0;
 
 pub fn routes() -> Router<AppState> {
@@ -144,138 +129,14 @@ fn now() -> String {
 
 // ----- budget -----
 
-fn live_code_branches(manifest: &Manifest) -> impl Iterator<Item = &Branch> {
-    manifest
-        .branches
-        .values()
-        .filter(|branch| branch.layer != DOCS_LAYER && LIVE_STATES.contains(&branch.state.as_str()))
-}
+use super::slots::LIVE_STATES;
+pub use super::slots::{apply_global_cap, branch_admission, overlap_outside_base_chain};
+pub(crate) use super::slots::{global_cap, global_cap_reached, project_live_branches};
+#[cfg(test)]
+use super::slots::{global_cap_from_yaml, slot_holding_branches};
+pub(super) use super::slots::{live_code_branches, tree_limits};
 
-/// Decides whether a new branch of `layer` may start. Growth first: every live code branch will
-/// still grow to its layer's cost, so what it has yet to take is subtracted from the free disk
-/// (an absent size counts as 0). Then the cap on live branches, then [`check_admission`]. The root
-/// branch only plans and delegates, so it is charged no growth, though it still takes a slot.
-pub fn branch_admission(
-    book: &AdmissionBook,
-    manifest: &Manifest,
-    layer: &str,
-    free_disk_gb: f64,
-    floor_gb: f64,
-    max_live_branches: usize,
-    live_sizes_gb: &BTreeMap<String, f64>,
-) -> Admission {
-    if layer == DOCS_LAYER {
-        return check_admission(book, manifest, layer, free_disk_gb, floor_gb);
-    }
-    let growth_gb: f64 = live_code_branches(manifest)
-        .filter(|branch| branch.name != ROOT_BRANCH)
-        .map(|branch| {
-            let size = live_sizes_gb.get(&branch.name).copied().unwrap_or(0.0);
-            (layer_cost_gb(manifest, &branch.layer) - size).max(0.0)
-        })
-        .sum();
-    let live = live_code_branches(manifest).count();
-    let mut reasons = Vec::new();
-    let capped = live >= max_live_branches;
-    if capped {
-        reasons.push(format!(
-            "max_live_branches: {live} branches are live, the limit is {max_live_branches}"
-        ));
-    }
-    let checked = check_admission(book, manifest, layer, free_disk_gb - growth_gb, floor_gb);
-    let disk_only = checked.disk_only && !capped;
-    let waitable = checked.waitable && !capped; // the cap lifts only when a branch ends
-    reasons.extend(checked.reasons);
-    if !reasons.is_empty() && growth_gb > 0.0 {
-        reasons.push(format!(
-            "{growth_gb:.1} GB is still to grow on the live branches and was counted against the disk"
-        ));
-    }
-    Admission {
-        admit: reasons.is_empty(),
-        cost_gb: checked.cost_gb,
-        reasons,
-        disk_only,
-        waitable,
-    }
-}
-
-/// The first branch, by name, outside the new branch's base chain that still holds paths
-/// overlapping `paths`. The chain is the base, its base, and so on, and is cut where a name repeats
-/// or names no branch. The `parent` and its ancestors are exempt the same way: a child works inside
-/// its parent's paths. It is filtered out before the search, since `overlapping_branch` answers
-/// only the first overlap by name and that one may belong to the chain.
-pub fn overlap_outside_base_chain(
-    manifest: &Manifest,
-    paths: &[String],
-    base: Option<&str>,
-    parent: Option<&str>,
-) -> Option<String> {
-    let mut chain = BTreeSet::new();
-    let mut exempt = BTreeSet::new();
-    if let Some(parent) = parent {
-        exempt.insert(parent);
-        for name in super::nesting::ancestors(manifest, parent) {
-            if let Some((key, _)) = manifest.branches.get_key_value(&name) {
-                exempt.insert(key.as_str());
-            }
-        }
-    }
-    let mut next = base;
-    while let Some(name) = next {
-        let Some(branch) = manifest.branches.get(name) else {
-            break;
-        };
-        if !chain.insert(name) {
-            break;
-        }
-        next = branch.base.as_deref();
-    }
-    let mut rest = manifest.clone();
-    rest.branches
-        .retain(|name, _| !chain.contains(name.as_str()) && !exempt.contains(name.as_str()));
-    overlapping_branch(&rest, paths)
-}
-
-/// `tree.floor_gb` and `tree.max_live_branches` of the project's `speed.yaml`, else the defaults.
-pub(super) fn tree_limits(project_root: &str) -> (f64, usize) {
-    let doc =
-        std::fs::read_to_string(FsPath::new(project_root).join(".nucleos/workflow/speed.yaml"))
-            .ok()
-            .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok());
-    let tree = doc.as_ref().and_then(|doc| doc.get("tree"));
-    let floor = tree
-        .and_then(|tree| tree.get("floor_gb"))
-        .and_then(serde_yaml::Value::as_f64)
-        .unwrap_or(DEFAULT_FLOOR_GB);
-    let cap = tree
-        .and_then(|tree| tree.get("max_live_branches"))
-        .and_then(serde_yaml::Value::as_u64)
-        .and_then(|cap| usize::try_from(cap).ok())
-        .unwrap_or(DEFAULT_MAX_LIVE_BRANCHES);
-    (floor, cap)
-}
-
-fn dir_size_bytes(root: &FsPath) -> u64 {
-    let mut total = 0;
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                pending.push(entry.path());
-            } else if kind.is_file() {
-                total += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-            }
-        }
-    }
-    total
-}
+use super::branch_size::dir_size_bytes;
 
 /// The measured size in GB of each live code branch's target directory. A branch with none, or one
 /// that cannot be read, has no entry and counts as 0.
@@ -328,6 +189,69 @@ struct TreeBody {
     launching_session_id: Option<String>,
     /// A tree that must land before this one starts (blank counts as absent).
     after: Option<String>,
+    /// Plain-language name of the tree, written by the conductor (required for a new job).
+    title: Option<String>,
+    /// One plain-language sentence on what the tree is for (required for a new job).
+    purpose: Option<String>,
+    /// The engine the tree's nodes are pinned to: a runner name (every node) or a per-role map.
+    /// Stored in the manifest (`extra["engine"]`) so a relaunch resolves the same pins.
+    #[serde(default)]
+    engine: Option<crate::engines::choice::EngineArg>,
+}
+
+/// The manifest key the launch's engine map is stored under.
+pub(super) const ENGINE_KEY: &str = "engine";
+
+/// The role map a body's `engine` asks for, checked: an invalid one is the caller's to fix (400).
+/// `None` when the body names no engine or an empty map, which stores nothing.
+fn engine_of(
+    engine: Option<crate::engines::choice::EngineArg>,
+) -> Result<Option<crate::engines::choice::RoleMap>, Refusal> {
+    let Some(engine) = engine else {
+        return Ok(None);
+    };
+    let map = engine.into_role_map();
+    map.validate()
+        .map_err(|error| refuse(StatusCode::BAD_REQUEST, format!("engine: {error}")))?;
+    Ok((!map.empty()).then_some(map))
+}
+
+/// Longest `title` of a launch, in characters.
+pub const LAUNCH_TITLE_MAX: usize = 120;
+/// Longest `purpose` of a launch, in characters.
+pub const LAUNCH_PURPOSE_MAX: usize = 300;
+
+/// The trimmed `title` and `purpose` of a new launch. Either one missing, blank or too long is
+/// refused with 422, and the message names every field that is wrong.
+fn launch_fields(
+    title: Option<String>,
+    purpose: Option<String>,
+) -> Result<(String, String), Refusal> {
+    let mut problems = Vec::new();
+    let mut check = |field: &str, value: Option<String>, max: usize| -> String {
+        let text = value.map(|text| text.trim().to_owned()).unwrap_or_default();
+        if text.is_empty() {
+            problems.push(format!(
+                "{field} is required: write it in plain language for the owner"
+            ));
+        } else if text.chars().count() > max {
+            problems.push(format!(
+                "{field} is {} characters; the limit is {max}. Shorten it and send it again",
+                text.chars().count()
+            ));
+        }
+        text
+    };
+    let title = check("title", title, LAUNCH_TITLE_MAX);
+    let purpose = check("purpose", purpose, LAUNCH_PURPOSE_MAX);
+    if problems.is_empty() {
+        Ok((title, purpose))
+    } else {
+        Err(refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            problems.join("; "),
+        ))
+    }
 }
 
 /// The values of `land`, the first one being the default (no tree moves master unless asked).
@@ -394,9 +318,8 @@ async fn post_tree(
     let goal = required("goal", body.goal)?;
     let feature_branch = required("feature_branch", body.feature_branch)?;
     let project_root = required("project_root", body.project_root)?;
-    // A job without a project would answer 422 at every node close, so it is refused here, where
-    // the owner can still fix it. A body that names only the root gets its project the way
-    // `spec_finish` finds one: by the root the project is registered with.
+    // A job without a project would answer 422 at every node close, so it is refused here. A body
+    // that names only the root gets its project by the root the project is registered with.
     let project_id = match required("project_id", body.project_id) {
         Ok(project_id) => project_id,
         Err(_) => project_of_root(&state, &project_root).await?,
@@ -412,12 +335,17 @@ async fn post_tree(
             ));
         }
     };
+    // Refused before any node is opened, so a bad engine leaves nothing behind.
+    let engine = engine_of(body.engine)?;
 
     let lock = job_lock(&id);
     let guard = lock.lock().await;
     if let Some(job) = store::load(&state.pool, &id).await.map_err(store_refusal)? {
+        // A replay never refuses: a job launched before `title` and `purpose` existed has NULL
+        // columns and is answered as it is.
         return Ok(Json(summary(&job, true)));
     }
+    let (launch_title, launch_purpose) = launch_fields(body.title.clone(), body.purpose.clone())?;
     let waiting_reason = crate::tree_job::after::at_launch(
         &state,
         &id,
@@ -444,6 +372,9 @@ async fn post_tree(
     let created = now();
     let mut manifest = Manifest::new(&id, &feature_branch, &goal, &project_root, &dirty);
     manifest.extra.insert("landing".to_owned(), json!(land));
+    if let Some(engine) = &engine {
+        manifest.extra.insert(ENGINE_KEY.to_owned(), json!(engine));
+    }
     if let Some((pred_id, reason)) = &waiting_reason {
         manifest.extra.insert(
             crate::tree_job::after::MARKER.to_owned(),
@@ -465,6 +396,30 @@ async fn post_tree(
     store::save(&state.pool, &job)
         .await
         .map_err(store_refusal)?;
+    sqlx::query("UPDATE tree_jobs SET title = ?, purpose = ? WHERE id = ?")
+        .bind(&launch_title)
+        .bind(&launch_purpose)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(db_refusal)?;
+    // The journal's first fact; a failed write is logged and never fails the launch.
+    if let Err(error) = crate::tree_journal::append(
+        &state.pool,
+        crate::tree_journal::Fact {
+            tree_job_id: &id,
+            branch: &feature_branch,
+            node_id: Some(&opened.id),
+            kind: crate::tree_journal::Kind::Launched,
+            author: "daemon",
+            text: &format!("Tree launched: {launch_title}"),
+            payload: None,
+        },
+    )
+    .await
+    {
+        tracing::warn!(%error, job = %id, "the launched journal fact was not written");
+    }
     // The Claude Code session that launched the tree, stamped by its hook into the MCP call; a value
     // that is not a plain session id is dropped, and the root is a root all the same.
     let launching_session =
@@ -525,11 +480,21 @@ async fn get_tree(
         .get(crate::tree_job::start_log::REFUSALS_KEY)
         .cloned()
         .unwrap_or_else(|| json!([]));
+    // NULL for a job launched before the fields existed.
+    let (title, purpose): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT title, purpose FROM tree_jobs WHERE id = ?")
+            .bind(&job.id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_refusal)?
+            .unwrap_or((None, None));
     Ok(Json(json!({
         "id": job.id,
         "root_node_id": job.root_node_id,
         "project_id": job.project_id,
         "feature_branch": job.feature_branch,
+        "title": title,
+        "purpose": purpose,
         "goal": job.goal,
         "state": job.state,
         "root_start_failure": crate::tree_job::root_pending::reason_of(&job),
@@ -559,8 +524,7 @@ fn never_bound(branch: &Branch) -> bool {
     branch.state == "open" && branch.node_id.is_none()
 }
 
-/// Ends a stuck job: the job becomes `finished` with `finish.status = "abandoned"` (no new column,
-/// the terminal state is the existing one), queued branches and pending starts are dropped with
+/// Ends a stuck job: the job becomes `finished` with `finish.status = "abandoned"`, queued branches and pending starts are dropped with
 /// the reason. Merged branches stay merged, no worktree or git branch is touched, and a branch at
 /// work refuses the call with 409 unless `force` is true (it is then left as it is).
 async fn post_abandon(
@@ -640,6 +604,15 @@ async fn post_abandon(
     store::update(&state.pool, &job)
         .await
         .map_err(store_refusal)?;
+    super::journal_facts::abandon(
+        &state.pool,
+        &id,
+        &job.manifest.feature_branch,
+        Some(&job.root_node_id),
+        &reason,
+        json!({ "reason": reason, "forced": force, "dropped_branches": dropped }),
+    )
+    .await;
     super::obsolete::close_tree_logged(&state.pool, &id, &super::obsolete::tree_end_reason(&job))
         .await;
     // An abandoned `fix/ticket-N` tree gives ticket N back to the launcher.
@@ -774,11 +747,18 @@ async fn post_branch(
         max_live,
         &sizes,
     );
+    let project_live = project_live_branches(&state.pool, &job.manifest.project_root).await;
+    let admission = apply_global_cap(
+        admission,
+        &layer,
+        project_live,
+        global_cap(&job.manifest.project_root),
+    );
+    let admission = global_leaf_gate(&state.pool, &job.manifest, &name, &layer, admission).await;
     if !admission.admit {
         let error = format!("branch not admitted: {}", admission.reasons.join("; "));
-        let waitable = admission.waitable;
         let mut refusal =
-            json!({"error": error, "reasons": admission.reasons, "waitable": waitable});
+            json!({"error": error, "reasons": admission.reasons, "waitable": admission.waitable});
         if admission.disk_only {
             // `branch_start` reads this to remember the start for the driver to retry.
             refusal["disk_only"] = json!(true);
@@ -803,32 +783,6 @@ async fn post_branch(
         "name": name, "state": queued, "layer": layer, "base": base,
         "cost_gb": admission.cost_gb, "replayed": false,
     })))
-}
-
-/// The admission a new branch of `layer` would get from `manifest` right now: the project's disk,
-/// its floor and cap, and the live branches' sizes. The driver asks it before it replays a start
-/// the disk refused. `Err` when the free disk cannot be read.
-pub(super) async fn current_admission(
-    manifest: &Manifest,
-    layer: &str,
-) -> Result<Admission, String> {
-    let (floor_gb, max_live) = tree_limits(&manifest.project_root);
-    let free_disk_gb = if layer == DOCS_LAYER {
-        0.0
-    } else {
-        super::open::free_disk_gb(FsPath::new(&manifest.project_root))
-            .map_err(|error| format!("could not read the free disk space: {error}"))?
-    };
-    let sizes = live_sizes_gb(manifest).await;
-    Ok(branch_admission(
-        &admission_book(),
-        manifest,
-        layer,
-        free_disk_gb,
-        floor_gb,
-        max_live,
-        &sizes,
-    ))
 }
 
 // ----- POST /trees/{id}/nodes/{n}/transition -----
@@ -1052,13 +1006,18 @@ mod tests {
     use tokio::task::JoinHandle;
     use tower::ServiceExt;
 
-    use super::{branch_admission, overlap_outside_base_chain, routes};
+    use super::{
+        LAUNCH_PURPOSE_MAX, LAUNCH_TITLE_MAX, apply_global_cap, branch_admission, global_cap,
+        global_cap_from_yaml, overlap_outside_base_chain, project_live_branches, routes,
+        slot_holding_branches,
+    };
     use crate::execution::admission::AdmissionBook;
     use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
     use crate::state::AppState;
     use crate::tree_job::budget::{Admission, check_admission};
     use crate::tree_job::model::{Branch, Manifest};
     use crate::tree_job::node_run::NodeRunError;
+    use crate::tree_job::root::ROOT_BRANCH;
     use crate::tree_job::store::{self, TreeJob, launch_recovering};
 
     const CREATED: &str = "2026-10-30T10:00:00+00:00";
@@ -1087,16 +1046,6 @@ mod tests {
     /// `budget::SEED_COST_GB`, spelled out so that these sums read on their own.
     const SEED_GB: f64 = 8.0;
 
-    /// `OPEN_STATES` in `tree_resources.py`: the states that hold a slot and grow on disk.
-    const LIVE_STATES: [&str; 7] = [
-        "open",
-        "building",
-        "gating",
-        "green",
-        "red",
-        "reviewing",
-        "fixing",
-    ];
     const NOT_LIVE_STATES: [&str; 4] = ["queued", "parked", "merged", "dropped"];
 
     // ----- fixtures -----
@@ -1293,6 +1242,8 @@ mod tests {
             "feature_branch": "feat/tree",
             "project_root": project_root(),
             "project_id": "project-0",
+            "title": "Ship the thing",
+            "purpose": "Gets the thing shipped so people can use it.",
         })
     }
 
@@ -1515,13 +1466,22 @@ mod tests {
     }
 
     #[test]
-    fn admission_counts_growth_for_every_live_state() {
-        for state in LIVE_STATES {
+    fn admission_counts_growth_for_every_state_that_can_still_grow() {
+        for state in ["open", "building", "gating", "red", "fixing"] {
             let manifest = manifest_of("tree-1", vec![branch("a", state, CORE, &[], None)], &[]);
 
             let admission = admit(&manifest, FLOOR_GB + SEED_GB, &[]);
 
             assert!(!admission.admit, "{state}: {admission:?}");
+        }
+    }
+
+    #[test]
+    fn admission_reserves_no_growth_for_a_branch_that_has_already_built() {
+        for state in ["green", "reviewing"] {
+            let manifest = manifest_of("tree-1", vec![branch("a", state, CORE, &[], None)], &[]);
+
+            assert_admitted(&admit(&manifest, FLOOR_GB + SEED_GB, &[]));
         }
     }
 
@@ -1592,10 +1552,279 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_waiting_out_a_gate_load_backoff_holds_no_slot() {
+        let until = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+        let mut branches = live_branches(CAP, "gating", CORE);
+        branches[0]
+            .extra
+            .insert(super::super::retry::GATE_LOAD_WAITS.to_owned(), json!(1));
+        branches[0].extra.insert(
+            super::super::retry::GATE_BACKOFF_UNTIL.to_owned(),
+            json!(until),
+        );
+        let manifest = manifest_of("tree-1", branches, &[]);
+
+        assert_admitted(&admit(&manifest, PLENTY_GB, &[]));
+    }
+
+    #[test]
     fn admission_admits_one_below_the_cap() {
         let manifest = manifest_of("tree-1", live_branches(CAP - 1, "building", CORE), &[]);
 
         assert_admitted(&admit(&manifest, PLENTY_GB, &[]));
+    }
+
+    #[test]
+    fn a_global_count_over_two_trees_blocks_a_third_trees_branch() {
+        let one = manifest_of("tree-1", live_branches(2, "building", CORE), &[]);
+        let two = manifest_of("tree-2", live_branches(2, "gating", CORE), &[]);
+        let live = slot_holding_branches(&one) + slot_holding_branches(&two);
+        let third = manifest_of("tree-3", Vec::new(), &[]);
+
+        // Alone, the third tree is far below its own per-tree cap.
+        assert_admitted(&admit(&third, PLENTY_GB, &[]));
+        let admission = apply_global_cap(admit(&third, PLENTY_GB, &[]), CORE, live, 4);
+
+        assert_eq!(live, 4);
+        assert_refused_naming(&admission, "max_live_branches_global");
+        // A wait, unlike the per-tree cap: a leaf of another tree that ends frees it.
+        assert!(admission.waitable);
+        assert!(admission.reasons[0].starts_with("max_live_branches_global:"));
+    }
+
+    #[test]
+    fn the_global_cap_leaves_a_per_tree_refusal_non_waitable() {
+        let full = manifest_of("tree-1", live_branches(CAP, "building", CORE), &[]);
+
+        let admission = apply_global_cap(admit(&full, PLENTY_GB, &[]), CORE, 9, 4);
+
+        assert!(!admission.admit);
+        assert!(!admission.waitable);
+    }
+
+    #[test]
+    fn the_global_cap_admits_below_it_and_never_touches_docs() {
+        let third = manifest_of("tree-3", Vec::new(), &[]);
+
+        assert_admitted(&apply_global_cap(admit(&third, PLENTY_GB, &[]), CORE, 3, 4));
+        let docs = branch_admission(&book(8), &third, DOCS, 0.0, FLOOR_GB, CAP, &BTreeMap::new());
+        assert!(apply_global_cap(docs, DOCS, 9, 4).admit);
+    }
+
+    #[test]
+    fn the_global_count_skips_the_root_and_queued_branches() {
+        let mut branches = live_branches(2, "building", CORE);
+        branches.push(branch(ROOT_BRANCH, "building", CORE, &[], None));
+        branches.push(branch("waiting", "queued", CORE, &[], None));
+        let manifest = manifest_of("tree-1", branches, &[]);
+
+        assert_eq!(slot_holding_branches(&manifest), 2);
+    }
+
+    #[test]
+    fn a_parent_with_only_queued_children_holds_no_slot() {
+        let mut child = branch("kid", "queued", CORE, &[], None);
+        child.parent = Some("orch".to_owned());
+        let manifest = manifest_of(
+            "tree-1",
+            vec![branch("orch", "building", CORE, &[], None), child],
+            &[],
+        );
+
+        assert_eq!(slot_holding_branches(&manifest), 0);
+    }
+
+    #[test]
+    fn a_parent_with_only_a_pending_start_holds_no_slot() {
+        let mut manifest = manifest_of(
+            "tree-1",
+            vec![branch("orch", "building", CORE, &[], None)],
+            &[],
+        );
+        manifest.extra.insert(
+            "pending_starts".to_owned(),
+            serde_json::json!({ "kid": { "parent": "orch" } }),
+        );
+
+        assert_eq!(slot_holding_branches(&manifest), 0);
+    }
+
+    #[test]
+    fn the_global_cap_does_not_make_a_per_tree_refusal_waitable() {
+        let full = manifest_of("tree-1", live_branches(CAP, "building", CORE), &[]);
+        let admission = apply_global_cap(admit(&full, PLENTY_GB, &[]), CORE, 4, 4);
+
+        assert!(!admission.admit);
+        assert!(!admission.waitable);
+    }
+
+    #[test]
+    fn parked_red_and_waiting_leaves_hold_no_slot() {
+        let mut branches = live_branches(1, "building", CORE);
+        for (name, state) in [
+            ("p", "parked"),
+            ("r", "red"),
+            ("g", "green"),
+            ("v", "reviewing"),
+        ] {
+            branches.push(branch(name, state, CORE, &[], None));
+        }
+        let manifest = manifest_of("tree-1", branches, &[]);
+
+        assert_eq!(slot_holding_branches(&manifest), 1);
+    }
+
+    #[tokio::test]
+    async fn the_project_root_compares_after_normalising() {
+        let state = test_state().await;
+        seed_job(
+            &state.pool,
+            JOB,
+            "open",
+            live_branches(2, "building", CORE),
+            &[],
+        )
+        .await;
+        // Native separators, a trailing slash and (on Windows) another case of the same root.
+        let mut spelled = project_root().replace('/', "\\").to_ascii_uppercase();
+        spelled.push('\\');
+        if !cfg!(windows) {
+            spelled = project_root() + "/";
+        }
+
+        let live = project_live_branches(&state.pool, &spelled).await;
+
+        assert_eq!(live, 2);
+    }
+
+    /// A run row with `status`, attached to node `node` as its current run.
+    async fn give_node_a_run(pool: &SqlitePool, node: &str, status: &str) {
+        let run = sqlx::query("INSERT INTO runs (prompt, status, created_at) VALUES ('p', ?, ?)")
+            .bind(status)
+            .bind(CREATED)
+            .execute(pool)
+            .await
+            .unwrap()
+            .last_insert_rowid();
+        sqlx::query("UPDATE work_nodes SET run_id = ? WHERE id = ?")
+            .bind(run.to_string())
+            .bind(node)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// A verify ticket with one unit still queued; answers the ticket id.
+    async fn in_flight_ticket(pool: &SqlitePool) -> i64 {
+        use crate::verify::{runs, store as verify_store};
+        let run = runs::enqueue(
+            pool,
+            &runs::Request {
+                project_id: None,
+                worktree: "wt".to_owned(),
+                scope: "scope".to_owned(),
+                origin: "test".to_owned(),
+                origin_id: None,
+                requested_by: "test".to_owned(),
+                group_name: Some("core".to_owned()),
+                kind: Some("test".to_owned()),
+                argv: vec!["true".to_owned()],
+                fingerprint: None,
+                priority: 1,
+                weight: 1,
+                timeout_ms: 1000,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        let ticket = verify_store::insert_request(
+            pool,
+            &verify_store::NewRequest {
+                project_id: "p",
+                worktree: "wt",
+                kind: "test",
+                scope: "scope",
+                base: None,
+                priority: 1,
+                caller: "test",
+                note: None,
+                unclaimed: &[],
+            },
+        )
+        .await
+        .unwrap();
+        verify_store::set_plan(
+            pool,
+            ticket,
+            &[verify_store::PlannedUnit {
+                group: Some("core".to_owned()),
+                argv: vec!["true".to_owned()],
+                why: "test".to_owned(),
+                fingerprint: None,
+                cacheable: false,
+                run_id: Some(run.id),
+                cached_from: None,
+                skipped: None,
+            }],
+        )
+        .await
+        .unwrap();
+        ticket
+    }
+
+    #[tokio::test]
+    async fn a_fixing_branch_with_no_live_run_and_no_ticket_holds_no_global_slot() {
+        let state = test_state().await;
+        let fixing = with_node(branch(BRANCH, "fixing", CORE, &[CODE_PATH], None), NODE);
+        seed_job(&state.pool, JOB, "open", vec![fixing], &[]).await;
+        // Its run ended: the node still names it, but the run is no longer live.
+        give_node_a_run(&state.pool, NODE, "completed").await;
+
+        let live = project_live_branches(&state.pool, &project_root()).await;
+
+        assert_eq!(live, 0);
+    }
+
+    #[tokio::test]
+    async fn a_building_branch_with_a_live_run_holds_a_global_slot() {
+        let state = test_state().await;
+        let building = with_node(branch(BRANCH, "building", CORE, &[CODE_PATH], None), NODE);
+        seed_job(&state.pool, JOB, "open", vec![building], &[]).await;
+        give_node_a_run(&state.pool, NODE, "running").await;
+
+        let live = project_live_branches(&state.pool, &project_root()).await;
+
+        assert_eq!(live, 1);
+    }
+
+    #[tokio::test]
+    async fn a_gating_branch_with_a_ticket_in_flight_holds_a_global_slot() {
+        let state = test_state().await;
+        let ticket = in_flight_ticket(&state.pool).await;
+        let mut gating = with_node(branch(BRANCH, "gating", CORE, &[CODE_PATH], None), NODE);
+        gating.extra.insert(
+            "gate_ticket".to_owned(),
+            json!({ "ticket": ticket, "head": "h" }),
+        );
+        seed_job(&state.pool, JOB, "open", vec![gating], &[]).await;
+        // Its run ended, the gate is what still consumes capacity.
+        give_node_a_run(&state.pool, NODE, "completed").await;
+
+        let live = project_live_branches(&state.pool, &project_root()).await;
+
+        assert_eq!(live, 1);
+    }
+
+    #[test]
+    fn the_global_cap_knob_defaults_to_four_and_parses() {
+        assert_eq!(global_cap_from_yaml(""), 4);
+        assert_eq!(global_cap_from_yaml("tree:\n  max_live_branches: 9\n"), 4);
+        assert_eq!(
+            global_cap_from_yaml("tree:\n  max_live_branches_global: 7\n"),
+            7
+        );
+        assert_eq!(global_cap("Z:/no/such/project"), 4);
     }
 
     #[test]
@@ -1906,6 +2135,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_invalid_engine_in_the_tree_body_is_a_400() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        body["engine"] = json!("no-such-engine");
+
+        let response = post(&app(&state), "/trees", body).await;
+
+        assert_error_naming(&response, StatusCode::BAD_REQUEST, "engine");
+        let nodes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_nodes")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(nodes, 0, "a refused body opens no node");
+    }
+
+    #[tokio::test]
+    async fn the_engine_survives_a_relaunch() {
+        let state = test_state().await;
+        let app = app(&state);
+        let mut body = tree_body(JOB);
+        body["engine"] = json!({"leaf": "codex"});
+        assert_first_call(&post(&app, "/trees", body.clone()).await);
+
+        let stored = loaded(&state.pool, JOB)
+            .await
+            .manifest
+            .extra
+            .get("engine")
+            .cloned();
+        let map: crate::engines::choice::RoleMap =
+            serde_json::from_value(stored.expect("the engine is stored")).unwrap();
+        assert!(!map.empty());
+        assert_eq!(
+            map.leaf,
+            Some(crate::engines::choice::EngineSpec::Short("codex".into()))
+        );
+        // A replay answers with the stored job and leaves the stored map as it was.
+        assert_replayed(&post(&app, "/trees", body).await);
+        let again = loaded(&state.pool, JOB)
+            .await
+            .manifest
+            .extra
+            .get("engine")
+            .cloned();
+        assert_eq!(
+            serde_json::from_value::<crate::engines::choice::RoleMap>(again.unwrap())
+                .unwrap()
+                .leaf,
+            map.leaf
+        );
+
+        // An empty map stores nothing.
+        let mut empty = tree_body("tree-empty");
+        empty["engine"] = json!({});
+        assert_first_call(&post(&app, "/trees", empty).await);
+        assert!(
+            !loaded(&state.pool, "tree-empty")
+                .await
+                .manifest
+                .extra
+                .contains_key("engine")
+        );
+    }
+
+    #[tokio::test]
     async fn post_trees_reads_null_optional_fields_as_absent() {
         let state = test_state().await;
         let mut body = tree_body(JOB);
@@ -1951,6 +2245,131 @@ mod tests {
         );
     }
 
+    async fn stored_launch_fields(pool: &SqlitePool, id: &str) -> (Option<String>, Option<String>) {
+        sqlx::query_as("SELECT title, purpose FROM tree_jobs WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn post_trees_without_a_title_is_refused_with_422_naming_the_field() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        body.as_object_mut().unwrap().remove("title");
+
+        let (status, answer) = post(&app(&state), "/trees", body).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.contains("title") && !error.contains("purpose"),
+            "{error}"
+        );
+        assert_eq!(job_rows(&state.pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn post_trees_without_a_purpose_is_refused_with_422_naming_the_field() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        body["purpose"] = json!("   ");
+
+        let (status, answer) = post(&app(&state), "/trees", body).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.contains("purpose") && !error.contains("title"),
+            "{error}"
+        );
+        assert_eq!(job_rows(&state.pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn post_trees_refuses_a_title_or_purpose_over_its_limit() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        body["title"] = json!("t".repeat(LAUNCH_TITLE_MAX + 1));
+        body["purpose"] = json!("p".repeat(LAUNCH_PURPOSE_MAX + 1));
+
+        let (status, answer) = post(&app(&state), "/trees", body).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.contains("title") && error.contains("purpose"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_trees_stores_trimmed_title_and_purpose_and_a_launched_fact() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        body["title"] = json!("  Ship it  ");
+
+        let response = post(&app(&state), "/trees", body).await;
+
+        assert_first_call(&response);
+        let (title, purpose) = stored_launch_fields(&state.pool, JOB).await;
+        assert_eq!(title.as_deref(), Some("Ship it"));
+        assert_eq!(
+            purpose.as_deref(),
+            Some("Gets the thing shipped so people can use it.")
+        );
+        let facts = crate::tree_journal::list_tree(&state.pool, JOB)
+            .await
+            .unwrap();
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|fact| fact.kind == crate::tree_journal::Kind::Launched)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn post_trees_replay_of_a_job_launched_without_the_fields_is_not_refused() {
+        let state = test_state().await;
+        let app = app(&state);
+        assert_first_call(&post(&app, "/trees", tree_body(JOB)).await);
+        // As a job launched before the columns were filled.
+        sqlx::query("UPDATE tree_jobs SET title = NULL, purpose = NULL WHERE id = ?")
+            .bind(JOB)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let mut old = tree_body(JOB);
+        old.as_object_mut().unwrap().remove("title");
+        old.as_object_mut().unwrap().remove("purpose");
+
+        let replay = post(&app, "/trees", old).await;
+
+        assert_replayed(&replay);
+        assert_eq!(stored_launch_fields(&state.pool, JOB).await, (None, None));
+        // The status route tolerates the NULL columns.
+        let status = get(&app, &format!("/trees/{JOB}")).await;
+        assert_eq!(status.0, StatusCode::OK);
+        assert!(status.1["title"].is_null() && status.1["purpose"].is_null());
+    }
+
+    #[tokio::test]
+    async fn post_trees_replay_keeps_the_stored_fields_whatever_the_body_says() {
+        let state = test_state().await;
+        let app = app(&state);
+        assert_first_call(&post(&app, "/trees", tree_body(JOB)).await);
+        let mut again = tree_body(JOB);
+        again["title"] = json!("Another title");
+
+        assert_replayed(&post(&app, "/trees", again).await);
+
+        let (title, _) = stored_launch_fields(&state.pool, JOB).await;
+        assert_eq!(title.as_deref(), Some("Ship the thing"));
+    }
+
     #[tokio::test]
     async fn post_trees_refuses_a_missing_or_null_required_field_with_400() {
         let state = test_state().await;
@@ -1985,8 +2404,8 @@ mod tests {
     // ----- POST /trees: the root run and the landing mode -----
 
     /// A temp git repository with one commit on `master` and a zero disk floor. The root branch is
-    /// still charged its 8 GB seed cost; what admits it whatever the disk holds is the test build's
-    /// fixed free disk (`open::free_disk_gb`). The layout `open.rs`'s `Checkout` has.
+    /// still charged its seed cost; what admits it whatever the disk holds is the test build's
+    /// fixed free disk (`open::free_disk_gb`).
     struct Repo {
         _container: tempfile::TempDir,
         path: std::path::PathBuf,
@@ -2268,6 +2687,16 @@ mod tests {
 
         // The floor is lowered: the next retry starts the root exactly once.
         set_floor(&repo, 0);
+        // An admission refusal backs the retry off; age the marker past that window.
+        let mut pending = loaded(&state.pool, JOB).await;
+        if let Some(marker) = pending
+            .manifest
+            .extra
+            .get_mut(crate::tree_job::root_pending::MARKER)
+        {
+            marker["at"] = json!("2000-01-01T00:00:00+00:00");
+        }
+        store::update(&state.pool, &pending).await.expect("update");
         crate::tree_job::driver::advance_job(&state, JOB).await;
 
         assert_eq!(run_rows(&state.pool).await, 1);
@@ -2704,6 +3133,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_internal_relaunch_of_a_waiting_job_reuses_its_stored_fields() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        assert_first_call(&post(&app, "/trees", after_body(JOB, "pred")).await);
+        let before = stored_launch_fields(&state.pool, JOB).await;
+        assert_eq!(before.0.as_deref(), Some("Ship the thing"));
+        end_job(&state.pool, "pred", &landed_extra()).await;
+
+        // The driver releases the job with no title or purpose from anybody.
+        for _ in 0..2 {
+            crate::tree_job::driver::advance_job(&state, JOB).await;
+        }
+
+        assert_eq!(stored_launch_fields(&state.pool, JOB).await, before);
+    }
+
+    #[tokio::test]
     async fn abandon_of_a_waiting_job_finishes_it_and_asks_about_its_successor() {
         let state = test_state().await;
         let app = app(&state);
@@ -2795,7 +3242,7 @@ mod tests {
             landing(loaded(&state.pool, OTHER_JOB).await),
             Some(json!("integration"))
         );
-        // Decision D1: no tree moves master unless its body says so.
+        // No tree moves master unless its body says so.
         assert_eq!(
             landing(loaded(&state.pool, "job-3").await),
             Some(json!("hold"))
@@ -3122,8 +3569,7 @@ mod tests {
 
     /// A code branch is admitted through the handler's own sources: the project's limits, the live
     /// sizes and the free disk. The disk is the test build's fixed figure (`open::free_disk_gb`), not
-    /// the volume's: the default `FLOOR_GB` plus the cost is more room than a machine running trees
-    /// keeps, and this test failed on exactly that in daemon gates.
+    /// the volume's, which may be too full for the default `FLOOR_GB` plus the cost.
     #[tokio::test]
     async fn post_branch_admits_a_code_branch_through_the_handler_sources() {
         let state = test_state().await;
@@ -3622,7 +4068,7 @@ mod tests {
         assert!(loaded(&state.pool, JOB).await.manifest.branches.is_empty());
     }
 
-    /// The retired `.ai/` layout is no longer a path a docs branch may write.
+    /// The retired `.ai/` layout is not a path a docs branch may write.
     #[tokio::test]
     async fn post_branch_of_the_docs_layer_with_a_retired_ai_path_is_422() {
         let state = test_state().await;
@@ -3773,7 +4219,7 @@ mod tests {
         assert_eq!(table_rows(&state.pool, "decisions").await, decisions_before);
     }
 
-    /// A refusal that is not the disk's alone stays exactly as it is today: nothing is stored.
+    /// A refusal that is not the disk's alone stores nothing.
     #[tokio::test]
     async fn branch_start_refused_for_the_cap_records_nothing() {
         let state = test_state().await;
@@ -3929,7 +4375,7 @@ mod tests {
         assert_eq!(transition_rows(&state.pool).await, 2);
     }
 
-    /// Spec R4: the key is per node and transition, so one key may serve two transitions.
+    /// The key is per node and transition, so one key may serve two transitions.
     #[tokio::test]
     async fn transition_with_the_same_key_and_another_transition_is_no_replay() {
         let state = test_state().await;
@@ -3989,7 +4435,7 @@ mod tests {
     }
 
     /// A dropped branch leaves no open decision: the park record names only the last one, so an
-    /// earlier park of the same node used to stay open in `open_decisions`.
+    /// earlier park of the same node must not stay open in `open_decisions`.
     #[tokio::test]
     async fn transition_to_dropped_closes_every_open_park_decision_of_the_node() {
         let state = test_state().await;
@@ -4114,8 +4560,8 @@ mod tests {
         json!({ "transition": "launch", "key": key, "prompt": "do it", "mode": "shadow" })
     }
 
-    /// `create.rs:388`: worktree mode with no project and no cwd is `CreateRunError::Invalid`,
-    /// raised before any run row exists.
+    /// Worktree mode with no project and no cwd is `CreateRunError::Invalid`, raised before any run
+    /// row exists.
     fn failing_launch_body(key: &str) -> Value {
         json!({ "transition": "launch", "key": key, "prompt": "do it", "mode": "worktree" })
     }
@@ -4165,7 +4611,7 @@ mod tests {
         assert_eq!(run_rows(&state.pool).await, 1);
     }
 
-    /// Decision 4: plain `apply` or `launch` would leave an empty reservation and poison the key.
+    /// A plain `apply` or `launch` would leave an empty reservation and poison the key.
     #[tokio::test]
     async fn launch_whose_create_fails_refuses_and_the_same_key_then_starts_the_run() {
         let state = test_state().await;
@@ -4253,7 +4699,7 @@ mod tests {
     }
 
     /// The route and the recovering launch must read one key space, or a route replay could start a
-    /// second run. This is also what types the sibling leaf's signature.
+    /// second run.
     #[tokio::test]
     async fn launch_route_and_launch_recovering_share_the_key() {
         let state = test_state().await;

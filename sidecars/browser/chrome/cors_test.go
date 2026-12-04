@@ -8,16 +8,10 @@ import (
 	"testing"
 )
 
-// TestTheCorsRuleIsTheBrowsersOwn.
-//
-// Not an approximation of it. The ferry makes the request that a page's own `fetch` would have made,
-// so the question of who may READ the answer has to be answered the way the browser answers it —
-// otherwise the fence is either narrower than a browser, which leaves working pages blank, or wider,
-// which hands a page data no browser would give it.
-//
-// The row that matters most is the last one. A wildcard together with credentials is the one pair
-// CORS does not have, and it does not have it because "any page may read this with the visitor's
-// session" is the shape of every credentialed-CORS hole there has been.
+// TestTheCorsRuleIsTheBrowsersOwn. The ferry makes the request a page's own `fetch` would have made,
+// so who may READ the answer must be decided exactly as a browser does: narrower blanks working
+// pages, wider hands a page data no browser would. The last row matters most: a wildcard together
+// with credentials is the one pair CORS does not allow.
 func TestTheCorsRuleIsTheBrowsersOwn(t *testing.T) {
 	const page = "https://app.example.com"
 
@@ -59,15 +53,10 @@ func TestTheCorsRuleIsTheBrowsersOwn(t *testing.T) {
 	}
 }
 
-// TestACookieGoesBackIntoTheProfileAsItWasSent.
-//
-// The ferry makes its request outside the browser, so what the server sets has to be put back by
-// hand — and SameSite was being dropped. Chromium treats an unspecified one as Lax, so a cookie
-// issued as SameSite=None came back narrower than it left, and the profile quietly stopped agreeing
-// with the server about its own session.
-//
-// Nothing fails at the time. The symptom arrives much later and somewhere else, as a cross-site
-// request that no longer carries a login nobody logged out of.
+// TestACookieGoesBackIntoTheProfileAsItWasSent. The ferry's request is made outside the browser, so
+// the cookies the server sets are put back by hand and SameSite must survive: Chromium treats an
+// unspecified one as Lax, so a dropped SameSite=None silently narrows the cookie. Nothing fails at
+// the time; the symptom is a later cross-site request that lost its login.
 func TestACookieGoesBackIntoTheProfileAsItWasSent(t *testing.T) {
 	for _, one := range []struct {
 		name string
@@ -110,11 +99,9 @@ func TestACookieGoesBackIntoTheProfileAsItWasSent(t *testing.T) {
 	}
 }
 
-// TestAStreamIsRecognisedByWhatTheServerCalledIt.
-//
-// The parse is the point. `text/event-stream; charset=utf-8` is the same declaration as the bare
-// type, and a substring check would be one header parameter away from missing it — which is a
-// refusal that arrives thirty seconds later as a timeout instead of at once as a rule.
+// TestAStreamIsRecognisedByWhatTheServerCalledIt. The media type is parsed, not substring-matched:
+// `text/event-stream; charset=utf-8` is the same declaration as the bare type, and a miss turns an
+// immediate refusal into a timeout thirty seconds later.
 func TestAStreamIsRecognisedByWhatTheServerCalledIt(t *testing.T) {
 	for _, one := range []struct {
 		header string

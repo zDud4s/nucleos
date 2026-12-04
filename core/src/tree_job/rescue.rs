@@ -6,7 +6,7 @@
 //! of the failure in its prompt (key `rescue-<dead run>`): this is the ladder's "diagnose and
 //! decide" rung. The allowance is counted in `tree_launches`, the way fixes are: one rescue per
 //! node since the owner's last answer (`decision-<id>` launch), so an answer is a fresh allowance
-//! and a rescue that fails too falls through to the park as before.
+//! and a rescue that fails too falls through to the park.
 
 use std::path::Path;
 
@@ -60,6 +60,13 @@ pub(super) async fn handoff_text(pool: &SqlitePool, node_id: &str) -> Option<Str
     tokio::fs::read_to_string(path).await.ok()
 }
 
+/// Whether a run-creation error is the exec gate's "try later" refusal (cap or pause). The gate
+/// reports it as plain text, so this is the one place that reads the prefix: such a refusal means
+/// no run ever started and is retried on a later sweep, never parked on the owner.
+pub(super) fn is_exec_refusal(error: &str) -> bool {
+    error.contains("try later: ") || error.contains("runs are paused or capped")
+}
+
 /// Rescues spent by the node since the owner's last answer, not counting the one under `key`
 /// (a replay of the same rescue is not a prior one).
 async fn spent(pool: &SqlitePool, node_id: &str, key: &str) -> Result<i64, String> {
@@ -79,7 +86,7 @@ async fn spent(pool: &SqlitePool, node_id: &str, key: &str) -> Result<i64, Strin
 
 /// Starts the node's one rescue run after `dead_run` with `suffix` on its prompt. `Ok(true)` when
 /// it was started; `Ok(false)` when the allowance is spent or the tree's budget refuses a paid run,
-/// and the caller parks as it always did.
+/// and the caller parks.
 pub(super) async fn attempt(
     state: &AppState,
     node_id: &str,
@@ -115,6 +122,14 @@ mod tests {
         assert_eq!(tail("abc", 10), "abc");
         // 'é' is two bytes: a cut inside it moves forward.
         assert_eq!(tail("aéb", 2), "b");
+    }
+
+    #[test]
+    fn the_exec_cap_refusal_is_told_from_other_errors() {
+        assert!(is_exec_refusal(
+            "try later: 5 claude execs in the last day reached the cap of 5"
+        ));
+        assert!(!is_exec_refusal("run r1 is gone and no launch was stored"));
     }
 
     #[test]

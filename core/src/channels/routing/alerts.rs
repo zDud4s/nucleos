@@ -1,6 +1,6 @@
-//! Kill switch and budget announcements to the primary channel (Anexo B B.6.2-B.6.3, Anexo D
-//! D.12). A port of `KillChanged` and `BudgetChanged` from the Telegram notifier, with the last
-//! observed state kept in `channel_routing_state` instead of in the process. These alerts never
+//! Kill switch and budget announcements to the primary channel. A port of `KillChanged` and
+//! `BudgetChanged` from the Telegram notifier, with the last observed state kept in
+//! `channel_routing_state`. These alerts never
 //! consult the notification policy: the switch and the budget stay unsilenceable.
 
 use chrono::{DateTime, Utc};
@@ -194,6 +194,7 @@ mod tests {
                 doctrine: None,
                 projects: Default::default(),
                 stream_edits: None,
+                ..Default::default()
             },
         );
         state.channels = Arc::new(ChannelsRuntime::with_configs(configs));
@@ -280,6 +281,47 @@ mod tests {
         .fetch_one(&state.pool)
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn route_alerts_go_home_even_with_topics_configured() {
+        let state = ready().await;
+        {
+            let mut configs = state.channels.configs.write().unwrap();
+            configs.get_mut("telegram").unwrap().topics = ["falhas", "outros"]
+                .into_iter()
+                .map(|key| (key.to_owned(), "-100:9".to_owned()))
+                .collect();
+        }
+        crate::channels::registry::record_hello(
+            &state,
+            "telegram",
+            &crate::channels::contract::Hello {
+                kind: "telegram".into(),
+                version: crate::channels::contract::CONTRACT_VERSION.into(),
+                capabilities: crate::channels::contract::Capabilities {
+                    threads: true,
+                    ..Default::default()
+                },
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+        autopilot::set_kill_switch(&state.pool, true).await.unwrap();
+        set_paused(&state, true).await;
+        routing::route_once(&state, now(), kill_only())
+            .await
+            .unwrap();
+        routing::route_once(&state, now(), budget_only())
+            .await
+            .unwrap();
+        let conversations: Vec<String> =
+            sqlx::query_scalar("SELECT conversation FROM channel_outbox ORDER BY id")
+                .fetch_all(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(conversations, vec![HOME, HOME]);
     }
 
     #[tokio::test]

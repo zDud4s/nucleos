@@ -44,6 +44,14 @@ func (f *fakeAdapter) Execute(_ context.Context, a contract.Action) ([]string, e
 	return []string{"p1"}, nil
 }
 
+func (f *fakeAdapter) CreateTopic(_ context.Context, conversation, name string) (string, error) {
+	f.executed = append(f.executed, contract.CreateTopic{Conversation: conversation, Name: name})
+	if f.err != nil {
+		return "", f.err
+	}
+	return "42", nil
+}
+
 func realScenarios(t *testing.T) []fixtures.Scenario {
 	t.Helper()
 	sc, err := fixtures.Scenarios()
@@ -145,7 +153,9 @@ func TestAdapterTestNoButtonsIsReadAsEnglish(t *testing.T) {
 }
 
 func TestAdapterTestExecuteValidRunsEveryValidActionThroughGuardAndExecute(t *testing.T) {
-	ad := &fakeAdapter{caps: telegramCaps(t)}
+	caps := telegramCaps(t)
+	caps.Topics = true
+	ad := &fakeAdapter{caps: caps}
 	n, skipped, problems := executeValid(context.Background(), ad)
 	if len(problems) != 0 {
 		t.Fatalf("problems = %v", problems)
@@ -157,8 +167,8 @@ func TestAdapterTestExecuteValidRunsEveryValidActionThroughGuardAndExecute(t *te
 	for _, a := range ad.executed {
 		seen[a.Type()] = true
 	}
-	if !seen[contract.ActionSend] || !seen[contract.ActionEdit] {
-		t.Fatalf("types seen = %v, want send and edit", seen)
+	if !seen[contract.ActionSend] || !seen[contract.ActionEdit] || !seen[contract.ActionCreateTopic] {
+		t.Fatalf("types seen = %v, want send, edit and create_topic", seen)
 	}
 	ExecuteValid(t, ad)
 }

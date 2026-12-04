@@ -1,17 +1,16 @@
-//! `/compact` on the assistant's side (spec §7): starting the compaction turn, settling it when it
-//! ends, and carrying a done handoff into the turns that follow it.
+//! `/compact` on the assistant's side: starting the compaction turn, settling it when it ends, and
+//! carrying a done handoff into the turns that follow it.
 //!
-//! The rows themselves are `chats::compactions`. This module adds what a settled compaction does:
-//! a `done` one forgets the session, consumes any older pending root rotation and posts a notice;
-//! a `failed` one only posts a notice. After a `done` compaction both turn paths read the history
-//! floored at its run and lead with the handoff, until the next compaction or `/clear`.
+//! The rows are `chats::compactions`. A `done` compaction forgets the session, consumes any older
+//! pending root rotation and posts a notice; a `failed` one only posts a notice. After `done`, both
+//! turn paths read history floored at its run and lead with the handoff, until the next
+//! compaction or `/clear`.
 //!
-//! **`settle` runs from two places** — the end of both turn paths and right after `start` files
-//! the `pending` row — because a fast engine can end the turn before the row exists. The store
-//! guards the transition, so exactly one caller sees `Done`/`Failed`; a caller that finds the row
-//! already `done` forgets the session again, since the turn's own session upsert may land after
-//! the route's forget. A turn aborted before its own settle (a cancel, `/stop`, a daemon restart)
-//! leaves its row `pending`; `settle_stale` settles those, from `start` and from `/stop`.
+//! **`settle` runs from two places** (the end of both turn paths and right after `start` files the
+//! `pending` row) because a fast engine can end the turn before the row exists. The store guards
+//! the transition, so exactly one caller sees `Done`/`Failed`; a caller that finds the row already
+//! `done` forgets the session again, since the turn's session upsert may land after the route's
+//! forget. A turn aborted before its settle leaves its row `pending`; `settle_stale` settles those.
 
 use sqlx::SqlitePool;
 

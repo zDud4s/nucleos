@@ -57,7 +57,7 @@ export interface BrowserTaskStarted {
 }
 
 /**
- * The query keys of this file, kept local rather than in `keys.ts` (contract E3(a)).
+ * The query keys of this file, kept local rather than in `keys.ts`.
  * Everything sits under one root so a link change can refresh both reads at once.
  */
 export const browserAgentKeys = {
@@ -169,7 +169,7 @@ export function useLastBrowserChat(scope: string): UseQueryResult<BrowserAgentCh
   return useQuery({
     queryKey: browserAgentKeys.last(scope),
     queryFn: async () => {
-      // The scope key never reaches the wire as such: no project is `no_project=1` (contract E-D1).
+      // The scope key never reaches the wire as such: no project is `no_project=1`.
       const project = scopeProject(scope);
       const params = new URLSearchParams({ limit: "20" });
       if (project === null) params.set("no_project", "1");

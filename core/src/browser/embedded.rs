@@ -71,41 +71,13 @@ pub enum Kind {
 pub struct PendingRequest {
     pub request_id: String,
     pub kind: Kind,
-    /// The scope's registry key (`browser::embedded_key`). On the wire it is the project id, or an
-    /// explicit `null` for the no-project scope: the shell never sees the internal key.
-    #[serde(with = "wire_project")]
-    pub project: String,
+    /// The scope: the project id, or `None` (an explicit `null` on the wire, contract 3.1) for no
+    /// project.
+    pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-}
-
-/// `PendingRequest.project` on the wire: the no-project key travels as `null`, any other key as the
-/// project id it is (contract 3.1, `GET /browser/embedded/requests`).
-mod wire_project {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    use crate::browser::NO_PROJECT_KEY;
-
-    pub fn serialize<T, S>(key: &T, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        T: AsRef<str>,
-        S: Serializer,
-    {
-        match key.as_ref() {
-            NO_PROJECT_KEY => serializer.serialize_none(),
-            project => serializer.serialize_some(project),
-        }
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<String, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Ok(Option::<String>::deserialize(deserializer)?
-            .unwrap_or_else(|| NO_PROJECT_KEY.to_string()))
-    }
 }
 
 /// What the ack hands the waiting `open`: the nonce, and where to report the attach result.
@@ -132,12 +104,13 @@ struct Registration {
 
 #[derive(Default)]
 pub(super) struct Inner {
-    registrations: HashMap<String, Registration>,
+    /// Keyed by scope: `None` is no project.
+    registrations: HashMap<Option<String>, Registration>,
     /// The owner-tab bindings and leases (`owner_tabs`).
     pub(super) tabs: super::owner_tabs::TabsState,
     requests: Vec<Request>,
-    /// Embedded session id -> owning project.
-    sessions: HashMap<String, String>,
+    /// Embedded session id -> owning scope.
+    sessions: HashMap<String, Option<String>>,
     /// Sidecar session ids a person is driving (the agent is refused from them).
     human: HashSet<String>,
     watching: bool,
@@ -146,11 +119,11 @@ pub(super) struct Inner {
 impl Inner {
     /// Forgets the embedded sessions (and owner flags) of a project whose shell environment is gone:
     /// their tabs died with it, and a stale entry would answer for a session nobody can reach.
-    fn forget_sessions_of(&mut self, project: &str) {
+    fn forget_sessions_of(&mut self, project: Option<&str>) {
         let gone: Vec<String> = self
             .sessions
             .iter()
-            .filter(|(_, owner)| owner.as_str() == project)
+            .filter(|(_, owner)| owner.as_deref() == project)
             .map(|(id, _)| id.clone())
             .collect();
         for id in gone {
@@ -171,7 +144,7 @@ struct Shared {
 /// A registration that lapsed, with the embedded sessions it held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lapsed {
-    pub project: String,
+    pub project: Option<String>,
     pub sessions: Vec<String>,
 }
 
@@ -245,7 +218,9 @@ impl Registry {
 
     /// How long an ack waits for the attach: strictly more than the attach bound itself.
     fn ack_result_wait(&self) -> Duration {
-        self.shared.open_wait + self.shared.open_wait / 2
+        // Half an `open_wait` plus a fixed second: the margin must outlast a coarse timer tick or a
+        // loaded runner at any `open_wait`, so the attach-side timeout always fires first.
+        self.shared.open_wait + self.shared.open_wait / 2 + Duration::from_secs(1)
     }
 
     pub(super) fn now(&self) -> Instant {
@@ -258,18 +233,18 @@ impl Registry {
 
     /// The owner CDP addresses of every live registration, the project's own first. The sidecar's
     /// 404 on an attach tells which of them actually holds a given tab.
-    pub(super) fn owner_cdp_candidates(&self, project: &str) -> Vec<String> {
+    pub(super) fn owner_cdp_candidates(&self, project: Option<&str>) -> Vec<String> {
         let inner = self.lock();
         let mut out: Vec<String> = Vec::new();
         if let Some(cdp) = inner
             .registrations
-            .get(project)
+            .get(&project.map(str::to_string))
             .and_then(|reg| reg.owner_cdp.clone())
         {
             out.push(cdp);
         }
         for (key, reg) in &inner.registrations {
-            if key != project
+            if key.as_deref() != project
                 && let Some(cdp) = &reg.owner_cdp
                 && !out.contains(cdp)
             {
@@ -279,21 +254,29 @@ impl Registry {
         out
     }
 
-    /// A live registration exists for the project (polled within the last 30 s).
-    pub fn has_live(&self, project: &str) -> bool {
+    /// A live registration exists for the scope (polled within the last 30 s).
+    pub fn has_live<'a>(&self, project: impl Into<Option<&'a str>>) -> bool {
         let now = self.now();
-        self.lock().registrations.get(project).is_some_and(|reg| {
+        let key = project.into().map(str::to_string);
+        self.lock().registrations.get(&key).is_some_and(|reg| {
             now.saturating_duration_since(reg.last_poll) < self.shared.registration_ttl
         })
     }
 
-    /// Records (or refreshes) a project's registration. Counts as a heartbeat for it.
-    pub fn register(&self, project: &str, cdp_http: &str) {
+    /// Records (or refreshes) a scope's registration. Counts as a heartbeat for it.
+    pub fn register<'a>(&self, project: impl Into<Option<&'a str>>, cdp_http: &str) {
         self.register_with_owner(project, cdp_http, None);
     }
 
     /// [`Registry::register`], also carrying the owner environment's CDP address.
-    pub fn register_with_owner(&self, project: &str, cdp_http: &str, owner_cdp: Option<&str>) {
+    pub fn register_with_owner<'a>(
+        &self,
+        project: impl Into<Option<&'a str>>,
+        cdp_http: &str,
+        owner_cdp: Option<&str>,
+    ) {
+        let project = project.into();
+        let key = project.map(str::to_string);
         // A port the shell once drove a browser on is never a dev server the owner can allow.
         if let Some(port) = url_port(cdp_http) {
             super::local_origins::note_cdp_port(port);
@@ -303,13 +286,13 @@ impl Registry {
         // A different CDP address means the shell rebuilt its environment: the old tabs are gone.
         if inner
             .registrations
-            .get(project)
+            .get(&key)
             .is_some_and(|reg| reg.cdp_http != cdp_http)
         {
             inner.forget_sessions_of(project);
         }
         inner.registrations.insert(
-            project.to_string(),
+            key,
             Registration {
                 cdp_http: cdp_http.to_string(),
                 owner_cdp: owner_cdp.map(str::to_string),
@@ -342,7 +325,7 @@ impl Registry {
 
     /// Drops registrations whose shell stopped polling, with the requests queued for them, and
     /// returns their projects so the caller can tell the sidecar to forget them.
-    pub fn expire(&self) -> Vec<String> {
+    pub fn expire(&self) -> Vec<Option<String>> {
         self.expire_lapsed()
             .into_iter()
             .map(|lapsed| lapsed.project)
@@ -355,7 +338,7 @@ impl Registry {
         let now = self.now();
         let ttl = self.shared.registration_ttl;
         let mut inner = self.lock();
-        let dead: Vec<String> = inner
+        let dead: Vec<Option<String>> = inner
             .registrations
             .iter()
             .filter(|(_, reg)| now.saturating_duration_since(reg.last_poll) >= ttl)
@@ -367,10 +350,10 @@ impl Registry {
             let sessions: Vec<String> = inner
                 .sessions
                 .iter()
-                .filter(|(_, owner)| owner.as_str() == project)
+                .filter(|(_, owner)| **owner == project)
                 .map(|(id, _)| id.clone())
                 .collect();
-            inner.forget_sessions_of(&project);
+            inner.forget_sessions_of(project.as_deref());
             // Dropping an open's waiter wakes it with an error, which sends it to the headless path.
             inner
                 .requests
@@ -384,10 +367,10 @@ impl Registry {
                 .registrations
                 .values()
                 .any(|reg| reg.owner_cdp.is_some());
-            let keys: Vec<&str> = lapsed.iter().map(|l| l.project.as_str()).collect();
+            let keys: Vec<Option<&str>> = lapsed.iter().map(|l| l.project.as_deref()).collect();
             inner
                 .tabs
-                .drop_where(|binding| !any_owner || keys.contains(&binding.project.as_str()));
+                .drop_where(|binding| !any_owner || keys.contains(&binding.project.as_deref()));
         }
         lapsed
     }
@@ -407,7 +390,7 @@ impl Registry {
             loop {
                 tokio::time::sleep(registry.shared.sweep_every).await;
                 for lapsed in registry.expire_lapsed() {
-                    let project = &lapsed.project;
+                    let project = crate::browser::sidecar_project(lapsed.project.as_deref());
                     tracing::info!(%project, "embedded browser registration lapsed, forgetting it");
                     if let Err(error) = client.embedded_forget(project).await {
                         tracing::warn!(%project, %error, "the sidecar did not forget an embedded project");
@@ -434,19 +417,21 @@ impl Registry {
     pub async fn open(
         &self,
         client: &BrowserClient,
-        project: &str,
+        project: Option<&str>,
         url: &str,
         placement: &Placement,
     ) -> Option<Session> {
+        // The sidecar keys by a non-empty name, so no project travels under its placeholder.
+        let name = crate::browser::sidecar_project(project);
         // The shell prepared the environment with the site list of that moment, often an empty
         // one. Re-preparing with today's list swaps it into the running proxy (same address), so
         // the attach below is not refused as a placement mismatch. A refusal here (a live session
         // under another list) takes the headless path.
-        if let Err(error) = client.embedded_prepare(project, placement).await {
-            tracing::info!(project, %error, "embedded open: re-prepare refused, using headless");
+        if let Err(error) = client.embedded_prepare(name, placement).await {
+            tracing::info!(project = name, %error, "embedded open: re-prepare refused, using headless");
             return None;
         }
-        let project_name = project.to_string();
+        let project_name = name.to_string();
         let ended = self
             .open_ended(project, url, |cdp_http, nonce, url| async move {
                 client
@@ -467,7 +452,12 @@ impl Registry {
     }
 
     /// [`Registry::open`] with the sidecar call injected.
-    pub async fn open_with<F, Fut>(&self, project: &str, url: &str, attach: F) -> Option<Session>
+    pub async fn open_with<'a, F, Fut>(
+        &self,
+        project: impl Into<Option<&'a str>>,
+        url: &str,
+        attach: F,
+    ) -> Option<Session>
     where
         F: FnOnce(String, String, String) -> Fut,
         Fut: Future<Output = Result<Session, String>>,
@@ -479,11 +469,18 @@ impl Registry {
     }
 
     /// [`Registry::open_with`] that also says when the attach produced a session nobody received.
-    pub(super) async fn open_ended<F, Fut>(&self, project: &str, url: &str, attach: F) -> OpenEnd
+    pub(super) async fn open_ended<'a, F, Fut>(
+        &self,
+        project: impl Into<Option<&'a str>>,
+        url: &str,
+        attach: F,
+    ) -> OpenEnd
     where
         F: FnOnce(String, String, String) -> Fut,
         Fut: Future<Output = Result<Session, String>>,
     {
+        let project = project.into();
+        let key = project.map(str::to_string);
         if !self.has_live(project) {
             return OpenEnd::Nothing;
         }
@@ -492,7 +489,7 @@ impl Registry {
         let cdp_http = {
             let now = self.now();
             let mut inner = self.lock();
-            let Some(registration) = inner.registrations.get(project) else {
+            let Some(registration) = inner.registrations.get(&key) else {
                 return OpenEnd::Nothing;
             };
             let cdp_http = registration.cdp_http.clone();
@@ -500,7 +497,7 @@ impl Registry {
                 wire: PendingRequest {
                     request_id: request_id.clone(),
                     kind: Kind::Open,
-                    project: project.to_string(),
+                    project: key.clone(),
                     url: Some(url.to_string()),
                     session_id: None,
                 },
@@ -528,9 +525,7 @@ impl Registry {
         .unwrap_or_else(|_| Err("the sidecar did not attach in time".to_string()));
         match attached {
             Ok(session) => {
-                self.lock()
-                    .sessions
-                    .insert(session.id.clone(), project.to_string());
+                self.lock().sessions.insert(session.id.clone(), key);
                 if acked.done.send(Ok(session.id.clone())).is_err() {
                     // The ack stopped listening: the shell never learns this id, so no tab can be
                     // closed by it. Forget the session here and let the caller free the sidecar.
@@ -671,10 +666,10 @@ impl Registry {
 
     /// Test seam: records an embedded session without going through an open.
     #[cfg(test)]
-    pub(super) fn adopt_for_test(&self, session_id: &str, project: &str) {
+    pub(super) fn adopt_for_test<'a>(&self, session_id: &str, project: impl Into<Option<&'a str>>) {
         self.lock()
             .sessions
-            .insert(session_id.to_string(), project.to_string());
+            .insert(session_id.to_string(), project.into().map(str::to_string));
     }
 
     pub fn is_human(&self, session_id: &str) -> bool {
@@ -718,18 +713,18 @@ pub struct RegisterBody {
     pub owner_cdp_http: Option<String>,
 }
 
-/// The registry key of a body's `project`: the no-project key for a missing one, the id itself
-/// otherwise. An explicit empty string is not the no-project scope, it is a client error, and so is
-/// the internal no-project key named explicitly: the no-project scope is reached only by omitting it.
+/// The scope a body's `project` names: `None` for a missing one, the id itself otherwise. An
+/// explicit empty string is not the no-project scope, it is a client error, and so is the name the
+/// sidecar gives no project: the no-project scope is reached only by omitting `project`.
 #[allow(clippy::result_large_err)] // the error is the ready-made axum response, as in access::resolve_channel
-fn scope_key(project: Option<&str>) -> Result<&str, Response> {
+fn scope_of(project: Option<&str>) -> Result<Option<&str>, Response> {
     match project {
-        None => Ok(crate::browser::embedded_key(crate::browser::NO_PROJECT)),
+        None => Ok(None),
         Some(project) if project.trim().is_empty() => Err(bad_request("project is empty")),
-        Some(crate::browser::NO_PROJECT_KEY) => {
-            Err(bad_request("project is the reserved no-project key"))
+        Some(project) if project == crate::browser::sidecar_project(None) => {
+            Err(bad_request("project is a reserved name"))
         }
-        Some(project) => Ok(project),
+        Some(project) => Ok(Some(project)),
     }
 }
 
@@ -807,21 +802,26 @@ pub async fn post_prepare(
     if !state.browser.enabled {
         return pillar_off();
     }
-    let key = match scope_key(body.project.as_deref()) {
-        Ok(key) => key,
+    let scope = match scope_of(body.project.as_deref()) {
+        Ok(scope) => scope,
         Err(refused) => return refused,
     };
     // The same placement `browser_open` attaches with, so the sidecar's proxy and the attach agree:
-    // the project's site grants, or the no-project scope's one stable throwaway (plan D5).
-    let placement = if body.project.is_none() {
-        crate::browser::no_project_placement()
-    } else {
-        match crate::browser::project_placement(&state.pool, key).await {
+    // the project's site grants, or the no-project scope's one stable throwaway.
+    let placement = match scope {
+        None => crate::browser::no_project_placement(),
+        Some(project) => match crate::browser::project_placement(&state.pool, project).await {
             Ok(placement) => placement,
             Err(error) => return sidecar_error(error),
-        }
+        },
     };
-    match state.browser.client.embedded_prepare(key, &placement).await {
+    let name = crate::browser::sidecar_project(scope);
+    match state
+        .browser
+        .client
+        .embedded_prepare(name, &placement)
+        .await
+    {
         Ok(prepared) => Json(prepared).into_response(),
         Err(error) => sidecar_error(error),
     }
@@ -835,8 +835,8 @@ pub async fn post_register(
     if !state.browser.enabled {
         return pillar_off();
     }
-    let key = match scope_key(body.project.as_deref()) {
-        Ok(key) => key,
+    let scope = match scope_of(body.project.as_deref()) {
+        Ok(scope) => scope,
         Err(refused) => return refused,
     };
     if !is_loopback_http(&body.cdp_http) {
@@ -847,10 +847,11 @@ pub async fn post_register(
     {
         return bad_request("owner_cdp_http must be a loopback http address");
     }
-    state
-        .browser
-        .embedded
-        .register_with_owner(key, &body.cdp_http, body.owner_cdp_http.as_deref());
+    state.browser.embedded.register_with_owner(
+        scope,
+        &body.cdp_http,
+        body.owner_cdp_http.as_deref(),
+    );
     state
         .browser
         .embedded
@@ -952,7 +953,7 @@ mod tests {
         assert!(registry.expire().is_empty());
         advance(&clock, 2);
         assert!(!registry.has_live("p"));
-        assert_eq!(registry.expire(), vec!["p".to_string()]);
+        assert_eq!(registry.expire(), vec![Some("p".to_string())]);
         assert!(registry.expire().is_empty(), "forgotten once");
     }
 
@@ -969,7 +970,7 @@ mod tests {
         assert_eq!(
             registry.expire_lapsed(),
             vec![Lapsed {
-                project: "p".to_string(),
+                project: Some("p".to_string()),
                 sessions: vec!["s1".to_string()],
             }]
         );
@@ -995,7 +996,7 @@ mod tests {
         let (registry, clock) = registry(OPEN_WAIT);
         assert!(!registry.queue_close("nope"));
         registry.register("p", "http://127.0.0.1:1");
-        registry.lock().sessions.insert("s1".into(), "p".into());
+        registry.adopt_for_test("s1", "p");
         assert!(registry.is_embedded("s1"));
         assert!(registry.queue_close("s1"));
         assert!(
@@ -1005,14 +1006,14 @@ mod tests {
         let listed = registry.poll();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].kind, Kind::Close);
-        assert_eq!(listed[0].project, "p");
+        assert_eq!(listed[0].project.as_deref(), Some("p"));
         assert_eq!(listed[0].session_id.as_deref(), Some("s1"));
         assert!(registry.poll().is_empty(), "listed once");
         registry.session_closed("s1");
         assert!(!registry.is_embedded("s1"));
         assert!(!registry.queue_close("s1"));
         // An unclaimed close is dropped after its ttl.
-        registry.lock().sessions.insert("s2".into(), "p".into());
+        registry.adopt_for_test("s2", "p");
         registry.queue_close("s2");
         advance(&clock, 31);
         assert!(registry.poll().is_empty());
@@ -1023,7 +1024,7 @@ mod tests {
         let (registry, _clock) = registry(OPEN_WAIT);
         assert!(!registry.queue_focus("nope"));
         registry.register("p", "http://127.0.0.1:1");
-        registry.lock().sessions.insert("s1".into(), "p".into());
+        registry.adopt_for_test("s1", "p");
         assert!(registry.queue_focus("s1"));
         assert!(
             registry.queue_focus("s1"),
@@ -1032,29 +1033,24 @@ mod tests {
         let listed = registry.poll();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].kind, Kind::Focus);
-        assert_eq!(listed[0].project, "p");
+        assert_eq!(listed[0].project.as_deref(), Some("p"));
         assert_eq!(listed[0].session_id.as_deref(), Some("s1"));
         assert_eq!(listed[0].url, None);
         assert!(registry.poll().is_empty(), "listed once");
         assert!(registry.lock().requests.is_empty(), "gone once listed");
     }
 
-    /// The no-project scope is keyed by `embedded_key(NO_PROJECT)` inside the daemon, but the shell
-    /// is told `null`: the listing never leaks the internal key.
+    /// The no-project scope is `None` inside the daemon and `null` to the shell.
     #[tokio::test]
     async fn a_request_queued_for_the_no_project_scope_is_listed_with_a_null_project() {
-        use crate::browser::{NO_PROJECT, embedded_key};
-
         let (registry, _clock) = registry(Duration::from_secs(5));
-        registry.register(embedded_key(NO_PROJECT), "http://127.0.0.1:7");
+        registry.register(None, "http://127.0.0.1:7");
         let opener = registry.clone();
         let open = tokio::spawn(async move {
             opener
-                .open_with(
-                    embedded_key(NO_PROJECT),
-                    "https://x.test/a",
-                    |_, _, _| async { Ok(session("sess-1")) },
-                )
+                .open_with(None, "https://x.test/a", |_, _, _| async {
+                    Ok(session("sess-1"))
+                })
                 .await
         });
         let request = loop {
@@ -1073,17 +1069,45 @@ mod tests {
         open.await.unwrap();
     }
 
-    /// The internal no-project key named explicitly is refused like an empty project: the
+    /// The sidecar's no-project name sent explicitly is refused like an empty project: the
     /// no-project scope is reached only by omitting `project`.
     #[test]
     fn an_explicit_no_project_key_is_refused_like_an_empty_project() {
-        let refused = scope_key(Some(crate::browser::NO_PROJECT_KEY)).unwrap_err();
+        let reserved = crate::browser::sidecar_project(None);
+        let refused = scope_of(Some(reserved)).unwrap_err();
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
-            scope_key(Some("")).unwrap_err().status(),
+            scope_of(Some("")).unwrap_err().status(),
             StatusCode::BAD_REQUEST
         );
-        assert_eq!(scope_key(Some("acme")).ok(), Some("acme"));
+        assert_eq!(scope_of(Some("acme")).ok(), Some(Some("acme")));
+        assert_eq!(scope_of(None).ok(), Some(None));
+    }
+
+    /// The registry is per scope, and a project registration does not serve
+    /// the no-project scope, nor the other way round.
+    #[test]
+    fn the_registry_keeps_the_no_project_scope_apart_from_every_project() {
+        let (registry, clock) = registry(OPEN_WAIT);
+        registry.register("p", "http://127.0.0.1:1");
+        assert!(registry.has_live("p"));
+        assert!(!registry.has_live(None));
+        registry.register(None, "http://127.0.0.1:2");
+        assert!(registry.has_live(None));
+        assert!(!registry.has_live("q"));
+        registry.adopt_for_test("sn", None);
+        registry.adopt_for_test("sp", "p");
+        advance(&clock, 20);
+        registry.register("p", "http://127.0.0.1:1");
+        advance(&clock, 11);
+        assert_eq!(
+            registry.expire_lapsed(),
+            vec![Lapsed {
+                project: None,
+                sessions: vec!["sn".to_string()],
+            }]
+        );
+        assert!(registry.is_embedded("sp") && registry.has_live("p"));
     }
 
     #[test]
@@ -1091,7 +1115,10 @@ mod tests {
         let (registry, _clock) = registry(OPEN_WAIT);
         assert!(!registry.set_human("nope", true));
         assert!(!registry.is_human("nope"));
-        registry.lock().sessions.insert("s1".into(), "p".into());
+        registry
+            .lock()
+            .sessions
+            .insert("s1".into(), Some("p".into()));
         assert!(!registry.is_human("s1"));
         assert!(registry.set_human("s1", true));
         assert!(registry.is_human("s1"));
@@ -1215,10 +1242,10 @@ mod tests {
     fn expiring_a_registration_withdraws_its_requests() {
         let (registry, clock) = registry(OPEN_WAIT);
         registry.register("p", "http://127.0.0.1:1");
-        registry.lock().sessions.insert("s".into(), "p".into());
+        registry.adopt_for_test("s", "p");
         registry.queue_close("s");
         advance(&clock, 31);
-        assert_eq!(registry.expire(), vec!["p".to_string()]);
+        assert_eq!(registry.expire(), vec![Some("p".to_string())]);
         assert!(registry.lock().requests.is_empty());
     }
 
@@ -1295,7 +1322,7 @@ mod tests {
         assert!(registry.set_human("sp", true));
         advance(&clock, 31);
         registry.register("q", "http://127.0.0.1:2");
-        assert_eq!(registry.expire(), vec!["p".to_string()]);
+        assert_eq!(registry.expire(), vec![Some("p".to_string())]);
         assert!(!registry.is_embedded("sp") && !registry.is_human("sp"));
         assert!(
             registry.is_embedded("sq"),
@@ -1331,7 +1358,10 @@ mod tests {
     /// ack still hears the attach's own error rather than giving up on it.
     #[tokio::test]
     async fn a_slow_attach_fails_the_ack_with_the_attach_error() {
-        let (registry, _clock) = registry(Duration::from_millis(60));
+        // The ack waits only half an `open_wait` longer than the attach bound. At 60 ms that 30 ms
+        // margin is below a coarse timer tick (Windows) or a loaded runner: both timers fire in one
+        // wake and the ack, polled first, gives up before the open task reports the attach error.
+        let (registry, _clock) = registry(Duration::from_millis(600));
         registry.register("p", "http://127.0.0.1:7");
         let opener = registry.clone();
         let open = tokio::spawn(async move {

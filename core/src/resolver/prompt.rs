@@ -1,0 +1,318 @@
+//! What the resolving agent is told, and which tools it is given.
+//!
+//! Two things a resolver run would otherwise spend its budget on are settled here instead of by the agent:
+//! finding out WHICH files conflict and where the two sides forked (it explored the whole branch
+//! diff), and running `cargo fmt` / the tests itself (the daemon formats and gates the result
+//! anyway). The prompt carries the first up front and forbids the second; the tool list keeps the
+//! agent to the six tools a resolution needs.
+
+use std::path::Path;
+
+/// The only tools a resolution run may use. Everything else in `BUILTIN_TOOLS` (Task, Workflow,
+/// WebSearch, Cron*, Artifact, DesignSync, RemoteTrigger, ...) is denied for it.
+pub(crate) const RESOLVER_TOOLS: &[&str] = &["Bash", "Read", "Edit", "Write", "Grep", "Glob"];
+
+/// The `--disallowedTools` list of a resolution run: every built-in except `RESOLVER_TOOLS`.
+///
+/// The Claude CLI restricts by denylist (`--allowedTools` only grants permission), so "only these
+/// six" is spelled as "deny the rest of the built-ins".
+pub(crate) fn denied_tools() -> Vec<String> {
+    crate::execution::runner::BUILTIN_TOOLS
+        .iter()
+        .filter(|name| !RESOLVER_TOOLS.contains(name))
+        .map(|name| (*name).to_owned())
+        .collect()
+}
+
+/// What git says about the conflict before the agent starts. Every part may be missing: a prompt
+/// without a list of files is still a usable prompt, so a failed lookup never blocks the launch.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Facts {
+    /// The files the merge conflicts in, as `git diff --name-only --diff-filter=U` lists them.
+    pub conflicted: Vec<String>,
+    pub merge_base: Option<String>,
+    pub source_tip: Option<String>,
+    pub target_tip: Option<String>,
+}
+
+/// Asks the project's repository for the facts. The merge is simulated with `git merge-tree`,
+/// which writes no index and no worktree, so the conflict the daemon stages later is untouched.
+pub(super) async fn gather(project_root: &str, source: &str, target: &str) -> Facts {
+    let root = Path::new(project_root);
+    let merge_base = git(root, &["merge-base", target, source]).await;
+    let source_tip = git(root, &["rev-parse", "--verify", source]).await;
+    let target_tip = git(root, &["rev-parse", "--verify", target]).await;
+    // Exit status 1 is "conflicts", and `git` below answers its stdout either way.
+    let merged = git(
+        root,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            target,
+            source,
+        ],
+    )
+    .await;
+    let conflicted = merged
+        .as_deref()
+        .map(conflicted_from_merge_tree)
+        .unwrap_or_default();
+    Facts {
+        conflicted,
+        merge_base: first_line(merge_base),
+        source_tip: first_line(source_tip),
+        target_tip: first_line(target_tip),
+    }
+}
+
+fn first_line(out: Option<String>) -> Option<String> {
+    out.and_then(|text| text.lines().next().map(|line| line.trim().to_owned()))
+        .filter(|line| !line.is_empty())
+}
+
+/// PURE: the conflicted paths in `git merge-tree --write-tree --name-only` output — the tree id on
+/// the first line, then one path per line, de-duplicated (a path appears once per stage).
+fn conflicted_from_merge_tree(output: &str) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for line in output.lines().skip(1) {
+        let line = line.trim();
+        if line.is_empty() {
+            break;
+        }
+        if !files.iter().any(|have| have == line) {
+            files.push(line.to_owned());
+        }
+    }
+    files
+}
+
+/// Runs `git` in `root`; its stdout when it ran, whatever the exit status (`merge-tree` exits 1 on
+/// a conflict), and `None` when git could not be started or wrote nothing.
+async fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let mut command = tokio::process::Command::new("git");
+    command.args(args).current_dir(root).kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// PURE: what the resolving agent is told.
+///
+/// **It describes a worktree that is already conflicted**, because it is — the daemon stages the
+/// merge before the agent exists. So the instructions are "resolve and commit", never "merge", and
+/// that is not a wording preference: a `git merge` from inside a session goes to the queue, and the
+/// queue is what refused this merge for conflicting. An agent told to merge would circle.
+///
+/// The prohibitions are the ones that produce a green result nobody read. `-X ours` and its family
+/// resolve every conflict instantly and correctly-looking, and half the work is gone; the reason
+/// they are named individually is that "resolve it properly" does not stop an agent that is out of
+/// ideas from reaching for one.
+pub(super) fn resolution_prompt(
+    source: &str,
+    target: &str,
+    facts: &Facts,
+    output_tail: Option<&str>,
+) -> String {
+    let unknown = "(unknown — `git merge-base HEAD^1 HEAD^2` once committed, or `git log`)";
+    let sha = |value: &Option<String>| value.clone().unwrap_or_else(|| "(unknown)".to_owned());
+    let files = if facts.conflicted.is_empty() {
+        "  (not known up front — run `git diff --name-only --diff-filter=U` once)\n".to_owned()
+    } else {
+        facts
+            .conflicted
+            .iter()
+            .map(|file| format!("  - {file}\n"))
+            .collect::<String>()
+    };
+    let base = facts
+        .merge_base
+        .clone()
+        .unwrap_or_else(|| unknown.to_owned());
+    let mut prompt = format!(
+        "You are resolving a merge conflict that the version-control queue met and could not carry.\n\
+         \n\
+         The conflict is ALREADY STAGED in this worktree. The tree was created on {target} and \
+         {source} was merged into it half-way, so the conflicting files have git's markers in them \
+         right now and MERGE_HEAD is set. `git status` lists them.\n\
+         \n\
+         The conflicted files (`git diff --name-only --diff-filter=U`):\n\
+         {files}\
+         \n\
+         Where the two sides forked:\n\
+         \n\
+         - merge-base: {base}\n\
+         - {target} tip: {target_tip}\n\
+         - {source} tip: {source_tip}\n\
+         \n\
+         Work ONLY on the conflicted files above. Do not explore the whole branch diff and do not \
+         read files that are not in conflict: everything outside that list already merged cleanly. \
+         If you need one side's version of a file, `git show <tip>:<path>` gives it.\n\
+         \n\
+         What to do:\n\
+         \n\
+         1. Resolve every conflicted file. Read both sides and keep what each of them was doing — a \
+         resolution's whole job is that neither side's work is lost.\n\
+         2. `git add` what you resolved and `git commit`. Committing on top of what is staged \
+         produces the merge commit by itself; you do not have to do anything special to get it.\n\
+         3. Stop. You do not land anything: once this run has finished, the daemon hands your merge \
+         commit to the queue itself, and the queue decides when it is published.\n\
+         \n\
+         Formatting and the gate run automatically after you. Do NOT run `cargo fmt`, `cargo test`, \
+         `cargo check`, `cargo build`, `cargo clippy` or any other formatter, build or test \
+         yourself: it duplicates what runs next and spends your budget on nothing.\n\
+         \n\
+         Rules that are not negotiable:\n\
+         \n\
+         - Never `-X ours`, `-X theirs`, `git checkout --ours`, `git checkout --theirs`, or anything \
+         else that picks a side without you having read it. A green result that chose a side on its \
+         own is the failure this run exists to prevent, not a way out of it.\n\
+         - Do not rebase, squash, amend the merge away, or reset. The commit must keep BOTH parents. \
+         A tip with one parent is refused before anything is published, without its content being \
+         read at all — because a flattened resolution is exactly what looks perfect.\n\
+         - Do not merge, push, pull, or delete branches. Those go to the queue, and the queue is what \
+         asked you for this.\n\
+         - Never assign PATH, RUSTUP_HOME or CARGO_HOME, and do not go looking for tools. `cargo` and \
+         `git` are already on PATH; an assignment to one of those variables is held for a person to \
+         approve, and a resolution that stops there is one nobody gets the benefit of.\n\
+         - Resolve conflict markers with the Edit tool (or Write), never with a shell heredoc, \
+         `sed -i` or a script: a file edit is not a shell command and needs nobody's approval.\n\
+         - Run ONE simple shell command at a time. No `&&` chains, no `;` between commands, no pipes, no `$(...)` — the classifier \
+         holds compound shell, and nobody is awake to approve it: it is refused, and a resolution \
+         that stops there is one nobody gets the benefit of. This costs you a few extra calls and \
+         saves the whole run.\n\
+         - Before you commit, run `python scripts/check_invariants.py` as the final check, and fix \
+         what it reports.\n\
+         \n\
+         If the two sides genuinely cannot be reconciled — contradictory intent, not merely awkward \
+         — stop and say so instead of committing a guess. Leaving it for a person is a correct \
+         ending for this run.\n",
+        target_tip = sha(&facts.target_tip),
+        source_tip = sha(&facts.source_tip),
+    );
+    if let Some(tail) = output_tail.map(str::trim).filter(|tail| !tail.is_empty()) {
+        prompt.push_str(&format!(
+            "\nGit's own account of the conflict, from when the queue met it:\n\n{tail}\n"
+        ));
+    }
+    prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts() -> Facts {
+        Facts {
+            conflicted: vec!["core/src/a.rs".into(), "docs/b.md".into()],
+            merge_base: Some("aaaa1111".into()),
+            source_tip: Some("bbbb2222".into()),
+            target_tip: Some("cccc3333".into()),
+        }
+    }
+
+    #[test]
+    fn the_prompt_lists_the_conflicted_files_and_the_three_shas_up_front() {
+        let prompt = resolution_prompt("feat/x", "master", &facts(), None);
+        for needle in [
+            "core/src/a.rs",
+            "docs/b.md",
+            "aaaa1111",
+            "bbbb2222",
+            "cccc3333",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle}: {prompt}");
+        }
+        let files = prompt.find("core/src/a.rs").unwrap();
+        let rules = prompt.find("Rules that are not negotiable").unwrap();
+        assert!(files < rules, "the facts come before the rules");
+    }
+
+    #[test]
+    fn the_prompt_confines_the_agent_to_the_conflicted_files() {
+        let prompt = resolution_prompt("feat/x", "master", &facts(), None);
+        assert!(
+            prompt.contains("Work ONLY on the conflicted files"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Do not explore the whole branch diff"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn the_prompt_says_formatting_and_the_gate_run_afterwards() {
+        let prompt = resolution_prompt("feat/x", "master", &facts(), None);
+        assert!(
+            prompt.contains("Formatting and the gate run automatically after you"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Do NOT run `cargo fmt`, `cargo test`"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn missing_facts_degrade_to_a_command_the_agent_can_run() {
+        let prompt = resolution_prompt("feat/x", "master", &Facts::default(), None);
+        assert!(
+            prompt.contains("git diff --name-only --diff-filter=U"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("(unknown)"), "{prompt}");
+    }
+
+    #[test]
+    fn the_tail_still_closes_the_prompt() {
+        let prompt =
+            resolution_prompt("feat/x", "master", &facts(), Some("  CONFLICT (content)  "));
+        assert!(prompt.ends_with("CONFLICT (content)\n"), "{prompt}");
+        let bare = resolution_prompt("feat/x", "master", &facts(), Some("   "));
+        assert!(!bare.contains("Git's own account"), "{bare}");
+    }
+
+    #[test]
+    fn merge_tree_output_yields_each_conflicted_path_once() {
+        let out = "deadbeef\ncore/src/a.rs\ncore/src/a.rs\ndocs/b.md\n\nAuto-merging x\n";
+        assert_eq!(
+            conflicted_from_merge_tree(out),
+            vec!["core/src/a.rs", "docs/b.md"]
+        );
+        assert!(conflicted_from_merge_tree("deadbeef\n").is_empty());
+    }
+
+    #[test]
+    fn the_resolver_keeps_six_tools_and_is_denied_the_rest() {
+        let denied = denied_tools();
+        for tool in RESOLVER_TOOLS {
+            assert!(
+                !denied.iter().any(|name| name == tool),
+                "{tool} must stay allowed"
+            );
+        }
+        for tool in [
+            "Agent",
+            "WebSearch",
+            "Artifact",
+            "DesignSync",
+            "RemoteTrigger",
+            "CronCreate",
+        ] {
+            assert!(
+                denied.iter().any(|name| name == tool),
+                "{tool} must be denied: {denied:?}"
+            );
+        }
+        assert_eq!(
+            denied.len() + RESOLVER_TOOLS.len(),
+            crate::execution::runner::BUILTIN_TOOLS.len(),
+            "every allowed tool is a built-in"
+        );
+    }
+}

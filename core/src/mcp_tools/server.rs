@@ -20,40 +20,48 @@ pub struct NucleosTools {
     pub(super) tool_router: ToolRouter<Self>,
     /// Which box this instance serves, including the scope id needed to answer its tools.
     ///
-    /// The id lives HERE, on the server, and is never a tool argument. The stdio process is launched
-    /// already serving one scope; if the model could say which job it meant, one scope could name
-    /// another's by asking, and the only defence left would be the model not trying — which is a
-    /// hope rather than a fence.
+    /// The id lives HERE and is never a tool argument: if the model could say which job it meant,
+    /// one scope could name another's by asking, and the only defence left would be a hope.
     ///
     /// It is also the box: `JobNode(id)` serves its own named surface, while `All` serves everything
-    /// except the tools that require a job. One field rather than two, because a box and the scope it
-    /// serves are the same fact — a narrowed server with no scope behind it would advertise tools
-    /// that cannot answer.
+    /// except the tools that require a job. One field because a box and its scope are the same fact
+    /// (a narrowed server with no scope would advertise tools that cannot answer).
     pub(super) served: McpBox,
     /// The value that closes this turn's untrusted-content boundary (`<<<untrusted:NONCE>>>`).
     ///
-    /// Owned by the server, so it lives exactly as long as the turn this server was built for: the
-    /// MCP subprocess is one per `claude` process, a `LocalToolBox` holds one per local turn. Every
-    /// place that wraps content (`filter_outgoing`, `LocalToolBox::call`) and the one place that
-    /// tells the model the value (`get_info`'s legend) reads THIS field, so they cannot disagree.
+    /// Owned by the server, so it lives as long as the turn it was built for (one MCP subprocess per
+    /// `claude` process, one `LocalToolBox` per local turn). Every place that wraps content
+    /// (`filter_outgoing`, `LocalToolBox::call`) and the one that tells the model the value
+    /// (`get_info`'s legend) reads THIS field, so they cannot disagree.
     nonce: String,
+    /// A further narrowing of the box, from `--only a,b,c`: when set, only these names are announced
+    /// and dispatched (and only if the box serves them too). It is not a box of its own, so the
+    /// tree boxes keep their exact surface; a plain worktree run uses it to drop the work-node and
+    /// launch tools it was never meant to see.
+    pub(super) only: Option<Vec<String>>,
 }
 
 impl NucleosTools {
     /// The server for one box, carrying the scope id needed to answer that box's tools.
     ///
     /// **`All` must keep meaning "everything except the named job-node tools".** `run_stdio` serves
-    /// the cloud assistant and council today and neither passes a box; a default that quietly
-    /// filtered further would take tools away with nothing failing loudly, and the symptom — half
-    /// the app going silent — reads as the model behaving oddly. `with_no_box_the_server_serves_everything`
-    /// is that guard.
+    /// the cloud assistant and council with no box; a default that quietly filtered further would
+    /// take tools away with nothing failing loudly. `with_no_box_the_server_serves_everything` is
+    /// that guard.
     pub fn for_box(client: crate::daemon_client::DaemonClient, served: McpBox) -> Self {
         Self {
             client,
             tool_router: Self::tool_router(),
             served,
             nonce: fresh_nonce(),
+            only: None,
         }
+    }
+
+    /// Narrows this server to the named tools (`--only`). `None` leaves the box as it was.
+    pub fn with_only(mut self, only: Option<Vec<String>>) -> Self {
+        self.only = only;
+        self
     }
 
     /// This turn's boundary value. See the field.
@@ -68,34 +76,34 @@ impl NucleosTools {
         self
     }
 
-    /// The whole router: the three `#[tool_router]` impls, `tools.rs`, `ops_tools.rs` and
-    /// `task_tools.rs`, added together. Split only to keep each file under the size ceiling;
+    /// The whole router: the four `#[tool_router]` impls, `tools.rs`, `ops_tools.rs`,
+    /// `task_tools.rs` and `context_tools.rs`, added together. Split only to keep each file under the size ceiling;
     /// every caller asks for this one.
     pub(super) fn tool_router() -> ToolRouter<Self> {
-        Self::work_tools() + Self::ops_tools() + Self::task_tools()
+        Self::work_tools() + Self::ops_tools() + Self::task_tools() + Self::context_tools()
     }
 
     /// Whether this instance will announce and dispatch one name.
     pub(super) fn serves(&self, tool: &str) -> bool {
         served_in_box(&self.served, tool)
+            && self
+                .only
+                .as_ref()
+                .is_none_or(|only| only.iter().any(|name| name == tool))
     }
 
     /// What this server ANNOUNCES, in characters of JSON.
     ///
-    /// The tool schemas are the largest thing this daemon puts into a run's prompt without writing
-    /// a word of it by hand: `#[tool(...)]` on each method, `schemars` on each parameter struct, and
-    /// the whole block re-sent with the tool list on every request the CLI makes. Nothing in the
-    /// CLI's stream reports its size — `extract_usage` reads four totals, and the `init` event's
-    /// `tools` field is a list of NAMES — so if it is to be priced at all it is priced here, off the
-    /// same router that answers `list_tools`.
+    /// The tool schemas are re-sent with the tool list on every request the CLI makes, and nothing
+    /// in the CLI's stream reports their size (`extract_usage` reads four totals; the `init`
+    /// event's `tools` field is only NAMES), so they are priced here off the same router that
+    /// answers `list_tools`.
     ///
-    /// Pure — no pool, no I/O, no process. `Self::tool_router()` is the static router the
-    /// `#[tool_router]` macro builds, the same one `list_tools` answers from.
+    /// Pure: no pool, no I/O, no process.
     ///
-    /// `serde_json::to_string(&tool).len()` rather than a hand-rolled sum of name, description and
-    /// schema: the wire form is what is paid for, and its punctuation and key names are a real part
-    /// of it. A tool that somehow fails to serialise counts as nothing instead of panicking — this
-    /// is an estimate feeding a display, and no reading here is worth taking a daemon down for.
+    /// Uses `serde_json::to_string(&tool).len()` rather than a hand-rolled sum, because the wire
+    /// form is what is paid for. A tool that fails to serialise counts as nothing instead of
+    /// panicking: this is an estimate feeding a display.
     pub fn advertised_schema_chars(job: Option<i64>) -> usize {
         Self::advertised_box_schema_chars(&job.map_or(McpBox::All, McpBox::JobNode))
     }
@@ -117,25 +125,19 @@ impl NucleosTools {
 impl ServerHandler for NucleosTools {
     /// What the server says about itself, and the only place the boundary convention is EXPLAINED.
     ///
-    /// Hand-written for the same reason `call_tool` below is — `#[tool_handler]` skips generating a
-    /// method the impl already defines — but the reason it has to be is different and specific: the
-    /// macro's `instructions` is a string literal, and this text has to carry a value drawn
-    /// per turn. That is not a detail. `filter_outgoing` wraps a stranger's words in markers a page
-    /// cannot forge, and until this existed nothing told the model what those markers MEANT. A
-    /// delimiter the reader has no legend for is a decoration: the mechanism was sound and the
-    /// convention was private to the code that emitted it.
+    /// Hand-written because the macro's `instructions` is a string literal and this text must carry
+    /// a value drawn per turn. It is the only place the boundary convention is EXPLAINED: a
+    /// delimiter the model has no legend for is a decoration.
     ///
-    /// **The value is declared here on purpose, and the trade-off is worth stating because it looks
-    /// like a leak.** The model already sees the nonce on every wrapped result — that is what a
-    /// boundary is — so naming it here opens no channel that was not already open. What it buys is
-    /// that a forged PAIR is recognisable: a page that emits its own opening and closing markers
-    /// makes the text after them look like it came from us, and a model holding a declared value can
-    /// reject that mechanically instead of having to remember which value opened first.
+    /// **The value is declared here on purpose, though it looks like a leak.** The model already
+    /// sees the nonce on every wrapped result, so this opens no new channel. It makes a forged PAIR
+    /// recognisable: a page that emits its own opening and closing markers makes the text after
+    /// them look like it came from us, and a model holding a declared value can reject that
+    /// mechanically.
     ///
-    /// The image sentence is not padding. `browser_look` returns a picture beside its text, blocks
-    /// are siblings rather than nested, and no marker can enclose one — so for a picture the
-    /// boundary announces rather than delimits, and the only thing that can close that gap is
-    /// saying so.
+    /// The image sentence is not padding: `browser_look` returns a picture beside its text, blocks
+    /// are siblings rather than nested, and no marker can enclose one, so for a picture the
+    /// boundary announces rather than delimits.
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(
             rmcp::model::ServerCapabilities::builder()
@@ -151,24 +153,26 @@ impl ServerHandler for NucleosTools {
 
     /// Every tool result leaves through here, and that is the entire point of writing it by hand.
     ///
-    /// `#[tool_handler]` generates this method only when the impl does not already define one, so
-    /// providing it costs nothing and takes ownership of the one path every call returns through.
-    /// The alternative — calling a filter at the end of each `#[tool]` body — is a rule enforced by
-    /// remembering, and the tool that forgets it is the tool nobody notices, because a missing
-    /// redaction looks exactly like text that had nothing to redact.
+    /// Hand-written (`#[tool_handler]` skips a method the impl defines) to own the one path every
+    /// call returns through. A filter called at the end of each `#[tool]` body is a rule enforced by
+    /// remembering, and a missing redaction looks exactly like text with nothing to redact.
     ///
-    /// The router is built by `Self::tool_router()` here for the same reason the macro does it:
-    /// that is the expression the generated body uses, and diverging from it would mean this
-    /// method dispatches against a different router than `list_tools` advertises.
+    /// The router is `Self::tool_router()`, the expression the macro's body uses, so this dispatches
+    /// against the same router `list_tools` advertises.
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         if !self.serves(&request.name) {
+            let reason = if served_in_box(&self.served, &request.name) {
+                "is not a tool this box can use (narrowed by --only)"
+            } else {
+                "is not a tool this box can use"
+            };
             return Ok(
                 rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
-                    "{} is not a tool this box can use",
+                    "{} {reason}",
                     request.name,
                 ))])
                 .into(),
@@ -192,8 +196,8 @@ impl ServerHandler for NucleosTools {
                 .into());
             }
         }
-        // Read before the request is moved into the context, and that is the whole of this line:
-        // `filter_outgoing` has to know WHICH tool answered, and by the line below the name is gone.
+        // Read before the request is moved into the context: `filter_outgoing` needs to know WHICH
+        // tool answered, and the name is gone afterwards.
         let called = request.name.clone();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         match Self::tool_router().call(tcc).await? {
@@ -216,10 +220,9 @@ impl ServerHandler for NucleosTools {
 
     /// What this instance announces, which is the whole router unless it is serving a box.
     ///
-    /// Hand-written for the reason `call_tool` above is: `#[tool_handler]` builds its list from the
-    /// static `Self::tool_router()` and cannot see instance state, so a per-instance box is not
-    /// something the macro can express. The list is otherwise the macro's own, cursor and cache
-    /// hints included: `ttl_ms` 0 for a client on the 2026-07-28 protocol, as rmcp 3's macro sets.
+    /// Hand-written because `#[tool_handler]` builds its list from the static `Self::tool_router()`
+    /// and cannot see a per-instance box. Otherwise the macro's own, cursor and cache hints
+    /// included: `ttl_ms` 0 for a client on the 2026-07-28 protocol, as rmcp 3's macro sets.
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
@@ -245,13 +248,12 @@ impl ServerHandler for NucleosTools {
 
 /// Which box this process was launched to serve, read from `--box job-node --job <id>`.
 ///
-/// No `--box` is the broad server, excluding only the tools that require a job. That is what the
-/// cloud assistant and council are launched with today and must keep getting.
+/// No `--box` is the broad server, excluding only the tools that require a job; the cloud
+/// assistant and council are launched that way and must keep getting it.
 ///
-/// A `--box` value this server does not know is a STARTUP ERROR and never a quiet fall back to the
-/// full list. A launcher that misspells the box would otherwise put `create_run`, `vcs_request` and
-/// `set_kill` in a job-node's hands, and nothing anywhere would say so — the failure would be
-/// invisible until it was expensive.
+/// A `--box` value this server does not know is a STARTUP ERROR, never a quiet fall back to the
+/// full list: a misspelt box would otherwise put `create_run`, `vcs_request` and `set_kill` in a
+/// job-node's hands with nothing saying so.
 pub fn box_from_args(args: &[String]) -> Result<McpBox, String> {
     let Some(kind) = flag_value(args, "--box") else {
         return Ok(McpBox::All);
@@ -289,6 +291,25 @@ pub fn box_from_args(args: &[String]) -> Result<McpBox, String> {
     }
 }
 
+/// The tools this process is narrowed to, read from `--only a,b,c`; `None` when the flag is absent
+/// (the box is then served whole). An empty list is an error rather than "serve nothing": a
+/// launcher that emits `--only` with no names has made a mistake worth failing at startup.
+pub fn only_from_args(args: &[String]) -> Result<Option<Vec<String>>, String> {
+    let Some(list) = flag_value(args, "--only") else {
+        return Ok(None);
+    };
+    let names: Vec<String> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if names.is_empty() {
+        return Err("--only needs a comma-separated list of tool names".to_owned());
+    }
+    Ok(Some(names))
+}
+
 /// The argument after `flag`, if the flag is there and something follows it.
 pub(super) fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter()
@@ -310,6 +331,7 @@ pub(super) fn beats_for(served: &McpBox, in_run: bool) -> bool {
 /// stay broad.
 pub async fn run_stdio(
     served: McpBox,
+    only: Option<Vec<String>>,
     client: crate::daemon_client::DaemonClient,
 ) -> Result<(), String> {
     // The worktree box keeps its session live for the daemon. Errors are ignored and nothing is
@@ -327,7 +349,7 @@ pub async fn run_stdio(
             }
         });
     }
-    let tools = NucleosTools::for_box(client, served);
+    let tools = NucleosTools::for_box(client, served).with_only(only);
     let service = tools
         .serve((tokio::io::stdin(), tokio::io::stdout()))
         .await

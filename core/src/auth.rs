@@ -12,8 +12,7 @@ use crate::state::AppState;
 #[derive(Clone)]
 pub struct Token(pub String);
 
-/// 32 random alphanumerics, with no marker. The raw material of every credential below; nothing
-/// the daemon hands out should be this bare string any more — see [`mint_secret`].
+/// 32 random alphanumerics, with no marker. Raw material only; credentials come from [`mint_secret`].
 fn generate_token() -> String {
     rand::rng()
         .sample_iter(&rand::distr::Alphanumeric)
@@ -22,27 +21,20 @@ fn generate_token() -> String {
         .collect()
 }
 
-/// The marker every secret this daemon mints opens with, the way GitHub's open with `ghp_`.
-///
-/// It exists for `redact.rs`. Before it, a run key was `<run_id>.<32 alnum>` and a sidecar key
-/// `<service>.<32 alnum>` — nothing in either that a scanner could tell from `file.rs` with a long
-/// tail, so the redactor could only catch the families that happened to carry `api:`/`team:`/
-/// `chat:`. With it, every key is recognisable on its own, wherever it lands in a log.
+/// The marker every secret this daemon mints opens with, so `redact.rs` can recognise any key on
+/// its own wherever it lands in a log.
 pub const SECRET_PREFIX: &str = "nos_";
 
 /// A fresh secret of one family: `nos_<kind>_<32 alnum>`.
 ///
 /// The marker goes in the SECRET half, never in front of the whole key, so the `<id>.` /
-/// `api:<name>.` / `team:<id>.` / `chat:<id>.` structure `resolve` splits on is untouched. And
-/// because what is stored is exactly this string, verification needs no change of its own: a new
-/// key's secret compares against a new stored value, and a key minted before the prefix existed
-/// still compares against the bare value stored beside it. Nothing is rewritten, so nothing that
-/// already works stops working; the bare keys retire as their runs end and their rows are
-/// re-minted.
+/// `api:<name>.` / `team:<id>.` / `chat:<id>.` structure `resolve` splits on is untouched. The
+/// stored value is exactly this string, so verification compares secrets with or without the prefix.
+/// Keys minted before the prefix existed are stored bare and must keep resolving (see
+/// `keys_minted_before_the_prefix_still_resolve`).
 ///
-/// `kind` is a short lowercase tag naming the family (`ctl`, `run`, `api`, ...), 2 to 8 letters,
-/// which is the shape `redact::nucleos_secrets` looks for. It is never parsed back: it is there so
-/// a person reading a redaction knows what leaked, nothing more.
+/// `kind` is a 2 to 8 letter lowercase family tag (`ctl`, `run`, `api`, ...), the shape
+/// `redact::nucleos_secrets` looks for. It is never parsed back; it only tells a reader what leaked.
 pub fn mint_secret(kind: &str) -> String {
     debug_assert!(
         (2..=8).contains(&kind.len()) && kind.bytes().all(|b| b.is_ascii_lowercase()),
@@ -79,52 +71,34 @@ pub fn generate_uuid_v4() -> String {
 
 /// What a presented bearer token is allowed to reach.
 ///
-/// The daemon had exactly one key, and `runs::run_env` handed it to every spawned CLI. `worktree`
-/// and `shadow` runs launch with `ToolPolicy::Unrestricted`, so they own a Bash tool, and the
-/// classifier calls `echo $NUCLEOS_DAEMON_TOKEN` a `read-local` action — allowed even in shadow
-/// mode, whose entire premise is watching a run work without letting it act. That run could print
-/// the key that approves its own proposals and disengages the kill switch, and every decision the
-/// hook made after that was advisory. A gate is only a gate while what is behind it cannot be
-/// reached another way.
+/// A run with a Bash tool can read its own environment, so it must never hold the control key: a
+/// gate is only a gate while what is behind it cannot be reached another way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// The human's key: the shell reads it from Credential Manager, the telegram sidecar is
-    /// launched with it because it is that shell reached from a phone, and orchestrator turns carry
-    /// it because they act for the user. Every route.
+    /// The human's key (shell, telegram sidecar, orchestrator turns). Every route.
     ///
-    /// An orchestrator turn is the one agent that holds this, and it can because
-    /// `ToolPolicy::McpOnly` leaves it no Bash, no Read and no Write — it has no way to look at its
-    /// own environment. That is the property that makes it safe, not the mode's name.
+    /// An orchestrator turn may hold it only because `ToolPolicy::McpOnly` leaves it no Bash, Read
+    /// or Write, so it cannot look at its own environment.
     Control,
-    /// One autonomous run's key. Minted when the run is created, dead the moment the run stops
-    /// running, and good for exactly seven routes: three are one conversation about its own tool
-    /// calls — asking the safety gate beforehand, waiting for a person's answer when the gate
-    /// cannot decide alone, and reporting back what actually happened — the fourth leaves one
-    /// evidenced finding for the next node of its own job, the next two ask the daemon to verify a
-    /// worktree and read the ticket back, and the last files one workflow ledger record against
-    /// that same worktree.
+    /// One autonomous run's key. Dead the moment the run stops running, and good for exactly the
+    /// seven run routes: the gate conversation about its own tool calls (ask, wait, report back),
+    /// one finding for the next node of its job, verify plus ticket read-back on a worktree, and one
+    /// workflow ledger record against that worktree.
     ///
-    /// Nothing is lost by keeping it that narrow — only orchestrator turns are given an
-    /// `--mcp-config`, so a `worktree`, `shadow` or triage run has no daemon tool to call in the
-    /// first place. Everything such a run wants to do goes through the gate, which is the point.
+    /// Everything else such a run wants to do goes through the gate; a run without an `--mcp-config`
+    /// has no daemon tool to call in the first place.
     Run(i64),
     /// A sidecar's key, good for the routes that sidecar's pillar owns and nothing else.
     Service(Service),
     /// One team run's key, good for `TEAM_ROUTES` and dead once the run stops being live.
     ///
-    /// It looks like `Run` and behaves like `Service`, and the reason is the one difference between
-    /// a department and a council. `Service` would have been the exact sibling — the enum
-    /// enumerates "a subprocess of ours that must not hold the controls", and a team run qualifies
-    /// — except that `mint_service_token` stores one row per NAME, minted at startup and shared by
-    /// every seat, because a seat needs no identity of its own. A team run does: `read_team_file`
-    /// has to resolve WHICH folder, and a token shared by every run names none of them.
-    ///
-    /// `String` and not `i64` because `team_runs.id` is TEXT.
+    /// Unlike `Service` (one row per NAME, shared by every seat) it names one run, because
+    /// `read_team_file` must resolve WHICH folder. `String` because `team_runs.id` is TEXT.
     TeamRun(String),
     /// An orchestrator turn's key (`assistant:<chat>.<secret>`), good for `ASSISTANT_ROUTES` only.
     ///
-    /// It replaces the daemon's control token in an orchestrator turn's environment (sandbox spec
-    /// D5), so a turn that is compromised cannot approve a proposal, land, or touch the kill switch.
+    /// It replaces the control token in a turn's environment, so a compromised turn cannot approve
+    /// a proposal, land, or touch the kill switch.
     Assistant,
     /// A durable caller key, limited to the access level chosen when it was minted.
     ApiToken(ApiTokenLevel),
@@ -161,53 +135,49 @@ impl ApiTokenLevel {
 /// The first route a run token opens, and the reason a run token exists.
 const HOOK_ROUTE: &str = "/hooks/pretooluse-decision";
 
-/// The second door of the same conversation, and the only other one a run had until this route
-/// grew a third.
-///
-/// The gate above answers in milliseconds because the hook can only wait five seconds. A tool call
-/// somebody has to say yes to cannot be answered in five seconds, so the gate says `asking` and the
-/// hook comes back here to wait — which is a call that BLOCKS, and therefore had to be its own
-/// route rather than a slower version of the first.
+/// The blocking wait for a person's answer when the gate says `asking` (the hook only waits five
+/// seconds on `HOOK_ROUTE`, so the wait is its own route).
 ///
 /// A run reaches only its own question: `hooks::wait_for_run` finds the ask by the run id the key
-/// names, and a run has at most one tool call in flight because the hook that asks is synchronous.
+/// names, and a run has at most one tool call in flight.
 const ASK_WAIT_ROUTE: &str = "/hooks/ask-wait";
 
-/// The third door: the OUTCOME of the same tool call the first two routes decided about and waited
-/// on, reported after the fact.
-///
-/// It is not a narrower version of `HOOK_ROUTE` — the handler behind it never returns a `Decision`
-/// and can never block anything, because by the time it fires the tool has already run (or already
-/// failed). It sits in the same `Scope::Run` arm as the other two rather than in a table of its
-/// own for the same reason they do: this is still one run asking about one tool call of its own,
-/// now completing the loop instead of opening it.
+/// The OUTCOME of the tool call the first two routes decided about, reported after the fact. Its
+/// handler never returns a `Decision` and can never block anything.
 const POSTTOOLUSE_ROUTE: &str = "/hooks/posttooluse";
 
-/// The fourth door of the same tool call: it waits for machine capacity AFTER the gate allowed the
-/// call. It never decides anything, and the hook side fails open — a daemon that does not answer
-/// lets the command run.
+/// The engine-neutral twin of `HOOK_ROUTE`: an engine adapter asks the node gate about one tool
+/// call of its own run. Granted to a run key for exactly the reason `HOOK_ROUTE` is.
+const NODE_GATE_ROUTE: &str = "/hooks/node-gate";
+
+/// The engine-neutral twin of `POSTTOOLUSE_ROUTE`: the outcome of that same call, which also taints
+/// the run when the call read third-party text. Never a decision.
+const NODE_GATE_POST_ROUTE: &str = "/hooks/node-gate-post";
+
+/// Waits for machine capacity AFTER the gate allowed the call. It never decides anything, and the
+/// hook side fails open: a daemon that does not answer lets the command run.
 const ADMIT_ROUTE: &str = "/hooks/admit";
 
 /// The only knowledge route a run's key reaches; it writes a working-layer row in the caller's own
 /// job and nothing else.
 const FINDING_ROUTE: &str = "/knowledge/findings";
 
-/// Ask the daemon to run verification (checks or tests) over a worktree, and read a ticket back.
-/// A run reaches them because only the daemon runs verification; both are POST so the literal-path
-/// rule of `Scope::Run` covers them. The daemon, not this table, confines a run to its own worktree.
+/// Run verification over a worktree, and read a ticket back. Both are POST so the literal-path rule
+/// of `Scope::Run` covers them. The daemon, not this table, confines a run to its own worktree.
 const VERIFY_ROUTE: &str = "/verify";
 const VERIFY_STATUS_ROUTE: &str = "/verify/status";
 
-/// File one workflow ledger record (the `record` tool). A run reaches it for the reason it reaches
-/// `/verify`: the record is filed against the run's own worktree, which the daemon resolves and
-/// fences exactly as it does for verification — this table only lets the request in.
+/// File one workflow ledger record (the `record` tool), fenced to the run's own worktree by the
+/// daemon; this table only lets the request in.
 const WORKFLOW_RECORD_ROUTE: &str = "/workflow/records";
 
-/// The task-claim routes (`task_list`, `task_claim`, `task_release`, `task_done`, `task_report`,
-/// `task_decline`). A run reaches them for the reason it reaches `/verify`: the holder is the run
-/// itself, taken from this key's
-/// scope by the handler, never from the body; this table only lets the request in. All POST, so
-/// the literal-path rule of `Scope::Run` covers them.
+/// Append to the project's memory or decisions, or list them. The daemon resolves the project from
+/// the run's own worktree.
+const CONTEXT_ROUTE: &str = crate::central::context::api::CONTEXT_ROUTE;
+
+/// The task-claim routes. The holder is the run itself, taken from this key's scope by the handler,
+/// never from the body; this table only lets the request in. All POST, so the literal-path rule of
+/// `Scope::Run` covers them.
 const TASK_ROUTES: [&str; 6] = [
     "/tasks/list",
     "/tasks/claim",
@@ -217,22 +187,18 @@ const TASK_ROUTES: [&str; 6] = [
     "/tasks/decline",
 ];
 
-/// The email sidecar's whole daemon surface: report what it fetched, and ask where it got to.
-///
-/// Two routes, and that is not a simplification — `daemon/client.go` builds a URL in exactly two
-/// places, so this list is complete by construction rather than by inspection. The process on the
-/// other end parses MIME written by strangers, which is the best reason in the system to keep the
-/// blast radius of a parsing bug down to "it can tell the daemon about mail".
+/// The email sidecar's whole daemon surface (`daemon/client.go` builds a URL in exactly these two
+/// places). It parses MIME written by strangers, so a parsing bug's blast radius stays at "it can
+/// tell the daemon about mail".
 const EMAIL_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/email/cursor"),
     (Method::POST, "/email/incoming"),
 ];
 
-/// The contract routes of a messaging channel's own key (D.15.1): the seven an adapter calls, and
-/// nothing else. Never a prefix: `/channels/{channel}/pairing`, `/identities` and `/home` live under
-/// the same `/channels/{channel}/` stem and are the owner's, so a `/channels/{channel}/*` grant would
-/// let an adapter pair itself. `{channel}` matches any segment here; `channel_path_admits` then
-/// requires it to be the key's own channel id.
+/// The seven contract routes a messaging channel's own key may call. Never a prefix: `pairing`,
+/// `identities` and `home` under the same stem are the owner's, so a wildcard grant would let an
+/// adapter pair itself. `{channel}` matches any segment here; `channel_path_admits` then requires
+/// it to be the key's own channel id.
 const CHANNEL_ROUTES: &[(Method, &str)] = &[
     (Method::PUT, "/channels/{channel}/hello"),
     (Method::POST, "/channels/{channel}/events"),
@@ -256,22 +222,17 @@ fn channel_path_admits(scope: &Scope, path: &str) -> bool {
 
 /// Routes that expose state without changing it.
 ///
-/// This is deliberately not "every GET": adding a route must not silently disclose it to every
-/// read-only key. Kill-switch and budget readouts stay administrative because the packet treats
-/// those control surfaces as a family, and token listing stays administrative because it reveals
-/// durable credential metadata.
+/// Deliberately not "every GET": adding a route must not silently disclose it to every read-only
+/// key. Kill-switch and budget readouts stay administrative as a family, and token listing stays
+/// administrative because it reveals durable credential metadata.
 ///
-/// `GET /files/download` is here and the four routes that CHANGE that folder — `POST /files/folder`,
-/// `/files/upload`, `/files/move` and `DELETE /files` — are in no table at all, which leaves them to
-/// Admin and the control token. Reading a filed file discloses what `GET /email/{id}/attachments/…`
-/// already does, so refusing it would protect nothing; rearranging or deleting somebody's folder is
-/// a different act, and the folder holds the only copy of an attachment once the mail it came from
-/// has expired.
+/// `GET /files/download` is here; the routes that CHANGE that folder (`POST /files/folder`,
+/// `/files/upload`, `/files/move`, `DELETE /files`) are in no table, which leaves them to Admin and
+/// the control token. Reading a filed file discloses what the attachments route already does, but the
+/// folder may hold the only copy of an attachment.
 ///
-/// The trash follows the routes that change the folder, not the ones that read it: `POST
-/// /files/restore` is a write into the root, and `GET /files/trash` — though it changes nothing —
-/// is the doorway to that write and a list of what the owner chose to be rid of. Both are in no
-/// table either.
+/// The trash follows the write routes: `POST /files/restore` and `GET /files/trash` (the doorway to
+/// it, listing what the owner discarded) are in no table either.
 const READ_ONLY_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/status"),
     (Method::GET, "/routes/search"),
@@ -279,132 +240,53 @@ const READ_ONLY_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/backups"),
     (Method::GET, "/autopilot/state"),
     (Method::GET, "/projects"),
-    // How much work fits and what is in flight. A state that changes nothing, and `/projects`'
-    // companion — but written in by hand, because this table is not "every GET" and the comment
-    // above says why.
+    // How much work fits and what is in flight; changes nothing.
     (Method::GET, "/concurrency"),
-    // Watching a run work is watching. It returns the same bytes `GET /runs/{id}` already hands a
-    // read-only key in `stdout`, only sooner — so withholding it would protect nothing and would
-    // make the live view the one thing a reader had to be an admin to see.
+    // The same bytes `GET /runs/{id}` already hands a read-only key in `stdout`, only sooner.
     (Method::GET, "/runs/{id}/tail"),
-    // The rules in force, beside `/concurrency` for the same reason it is here: it describes the
-    // shape of the fleet and changes nothing. Asking for one is Admin's; reading which exist is not.
+    // The rules in force describe the fleet and change nothing. Asking for one is Admin's.
     (Method::GET, "/fleet/exclusions"),
     (Method::GET, "/fleet/exclusions/requests"),
     (Method::GET, "/projects/{id}/ls"),
     (Method::GET, "/projects/{id}/cat"),
     (Method::GET, "/projects/{id}/grep"),
     (Method::GET, "/projects/{id}/diff"),
-    // The rest of the same family, added when the workspace gave them callers. Each is strictly
-    // less than one already here: `blame` is metadata about lines `cat` returns whole, `log` and
-    // `branches` are the history behind the `diff`, and `changed` is a file list plus a count. A
-    // reader that may read the files and may not learn who last touched a line is a distinction
-    // with nothing behind it.
+    // `blame`, `log`, `branches` and `changed` are strictly less than `cat` and `diff`, which a
+    // read-only key already has.
     //
-    // `readings` is thirty days of this project's own tallies — cost, gate, tokens, time to land —
-    // and belongs beside `/projects` for the reason `/concurrency` does: it describes the shape of
-    // the work and changes none of it.
+    // `readings` is this project's own tallies; `worktree` returns a local path the holder can
+    // already read through `cat?run=`. `ownership` is the write boundary, read: knowing it is not
+    // permission to write.
     //
-    // `worktree` hands back an absolute path on this machine. Listed anyway, and the argument is
-    // the same one `/runs/{id}/tail` is listed under: the holder can already read every file in
-    // that checkout through `cat?run=`, so withholding where it sits protects nothing and would
-    // make the door to an editor the one thing a reader had to be an admin to open.
+    // `map` and its GET sub-routes (`decisions`, `specs`, `silenced`, `orphan`) are derivable from
+    // `cat`, `grep`, `blame` and `log`, so they grant nothing new. The POSTs (`map/extract`,
+    // `map/decisions/{n}`, `map/stamps`, `map/triage`) are in NO table, which leaves them to Admin
+    // and the control token: extracting and triage spend a model a read-only key never bought, and
+    // a stamp is the owner's VERDICT, which an automated caller must not mint.
     //
-    // `ownership` is the write boundary, read. Knowing which files the app would write is not
-    // permission to write one — `PUT /settings/{scope}/{name}` is in no table at all — and a fence
-    // only a privileged caller can see is a fence nobody can argue with.
-    //
-    // `map` lists every source path in the project and the import graph between them — and, since
-    // the junction moved onto this route, the text of every approved decision read against that
-    // graph. A reader who already reaches `cat`, `grep` and `blame` can already read the contents
-    // of those same files, so a list of their names grants nothing it did not already have; and
-    // the decisions are the grant `map/decisions` is justified under in the next paragraph, on an
-    // argument that does not weaken by their being approved — either way they are sentences lifted
-    // out of a spec sitting in a folder this reader can `cat` whole. So the permission does not
-    // change and no row is added: `map` was already in this table. The sentence is corrected
-    // rather than left standing, because a comment that still read "and nothing else" is how the
-    // next reader concludes the decisions arrived on this route without anybody weighing them.
-    //
-    // `map/decisions` is the pile nobody has read yet: sentences a model lifted out of a document
-    // already sitting in that project's folder. A reader who reaches `map` and `cat` can read the
-    // spec they came from whole, so the extract of it grants nothing they did not already have.
-    // Only the GET. `POST /projects/{id}/map/extract`, `POST /projects/{id}/map/decisions/{n}`,
-    // `POST /projects/{id}/map/stamps` and `POST /projects/{id}/map/triage` are in NO table, here
-    // or in `RUN_CREATING_ROUTES`, which leaves them to Admin and the control token by
-    // default-deny — and all four belong there. Extracting spends a model, which a read-only key
-    // never bought; approving is what puts a line in the map. Neither is a read, and neither is a
-    // thing done on the owner's behalf by a weaker key.
-    //
-    // The fourth is the extraction's argument doubled and is listed rather than left implied,
-    // because an enumeration that stopped at three is how the next reader concludes the triage
-    // route was weighed and allowed: it spends a model PER DECISION, so a read-only key that could
-    // reach it could spend a whole backlog's worth of somebody else's money in one request. It
-    // takes no id at all, which makes the exposure the entire project rather than one line.
-    //
-    // The third has the sharpest claim of the four, and it is worth writing down because the
-    // absence of a row is the entire enforcement and an absence explains nothing to whoever reads
-    // this next. A stamp is the owner's VERDICT — *está como quero* — and §6 of the map spec takes
-    // that one act away from the model on purpose: the model may compress a spec and may say a node
-    // deserves a look, and may never put anything green. §6.1 gives the reason in one sentence:
-    // returning that authority "pela porta da renderização" turns the map back into false confidence,
-    // now carrying the authority of a traffic light. A read-only key writing one would be that same
-    // door with a different handle — an automated caller minting the owner's answer, on the one
-    // question this whole feature exists because only they can answer. Every other write here is a
-    // thing the owner could have done themselves in a moment; this one is the moment.
-    //
-    // `map/specs` is the list of filenames a reader can already see through `ls` — it names
-    // nothing `cat` could not already show. Naming them here is what lets the extraction button
-    // offer a choice instead of a text box; it spends no model and settles nothing, so it costs
-    // this key no more than `map` beside it does.
-    //
-    // `map/silenced` is the same grant a third time and needs no new argument: §6.2's pile is the
-    // decisions a model saw nothing worth the owner's time in, each one a sentence lifted out of a
-    // spec sitting in that project's folder — which a reader holding `map`, `map/decisions` and
-    // `cat` can already read whole — plus the reason the triager gave and the name of the brain
-    // that gave it. Neither of those two is a fact about anything outside this project.
-    //
-    // `map/orphan` says which file carried a `§` and in which commit it stopped, for one section
-    // of one document. Every fact in that answer — a path, a commit id, a committer date, a commit
-    // subject — is one `log` and `blame` beside it already hand over, out of the same repository,
-    // and the section it is asked about is a heading from a spec `map/decisions` already grants.
-    // It reads history where the routes above read the present, and that is a different git call
-    // rather than a different grant.
-    //
-    // Listed rather than left implied, because §6.2 requires the pile to be *"sempre acessível"*
-    // and a route that answered `403` to a key holding `map` would be a filter on that
-    // accessibility wearing the shape of a permission. The `POST …/map/triage` beside it stays in
-    // NO table for the reason given four paragraphs up, and the pair is worth reading together:
-    // this is the pile a run left behind, and that one is what spends a model per decision to
-    // fill it.
+    // The silenced pile must stay reachable to a key holding `map`; a `403` would filter it.
     (Method::GET, "/projects/{id}/readings"),
-    // Trends over the same rows `/projects/{id}/readings` totals, and the quota history behind
-    // `/quota`: aggregates of what this key already reads (run ids and costs come out of `/runs`
-    // too), no secrets, nothing changed.
+    // Trends over rows this key already reads (`/runs`, `/quota`): no secrets, nothing changed.
     (Method::GET, "/projects/{id}/analytics"),
     (Method::GET, "/analytics"),
     (Method::GET, "/analytics/quota"),
-    // Pipeline and autopilot health: counts, ids, group names and shas over tables this key
-    // already reads elsewhere; no free text and no command output (spec analytics-pipeline §9).
+    // Pipeline and autopilot health: counts, ids, group names and shas over tables this key already
+    // reads; no free text and no command output.
     (Method::GET, "/projects/{id}/analytics/pipeline"),
     (Method::GET, "/analytics/pipeline"),
-    // The owner's own development time (spec analytics-devtime §8): aggregates of the devtime spans,
-    // turns and messages, and the findings list with each rule's precision — ids, counts and closed
-    // vocabularies only, never prompt text, commands or file paths, nothing changed. Marking a finding
+    // The owner's development time: aggregates and findings with ids, counts and closed
+    // vocabularies only, never prompt text, commands or file paths. Marking a finding
     // (`POST /analytics/devtime/findings/{key}/mark`) writes `devtime_feedback` and is in NO table;
     // nor is `POST /analytics/devtime/prices/refresh`, which rewrites `nucleos-models.yaml`.
     // One deliberate exception to "nothing changed": a devtime view that meets a model without a
-    // price may start a background price refresh (`price_refresh::note_unpriced`) — two GETs of
-    // fixed public vendor pages and a rewrite of the price block of `nucleos-models.yaml`. A
-    // read-only key can cause that but not steer it: nothing from the request reaches the fetch or
-    // the file, the rest of the file is kept byte for byte, it runs at most once per
-    // `AUTO_RETRY_HOURS`, and `auto_refresh_prices: false` turns it off. Accepted rather than
-    // gated, because an estimated cost on stale prices is the worse outcome.
+    // price may start a background price refresh (`price_refresh::note_unpriced`): two GETs of
+    // fixed public vendor pages and a rewrite of the price block. A read-only key can cause that
+    // but not steer it: nothing from the request reaches the fetch or the file, it runs at most once
+    // per `AUTO_RETRY_HOURS`, and `auto_refresh_prices: false` turns it off.
     (Method::GET, "/analytics/devtime"),
     (Method::GET, "/analytics/devtime/findings"),
-    // The automatic actions' reads: the promotion report per pair and the shadow decisions list,
-    // closed fields only (template id, params, ids, counts; no session, subject or text). The
-    // verdict mark and the promotion write `devtime_shadow` / `devtime_action_state` and are in NO
-    // table, like the findings mark.
+    // The promotion report per pair and the shadow decisions list, closed fields only. The verdict
+    // mark and the promotion write `devtime_shadow` / `devtime_action_state` and are in NO table.
     (Method::GET, "/analytics/devtime/actions"),
     (Method::GET, "/analytics/devtime/actions/shadow"),
     (Method::GET, "/projects/{id}/analytics/devtime"),
@@ -419,19 +301,16 @@ const READ_ONLY_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/projects/{id}/tests-map"),
     (Method::GET, "/projects/{id}/map/decisions"),
     (Method::GET, "/projects/{id}/map/specs"),
-    // The transitions are text of source files `cat` and `grep` already return whole, plus a path
-    // and a line, and `root` is the path `worktree` already hands this key.
+    // Source text, paths and lines `cat` and `grep` already return, plus the `root` `worktree` hands out.
     (Method::GET, "/projects/{id}/map/states"),
     (Method::GET, "/projects/{id}/map/silenced"),
     (Method::GET, "/projects/{id}/map/orphan"),
-    // Names, paths and line numbers of files this key can already `cat`, plus the root
-    // `worktree` already hands it.
+    // Names, paths and line numbers of files this key can already `cat`.
     (Method::GET, "/projects/{id}/map/flows"),
     (Method::GET, "/feed"),
-    // The same lines `/feed?scope=all` already hands this key, read as a window instead of the newest
-    // fifty — so refusing it would protect nothing. Where the owner stopped reading is a number
-    // about those lines. Moving it is `POST /feed/seen`, in no table: what the owner has seen is
-    // theirs to say, and a key that could mark everything read could hide what the page surfaces.
+    // The lines `/feed?scope=all` already hands this key, read as a window. Moving the read marker
+    // is `POST /feed/seen`, in no table: a key that could mark everything read could hide what the
+    // page surfaces.
     (Method::GET, "/feed/timeline"),
     (Method::GET, "/feed/seen"),
     (Method::GET, "/runs"),
@@ -439,14 +318,10 @@ const READ_ONLY_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/presets/{id}"),
     (Method::GET, "/runs/awaiting-approval"),
     (Method::GET, "/runs/{id}"),
-    // The router-advice report is an aggregate over rows `GET /runs` already lists, so it
-    // discloses nothing a read-only key cannot reach already.
+    // An aggregate over rows `GET /runs` already lists.
     (Method::GET, "/route/report"),
-    // A stop report reads rows that already happened: the run's own row plus, for a `gate` or
-    // `timeout` kind, the `shadow_decisions` leading up to it. It starts nothing and holds no
-    // resource, so a read-only key that could not reach it would have to be handed Admin — the
-    // scope that CAN launch runs — for a route that launches none. The narrower grant is the
-    // safer one.
+    // A stop report reads rows that already happened and starts nothing, so a read-only grant is
+    // safer than handing out Admin.
     (Method::GET, "/runs/{id}/stop"),
     (Method::GET, "/jobs"),
     (Method::GET, "/jobs/{id}"),
@@ -461,94 +336,47 @@ const READ_ONLY_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/files"),
     (Method::GET, "/files/download"),
     (Method::GET, "/files/search"),
-    // Reading the archive of pages this machine has already fetched is a read of local state, like
-    // the mail queue beside it. It reaches no network.
+    // The archive of pages already fetched is local state and reaches no network.
     (Method::GET, "/web/pages"),
     (Method::GET, "/web/pages/{id}"),
-    // Reading one queued git operation's state. A ticket says what was asked for and how it ended;
-    // it starts nothing, runs nothing and holds no repository.
+    // One queued git operation's state; starts nothing and holds no repository.
     //
-    // `GET /vcs/requests/{id}/wait` is deliberately NOT here, though it reads the same row and
-    // returns the same shape. The argument is least privilege and nothing else: anyone who may read
-    // a ticket can poll the route above and learn everything waiting would tell them, so granting
-    // the wait buys the holder no capability it lacks — and an unneeded grant is one more thing to
-    // be wrong about later.
-    //
-    // Deliberately NOT argued as load: a key that can poll `{id}` in a tight loop generates more
-    // work than one blocked in a 45-second wait, so "it ties the daemon up" would be an argument a
-    // disagreeing reader wins. What the exclusion removes is convenience, not capability, and that
-    // is exactly why it costs nothing to keep.
+    // `GET /vcs/requests/{id}/wait` is deliberately NOT here: least privilege only. Polling `{id}`
+    // already yields everything waiting would, so the grant adds no capability. Not argued as load.
     (Method::GET, "/vcs/requests"),
     (Method::GET, "/vcs/requests/{id}"),
-    // Searching is listed here because the alternative is worse, not because it is free: it does
-    // send a query off this machine. But it starts no run, holds no tools, and returns titles and
-    // URLs — and a read-only key that cannot search would push every caller to Admin, which is the
-    // scope that CAN start runs. The narrower grant is the safer one.
+    // Searching sends a query off this machine, but starts no run, holds no tools and returns titles
+    // and URLs; refusing it would push callers to Admin, which CAN start runs.
     (Method::POST, "/web/search"),
 ];
 
-/// The current HTTP entry points that create a new run.
+/// The HTTP entry points that create a new run.
 ///
-/// `POST /runs/{id}/message` is deliberately absent and must not be added. Creating a run authorises
-/// the prompt supplied at that moment, in advance of the run existing; steering injects text into a
-/// live session that already holds tools, past every check its creation went through — a prompt
-/// nobody reviewed reaching a process nothing is about to review again. That is precisely what the
-/// email pillar's design forbids for content nobody vouches for, so speaking into a run stays its own
-/// authorization rather than a consequence of being allowed to start one.
-///
-/// `POST /jobs/{id}/notes` is deliberately absent for the `POST /runs/{id}/message` reason exactly,
-/// and it is the entry most likely to be added here by mistake: `POST /jobs` is on the list below,
-/// and a note lives at a URL one segment from it, so filing the two together reads as consistency.
-/// It is not. Creating a job authorises the prompt supplied at that moment, before the work exists;
-/// a note adds a second author to work already running past every check its creation went through,
-/// and the wait between leaving it and its being read is the only difference from steering. Leaving
-/// one is Admin's.
-///
-/// `POST /email/send` is deliberately absent from this table and from `READ_ONLY_ROUTES` both, for
-/// the same shape of reason. A run-creating key buys the prompt it supplies at the moment it
-/// supplies it; a message leaving this machine under the mailbox owner's own address is not
-/// something that key ever bought, and it is the one act in the pillar its owner cannot undo.
-/// `EMAIL_ROUTES` is the sharpest case: the sidecar is the process that parses MIME written by
-/// strangers, so it must not hold the key to the route that replies to them. Sending is Admin's.
-///
-/// `POST /web/read` is deliberately absent from both tables, so it needs Admin. `POST /web/search`
-/// is not, and the asymmetry is the point: a search returns titles and URLs, while a read pulls a
-/// stranger's prose into this machine's store and index, where later callers will meet it. A
-/// read-only key naming any URL it likes is a way to plant text for somebody else to read.
-///
-/// `POST /vcs/requests` is absent from both tables for the `POST /email/send` reason, not the
-/// `POST /runs` one, and the distinction is the whole of it. A run-creating key buys a run: work in
-/// a disposable worktree that a human reviews before anything of it survives. A queued merge is the
-/// opposite end — it is the act that makes work survive, published to a branch other people build
-/// on, and like a sent message it is the one thing in its pillar its owner cannot undo. That it is
-/// spelled `POST` and mentions a repository makes it look like a sibling of `/runs`; it is a sibling
-/// of `/email/send`. Queueing is Admin's.
-///
-/// `POST /github/requests` inherits that question and its answer without alteration, and it is the
-/// clearer instance of the two: a queued merge at least leaves the machine only at the end, and this
-/// route IS the leaving. It is absent from both tables, so a read-only key cannot reach it and a run
-/// that tried to speak to the API directly cannot either.
-///
-/// **That absence is what makes ONE route safe for two tools.** The reading half and the acting half
-/// share this door, and the partition between them is held by the parameter TYPES at the tool
-/// boundary rather than by the transport. A transport-level partition would be worth having if this
-/// were reachable by the agent the tools serve; it is not, because of the line above.
-///
-/// `POST /assistant/message` is deliberately absent, though it reads like a sibling of `/runs`: it
-/// does not buy a run, it buys a turn of the ORCHESTRATOR. An `McpOnly` turn is spawned holding the
-/// daemon's control token (`assistant::chat_key::turn_env`) and therefore the tools that approve
-/// proposals, queue merges and send mail; and the body names its own `origin`, so `"shell"` buys a
-/// rooted turn with Bash and Write in the project. A run-creating key that could post here would hold
-/// Control by one hop. Every legitimate caller — the shell and the Telegram sidecar — already holds
-/// the control token, so speaking to the assistant is Control's (and Admin's).
+/// Deliberately absent, and must not be added:
+/// - `POST /runs/{id}/message` and `POST /jobs/{id}/notes`: creating a run or job authorises the
+///   prompt supplied at that moment, whereas steering or a note injects text into work that already
+///   holds tools, past every check its creation went through. Admin's.
+/// - `POST /email/send`: a message leaving under the mailbox owner's address is not something a
+///   run-creating key ever bought, and it cannot be undone. `EMAIL_ROUTES` is the sharpest case: the
+///   sidecar parses MIME written by strangers, so it must not hold the key to replying to them.
+///   Admin's.
+/// - `POST /web/read`: a read pulls a stranger's prose into this machine's store and index, so a
+///   key naming any URL could plant text for somebody else to read. `POST /web/search` is listed
+///   because it returns only titles and URLs. Admin's.
+/// - `POST /vcs/requests`: a run-creating key buys work in a disposable worktree that a human
+///   reviews; a queued merge makes work survive on a shared branch and cannot be undone, so it is a
+///   sibling of `/email/send`, not of `/runs`. Admin's.
+/// - `POST /github/requests`: the same answer, and this route IS the leaving the machine. Because
+///   neither a read-only key nor a run can reach it, the read/act partition of its two tools can
+///   rest on the parameter TYPES at the tool boundary rather than on the transport.
+/// - `POST /assistant/message`: it buys a turn of the ORCHESTRATOR, spawned holding the control
+///   token (`assistant::chat_key::turn_env`), and the body names its own `origin`, so `"shell"`
+///   buys a rooted turn with Bash and Write. A run-creating key posting here would hold Control by
+///   one hop. Every legitimate caller already holds the control token.
 const RUN_CREATING_ROUTES: &[(Method, &str)] = &[
     (Method::POST, "/runs"),
-    // A job is several runs over one worktree, so it belongs to the scope that buys runs rather
-    // than to a scope of its own. What matters more is where it is NOT: `Scope::Run` reaches only
-    // its four named routes, so an autonomous run cannot ask for a job — and it must never be able
-    // to. Each job starts runs, and a run that could start jobs would be a self-replication machine
-    // that no brake in this house counts, because none of them counts recursion. That is the same
-    // escape `runs.rs` describes closing for `POST /runs`.
+    // `Scope::Run` must never reach this: each job starts runs, so a run that could start jobs
+    // would be a self-replication machine that no recursion-blind brake counts.
     (Method::POST, "/jobs"),
     (Method::POST, "/webhooks/push"),
     (Method::POST, "/presets/{id}/run"),
@@ -557,14 +385,11 @@ const RUN_CREATING_ROUTES: &[(Method, &str)] = &[
 
 /// PURE: whether `scope` may perform `method` on `path`.
 ///
-/// One table rather than a capability declared beside each route: this is a safety boundary, and a
-/// boundary you have to reconstruct by reading forty route definitions is one nobody audits. A new
-/// route is unreachable by a scoped key until someone adds it here on purpose.
+/// One table rather than a capability declared beside each route, so the boundary is auditable. A
+/// new route is unreachable by a scoped key until someone adds it here on purpose.
 ///
 /// Visible to the crate's tests so a module that ADDS routes can assert its own absence from a
-/// scope's table where those routes are written — `team_trigger` does exactly that. The boundary is
-/// still decided only here; being readable from a test is what makes forgetting to add a route
-/// fail somewhere other than production.
+/// scope's table; the boundary is still decided only here.
 #[cfg_attr(test, allow(dead_code))]
 pub fn permits(scope: &Scope, method: &Method, path: &str) -> bool {
     grants(scope, method, path, Target::Path)
@@ -572,11 +397,10 @@ pub fn permits(scope: &Scope, method: &Method, path: &str) -> bool {
 
 /// PURE: whether `scope` may perform `method` on the route TEMPLATE axum actually dispatched to.
 ///
-/// This is what the middleware asks, and it is stricter than `permits`. A concrete path cannot
-/// tell `/runs/awaiting-approval` (a route of its own) from `/runs/{id}` called with the run id
-/// `awaiting-approval`: both are two segments, and a `{param}` in a table matched any non-empty one
-/// — so a council or team key holding `/runs/{id}` reached `/runs/awaiting-approval`. The template the router chose carries no such ambiguity: a `{param}`
-/// in a table matches only a `{param}` in the template, and a literal only the same literal.
+/// What the middleware asks; stricter than `permits`. A concrete path cannot tell
+/// `/runs/awaiting-approval` (a route of its own) from `/runs/{id}` called with that id, so a key
+/// holding `/runs/{id}` would reach it. In the template the router chose, a `{param}` in a table
+/// matches only a `{param}` and a literal only the same literal.
 pub fn permits_route(scope: &Scope, method: &Method, route: &str) -> bool {
     grants(scope, method, route, Target::Route)
 }
@@ -598,11 +422,14 @@ fn grants(scope: &Scope, method: &Method, path: &str, target: Target) -> bool {
                 && (path == HOOK_ROUTE
                     || path == ASK_WAIT_ROUTE
                     || path == POSTTOOLUSE_ROUTE
+                    || path == NODE_GATE_ROUTE
+                    || path == NODE_GATE_POST_ROUTE
                     || path == ADMIT_ROUTE
                     || path == FINDING_ROUTE
                     || path == VERIFY_ROUTE
                     || path == VERIFY_STATUS_ROUTE
                     || path == WORKFLOW_RECORD_ROUTE
+                    || path == CONTEXT_ROUTE
                     || TASK_ROUTES.contains(&path))
         }
         Scope::Service(Service::Email) => listed(EMAIL_ROUTES),
@@ -637,11 +464,9 @@ fn route_is_listed_as(
         .any(|(allowed, pattern)| allowed == method && path_matches(pattern, path, target))
 }
 
-/// The ONLY first path segments a remote device may reach. Derived from what the phone UI calls:
-/// the read tables' families (status, health, projects, runs, ...) plus the run-launching ones
-/// (`jobs`, `presets`), and the VCS queue (`vcs`, owner's call 2026-10-28). Everything else is refused to read-only and run-creating devices; an
-/// Admin device additionally reaches [`REMOTE_ADMIN_SEGMENTS`]. A new route family is therefore
-/// closed to devices until someone adds it to one of the lists on purpose.
+/// The ONLY first path segments a remote device may reach: what the phone UI calls. Everything else
+/// is refused to read-only and run-creating devices; an Admin device additionally reaches
+/// [`REMOTE_ADMIN_SEGMENTS`]. A new route family is closed to devices until added on purpose.
 ///
 /// Within an allowed segment the device is still graded as the API token of its level, so a
 /// read-only device never reaches a write even under `projects`.
@@ -665,17 +490,14 @@ const REMOTE_ALLOWED_SEGMENTS: &[&str] = &[
     "vcs",
 ];
 
-/// First path segments reachable ONLY by an Admin-level device (owner decision 2026-10-29: an
-/// admin device is the owner working from another machine, with everything still running on the
-/// host). These are the families the desktop shell calls to do its work (chats under `assistant`,
-/// files, knowledge, teams, mail, calendar, voice, ...). Read-only and run-creating devices never
-/// reach them. An admin device is still graded by `grants(&Scope::ApiToken(Admin), ..)`. An explicit
-/// list, so a new route family stays closed to devices until someone adds it here on purpose.
+/// First path segments reachable ONLY by an Admin-level device (the owner working from another
+/// machine): the families the desktop shell calls. Read-only and run-creating devices never reach
+/// them. An explicit list, so a new route family stays closed until added here on purpose.
 const REMOTE_ADMIN_SEGMENTS: &[&str] = &[
     "agents",
+    "areas",
     "assistant",
-    // Admin-only on a paired device: no route is read-only or run-creating, and a future GET must
-    // not open it to lower levels by accident.
+    // No route is read-only or run-creating, and a future GET must not open it to lower levels.
     "backlog",
     "calendar",
     // Read-only status/banner of the OS sandbox; no route changes the switch.
@@ -684,7 +506,6 @@ const REMOTE_ADMIN_SEGMENTS: &[&str] = &[
     "contacts",
     "context-refs",
     "council",
-    // Admin-only on a paired device (work-decision queue).
     "decisions",
     "distill",
     "email",
@@ -701,37 +522,30 @@ const REMOTE_ADMIN_SEGMENTS: &[&str] = &[
     "pii",
     "quota",
     "settings",
-    // Admin-only on a paired device (scan, extraction, audit and dependency work).
     "specs",
     "team-actions",
     "team-runs",
     "team-triggers",
     "teams",
     "themes",
-    // Admin-only on a paired device (tree decision queue: the owner answering from another machine).
     "tree-decisions",
     "voice",
     "waiting",
     "web",
-    // Admin-only on a paired device: the machine-default mode of a workflow parameter, the
-    // owner door beside `settings` (the per-project routes live under `projects`).
+    // The machine-default mode of a workflow parameter, beside `settings`.
     "workflow-params",
     "workflows",
     "worktrees",
 ];
 
-/// First path segments refused to every remote device whatever its level (the hard-deny set, plus
-/// families the shell never calls), written out so the classification is total: the guard test
-/// fails on a route prefix in none of [`REMOTE_ALLOWED_SEGMENTS`], [`REMOTE_ADMIN_SEGMENTS`] and
-/// this list. The hard-deny set is host-only by nature: the shutdown/update handshake (`daemon`,
-/// `system`), machine settings and secrets (`config`), backups (`backup`, `backups`), credential
-/// minting (`api-tokens`), sidecar control (`sidecars`), messaging identity pairing (`channels`),
-/// the whole remote owner surface including `/remote/pair` (`remote`) and live browser pixels
-/// (`browser`). The rest are families the desktop shell never calls over the API (`chats` is only a
-/// shell page route; the chat API is `assistant`). `tasks` is the claim board agent sessions
-/// coordinate through; a device takes no part in it. `remote_device_permits` refuses these and
-/// anything unlisted alike; the list exists so that choice is always explicit. Only the guard test
-/// reads it, since the gate itself is an allow-list.
+/// First path segments refused to every remote device whatever its level, written out so the
+/// classification is total: the guard test fails on a route prefix in none of
+/// [`REMOTE_ALLOWED_SEGMENTS`], [`REMOTE_ADMIN_SEGMENTS`] and this list. The hard-deny set is
+/// host-only by nature (shutdown/update handshake, machine settings and secrets, backups,
+/// credential minting, sidecar control, identity pairing, the remote owner surface including
+/// `/remote/pair`, live browser pixels); the rest are families the shell never calls over the API.
+/// `remote_device_permits` refuses these and anything unlisted alike. Only the guard test reads it,
+/// since the gate itself is an allow-list.
 #[cfg_attr(not(test), allow(dead_code))]
 const REMOTE_DENIED_SEGMENTS: &[&str] = &[
     "admission",
@@ -750,6 +564,7 @@ const REMOTE_DENIED_SEGMENTS: &[&str] = &[
     "daemon",
     "fs",
     "hooks",
+    "journal",
     "machine",
     "models",
     "nodes",
@@ -771,13 +586,11 @@ const REMOTE_DENIED_SEGMENTS: &[&str] = &[
     "workflow",
 ];
 
-/// First path segments an OWNER device reaches on top of the Admin ones: the owner's own laptop
-/// doing what only the host did until now (secrets and machine settings under `config`, backups,
-/// sidecars, the shutdown/restart/update handshake, messaging identity pairing, remote device
-/// management, minting API tokens, the live browser). Every one of them is also in
-/// [`REMOTE_DENIED_SEGMENTS`], which stays the list for the non-owner levels. The agent-only
-/// families (`tasks`, `hooks`, `admission`, `verify`, ...) are in neither list for an owner: an
-/// owner is the person, never an agent. Graded as the Admin token, like the admin segments.
+/// First path segments an OWNER device reaches on top of the Admin ones: what only the host did
+/// (secrets, machine settings, backups, sidecars, shutdown handshake, pairing, device management,
+/// API-token minting, the live browser). Each is also in [`REMOTE_DENIED_SEGMENTS`], which stays the
+/// list for non-owner levels. The agent-only families are in neither list for an owner: an owner is
+/// the person, never an agent. Graded as the Admin token.
 const REMOTE_OWNER_SEGMENTS: &[&str] = &[
     "api-tokens",
     "backups",
@@ -790,14 +603,13 @@ const REMOTE_OWNER_SEGMENTS: &[&str] = &[
     "remote",
     "channels",
     "browser",
+    "journal",
 ];
 
-/// First path segments no device reaches at any level, owner included, each with the reason. An
-/// owner is the person; these belong to agent sessions or to the host's own plumbing. Together with
+/// First path segments no device reaches at any level, owner included, each with the reason. With
 /// [`REMOTE_OWNER_SEGMENTS`] they make up [`REMOTE_DENIED_SEGMENTS`] exactly (the guard test pins
-/// that), so a segment can only be refused with a written reason. `chats`, `routes` and
-/// `team-recruits` are not agent surfaces; they are listed here because the shell never calls them
-/// over the API, which is the same "no device has a use for it" answer.
+/// that). `chats`, `routes` and `team-recruits` are listed because the shell never calls them over
+/// the API. `tasks` is the agent claim board; a device takes no part in it.
 #[cfg_attr(not(test), allow(dead_code))]
 const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
     (
@@ -810,7 +622,7 @@ const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
     ),
     (
         "central",
-        "the central role and node replication surface, control token or a node device only",
+        "the central role and node replication surface: the control token or a node device, plus an owner device on the two routes in `REMOTE_OWNER_ROUTES`",
     ),
     (
         "chats",
@@ -866,10 +678,10 @@ const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
 ];
 
 mod remote;
-#[cfg(test)]
-use remote::REMOTE_DEVICE_REFUSED_ROUTES;
 use remote::REMOTE_GATEWAY_ROUTES;
 pub use remote::{DEVICE_SESSION_HEADER, RemoteDevice, remote_device_permits};
+#[cfg(test)]
+use remote::{REMOTE_DEVICE_REFUSED_ROUTES, REMOTE_OWNER_ROUTES};
 mod grave;
 pub use grave::{GRAVE_ROUTES, is_grave};
 mod chat_door;
@@ -880,6 +692,8 @@ use chat_door::{
     chat_browser_agent_admits, owner_tab_admits, owner_tab_route,
 };
 use scoped_routes::{COUNCIL_ROUTES, TEAM_ROUTES};
+mod vcs_door;
+use vcs_door::{VCS_DOOR_BODY_LIMIT, VCS_REQUESTS_ROUTE, VCS_TICKET_ROUTE, vcs_tree_run_admits};
 
 fn is_param(segment: &str) -> bool {
     segment.starts_with('{') && segment.ends_with('}')
@@ -909,8 +723,8 @@ fn path_matches(pattern: &str, path: &str, target: Target) -> bool {
 
 /// A run's key and the secret to store for it: `<run_id>.<secret>`.
 ///
-/// The id travels in the token so the lookup is by primary key rather than by the secret itself,
-/// which keeps the comparison in Rust — and constant-time — instead of in SQLite's `=`.
+/// The id travels in the token so the lookup is by primary key, which keeps the secret comparison
+/// in Rust and constant-time instead of in SQLite's `=`.
 pub fn mint_run_token(id: i64) -> (String, String) {
     let secret = mint_secret("run");
     (format!("{id}.{secret}"), secret)
@@ -992,14 +806,11 @@ fn tree_route_id<'a>(path: &'a str, head: &str, tail: &str) -> Option<&'a str> {
     (!id.is_empty() && !id.contains(['/', '%'])).then_some(id)
 }
 
-/// Whether a run key bound to a tree node may use a tree or node route: the autonomous tree run's
-/// own door. Admits exactly `POST /trees/{id}/branch_start` for the tree its node belongs to, and
-/// `PATCH /nodes/{id}` / `POST /nodes/{id}/close` for the node the run is bound to
-/// (`work_nodes.run_id`, text), and `POST /nodes` when that node is an orchestrator (the handler
-/// then requires `parent_id` to be that same node). Everything else on those families stays
-/// refused, including `POST /trees`, `POST /nodes` from a leaf-bound run and `GET /nodes/active`,
-/// and so does every error or a run bound to no node: the binding is the credential. `grants`
-/// stays pure and lists none of these.
+/// Whether a run key bound to a tree node may use a tree or node route. Admits exactly
+/// `POST /trees/{id}/branch_start` for its own tree, `PATCH /nodes/{id}` and `POST /nodes/{id}/close`
+/// for the node it is bound to (`work_nodes.run_id`, text), and `POST /nodes` when that node is an
+/// orchestrator (the handler then requires `parent_id` to be that node). Everything else, every
+/// error and a run bound to no node is refused: the binding is the credential. `grants` stays pure.
 async fn tree_run_admits(
     pool: &sqlx::SqlitePool,
     scope: &Scope,
@@ -1057,11 +868,8 @@ async fn tree_run_admits(
 
 /// A team run's key and the secret to store for it: `team:<team_run_id>.<secret>`.
 ///
-/// The prefix is not decoration. `resolve` picks the table by prefix — `api:` for durable keys, a
-/// service name for sidecars, and anything numeric for a run — and a TEXT team-run id would either
-/// collide with the numeric branch or resolve nowhere. `team:` follows the shape `api:` already
-/// established, so the comment saying the prefix "picks the table without a second marker" now
-/// names four families instead of three.
+/// `resolve` picks the table by prefix, and a bare TEXT team-run id would collide with the numeric
+/// run branch or resolve nowhere.
 pub fn mint_team_token(team_run_id: &str) -> (String, String) {
     let secret = mint_secret("team");
     (format!("team:{team_run_id}.{secret}"), secret)
@@ -1069,16 +877,13 @@ pub fn mint_team_token(team_run_id: &str) -> (String, String) {
 
 /// A process the daemon launches and hands a key of its own, rather than the control token.
 ///
-/// The telegram sidecar deliberately keeps the control token: it is the user's remote control — it
-/// approves proposals, works the kill switch and cancels runs, the same surface the shell has — so
-/// an allowlist for it would be all of Control minus a handful of routes, which reads like a
-/// boundary without being one. Narrowing it means first deciding what a chat message is allowed to
-/// do, and that is a product decision, not a plumbing one.
+/// The telegram sidecar deliberately keeps the control token: it is the user's remote control (the
+/// shell's surface), so an allowlist for it would be Control minus a few routes, a boundary in
+/// appearance only.
 ///
-/// `Council` is not a sidecar and belongs here anyway, because what this enum actually enumerates is
-/// "a subprocess of ours that must not hold the controls". A council seat is an agent CLI the daemon
-/// spawns, and the argument for scoping its key is stronger than the email sidecar's: there are up
-/// to eight of them at once, each one a model deciding what to call next.
+/// `Council` is not a sidecar but belongs here: the enum lists "a subprocess of ours that must not
+/// hold the controls", and a council seat is an agent CLI (up to eight at once) deciding what to
+/// call next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
     Email,
@@ -1113,10 +918,8 @@ impl Service {
     }
 }
 
-/// Mints a sidecar's key and stores it, replacing whatever the previous daemon left behind.
-///
-/// Returns what goes in the sidecar's environment. Called before the sidecar is spawned — a key
-/// stored afterwards would 401 whatever the sidecar did first.
+/// Mints a sidecar's key and stores it, replacing any previous one. Returns what goes in the
+/// sidecar's environment. Call before spawning: a key stored afterwards would 401.
 pub async fn mint_service_token(
     pool: &sqlx::SqlitePool,
     service: Service,
@@ -1130,14 +933,10 @@ pub async fn mint_service_token(
     Ok(format!("{}.{secret}", service.name()))
 }
 
-/// Mints a conversation's key and stores it, retiring whatever the process before it was given.
+/// Mints a conversation's key and stores it, retiring the previous one.
 ///
-/// Async and storing, like `mint_service_token` and unlike `mint_run_token`, because there is no row
-/// of its own to hang the secret on: a conversation outlives every one of its turns, and the turn
-/// rows come and go underneath it.
-///
-/// Called before the CLI is spawned. A key stored afterwards would 401 whatever the process did
-/// first, and the first thing a rooted turn does is ask the gate about its first tool call.
+/// Stored (unlike `mint_run_token`) because a conversation outlives its turn rows. Call before
+/// spawning the CLI: a key stored afterwards would 401 the first gate call.
 pub async fn mint_chat_token(
     pool: &sqlx::SqlitePool,
     chat_id: &str,
@@ -1151,33 +950,26 @@ pub async fn mint_chat_token(
     Ok(format!("chat:{chat_id}.{secret}"))
 }
 
-/// [`try_resolve`] with a database failure folded into "authenticates nothing" — the shape every
-/// test of the credential families asserts against.
+/// [`try_resolve`] with a database failure folded into "authenticates nothing".
 #[cfg(test)]
 async fn resolve(state: &AppState, presented: &str) -> Option<Scope> {
     try_resolve(state, presented).await.ok().flatten()
 }
 
 /// Resolves a presented bearer to a scope: `Ok(None)` if it authenticates nothing, `Err` if the
-/// database could not be asked. The two are kept apart because they mean opposite things to the
-/// caller: a mismatch is a refusal, while a locked or exhausted pool says nothing about the key,
-/// and answering it with 401 would make a run's hook treat a valid key as revoked.
+/// database could not be asked. A mismatch is a refusal, while a locked pool says nothing about the
+/// key, and a 401 would make a run's hook treat a valid key as revoked.
 async fn try_resolve(state: &AppState, presented: &str) -> Result<Option<Scope>, sqlx::Error> {
-    // Constant-time compare: `==` on the token short-circuits at the first differing byte, timing
-    // which leaks the secret's content one byte at a time. `ct_eq` only short-circuits on a length
-    // mismatch, and the length is not the secret.
+    // Constant-time compare: `==` short-circuits at the first differing byte, leaking the secret
+    // one byte at a time. `ct_eq` only short-circuits on length, which is not the secret.
     if bool::from(presented.as_bytes().ct_eq(state.token.0.as_bytes())) {
         return Ok(Some(Scope::Control));
     }
 
-    // Read whole, before the split every other family shares, and split from the RIGHT. The
-    // others take everything before the FIRST dot as their prefix, which is safe for a fixed
-    // service name and for an integer, and is not safe for a conversation id: ids are UUIDs today,
-    // but a dotted one would silently become somebody else's lookup rather than a failed one. The
-    // secret is `mint_secret`'s `nos_<kind>_` plus alphanumerics (or, for a key minted before the
-    // prefix, the alphanumerics alone) and can never hold a dot, so the last one is
-    // always the separator.
-    // `assistant:` shares the conversation's stored secret with `chat:` and stops at the match.
+    // Read whole, before the split every other family shares, and split from the RIGHT: the others
+    // split at the FIRST dot, which is unsafe for a conversation id (a dotted one would silently
+    // become somebody else's lookup). The secret never holds a dot, so the last one is always the
+    // separator. `assistant:` shares the conversation's stored secret with `chat:`.
     let assistant = presented.starts_with("assistant:");
     if let Some(rest) = presented
         .strip_prefix("chat:")
@@ -1191,26 +983,22 @@ async fn try_resolve(state: &AppState, presented: &str) -> Result<Option<Scope>,
                 .bind(chat_id)
                 .fetch_optional(&state.pool)
                 .await?;
-        // The secret first, and the conversation's state only after it matches. Resolving the run
-        // first would answer a caller holding no secret at all — whether this conversation is
-        // busy — by how long the refusal took. The task lookup below is chat state too, so it also
-        // comes after the secret.
+        // The secret first, the conversation's state only after it matches: otherwise a caller with
+        // no secret could learn whether the conversation is busy from the refusal's timing.
         if !stored.is_some_and(|s| bool::from(secret.as_bytes().ct_eq(s.as_bytes()))) {
             return Ok(None);
         }
         if assistant {
             return Ok(Some(Scope::Assistant));
         }
-        // Resolved when presented rather than when minted, which is the whole reason this family
-        // exists. A CLI kept alive across turns is handed its environment once, at spawn, so a key
-        // naming the turn that spawned it would still name that turn five turns later — wrong
-        // attribution, and a run key that never dies.
+        // Resolved when presented, not when minted: a CLI kept alive across turns gets its
+        // environment once at spawn, so a key naming its spawning turn would misattribute later
+        // turns and never die.
         //
         // A running turn first. Otherwise the newest live task's launcher, and only while a live
-        // process of THIS chat served it: a `running` row alone is never enough, because the row can
-        // outlive the process that held the task. Between turns with no live task, nothing — that is
-        // the rule `runs.token` already follows, kept rather than weakened. Every refusal is
-        // `Ok(None)`; only a failed query is an `Err`.
+        // process of THIS chat served it: a `running` row can outlive the process that held the
+        // task. Between turns with no live task, nothing. Every refusal is `Ok(None)`; only a failed
+        // query is an `Err`.
         let running = sqlx::query_scalar::<_, i64>(
             "SELECT id FROM runs WHERE chat_id = ? AND status = 'running' ORDER BY id DESC LIMIT 1",
         )
@@ -1239,8 +1027,8 @@ async fn try_resolve(state: &AppState, presented: &str) -> Result<Option<Scope>,
         return Ok(None);
     };
 
-    // `api:<name>` contains a colon: it is neither the integer prefix of a run nor any service
-    // name (service names are fixed enum values), so the three credential families cannot collide.
+    // `api:<name>` contains a colon, so it can collide with neither a run's integer prefix nor a
+    // service name.
     if let Some(name) = prefix.strip_prefix("api:") {
         let row = sqlx::query_as::<_, (String, String)>(
             "SELECT token, access_level FROM api_tokens WHERE name = ?",
@@ -1258,8 +1046,8 @@ async fn try_resolve(state: &AppState, presented: &str) -> Result<Option<Scope>,
             .then_some(Scope::ApiToken(level)));
     }
 
-    // `team:<id>` contains a colon for the same reason `api:<name>` does, and the id is TEXT, so
-    // without the prefix it would either be read as a service name or fail the integer parse below.
+    // `team:<id>` has a colon for the same reason, and its TEXT id would otherwise read as a
+    // service name or fail the integer parse below.
     if let Some(team_run_id) = prefix.strip_prefix("team:") {
         let row = sqlx::query_as::<_, (String, String)>(
             "SELECT token, state FROM team_runs WHERE id = ?",
@@ -1271,10 +1059,8 @@ async fn try_resolve(state: &AppState, presented: &str) -> Result<Option<Scope>,
             return Ok(None);
         };
 
-        // A team token dies with its run, for the reason the run branch below gives and more so: it
-        // lives for hours and crosses dozens of subprocesses, which makes it the longest-lived key
-        // in the house and the one that most needs the rule. `team::is_live` rather than a fourth
-        // copy of the state list.
+        // A team token dies with its run (as the run branch below), all the more as it lives for
+        // hours across many subprocesses.
         if !crate::team::is_live(&run_state) {
             return Ok(None);
         }
@@ -1282,8 +1068,8 @@ async fn try_resolve(state: &AppState, presented: &str) -> Result<Option<Scope>,
             .then_some(Scope::TeamRun(team_run_id.to_owned())));
     }
 
-    // A service name never parses as an integer and a run id always does, so the remaining prefix
-    // picks the table without a second marker to keep in sync.
+    // A service name never parses as an integer and a run id always does, so the prefix picks the
+    // table.
     if let Some(service) = Service::from_name(prefix) {
         let stored: Option<String> =
             sqlx::query_scalar("SELECT token FROM service_tokens WHERE name = ?")
@@ -1310,14 +1096,12 @@ async fn try_resolve(state: &AppState, presented: &str) -> Result<Option<Scope>,
         return Ok(None);
     };
 
-    // A run token dies with its run. Otherwise a finished run's environment — still sitting in a
-    // log, a crash dump, or a child process that outlived the CLI — would stay a working key long
-    // after the run it belonged to stopped being governed by anything.
+    // A run token dies with its run: a finished run's environment (in a log, crash dump or
+    // surviving child process) must not stay a working key.
     if status != "running" {
         return Ok(None);
     }
-    // `None` is every row written before migration 0022 and every orchestrator turn: no stored
-    // secret, so nothing to match, so the token authenticates nothing.
+    // `None` (orchestrator turns, legacy rows) has no stored secret, so it authenticates nothing.
     let Some(stored) = stored else {
         return Ok(None);
     };
@@ -1383,12 +1167,9 @@ pub async fn require_token(
         }
     }
 
-    // 403 rather than 401: the caller authenticated, it is simply not allowed here. Warned rather
-    // than silently refused, because a run reaching for a control route is the exact signature of
-    // the thing this scope exists to stop, and it should be visible when it happens.
-    // Graded against the route the router chose, not the path the client typed: see
-    // `permits_route` for the over-grant the raw path allowed. A request that matched no route has
-    // no template and falls back to its path — it is headed for a 404 either way.
+    // 403 rather than 401: the caller authenticated but is not allowed here. Warned, because a run
+    // reaching for a control route is what this scope exists to stop. Graded against the route the
+    // router chose (see `permits_route`); a request that matched no route falls back to its path.
     let mut allowed = match (req.extensions().get::<MatchedPath>(), &device) {
         // A paired device is graded by its own function: the deny list sits in front of `grants`.
         (Some(matched), Some(found)) => match &scope {
@@ -1433,6 +1214,34 @@ pub async fn require_token(
     {
         allowed =
             tree_run_admits(&state.pool, &scope, req.method(), matched, req.uri().path()).await;
+    }
+    // The tree-run vcs door: a tree node's run key queues a merge of its own branch and reads its
+    // own tickets. `POST /vcs/requests` is decided by the body, so it is read and put back.
+    if !allowed
+        && device.is_none()
+        && matches!(scope, Scope::Run(_))
+        && route
+            .as_deref()
+            .is_some_and(|r| r == VCS_REQUESTS_ROUTE || r == VCS_TICKET_ROUTE)
+    {
+        let (parts, body) = req.into_parts();
+        let bytes = match axum::body::to_bytes(body, VCS_DOOR_BODY_LIMIT).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(?scope, %error, "refused a vcs request whose body could not be read");
+                return Err(StatusCode::FORBIDDEN);
+            }
+        };
+        allowed = vcs_tree_run_admits(
+            &state.pool,
+            &scope,
+            &parts.method,
+            route.as_deref().unwrap_or_default(),
+            parts.uri.path(),
+            &bytes,
+        )
+        .await;
+        req = Request::from_parts(parts, axum::body::Body::from(bytes));
     }
     // The chat-browser door: a chat turn's run key on the session routes, for its own sessions.
     if !allowed
@@ -1485,9 +1294,8 @@ pub async fn require_token(
     {
         allowed = true;
     }
-    // Cross-channel isolation (§7.3): a channel key reaches only its own `/channels/<id>/` routes.
-    // The one 403 of this middleware that carries a body, so an adapter wired to the wrong channel
-    // can tell a misconfiguration from a missing grant.
+    // Cross-channel isolation: a channel key reaches only its own `/channels/<id>/` routes. This
+    // 403 carries a body so a misconfigured adapter can tell it from a missing grant.
     if allowed && !channel_path_admits(&scope, req.uri().path()) {
         tracing::warn!(
             ?scope,
@@ -1533,8 +1341,8 @@ pub async fn require_token(
             .into_response());
     }
 
-    // Any admitted request of a channel key is a sign of life for that adapter, not only the
-    // long-poll (E.9). Refusals above never reach this line.
+    // Any admitted request of a channel key is a sign of life for that adapter; refusals never
+    // reach this line.
     if let Scope::Service(Service::Channel(id)) = &scope {
         state.channels.presence.touch_poll(id, chrono::Utc::now());
     }
@@ -1583,7 +1391,6 @@ mod tests {
     }
 
     async fn test_state(token: &str) -> AppState {
-        // Run tokens are resolved against the `runs` table, so this can no longer be a bare pool.
         let pool = crate::testdb::fresh_pool().await;
         AppState {
             startup_config: Default::default(),
@@ -1638,41 +1445,36 @@ mod tests {
             .route("/runs", get(|| async {}).post(|| async {}))
             .route("/runs/{id}", get(|| async {}))
             .route("/route/report", get(|| async {}))
-            // A stand-in, like the gate route below: this file's tests are about who may reach a
-            // path, and the path is what `permits` matches on.
+            // Stand-in routes: these tests are about who may reach a path.
             .route("/runs/{id}/stop", get(|| async {}))
             .route("/jobs", get(|| async {}).post(|| async {}))
             .route("/webhooks/push", post(|| async {}))
             .route("/presets", get(|| async {}).post(|| async {}))
             .route("/presets/{id}/run", post(|| async {}))
             .route("/assistant/message", post(|| async {}))
-            // Literal siblings of `/runs/{id}`, mounted so the tests that
-            // they do NOT inherit the parameterised grant are answered by `require_token` rather
-            // than by the router not knowing the path.
+            // Literal siblings of `/runs/{id}`, mounted so the "no inherited grant" tests are
+            // answered by `require_token`, not by the router.
             .route("/assistant/chats", get(|| async {}))
             .route("/assistant/search", get(|| async {}))
             .route("/assistant/ide-sessions", get(|| async {}))
             .route("/runs/awaiting-approval", get(|| async {}))
             .route("/proposals", get(|| async {}))
-            // Stand-ins for the live fleet tree: these tests are about who may reach a path, and
-            // the path is what `permits` matches on.
             .route("/fleet/live", get(|| async {}))
             .route("/fleet/nodes/{id}/transcript", get(|| async {}))
             .route(
                 "/fleet/pins/{root_id}",
                 post(|| async {}).delete(|| async {}),
             )
-            // A stand-in for the real gate route: these tests are about who may reach it, and the
-            // path is what `permits` matches on.
             .route(HOOK_ROUTE, post(|| async { "decided" }))
             .route(ASK_WAIT_ROUTE, post(|| async { "waited" }))
             .route(POSTTOOLUSE_ROUTE, post(|| async { "recorded" }))
+            .route(NODE_GATE_ROUTE, post(|| async { "gated" }))
+            .route(NODE_GATE_POST_ROUTE, post(|| async { "gated-post" }))
             .route(FINDING_ROUTE, post(|| async { "noted" }))
             .route("/proposals/{id}/approve", post(|| async {}))
             .route("/worktrees/{run_id}/release", post(|| async {}))
-            // All three, because the point of the test below is that they are graded differently:
-            // reading a ticket or the queue is a read, submitting work is not, and waiting is a read
-            // that is refused anyway for holding the connection.
+            // Graded differently: reading a ticket or the queue is a read, submitting is not, and
+            // waiting is refused for holding the connection.
             .route("/vcs/requests", get(|| async {}).post(|| async {}))
             .route("/vcs/requests/{id}", get(|| async {}))
             .route("/vcs/requests/{id}/wait", get(|| async {}))
@@ -1686,18 +1488,15 @@ mod tests {
             .route("/email/incoming", post(|| async { "" }))
             .route("/email/triage", post(|| async {}))
             .route("/email/{id}/attachments", get(|| async {}))
-            // The five a team run reaches beside `/files`, plus the one it must never reach.
-            // `/email/{id}` sits beside `/email/{id}/attachments` on purpose: the table is matched
-            // segment by segment, so a scope holding the shorter pattern must not inherit the
-            // longer one.
+            // `/email/{id}` sits beside `/email/{id}/attachments` on purpose: a scope holding the
+            // shorter pattern must not inherit the longer one.
             .route("/email/queue", get(|| async {}))
             .route("/email/{id}", get(|| async {}))
             .route("/email/send", post(|| async {}))
             .route("/web/search", post(|| async {}))
             .route("/web/read", post(|| async {}))
             .route("/loadout/tool-requests", post(|| async {}))
-            // The tree and node routes, mounted so the tree-run door's refusals are refusals of
-            // routes that exist rather than 404s.
+            // Mounted so the tree-run door's refusals are not 404s.
             .route("/trees", post(|| async {}))
             .route("/trees/{id}/branch_start", post(|| async {}))
             .route("/nodes", post(|| async {}))
@@ -1707,9 +1506,7 @@ mod tests {
             // A stand-in: the door is decided by the run's `run_loadout` row, not by a scope table.
             .route("/context/read", post(|| async {}))
             .route("/team-files/read", post(|| async {}))
-            // Registered with both methods, so the negative assertion below — a department may POST
-            // an action and may not LIST the queue — is answered by `permits` rather than by the
-            // router not knowing the path.
+            // Both methods, so a department's POST-yes/LIST-no is answered by `permits`.
             .route("/team-actions", post(|| async {}).get(|| async {}))
             .route("/team-notes", post(|| async {}))
             .route("/team-reports", post(|| async {}))
@@ -1724,9 +1521,7 @@ mod tests {
             .route("/files/restore", post(|| async {}))
             .route("/api-tokens", get(|| async {}).post(|| async {}))
             .route("/api-tokens/{name}", axum::routing::delete(|| async {}))
-            // The browser pillar, mounted so the refusals below are refusals of a route that
-            // exists. Without these the assertions would pass against a 404 that never reached the
-            // classifier, which is the shape of a test that stops noticing.
+            // Mounted so refusals are not 404s that never reached the classifier.
             .route("/browser/open", post(|| async {}))
             .route("/browser/act", post(|| async {}))
             .route("/browser/look", post(|| async {}))
@@ -1749,8 +1544,7 @@ mod tests {
             .route("/browser/embedded/requests/{id}/ack", post(|| async {}))
             .route("/browser/embedded/sessions/{id}/closed", post(|| async {}))
             .route("/browser/embedded/sessions/{id}/owner", post(|| async {}))
-            // The remote owner surface and its device-facing routes, plus the owner-only families
-            // the deny list names, so the refusals below are refusals of routes that exist.
+            // The remote owner surface plus the owner-only families, so refusals are not 404s.
             .route("/remote/pair", post(|| async {}))
             .route("/remote/session", get(|| async {}))
             .route("/remote/logout", post(|| async {}))
@@ -1794,12 +1588,8 @@ mod tests {
         (id, token)
     }
 
-    /// A team run in the state a real one is in while its specialists work, with the whole chain
-    /// above it — agent, team, run — written out rather than faked.
-    ///
-    /// The chain is spelled in full even though this pool has foreign keys off, so that the day
-    /// somebody turns them on here these tests do not become the ones that mysteriously fail.
-    /// Returns what a specialist's CLI would find in its environment.
+    /// A live team run with its whole agent, team, run chain written out (even though foreign keys
+    /// are off here). Returns what a specialist's CLI would find in its environment.
     async fn live_team_run_with_token(state: &AppState, id: &str) -> String {
         sqlx::query(
             "INSERT OR IGNORE INTO agents
@@ -1925,8 +1715,7 @@ mod tests {
         super::remote_device_permits(ApiTokenLevel::Admin, true, false, method, route)
     }
 
-    /// Route templates under each owner segment, taken from `REMOTE_OWNER_ONLY` and the restart
-    /// route added later.
+    /// Route templates under each owner segment.
     const OWNER_ROUTES: &[(&str, &str)] = &[
         ("POST", "/daemon/shutdown"),
         ("POST", "/daemon/update"),
@@ -1945,6 +1734,8 @@ mod tests {
         ("GET", "/fs/dirs"),
         ("POST", "/channels/{channel}/pairing"),
         ("GET", "/browser/sessions/{id}/live"),
+        ("GET", "/journal/briefing"),
+        ("POST", "/journal/seen"),
         ("POST", "/remote/pairing-codes"),
         ("GET", "/remote/devices"),
         ("DELETE", "/remote/devices/{id}"),
@@ -2334,9 +2125,8 @@ mod tests {
         }
     }
 
-    /// Every entry names a route the daemon really registers, with that method: the table cannot
-    /// drift into protecting a path nobody serves while the real one is left open. Read from the
-    /// production source the way `every_route_prefix_is_classified_for_remote_devices` reads it.
+    /// Every entry names a route the daemon really registers, with that method, so the table cannot
+    /// protect a path nobody serves while the real one is open. Read from the production source.
     #[test]
     fn every_grave_route_is_a_registered_route() {
         fn walk(dir: &std::path::Path, found: &mut Vec<(String, String)>) {
@@ -2642,8 +2432,33 @@ mod tests {
         );
     }
 
-    /// `vcs` is open to devices (owner's call 2026-10-28) but still graded by level: a read-only
-    /// phone lists and reads queue requests, never waits on one, submits one or approves one.
+    /// The owner-device exception under `central` is exactly two routes, and `central` stays a
+    /// denied segment: the exception is the only way in.
+    #[test]
+    fn remote_owner_routes_are_exactly_the_two_and_sit_in_agent_only_central() {
+        assert_eq!(
+            REMOTE_OWNER_ROUTES,
+            [
+                (Method::POST, "/central/projects/{uid}/take"),
+                (Method::GET, "/central/clone-default"),
+            ]
+        );
+        for (_, route) in REMOTE_OWNER_ROUTES {
+            assert_eq!(
+                route.trim_start_matches('/').split('/').next(),
+                Some("central")
+            );
+        }
+        assert!(
+            REMOTE_AGENT_ONLY_SEGMENTS
+                .iter()
+                .any(|(segment, _)| *segment == "central")
+        );
+        assert!(REMOTE_DENIED_SEGMENTS.contains(&"central"));
+    }
+
+    /// `vcs` is open to devices but graded by level: a read-only phone lists and reads queue
+    /// requests, never waits on one, submits one or approves one.
     #[test]
     fn remote_device_reaches_the_vcs_queue_graded_by_level() {
         assert!(remote_device_permits(
@@ -2675,9 +2490,7 @@ mod tests {
     }
 
     /// An Admin device is graded by explicit lists, not a deny-list: `hooks` and any route family
-    /// nobody listed are refused to every level. (`loadout` and `files` moved to
-    /// [`REMOTE_ADMIN_SEGMENTS`] on 2026-10-29, so they are refused only below Admin; see
-    /// `remote_non_admin_devices_do_not_reach_admin_segments`.)
+    /// nobody listed are refused to every level.
     #[test]
     fn remote_admin_device_is_refused_hooks_and_unlisted_families() {
         for level in ALL_LEVELS {
@@ -2695,8 +2508,7 @@ mod tests {
         }
     }
 
-    /// Real route templates of working surfaces an Admin device reaches (owner decision
-    /// 2026-10-29): chat API (`assistant`), files, knowledge.
+    /// Real route templates of working surfaces an Admin device reaches: chat API, files, knowledge.
     const REMOTE_ADMIN_WORKING_ROUTES: &[(&str, &str)] = &[
         ("GET", "/assistant/chats"),
         ("POST", "/assistant/chats"),
@@ -2775,9 +2587,8 @@ mod tests {
         }
     }
 
-    /// Each refusal inside an admin segment names a route the daemon really registers and is
-    /// refused at every level: a renamed handler must not leave a refusal pointing at nothing while
-    /// the new path falls through to the admin grant.
+    /// Each refusal inside an admin segment names a route the daemon really registers, so a renamed
+    /// handler cannot leave a refusal pointing at nothing while the new path falls to the admin grant.
     #[test]
     fn remote_refused_routes_are_registered_and_refused_at_every_level() {
         fn collect(dir: &std::path::Path, routes: &mut Vec<String>) {
@@ -2851,10 +2662,9 @@ mod tests {
         }
     }
 
-    /// The per-conversation compaction switch sits under `assistant`, so it is classified by the
-    /// segment lists and needs no entry of its own: only an Admin device reaches it, and no scoped
-    /// API token (read-only or run-creating) has it in a table. Pinned because a future table entry
-    /// would quietly open a chat write to keys minted for reading.
+    /// The per-conversation compaction switch sits under `assistant`: only an Admin device reaches
+    /// it, and no scoped API token has it in a table. Pinned because a future table entry would
+    /// quietly open a chat write to keys minted for reading.
     #[test]
     fn the_auto_compact_switch_is_an_admin_only_chat_write() {
         let route = "/assistant/chats/{chat_id}/auto-compact";
@@ -2881,9 +2691,8 @@ mod tests {
         ));
     }
 
-    /// Owner decision: a remote device with the Admin role may read and edit `/settings`; the lower
-    /// roles may not, reads included (a settings document holds shortcuts, accounts and gate
-    /// commands). Every route the settings router registers is covered.
+    /// An Admin device may read and edit `/settings`; lower roles may not, reads included (a
+    /// settings document holds shortcuts, accounts and gate commands).
     #[test]
     fn remote_admin_device_reaches_settings_and_lower_roles_do_not() {
         let routes = [
@@ -2997,10 +2806,8 @@ mod tests {
 
     /// Every first segment the daemon registers is classified for devices: in
     /// [`REMOTE_ALLOWED_SEGMENTS`] or [`REMOTE_DENIED_SEGMENTS`]. Axum cannot enumerate a built
-    /// router, so this scans the sources under `core/src` for `.route(` followed by a `"/..."`
-    /// literal (production code only: each file is cut at its first `#[cfg(test)]`), at test time
-    /// so a new file is covered without touching this test. A new route family fails here until it
-    /// is put in one list on purpose.
+    /// router, so this scans `core/src` for `.route(` followed by a `"/..."` literal (production
+    /// code only), so a new file is covered. A new route family fails here until listed.
     #[test]
     fn every_route_prefix_is_classified_for_remote_devices() {
         fn walk(dir: &std::path::Path, found: &mut std::collections::BTreeSet<String>) {
@@ -3163,8 +2970,7 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
-    /// The three lists are pairwise disjoint, and the hard-deny set (owner decision 2026-10-29)
-    /// never leaks into the allowed or admin lists.
+    /// The three lists are pairwise disjoint, and the hard-deny set never leaks into the allowed or admin lists.
     #[test]
     fn remote_segment_lists_are_disjoint_and_the_hard_deny_set_stays_denied() {
         for segment in REMOTE_ALLOWED_SEGMENTS {
@@ -3472,9 +3278,8 @@ mod tests {
             .status()
     }
 
-    /// An autonomous run in a tree may start child branches of ITS OWN tree: the run key of a run
-    /// bound to a node of tree X is admitted on `/trees/X/branch_start`, and refused (403) on the
-    /// branch_start of another tree. Fails today: `grants` lists no tree route for `Scope::Run`.
+    /// A run bound to a node of tree X is admitted on `/trees/X/branch_start` and refused (403) on
+    /// another tree's.
     #[tokio::test]
     async fn tree_run_key_may_start_branches_of_its_own_tree_only() {
         let state = test_state("owner-token").await;
@@ -3497,6 +3302,169 @@ mod tests {
             status_with_json(&app, "POST", "/trees/no-such-tree/branch_start", &key).await,
             StatusCode::FORBIDDEN,
             "a tree that does not exist"
+        );
+    }
+
+    async fn seed_run_worktree(state: &AppState, run: i64, project: &str, branch: &str) {
+        sqlx::query(
+            "INSERT INTO worktrees (owner_kind, owner_id, project_id, project_root, path, branch,
+                                    created_at)
+             VALUES ('run', ?, ?, 'C:/p', 'C:/p/wt', ?, '2026-01-01T00:00:00Z')",
+        )
+        .bind(run)
+        .bind(project)
+        .bind(branch)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_vcs_ticket(state: &AppState, run: i64) -> i64 {
+        sqlx::query(
+            "INSERT INTO vcs_requests (op, args, project_id, project_root, origin, run_id, status,
+                                       created_at)
+             VALUES ('merge', '{}', 'p', 'C:/p', 'run', ?, 'queued', '2026-01-01T00:00:00Z')",
+        )
+        .bind(run)
+        .execute(&state.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid()
+    }
+
+    async fn post_vcs(app: &Router, key: &str, body: serde_json::Value) -> StatusCode {
+        app.clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/vcs/requests")
+                    .header("Authorization", format!("Bearer {key}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// A tree node's run key queues a merge of its OWN worktree branch and nothing else.
+    #[tokio::test]
+    async fn tree_run_key_may_queue_a_merge_of_its_own_branch_only() {
+        let state = test_state("owner-token").await;
+        let app = protected_router(state.clone());
+        seed_tree(&state, "tree-x", "root-x").await;
+        let (id, key) = running_run_with_token(&state).await;
+        seed_tree_node(&state, "leaf-x", "root-x", Some("tree-x"), Some(id)).await;
+        seed_run_worktree(&state, id, "p", "tree/x/leaf").await;
+        let merge = |project: &str, source: &str| {
+            serde_json::json!({
+                "project_id": project,
+                "operation": { "op": "merge", "source": source, "target": "master" },
+            })
+        };
+
+        assert_eq!(
+            post_vcs(&app, &key, merge("p", "tree/x/leaf")).await,
+            StatusCode::OK,
+            "its own branch"
+        );
+        assert_eq!(
+            post_vcs(&app, &key, merge("p", "tree/y/other")).await,
+            StatusCode::FORBIDDEN,
+            "another branch"
+        );
+        assert_eq!(
+            post_vcs(&app, &key, merge("q", "tree/x/leaf")).await,
+            StatusCode::FORBIDDEN,
+            "another project"
+        );
+        for operation in [
+            serde_json::json!({ "op": "push", "remote": "origin", "branch": "tree/x/leaf" }),
+            serde_json::json!({ "op": "branch-delete", "branch": "tree/x/leaf" }),
+            serde_json::json!({ "op": "rebase", "branch": "tree/x/leaf", "onto": "master" }),
+        ] {
+            assert_eq!(
+                post_vcs(
+                    &app,
+                    &key,
+                    serde_json::json!({ "project_id": "p", "operation": operation })
+                )
+                .await,
+                StatusCode::FORBIDDEN,
+                "an operation other than merge"
+            );
+        }
+        assert_eq!(
+            post_vcs(&app, &key, serde_json::json!("not an object")).await,
+            StatusCode::FORBIDDEN,
+            "a malformed body"
+        );
+        assert_eq!(
+            status_with_json(&app, "POST", "/vcs/requests/7/approve", &key).await,
+            StatusCode::FORBIDDEN,
+            "another vcs route"
+        );
+    }
+
+    /// A plain run (bound to no node) and a node whose worktree is gone get nothing; a tree node
+    /// reads only the tickets its own run submitted.
+    #[tokio::test]
+    async fn vcs_door_needs_a_node_binding_and_a_live_worktree_and_reads_own_tickets_only() {
+        let state = test_state("owner-token").await;
+        let app = protected_router(state.clone());
+        seed_tree(&state, "tree-x", "root-x").await;
+        let (loose, loose_key) = running_run_with_token(&state).await;
+        seed_run_worktree(&state, loose, "p", "feat/loose").await;
+        let body = serde_json::json!({
+            "project_id": "p",
+            "operation": { "op": "merge", "source": "feat/loose", "target": "master" },
+        });
+        assert_eq!(
+            post_vcs(&app, &loose_key, body.clone()).await,
+            StatusCode::FORBIDDEN,
+            "a run bound to no node"
+        );
+
+        let (id, key) = running_run_with_token(&state).await;
+        seed_tree_node(&state, "leaf-x", "root-x", Some("tree-x"), Some(id)).await;
+        seed_run_worktree(&state, id, "p", "tree/x/leaf").await;
+        sqlx::query("UPDATE worktrees SET removed_at = '2026-01-02T00:00:00Z' WHERE owner_id = ?")
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let removed = serde_json::json!({
+            "project_id": "p",
+            "operation": { "op": "merge", "source": "tree/x/leaf", "target": "master" },
+        });
+        assert_eq!(
+            post_vcs(&app, &key, removed).await,
+            StatusCode::FORBIDDEN,
+            "a removed worktree"
+        );
+
+        let own = seed_vcs_ticket(&state, id).await;
+        let foreign = seed_vcs_ticket(&state, loose).await;
+        assert_eq!(
+            status_with_json(&app, "GET", &format!("/vcs/requests/{own}"), &key).await,
+            StatusCode::OK,
+            "its own ticket"
+        );
+        assert_eq!(
+            status_with_json(&app, "GET", &format!("/vcs/requests/{foreign}"), &key).await,
+            StatusCode::FORBIDDEN,
+            "another run's ticket"
+        );
+        assert_eq!(
+            status_with_json(&app, "GET", &format!("/vcs/requests/{own}"), &loose_key).await,
+            StatusCode::FORBIDDEN,
+            "a run bound to no node"
+        );
+        assert_eq!(
+            status_with_json(&app, "GET", &format!("/vcs/requests/{own}/wait"), &key).await,
+            StatusCode::FORBIDDEN,
+            "the wait route stays closed"
         );
     }
 
@@ -3528,8 +3496,7 @@ mod tests {
         );
     }
 
-    /// A tree run closes and updates ITS OWN node, and no node of another tree. Fails today for the
-    /// same reason: no `/nodes*` route is open to `Scope::Run`.
+    /// A tree run closes and updates ITS OWN node, and no node of another tree.
     #[tokio::test]
     async fn tree_run_key_may_close_and_update_its_own_node_only() {
         let state = test_state("owner-token").await;
@@ -3589,7 +3556,7 @@ mod tests {
         );
     }
 
-    /// A leaf cannot open nodes (Spec acceptance 4).
+    /// A leaf cannot open nodes.
     #[tokio::test]
     async fn a_leaf_run_key_may_not_post_nodes() {
         let state = test_state("owner-token").await;
@@ -3731,8 +3698,7 @@ mod tests {
 
     #[test]
     fn loadout_routes_and_owner_routes_are_in_no_scope_table() {
-        // Passes before the feature exists, by design: it pins that the tables stay pure and the
-        // loadout door is decided elsewhere.
+        // Pins that the tables stay pure and the loadout door is decided elsewhere.
         let run = Scope::Run(7);
         let team = Scope::TeamRun("team-1".to_owned());
         assert!(!permits(&run, &Method::POST, "/loadout/tool-requests"));
@@ -3802,9 +3768,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// The new door, checked the same way `rejects_missing_token` checks every other one: a hook
-    /// call reporting an outcome is exactly as unauthenticated without a bearer token as any other
-    /// request, and this route must not have grown an exception for it.
+    /// The outcome-report hook is as unauthenticated without a bearer token as any other route.
     #[tokio::test]
     async fn posttooluse_route_rejects_missing_token() {
         let app = protected_router(test_state("expected-token").await);
@@ -3837,10 +3801,9 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// A database that cannot be asked says nothing about the key, so it must not answer as if the
-    /// key were wrong: 401 makes a run's hook treat a valid key as refused and block the call. A
-    /// closed pool stands in for a locked or exhausted one; an unknown key stays a plain 401, and a
-    /// bearer that needs no lookup at all is unaffected by the outage.
+    /// A database that cannot be asked must not answer as if the key were wrong: 401 makes a run's
+    /// hook block the call. A closed pool stands in for a locked one; an unknown key stays 401, and
+    /// a bearer needing no lookup is unaffected.
     #[tokio::test]
     async fn a_database_failure_answers_503_and_an_unknown_token_still_401() {
         async fn status_of(app: &Router, bearer: &str) -> StatusCode {
@@ -3939,12 +3902,9 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    /// The whole point of the scope. A `worktree` or `shadow` run has a Bash tool and the classifier
-    /// permits `echo $NUCLEOS_DAEMON_TOKEN`, so whatever is in its environment must be assumed
-    /// published. What it opens is seven routes: three are the same conversation about its own tool
-    /// calls, the fourth leaves one evidenced fact inside its own job, the next two ask the daemon
-    /// to verify a worktree and read the ticket back, and the last files a workflow ledger record
-    /// against that worktree.
+    /// A `worktree` or `shadow` run has a Bash tool and the classifier permits
+    /// `echo $NUCLEOS_DAEMON_TOKEN`, so its environment must be assumed published. Its key opens
+    /// only the seven run routes.
     #[tokio::test]
     async fn a_run_token_opens_the_gate_route_and_nothing_else() {
         let state = test_state("control-token").await;
@@ -3956,15 +3916,13 @@ mod tests {
             StatusCode::OK,
             "a run must still be able to ask the gate about its own tool call"
         );
-        // The second half of that same question. The gate answers in milliseconds because the hook
-        // can only wait five seconds; a call somebody has to say yes to comes back here instead, and
-        // this call blocks until they do.
+        // The blocking wait for a person's answer.
         assert_eq!(
             status_of(&app, "POST", ASK_WAIT_ROUTE, &run_token).await,
             StatusCode::OK,
             "a run must be able to wait for the answer it was told to wait for"
         );
-        // The third leg: reporting back what the tool call it asked about actually did.
+        // Reporting back what the tool call actually did.
         assert_eq!(
             status_of(&app, "POST", POSTTOOLUSE_ROUTE, &run_token).await,
             StatusCode::OK,
@@ -3986,27 +3944,16 @@ mod tests {
         );
     }
 
-    /// The door a job route must never open: an autonomous run asking for a job.
-    ///
-    /// Each job starts runs, so a run that could start jobs is a self-replication machine — and not
-    /// one brake in this house counts recursion. The budget counts dollars, the WIP limit counts
-    /// unreviewed proposals, and the slot ceiling counts pieces of work in flight.
-    ///
-    /// **Honest note on what this test is worth.** It passes before `POST /jobs` was added to any
-    /// table as well as after, because `permits` gives `Scope::Run` a small, named list of routes
-    /// (`HOOK_ROUTE`, `ASK_WAIT_ROUTE`, `POSTTOOLUSE_ROUTE`, `FINDING_ROUTE`) and everything else is
-    /// refused by construction. So it did not drive the change and it is not evidence the change
-    /// works — it is a pin, and its value is the day somebody widens `Scope::Run` further and has
-    /// to decide, in front of this assertion, whether jobs are on the list. The test that DID have
-    /// to fail first is the one below it.
+    /// An autonomous run must never reach a job route: each job starts runs, and no brake counts
+    /// recursion. This is a pin, not a driver: `Scope::Run` has a small named list and everything
+    /// else is refused by construction, so it matters the day somebody widens that list.
     #[tokio::test]
     async fn a_run_token_cannot_ask_for_a_job() {
         let state = test_state("control-token").await;
         let (_, run_token) = running_run_with_token(&state).await;
         let app = protected_router(state);
 
-        // 403 rather than 401: it authenticated perfectly well. It is simply not something that
-        // gets to ask for a night's work.
+        // 403 rather than 401: it authenticated, it is just not allowed.
         assert_eq!(
             status_of(&app, "POST", "/jobs", &run_token).await,
             StatusCode::FORBIDDEN
@@ -4017,8 +3964,8 @@ mod tests {
         );
     }
 
-    /// The agent catalogue is the owner's, and stays that way by being in no scope table. Asserted
-    /// rather than left to the absence of a line, because an absence does not fail when it ends.
+    /// The agent catalogue is the owner's: in no scope table. Asserted because an absence does not
+    /// fail when it ends.
     #[test]
     fn no_scoped_key_reaches_the_agent_catalogue() {
         for path in ["/agents", "/agents/copywriter"] {
@@ -4037,10 +3984,7 @@ mod tests {
         }
     }
 
-    /// The grant that this change actually makes, and the one that failed before it.
-    ///
-    /// A job is several runs over one worktree, so the key that buys runs buys it. Asserting the
-    /// refusals beside it is what stops this from reading as "run-creating became admin".
+    /// A run-creating key may create jobs; the refusals beside it show it is not admin.
     #[tokio::test]
     async fn a_run_creating_api_key_may_ask_for_a_job() {
         let state = test_state("control-token").await;
@@ -4059,8 +4003,7 @@ mod tests {
         );
     }
 
-    /// A run's environment outlives the run — in a log, a crash dump, a child process that survived
-    /// the CLI. The key must not.
+    /// A run's environment outlives the run (log, crash dump, surviving child); the key must not.
     #[tokio::test]
     async fn a_run_token_stops_working_when_its_run_stops_running() {
         let state = test_state("control-token").await;
@@ -4106,10 +4049,8 @@ mod tests {
         .last_insert_rowid()
     }
 
-    /// A CLI kept alive across turns is handed its environment once, at spawn, so a key naming the
-    /// turn that spawned it would still be presented five turns later. This key names the
-    /// CONVERSATION and is resolved, when presented, to whatever turn of it is running — so what
-    /// the gate is told is what is actually happening, not what was happening at spawn.
+    /// This key names the CONVERSATION and resolves, when presented, to whatever turn of it is
+    /// running, not the turn that spawned the CLI.
     #[tokio::test]
     async fn a_chat_key_names_whichever_turn_of_that_conversation_is_running() {
         let state = test_state("control-token").await;
@@ -4129,9 +4070,7 @@ mod tests {
         assert_eq!(resolve(&state, &key).await, Some(Scope::Run(second)));
     }
 
-    /// The rule `runs.token` follows, kept rather than weakened: between turns there is nothing for
-    /// this key to name, so it authenticates nothing. A living process idling between turns holds a
-    /// key that opens no door until somebody speaks to it again.
+    /// Between turns there is nothing for this key to name, so it authenticates nothing.
     #[tokio::test]
     async fn a_chat_key_authenticates_nothing_between_turns() {
         let state = test_state("control-token").await;
@@ -4150,8 +4089,7 @@ mod tests {
         assert_eq!(resolve(&state, &key).await, None);
     }
 
-    /// Two conversations answering at once is the ordinary case, not the exotic one. A key that
-    /// resolved to "some running assistant turn" would let either of them act as the other.
+    /// Two conversations answering at once must not act as each other.
     #[tokio::test]
     async fn a_chat_key_cannot_reach_another_conversations_turn() {
         let state = test_state("control-token").await;
@@ -4166,8 +4104,7 @@ mod tests {
         assert_ne!(ours, theirs);
     }
 
-    /// A process that died leaves its secret in whatever outlived it. The successor's spawn must
-    /// take that key out of service, which is why minting replaces rather than adds.
+    /// A dead process leaves its secret in whatever outlived it, so minting replaces rather than adds.
     #[tokio::test]
     async fn minting_a_conversations_key_again_retires_the_one_before_it() {
         let state = test_state("control-token").await;
@@ -4180,9 +4117,8 @@ mod tests {
         assert!(resolve(&state, &second).await.is_some());
     }
 
-    /// Every other family takes what is before the FIRST dot as its prefix. A conversation id is
-    /// the one prefix a person could one day choose, so this family splits from the right — and a
-    /// dotted id must resolve to itself rather than to a truncated stranger.
+    /// This family splits from the right, so a dotted conversation id resolves to itself rather than
+    /// to a truncated stranger.
     #[tokio::test]
     async fn a_chat_key_survives_a_conversation_id_with_a_dot_in_it() {
         let state = test_state("control-token").await;
@@ -4198,9 +4134,8 @@ mod tests {
         assert_eq!(resolve(&state, &truncated).await, None);
     }
 
-    /// It resolves to `Scope::Run`, so it inherits that scope's one route and nothing else. Asserted
-    /// rather than assumed: this key is carried by turns that DO have Bash, Read and Write, which is
-    /// exactly the population that could look at its own environment and try the rest of the house.
+    /// It resolves to `Scope::Run`, so it inherits that scope's routes and nothing else. Asserted
+    /// because turns carrying it DO have Bash, Read and Write and could read their own environment.
     #[tokio::test]
     async fn a_chat_key_opens_the_gate_route_and_nothing_else() {
         let state = test_state("control-token").await;
@@ -4212,8 +4147,7 @@ mod tests {
             status_of(&app, "POST", HOOK_ROUTE, &key).await,
             StatusCode::OK
         );
-        // 403 and not 401, for the reason the run token's own test gives: it authenticated. Which
-        // is the point being asserted — it authenticates as a RUN, and a run may not approve.
+        // 403 not 401: it authenticates as a RUN, and a run may not approve.
         assert_eq!(
             status_of(&app, "POST", "/proposals/7/approve", &key).await,
             StatusCode::FORBIDDEN
@@ -4302,8 +4236,7 @@ mod tests {
         assert!(!permits(&scope, &Method::POST, "/status"));
     }
 
-    /// A stop report is a read of rows that already happened, not an action — so the weakest key
-    /// reaches it, the same as `GET /runs/{id}` beside it in the table.
+    /// A stop report is a read of past rows, so the weakest key reaches it like `GET /runs/{id}`.
     #[test]
     fn a_read_only_api_key_may_read_why_a_run_stopped() {
         let scope = Scope::ApiToken(ApiTokenLevel::ReadOnly);
@@ -4413,15 +4346,9 @@ mod tests {
         }
     }
 
-    /// §11 item 9, asked of a real token through the real middleware rather than of `permits`.
-    ///
-    /// The unit test above and this one are not the same assertion twice. `permits` answers about a
-    /// PATTERN; a request carries a path, and between them sit the token store, the middleware and
-    /// axum's matcher. A route graded correctly in the table and mounted where the matcher never
-    /// hands it that pattern would pass the test above and `401` here.
-    ///
-    /// The write beside it is what makes the read mean anything: the same key must NOT be able to
-    /// cancel the run it can read about.
+    /// Asked of a real token through the real middleware rather than of `permits`: `permits`
+    /// answers about a PATTERN, while a request passes the token store, middleware and axum's
+    /// matcher. The same key must NOT be able to cancel the run it can read about.
     #[tokio::test]
     async fn a_read_only_key_reads_a_stop_report_over_http_and_still_cannot_act() {
         let state = test_state("control-token").await;
@@ -4442,16 +4369,10 @@ mod tests {
 
     /// Sending is Admin-only by construction: `POST /email/send` is in NEITHER table.
     ///
-    /// The same deliberate omission `POST /runs/{id}/message` is documented for above
-    /// `RUN_CREATING_ROUTES`, and for the same reason. A run-creating key authorises the prompt it
-    /// supplies at the moment it supplies it; a message leaving this machine under the owner's own
-    /// address is not something that key ever bought, and it is the one act in this pillar the
-    /// mailbox's owner cannot undo. The email sidecar is on the list too, and is the sharpest case:
-    /// it is the process that parses MIME written by strangers, so it must not hold the key to the
-    /// route that replies to them.
-    ///
-    /// Asserting the two tables' membership as well as `permits` is the point — the rule here is an
-    /// absence, and an absence is what a later edit adds a line to without noticing.
+    /// A message leaving under the owner's address is not something a run-creating key bought and
+    /// cannot be undone; the email sidecar, which parses MIME from strangers, is the sharpest case.
+    /// Table membership is asserted as well as `permits`, since an absence is what a later edit
+    /// adds a line to without noticing.
     #[test]
     fn sending_mail_is_out_of_reach_of_every_scope_below_admin() {
         const SEND_ROUTE: &str = "/email/send";
@@ -4490,16 +4411,9 @@ mod tests {
 
     /// A queue a read-only key can drive is not a brake.
     ///
-    /// Written here rather than beside the handlers because `protected_router` and `status_of` are
-    /// private to this module — and because nothing else would catch the mistake. Nothing in the
-    /// crate links `build_router` to these tables: the exactness test above walks `READ_ONLY_ROUTES`
-    /// and never the axum router.
-    ///
-    /// Note which direction the danger runs. `permits` is default-deny, so a route added to
-    /// `http.rs` and forgotten here is *over*-protected — reachable only by Control and Admin, which
-    /// is annoying rather than dangerous. The dangerous edit is the opposite one: adding a line to
-    /// the table for a route that should not have been graded a read. That is what these assertions
-    /// pin, and `/wait` below is the one most likely to attract it.
+    /// Nothing in the crate links `build_router` to these tables. `permits` is default-deny, so a
+    /// forgotten route is over-protected; the dangerous edit is adding a line for a route that
+    /// should not be graded a read. These assertions pin that, and `/wait` is the likeliest.
     #[tokio::test]
     async fn a_read_only_api_key_may_read_a_vcs_ticket_but_not_queue_work() {
         let state = test_state("control-token").await;
@@ -4521,11 +4435,8 @@ mod tests {
             StatusCode::FORBIDDEN,
             "submitting an operation to the queue is not a read"
         );
-        // The route the table's comment spends six lines justifying, and the only one whose
-        // exclusion is a judgement rather than a category: it reads the same row as `{id}`, so
-        // nothing about *what* it returns argues for refusing it. What argues is that it holds the
-        // connection for up to 45 seconds. Without this assertion, adding it to READ_ONLY_ROUTES
-        // some later afternoon would be a green-suite change.
+        // Excluded as a judgement, not a category: it reads the same row as `{id}` but holds the
+        // connection for up to 45 seconds. Without this, listing it would be a green-suite change.
         assert_eq!(
             status_of(&app, "GET", "/vcs/requests/7/wait", &token).await,
             StatusCode::FORBIDDEN,
@@ -4574,10 +4485,8 @@ mod tests {
 
     /// Reading capacity is a read; touching the budget is not.
     ///
-    /// The two travel together on the canvas — the header shows occupancy and budget side by side —
-    /// and that is why it is worth saying they are not the same grade. `GET /autopilot/budget` is
-    /// outside this table on purpose, together with reading the kill switch, because the package
-    /// treats the control commands as one family.
+    /// `GET /autopilot/budget` is outside this table on purpose, with the kill switch read, as one
+    /// control family.
     #[test]
     fn reading_capacity_is_a_read_and_reading_the_budget_is_not() {
         let scope = Scope::ApiToken(ApiTokenLevel::ReadOnly);
@@ -4587,9 +4496,8 @@ mod tests {
 
     /// Reading the day and reading where the owner stopped are reads; moving the marker is not.
     ///
-    /// The POST changes nothing but a number, and it is still outside the table: what the owner has
-    /// seen is the owner's to say, and a script holding a read-only key that could mark everything
-    /// read would hide exactly the lines the page exists to surface.
+    /// The POST is outside the table: a read-only key that could mark everything read would hide
+    /// the lines the page exists to surface.
     #[test]
     fn the_feed_timeline_and_its_marker_are_reads_and_moving_the_marker_is_not() {
         let scope = Scope::ApiToken(ApiTokenLevel::ReadOnly);
@@ -4642,26 +4550,22 @@ mod tests {
             ("DELETE", "/files"),
             ("GET", "/files/trash"),
             ("POST", "/files/restore"),
-            // The browser, all of it, including the two reads. `GET /web/pages` beside it IS an
-            // allowlisted read, and the difference is what these routes disclose: the pages a
-            // machine has fetched, against the list of hosts a person has accounts on and the
-            // sessions currently open in their name.
+            // The browser, including its two reads: they disclose hosts a person has accounts on and
+            // sessions open in their name, unlike `GET /web/pages`.
             ("POST", "/browser/open"),
             ("POST", "/browser/act"),
             ("POST", "/browser/look"),
             ("POST", "/browser/revoke"),
-            // The wheel. `/keep` is the one that grows the allowlist, and a read-only key reaching
-            // it would be a read-only key granting a host permanent access to the profile that
-            // holds the owner's logins.
+            // `/keep` grows the allowlist: reaching it would let a read-only key grant a host
+            // permanent access to the profile holding the owner's logins.
             ("POST", "/browser/forget"),
             ("POST", "/browser/handoff"),
             ("POST", "/browser/return"),
             ("POST", "/browser/keep"),
             ("GET", "/browser/sessions"),
             ("GET", "/browser/sites/demo"),
-            // Withdrawing a write grant, and the record of what was written with it. The
-            // record is the sharper of the two: the site list says which hosts a person has
-            // accounts on, and this says which forms their own identity was used to submit.
+            // Withdrawing a write grant, and the record of what was written with it (which forms
+            // the person's identity submitted).
             ("POST", "/browser/readonly"),
             ("GET", "/browser/writes/demo"),
             // The shell's embedded browser: the control token alone registers a CDP address or
@@ -4809,12 +4713,10 @@ mod tests {
 
     /// The barrier that holds when the other two do not.
     ///
-    /// A council seat is refused every action three times over, and two of those refusals depend on
-    /// something cooperating: `ToolPolicy::McpOnly` on the CLI enforcing its own restriction, and
-    /// the `PreToolUse` hook firing at all — which it only does if the `.claude/settings.json`
-    /// resolved from the run's working directory registers it, and a seat has no working directory.
-    /// This one depends on nothing. With this key, `POST /runs` is 403 whatever the model decided
-    /// and whatever the CLI did or did not enforce.
+    /// A council seat is refused every action three times over; two depend on cooperation
+    /// (`ToolPolicy::McpOnly` being enforced, and the `PreToolUse` hook firing, which a seat with
+    /// no working directory may not trigger). This one depends on nothing: `POST /runs` is 403
+    /// whatever the model or the CLI did.
     #[tokio::test]
     async fn the_councils_key_reads_and_cannot_start_anything() {
         let state = test_state("control-token").await;
@@ -4823,8 +4725,7 @@ mod tests {
             .unwrap();
         let app = protected_router(state);
 
-        // What `mcp_tools::COUNCIL_TOOLS` advertises, and it must actually work — a tool that
-        // always 403s costs a seat a round and tells it something is broken.
+        // What `mcp_tools::COUNCIL_TOOLS` advertises must actually work.
         for path in [
             "/projects",
             "/proposals",
@@ -4874,8 +4775,7 @@ mod tests {
             status_of(&app, "POST", HOOK_ROUTE, &token).await,
             StatusCode::FORBIDDEN
         );
-        // A council cannot convene a council. Nothing in the design wants recursion, and no brake
-        // in this house counts it.
+        // A council cannot convene a council: no brake counts recursion.
         assert_eq!(
             status_of(&app, "GET", "/council", &token).await,
             StatusCode::FORBIDDEN
@@ -4957,10 +4857,8 @@ mod tests {
 
     /// The whole of `TEAM_ROUTES`, asserted entry by entry.
     ///
-    /// Entry-by-entry and not a spot check, for the reason `COUNCIL_ROUTES` and `EMAIL_ROUTES` are
-    /// asserted the same way: the table IS the boundary, so any future addition to it has to walk
-    /// past this test on purpose. The negatives below are complement and not guard — "no team route
-    /// is a run-creating route" covers six entries and would not catch a `POST /email/send`.
+    /// Entry by entry: the table IS the boundary, so any addition has to walk past this test on
+    /// purpose. The negatives below are only a complement and would not catch a `POST /email/send`.
     #[tokio::test]
     async fn a_team_token_reaches_exactly_its_route_table() {
         let state = test_state("control-token").await;
@@ -4979,13 +4877,10 @@ mod tests {
 
     /// Everything a department must not reach, named one by one.
     ///
-    /// Three groups, and each is a decision rather than an oversight. The acts — starting a run,
-    /// starting a job, sending mail, queueing a merge, deleting the owner's folder. The council's
-    /// two that deliberately did not transfer — the budget and the kill switch, because a
-    /// department is not convened to answer about the machine. And the gate, which is absent from
-    /// both scopes' tables because `hooks::pretooluse_decision` validates the body's `run_id`
-    /// against the token only for `Scope::Run`, so a second scope on that route could name somebody
-    /// else's run.
+    /// Three deliberate groups: the acts (run, job, mail, merge, deleting the owner's folder); the
+    /// budget and the kill switch; and the gate, absent from both scopes' tables because
+    /// `hooks::pretooluse_decision` validates the body's `run_id` against the token only for
+    /// `Scope::Run`, so a second scope there could name somebody else's run.
     #[tokio::test]
     async fn a_team_token_reaches_nothing_outside_its_table() {
         let state = test_state("control-token").await;
@@ -4998,9 +4893,7 @@ mod tests {
             ("POST", "/email/send"),
             ("POST", "/vcs/requests"),
             ("POST", "/github/requests"),
-            // The reason `TEAM_ROUTES` is a list of PAIRS. `/files` is registered with both a GET
-            // and a DELETE on the same path, so a table of paths alone would have handed a
-            // department the deleting of the owner's folder along with the listing of it.
+            // Why `TEAM_ROUTES` holds PAIRS: `/files` has both GET and DELETE on one path.
             ("DELETE", "/files"),
             // Nor what was deleted from it, nor the way back.
             ("GET", "/files/trash"),
@@ -5027,11 +4920,8 @@ mod tests {
         }
     }
 
-    /// The route that leaves the machine is in NEITHER table, asserted as membership rather than
-    /// through a request, so that adding it to one of them fails here instead of in production.
-    ///
-    /// Its sibling `POST /vcs/requests` is asserted beside it, because the argument is one argument
-    /// and a test that made it about only the new route would let somebody "fix" the old one.
+    /// The routes that leave the machine are in NEITHER table, asserted as membership so that
+    /// adding one fails here instead of in production (`POST /vcs/requests` included).
     #[test]
     fn the_routes_that_leave_the_machine_are_in_no_scope_table() {
         for (method, path) in [
@@ -5062,10 +4952,9 @@ mod tests {
         }
     }
 
-    /// An assistant turn is the orchestrator: an `McpOnly` turn is spawned with the control token,
-    /// and the body's `origin` can ask for a rooted one with Bash. So a key narrower than Control
-    /// must not be able to start one — asserted as membership, the way the test above is, because
-    /// the mistake it catches is somebody filing this route beside `/runs` again.
+    /// An assistant turn is the orchestrator (spawned with the control token, and `origin` can ask
+    /// for a rooted one with Bash), so a key narrower than Control must not start one. Asserted as
+    /// membership against someone filing this route beside `/runs`.
     #[test]
     fn no_key_narrower_than_control_can_speak_to_the_assistant() {
         let (method, path) = (Method::POST, "/assistant/message");
@@ -5100,24 +4989,17 @@ mod tests {
 
     /// Downloading a model is the person's decision, and the agent must not be able to make it.
     ///
-    /// The pull routes spend this machine's bandwidth and disk — a model is gigabytes — on a name
-    /// in a request body, and they are reachable by the human's own key and nothing else. An
-    /// autonomous run that could reach them could fill the disk between one gate check and the
-    /// next, and it would do it through a route that looks like a preference rather than an action.
+    /// The pull routes spend bandwidth and disk (gigabytes) on a name in a request body and are
+    /// reachable by the human's own key only: a run reaching them could fill the disk between gate
+    /// checks.
     ///
-    /// Asserted as MEMBERSHIP and not through a request, the same way
-    /// `the_routes_that_leave_the_machine_are_in_no_scope_table` above is: `permits` is
-    /// default-deny, so both routes are already out of reach the moment they are written — which
-    /// means the mistake this test catches is not forgetting to add them to a table, but somebody
-    /// later adding them to one. `GET` is listed beside `POST` deliberately: reading the progress
-    /// of a download is harmless on its own, and that is exactly the argument that would get it
-    /// graded a read and put in `READ_ONLY_ROUTES`, one line above the route that starts it.
+    /// Asserted as MEMBERSHIP: `permits` is default-deny, so the mistake caught is someone later
+    /// adding them to a table. `GET` is listed beside `POST` because its harmlessness is the
+    /// argument that would get it into `READ_ONLY_ROUTES` next to the route that starts a pull.
     #[test]
     fn the_pull_routes_are_out_of_an_agents_reach() {
-        // `size` is here for the same reason `GET pull` is. It downloads nothing and reads a public
-        // catalogue, which is precisely the argument that would get it graded harmless — and what
-        // it actually reports is what this machine has and what it could hold, next door to the
-        // route that spends the disk. It is also the door the pull's own refusal consults.
+        // `size` is here like `GET pull`: harmless-looking, but it reports what this machine has
+        // and could hold, and the pull's own refusal consults it.
         for (method, path) in [
             (Method::POST, "/assistant/local-model/pull"),
             (Method::GET, "/assistant/local-model/pull"),
@@ -5169,18 +5051,13 @@ mod tests {
         }
     }
 
-    /// The economy and the boundary must cover the same set, and here is where they are held to it.
+    /// `mcp_tools::TEAM_TOOLS` (what the model is offered) and `TEAM_ROUTES` (what the key reaches)
+    /// must cover the same set: a tool offered and refused is a rain of untraceable 403s, and one
+    /// refused but permitted is an unexercised boundary.
     ///
-    /// `mcp_tools::TEAM_TOOLS` narrows what the model is offered; `TEAM_ROUTES` decides what the key
-    /// reaches. Divergence is silent in both directions and expensive in both: a tool offered and
-    /// refused is a rain of 403s nobody traces to its cause, and a tool refused but permitted is a
-    /// boundary nobody is exercising.
-    ///
-    /// The map is written out here because there is no tool→route mapping anywhere in the crate to
-    /// derive it from — the correspondence lives inside the bodies of `daemon_client.rs`, and for
-    /// `vcs_ticket` it is not even a function of the name (`ticket_path(id, wait)` yields two
-    /// different routes, one permitted and one refused on purpose). A hand-written map has to be
-    /// maintained; the two assertions below are what make forgetting to fail loudly.
+    /// The tool-to-route map is hand-written because it lives inside `daemon_client.rs` bodies, and
+    /// for `vcs_ticket` it is not a function of the name (`ticket_path(id, wait)` yields one
+    /// permitted and one deliberately refused route).
     #[test]
     fn every_team_tool_has_a_route_and_every_team_route_has_a_tool() {
         const TOOL_ROUTES: &[(&str, Method, &str)] = &[
@@ -5227,11 +5104,31 @@ mod tests {
         }
     }
 
-    /// The pin that says this scope did not widen the run token beyond its seven named routes.
-    ///
-    /// `Scope::Run`'s doc claims it is "good for exactly seven routes", and other comments in this
-    /// file lean on that being true. A new scope is exactly the change that makes somebody widen
-    /// the old one by accident.
+    /// The node gate pair is reachable with a run key, and with nothing narrower than the legacy
+    /// pair it mirrors: a run asks about, and reports on, its own tool calls.
+    #[tokio::test]
+    async fn a_run_key_reaches_the_node_gate_routes() {
+        let state = test_state("control-token").await;
+        let (_, run_token) = running_run_with_token(&state).await;
+        let app = protected_router(state);
+
+        for route in [NODE_GATE_ROUTE, NODE_GATE_POST_ROUTE] {
+            assert_eq!(
+                status_of(&app, "POST", route, &run_token).await,
+                StatusCode::OK,
+                "a run must reach {route} with its own key"
+            );
+            assert!(permits(&Scope::Run(1), &Method::POST, route));
+            assert!(!permits(&Scope::Run(1), &Method::GET, route));
+            assert_eq!(
+                status_of(&app, "POST", route, "not-a-key").await,
+                StatusCode::UNAUTHORIZED,
+                "{route} still needs a token"
+            );
+        }
+    }
+
+    /// Pins that the run token stays at its seven named routes, as `Scope::Run`'s doc claims.
     #[test]
     fn a_run_token_still_reaches_exactly_the_hook_route() {
         let run = Scope::Run(1);
@@ -5254,8 +5151,7 @@ mod tests {
         }
     }
 
-    /// The fourth door of the same tool call: a run waits for machine capacity here after the gate
-    /// allowed. By POST only, and a literal path: nothing underneath it is granted.
+    /// A run waits for machine capacity here after the gate allowed. POST only, literal path.
     #[test]
     fn a_run_token_reaches_the_admission_route() {
         let run = Scope::Run(1);
@@ -5298,10 +5194,8 @@ mod tests {
         }
     }
 
-    /// A job node verifies its own worktree through the daemon, so the run key reaches the two
-    /// verify routes, and by POST only: the status route takes a body so that one literal path
-    /// grants it, the same reason `FINDING_ROUTE` is a POST. The workflow record route rides with
-    /// them: it files against the same worktree, and by POST only as well.
+    /// The run key reaches the two verify routes and the workflow record route, by POST only (the
+    /// status route takes a body so one literal path grants it).
     #[test]
     fn a_run_key_reaches_the_verify_routes() {
         let run = Scope::Run(1);
@@ -5315,6 +5209,23 @@ mod tests {
         assert!(!permits(&run, &Method::POST, "/verify/other"));
         assert!(!permits(&run, &Method::POST, "/verify/status/1"));
         assert!(!permits(&run, &Method::POST, "/workflow/records/1"));
+    }
+
+    /// A plain worktree run's box is pre-approved for `verify`, `verify_status` and `record` only;
+    /// the launch and work-node tool doors stay shut to its key.
+    #[test]
+    fn a_run_key_is_refused_on_the_routes_a_plain_worktree_runs_box_may_not_use() {
+        let run = Scope::Run(1);
+        for (method, route) in [
+            (Method::POST, "/runs"),
+            (Method::GET, "/runs"),
+            (Method::POST, "/jobs"),
+            (Method::GET, "/jobs"),
+            (Method::POST, "/nodes/open"),
+            (Method::POST, "/verify/box/beat"),
+        ] {
+            assert!(!permits(&run, &method, route), "{method} {route}");
+        }
     }
 
     /// Ordering a verification spends the machine's CPU, so the keys that are read-only or
@@ -5341,10 +5252,9 @@ mod tests {
         }
     }
 
-    /// The person's own notes are in no route table, so default-deny leaves them to the two scopes
-    /// that are not table-bound. Written against the paths, not the tables, so adding one of these
-    /// routes to a table by mistake fails here. (Named without the module's own name on purpose:
-    /// a source scan in the notes module itself forbids any other file from mentioning it.)
+    /// The person's own notes are in no route table, so default-deny leaves them to the two
+    /// non-table-bound scopes. Checked against paths so a mistaken table entry fails here. (The
+    /// module's own name is avoided: a source scan forbids other files from mentioning it.)
     #[test]
     fn the_brain_routes_are_reachable_by_the_owner_alone() {
         let routes = [
@@ -5468,6 +5378,50 @@ mod tests {
         ));
     }
 
+    /// The area routes are in no scope table: only the owner reaches them.
+    #[test]
+    fn the_area_routes_are_the_owners_alone() {
+        for (method, path) in [
+            (Method::GET, "/areas"),
+            (Method::POST, "/areas"),
+            (Method::GET, "/areas/coding"),
+            (Method::PUT, "/agents/a/area"),
+        ] {
+            for scope in [
+                Scope::Run(7),
+                Scope::ApiToken(ApiTokenLevel::ReadOnly),
+                Scope::ApiToken(ApiTokenLevel::RunCreating),
+                Scope::Service(Service::Email),
+                Scope::Service(Service::Council),
+                Scope::TeamRun("team-1".to_owned()),
+            ] {
+                assert!(!permits(&scope, &method, path), "{scope:?} {method} {path}");
+            }
+            assert!(permits(&Scope::Control, &method, path), "{method} {path}");
+        }
+    }
+
+    /// Approving a ticket's paths lifts `self-governing-file` (#483): a run that could call this
+    /// would grant itself.
+    #[test]
+    fn approving_a_tickets_paths_is_the_owners_alone() {
+        let route = "/projects/p/tasks/1/approve-paths";
+
+        for scope in [
+            Scope::Run(7),
+            Scope::ApiToken(ApiTokenLevel::ReadOnly),
+            Scope::ApiToken(ApiTokenLevel::RunCreating),
+            Scope::Service(Service::Email),
+            Scope::Service(Service::Council),
+            Scope::TeamRun("team-1".to_owned()),
+        ] {
+            assert!(!permits(&scope, &Method::POST, route), "{scope:?}");
+        }
+        for scope in [Scope::ApiToken(ApiTokenLevel::Admin), Scope::Control] {
+            assert!(permits(&scope, &Method::POST, route), "{scope:?}");
+        }
+    }
+
     /// This route is owner-only by omission from every scoped route table; this test holds that
     /// omission in place.
     #[test]
@@ -5490,8 +5444,7 @@ mod tests {
         }
     }
 
-    /// The fence stays a read. A boundary a reader cannot see is a boundary nobody can argue with,
-    /// and seeing it is not permission to cross it.
+    /// The fence stays a read: seeing a boundary is not permission to cross it.
     #[test]
     fn reading_the_write_boundary_stays_a_read() {
         assert!(permits(
@@ -5784,18 +5737,12 @@ mod tests {
         }
     }
 
-    /// A project's commands are the owner's, to read and to run.
+    /// A project's commands are the owner's, to read and to run. The run route spawns a process of
+    /// the project's choosing; the **listing** is out of the table too, being the same class as
+    /// `GET /projects/{id}/rules` (Admin's) and a map of which commands an agent may run.
     ///
-    /// The run route spawns a process of the project's own choosing, which is plainly not a read.
-    /// The **listing** is out of the table too, and that is the half worth an assertion: it is the
-    /// same class of information `GET /projects/{id}/rules` holds — what this project runs on its
-    /// own — and that route has always been Admin's. It also names which commands are marked
-    /// runnable by an agent, which is a map of the surface rather than a fact about the code.
-    ///
-    /// Membership rather than a request, like `POST /email/send` and the `/settings` routes
-    /// above: `permits` is default-deny, so these are safe today by being nowhere. What that does
-    /// not survive is somebody filing them beside the seven `/projects/{id}/…` reads that share
-    /// their prefix, which would read as consistency.
+    /// Membership, not a request: default-deny keeps them safe unless someone files them beside
+    /// the `/projects/{id}/…` reads that share their prefix.
     #[test]
     fn a_projects_commands_are_in_no_scope_table() {
         for (method, pattern) in [
@@ -5814,8 +5761,8 @@ mod tests {
             );
         }
 
-        // And the one that matters most, asked as a request: a run's key opens exactly the safety
-        // gate, so `runnable_by` is belt and braces rather than the only thing standing here.
+        // Asked as a request: a run's key opens exactly the safety gate, so `runnable_by` is not
+        // the only barrier.
         for scope in [
             Scope::Run(7),
             Scope::ApiToken(ApiTokenLevel::ReadOnly),
@@ -5835,27 +5782,17 @@ mod tests {
 
     /// The reach a project declares for itself is the owner's, and nobody else's.
     ///
-    /// These twelve routes are the only way into the four tables `project/policy.rs` holds: what a
-    /// project's worktrees may run unattended, what the GitHub manager may do on its remote, and
-    /// what the shared git queue may do on its repository, and where a landing may be sent. **They
-    /// are a live autonomy control, not a configuration edit.**
-    /// The hook reads those tables per decision and caches nothing, so a single `allow` row written
-    /// through `POST /projects/{id}/shell-rules` binds the very next tool call of every in-flight
-    /// run of that project — no restart, no second confirmation, and no moment at which a person is
-    /// shown what widened. A key that could write one is a key that can rewrite its own authority,
-    /// which is a strictly larger power than anything a scoped key is sold as buying.
+    /// These twelve routes are the only way into the four `project/policy.rs` tables (what worktrees
+    /// may run unattended, what the GitHub manager and git queue may do, where a landing may go).
+    /// **They are a live autonomy control:** the hook reads them per decision with no cache, so one
+    /// `allow` row written through `POST /projects/{id}/shell-rules` binds the next tool call of
+    /// every in-flight run, and a key that could write one could rewrite its own authority.
     ///
-    /// Asserted as membership rather than through a request, like the `/settings` routes and
-    /// `POST /projects/{id}/commands` above and for the same reason: `permits` is default-deny, so
-    /// these routes are safe TODAY by being in no table. What that does not survive is somebody
-    /// filing the four GETs beside the `/projects/{id}/…` reads that share their URL prefix, which
-    /// would read as tidying up rather than as a decision. This is the test that says no.
+    /// Membership, not a request: default-deny keeps them safe unless someone files the GETs beside
+    /// the `/projects/{id}/…` reads sharing their prefix.
     ///
-    /// **The three scopes below are not decoration, and `Scope::Run` alone would prove nothing.**
-    /// That arm consults no table at all — it is a fixed `match` over two routes — so it would go on
-    /// passing with all twelve of these in every table. `ApiTokenLevel::ReadOnly` and
-    /// `ApiTokenLevel::RunCreating` are the two that actually read `READ_ONLY_ROUTES`, which is
-    /// where a tidying hand would put them.
+    /// `Scope::Run` alone would prove nothing (a fixed `match`, no table), so the `ReadOnly` and
+    /// `RunCreating` levels, which do read `READ_ONLY_ROUTES`, are checked too.
     #[test]
     fn a_projects_declared_reach_is_in_no_scope_table() {
         const DECLARED_REACH: &[(Method, &str)] = &[
@@ -5899,8 +5836,7 @@ mod tests {
             }
         }
 
-        // The reads beside them stay reads. A boundary a reader cannot see is a boundary nobody can
-        // argue with, and seeing it is not permission to cross it.
+        // The reads beside them stay reads.
         assert!(permits(
             &Scope::ApiToken(ApiTokenLevel::ReadOnly),
             &Method::GET,
@@ -5918,7 +5854,7 @@ mod tests {
         }
     }
 
-    /// Spec §9 and §11: both pipeline reads are reads, GET only.
+    /// Both pipeline reads are reads, GET only.
     #[test]
     fn analytics_pipeline_is_on_the_read_only_allowlist() {
         let reader = Scope::ApiToken(ApiTokenLevel::ReadOnly);
@@ -5930,7 +5866,7 @@ mod tests {
 
     /// The devtime reads are reads; marking a finding writes `devtime_feedback` and refreshing prices
     /// rewrites `nucleos-models.yaml`, so both stay in no table and `permits`' default-deny leaves
-    /// them to Admin and the control token (spec analytics-devtime §8).
+    /// them to Admin and the control token.
     #[test]
     fn devtime_reads_are_open_to_a_read_only_key_and_the_mark_is_in_no_table() {
         let reader = Scope::ApiToken(ApiTokenLevel::ReadOnly);
@@ -5978,44 +5914,18 @@ mod tests {
         }
     }
 
-    /// Which repository a project points at is in no scope table, and this is the closest call of
-    /// the three.
+    /// `GET /projects/{id}/github-repo` (project id to `owner/name`) is in no scope table.
     ///
-    /// `GET /projects/{id}/github-repo` turns a project id into `owner/name`. It is not a secret —
-    /// it is written in the repository's own `.git/config` — but it does disclose WHICH repository a
-    /// registered project is, which is one sentence away from the class the twelve routes above are
-    /// excluded under.
+    /// Its confidentiality delta is zero, since `cat?path=.git/config` already hands a `ReadOnly`
+    /// key the same `origin` URL. The grant is withheld because it has no use: the route names the
+    /// repository `POST /github/requests` is sent to, and that route LEAVES THE MACHINE, so a key
+    /// that may not reach GitHub has no use for the address. Its only caller is the page
+    /// (`Scope::Control`), and the table is deliberately not "every GET".
     ///
-    /// **The honest case for the other answer, first, because it is a strong one.** The
-    /// confidentiality delta of this route is *zero*. A `ReadOnly` key already holds
-    /// `GET /projects/{id}/cat`, `inspect::cat` has no `.git` exclusion — only `grep`'s tree walk
-    /// carries `SKIP_DIRS` — and `.git/config` is a path of `Normal` components that resolves inside
-    /// the root, so `cat?path=.git/config` hands the same holder the same `origin` URL verbatim
-    /// today. `GET /projects` even hands it the root to aim at. On the reasoning `worktree` and
-    /// `blame` are listed under — *the holder can already read it, so withholding protects nothing* —
-    /// this route belongs in the table, and that reading is written down here so the next reader
-    /// weighs it rather than rediscovering it and assuming it was missed.
-    ///
-    /// **What settles it is that the disclosure is not the question.** Since the delta is zero,
-    /// nothing is protected either way, and the decision falls to whether the grant has a use. It
-    /// has none, and this route's own shape says so more sharply than the catalogue's does: it
-    /// exists to name the repository that `POST /github/requests` will be sent, and that route is
-    /// out of both tables because it LEAVES THE MACHINE. A key that may not reach GitHub has no use
-    /// for the address of the repository to reach. Its only caller is the page, which holds
-    /// `Scope::Control`; the three declaration routes it is drawn beside are themselves in no table,
-    /// so a key that cannot read what a project has declared about its remote has no use for the
-    /// remote's name either. Between a grant with a use and a grant without one, this table's own
-    /// header decides it: it is deliberately not "every GET".
-    ///
-    /// **And it is why the route exists at all rather than riding on a read the page already
-    /// makes.** `ProjectSummary` and `GET /projects/{id}/branches` were both candidates and both are
-    /// in `READ_ONLY_ROUTES` — joining either would have made this grant by accident, as a side
-    /// effect of saving a round trip. The placement decision and this one are the same decision.
-    ///
-    /// Membership rather than a request, like the twelve and the catalogue: `permits` is default-deny,
-    /// so this is safe today by being nowhere, and what that does not survive is somebody filing it
-    /// beside the `/projects/{id}/…` reads it shares a prefix with — on exactly the `cat` reasoning
-    /// above, which is true and is not the point. That is the edit this test refuses.
+    /// Membership, not a request: default-deny keeps it safe unless someone files it beside the
+    /// `/projects/{id}/…` reads it shares a prefix with, on the `cat` reasoning above.
+    /// Do not fold the repo name into `ProjectSummary` or `branches` (both are read-only listed):
+    /// that would grant it by accident.
     #[test]
     fn the_repository_a_project_points_at_is_in_no_scope_table() {
         const REPO: &str = "/projects/{id}/github-repo";
@@ -6041,8 +5951,7 @@ mod tests {
             );
         }
 
-        // And the two that act for the person do reach it, which is the half that makes the
-        // exclusion a boundary rather than a route nobody can open.
+        // The two that act for the person do reach it, so the exclusion is a boundary.
         for scope in [Scope::ApiToken(ApiTokenLevel::Admin), Scope::Control] {
             assert!(
                 permits(&scope, &Method::GET, "/projects/7/github-repo"),
@@ -6050,9 +5959,8 @@ mod tests {
             );
         }
 
-        // The neighbour it must not be filed beside, asserted rather than described: `github-ops` is
-        // the other half of this page's reading of a project's remote, and it is out of every table
-        // too. The day one of them is listed, they stop being a pair.
+        // `github-ops`, the other half of this page's reading of the remote, is out of every
+        // table too.
         assert!(!permits(
             &Scope::ApiToken(ApiTokenLevel::ReadOnly),
             &Method::GET,
@@ -6060,38 +5968,18 @@ mod tests {
         ));
     }
 
-    /// The catalogue of DECLARABLE operations is in no scope table either, and the reason is not
-    /// the one its twelve neighbours have.
+    /// `GET /github/declarable-ops` (compiled constants, no project id) is in no scope table.
     ///
-    /// `GET /github/declarable-ops` is a read of compiled constants. It takes no project id, it
-    /// touches no database, and its answer is a function of the binary — two callers on the same
-    /// build get the same bytes. So the argument the twelve are excluded under does NOT transfer:
-    /// nothing here decides what a project's runs may do unattended, and nothing here discloses one
-    /// project's configuration, one repository, or one secret. On confidentiality alone this could
-    /// be filed beside `/fleet/exclusions`, which is listed as describing the shape of the fleet
-    /// while changing none of it. That is the honest case for the other answer, and it is written
-    /// down so the next reader weighs it rather than rediscovering it.
+    /// It discloses nothing, but the grant would buy nobody anything: its only use is the twelve
+    /// policy routes a scoped key is refused, and the table is deliberately not "every GET".
     ///
-    /// What settles it is that the grant would buy nobody anything. The caller this route was added
-    /// for is the app, which holds `Scope::Control` and never consults these tables; no scoped key
-    /// has asked for it. And its only use is the twelve routes above, every one of which a scoped key
-    /// is refused — a key that cannot read what a project HAS declared has no use for the list of
-    /// what MAY be declared, while what the list does give a holder is the exact vocabulary to aim
-    /// at those routes with. Between a grant with a use and a grant without one, this table's own
-    /// header decides it: it is deliberately not "every GET", because adding a route must not
-    /// silently disclose it to every read-only key. `GET /vcs/requests/{id}/wait` is excluded on the
-    /// same least-privilege reading, and `GET /assistant/tools` — compiled constants served for a
-    /// picker, which is this route's twin in every respect — is in no table today.
-    ///
-    /// Membership rather than a request, like the twelve: `permits` is default-deny, so this is safe
-    /// today by being nowhere, and what that does not survive is somebody filing a GET of constants
-    /// in `READ_ONLY_ROUTES` because it plainly discloses nothing. That is the edit this test
-    /// refuses, and the paragraph above is the argument it refuses it with.
+    /// Membership, not a request: default-deny keeps it safe unless someone files a GET of
+    /// constants in `READ_ONLY_ROUTES` because it plainly discloses nothing.
+    /// The list would give a holder the exact vocabulary to aim at the policy routes;
+    /// `GET /assistant/tools` is its twin and is in no table either.
     #[test]
     fn the_declarable_ops_catalogue_is_in_no_scope_table() {
-        // `/vcs/declarable-ops` is `/github/declarable-ops`'s git twin, in no table for the same
-        // reason: compiled constants, no project id, no database, no use to a scoped key that
-        // cannot reach a single one of the routes this catalogue explains.
+        // `/vcs/declarable-ops` is the git twin, in no table for the same reason.
         const CATALOGUES: &[&str] = &["/github/declarable-ops", "/vcs/declarable-ops"];
 
         for catalogue in CATALOGUES {
@@ -6128,16 +6016,12 @@ mod tests {
 
     /// A project's workflows are the owner's, to read and to change.
     ///
-    /// Nine routes, all out of every table, and the reads are the half worth arguing for. A
-    /// workflow is the *instructions an agent is given*: which nodes run, on which model, behind
-    /// which gate. A run able to read the graph it is being executed by is a run reading the shape
-    /// of its own supervision, and one able to write it could switch the review node off. The
-    /// library listing goes with them — it names every workflow on the machine, which is a map of
-    /// the house rather than a fact about this project.
+    /// Nine routes, all out of every table, reads included: a workflow is the instructions an agent
+    /// is given, so a run reading it reads its own supervision and one writing it could switch the
+    /// review node off. The library listing maps every workflow on the machine.
     ///
-    /// Membership rather than a request, like the commands above: `permits` is default-deny, so
-    /// these are safe today by being nowhere. What that does not survive is somebody filing the
-    /// GETs beside the eight `/projects/{id}/…` reads that share their prefix.
+    /// Membership, not a request: default-deny keeps them safe unless someone files the GETs beside
+    /// the `/projects/{id}/…` reads that share their prefix.
     #[test]
     fn a_projects_workflows_are_in_no_scope_table() {
         for (method, pattern) in [
@@ -6152,12 +6036,21 @@ mod tests {
             (Method::GET, "/projects/{id}/workflows/{name}/consent"),
             (Method::POST, "/projects/{id}/workflows/{name}/nodes/{node}"),
             (Method::POST, "/projects/{id}/workflows/adopt"),
+            // The editor's doors: each touches a project's copy of a workflow, so none is for a
+            // scoped key.
+            (Method::GET, "/projects/{id}/workflows/{name}/graph/source"),
+            (
+                Method::POST,
+                "/projects/{id}/workflows/{name}/graph/validate",
+            ),
+            (Method::PUT, "/projects/{id}/workflows/{name}/graph"),
+            (Method::POST, "/projects/{id}/workflows/new"),
+            (Method::POST, "/projects/{id}/workflows/{name}/copy-to-edit"),
             // The only routes that write into the library every project reads its workflows from.
             (Method::POST, "/workflows/{name}/publish"),
             (Method::POST, "/projects/{id}/workflows/{name}/publish"),
-            // Reads a path nobody has vouched for — see `detect.rs`. Default-deny leaves it to the
-            // key of the person sitting at the machine, which is the only one that should be able
-            // to point this daemon at an arbitrary folder.
+            // Reads a path nobody has vouched for (see `detect.rs`); only the person's own key may
+            // point this daemon at an arbitrary folder.
             (Method::GET, "/projects/detect"),
         ] {
             assert!(
@@ -6170,9 +6063,7 @@ mod tests {
             );
         }
 
-        // And the one that would matter most, asked as a request: ejecting writes a whole bundle
-        // into the project's folder, which is exactly what §7.5 says may not have a door here that
-        // an agent lacks.
+        // Asked as a request: ejecting writes a whole bundle into the project's folder.
         for scope in [
             Scope::Run(7),
             Scope::ApiToken(ApiTokenLevel::ReadOnly),
@@ -6194,8 +6085,7 @@ mod tests {
         ));
     }
 
-    /// A department's key lives for hours and crosses dozens of subprocesses, which makes it the
-    /// longest-lived key in the house and the one that most needs the death rule.
+    /// A department's key is the longest-lived one, so it most needs the death rule.
     #[tokio::test]
     async fn a_team_token_stops_working_when_its_run_stops_being_live() {
         let state = test_state("control-token").await;
@@ -6229,8 +6119,8 @@ mod tests {
         }
     }
 
-    /// Four credential families now share one `resolve`, and the prefix is all that separates them.
-    /// A secret from one family presented under another's shape must authenticate nothing.
+    /// Credential families share one `resolve`; a secret presented under another family's shape
+    /// must authenticate nothing.
     #[tokio::test]
     async fn the_four_token_families_do_not_cross_over() {
         let state = test_state("control-token").await;
@@ -6252,7 +6142,7 @@ mod tests {
             format!("{run_id}.{team_secret}"),
             format!("api:reader.{team_secret}"),
             format!("email.{team_secret}"),
-            // And each of the other three worn as the team's.
+            // Each of the other three worn as the team's.
             format!("team:run-1.{run_secret}"),
             format!("team:run-1.{api_secret}"),
             format!("team:run-1.{service_secret}"),
@@ -6268,8 +6158,7 @@ mod tests {
             );
         }
 
-        // And the real one still does, so the loop above is refusing forgeries rather than
-        // everything.
+        // The real one still resolves, so the loop refuses forgeries rather than everything.
         assert_eq!(
             status_of(&app, "GET", "/files", &team_token).await,
             StatusCode::OK
@@ -6291,9 +6180,7 @@ mod tests {
         );
     }
 
-    /// The scope names the caller, and that is the property `web.rs` leans on for #15a. Asserted
-    /// here because it is the thing that distinguishes this scope from `Service`, and the
-    /// distinction is the whole argument for adding a fourth family rather than a fifth service.
+    /// The scope names the caller, which `web.rs` relies on and which distinguishes it from `Service`.
     #[tokio::test]
     async fn the_scope_carries_which_run_is_calling() {
         let state = test_state("control-token").await;
@@ -6319,9 +6206,8 @@ mod tests {
         }
     }
 
-    /// Every family the daemon mints now carries `nos_<kind>_`, in the secret half, with the
-    /// lookup structure in front of it exactly as it was — and the redactor recognises each one
-    /// without help, including the run and service keys that used to be a bare `<id>.<secret>`.
+    /// Every minted family carries `nos_<kind>_` in the secret half, and the redactor recognises
+    /// each one without help.
     #[tokio::test]
     async fn every_minted_key_carries_the_prefix_and_is_redacted_whole() {
         let state = test_state("control-token").await;
@@ -6359,15 +6245,14 @@ mod tests {
         }
     }
 
-    /// Backward compatibility, the hard constraint of the prefix: a key minted before it — a bare
-    /// 32-alphanumeric secret stored, and presented in the old shape — must still resolve to the
-    /// scope it always did, for every family. Nothing was migrated, so nothing may stop working.
+    /// A bare 32-alphanumeric secret stored without the prefix must still resolve to its scope, for
+    /// every family.
     #[tokio::test]
     async fn keys_minted_before_the_prefix_still_resolve() {
         let bare = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6";
         assert_eq!(bare.len(), 32);
 
-        // The control token, as an older daemon stored it.
+        // The control token, unprefixed.
         let state = test_state(bare).await;
         assert_eq!(resolve(&state, bare).await, Some(Scope::Control));
 
@@ -6384,7 +6269,7 @@ mod tests {
             Some(Scope::Run(run_id))
         );
 
-        // An API key somebody pasted into a script months ago.
+        // An API key.
         sqlx::query(
             "INSERT INTO api_tokens (name, token, access_level, created_at)
              VALUES ('old-bot', ?, 'read-only', '2026-01-01T00:00:00Z')",
@@ -6398,7 +6283,7 @@ mod tests {
             Some(Scope::ApiToken(ApiTokenLevel::ReadOnly))
         );
 
-        // A team run still working when the daemon was upgraded.
+        // A team run.
         live_team_run_with_token(&state, "tr-old").await;
         sqlx::query("UPDATE team_runs SET token = ? WHERE id = 'tr-old'")
             .bind(bare)
@@ -6410,7 +6295,7 @@ mod tests {
             Some(Scope::TeamRun("tr-old".to_owned()))
         );
 
-        // A sidecar's key, from the row an older daemon left behind.
+        // A sidecar's key.
         sqlx::query("INSERT OR REPLACE INTO service_tokens (name, token) VALUES ('email', ?)")
             .bind(bare)
             .execute(&state.pool)
@@ -6421,7 +6306,7 @@ mod tests {
             Some(Scope::Service(Service::Email))
         );
 
-        // A conversation's key, held by a CLI spawned before the upgrade.
+        // A conversation's key.
         sqlx::query("INSERT OR REPLACE INTO chat_tokens (chat_id, token) VALUES ('c-old', ?)")
             .bind(bare)
             .execute(&state.pool)
@@ -6433,7 +6318,7 @@ mod tests {
             Some(Scope::Run(turn))
         );
 
-        // And the prefix is no master key: a bare row does not answer to the marker glued on.
+        // A bare row does not answer to the marker glued on.
         assert_eq!(
             resolve(&state, &format!("{run_id}.nos_run_{bare}")).await,
             None
@@ -6463,9 +6348,8 @@ mod tests {
         .unwrap();
     }
 
-    /// After the launching turn's `result`, the kept process is still there and so is its task: the
-    /// task's tool calls present the conversation's key and must be attributed to the launcher.
-    /// Every test below uses a chat id of its own, because the process registry is process-wide.
+    /// After the launching turn's `result`, the task's calls present the conversation's key and
+    /// are attributed to the launcher. Each test uses its own chat id (the registry is process-wide).
     #[tokio::test]
     async fn a_chat_key_reaches_a_live_task_after_its_turn_ends() {
         let state = test_state("control-token").await;
@@ -6585,9 +6469,8 @@ mod tests {
     }
 
     /// The IDE verify switch writes `.mcp.json` and a Claude Code approval into the project's
-    /// worktrees, so it is the owner's alone. Membership rather than a request, like
-    /// the `/settings` routes above: `permits` is default-deny, so it is safe today by being in
-    /// no table, and this is the test that says no to filing it beside the `/projects/{id}/...` reads.
+    /// worktrees, so it is the owner's alone. Membership, not a request: default-deny keeps it safe
+    /// unless someone files it beside the `/projects/{id}/...` reads.
     #[test]
     fn switching_ide_verify_is_in_no_scope_table() {
         const ROUTE: &str = "/projects/{id}/ide-verify";
@@ -6613,7 +6496,7 @@ mod tests {
         }
     }
 
-    // ---- The chat-browser door (owner decision of 2026-10-15) -------------------------------
+    // ---- The chat-browser door -------------------------------------------------------------
 
     /// The browser routes, mounted with stand-ins and layered with `require_token` exactly like
     /// `protected_router`. The session routes echo their body, so a 200 shows the body reached the
@@ -6849,7 +6732,7 @@ mod tests {
         }
     }
 
-    // ---- The browser-agents door (plan browser-agent-linked, D2) ----------------------------
+    // ---- The browser-agents door -----------------------------------------------------------
 
     /// The assistant routes a chat turn might reach for, mounted with stand-ins and layered with
     /// `require_token` exactly like `protected_router`. `POST /assistant/browser-agents` echoes its
@@ -7002,8 +6885,7 @@ mod tests {
         let pool = state.pool.clone();
         let app = browser_agents_door_router(state);
 
-        // While the turn runs, its key is admitted: the refusals below are about the turn, not
-        // about a door that is shut for everyone.
+        // While the turn runs its key is admitted, so the refusals below are about the turn.
         assert_eq!(
             post_body_status(&app, "/assistant/browser-agents", &key, BROWSER_AGENT_BODY)
                 .await
@@ -7041,15 +6923,15 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             "a finished turn's key is dead"
         );
-        // Between turns a `chat:` key can still resolve to a background task's launcher; that
-        // run is no longer running, so the door itself refuses it whatever `resolve` returned.
+        // A `chat:` key can still resolve to a background task's launcher; that run is no longer
+        // running, so the door refuses it whatever `resolve` returned.
         assert!(
             !chat_browser_agent_admits(&pool, &key, &Scope::Run(turn)).await,
             "a run that is not running is not a chat turn"
         );
     }
 
-    // ---- messaging channel keys (D.15.1, §7.3) ------------------------------------------------
+    // ---- messaging channel keys ----------------------------------------------------------
 
     /// The seven contract routes of a channel, as concrete (method, suffix) pairs under
     /// `/channels/<id>`.
@@ -7072,6 +6954,8 @@ mod tests {
         ("GET", "/channels/telegram/identities"),
         ("DELETE", "/channels/telegram/identities/4242"),
         ("PUT", "/channels/telegram/home"),
+        ("GET", "/channels/telegram/topics"),
+        ("POST", "/channels/telegram/topics/falhas/recreate"),
     ];
 
     /// Stand-ins for the contract routes, the management routes and a few control routes, behind
@@ -7092,6 +6976,11 @@ mod tests {
             .route("/channels/{channel}/identities", get(|| async {}))
             .route("/channels/{channel}/identities/{id}", delete(|| async {}))
             .route("/channels/{channel}/home", put(|| async {}))
+            .route("/channels/{channel}/topics", get(|| async {}))
+            .route(
+                "/channels/{channel}/topics/{category}/recreate",
+                post(|| async {}),
+            )
             .route("/runs", get(|| async {}).post(|| async {}))
             .route("/proposals/{id}/approve", post(|| async {}))
             .route("/autopilot/kill", get(|| async {}).post(|| async {}))

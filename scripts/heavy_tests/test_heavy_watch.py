@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -72,6 +73,17 @@ class WatchTests(unittest.TestCase):
         })
         env.start()
         self.addCleanup(env.stop)
+        # `frame` lists rustc processes started outside the broker; on a machine that is
+        # compiling, that live probe would change the frame, so the tests see none.
+        stray = mock.patch.object(W, "stray_rustc", return_value=[])
+        stray.start()
+        self.addCleanup(stray.stop)
+        # Likewise the RAM probe (a RAM alert above 2 GB used adds a row to the right column) and
+        # the dynamic-admission probe read the live host, so a loaded machine changed the layout.
+        for name, value in (("psutil", None),):
+            patch = mock.patch.object(W, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.dead = spawn_and_reap_pid()
         self.assertFalse(heavy.is_alive(self.dead), "the 'dead' pid is still alive")
         self.assertTrue(heavy.is_alive(os.getpid()))
@@ -145,6 +157,10 @@ class WatchTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("NUCLEOS_HEAVY_CAPACITY", None)
+        # Hermetic: a ceiling or suite cap inherited from the caller's environment (a gate or
+        # tree run may set them) would change the head bar and the "weight-based" suffix.
+        os.environ.pop("NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS", None)
+        os.environ.pop("NUCLEOS_HEAVY_SUITE_CAP", None)
 
     def test_dynamic_view_names_what_holds_the_head(self) -> None:
         # 0.6 idle cores and 0.4 GB free with one job held: both thresholds fail, weight is moot.
@@ -174,8 +190,16 @@ class WatchTests(unittest.TestCase):
         self.dynamic({"logical": 12, "total_mb": 16000, "avail_mb": 8000, "busy_cores": 2.0})
         text = W.frame({})
         self.assertIn("jobs ", text)
-        self.assertIn("admission dynamic:", text)
-        self.assertIn("idle 10.0/1.0 cores", text)
+        self.assertIn("admitting", text)
+        self.assertIn("idle 10.0 cores", text)
+        self.assertNotIn("admission dynamic:", text)
+
+    def test_header_says_why_admission_holds(self) -> None:
+        self.dynamic({"logical": 12, "total_mb": 16000, "avail_mb": 400, "busy_cores": 2.0})
+        f = self.dir / "held" / "1"
+        f.write_text(json.dumps(self.live()), encoding="utf-8")
+        text = W.frame({})
+        self.assertIn("holding: RAM 0.4 < 3.9 GB", text.split("\n")[0])
 
     def test_dynamic_frame_has_no_weight_suffix_with_more_than_four_held(self) -> None:
         # Guards an applied fix: above the static capacity of 4, the head's reason must not
@@ -297,8 +321,180 @@ class WatchTests(unittest.TestCase):
         text = "\n".join(out)
         self.assertIn("ALERTS", "\n".join(out[:6]))
         self.assertIn("exit 75", text)
-        self.assertIn("TARGET SLOTS", text)
+        self.assertIn("SLOTS", text)
         self.assertIn("QUEUED (40)", text)
+
+    # ---- grouped one-line layout ---------------------------------------------------
+    def held_job(self, n: int, **kw) -> Path:
+        f = self.dir / "held" / str(n)
+        f.write_text(json.dumps(self.live(prio=0, **kw)), encoding="utf-8")
+        os.utime(f, (time.time() - 90, time.time() - 90))
+        return f
+
+    def plain(self, lines) -> str:
+        return W.ANSI.sub("", "\n".join(lines) if not isinstance(lines, str) else lines)
+
+    def test_job_is_one_row_without_default_noise(self) -> None:
+        wt = self.tmp / "ticket-1"
+        (wt / ".git").mkdir(parents=True)
+        self.held_job(1, worktree=str(wt), argv=["cargo", "nextest", "run", "-p", "nucleos-core"])
+        pid = os.getpid()
+        (self.dir / "progress").mkdir()
+        (self.dir / "progress" / str(pid)).write_text(json.dumps(
+            {"runner": "nextest", "binaries": 12, "tests_total": 200, "tests_done": 50,
+             "failed": 2, "last_test": "core::a::b"}), encoding="utf-8")
+        text = self.plain(W.frame({}))
+        rows = [l for l in text.split("\n") if "nextest nucleos-core" in l]
+        self.assertEqual(len(rows), 1, text)
+        row = rows[0]
+        # The phase is the section heading, without an n/N that would read as a test count.
+        self.assertIn("TEST (1)", text)
+        self.assertNotIn("3/3", text)
+        self.assertIn("25%", row)
+        self.assertIn("50/200", row)
+        self.assertIn("2 failed", row)
+        self.assertNotIn("prio", row)
+        self.assertNotIn("weight", row)
+        self.assertNotIn("pool-", row)
+        for noise in ("no Claude session", "usually", "never ran", "slot none"):
+            self.assertNotIn(noise, text)
+        self.assertNotIn("core::a::b", text)
+
+    def test_failed_count_is_not_clipped_at_120_cols(self) -> None:
+        wt = self.tmp / "a-rather-long-worktree-name-for-ticket-1"
+        (wt / ".git").mkdir(parents=True)
+        self.held_job(1, worktree=str(wt), argv=["cargo", "nextest", "run", "-p", "nucleos-core"])
+        (self.dir / "progress").mkdir()
+        (self.dir / "progress" / str(os.getpid())).write_text(json.dumps(
+            {"runner": "nextest", "binaries": 12, "tests_total": 200, "tests_done": 50,
+             "failed": 1, "last_test": "core::a::b"}), encoding="utf-8")
+        lines = self.plain(W.frame({}, 120)).split(chr(10))
+        self.assertTrue(any("1 failed" in l for l in lines))
+        self.assertTrue(all(len(l) <= 120 for l in lines if "1 failed" in l))
+
+    def test_detail_lines_go_first_when_short(self) -> None:
+        self.held_job(1, argv=["cargo", "fmt"])
+        (self.dir / "progress").mkdir()
+        (self.dir / "progress" / str(os.getpid())).write_text(json.dumps(
+            {"runner": "nextest", "step": "t::x"}),
+            encoding="utf-8")
+        full = self.plain(W.fit(W.frame({}), 100))
+        self.assertIn("t::x", full)
+        short = self.plain(W.fit(W.frame({}), len(full.split("\n")) - 1))
+        self.assertNotIn("t::x", short)
+        self.assertIn("detail lines not shown", short)
+
+    def test_jobs_group_under_the_gate_lock(self) -> None:
+        self.write_lock("g", self.live(hold=True, prio=0, argv=["bash", "gates.sh", "core"],
+                                       acquired=time.time() - 300))
+        self.held_job(1)
+        lines = self.plain(W.frame({})).split("\n")
+        job = next(i for i, l in enumerate(lines) if "cargo test x" in l)
+        # The gate shares the worktree's row with the job, named by its gates.sh argument
+        # (never the interpreter's path), under the table's column titles.
+        self.assertRegex(lines[job], r"\bcore\b")
+        self.assertNotIn("bash", lines[job])
+        self.assertTrue(any("GATE" in l and "WORKTREE" in l for l in lines[:job]))
+        self.assertNotIn("WORKTREE LOCKS", "\n".join(lines))
+        self.assertEqual(sum(1 for l in lines if re.search(r"\bcore\b", l)), 1)
+        self.assertNotIn("between jobs", "\n".join(lines))
+
+    def test_gate_without_a_job_says_so(self) -> None:
+        self.write_lock("g", self.live(hold=True, prio=0, argv=["bash", "gates.sh", "all"],
+                                       acquired=time.time() - 300))
+        text = self.plain(W.frame({}))
+        lines = text.split("\n")
+        head = next(i for i, l in enumerate(lines) if "BETWEEN JOBS (1)" in l)
+        self.assertRegex(lines[head + 1], r"\ball\b")
+
+    def test_jobs_group_under_their_phase_heading(self) -> None:
+        ppid = os.getppid()
+        self.held_job(1, worktree=str(self.tmp))
+        self.held_job(2, worktree=str(self.tmp), pid=ppid,
+                      ctime=heavy.proc_identity(ppid)[1])
+        (self.dir / "progress").mkdir()
+        (self.dir / "progress" / str(os.getpid())).write_text(json.dumps(
+            {"runner": "nextest", "tests_total": 10, "tests_done": 1}), encoding="utf-8")
+        (self.dir / "progress" / str(ppid)).write_text(json.dumps(
+            {"units_total": 10, "units_done": 3}), encoding="utf-8")
+        text = self.plain(W.frame({}))
+        self.assertIn("COMPILE (1)", text)
+        self.assertIn("TEST (1)", text)
+        self.assertLess(text.index("COMPILE (1)"), text.index("TEST (1)"))
+
+    def test_cargo_job_names_several_crates_by_count(self) -> None:
+        argv = ["cargo", "nextest", "run", "-p", "a", "-p", "b", "-p", "c"]
+        self.assertEqual(W.job_kind({"argv": argv}), "nextest 3 crates")
+        self.assertEqual(W.job_kind({"argv": ["cargo", "nextest", "run", "-p", "a"]}), "nextest a")
+
+    def test_wide_right_column_sits_beside_the_left_one(self) -> None:
+        self.held_job(1)
+        wide = self.plain(W.render({}, 250, 40)).split("\n")
+        left = max(len(l.split("│")[0].rstrip()) for l in wide if "│" in l)
+        sep = next(l for l in wide if "QUEUED" in l).index("│")
+        # No gap: the separator follows the widest left line by one space.
+        self.assertEqual(sep, left + 1)
+
+    def test_slot_held_outside_the_broker_says_so(self) -> None:
+        slot_dir = self.dir / "target-slots"
+        slot_dir.mkdir(exist_ok=True)
+        rec = self.live(worktree=str(self.tmp))
+        with mock.patch.object(heavy, "_read_slot",
+                               side_effect=lambda d, k: rec if k == 1 else {}):
+            text = self.plain(W.frame({}))
+        line = next(l for l in text.split("\n") if "SLOTS" in l)
+        self.assertIn("(not in broker)", line)
+        self.assertNotIn("?", line)
+
+    def test_vitest_job_is_labelled_by_its_root(self) -> None:
+        root = self.tmp / "wt-vitest"
+        (root / ".git").mkdir(parents=True)
+        self.assertEqual(W.job_worktree({"worktree": str(self.tmp),
+                                         "argv": ["npx", "vitest", "run", "--root", str(root)]}),
+                         "wt-vitest")
+        self.assertEqual(W.job_worktree({"argv": ["x", f"--root={root}"]}), "wt-vitest")
+        self.assertEqual(W.job_kind({"argv": ["npx", "vitest", "run"]}), "vitest")
+        self.assertEqual(W.job_kind({"argv": ["npm", "test"]}), "npm test")
+        self.held_job(1, argv=["npx", "vitest", "run", "--root", str(root)])
+        self.assertIn("wt-vitest", self.plain(W.frame({})))
+
+    def test_wide_terminal_uses_two_columns_and_narrow_one(self) -> None:
+        self.held_job(1)
+        q = self.dir / "queue" / f"1-{time.time_ns()}-{os.getpid()}"
+        q.write_text(json.dumps(self.live()), encoding="utf-8")
+        wide = W.render({}, 200, 40)
+        queued = next(l for l in wide if "QUEUED" in l)
+        running = next(l for l in wide if "RUNNING" in l)
+        # Same row, right column starts after the left one.
+        self.assertEqual(wide.index(queued), wide.index(running))
+        self.assertGreater(self.plain(queued).index("QUEUED"), 60)
+        self.assertTrue(all(W.visible_len(l) <= 200 for l in wide))
+        narrow = self.plain(W.render({}, 120, 60))
+        lines = narrow.split("\n")
+        self.assertLess(next(i for i, l in enumerate(lines) if "RUNNING" in l),
+                        next(i for i, l in enumerate(lines) if "QUEUED" in l))
+        self.assertTrue(all("QUEUED" not in l or l.index("QUEUED") < 5 for l in lines))
+
+    def test_fit_keeps_the_selected_row_visible(self) -> None:
+        tags = [f"id{n}" for n in range(1, 31)]
+        text = "\n".join(f"[{n}z row {n}" for n in range(1, 31))
+        want = W._wants(tags, "id25")
+        out = W.fit(text, 10, want)
+        self.assertEqual(len(out), 10)
+        self.assertTrue(any("row 25" in l for l in out))
+        self.assertIn("more lines", out[-1])
+        top = W.fit(text, 10, W._wants(tags, "id2"))
+        self.assertIn("row 2", "\n".join(top))
+        last = W.fit(text, 10, W._wants(tags, "id30"))
+        self.assertTrue(any("row 30" in l for l in last))
+
+    def test_wide_columns_are_fitted_independently(self) -> None:
+        for i in range(30):
+            self.held_job(i + 1)
+        out = W.render({}, 200, 12)
+        self.assertLessEqual(len(out), 12)
+        self.assertIn("QUEUED", self.plain(out))
+        self.assertIn("enlarge the terminal", self.plain(out))
 
     def test_render_turns_a_frame_error_into_a_footer(self) -> None:
         with mock.patch.object(W, "frame", side_effect=RuntimeError("boom")):
@@ -322,6 +518,99 @@ class WatchTests(unittest.TestCase):
         primed = {1: Gone(), 2: Raises(), 3: Live()}
         W.prune_primed(primed)
         self.assertEqual(list(primed), [3])
+
+    # ---- extra broker data ---------------------------------------------------------
+    def jsonl(self, name: str, rows: list, raw: str = "") -> None:
+        (self.dir / name).write_text(
+            raw + "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    def test_frozen_job_shows_in_row_and_alerts(self) -> None:
+        self.held_job(1, suspended=time.time() - 130)
+        text = self.plain(W.frame({}))
+        self.assertRegex(text, r"FROZEN 2m\d\d")
+        self.assertRegex(text, r"frozen for 2m\d\d \(RAM below floor\)")
+        self.assertEqual(W.frozen_for({"suspended": False}, time.time()), None)
+        self.assertEqual(W.frozen_for({"suspended": True}, time.time()), 0.0)
+
+    def test_recent_runs_section_labels_exit_codes(self) -> None:
+        now = time.time()
+        wt = str(self.tmp / "ticket-9")
+        base = {"worktree": wt, "argv": ["cargo", "nextest", "run", "-p", "nucleos-core"],
+                "run_s": 65, "end": stamp(now - 120)}
+        self.jsonl("log.jsonl", [dict(base, exit=0), dict(base, exit=75), dict(base, exit=76),
+                                 dict(base, exit=101)], raw='{"cut": tru\n')
+        text = self.plain(W.frame({}))
+        self.assertIn("RECENT", text)
+        self.assertIn("✓", text)
+        self.assertIn("gave up 75", text)
+        self.assertIn("stalled 76", text)
+        self.assertIn("exit 101", text)
+        self.assertIn("ticket-9", text)
+        self.assertIn("2m  ticket-9", text)
+        self.assertEqual(len(W.recent_runs(self.dir, 2)), 2)
+
+    def test_failed_last_time_detail_line(self) -> None:
+        import heavy_failfirst as ff
+        argv = ["cargo", "nextest", "run", "-p", "nucleos-core"]
+        wt = self.tmp / "ticket-2"
+        (wt / ".git").mkdir(parents=True)
+        (self.dir / "failfirst").mkdir()
+        rec = {"worktree": str(wt), "argv": ff.normalize(argv), "runner": "nextest",
+               "ids": ["a::t1", "a::t2", "b::t3"], "complete": True, "ts": time.time()}
+        (self.dir / "failfirst" / f"{ff._key(str(wt), argv)}.json").write_text(
+            json.dumps(rec), encoding="utf-8")
+        (self.dir / "failfirst" / "junk.json").write_text("{not json", encoding="utf-8")
+        self.held_job(1, worktree=str(wt), argv=argv)
+        self.assertIn("failed last time: a::t1 (+2 more)", self.plain(W.frame({})))
+        # Another worktree with the same argv gets nothing.
+        self.assertEqual(W.failed_last_time(self.dir, {"worktree": str(self.tmp), "argv": argv}), "")
+
+    def test_failed_last_time_falls_back_to_scanning(self) -> None:
+        argv = ["cargo", "test"]
+        (self.dir / "failfirst").mkdir()
+        (self.dir / "failfirst" / "odd-name.json").write_text(json.dumps(
+            {"worktree": str(self.tmp), "argv": argv, "ids": ["only"]}), encoding="utf-8")
+        self.assertEqual(W.failed_last_time(self.dir, {"worktree": str(self.tmp), "argv": argv}),
+                         "only")
+
+    def test_denials_counted_over_the_last_hour(self) -> None:
+        now = time.time()
+        row = lambda t, why: {"ts": t, "cls": "c", "held_n": 1, "adm": {"rule": "x", "why": why}}
+        self.jsonl("denials.jsonl", [row(now - 60, ["suite_cap", "ram"]), row(now - 90, ["ram"]),
+                                     row(now - 7200, ["disk"]), {"ts": now, "adm": None}])
+        self.assertEqual(W.denial_counts(self.dir, now), [("ram", 2), ("suite_cap", 1)])
+        self.assertIn("denied 1h: ram 2 · suite_cap 1", self.plain(W.frame({})))
+        self.assertEqual(W.denial_counts(self.tmp / "nope", now), [])
+
+    def test_job_row_shows_predicted_and_peak_memory(self) -> None:
+        self.held_job(1, pred_mem_mb=13516.8, peak_mb_so_far=13107.2)
+        self.assertIn("RAM 12.8 of 13.2G", self.plain(W.frame({})))
+        self.assertEqual(W.mem_compact({}), "")
+        # Below half the prediction it says nothing; above it, red.
+        self.assertEqual(W.mem_compact({"pred_mem_mb": 13516.8, "peak_mb_so_far": 512.0}), "")
+        self.assertIn(W.RED, W.mem_compact({"pred_mem_mb": 1024.0, "peak_mb_so_far": 2048.0}))
+
+    def test_disk_header_sparkline_colour_and_staleness(self) -> None:
+        now = time.time()
+        def write(pct, ts, hist):
+            (self.dir / "disk.json").write_text(json.dumps(
+                {"busy_pct": pct, "queue": 0, "disks": ["C:"], "ts": ts, "hist": hist}),
+                encoding="utf-8")
+        write(26.0, now - 5, [[now - i, v] for i, v in enumerate([0, 50, 100, 12])])
+        out = W.disk_header(self.dir, now)
+        self.assertIn("disk", W.ANSI.sub("", out))
+        self.assertIn("26%", out)
+        self.assertEqual(W.ANSI.sub("", out).split()[-1], "▁▅█▁")
+        self.assertIn(W.GREEN, out)
+        write(70.0, now, [])
+        self.assertIn(W.YELLOW, W.disk_header(self.dir, now))
+        write(90.0, now, [])
+        self.assertIn(W.RED, W.disk_header(self.dir, now))
+        write(90.0, now - 120, [])
+        self.assertEqual(W.disk_header(self.dir, now), "")
+        (self.dir / "disk.json").write_text("garbage", encoding="utf-8")
+        self.assertEqual(W.disk_header(self.dir, now), "")
+        self.assertIn("disk", self.plain(W.frame({})) + "disk")
 
 
 if __name__ == "__main__":

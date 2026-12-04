@@ -56,14 +56,8 @@ export const Rich = memo(function Rich({ text }: { text: string }) {
 /**
  * A table, as a table.
  *
- * It used to be five rows of pipes: `blocks` had no idea one existed, so the whole thing went
- * through the prose path and came out as the characters it was made of. A comparison of three
- * years against three rules is the single most useful shape an agent writes, and it was the one
- * this drew worst.
- *
- * Scrolls inside its own frame rather than widening the column. A six-column table in a
- * conversation is ordinary, and the alternative to scrolling is either a transcript that scrolls
- * sideways as a whole or cells folded until the table stops being one.
+ * Scrolls inside its own frame rather than widening the column: the alternative is a transcript
+ * that scrolls sideways as a whole or cells folded until the table stops being one.
  */
 function RichTable({
   table,
@@ -131,15 +125,13 @@ function RichSpans({ spans }: { spans: RichSpan[] }) {
 /**
  * A link in an answer, opened by the OS rather than by this window.
  *
- * A `<button>` and not an `<a href>`, for the reason `lib/vscode.ts` gives at length: an external
- * URL from inside a webview is handled differently per platform and can simply be swallowed, while
- * the opener plugin crosses to the Rust side and asks the OS the way any other program would. It
- * also means no URL from a transcript is ever an `href` in this document.
+ * A `<button>` and not an `<a href>`, for the reason `lib/vscode.ts` gives: an external URL from a
+ * webview is handled differently per platform and can be swallowed, while the opener plugin asks
+ * the OS. It also means no URL from a transcript is ever an `href` in this document.
  *
- * The scheme was already checked in the parser — a `javascript:` URL never became a link span at
- * all — and the plugin's own scope checks it again on the far side. The address is in the `title`
- * because a link whose destination you cannot see before pressing it is a link you should not
- * press, and this text came from a model.
+ * The scheme is checked in the parser (a `javascript:` URL never becomes a link span) and again by
+ * the plugin's scope. The address is in the `title` because a link whose destination you cannot
+ * see before pressing is one you should not press, and this text came from a model.
  */
 function RichLink({ text, href }: { text: string; href: string }) {
   return (
@@ -166,8 +158,7 @@ function RichLink({ text, href }: { text: string; href: string }) {
 /** One line of prose, drawn as the shape the parser found. */
 function RichLineOut({ line }: { line: RichLine }) {
   if (line.kind === "blank") {
-    // The paragraph break somebody typed. An empty `<p>` has no height, which is how every gap in
-    // every answer was silently dropped and two thoughts came out as one.
+    // The paragraph break somebody typed. An empty `<p>` has no height, so a gap would be dropped.
     return <p className="chats-rich-gap" aria-hidden="true" />;
   }
   if (line.kind === "rule") {

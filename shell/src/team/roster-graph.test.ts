@@ -7,13 +7,12 @@ import type { Agent } from "../data/agents";
 import type { TeamItem, TeamRunView, TeamView } from "../data/teams";
 
 /**
- * Table tests over the shapes a real department takes, written before the tab exists.
+ * Table tests over the shapes a real department takes.
  *
  * Two cases earn most of them. The first is the director who also works: Finanças' `controller`
  * both directs and holds an item, and a model that quietly drops either fact draws a picture that
  * is wrong in a way nobody looking at it can see. The second is the department with nothing
- * running, which is the case the first version of this got wrong — the structure has to be whole
- * whether or not anything is in flight.
+ * running: the structure has to be whole whether or not anything is in flight.
  *
  * Nothing here imports the preview's fixtures. A test that read `preview/daemon.ts` would be a
  * test that fails when somebody edits a screenshot.
@@ -130,8 +129,7 @@ describe("buildRoster", () => {
   });
 
   /**
-   * The whole point of the redesign. The limits live in the Charter as form fields; a number
-   * somebody can only see by opening the form that edits it is a number nobody checks.
+   * The limits are changed in the Charter form but must also be readable on the chart.
    */
   it("says the limits the department runs under, whether or not anything is running", () => {
     const model = build(IDLE);
@@ -163,9 +161,8 @@ describe("buildRoster", () => {
   });
 
   /**
-   * A department created and never staffed. The first version drew a nameless box where the
-   * director should be, which reads as a rendering fault rather than as a department nobody has
-   * been put in charge of.
+   * A department created and never staffed. A nameless box where the director should be would
+   * read as a rendering fault rather than as a department nobody has been put in charge of.
    */
   it("draws no director rank at all when nobody has been put in charge", () => {
     const model = build({

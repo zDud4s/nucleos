@@ -140,11 +140,17 @@ fn problems(counts: &BTreeMap<String, usize>, ceilings: &BTreeMap<String, usize>
 fn no_core_file_holds_more_code_than_its_ceiling() {
     let built_in = Path::new(env!("CARGO_MANIFEST_DIR"));
     let running_in = std::env::current_dir().expect("the working directory should be readable");
-    assert_eq!(
-        built_in,
-        running_in.as_path(),
-        "this test binary was compiled in {} and is running in {} — a shared target directory has \
-         handed this checkout a binary built somewhere else. Touch this file to force a rebuild.",
+    // Canonicalised so `\\?\` prefixes, drive-letter case and symlinks on Windows do not read as
+    // a different checkout. The scan roots are fixed at compile time, so a binary built in
+    // another worktree cannot be pointed here: it can only be named and rebuilt.
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    assert!(
+        same(built_in, &running_in),
+        "stale test binary built in {}, running in {}: touch core/tests/file_size.rs or cargo \
+         clean -p nucleos-core",
         built_in.display(),
         running_in.display(),
     );

@@ -6,6 +6,19 @@ use super::*;
 pub(super) struct RunParams {
     pub(super) project_id: String,
     pub(super) prompt: String,
+    /// The phase this run plays: plan, execute, review, rescue, maintenance, bootstrap, red, green
+    /// or refactor. Resolves the engine through the project's engine choice; plan, review and
+    /// rescue run read-only where the engine can enforce it.
+    #[serde(default)]
+    pub(super) phase: Option<String>,
+    /// The engine to run on: `"<runner>"`, `"<runner>/<model>"` or `{runner, model, effort}`. A pin
+    /// has no fallback: only that engine may run it.
+    #[serde(default)]
+    pub(super) engine: Option<crate::engines::choice::EngineSpec>,
+    /// The run that asked for this one. Defaults to the calling run, so the Fleet shows this run
+    /// as its child.
+    #[serde(default)]
+    pub(super) parent_run_id: Option<i64>,
     /// Filled in by the NucleOS hook. Leave empty.
     pub(super) session_id: Option<String>,
 }
@@ -16,6 +29,10 @@ pub(super) struct TreeLaunchParams {
     /// Your own id for the job; launching it again replays the stored one.
     pub(super) id: String,
     pub(super) goal: String,
+    /// Required. A short name for the tree, in plain language for the owner (max 120 characters).
+    pub(super) title: String,
+    /// Required. What the tree is for, in plain language for the owner (max 300 characters).
+    pub(super) purpose: String,
     pub(super) feature_branch: String,
     pub(super) project_root: String,
     /// Optional: the daemon finds the project registered with `project_root` when it is omitted.
@@ -27,13 +44,18 @@ pub(super) struct TreeLaunchParams {
     pub(super) land: Option<String>,
     /// id of the tree that must land before this one starts
     pub(super) after: Option<String>,
+    /// The engine every node runs on. A runner name pins every node of the tree to it; an object
+    /// pins per role (`root`, `orchestrator`, `leaf`, or `all`). A pin has no fallback: a node whose
+    /// engine cannot take its run fails with the reason.
+    #[serde(default)]
+    pub(super) engine: Option<crate::engines::choice::EngineArg>,
     /// Filled in by the NucleOS hook. Leave empty.
     pub(super) session_id: Option<String>,
 }
 
-/// What `tree_launch` sends when the caller names no landing mode. Owner, 2026-11-04: a tree must
-/// carry the work to the end, so the conductor's tree lands unless asked to hold. Sent explicitly,
-/// because the route's own default stays `hold` (a body that does not say so never moves master).
+/// What `tree_launch` sends when the caller names no landing mode: a tree carries the work to the
+/// end, so the conductor's tree lands unless asked to hold. Sent explicitly, because the route's own
+/// default stays `hold` (a body that does not say so never moves master).
 pub(super) const TREE_LAUNCH_DEFAULT_LAND: &str = "integration";
 
 impl TreeLaunchParams {
@@ -46,6 +68,8 @@ impl TreeLaunchParams {
         serde_json::json!({
             "id": self.id,
             "goal": self.goal,
+            "title": self.title,
+            "purpose": self.purpose,
             "feature_branch": self.feature_branch,
             "project_root": self.project_root,
             "project_id": self.project_id,
@@ -53,6 +77,7 @@ impl TreeLaunchParams {
             "dirty_owner_files": self.dirty_owner_files,
             "land": land,
             "after": self.after,
+            "engine": self.engine,
             "launching_session_id": self.session_id,
         })
     }
@@ -116,6 +141,10 @@ pub(super) struct DecisionListParams {
     pub(super) tree_id: Option<String>,
     /// `open` (the default) or `answered`; `all` lists both.
     pub(super) status: Option<String>,
+    /// Page size: the newest `limit` decisions (default 100, at most 500).
+    pub(super) limit: Option<i64>,
+    /// The id of the oldest decision already seen: the page holds the ones before it.
+    pub(super) before: Option<String>,
 }
 
 /// The body of `POST /trees/{id}/branch_start`, with the job id lifted out into the path.
@@ -449,6 +478,17 @@ pub(super) struct VcsRequestParams {
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VcsDiscardParams {
+    /// Which project's repository. Call list_projects if you do not know it.
+    pub(super) project_id: String,
+    /// The branch to discard (a finished or abandoned `nucleos/*` branch). Give this, the
+    /// worktree, or both.
+    pub(super) branch: Option<String>,
+    /// The worktree directory to discard together with its branch.
+    pub(super) worktree: Option<String>,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct DeclareRefinementParams {
     /// `memory` for a fact about the project a later run would otherwise rediscover, `prompt` for a
     /// standing instruction, `skill` for how a recurring job is done here, `subagent` for a
@@ -539,6 +579,8 @@ pub(super) struct ProposeTeammateParams {
     pub(super) tool_policy: Option<String>,
     /// Why this department needed somebody it does not have. Required — it is what the owner reads.
     pub(super) why: String,
+    /// The craft area, one of the existing slugs (e.g. coding, review, research); a new slug only if none fits. Required.
+    pub(super) area: String,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -582,6 +624,9 @@ pub(super) struct VerifyParams {
     /// The workflow task this verification is for, the same id you pass to `record`, so the
     /// task's verifications can be counted. Optional.
     pub(super) task_id: Option<String>,
+    /// Re-run units this worktree already ended at the same fingerprint, instead of answering with
+    /// that result: for a red caused by the environment, once it is fixed. Absent means false.
+    pub(super) force: Option<bool>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -739,6 +784,18 @@ pub(super) struct NodeUpdateParams {
     pub(super) widen_paths: Option<Vec<String>>,
     /// Files this node should start from (paths); replaces the stored list.
     pub(super) pointers: Option<Vec<String>>,
+    /// One journal entry for this node: what you tried, what failed, what you decided, or a note.
+    /// At most 50 entries per node.
+    pub(super) log: Option<NodeLogParams>,
+}
+
+/// One journal entry written through `node_update`.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct NodeLogParams {
+    /// One of `tried`, `failed`, `decided`, `note`.
+    pub(super) kind: String,
+    /// The entry, at most 300 characters. Longer text is refused, not cut.
+    pub(super) text: String,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -751,6 +808,13 @@ pub(super) struct NodeCloseParams {
     pub(super) summary: String,
     /// A path to the handoff file. It must exist.
     pub(super) handoff_path: String,
+    /// What this node is for, in one plain sentence, at most 300 characters. Required in every
+    /// status.
+    pub(super) purpose: String,
+    /// What the node did, at most 300 characters. Required in every status.
+    pub(super) what_it_did: String,
+    /// What changes for the owner because of it, at most 300 characters. Required in every status.
+    pub(super) what_changes_for_you: String,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]

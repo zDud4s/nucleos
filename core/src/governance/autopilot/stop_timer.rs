@@ -7,9 +7,8 @@ use serde_json::{Map, Value};
 
 use super::HOOK_INTERPRETER;
 
-/// Under the hook directory, which `materialize::reserved` keeps out of a bundle's reach. A directory
-/// of its own because a worktree has to stay clean and no project tracks this file: the `.gitignore`
-/// inside hides it without a git process or an edit to anything the project owns.
+/// Under the hook directory, which `materialize::reserved` keeps out of a bundle's reach. Its own
+/// directory so a `.gitignore` inside hides the file without touching anything the project owns.
 pub(super) const SCRIPT: &str = ".claude/hooks/nucleos/stop_timer.py";
 /// What is left of `SCRIPT` once `wire_hook` has pointed the entry at the unit config dir.
 const SCRIPT_TAIL: &str = "hooks/nucleos/stop_timer.py";
@@ -19,8 +18,8 @@ pub(super) const SOURCE: &str = include_str!("../../../hooks/stop_timer.py");
 /// timer sleeps (55 minutes, `spec_loop_timer.py`).
 const TIMEOUT_SECONDS: u64 = 3500;
 
-/// Adds the timer to the `Stop` list `wire_event` has already made, once. Beside the entry for
-/// `ask_daemon.py`, and judged by its own script path: `wire_event`'s dedupe looks for the other one.
+/// Adds the timer to the `Stop` list `wire_event` has already made, once, judged by its own script
+/// path (`wire_event`'s dedupe looks for `ask_daemon.py`).
 pub(super) fn wire(hooks: &mut Map<String, Value>) {
     let Some(list) = hooks.get_mut("Stop").and_then(Value::as_array_mut) else {
         return;

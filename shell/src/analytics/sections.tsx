@@ -29,10 +29,10 @@ import {
 } from "./series";
 
 /**
- * The view's pieces (spec §12), "numbers first": four metric cards, the one detail chart the
- * selected card opens, and a lower row of the costliest sessions and, global only, quota. Every
- * piece takes the whole report and reads only its block, so a later phase adds a metric to
- * `metrics` and a panel to `PANELS`, not a page.
+ * The view's pieces, "numbers first": four metric cards, the one detail chart the selected card
+ * opens, and a lower row of the costliest sessions and, global only, quota. Every piece takes the
+ * whole report and reads only its block, so a new metric goes into `metrics` and a panel into
+ * `PANELS`, not a page.
  */
 
 export interface SectionProps {
@@ -245,9 +245,8 @@ export interface PanelContent {
 }
 
 /**
- * Spend per day, its breakdown by project or mode in the tooltip and the share bar (§9.3). The
- * measured total excludes both the estimate and the judge, so each is named beside it, never folded
- * in silently (§4.4, §4.9).
+ * Spend per day, its breakdown by project or mode in the tooltip and the share bar. The measured
+ * total excludes both the estimate and the judge, so each is named beside it, never folded in.
  */
 function costPanel({ cost, days }: AnalyticsReport): PanelContent {
   const data = costBars(cost);
@@ -278,7 +277,7 @@ function costPanel({ cost, days }: AnalyticsReport): PanelContent {
   };
 }
 
-/** Runs per day; the verdicts stay five, never merged (§4.6), in the share bar under it. */
+/** Runs per day; the verdicts stay five, never merged, in the share bar under it. */
 function runsPanel({ throughput, days }: AnalyticsReport): PanelContent {
   const data = gateBars(throughput);
   return {
@@ -494,7 +493,7 @@ export interface QuotaSectionProps extends SectionProps {
 }
 
 /**
- * Global only (§9.8). The time axis ends at the report's `now` and starts at the later of the
+ * Global only. The time axis ends at the report's `now` and starts at the later of the
  * window's first day and the day of the first recorded reading: before that there is nothing to
  * draw, and a chart four-fifths empty says so less clearly than the note above it.
  * A step line, not an area: each reading holds until the next, and a curve between them would claim

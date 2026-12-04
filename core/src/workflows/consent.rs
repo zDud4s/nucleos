@@ -3,10 +3,10 @@
 //! What a person agrees to when they install or update a workflow: every command a bundle's graph
 //! would run, verbatim, and which of them differ from what the project runs today.
 //!
-//! A command node runs a string with no hooks and no classifier in front of it, so the moment of
-//! installing is the only one where somebody can read what a bundle will execute. The list is the
-//! strings themselves, not a count and not a summary. And the diff is the defence against the one
-//! shape that matters: a `1.0.1` that adds `curl … | sh` to a node that used to run `pytest`.
+//! A command node runs a string with no hooks and no classifier in front of it, so installing is
+//! the only moment somebody can read what a bundle will execute. The list is the strings
+//! themselves, not a count or summary, and the diff is the defence against a `1.0.1` that adds
+//! `curl … | sh` to a node that ran `pytest`.
 //!
 //! **Nothing here judges a command.** No allow-list, no pattern for "dangerous" strings, no
 //! sandbox: each of those would give the feel of a boundary without being one. This module only

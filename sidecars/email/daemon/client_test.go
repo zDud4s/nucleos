@@ -36,8 +36,8 @@ func captureDeliver(t *testing.T, batch Batch) map[string]any {
 	return decoded
 }
 
-// The ordinary poll — mail read, nothing skipped — used to marshal Skipped as `null` and come back
-// 422 from a núcleo that asked for a list. It replayed every five minutes and no mail ever landed.
+// The ordinary poll (mail read, nothing skipped) must marshal Skipped as a list, not `null`: the
+// núcleo answers 422 to null and the batch would replay forever.
 func TestDeliverSendsListsNotNull(t *testing.T) {
 	payload := captureDeliver(t, Batch{
 		Mailbox:        "INBOX",

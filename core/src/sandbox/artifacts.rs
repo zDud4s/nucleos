@@ -1,4 +1,4 @@
-//! The owner's side of the D12 crossing for the files an agent's job directory holds.
+//! The owner's side of the crossing for the files an agent's job directory holds.
 //!
 //! Every reader of `.nucleos/*.json`, `spec.md`, `council.md`, a session transcript or a document
 //! in the files root goes through [`read_in`] / [`write_in`] instead of `std::fs`, so a link the
@@ -70,7 +70,8 @@ pub fn tampered_scripts<'a>(
                     ) => {}
                 Ok(_) => {
                     return Some(format!(
-                        "gate script `{word}` differs from the project root's"
+                        "gate script `{word}` differs from the project root's (compared against {})",
+                        nucleos_base::gate_trunk::compared_references(project_root, worktree)
                     ));
                 }
                 Err(error) => {
