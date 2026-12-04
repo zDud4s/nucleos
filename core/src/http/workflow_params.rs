@@ -119,7 +119,9 @@ fn refused(error: Refusal) -> Refused {
         Refusal::FileAbsent | Refusal::FixedByOwner | Refusal::HandEdited { .. } => {
             StatusCode::CONFLICT
         }
-        Refusal::TierNotAutonomous(_) => StatusCode::FORBIDDEN,
+        Refusal::TierNotAutonomous(_) | Refusal::ProposalOnly(_) | Refusal::Gated(_) => {
+            StatusCode::FORBIDDEN
+        }
         Refusal::Db(why) => {
             tracing::warn!(error = %why, "a workflow parameter request failed on the database");
             return refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal");

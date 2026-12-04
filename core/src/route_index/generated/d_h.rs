@@ -397,6 +397,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/hooks/devtime-summary",
+        purpose: "The short summary alone, asked by cwd, and its per-project switch.",
+        body: Body::Shapeless("DevtimeSummaryRequest"),
+        handler: "devtime_summary",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/hooks/devtime-summary/enabled",
+        purpose: "Devtime summary toggle.",
+        body: Body::Shapeless("DevtimeSummaryToggleRequest"),
+        handler: "devtime_summary_toggle",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/hooks/node-gate",
         purpose: "The engine-neutral pair: same key and questions, answered per engine.",
         body: Body::Shapeless("NodeGateRequest"),

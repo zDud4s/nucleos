@@ -137,6 +137,7 @@ impl DaemonClient {
 
     /// Ask the daemon to verify a worktree. The answer is a ticket: finished when the daemon's wait
     /// ceiling allowed, otherwise with progress to be read back through `verify_status`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn verify(
         &self,
         kind: &str,
@@ -145,6 +146,7 @@ impl DaemonClient {
         files: Option<&[String]>,
         base: Option<&str>,
         task_id: Option<&str>,
+        force: bool,
     ) -> Result<Value, String> {
         self.verify_request(
             "/verify",
@@ -155,6 +157,7 @@ impl DaemonClient {
                 "files": files,
                 "base": base,
                 "task_id": task_id,
+                "force": force,
                 "wait": true,
             }),
         )

@@ -2446,6 +2446,40 @@ tests:
     }
 
     #[tokio::test]
+    async fn the_status_answer_marks_a_tree_gate_ticket_and_no_other() {
+        let f = fixture(Some(&plain_map()), None, true).await;
+        let tree = "tree-541";
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, goal, state, manifest, created_at, \
+             updated_at) VALUES (?, 'root-541', 'g', 'running', '{}', 'x', 'x')",
+        )
+        .bind(tree)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        let state = test_state(f.pool.clone());
+        let scoped = crate::tree_job::landing::scope_caller_id;
+        // The last two: a scope label that names no tree job, and an ordinary job.
+        for (caller, marked) in [
+            (Caller::Job(scoped(tree)), true),
+            (Caller::Job(scoped("spec-541")), false),
+            (Caller::Job(7), false),
+        ] {
+            let id = submit(&f.ex, caller, &own_core(&f)).await.unwrap();
+            let args = StatusArgs {
+                ticket: id,
+                wait: false,
+                wait_secs: None,
+            };
+            let Json(body) =
+                post_verify_status(State(state.clone()), Extension(Scope::Control), Json(args))
+                    .await
+                    .unwrap();
+            assert_eq!(body["tree_gate"] == true, marked, "{caller:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_tree_nodes_run_reads_its_own_trees_gate_ticket_and_no_other() {
         let f = fixture(Some(&plain_map()), None, true).await;
         let tree = "tree-gate-a";

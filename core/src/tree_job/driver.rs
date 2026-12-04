@@ -1042,6 +1042,8 @@ async fn landing_step(
     parks: &mut Vec<Park>,
 ) -> Result<(), String> {
     let pool = &state.pool;
+    // A landing paused for the owner asks them; one decided elsewhere closes its question.
+    super::land_owner::step(pool, job).await?;
     // A red final verify starts a fix run of the integrated tip; the landing waits for it.
     if super::final_verify::step(state, job, parks).await? {
         return Ok(());
