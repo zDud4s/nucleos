@@ -2905,6 +2905,57 @@ tests:
         assert_nothing_recorded(&f.pool, id).await;
     }
 
+    /// A clean `test`/`scope` request over `f`'s root from `c1`, waited to a recorded tree.
+    async fn measured_integration_tree(f: &Fixture) -> String {
+        let request = args(
+            Kind::Test,
+            ScopeArg::Scope,
+            f.repo.path(),
+            None,
+            Some(&f.c1),
+        );
+        let id = submit(&f.ex, Caller::Owner, &request).await.unwrap();
+        let (ticket, _) = finished(&f.pool, id).await;
+        assert_eq!(ticket.verdict.as_deref(), Some("passed"), "{ticket:?}");
+        wait_measured(&f.pool, id)
+            .await
+            .expect("a clean, trusted-map request records its tree")
+    }
+
+    #[tokio::test]
+    async fn merge_gate_finds_cover_for_a_measured_integration_tree() {
+        let f = fixture(Some(&plain_map()), Some("git --version"), true).await;
+        let tree = measured_integration_tree(&f).await;
+        assert_eq!(tree, head_tree(f.repo.path()));
+
+        // The integration worktree holds exactly that tree, clean, and the request's base is one
+        // the merge gate lists.
+        assert!(cover_for_tree(&f.pool, "alpha", f.repo.path(), &[f.c1.as_str()]).await);
+    }
+
+    #[tokio::test]
+    async fn merge_gate_cover_ignores_a_dirty_or_other_tree_or_unlisted_base() {
+        let f = fixture(Some(&plain_map()), Some("git --version"), true).await;
+        let _ = measured_integration_tree(&f).await;
+        let root = f.repo.path();
+
+        // A base the request was not measured from.
+        assert!(!cover_for_tree(&f.pool, "alpha", root, &[f.c2.as_str()]).await);
+
+        // The same tree, no longer clean: an untracked file is part of what would be merged.
+        std::fs::write(root.join("py/new.py"), "y = 2\n").unwrap();
+        assert!(!cover_for_tree(&f.pool, "alpha", root, &[f.c1.as_str()]).await);
+        std::fs::remove_file(root.join("py/new.py")).unwrap();
+        // Control: with the file gone the proof applies again, so the assertions above were about
+        // the dirt and the base, not a proof that never matched.
+        assert!(cover_for_tree(&f.pool, "alpha", root, &[f.c1.as_str()]).await);
+
+        // A tree nobody measured.
+        std::fs::write(root.join("core/a.rs"), "fn a() { let _ = 3; }\n").unwrap();
+        git_in(root, &["commit", "-q", "-am", "other tree"]);
+        assert!(!cover_for_tree(&f.pool, "alpha", root, &[f.c1.as_str()]).await);
+    }
+
     // `cover` asks the daemon to choose the base itself, from the post-merge gate's state,
     // so a green run over it can be taken as evidence for the tip it was measured against.
 
@@ -3774,6 +3825,69 @@ tests:
         assert_eq!(whole.units[0].cached_from, None, "{whole:?}");
         assert_eq!(whole.units[0].status, "passed", "{whole:?}");
         assert_eq!(whole.units[0].skipped_reason, None, "{whole:?}");
+    }
+
+    #[tokio::test]
+    async fn a_whole_group_green_serves_a_narrowed_request() {
+        let f = fixture(Some(&filtered_core_map()), None, true).await;
+        let request = args(
+            Kind::Test,
+            ScopeArg::Scope,
+            f.repo.path(),
+            None,
+            Some(&f.c1),
+        );
+        let whole = submit(&f.ex, Caller::Job(1), &request).await.unwrap();
+        let (whole, _) = finished(&f.pool, whole).await;
+        assert_eq!(whole.verdict.as_deref(), Some("passed"), "{whole:?}");
+        assert_eq!(whole.units[0].argv, ["git", "--version"]);
+        let ran = whole.units[0].run_id.unwrap();
+        wait_for_cache(&f.pool).await;
+
+        // The whole group is a superset of the filtered one: the narrowed request is answered at
+        // submit time from the whole group's green, and nothing is spawned for it.
+        let narrow = submit_narrowed(&f.ex, Caller::Job(1), &request)
+            .await
+            .unwrap();
+        let (narrow, _) = read_ticket(&f.pool, narrow).await.unwrap().unwrap();
+        assert!(narrow.done, "{narrow:?}");
+        assert_eq!(narrow.verdict.as_deref(), Some("passed"), "{narrow:?}");
+        let unit = &narrow.units[0];
+        assert_eq!(unit.argv, ["git", "--version", "test(/^a::/)"]);
+        assert_eq!(unit.status, verify_runs::STATUS_SKIPPED_CACHED, "{narrow:?}");
+        assert_eq!(unit.cached_from, Some(ran), "{narrow:?}");
+    }
+
+    #[tokio::test]
+    async fn a_whole_group_green_does_not_serve_a_request_with_another_fingerprint() {
+        let f = fixture(Some(&filtered_core_map()), None, true).await;
+        let request = args(
+            Kind::Test,
+            ScopeArg::Scope,
+            f.repo.path(),
+            None,
+            Some(&f.c1),
+        );
+        let whole = submit(&f.ex, Caller::Job(1), &request).await.unwrap();
+        let (whole, _) = finished(&f.pool, whole).await;
+        assert_eq!(whole.verdict.as_deref(), Some("passed"), "{whole:?}");
+        wait_for_cache(&f.pool).await;
+
+        // A core file changes: the group's content hash, so its fingerprint, is no longer the one
+        // the whole green was stored under.
+        let root = f.repo.path();
+        std::fs::write(root.join("core/a.rs"), "fn a() { let _ = 2; }\n").unwrap();
+        git_in(root, &["commit", "-q", "-am", "three"]);
+
+        let narrow = submit_narrowed(&f.ex, Caller::Job(1), &request)
+            .await
+            .unwrap();
+        let (narrow, _) = finished(&f.pool, narrow).await;
+        assert_eq!(narrow.verdict.as_deref(), Some("passed"), "{narrow:?}");
+        let unit = &narrow.units[0];
+        assert_eq!(unit.argv, ["git", "--version", "test(/^a::/)"]);
+        assert_eq!(unit.cached_from, None, "{narrow:?}");
+        assert_eq!(unit.status, "passed", "{narrow:?}");
     }
 
     #[tokio::test]

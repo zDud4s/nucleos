@@ -397,12 +397,70 @@ mod tests {
     #[test]
     fn the_fingerprint_carries_the_scheme_prefix() {
         let combined = combine(1, "e", &[], "c");
-        let hex = combined.strip_prefix("fp1:").expect("fp1 prefix");
+        let hex = combined.strip_prefix("fp2:").expect("fp2 prefix");
         assert_eq!(hex.len(), 64);
         assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
-        assert!(group_fingerprint_from(1, &group(), "c").starts_with("fp1:"));
-        assert!(gate_fingerprint_from("make", "c").starts_with("fp1:"));
-        assert_eq!(SCHEME, "fp1");
+        assert!(group_fingerprint_from(1, &group(), "c").starts_with("fp2:"));
+        assert!(gate_fingerprint_from("make", "c").starts_with("fp2:"));
+        assert_eq!(SCHEME, "fp2");
+    }
+
+    /// The real `core` group out of the repository's own map: the test is about what that entry
+    /// reads, so it must not be a copy that could drift.
+    fn real_core_group() -> Group {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the repository root");
+        match tests_map::load(root) {
+            tests_map::MapState::Valid(map) => map
+                .tests
+                .groups
+                .get("core")
+                .expect("a `core` group")
+                .clone(),
+            other => panic!("{}: {other:?}", tests_map::MAP_FILE),
+        }
+    }
+
+    #[tokio::test]
+    async fn core_reads_ignore_docs_and_shell_but_not_core() {
+        let dir = repo();
+        write(dir.path(), "shell/src/app.ts", "export {};\n");
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-q", "-m", "shell"]);
+        let g = real_core_group();
+        let before = group_fingerprint(dir.path(), 1, &g).await.unwrap();
+        write(dir.path(), "docs/b.md", "# b, edited\n");
+        write(dir.path(), "docs/new.md", "untracked docs\n");
+        write(dir.path(), "shell/src/app.ts", "export const x = 1;\n");
+        write(dir.path(), "shell/src/new.ts", "untracked shell\n");
+        let after_outside = group_fingerprint(dir.path(), 1, &g).await.unwrap();
+        assert_eq!(before, after_outside, "docs/ or shell/ moved the core fingerprint");
+        write(dir.path(), "core/a.rs", "fn a() { changed(); }\n");
+        let after_core = group_fingerprint(dir.path(), 1, &g).await.unwrap();
+        assert_ne!(before, after_core);
+    }
+
+    #[tokio::test]
+    async fn the_toolchain_id_moves_the_fingerprint() {
+        let dir = repo();
+        let reads = reads(&["core/"]);
+        let one = content_hash_with(dir.path(), reads.as_deref(), false, "rustc 1.90.0\ncargo 1.90.0")
+            .await
+            .unwrap();
+        let same = content_hash_with(dir.path(), reads.as_deref(), false, "rustc 1.90.0\ncargo 1.90.0")
+            .await
+            .unwrap();
+        let other = content_hash_with(dir.path(), reads.as_deref(), false, "rustc 1.91.0\ncargo 1.91.0")
+            .await
+            .unwrap();
+        assert_eq!(one, same);
+        assert_ne!(one, other);
+        // A toolchain that could not be resolved is still a part of the hash, not an omission.
+        let unknown = content_hash_with(dir.path(), reads.as_deref(), false, "unknown")
+            .await
+            .unwrap();
+        assert_ne!(one, unknown);
     }
 
     #[tokio::test]

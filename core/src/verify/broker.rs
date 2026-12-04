@@ -117,3 +117,37 @@ pub(super) fn unit_broker_wait(
 /// How many times in a row a unit whose broker gave up its queue wait (exit 75) goes back to the
 /// queue before it is failed as before, so a program that itself exits 75 cannot loop forever.
 pub const MAX_QUEUE_TIMEOUT_REQUEUES: u32 = 5;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    #[test]
+    fn broker_queue_wait_is_long_by_default() {
+        assert_eq!(UNBOUNDED_QUEUE_WAIT_SECS, 86_400);
+        // Agent, caller and an empty prefix (the gate script) all get the long allowance.
+        let agent = strings(&["python", "heavy.py", "--agent", "x", "--"]);
+        assert_eq!(broker_queue_wait_secs(&agent), UNBOUNDED_QUEUE_WAIT_SECS);
+        let caller = strings(&["python", "heavy.py", "--"]);
+        assert_eq!(broker_queue_wait_secs(&caller), UNBOUNDED_QUEUE_WAIT_SECS);
+        assert_eq!(broker_queue_wait_secs(&[]), UNBOUNDED_QUEUE_WAIT_SECS);
+        // An explicit positive cap still wins.
+        let capped = strings(&["python", "heavy.py", "--wait-max", "1200", "--"]);
+        assert_eq!(broker_queue_wait_secs(&capped), 1200);
+        // The default broker prefix carries no `--wait-max`, so the broker waits unbounded.
+        let wt = tempfile::tempdir().unwrap();
+        std::fs::create_dir(wt.path().join("scripts")).unwrap();
+        std::fs::write(wt.path().join("scripts/heavy.py"), "").unwrap();
+        let unit = strings(&["cargo", "clippy"]);
+        let prefix = default_broker_prefix(&unit, wt.path(), 3).unwrap();
+        assert!(!prefix.iter().any(|word| word.starts_with("--wait-max")));
+        assert_eq!(
+            unit_broker_wait(&[], &unit, wt.path(), 3),
+            Some(UNBOUNDED_QUEUE_WAIT_SECS)
+        );
+    }
+}

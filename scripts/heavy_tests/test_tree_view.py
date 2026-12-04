@@ -319,6 +319,16 @@ class AttentionTests(unittest.TestCase):
                                collapse=True)
         self.assertEqual([plain([l])[0] for l in alldone if "done" in l], ["  └ ✓ 2 done"])
 
+    def test_node_age_column_is_sized_to_the_ages_on_screen(self):
+        none = T.node_lines(tree("t1"), leafnodes(("a", "planned", 5), ("b", "planned", 5)), [], NOW, 120,
+                            collapse=True)
+        self.assertTrue(all(l.endswith("planned") for l in plain(none)))  # no blank age column
+        some = plain(T.node_lines(tree("t1"), leafnodes(("a", "running", 5), ("b", "running", 90 * 60)),
+                                  [], NOW, 120, collapse=True))
+        gap = [len(l) - len(l.rstrip()) for l in some]
+        self.assertEqual(gap, [0, 0])
+        self.assertEqual(len(some[0]), len(some[1]))  # ages right-aligned to the longest one
+
     def test_done_orchestrator_subtree_collapses_but_open_one_stays(self):
         nodes = [node("r", None, "root", "root", "running"),
                  node("o", "r", "orch", "orchestrator", "running"),
@@ -872,7 +882,7 @@ class WaitingTreeTests(unittest.TestCase):
         nodes = {f"run{i}": NODES for i in range(5)}
         out = plain(T.render_trees(snap(trees, nodes), 200, 50, None, NOW))
         self.assertEqual(len(out), 50)
-        self.assertEqual(len([l for l in out if l.startswith("▾ run")]), 5)
+        self.assertEqual(sum(l.count("▾ run") for l in out), 5)  # two columns at 200 wide
         self.assertIn("RUNNING (5)", "\n".join(out))
         self.assertRegex(out[-1], r"^… \d+ waiting below$")
         self.assertEqual([l for l in out if l.startswith("? ")][0][:6], "? p199")  # oldest wait first
@@ -933,6 +943,86 @@ def parked_tree(tid, secs):
     t["waiting"] = [waitq("Tree x had only parked branches", secs=secs)]
     t["waiting_on_owner"] = True
     return t
+
+
+class TwoColumnTests(unittest.TestCase):
+    """The running trees side by side once each column gets `COLUMN_MIN_COLS`."""
+
+    @staticmethod
+    def fixture(extra=()):
+        sizes = {"r0": 3, "r1": 1, "r2": 1, "r3": 2}  # leaves per tree -> blocks of 4, 2, 2, 3 lines
+        trees = [tree(tid, ago=i) for i, tid in enumerate(sizes)]
+        nodes = {tid: leafnodes(*[(f"{tid}-leaf{j}", "running", 5) for j in range(n)])
+                 for tid, n in sizes.items()}
+        return list(trees) + list(extra), nodes
+
+    def out(self, trees, nodes, cols=200, rows=60, ui=None):
+        return plain(T.render_trees(snap(trees, nodes), cols, rows, None, NOW, ui))
+
+    def test_wide_terminal_splits_running_trees_in_two_columns(self):
+        trees, nodes = self.fixture()
+        out = self.out(trees, nodes)
+        col_w = (200 - T.GUTTER_WIDTH) // 2
+        self.assertTrue(any(l.startswith("RUNNING (4)") for l in out))
+        head = [l for l in out if "▾ r0" in l][0]
+        self.assertEqual(head.index("│"), col_w + 1)
+        self.assertEqual(head.index("▾ r2"), col_w + T.GUTTER_WIDTH)  # the right column starts after the gutter
+        self.assertTrue(all(len(l) <= 200 for l in out))
+        self.assertEqual(len([l for l in out if "▾ r" in l]), 3)  # r0|r2, r3 (right only), r1 (left only)
+
+    def test_a_tree_block_is_never_split_across_columns(self):
+        trees, nodes = self.fixture()
+        out = self.out(trees, nodes)
+        side = {}
+        for tid, n in (("r0", 3), ("r1", 1), ("r2", 1), ("r3", 2)):
+            names = [f"▾ {tid}"] + [f"{tid}-leaf{j}" for j in range(n)]
+            cols = set()
+            for name in names:
+                line = [l for l in out if name in l]
+                self.assertEqual(len(line), 1, name)
+                cols.add(int(line[0].index(name) > line[0].index("│")))
+            self.assertEqual(len(cols), 1, tid)
+            side[tid] = cols.pop()
+        self.assertEqual(side, {"r0": 0, "r1": 0, "r2": 1, "r3": 1})  # balanced 6 / 5, in reading order
+
+    def test_questions_are_truncated_to_the_half_width(self):
+        t = ask(tree("r0", ago=0), "word " * 80)
+        trees, nodes = self.fixture()
+        trees[0] = t
+        out = self.out(trees, nodes)
+        q = [l for l in out if "b0: word" in l][0]
+        left = q[:q.index("│")]
+        self.assertIn("…", left)
+        self.assertLessEqual(len(left.rstrip()), (200 - T.GUTTER_WIDTH) // 2)
+
+    def test_narrow_terminal_keeps_one_column(self):
+        trees, nodes = self.fixture()
+        for cols in (120, 150, 2 * T.COLUMN_MIN_COLS + T.GUTTER_WIDTH - 1):
+            out = self.out(trees, nodes, cols=cols)
+            self.assertEqual(len([l for l in out if l.startswith("▾ r")]), 4, cols)
+        out = self.out(trees, nodes, cols=2 * T.COLUMN_MIN_COLS + T.GUTTER_WIDTH)
+        self.assertEqual(len([l for l in out if l.startswith("▾ r")]), 2)  # exactly wide enough
+
+    def test_a_single_running_tree_is_not_split(self):
+        out = self.out([tree("t1")], {"t1": NODES})
+        self.assertEqual(len([l for l in out if l.startswith("▾ t1")]), 1)
+
+    def test_selection_stays_visible_while_the_list_scrolls(self):
+        waiting = []
+        for i in range(40):
+            p = tree(f"p{i:02}", branches=("parked", "merged"), ago=40 * 3600)
+            p["waiting"] = [waitq("Tree x has had only parked branches", secs=9000 - i)]
+            p["waiting_on_owner"] = True
+            waiting.append(p)
+        trees, nodes = self.fixture(waiting)
+        order = T.selectable_ids(snap(trees, nodes), None, NOW)
+        ui = {"screen": "list", "sel": None}
+        for _ in range(len(order)):
+            ui = T.handle_key(ui, "down", order)
+            out = self.out(trees, nodes, rows=24, ui=ui)
+            self.assertTrue(any(f"› {ui['sel']}" in l for l in out), (ui["sel"], out))
+            self.assertIn("RUNNING (4)", "\n".join(out))
+        self.assertTrue(ui["sel"].startswith("p"))
 
 
 class KeyInputTests(unittest.TestCase):

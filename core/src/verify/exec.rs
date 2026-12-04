@@ -1519,9 +1519,9 @@ mod tests {
         assert_eq!(broker_ceiling_for(8), 16);
         assert_eq!(broker_ceiling_for(0), 1);
         let agent = strings(&["python", "heavy.py", "--agent", "x", "--"]);
-        assert_eq!(broker_queue_wait_secs(&agent), 540);
+        assert_eq!(broker_queue_wait_secs(&agent), 86_400);
         let caller = strings(&["python", "heavy.py", "--"]);
-        assert_eq!(broker_queue_wait_secs(&caller), 3600);
+        assert_eq!(broker_queue_wait_secs(&caller), 86_400);
         let with = |tail: &[&str]| {
             let mut words = vec!["python", "heavy.py", "--agent", "x"];
             words.extend_from_slice(tail);
@@ -1532,9 +1532,9 @@ mod tests {
         let inline = with(&["--wait-max=1200", "--"]);
         assert_eq!(broker_queue_wait_secs(&inline), 1200);
         let garbage = with(&["--wait-max", "soon", "--"]);
-        assert_eq!(broker_queue_wait_secs(&garbage), 540);
+        assert_eq!(broker_queue_wait_secs(&garbage), 86_400);
         let zero = strings(&["python", "heavy.py", "--wait-max=0", "--"]);
-        assert_eq!(broker_queue_wait_secs(&zero), 3600);
+        assert_eq!(broker_queue_wait_secs(&zero), 86_400);
         assert!(is_broker_queue_timeout(&outcome(Some(75), false, None)));
         assert!(!is_broker_queue_timeout(&outcome(Some(76), false, None)));
         assert!(!is_broker_queue_timeout(&outcome(Some(75), true, None)));
@@ -2491,18 +2491,16 @@ mod tests {
             let (argv, via) = unit_argv(&[], &unit, wt.path(), 7);
             assert!(via);
             assert_eq!(
-                argv[..7],
+                argv[..5],
                 strings(&[
                     "python",
                     "scripts/heavy.py",
                     "--agent",
                     "verify-unit-7",
-                    "--wait-max",
-                    "3600",
                     "--"
                 ])[..]
             );
-            assert_eq!(argv[7..], unit[..]);
+            assert_eq!(argv[5..], unit[..]);
             // A configured prefix wins.
             let prefix = strings(&["python", "heavy.py", "--"]);
             let (argv, via) = unit_argv(&prefix, &unit, wt.path(), 7);

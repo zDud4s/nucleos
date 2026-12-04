@@ -1479,6 +1479,106 @@ mod tests {
         assert_ne!(first.id, second.id);
     }
 
+    /// A committed git repository holding `core/a.rs` with `text`: two of them with the same text
+    /// hold the same git tree, whatever their paths and commit ids.
+    fn repo_holding(text: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(dir.path().join("core")).unwrap();
+        std::fs::write(dir.path().join("core/a.rs"), text).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    /// `request(Some("fp"), ..)` in `worktree`.
+    fn request_in(worktree: &Path) -> Request {
+        Request {
+            worktree: worktree.to_string_lossy().into_owned(),
+            ..request(Some("fp"), PRIORITY_INTERACTIVE)
+        }
+    }
+
+    /// Enqueues an equal unit in `first` and starts it, so it is running, not queued.
+    async fn running_in(pool: &SqlitePool, first: &Path) -> i64 {
+        let id = enqueue(pool, &request_in(first), 100).await.unwrap().id;
+        claim(pool, id).await.unwrap().unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn an_equal_running_unit_of_another_worktree_is_joined() {
+        let pool = test_pool().await;
+        let one = repo_holding("fn a() {}\n");
+        let two = repo_holding("fn a() {}\n");
+        let running = running_in(&pool, one.path()).await;
+
+        let second = enqueue(&pool, &request_in(two.path()), 200).await.unwrap();
+        assert!(second.joined);
+        assert_eq!(second.id, running);
+        assert_eq!(row_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_equal_unit_with_another_tree_id_is_not_joined() {
+        let pool = test_pool().await;
+        let one = repo_holding("fn a() {}\n");
+        let two = repo_holding("fn a() { changed(); }\n");
+        let running = running_in(&pool, one.path()).await;
+
+        let second = enqueue(&pool, &request_in(two.path()), 200).await.unwrap();
+        assert!(!second.joined);
+        assert_ne!(second.id, running);
+        assert_eq!(row_count(&pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_postgate_request_never_joins_another_worktrees_unit() {
+        let pool = test_pool().await;
+        let one = repo_holding("fn a() {}\n");
+        let two = repo_holding("fn a() {}\n");
+        let running = running_in(&pool, one.path()).await;
+
+        let mut postgate = request_in(two.path());
+        postgate.requested_by = REQUESTED_BY_POSTGATE.to_owned();
+        postgate.priority = PRIORITY_POSTGATE;
+        let second = enqueue(&pool, &postgate, 200).await.unwrap();
+        assert!(!second.joined);
+        assert_ne!(second.id, running);
+        assert_eq!(row_count(&pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_probe_or_recheck_never_joins_another_worktree() {
+        let pool = test_pool().await;
+        let one = repo_holding("fn a() {}\n");
+        let two = repo_holding("fn a() {}\n");
+        let running = running_in(&pool, one.path()).await;
+
+        for requested_by in [
+            REQUESTED_BY_PROBE,
+            REQUESTED_BY_FLAKE_CHECK,
+            REQUESTED_BY_BISECT,
+        ] {
+            let mut rerun = request_in(two.path());
+            rerun.requested_by = requested_by.to_owned();
+            let second = enqueue(&pool, &rerun, 200).await.unwrap();
+            assert!(!second.joined, "{requested_by} joined");
+            assert_ne!(second.id, running, "{requested_by} joined");
+        }
+    }
+
     #[tokio::test]
     async fn joining_raises_the_priority_of_a_queued_row() {
         let pool = test_pool().await;

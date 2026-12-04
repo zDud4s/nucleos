@@ -866,6 +866,13 @@ def dynamic_max_jobs(p=None) -> int:
     except ValueError:
         pass
     total = p.get("total_mb") if isinstance(p, dict) else None
+    lg = p.get("logical") if isinstance(p, dict) else None
+    if _num(lg) and lg > 0:
+        # Derived from the machine, no fixed 12: half the logical CPUs, bounded by RAM.
+        cap = int(lg) // 2
+        if _num(total) and total > 0:
+            cap = min(cap, max(MIN_DYNAMIC_MAX_JOBS, round(total / CEILING_JOB_BUDGET_MB)))
+        return max(1, cap)
     if _num(total) and total > 0:
         return min(DEFAULT_DYNAMIC_MAX_JOBS,
                    max(MIN_DYNAMIC_MAX_JOBS, round(total / CEILING_JOB_BUDGET_MB)))
@@ -1039,16 +1046,48 @@ def is_suite_class(cls) -> bool:
         return False
 
 
-def suite_cap() -> int:
-    """Max concurrent full suites held (NUCLEOS_HEAVY_SUITE_CAP, default 4; 0 = off). Garbage or
-    negative takes the default."""
+def logical_of(p=None) -> int:
+    """Logical CPUs of the probe `p`, else os.cpu_count(), else 1."""
+    try:
+        lg = p.get("logical") if isinstance(p, dict) else None
+        if _num(lg) and lg > 0:
+            return int(lg)
+    except Exception:
+        pass
+    return os.cpu_count() or 1
+
+
+def suite_cap(p=None) -> int:
+    """Max concurrent full suites held. NUCLEOS_HEAVY_SUITE_CAP verbatim when an int >= 0 (0 =
+    off); otherwise derived: max(2, logical // 8), doubled while the CPU is quiet (busy_cores <=
+    half of logical) and RAM is free (avail - floor >= two job budgets). No probe: the base."""
     try:
         v = int(os.environ.get("NUCLEOS_HEAVY_SUITE_CAP", ""))
         if v >= 0:
             return v
     except ValueError:
         pass
-    return DEFAULT_SUITE_CAP
+    logical = logical_of(p)
+    base = max(2, logical // 8)
+    try:
+        if isinstance(p, dict):
+            busy, avail = p.get("busy_cores"), p.get("avail_mb")
+            if (_num(busy) and _num(avail) and busy <= 0.5 * logical
+                    and avail - min_avail_mb(p) >= 2 * CEILING_JOB_BUDGET_MB):
+                return base * 2
+    except Exception:
+        pass
+    return base
+
+
+def cpu_share(logical, suites_held) -> int:
+    """Test threads for one full suite: the machine split by the suites held, floor 2."""
+    return max(2, int(logical) // max(1, int(suites_held or 0)))
+
+
+def derived_target_slots(logical) -> int:
+    """Default broker target slots: max(4, 2 * max(2, logical // 8))."""
+    return max(4, 2 * max(2, int(logical) // 8))
 
 
 def held_suites(held_recs) -> int:
@@ -1134,7 +1173,7 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     # fallback): a full suite's test phase is not CPU-bound and the idle probe cannot see it.
     # It never exceeds the held-jobs ceiling, so NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS still bounds it.
     try:
-        scap = min(suite_cap(), int(ceiling))
+        scap = min(suite_cap(p), int(ceiling))
         if scap > 0 and is_suite_class(head_cls) and suites_held >= scap:
             why.append("suite_cap")
             return False, {**adm("suite_cap"), "suites_held": suites_held, "suite_cap": scap}
