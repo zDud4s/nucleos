@@ -41,6 +41,11 @@ const RECHECK_KEY: &str = "gate_recheck_ticket";
 /// The key of `Branch.extra` that holds `{group: [test ids]}` the branch's last red gate failed.
 const FAILED_KEY: &str = "gate_red_tests";
 
+/// The key of `Branch.extra` that holds the HEAD the step under `key` must measure afresh.
+fn afresh_key(key: &str) -> String {
+    format!("{key}_afresh_head")
+}
+
 /// The ticket a branch's gate submitted, and the HEAD it measures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Stored {
@@ -58,8 +63,12 @@ pub(super) trait GateIo {
     async fn wait(&self, id: i64, wait: Duration) -> Result<Option<Ticket>, String>;
     /// The base's incident, when every failure of the red `ticket` is already red there.
     async fn inherited(&self, ticket: &Ticket) -> Option<String>;
-    /// Submits a new scope ticket and answers its id.
-    async fn submit(&self) -> Result<i64, String>;
+    /// Submits a new scope ticket and answers its id. `force` runs units this worktree already ended
+    /// at the same fingerprint.
+    async fn submit(&self, force: bool) -> Result<i64, String>;
+    /// The HEAD whose next submission of this step must be forced.
+    async fn afresh_head(&self) -> Result<Option<String>, String>;
+    async fn remember_afresh(&self, head: Option<String>) -> Result<(), String>;
     /// Remembers which tests the finished `ticket` failed (`red`) or forgets them (a green): a fix's
     /// re-gate measures those first. Nothing by default; only the production queue keeps them.
     async fn record_failures(&self, _ticket: &Ticket, _red: bool) {}
@@ -87,6 +96,41 @@ async fn verdict_from(io: &impl GateIo, ticket: &Ticket) -> Result<GateVerdict, 
     verdict
 }
 
+/// Marks `head` to be measured afresh when its finished `ticket` left something the verify queue
+/// would replay to an unforced request: a red, or a unit cut off at its time ceiling. A green clears
+/// the mark; any other unmeasured end leaves it, since an earlier red would still be replayed.
+async fn note_afresh(
+    io: &impl GateIo,
+    head: &str,
+    ticket: &Ticket,
+    verdict: &Result<GateVerdict, NotMeasured>,
+) -> Result<(), String> {
+    match verdict {
+        Ok(GateVerdict::Red { .. }) => io.remember_afresh(Some(head.to_owned())).await,
+        Ok(GateVerdict::Green | GateVerdict::NothingRan) => {
+            if io.afresh_head().await?.as_deref() == Some(head) {
+                io.remember_afresh(None).await?;
+            }
+            Ok(())
+        }
+        Err(NotMeasured::Failed(_)) if cut_at_ceiling(ticket) => {
+            io.remember_afresh(Some(head.to_owned())).await
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether a unit of `ticket` ended at its time ceiling, an `errored` end the queue replays.
+fn cut_at_ceiling(ticket: &Ticket) -> bool {
+    ticket.units.iter().any(|unit| {
+        unit.status == "errored"
+            && unit
+                .output_tail
+                .as_deref()
+                .is_some_and(|tail| tail.contains("[timed out after"))
+    })
+}
+
 /// Gates one branch at `head`. `Err(Running)` means the ticket has not finished yet: it stays
 /// remembered, so the next call picks it up rather than submitting another. `Err(Failed)` means a
 /// ticket ended without measuring anything, and each such ticket is answered as `Failed` exactly
@@ -105,16 +149,20 @@ pub(super) async fn gate_at_head(
     {
         match io.read(stored.ticket).await? {
             Some(ticket) if !ticket.done => id = Some(stored.ticket),
-            Some(ticket) => match verdict_from(io, &ticket).await {
-                Ok(verdict) => {
-                    if matches!(verdict, GateVerdict::Red { .. }) {
-                        io.remember(None).await?;
+            Some(ticket) => {
+                let verdict = verdict_from(io, &ticket).await;
+                note_afresh(io, head, &ticket, &verdict).await?;
+                match verdict {
+                    Ok(verdict) => {
+                        if matches!(verdict, GateVerdict::Red { .. }) {
+                            io.remember(None).await?;
+                        }
+                        return Ok(verdict);
                     }
-                    return Ok(verdict);
+                    // It ended without measuring: only now is a fresh unit allowed.
+                    Err(not_measured) => ended = Some(not_measured),
                 }
-                // It ended without measuring: only now is a fresh unit allowed.
-                Err(not_measured) => ended = Some(not_measured),
-            },
+            }
             // Vanished (the queue lost it): it too measured nothing, so it counts once.
             None => {
                 ended = Some(NotMeasured::Failed(format!(
@@ -127,7 +175,8 @@ pub(super) async fn gate_at_head(
     let id = match id {
         Some(id) => id,
         None => {
-            let id = io.submit().await?;
+            let force = io.afresh_head().await?.as_deref() == Some(head);
+            let id = io.submit(force).await?;
             io.remember(Some(Stored {
                 ticket: id,
                 head: head.to_owned(),
@@ -157,6 +206,8 @@ pub(super) async fn gate_at_head(
         )));
     }
     let verdict = verdict_from(io, &ticket).await;
+    // Before the ticket is forgotten: a stop in between must not lose the mark.
+    note_afresh(io, head, &ticket, &verdict).await?;
     if matches!(verdict, Err(_) | Ok(GateVerdict::Red { .. })) {
         // Answered now, so a later call must not find it and report it again. A red is forgotten
         // too: a re-gate of the same HEAD (after a decision answer, a rescue or a load backoff)
@@ -387,7 +438,7 @@ fn well_formed_base(sha: &str) -> Option<String> {
 /// The request of a leaf's gate: a scope run against `base` (its parent), narrowed by the groups'
 /// `filters` through `submit_narrowed_with`. Only the leaf gate is built here; the root's final
 /// gate and the land to the master keep measuring every group whole.
-fn leaf_gate_args(kind: Kind, worktree: &str, base: Option<String>) -> VerifyArgs {
+fn leaf_gate_args(kind: Kind, worktree: &str, base: Option<String>, force: bool) -> VerifyArgs {
     VerifyArgs {
         kind,
         scope: ScopeArg::Scope,
@@ -398,7 +449,7 @@ fn leaf_gate_args(kind: Kind, worktree: &str, base: Option<String>) -> VerifyArg
         cover: false,
         task_id: None,
         groups: None,
-        force: false,
+        force,
     }
 }
 
@@ -515,11 +566,48 @@ impl GateIo for VerifyIo<'_> {
         super::gate_preexisting::preexisting_note(ticket, &diff)
     }
 
-    async fn submit(&self) -> Result<i64, String> {
+    async fn afresh_head(&self) -> Result<Option<String>, String> {
+        let job = store::load(self.pool, self.job_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(job.and_then(|job| {
+            let held = job.manifest.branches.get(self.branch)?;
+            let head = held.extra.get(&afresh_key(self.key))?;
+            head.as_str().map(str::to_owned)
+        }))
+    }
+
+    async fn remember_afresh(&self, head: Option<String>) -> Result<(), String> {
+        let lock = job_lock(self.job_id);
+        let _guard = lock.lock().await;
+        let Some(mut job) = store::load(self.pool, self.job_id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+        let Some(held) = job.manifest.branches.get_mut(self.branch) else {
+            return Ok(());
+        };
+        match head {
+            Some(head) => {
+                held.extra.insert(afresh_key(self.key), json!(head));
+            }
+            None => {
+                held.extra.remove(&afresh_key(self.key));
+            }
+        }
+        store::update(self.pool, &job)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn submit(&self, force: bool) -> Result<i64, String> {
         // The leaf's own diff: against the fork point from its tree's feature branch, not against
         // master, so sibling leaves already merged do not widen the selection. `None` when git
         // cannot say.
-        let args = leaf_gate_args(self.kind, self.worktree, self.parent_base().await);
+        let base = self.parent_base().await;
+        let args = leaf_gate_args(self.kind, self.worktree, base, force);
         let caller = Caller::Job(scope_caller_id(self.job_id));
         let terms = self.terms().await;
         crate::verify::submit_narrowed_with(self.executor, caller, &args, terms)
@@ -916,11 +1004,12 @@ tests:
 
     #[test]
     fn a_leaf_gate_passes_its_parent_as_the_base_and_keeps_the_scope_shape() {
-        let args = leaf_gate_args(Kind::Test, "w", Some("abc1234".to_owned()));
+        let args = leaf_gate_args(Kind::Test, "w", Some("abc1234".to_owned()), false);
         assert_eq!(args.base.as_deref(), Some("abc1234"));
         assert_eq!(args.scope, ScopeArg::Scope);
         assert!(args.files.is_none() && !args.cover && !args.force && args.groups.is_none());
-        assert_eq!(leaf_gate_args(Kind::Check, "w", None).base, None);
+        assert_eq!(leaf_gate_args(Kind::Check, "w", None, false).base, None);
+        assert!(leaf_gate_args(Kind::Test, "w", None, true).force);
     }
 
     #[test]

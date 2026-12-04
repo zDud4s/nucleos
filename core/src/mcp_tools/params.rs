@@ -618,6 +618,9 @@ pub(super) struct VerifyParams {
     /// The workflow task this verification is for, the same id you pass to `record`, so the
     /// task's verifications can be counted. Optional.
     pub(super) task_id: Option<String>,
+    /// Re-run units this worktree already ended at the same fingerprint, instead of answering with
+    /// that result: for a red caused by the environment, once it is fixed. Absent means false.
+    pub(super) force: Option<bool>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
