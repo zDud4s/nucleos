@@ -6,7 +6,8 @@
 //! which computes `attempts` and `next_allowed_at` and records them.
 //!
 //! Kinds in use: [`KIND_SPEC_BACKLOG`] (key: project id), [`KIND_RESOLVER`] (key:
-//! `<request_id>/<head>`, a refused resolution), [`KIND_FIX`] (key: `<project_id>/<fix_branch>`).
+//! `<request_id>/<head>`, a refused resolution), [`KIND_FIX`] (key: `<project_id>/<fix_branch>`),
+//! [`KIND_SPEC_RESUME`] (key: spec id, a tree that would not resume).
 //!
 //! API (kept small and stable):
 //! - [`get`]: the row for `(kind, key)`, if any.
@@ -22,6 +23,7 @@ use sqlx::SqlitePool;
 pub const KIND_SPEC_BACKLOG: &str = "spec_backlog";
 pub const KIND_RESOLVER: &str = "resolver";
 pub const KIND_FIX: &str = "fix";
+pub const KIND_SPEC_RESUME: &str = "spec_resume";
 
 /// One stored backoff: the failure streak and the first instant a retry is allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -767,9 +767,14 @@ pub async fn delete_finish_intent(
     Ok(())
 }
 
-/// Deletes the intent of `project_id` whatever its `created_at`: the owner cancelled its finish.
+/// Deletes the intent of `project_id` whatever its `created_at`, and its queued single-spec
+/// requests: the owner cancelled its finish.
 pub async fn drop_finish_intent(pool: &SqlitePool, project_id: &str) -> Result<(), StoreError> {
     sqlx::query("DELETE FROM spec_finish_intents WHERE project_id = ?")
+        .bind(project_id)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM spec_finish_spec_intents WHERE project_id = ?")
         .bind(project_id)
         .execute(pool)
         .await?;
@@ -787,6 +792,11 @@ pub async fn cancel_finish(pool: &SqlitePool, spec_ids: &[String]) -> Result<(),
         .bind(now())
         .execute(&mut *tx)
         .await?;
+        // A queued single-spec request of a cancelled spec goes with it.
+        sqlx::query("DELETE FROM spec_finish_spec_intents WHERE spec_id = ?")
+            .bind(spec_id)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(())
