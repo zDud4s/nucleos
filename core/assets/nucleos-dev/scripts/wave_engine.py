@@ -65,8 +65,9 @@ LOCKFILES = frozenset({"package-lock.json", "go.sum", "pnpm-lock.yaml", "yarn.lo
 CONFIG_FILES = frozenset({"cargo.toml", "package.json", "go.mod", "tsconfig.json", "pyproject.toml"})
 WORKFLOW_DIRS = (".nucleos/", ".claude/", ".agents/")
 # A unit's tree holds every other unit's RED tests, failing by construction: a unit proves only
-# its own tests, and the only verification is the controller's `verify` after landing.
-CONTROLLER_ONLY_COMMANDS = ("select_tests.py", "gates.sh", "mcp__nucleos__verify")
+# its own tests, and the only verification is the controller's `verify` after landing. The test
+# selection is Rust (nucleos-base's selection module + nucleos.tests.yaml), never a unit's command.
+CONTROLLER_ONLY_COMMANDS = ("test_select", "gates.sh", "mcp__nucleos__verify")
 
 
 class ConfigError(ValueError):

@@ -497,16 +497,19 @@ fn apply_run_env(cmd: &mut Command, child_env: Vec<&(String, String)>, token_fil
 
 /// `path` without the Microsoft Store App Execution Alias directory (`...\Microsoft\WindowsApps`).
 /// Codex resolves `pwsh` through it, and the restricted sandbox token cannot launch an alias
-/// (`CreateProcessAsUserW failed: 5`). Order is kept and empty entries are dropped.
+/// (`CreateProcessAsUserW failed: 5`). The MSIX package dirs under it
+/// (`...\WindowsApps\Microsoft.PowerShell_<id>`) hold the alias too, so they are dropped as well.
+/// Order is kept and empty entries are dropped.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn without_windowsapps(path: &str) -> String {
     path.split(';')
         .filter(|entry| !entry.is_empty())
         .filter(|entry| {
             let normal = entry.to_lowercase().replace('/', "\\");
-            !normal
+            !(normal
                 .trim_end_matches('\\')
                 .ends_with("\\microsoft\\windowsapps")
+                || normal.contains("\\microsoft\\windowsapps\\"))
         })
         .collect::<Vec<_>>()
         .join(";")
@@ -1385,6 +1388,34 @@ mod tests {
     }
 
     #[test]
+    fn without_windowsapps_drops_the_msix_package_dir() {
+        let msix =
+            r"C:\Users\U\AppData\Local\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe";
+        assert_eq!(
+            without_windowsapps(&format!(r"C:\a;{msix};C:\b")),
+            r"C:\a;C:\b"
+        );
+        assert_eq!(
+            without_windowsapps(
+                r"C:\a;C:\USERS\U\APPDATA\LOCAL\MICROSOFT\WINDOWSAPPS\Microsoft.PowerShell_8wekyb3d8bbwe;C:\b"
+            ),
+            r"C:\a;C:\b"
+        );
+        assert_eq!(
+            without_windowsapps(
+                r"C:\a;C:/Users/U/AppData/Local/Microsoft/WindowsApps/Microsoft.PowerShell_8wekyb3d8bbwe/;C:\b"
+            ),
+            r"C:\a;C:\b"
+        );
+    }
+
+    #[test]
+    fn without_windowsapps_keeps_windowsapps_lookalikes() {
+        let path = r"C:\x\Microsoft\WindowsApps2;C:\Windows\System32\WindowsPowerShell\v1.0\";
+        assert_eq!(without_windowsapps(path), path);
+    }
+
+    #[test]
     fn without_windowsapps_of_a_clean_path_is_identity() {
         let path = r"C:\Windows\System32;C:\Windows;C:\Projects\cargo\bin";
         assert_eq!(without_windowsapps(path), path);
@@ -1414,6 +1445,25 @@ mod tests {
             .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
             .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
         assert_eq!(path.as_deref(), Some(r"C:\c"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_codex_child_path_keeps_system32_powershell_after_the_strip() {
+        let msix =
+            r"C:\Users\U\AppData\Local\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe";
+        let ps = r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\";
+        let alias = r"C:\Users\U\AppData\Local\Microsoft\WindowsApps";
+        let mut cmd = Command::new("codex");
+        apply_path_without_windowsapps(&mut cmd, &[], Some(format!("{msix};{ps};{alias}")));
+        let path = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+            .expect("a PATH is set");
+        assert!(path.contains(r"WindowsPowerShell\v1.0"), "{path}");
+        assert!(!path.to_lowercase().contains("windowsapps"), "{path}");
     }
 
     #[test]

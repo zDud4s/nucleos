@@ -841,6 +841,9 @@ def _wkey(path: Path) -> tuple[int, int]:
 LOCK_AGE_STEP_S = 600.0  # a worktree-lock waiter gains one priority level per step waited
 
 
+QUEUE_AGE_STEP_S = 600.0  # an admission-queue waiter gains one priority level per step waited
+
+
 def _wkey_aged(path: Path, now_ns: int | None = None) -> tuple[int, int]:
     """`_wkey` with aging: every LOCK_AGE_STEP_S spent waiting lifts the priority one level
     (never below 0), so a low-priority gate is not starved for ever by a steady stream of
@@ -887,8 +890,21 @@ def _effective_prios(state: Path, items: list[tuple[Path, dict]], alive=None
 def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, alive=None
                  ) -> list[tuple[Path, dict]]:
     eff = _effective_prios(state, items, alive) if state is not None else {}
-    return sorted(items, key=lambda it: (
-        eff.get(it[0].name, _int_prio(it[1].get("prio"))), _epoch_ns(it[0])))
+    try:  # not `_env_float`: it reads "0" as unset, and 0 must turn aging off
+        step = float(os.environ.get("NUCLEOS_HEAVY_QUEUE_AGE_S", ""))
+    except ValueError:
+        step = QUEUE_AGE_STEP_S
+    now = time.time_ns()  # once per call, so every entry is aged against the same instant
+
+    def key(it: tuple[Path, dict]) -> tuple[int, int]:
+        prio = eff.get(it[0].name, _int_prio(it[1].get("prio")))
+        arrival = _epoch_ns(it[0])
+        # Aging comes after priority inheritance: the lifted priority is what ages.
+        if step > 0 and arrival > 0 and prio > 0:
+            prio = max(0, prio - int(max(0, now - arrival) / 1e9 // step))
+        return prio, arrival
+
+    return sorted(items, key=key)
 
 
 def _disk_sample(hc, directory: Path, force: bool = False) -> dict | None:

@@ -270,6 +270,7 @@ static INSTALLED_POOL: std::sync::OnceLock<SqlitePool> = std::sync::OnceLock::ne
 
 tokio::task_local! {
     static USER_TURN: bool;
+    static OWNER_APPROVAL: bool;
     #[cfg(test)]
     static TEST_POOL: SqlitePool;
 }
@@ -306,6 +307,64 @@ pub fn is_user_turn() -> bool {
     USER_TURN.try_with(|flag| *flag).unwrap_or(false)
 }
 
+/// Runs `launch` under the owner's own decision on a refused action when `owner` is set: exempt
+/// from the hourly and daily caps, never from a pause or the breaker. Unlike [`as_user_turn`] it
+/// leaves the CLI arguments and the ledger row as an automated exec's.
+pub async fn as_owner_approval<F: std::future::Future>(owner: bool, launch: F) -> F::Output {
+    OWNER_APPROVAL.scope(owner, launch).await
+}
+
+/// [`as_owner_approval`] for the synchronous hand-over to a spawned launch task.
+pub fn in_owner_approval<R>(hand_over: impl FnOnce() -> R) -> R {
+    OWNER_APPROVAL.sync_scope(true, hand_over)
+}
+
+/// Whether the current task runs under an owner approval; `false` outside any scope. A task-local
+/// does not cross `tokio::spawn`: read it before spawning.
+pub fn is_owner_approval() -> bool {
+    OWNER_APPROVAL.try_with(|flag| *flag).unwrap_or(false)
+}
+
+/// The brake on an owner approval: [`gate`] without the caps. Fails open like it.
+pub async fn gate_owner_approval(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    engine: &str,
+) -> Result<(), String> {
+    if !brake_applies(engine) {
+        return Ok(());
+    }
+    match standing_refusal(pool, now).await {
+        Ok(refusal) => refusal.map_or(Ok(()), Err),
+        Err(error) => {
+            tracing::warn!(%error, "claude launch brake could not be read; letting the launch through");
+            Ok(())
+        }
+    }
+}
+
+/// The refusals only a user turn passes: a standing pause, else a breaker trip.
+async fn standing_refusal(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+) -> Result<Option<String>, sqlx::Error> {
+    if let Some((until, label)) = active_pause(pool, now).await? {
+        feed_once(
+            pool,
+            now,
+            &format!("pause:{}", until.to_rfc3339()),
+            &format!("claude runs paused until {} ({label})", until.to_rfc3339()),
+            None,
+        )
+        .await?;
+        return Ok(Some(format!(
+            "try later: claude runs are paused until {} ({label})",
+            until.to_rfc3339()
+        )));
+    }
+    breaker_trip(pool, now).await
+}
+
 /// `schema_meta` key: the newest ledger id a breaker trip consumed; only later rows count
 /// afterwards.
 const BREAKER_MARKER_KEY: &str = "claude_breaker_after_id";
@@ -325,8 +384,8 @@ fn ledger_stamp(moment: DateTime<Utc>) -> String {
 
 /// Admits one claude exec at `now`: `Ok(Some(id))` with its new ledger row, `Ok(None)` for an
 /// engine that is never gated (codex), or the refusal text (starting "try later") with no ledger
-/// row. A turn run under [`as_user_turn`] is recorded with `user_turn = 1` and never refused. Fails
-/// open: a database error admits the exec without a ledger row.
+/// row. A turn run under [`as_user_turn`] is recorded with `user_turn = 1` and never refused; one
+/// under [`as_owner_approval`] is refused only by a pause or the breaker. Fails open: a database error admits the exec without a ledger row.
 pub async fn admit(
     pool: &SqlitePool,
     now: DateTime<Utc>,
@@ -399,22 +458,11 @@ async fn admit_checked(
     if user_turn {
         return Ok(Ok(Some(insert_launch(pool, now, engine, true).await?)));
     }
-    if let Some((until, label)) = active_pause(pool, now).await? {
-        feed_once(
-            pool,
-            now,
-            &format!("pause:{}", until.to_rfc3339()),
-            &format!("claude runs paused until {} ({label})", until.to_rfc3339()),
-            None,
-        )
-        .await?;
-        return Ok(Err(format!(
-            "try later: claude runs are paused until {} ({label})",
-            until.to_rfc3339()
-        )));
-    }
-    if let Some(refusal) = breaker_trip(pool, now).await? {
+    if let Some(refusal) = standing_refusal(pool, now).await? {
         return Ok(Err(refusal));
+    }
+    if is_owner_approval() {
+        return Ok(Ok(Some(insert_launch(pool, now, engine, false).await?)));
     }
     if limits.max_per_hour > 0 {
         let window_start = now - Duration::hours(1);

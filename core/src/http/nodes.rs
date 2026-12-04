@@ -283,8 +283,10 @@ async fn post_node(
 }
 
 /// `PATCH /nodes/{id}`: `{status?, decision?, context_peak?, widen_paths?, pointers?, log?}`; only
-/// what is sent changes. `log` is `{kind: tentei|falhou|decidi|nota, text}` and is a 422 when the
-/// kind is unknown, the text is over 300 characters or the node already wrote 50. A widen refused for a running sibling's path is a 409 naming that sibling.
+/// what is sent changes. `log` is `{kind: tried|failed|decided|note, text}` (the Portuguese
+/// `tentei|falhou|decidi|nota` are accepted too) and is a 422 when the node is not of a tree job, the
+/// kind is unknown, the text is over 300 characters or the node already wrote 50. A widen refused for
+/// a running sibling's path is a 409 naming that sibling.
 async fn patch_node(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -322,13 +324,13 @@ struct CloseBody {
     report: Option<String>,
     /// A tree node's checklist, validated with the report.
     checklist: Option<String>,
-    /// `para_que_serve`, `o_que_fez` and `o_que_muda_para_ti`: required on every close.
+    /// `purpose`, `what_it_did` and `what_changes_for_you`: required on every close.
     #[serde(flatten)]
     owner: work_nodes::OwnerFields,
 }
 
-/// `POST /nodes/{id}/close`: `{status, summary, handoff_path, para_que_serve, o_que_fez,
-/// o_que_muda_para_ti}`; 422 when the summary is too long, the handoff file does not exist, or an
+/// `POST /nodes/{id}/close`: `{status, summary, handoff_path, purpose, what_it_did,
+/// what_changes_for_you}`; 422 when the summary is too long, the handoff file does not exist, or an
 /// owner sentence is missing or over 300 characters (the refusal names each one). The sentences are
 /// required in every status and are checked before anything is written.
 ///
@@ -372,7 +374,7 @@ async fn post_close(
         summary: required("summary", body.summary)?,
         handoff_path: required("handoff_path", body.handoff_path)?,
     };
-    let closed = work_nodes::close(&state.pool, &id, &limits, &args)
+    let closed = work_nodes::close_owned(&state.pool, &id, &limits, &args, &body.owner)
         .await
         .map_err(refused)?;
     announce_close(&state.pool, &closed).await;
@@ -391,6 +393,7 @@ async fn close_tree_node(
     id: &str,
     body: CloseBody,
 ) -> Result<work_nodes::Node, Refusal> {
+    let owner = body.owner.clone();
     let report = match (body.report, body.handoff_path) {
         (Some(report), _) => report,
         (None, Some(path)) => tokio::fs::read_to_string(&path).await.map_err(|error| {
@@ -422,6 +425,7 @@ async fn close_tree_node(
         &limits,
         &report,
         body.checklist.as_deref(),
+        Some(&owner),
     )
     .await
     .map_err(|error| {
@@ -676,9 +680,9 @@ mod tests {
     fn close_body(status: &str, summary: &str) -> Value {
         json!({
             "status": status, "summary": summary, "handoff_path": handoff_file(),
-            "para_que_serve": "Lets the owner read the tree.",
-            "o_que_fez": "Wrote the module.",
-            "o_que_muda_para_ti": "Nothing to do.",
+            "purpose": "Lets the owner read the tree.",
+            "what_it_did": "Wrote the module.",
+            "what_changes_for_you": "Nothing to do.",
         })
     }
 
@@ -1158,13 +1162,13 @@ mod tests {
                 &format!("/nodes/{root}/close"),
                 Some(json!({
                     "status": status_word, "summary": "x", "handoff_path": handoff_file(),
-                    "o_que_fez": "   ",
+                    "what_it_did": "   ",
                 })),
             )
             .await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
             let error = body["error"].as_str().unwrap();
-            for name in ["para_que_serve", "o_que_fez", "o_que_muda_para_ti"] {
+            for name in ["purpose", "what_it_did", "what_changes_for_you"] {
                 assert!(error.contains(name), "{error}");
             }
             let (_, node) =
@@ -1178,13 +1182,13 @@ mod tests {
         let app = app().await;
         let root = open_root(&app, "s-owner-long").await;
         let mut body = close_body("done", "x");
-        body["o_que_muda_para_ti"] = json!("y".repeat(301));
+        body["what_changes_for_you"] = json!("y".repeat(301));
         let (status, refused) =
             call(&app, "POST", &format!("/nodes/{root}/close"), Some(body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         let error = refused["error"].as_str().unwrap();
         assert!(
-            error.contains("o_que_muda_para_ti is 301 characters"),
+            error.contains("what_changes_for_you is 301 characters"),
             "{error}"
         );
         assert!(error.contains("300"), "{error}");
