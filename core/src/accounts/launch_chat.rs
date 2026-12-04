@@ -1,7 +1,7 @@
 //! The account hook of a chat turn, and the launch plumbing a run launch shares with it.
 //!
-//! With an empty pool, or an engine outside it, every function here answers today's launch: no
-//! env, no reservation, no database write (P7).
+//! With an empty pool, or an engine outside it, every function here answers with a plain
+//! launch: no env, no reservation, no database write.
 
 use std::sync::Arc;
 
@@ -111,7 +111,7 @@ async fn pick_with_credentials(
 ///
 /// `Use` carries the account env and the reservation. A blocked decision (`PinnedBlocked`,
 /// `SessionStuck`, `NoCandidate`) hands back no env and no reservation, only the decision, for
-/// the caller to act on. `Default` is today's launch.
+/// the caller to act on. `Default` is a plain launch without an account.
 pub fn pick_with(
     pool: &Arc<PoolState>,
     adapter: &dyn ProviderAdapter,
@@ -125,8 +125,7 @@ pub fn pick_with(
         provider: adapter.provider().to_owned(),
         session,
         holder,
-        // Whether a session may move is the adapter's word: NotPortable until a spike says
-        // otherwise (S1), which keeps `choose_account` from switching mid-conversation.
+        // Whether a session may move is the adapter's word: NotPortable keeps `choose_account` from switching mid-conversation.
         portability: adapter.session_portability(),
         cache_model: adapter.cache_model(),
     };
@@ -391,7 +390,7 @@ async fn announce_and_store_hit(
     }
 }
 
-/// Why a blocked pick refuses a chat turn, or `None` when the turn falls back to today's launch.
+/// Why a blocked pick refuses a chat turn, or `None` when the turn launches without an account.
 pub fn refusal_reason(decision: &Decision) -> Option<String> {
     match decision {
         Decision::PinnedBlocked { pinned, why, .. } => Some(format!(

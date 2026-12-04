@@ -45,6 +45,9 @@ core/testdata/devtime/** -text
 # scripts/check_invariants.py` enforces it), so two branches adding different rows keep both
 # instead of conflicting on the same region. A union merge can leave a duplicate or out-of-order
 # row; `python scripts/fix_module_map.py` settles it and the invariant check names it.
+# `scripts/install-hooks.sh` configures `merge.union.driver` (scripts/merge_module_map.py), which
+# git prefers over its built-in `union`: it unions, then settles this file. Without that config the
+# built-in union runs, and .githooks/pre-merge-commit settles the file in the merge commit.
 core/MODULE_MAP.md merge=union text eol=lf
 
 # The route index parts are regenerated from the sources (`python scripts/route_index_gate.py
@@ -53,3 +56,7 @@ core/MODULE_MAP.md merge=union text eol=lf
 # an entry twice; the route index gate reports that as stale and `--write` rewrites the files.
 core/src/route_index/generated.rs merge=union
 core/src/route_index/generated/*.rs merge=union
+
+# The shared channel-contract fixtures are read by the Rust core and embedded by the Go kit; both
+# sides must see the same bytes on every platform (events/malformed.json must stay malformed).
+sidecars/lib/channelkit/contract/fixtures/** -text

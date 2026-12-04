@@ -2,49 +2,14 @@
 //!
 //! Whether a decision has no code, or lost the comment that said it had.
 //!
-//! §5.1's *declarado, sem código* pile is the product of this map, and every row in it rests on the
-//! absence of a `§N` in a comment. There is nothing under that — no static analysis, no naming
-//! convention, no heuristic. Delete the comment and the anchor stops existing, and the decision
-//! joins the pile indistinguishable from one nobody ever implemented.
-//!
-//! The failure mode is not somebody deleting it on purpose. It is a thousand-line plan accepted
-//! without being read, in which a model rewrites a module and drops the comment on the way — which
-//! is §1 of the design document happening **to the instrument built against §1**.
-//!
-//! **Half of that hole is already covered and this module is the other half.** A stamp keeps the
-//! digest of the anchor files, and `map_stamp`'s `moved` compares it against the present: a file
-//! that loses its citation leaves the anchor set and arrives in
-//! [`crate::map::stamp::Lapse::Moved`]'s `gone`, by name. A decision **nobody ever stamped** has no
-//! record of before at all — the junction is derived state, recomputed on every read, with no
-//! memory — and those are the majority on day one (§10).
-//!
-//! **On demand, per decision, and never in the background.** The question is not *did any file lose
-//! a citation?* in the abstract; it is *was this never built, or did it lose the comment?*, and it
-//! only means anything at the instant somebody is looking at one row. So there is no table here, no
-//! migration and no periodic work. The alternative — storing each read's anchor set to diff against
-//! the next — costs permanent state, fires on every legitimate removal, and still cannot tell
-//! *deliberate* from *accidental*, which is the only distinction that matters and the only one a
-//! person can make.
-//!
-//! **Two passes, and the second is what makes it honest.** Git's pickaxe is a cheap filter over the
-//! history; the confirmation reads the actual blobs and runs them through
-//! [`crate::map::join::citations`] and [`crate::map::join::evidence`] — the same two functions that
-//! answer about the present. A regex written here to read the past would answer a slightly
-//! different question from the one the junction answers, and the two would drift apart the first
-//! time the reader changed. That rule is not a stylistic preference: the sweep that was supposed to
-//! justify this module was written with a private regex, reported nine losses, and every one of
-//! them was an artefact — a `.` left as a wildcard, `§3` swallowing `§3.5`, `§6.1` swallowing
-//! `§6.1a`, and an addition read as a removal. The conclusion sat in the design document as fact
-//! until somebody asked for a review. Each of those four defects is a test below.
-//!
-//! **It answers a narrow question and never the big one.** *This text left this file, in this
-//! commit* is a fact about git. *This was implemented* is not, and the parser cannot even tell the
-//! two apart: [`crate::map::join::citations`] reads `§7.1` in *this implements §7.1* and in *as §7.1
-//! explains* exactly alike, which is why [`crate::map::join::Anchor::Declared`] says **names** and
-//! never **implements**. This hands over a fact and a hash; the owner judges, as §5 requires of
-//! everything else here.
+//! An anchor rests on a `§N` citation in a comment; delete the comment and the decision joins the
+//! unbuilt pile. This answers, on demand and per decision (no table, no background work), whether
+//! the citation was never there or left a file, by searching git history in two passes: a cheap
+//! pickaxe filter, then a confirmation that reads the blobs through [`crate::map::join::citations`]
+//! and [`crate::map::join::evidence`] so the past and the present share one parser. It reports a
+//! fact and a commit hash, never "this was implemented"; the owner judges.
 
-use crate::execution::git_exec::run_git;
+use crate::execution::git_exec::{CommandResult, run_git};
 use crate::map::join::{Citation, Evidence, citations, evidence};
 use crate::map::scanned;
 use serde::Serialize;
@@ -56,76 +21,79 @@ use std::time::Duration;
 /// How far back the history is searched.
 ///
 /// **Five times [`crate::map::recency::WINDOW`], and the two windows are deliberately different
-/// sizes because they answer different questions.** Recency asks *what moved since I last looked*,
-/// whose honest horizon is days — two hundred commits is five and a half of them on this
-/// repository. This asks *when did this citation disappear*, and the answer is allowed to be months
-/// old: a decision extracted from a document written in June is still worth an answer in September.
-/// A window sized for the first question would report [`Orphan::NotInWindow`] for almost every real
-/// loss, which is a sentence that says nothing.
-///
-/// **Measured on this repository on 2026-08-27, warm cache, through `git log -S`:** 200 commits
-/// 1.11 s, 400 commits 1.95 s, the whole 1 099-commit history 2.31 s — against 0.18 s for the same
-/// walk with no pickaxe, so the diffing is the entire bill at roughly 2 ms per commit. One thousand
-/// is therefore ~2 s here, and the ceiling exists so that a repository with a hundred thousand
-/// commits does not spend three minutes on one click.
-///
-/// **It does NOT reach the beginning of this repository, and the consequence is worth stating
-/// rather than discovering.** There are 1 099 commits here and the window is 1 000, so a search
-/// that finds nothing comes back [`Orphan::NotInWindow`] and never [`Orphan::NeverNamed`] — and as
-/// the history grows the gap only widens. That is the correct answer and not a shortfall: 99
-/// commits went unread, so *nothing ever named this* is a claim the search did not earn. What it
-/// costs is real all the same — the definite answer, the one that says *this decision genuinely
-/// has no code*, is available only on a project younger than the window. Raising the constant
-/// until it happened to cover this repository would be fitting it to one tree on one day, at 35
-/// commits a day; the honest fix, if the sentence on screen ever stops being good enough, is to
-/// widen the window with an argument about cost rather than about this checkout's size.
-///
-/// **A pathspec was measured and refused.** Restricting the pickaxe to the extensions [`scanned`]
-/// admits is the obvious saving and it is not one: 2.58 s against 2.19 s over the full history,
-/// because matching the pathspec costs more than the diffs it skips. It would also invite git's
-/// history simplification, which prunes commits when a path limit is in force — the risk §14.10 of
-/// the design document listed as unmeasured. With no pathspec there is no path-based simplification
-/// to worry about, and `--full-history` was confirmed to change nothing: identical commit lists
-/// over seven sections and 181 flagged commits.
+/// sizes because they answer different questions.** Recency asks *what moved since I last looked*
+/// (days); this asks *when did this citation disappear*, which may be months old. The search is
+/// ~2 ms per commit, the ceiling bounds the cost on huge repositories, and a search that finds
+/// nothing past the window is [`Orphan::NotInWindow`], never [`Orphan::NeverNamed`]. No pathspec
+/// is used: it measured slower and would turn on git's history simplification.
 pub const WINDOW: usize = 1_000;
 
 /// How long the pickaxe is given before the answer becomes *I could not look*.
 ///
 /// **A bound on a hang and not on a slow answer**, the same argument `map_stamp`'s
 /// `LS_FILES_TIMEOUT` makes, and the number is larger for a measured reason. The walk costs ~2 s at
-/// [`WINDOW`] on this repository warm, and [`crate::map::recency::WINDOW`] records that the first git
-/// call after a rebuild on this machine ran **5×** slower — cold object cache meeting a virus
-/// scanner. A ten-second ceiling would therefore fire on the first click after a build and report
-/// [`Orphan::Unreadable`] about a repository that was merely cold. Twenty seconds clears that with
-/// room and is still short enough that whoever clicked gets a sentence rather than a window that
-/// never finishes.
-#[cfg(not(test))]
+/// [`WINDOW`], and a cold git cache can run 5x slower, so a shorter ceiling would report
+/// [`Orphan::Unreadable`] about a repository that was merely cold.
+#[cfg(not(any(test, feature = "testkit")))]
 const PICKAXE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Tests only bound a hang: with the suite running in parallel on a saturated disk a throwaway
+/// Tests only bound a hang. `feature = "testkit"` as well as `cfg(test)`: the `http.rs` tests run
+/// in the binary crate, where this library is compiled WITHOUT `cfg(test)` and the production
+/// ceilings applied. With the suite running in parallel on a saturated disk a throwaway
 /// repository's pickaxe can outlast the production ceiling and turn into `Unreadable`.
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 const PICKAXE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long one blob read or one working-tree search is given.
 ///
 /// Five seconds, `map_stamp`'s ceiling for the same shape of call. Ten `git show` invocations of
 /// this repository's largest module measured 0.71 s in total, so this is ~70× the cost of the call
-/// it bounds; what it is really guarding is a git that has stopped answering, and by then the
-/// pickaxe's own deadline is the one doing the work.
-#[cfg(not(test))]
+/// it bounds; it really guards a git that has stopped answering.
+#[cfg(not(any(test, feature = "testkit")))]
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Tests only bound a hang; see the test variant of [`PICKAXE_TIMEOUT`].
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 const READ_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How many times one git call is tried before its failure is believed.
+const ATTEMPTS: u32 = 3;
+
+/// `run_git`, asked again when the first answer looks like the machine and not the repository.
+///
+/// Every failure this module cannot tell from a corrupt repository becomes [`Orphan::Unreadable`]
+/// for the whole answer: a spawn that errored, a non-zero exit from a repository `rev-parse` calls
+/// fine. Under load these hit healthy repositories, so a failed call is repeated after a short,
+/// growing pause and only a failure that survives every attempt is reported. `settled` says which
+/// `Ok` answers are final (a non-zero exit that is a real answer passes `|_| true`).
+async fn run_git_settled(
+    root: &Path,
+    argv: &[&OsStr],
+    timeout: Duration,
+    settled: impl Fn(&CommandResult) -> bool,
+) -> Result<CommandResult, String> {
+    let mut attempt = 1;
+    loop {
+        let result = run_git(root, argv, timeout).await;
+        let final_answer = result.as_ref().is_ok_and(&settled);
+        if final_answer || attempt >= ATTEMPTS {
+            return result;
+        }
+        tracing::debug!(
+            root = %root.display(),
+            attempt,
+            "git did not give a settled answer; trying again"
+        );
+        tokio::time::sleep(Duration::from_millis(150 * u64::from(attempt))).await;
+        attempt += 1;
+    }
+}
 
 /// What marks a commit's line in the pickaxe's output.
 ///
 /// The same U+001E `map_recency`'s `RECORD_MARK` uses and for the same reason: git C-quotes a
 /// control character inside a path even with `core.quotepath=false`, so such a path arrives
-/// starting with a quote and a header is the only line that can begin with this byte. Without it a
-/// file called `1787757225` at the repository root is indistinguishable from a commit header.
+/// starting with a quote and a header is the only line that can begin with this byte.
 const RECORD_MARK: char = '\u{1e}';
 
 /// What separates the fields inside one header.
@@ -140,7 +108,7 @@ const FIELD_MARK: char = '\u{1f}';
 /// **[`Orphan::NotInWindow`] exists for the reason everything in this feature exists.** *I did not
 /// find it* and *I did not search all of it* are different sentences, and collapsing the second into
 /// [`Orphan::NeverNamed`] would assert *this was never built* about a history nobody read to the
-/// end. A visibly approximate answer is acceptable; a silently wrong one is not.
+/// end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Orphan {
@@ -149,11 +117,6 @@ pub enum Orphan {
     NeverNamed,
     /// Something names it today, so it is not an orphan and the question should not have been
     /// asked.
-    ///
-    /// Carries the files, because *you are looking at the wrong row* is only useful to somebody who
-    /// can go and look at the right one. Reached before the pickaxe runs — which is also what keeps
-    /// the cost of this module proportional to how orphaned a section actually is: a section forty
-    /// files name today is answered by one `git grep` and never diffs a commit.
     StillNamed { paths: Vec<String> },
     /// Files carried this citation and stopped carrying it.
     Lost { losses: Vec<Loss> },
@@ -166,17 +129,13 @@ pub enum Orphan {
     ///
     /// **A repository with no commits arrives here, and that is the right direction rather than an
     /// oversight.** There is no history to search, so [`Orphan::NeverNamed`] — which asserts *this
-    /// was never built* — would be the report of a search that never ran. It is
-    /// [`crate::map::join::Anchor::Unnumbered`]'s argument one layer down: *nothing claims this* is
-    /// the result of looking, and where nothing was looked at, the only honest word is that nothing
-    /// was looked at.
+    /// was never built* — would report a search that never ran.
     Unreadable,
     /// There is no repository.
     ///
-    /// Distinct from [`Orphan::Unreadable`] for the reason [`crate::map::stamp::Watch::NoRepository`]
-    /// is distinct from [`crate::map::stamp::Lapse::Unreadable`] (§11): the only advice `Unreadable`
-    /// carries is *try again*, and a project added from outside a repository will never succeed at
-    /// trying again.
+    /// Distinct from [`Orphan::Unreadable`], whose only advice is *try again*, which a project
+    /// added from outside a repository can never satisfy. Same split as
+    /// [`crate::map::stamp::Watch::NoRepository`].
     NoRepository,
 }
 
@@ -197,11 +156,8 @@ pub struct Loss {
     pub renamed_to: Option<String>,
     /// Whether the citation that left **named this decision's document**.
     ///
-    /// `false` for every citation in this repository today, because §8 is unfixed and not one `§`
-    /// here carries a slug — so today this field is honestly reporting *a file named this section
-    /// number, under some document, and this is a guess about which*. That is the same ambiguity
-    /// [`crate::map::join::Anchor::Ambiguous`] reports about the present, said in the same words, and
-    /// the guard does not get to be more certain about the past than the junction is about the now.
+    /// When `false`, the citation carried no slug, so it is only a guess that it was this document:
+    /// the same ambiguity [`crate::map::join::Anchor::Ambiguous`] reports about the present.
     pub declared: bool,
 }
 
@@ -218,15 +174,9 @@ enum Present {
 struct Flagged {
     commit: String,
     at: i64,
-    /// **Every parent, and the loop over them is not dead code even though it has exactly one
-    /// iteration on this repository.** `git log -S` runs the pickaxe over a diff, and a merge has
-    /// none by default, so a merge is never flagged: measured on 2026-08-27 over seven sections and
-    /// 181 flagged commits here, of which zero were merges. The sweep this module replaces got that
-    /// backwards — it believed most flagged commits were merges and that `<commit>^` was therefore
-    /// reading the wrong side — and the belief was an artefact of its own broken regex. The loop
-    /// stays because `log.diffMerges` is a configuration setting somebody's machine may carry, and
-    /// under it a merge can be flagged with no side-branch commit to find the removal in. Reading
-    /// only the first parent there would report a loss that never happened, or miss one that did.
+    /// Every parent. `git log -S` runs over a diff and a merge has none by default, so a merge is
+    /// normally never flagged; the loop stays because `log.diffMerges` may be set, and reading only
+    /// the first parent then would report a loss that never happened or miss one that did.
     parents: Vec<String>,
     subject: String,
 }
@@ -234,10 +184,8 @@ struct Flagged {
 /// What one commit did to one path.
 struct Change {
     /// The path as it was before, or `None` when the commit created it. **A change with no before
-    /// can never be a loss**, which is where the third of the four defects dies structurally rather
-    /// than by a rule somebody has to remember: the pickaxe flags any change in the count of the
-    /// text, in both directions, and the sweep that read `before=0 after=2` as a removal is exactly
-    /// this case.
+    /// can never be a loss**: the pickaxe flags a change in the count of the text in both
+    /// directions, so an addition (`before=0 after=2`) must not read as a removal.
     before: Option<String>,
     /// The path as it is after, or `None` when the commit deleted it.
     after: Option<String>,
@@ -258,18 +206,14 @@ enum Blob {
 ///
 /// `section` is the number a citation is written as — `6.4`, `5.3a` — and not the heading the
 /// decision was copied from. [`crate::map::join::section_number`] is what turns one into the other,
-/// and it stays at the route so that this and the junction cannot come to disagree about what the
-/// number of a heading is.
+/// so this and the junction cannot disagree about a heading's number.
 pub async fn orphan(root: &Path, section: &str, spec_slug: &str, spec_slugs: &[String]) -> Orphan {
     orphan_within(root, section, spec_slug, spec_slugs, WINDOW).await
 }
 
 /// The guard, with the window as a parameter so the tests can have one small enough to fall outside
-/// of.
-///
-/// Private, and [`orphan`] is the only thing that names [`WINDOW`], following `map_recency`'s
-/// `walk_within` so that the size of the window and the size reported in [`Orphan::NotInWindow`]
-/// cannot come apart.
+/// of. Private: [`orphan`] is the only caller that names [`WINDOW`], so the window searched and
+/// the one reported in [`Orphan::NotInWindow`] cannot come apart.
 async fn orphan_within(
     root: &Path,
     section: &str,
@@ -278,9 +222,7 @@ async fn orphan_within(
     window: usize,
 ) -> Orphan {
     // The one string every pass searches for. Built once, and never turned into a pattern: `-S`
-    // takes a literal, so there is nothing to escape and `--pickaxe-regex` is never passed. The
-    // first of the four defects — an escape that replaced a dot with a dot, leaving `§5.1` matching
-    // `§5x1` — cannot be written here, because there is no regex to get wrong.
+    // takes a literal, so there is nothing to escape and `--pickaxe-regex` is never passed.
     let needle = format!("§{section}");
 
     match named_today(root, &needle, section, spec_slug, spec_slugs).await {
@@ -317,7 +259,7 @@ async fn orphan_within(
         }
 
         // Did the citation survive this commit? A rename whose destination still names the section
-        // dies here, which is §14.6's mitigation and not a case of its own.
+        // dies here: it is not a loss.
         if let Some(after_path) = change.after.as_deref() {
             match names(
                 root,
@@ -377,15 +319,9 @@ async fn orphan_within(
 /// The files naming this section in the working tree right now.
 ///
 /// **`git grep` is a filter and the parser is the answer**, the same two-pass shape the history gets
-/// and for the same reason: `-F '§6.1'` matches inside `§6.10` and `§6.1a`, and only [`citations`]
-/// knows that the second is a different section. Asking git for a regex instead would be a third
-/// spelling of *what is a citation*.
-///
-/// **`--untracked`, because the present is the working tree.** A file somebody has just written and
-/// not yet committed names the section as much as a committed one does, and missing it would report
-/// a section as orphaned on the very day it was implemented. Ignored files stay out — git's standard
-/// excludes still apply — which keeps `node_modules` and build output from being searched, exactly
-/// as [`crate::map::structure`]'s own walk skips them.
+/// (`-F '§6.1'` also matches `§6.10`; only [`citations`] knows they differ). `--untracked`, because
+/// the present is the working tree and an uncommitted file names the section too; ignored files
+/// stay out.
 async fn named_today(
     root: &Path,
     needle: &str,
@@ -399,7 +335,11 @@ async fn named_today(
         .collect();
     let borrowed: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
 
-    let answer = match run_git(root, &borrowed, READ_TIMEOUT).await {
+    let answer = match run_git_settled(root, &borrowed, READ_TIMEOUT, |answer| {
+        answer.succeeded() || answer.exit_code == Some(1)
+    })
+    .await
+    {
         // Exit 1 is `git grep`'s way of saying nothing matched, which is an answer and not a
         // failure — the one place in this module where a non-zero exit is the good news.
         Ok(answer) if answer.exit_code == Some(1) => return Present::Named(Vec::new()),
@@ -449,14 +389,8 @@ async fn named_today(
 ///
 /// **One `rev-list` rather than `--max-count` on the pickaxe itself, because the two mean different
 /// things.** `git log -S… --max-count=N` bounds the number of **matching** commits, not the depth of
-/// the walk — so a section changed twice in the last week would stop the search a week back and call
-/// everything before it unsearched, while a section nothing ever touched would diff the whole
-/// history. The window this module promises is a depth, so the depth is what is measured, and the
-/// same call answers the other half of the question for free: a boundary exists exactly when the
-/// history is deeper than the window, which is what [`Orphan::NotInWindow`] reports.
-///
-/// `rev-list` walks commits without diffing them — 0.18 s over this repository's whole history — so
-/// this costs nothing beside the pass it bounds.
+/// the walk. The window is a depth, so depth is measured; a boundary exists exactly when the
+/// history is deeper than the window. `rev-list` does not diff, so this is cheap.
 async fn boundary(root: &Path, window: usize) -> Result<Option<String>, Orphan> {
     let skip = format!("--skip={window}");
     let argv: Vec<&OsStr> = ["rev-list", skip.as_str(), "--max-count=1", "HEAD"]
@@ -464,7 +398,7 @@ async fn boundary(root: &Path, window: usize) -> Result<Option<String>, Orphan> 
         .map(|arg| OsStr::new(*arg))
         .collect();
 
-    match run_git(root, &argv, READ_TIMEOUT).await {
+    match run_git_settled(root, &argv, READ_TIMEOUT, CommandResult::succeeded).await {
         Ok(answer) if answer.succeeded() => {
             let edge = answer.stdout.trim();
             Ok(if edge.is_empty() {
@@ -499,19 +433,10 @@ async fn boundary(root: &Path, window: usize) -> Result<Option<String>, Orphan> 
 ///
 /// **`-S` and never `-G` or `--pickaxe-regex`.** `-S` counts occurrences of a literal string, which
 /// is both cheaper and the only form with nothing to escape. `-G` matches a regex against the diff
-/// text and would flag a commit that merely moved a line containing the citation — noise the
-/// confirmation pass would then have to pay two blob reads to discard.
-///
-/// **No pathspec, deliberately.** [`WINDOW`] records the measurement that made it a refusal rather
-/// than an omission; the part worth repeating here is that a path limit turns git's history
-/// simplification on, and with it the possibility of a commit being pruned. Filtering by [`scanned`]
-/// afterwards costs nothing and prunes nothing.
-///
-/// **`core.quotepath=false` rather than `-z`, which is the trade `map_recency`'s `WALK_ARGV` argues
-/// at length.** `-z` would give up git's quoting and with it the guarantee that a header is the only
-/// line starting with [`RECORD_MARK`]. A path exotic enough to still arrive quoted matches no path
-/// this map holds and is skipped, which costs one under-report on a file nothing here could have
-/// named anyway.
+/// text and would flag commits that merely moved a line. No pathspec: a path limit turns on git's
+/// history simplification; filtering by [`scanned`] afterwards prunes nothing. `core.quotepath=false`
+/// is used rather than `-z` so a header stays the only line starting with [`RECORD_MARK`]; a path
+/// still quoted matches no path this map holds and is skipped.
 async fn pickaxe(
     root: &Path,
     needle: &str,
@@ -536,7 +461,7 @@ async fn pickaxe(
         argv.push(OsStr::new(range));
     }
 
-    match run_git(root, &argv, PICKAXE_TIMEOUT).await {
+    match run_git_settled(root, &argv, PICKAXE_TIMEOUT, CommandResult::succeeded).await {
         Ok(answer) if answer.succeeded() => Ok(parse(&answer.stdout)),
         Ok(answer) => {
             tracing::warn!(
@@ -561,11 +486,8 @@ async fn pickaxe(
 /// One `(commit, change)` pair per name-status line, in git's order — newest first.
 ///
 /// A pair per line and not a commit carrying a list, because every consumer here works one path at a
-/// time and a commit that touched four files is four independent questions.
-///
-/// **A line this cannot read is skipped rather than failing the walk**, which is `map_recency`'s
-/// rule for the same shape of problem and not `map_stamp`'s. A dropped line costs one file's
-/// history; refusing the whole answer over it costs every file's.
+/// time and a commit that touched four files is four independent questions. A line this cannot
+/// read is skipped rather than failing the walk: it costs one file's history, not every file's.
 fn parse(text: &str) -> Vec<(Flagged, Change)> {
     let mut found = Vec::new();
     let mut at: Option<Flagged> = None;
@@ -620,7 +542,7 @@ fn read_header(header: &str) -> Option<Flagged> {
 ///
 /// **A copy has no before**, which is not a technicality: `C` says this content arrived from
 /// somewhere that still has it, so the source lost nothing and the destination gained. Reading it as
-/// a rename would invent a loss in a file that is still sitting there naming the section.
+/// a rename would invent a loss in a file that still names the section.
 fn read_change(line: &str) -> Option<Change> {
     let mut fields = line.split('\t');
     let status = fields.next()?;
@@ -668,8 +590,7 @@ fn read_change(line: &str) -> Option<Change> {
 ///
 /// `Ok(None)` is *that file did not name it there*, which covers both a blob that named nothing and
 /// a path that did not exist at all. `Err` is *git could not be asked*, and the caller turns it into
-/// [`Orphan::Unreadable`] for the whole answer rather than reporting the losses it happened to
-/// confirm — a partial list of losses is an under-report with nothing on it saying so.
+/// [`Orphan::Unreadable`] for the whole answer: a partial list of losses is an under-report.
 async fn names(
     root: &Path,
     rev: &str,
@@ -703,7 +624,8 @@ async fn blob(root: &Path, rev: &str, path: &str) -> Blob {
         .map(|arg| OsStr::new(*arg))
         .collect();
 
-    match run_git(root, &argv, READ_TIMEOUT).await {
+    // A non-zero exit is an answer here (the path was not there), so only an `Err` is repeated.
+    match run_git_settled(root, &argv, READ_TIMEOUT, |_| true).await {
         Ok(answer) if answer.succeeded() => Blob::Read(answer.stdout),
         Ok(_) => Blob::Absent,
         Err(reason) => {
@@ -722,11 +644,10 @@ async fn blob(root: &Path, rev: &str, path: &str) -> Blob {
 ///
 /// One extra spawn on the failure path only, exactly as `map_stamp`'s function of the same name —
 /// and the asymmetry that function argues for holds here too: a machine with no git at all produces
-/// `Err` for both calls, and reading that as *no repository* would tell somebody with a perfectly
-/// good repository that their project has none.
+/// `Err` for both calls, and reading that as *no repository* would be wrong.
 async fn why_not(root: &Path) -> Present {
     let argv: Vec<&OsStr> = ["rev-parse", "--git-dir"].iter().map(OsStr::new).collect();
-    match run_git(root, &argv, READ_TIMEOUT).await {
+    match run_git_settled(root, &argv, READ_TIMEOUT, |_| true).await {
         Ok(answer) if answer.succeeded() => Present::Unreadable,
         Ok(_) => Present::NoRepository,
         Err(reason) => {
@@ -763,11 +684,8 @@ mod tests {
     ///
     /// A `TempDir` and not a `remove_dir_all` at the bottom of the body, for the reason
     /// `map_recency`'s identical helper gives: `Drop` runs while a panic unwinds and a line at the
-    /// bottom of the body does not, and this repository already pays for that difference in
-    /// stranded `%TEMP%` directories — each of these fixtures being a git repository, `.git` and
-    /// all. Not `git_exec::space_free_tempdir`, which builds its directory under this checkout and
-    /// would leave `a_folder_that_is_not_a_repository_says_so` walking nucleos' own history while
-    /// claiming to walk nothing.
+    /// bottom of the body does not. Not `git_exec::space_free_tempdir`, which builds under this
+    /// checkout and would walk nucleos' own history.
     fn scratch(prefix: &str) -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix(prefix)
@@ -804,7 +722,7 @@ mod tests {
     ///
     /// `init.defaultBranch` is a per-machine setting and two of the fixtures below check out a
     /// branch by name, so the name is forced here instead of being whatever the developer's global
-    /// config happens to say.
+    /// config says.
     fn repository(prefix: &str) -> tempfile::TempDir {
         let dir = scratch(prefix);
         git_in(dir.path(), &["init", "-q", "--initial-branch=master"]);
@@ -936,28 +854,13 @@ mod tests {
                 at: SECOND,
                 subject: "refactor: rewrite the module header".to_owned(),
                 renamed_to: None,
-                // §8 is unfixed in this fixture exactly as it is in the repository: the citation
-                // named a section and no document.
+                // The citation named a section and no document.
                 declared: false,
             }]
         );
     }
 
-    /// The first of the four defects §14.9 left as requirements.
-    ///
-    /// The sweep escaped its section number with `sed 's/\./\./g'` — a dot replaced by a dot — so
-    /// the dot stayed a metacharacter and `§5.1` matched `§5x1`. Here that text is the only thing
-    /// the file ever carried, and the honest answer about §5.1 is that nothing ever named it.
-    ///
-    /// **This test does not discriminate, and saying so is the point of writing it down.** The
-    /// three mutations the rest of this suite was falsified against — the parser replaced by a
-    /// substring test, *flagged means lost*, and `--first-parent` — leave it green, because the
-    /// defect it names cannot be reintroduced by any of them: `-S` searches for a literal,
-    /// `--pickaxe-regex` is never passed, and `map_join::leading_number` reads `§5x1` as section
-    /// `5x` whatever the filter did. It is a regression guard against a future author reaching for
-    /// a pattern in both passes at once, and a green here on its own is worth nothing. §14.9's
-    /// whole lesson is that a test which cannot fail licenses the code it is pointed at, so this
-    /// one says out loud that it is not licensing anything.
+    /// A dot in a section number is a literal, not a regex wildcard: `§5x1` is not `§5.1`.
     #[tokio::test]
     async fn a_dot_in_a_section_number_is_not_a_wildcard() {
         let repo = repository("nucleos-orphan-dot-");
@@ -970,15 +873,9 @@ mod tests {
         assert_eq!(answer(root, "5.1").await, Orphan::NeverNamed);
     }
 
-    /// The second defect, in the direction that loses a whole subsection tree into its parent.
+    /// A top-level number does not absorb its subsections: `§3` is not `§3.5`.
     ///
-    /// `§3([^0-9]|$)` matched `§3.5`, so a top-level number absorbed every subsection under it —
-    /// which is how the sweep reported the same removed line twice, once as §3 and once as §3.5.
-    ///
-    /// **The filter here really does match**, which is the point: `-S'§3'` counts the substring
-    /// inside `§3.5` and flags the commit. It is the confirmation pass that refuses it, because
-    /// `citations` reads the section as `3.5` and `evidence` compares section labels rather than
-    /// prefixes. This is the two-pass shape doing the exact job §14.4 gives it.
+    /// The filter does match (`-S'§3'` counts the substring); the confirmation pass refuses it.
     #[tokio::test]
     async fn a_top_level_number_does_not_swallow_its_subsections() {
         let repo = repository("nucleos-orphan-subsection-");
@@ -994,7 +891,7 @@ mod tests {
         assert_eq!(losses(&answer(root, "3.5").await)[0].commit, removal);
     }
 
-    /// The second defect in the other direction: `§6.1` is not `§6.1a`.
+    /// `§6.1` is not `§6.1a`.
     ///
     /// These documents use letter suffixes — `6c`, `7a`, `4.4a` — which `map_join::leading_number`
     /// already knows about and a hand-written boundary did not.
@@ -1011,24 +908,8 @@ mod tests {
         assert_eq!(losses(&answer(root, "6.1a").await)[0].commit, removal);
     }
 
-    /// The third defect: the pickaxe flags a count that CHANGED, in either direction.
-    ///
-    /// The sweep took the newest flagged commit for a file and called it the removal.
-    /// `ModeMap.tsx`'s only flagged commit went from zero occurrences to two — an addition — and
-    /// was reported as having lost the citation it had just gained.
-    ///
-    /// **The obvious fixture for this does not discriminate, and the first version of this test was
-    /// it.** Two files that each gain and then lose the citation gives the right answer under a
-    /// *flagged means lost* implementation too, because for a path that no longer names the section
-    /// the newest flagged commit really is its removal — any later change to the count would itself
-    /// have been flagged. Written that way, the test passed under the mutation it exists to catch,
-    /// which is §14.9's own lesson arriving inside the test that cites it.
-    ///
-    /// So the fixture puts an addition where the newest flagged commit is: `b.rs` arrives carrying
-    /// `§5.10`, which contains the searched text as a substring and is a different section. The
-    /// filter flags it, the confirmation refuses it, and one loss comes back — `a.rs`, one commit
-    /// earlier. An implementation that reads *flagged* as *removed* reports `b.rs` as having lost a
-    /// citation it never carried.
+    /// The pickaxe flags a count that CHANGED, in either direction, so *flagged* must not mean
+    /// *removed*: a file that gains the citation in its newest flagged commit has lost nothing.
     #[tokio::test]
     async fn an_addition_is_never_read_as_a_removal() {
         let repo = repository("nucleos-orphan-addition-");
@@ -1050,18 +931,11 @@ mod tests {
         );
     }
 
-    /// The fourth defect, and the measurement that replaced its premise.
+    /// A removal made on a side branch and merged is attributed to the branch commit, never to the
+    /// merge.
     ///
-    /// §14.9 said `<commit>^` on a merge reads the first parent and that most flagged commits here
-    /// were merges. The second half was itself an artefact: `git log -S` runs the pickaxe over a
-    /// diff and a merge has none by default, so a merge is never flagged — 181 flagged commits over
-    /// seven sections of this repository on 2026-08-27, of which zero were merges.
-    ///
-    /// What that leaves is the property worth pinning, and this is it: a removal made on a side
-    /// branch and merged is found, attributed to the commit on the branch and never to the merge.
-    /// It is also the answer to the row §14.10 marked *by medir* — the walk carries no pathspec, so
-    /// git's path-based history simplification never runs and there is nothing for `--full-history`
-    /// to restore.
+    /// `git log -S` runs the pickaxe over a diff and a merge has none by default, so a merge is
+    /// never flagged; the walk carries no pathspec, so history simplification never runs.
     #[tokio::test]
     async fn a_removal_on_a_side_branch_survives_the_merge() {
         let repo = repository("nucleos-orphan-merge-");
@@ -1085,12 +959,11 @@ mod tests {
         assert_ne!(losses[0].commit, merge, "the merge did not remove anything");
     }
 
-    /// §14.6's rename mitigation, exercised where it can actually fire.
+    /// A rename whose destination still names the section is not a loss.
     ///
     /// The file is renamed and drops one of its two citations — enough for the pickaxe to flag the
     /// rename — and then loses the last one a commit later. Only the second is a loss: at the
-    /// rename the destination still named the section, and reporting it would be a loss in a file
-    /// that had simply moved.
+    /// rename the destination still named the section.
     #[tokio::test]
     async fn a_rename_whose_destination_still_names_it_is_not_a_loss() {
         let repo = repository("nucleos-orphan-rename-kept-");
@@ -1185,11 +1058,7 @@ mod tests {
     ///
     /// The rule is `map_join::evidence`'s own — a candidate that names a DIFFERENT document of this
     /// project is evidence against and the citation is skipped, never downgraded — and it is the
-    /// same call rather than a second opinion about the same question. Until 2026-08-28 nothing in
-    /// this repository declared anything and this branch was inert. The map's own modules now carry
-    /// a `§spec` header, so it is live for them and still inert everywhere else — which is the
-    /// difference between a guard that answers about one document and one that answers about all of
-    /// them at once, arriving one group of files at a time.
+    /// same call rather than a second opinion about the same question.
     #[tokio::test]
     async fn a_citation_under_another_document_is_not_this_decision_s_loss() {
         let repo = repository("nucleos-orphan-other-doc-");
@@ -1259,10 +1128,8 @@ mod tests {
 
     /// Two readings of a repository nothing has happened to must agree.
     ///
-    /// §14.10's claim is that no step of this consults a model and the chain is the pickaxe, a blob
-    /// read, the project's parser and a set difference. Determinism is what that buys — and it is
-    /// worth asserting rather than assuming, because it is also all it buys: the sweep §14.9
-    /// retracts was perfectly deterministic and perfectly wrong.
+    /// No step consults a model: the chain is the pickaxe, a blob read, the project's parser and a
+    /// set difference. Determinism is what that buys, and it is worth asserting rather than assuming.
     #[tokio::test]
     async fn two_readings_of_an_unchanged_repository_agree() {
         let repo = repository("nucleos-orphan-twice-");

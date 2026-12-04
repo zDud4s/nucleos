@@ -1,5 +1,5 @@
 //! The llm-router as an adviser: which model and effort should run the agent the daemon is about to
-//! launch. Plan: `<state_dir>/plans/2026-09-30-router-como-conselheiro.md`.
+//! launch.
 //!
 //! **The daemon decides; the router suggests.** The router never runs anything for us — it answers
 //! one `POST /v1/route` (`router_client.rs`) and the daemon keeps the final word. Its rules travel
@@ -411,9 +411,11 @@ impl Router {
     ///
     /// The primary is always eligible: it is what launches without a router. Nothing else is for a
     /// resume, which continues a session only the CLI that started it can read. Codex needs more
-    /// again: `CodexCliRunner` refuses every permission rung above `Default`, a restrictive tool
-    /// policy and a classifier-governed run (it has no `PreToolUse` hook), so offering it such a run
-    /// would either fail the launch or ungovern it.
+    /// again: `CodexCliRunner` refuses every permission rung above `Default` (`Bypass` only for a
+    /// governed run), a restrictive tool policy (so a governed `McpOnly` run is never offered, which
+    /// the runner's single-hook merge would accept) and a classifier-governed run while the Codex
+    /// `PreToolUse` gate is not ready, so offering it such a run would either fail the launch or
+    /// ungovern it.
     pub fn eligible(&self, shape: RunShape) -> Vec<RunnerKind> {
         let mut kinds = vec![self.primary.kind];
         if shape.resume {
@@ -594,6 +596,17 @@ pub struct RunShape {
     pub classifier_governs_tools: bool,
     pub tool_policy: ToolPolicy,
     pub resume: bool,
+    /// Whether the Codex `PreToolUse` gate can be relied on right now (the adapter's
+    /// `pretool_ready` is `Ok`). Only Codex reads it; Claude shapes ignore it.
+    pub gate_ready: bool,
+}
+
+/// The Codex adapter's gate probe as a flag: what `RunShape::gate_ready` is built from.
+pub fn codex_gate_ready() -> bool {
+    use crate::engines::adapters::ExecutionAdapter;
+    crate::engines::adapters::codex::engine::CodexEngine
+        .pretool_ready()
+        .is_ok()
 }
 
 /// Whether a run of this shape may be offered to agy: not a resume, not classifier-governed, not
@@ -614,15 +627,17 @@ pub fn codex_refusal(shape: RunShape) -> Option<String> {
             "codex has no plan mode, so a plan-only run cannot be pinned to it".to_owned(),
         );
     }
-    if shape.permission != Permission::Default {
+    // `Bypass` is honoured only for a governed run, which the Codex PreToolUse gate keeps in check.
+    let governed_bypass = shape.permission == Permission::Bypass && shape.classifier_governs_tools;
+    if shape.permission != Permission::Default && !governed_bypass {
         return Some(format!(
             "codex exec cannot honour Permission::{:?}",
             shape.permission
         ));
     }
-    if shape.classifier_governs_tools {
+    if shape.classifier_governs_tools && !shape.gate_ready {
         return Some(
-            "codex has no PreToolUse hook, so a classifier-governed run cannot be pinned to it"
+            "the Codex PreToolUse gate is not ready, so a classifier-governed run cannot be pinned to it"
                 .to_owned(),
         );
     }
@@ -633,6 +648,18 @@ pub fn codex_refusal(shape: RunShape) -> Option<String> {
         ));
     }
     None
+}
+
+/// Why Codex cannot take a run that depends on the taint record (a PostToolUse write after each
+/// third-party read), or `None`. Without a PostToolUse hook the taint would never be written, so such
+/// a run is refused rather than run unguarded.
+pub fn codex_taint_refusal(needs_taint: bool) -> Option<String> {
+    use crate::engines::adapters::{ExecutionAdapter, Support};
+    let capabilities = crate::engines::adapters::codex::engine::CodexEngine.capabilities();
+    (needs_taint && matches!(capabilities.posttool_hook, Support::No)).then(|| {
+        "codex has no PostToolUse hook, so a run that depends on the taint record cannot be pinned to it"
+            .to_owned()
+    })
 }
 
 /// Whether Codex can take a run of this shape.
@@ -654,8 +681,8 @@ const EFFORT_ORDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// The effort ceiling a speed allows the router to advise.
 ///
 /// Owned here rather than read from the workflow's speed table, which the daemon deliberately does
-/// not read (`speed.rs`): this is the router's clamp, and the values are the spec's §2 row for
-/// `reasoning_effort` (`normal` medium, `fast` low, `thorough` high).
+/// not read (`speed.rs`): this is the router's clamp, with the `reasoning_effort` values
+/// (`normal` medium, `fast` low, `thorough` high).
 pub fn effort_ceiling(speed: Speed) -> &'static str {
     match speed {
         Speed::Normal => "medium",
@@ -707,7 +734,7 @@ pub fn choose(
 }
 
 /// The glob that keeps fable out of a request.
-const FABLE_GLOB: &str = "*fable*";
+pub(super) const FABLE_GLOB: &str = "*fable*";
 
 /// Whether `stage` names an orchestration phase (a tree's orchestrator or an orchestrating node).
 fn is_orchestration_stage(stage: &str) -> bool {
@@ -842,8 +869,8 @@ pub async fn braked_runners(pool: &SqlitePool) -> Vec<RunnerKind> {
         .collect()
 }
 
-/// `runners` minus the engines whose provider pool has no account out of risk right now (design
-/// §8), in `runners`' order. The per-launch filter `resolve` applies, for the launchers that build
+/// `runners` minus the engines whose provider pool has no account out of risk right now, in
+/// `runners`' order. The per-launch filter `resolve` applies, for the launchers that build
 /// their own runner list outside it (`seat_advice`). Empty means "do not route": a caller never asks
 /// the router with it, since an empty list is "any runner" there.
 pub(crate) fn without_headroom(runners: &[RunnerKind]) -> Vec<RunnerKind> {
@@ -971,7 +998,7 @@ async fn resolve_with(
         mode
     };
     let eligible = router.eligible(shape);
-    // Design §8: an engine whose provider pool has no account out of risk is held like a braked
+    // An engine whose provider pool has no account out of risk is held like a braked
     // one, the primary included. Judged now, on every launch, not when the front was built.
     let blocked = without_headroom();
     let braked: Vec<RunnerKind> = braked_runners(pool)
@@ -1331,6 +1358,7 @@ mod tests {
             classifier_governs_tools: false,
             tool_policy: ToolPolicy::Unrestricted,
             resume: false,
+            gate_ready: false,
         }
     }
 
@@ -1415,7 +1443,7 @@ mod tests {
         .unwrap()
     }
 
-    // --- configuration (AC1, AC9) ---
+    // --- configuration ---
 
     #[test]
     fn no_config_file_means_off_and_fronts_nothing() {
@@ -1553,7 +1581,7 @@ mod tests {
         assert!(matches!(turns_rx.recv().await, Some(TurnEvent::Line(line)) if line == "a turn"));
     }
 
-    // --- eligibility (AC6) ---
+    // --- eligibility ---
 
     #[test]
     fn a_classifier_governed_run_is_never_offered_codex() {
@@ -1593,7 +1621,7 @@ mod tests {
         }
     }
 
-    // --- the request (AC3, AC7) ---
+    // --- the request ---
 
     #[test]
     fn the_request_carries_the_daemons_rules_and_nothing_else() {
@@ -1705,7 +1733,7 @@ mod tests {
         assert!(pointing_here.failed.is_empty());
     }
 
-    // --- the answer (AC5) ---
+    // --- the answer ---
 
     #[test]
     fn an_answer_outside_what_was_sent_is_refused() {
@@ -1876,7 +1904,7 @@ mod tests {
         );
     }
 
-    // --- resolve (AC1, AC2, AC4) ---
+    // --- resolve ---
 
     #[tokio::test]
     async fn with_routing_off_nothing_is_asked_and_nothing_written() {
@@ -2138,7 +2166,7 @@ mod tests {
         assert!(Arc::ptr_eq(&resolved.runner, &codex));
     }
 
-    /// AC6 through the whole path: a run the classifier governs is offered its primary only, and
+    /// Through the whole path: a run the classifier governs is offered its primary only, and
     /// a router that names Codex anyway is ignored — in `apply` the run still launches on Claude.
     #[tokio::test]
     async fn apply_never_moves_a_governed_run_to_codex() {
@@ -2389,7 +2417,7 @@ mod tests {
         assert_eq!(failed_label("m", None), "m");
     }
 
-    // --- node launches: restriction, pin, validation deferred (M4 C2) ---
+    // --- node launches: restriction, pin, validation deferred ---
 
     #[test]
     fn a_restriction_intersects_the_eligible_runners() {
@@ -2653,7 +2681,8 @@ mod tests {
                     classifier_governs_tools: true,
                     ..shape()
                 },
-                "Bypass",
+                // A governed Bypass is refused only while the gate is not ready.
+                "gate is not ready",
             ),
             (
                 RunShape {
@@ -2668,6 +2697,53 @@ mod tests {
             assert!(why.contains("codex") && why.contains(said), "{why}");
             assert!(Arc::ptr_eq(&resolved.runner, &runner));
         }
+    }
+
+    #[test]
+    fn a_run_that_depends_on_taint_is_refused_without_posttool() {
+        let reason = codex_taint_refusal(true).expect("refused while Codex has no PostToolUse");
+        assert!(reason.contains("PostToolUse"), "{reason}");
+        assert_eq!(codex_taint_refusal(false), None);
+    }
+
+    #[tokio::test]
+    async fn a_codex_pinned_job_node_fails_with_a_reason_when_the_gate_is_not_ready() {
+        let (resolved, runner, _) = resolve_codex_pin(
+            Some("workspace-write"),
+            RunShape {
+                permission: Permission::Bypass,
+                classifier_governs_tools: true,
+                gate_ready: false,
+                ..shape()
+            },
+        )
+        .await;
+        let why = resolved.refused.expect("the launch is refused");
+        assert!(
+            why.contains("codex") && why.contains("gate is not ready"),
+            "{why}"
+        );
+        // Never another engine: the run keeps its own runner, nothing was swapped in.
+        assert!(Arc::ptr_eq(&resolved.runner, &runner));
+    }
+
+    #[tokio::test]
+    async fn the_pins_sandbox_still_reaches_codex() {
+        let (resolved, _, codex) = resolve_codex_pin(
+            Some("workspace-write"),
+            RunShape {
+                permission: Permission::Bypass,
+                classifier_governs_tools: true,
+                gate_ready: true,
+                ..shape()
+            },
+        )
+        .await;
+        assert!(resolved.refused.is_none(), "{:?}", resolved.refused);
+        assert!(
+            !Arc::ptr_eq(&resolved.runner, &codex),
+            "a governed pinned launch still gets the runner that pins the sandbox"
+        );
     }
 
     /// A pin-only runner: routing off, Codex installed.
@@ -2767,6 +2843,7 @@ mod tests {
                 classifier_governs_tools: classifier,
                 tool_policy,
                 resume,
+                gate_ready: false,
             })
         };
         let takes = |kinds: Vec<RunnerKind>| kinds.contains(&RunnerKind::Agy);
@@ -2795,6 +2872,7 @@ mod tests {
             classifier_governs_tools: false,
             tool_policy: ToolPolicy::Unrestricted,
             resume: false,
+            gate_ready: false,
         }));
         // Anything that writes, bypasses, is classifier-governed or resumes is not.
         assert!(!takes(with(
@@ -2863,6 +2941,7 @@ mod tests {
             classifier_governs_tools: false,
             tool_policy: ToolPolicy::McpOnly,
             resume: false,
+            gate_ready: false,
         };
         {
             let _open = crate::engines::agy_test_support::agy_gate(true);
@@ -2891,6 +2970,15 @@ mod tests {
         let kinds = router.eligible(shape());
         assert!(!kinds.contains(&zed), "{kinds:?}");
         assert!(kinds.contains(&RunnerKind::Claude), "{kinds:?}");
+        // A ready gate does not wire an engine that has no arm: still never offered.
+        let governed = RunShape {
+            classifier_governs_tools: true,
+            permission: Permission::Bypass,
+            gate_ready: true,
+            ..shape()
+        };
+        let kinds = router.eligible(governed);
+        assert!(!kinds.contains(&zed), "{kinds:?}");
     }
 
     /// E16 F7: `spawn.rs` drops agy from the route of a run the runner would refuse, through the
@@ -3000,6 +3088,61 @@ mod tests {
         };
         assert!(!codex_can_take(governed));
         assert!(codex_refusal(governed).is_some());
+    }
+
+    #[test]
+    fn a_governed_run_is_codex_eligible_when_the_gate_is_ready() {
+        for permission in [Permission::Default, Permission::Bypass] {
+            let governed = RunShape {
+                classifier_governs_tools: true,
+                permission,
+                gate_ready: true,
+                ..shape()
+            };
+            assert_eq!(codex_refusal(governed), None, "{governed:?}");
+            assert!(codex_can_take(governed));
+        }
+    }
+
+    #[test]
+    fn a_governed_run_is_refused_for_codex_when_the_gate_is_not_ready_with_the_reason() {
+        for permission in [Permission::Default, Permission::Bypass] {
+            let governed = RunShape {
+                classifier_governs_tools: true,
+                permission,
+                gate_ready: false,
+                ..shape()
+            };
+            let why = codex_refusal(governed).expect("refused");
+            assert!(why.contains("gate is not ready"), "{why}");
+        }
+        // Bypass without governance stays refused whatever the gate says.
+        let ungoverned = RunShape {
+            permission: Permission::Bypass,
+            gate_ready: true,
+            ..shape()
+        };
+        assert!(
+            codex_refusal(ungoverned)
+                .expect("refused")
+                .contains("cannot honour Permission::Bypass")
+        );
+    }
+
+    #[test]
+    fn plan_is_still_refused_for_codex() {
+        for gate_ready in [false, true] {
+            for classifier_governs_tools in [false, true] {
+                let plan = RunShape {
+                    permission: Permission::Plan,
+                    classifier_governs_tools,
+                    gate_ready,
+                    ..shape()
+                };
+                let why = codex_refusal(plan).expect("refused");
+                assert!(why.contains("plan mode"), "{why}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -3407,7 +3550,7 @@ mod outcome_tests {
         report_detached(router_at(&slow), "rt_1".into(), Outcome::Pass);
         report_detached(router_at(&dead), "rt_1".into(), Outcome::Error);
         // A second, against a router that takes five: waiting on it could not come in under. It was
-        // 100ms, and a loaded CI runner went over that while spawning two tasks (2026-10-02).
+        // 100ms, and a loaded CI runner went over that while spawning two tasks.
         let elapsed = started.elapsed();
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     }

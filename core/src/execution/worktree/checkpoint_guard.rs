@@ -1,17 +1,10 @@
 //! The look a checkpoint takes at its own index between `add -A` and `commit`.
 //!
-//! On 2026-11-12 a checkpoint taken while the machine came back from a restart committed "nucleos:
-//! checkpoint a gate agreed with" with 2407 files deleted and nothing inserted. Every tracked file
-//! outside the branch's own change left the index although it was still on disk, unchanged, and the
-//! next gate could not find a `Cargo.toml` the branch had never touched. `add -A` only records what
-//! git believes the tree is; when that belief is wrong, the commit makes it history.
-//!
-//! So the staged deletions are measured before the commit, and two shapes are refused: a path
-//! staged as deleted that is still a regular file on disk (git's view is wrong, not the tree), and
-//! a deletion of at least half of what `HEAD` tracks once it is past [`MASS_DELETION_FLOOR`] files.
-//! A refusal unstages everything with `reset -q`, so the index is back on `HEAD` and the work stays
-//! in the working tree, and answers an error: every caller already reads a failed checkpoint as "no
-//! footing this time", which is far cheaper than a footing that deletes the repository.
+//! `add -A` only records what git believes the tree is; when that belief is wrong (a restart left
+//! every tracked file out of the index although it is still on disk), the commit deletes the repo.
+//! So the staged deletions are measured before the commit, and a path staged as deleted yet still a
+//! regular file on disk, or a deletion of at least half of `HEAD` past [`MASS_DELETION_FLOOR`]
+//! files, is refused: everything is unstaged with `reset -q` and an error returned.
 
 use super::git;
 use std::io;

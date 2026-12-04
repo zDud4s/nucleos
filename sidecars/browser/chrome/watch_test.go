@@ -421,7 +421,7 @@ func TestWatchLastViewerLeavingStopsTheScreencast(t *testing.T) {
 }
 
 // TestWatchDeliversNoFrameOnceItsContextIsCancelled. A Go select picks at random between ready
-// cases, so a viewer whose context is cancelled while a frame waits in its slot used to hand that
+// cases, so a viewer whose context is cancelled while a frame waits in its slot could hand that
 // frame to the sink about half the time. Each round cancels from inside the sink (the first frame is
 // the screenshot), waits until a second frame sits in the viewer's slot, and then lets the loop
 // choose: anything the sink is given after that is a frame shown after the end.

@@ -1,5 +1,5 @@
 //! Deciding how a catalogue agent launches: which engines may run it, whether the caller or the
-//! agent pinned one, the prompt, and the shape its answer must have (spec 2026-10-20 section 6).
+//! agent pinned one, the prompt, and the shape its answer must have.
 //!
 //! This module never touches the network. It narrows the candidates and hands them back in
 //! [`AgentLaunch::runners`]; whoever launches asks the router with exactly those
@@ -240,6 +240,7 @@ pub async fn resolve_agent_launch(
     task: &str,
     loadout_block: &str,
     contract: Option<&str>,
+    addendum: Option<&str>,
 ) -> Result<AgentLaunch, LaunchError> {
     resolve_agent_launch_with(
         state,
@@ -249,6 +250,7 @@ pub async fn resolve_agent_launch(
         loadout_block,
         contract,
         &ProjectContext::default(),
+        addendum,
     )
     .await
 }
@@ -259,6 +261,12 @@ pub async fn resolve_agent_launch(
 /// (a workflow packet is validated by the workflow). A user agent has no package: its prompt is
 /// `task` followed by `loadout_block`, which is what the team launchers already send, and it has
 /// no output shape to validate unless a contract tells the model one.
+///
+/// An `addendum` is a caller's own text (the exam's principle on trial) appended last, after a blank
+/// line, to the prompt that is actually delivered. It is a launch input rather than a field of
+/// `agent`, because the launch builds its prompt from the package or from `task`, never from
+/// `agent.prompt`.
+#[allow(clippy::too_many_arguments)]
 pub async fn resolve_agent_launch_with(
     state: &AppState,
     agent: &Agent,
@@ -267,6 +275,7 @@ pub async fn resolve_agent_launch_with(
     loadout_block: &str,
     contract: Option<&str>,
     project: &ProjectContext,
+    addendum: Option<&str>,
 ) -> Result<AgentLaunch, LaunchError> {
     let caps = agent.capability_set();
     let tool_policy = capabilities::tool_policy_of(&caps);
@@ -282,6 +291,7 @@ pub async fn resolve_agent_launch_with(
             classifier_governs_tools: false,
             tool_policy,
             resume: false,
+            gate_ready: crate::models::route_advice::codex_gate_ready(),
         })
     });
     // Asked only when there is a router and no pin: a pinned launch is not narrowed.
@@ -331,6 +341,10 @@ pub async fn resolve_agent_launch_with(
         (prompt, output)
     };
 
+    let prompt = match addendum {
+        Some(text) => format!("{prompt}\n\n{text}"),
+        None => prompt,
+    };
     let builtin_tools = claude_builtins(&caps, plan.pin.as_ref());
     Ok(AgentLaunch {
         prompt,
@@ -617,5 +631,55 @@ mod tests {
             effective_pin(&pins(None, Some("m")), &agent(None, Some("m2"))),
             None
         );
+    }
+
+    fn user_agent() -> Agent {
+        Agent {
+            id: "u".into(),
+            name: "u".into(),
+            speciality: "s".into(),
+            // never read by the launch: the guard of this module's addendum
+            prompt: "AGENT-ROW-PROMPT".into(),
+            engine: None,
+            model: None,
+            capabilities: Vec::new(),
+            source: "user".into(),
+            package_ref: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    // Guards: a caller's text added to `agent.prompt` is lost, because the launch never reads it.
+    #[tokio::test]
+    async fn the_addendum_reaches_a_non_package_agents_prompt_last() {
+        crate::project::rules::testing::hold_shared();
+        let state = crate::channels::testkit::state().await;
+        let launch = |addendum: Option<&'static str>| {
+            let state = &state;
+            async move {
+                resolve_agent_launch(
+                    state,
+                    &user_agent(),
+                    Pins::default(),
+                    "the task",
+                    "",
+                    None,
+                    addendum,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let with = launch(Some("Principle: be exact.")).await;
+        let without = launch(None).await;
+        assert_eq!(
+            with.prompt,
+            format!("{}\n\nPrinciple: be exact.", without.prompt)
+        );
+        assert!(!with.prompt.contains("AGENT-ROW-PROMPT"));
+        assert!(!without.prompt.contains("Principle:"));
+        assert_eq!(with.tool_policy, without.tool_policy);
+        assert_eq!(with.runners, without.runners);
     }
 }

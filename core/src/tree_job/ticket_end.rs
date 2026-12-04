@@ -1,17 +1,23 @@
-//! The end of a ticket's tree (spec 2026-11-21-tickets-despacho-design, section 5).
+//! What a tree's end does to tickets.
 //!
-//! The launcher (`task_claims::launch`) starts a tree `ticket-<id>-<attempt>` on `fix/ticket-<id>`
-//! for a ticket nobody took. Three ends reach back to that ticket:
+//! A LANDING on the project's integration branch closes, with `fixed by <tree id>`, every ticket it
+//! names:
 //!
-//! - the tree LANDS on the project's integration branch: the ticket is fixed, so it closes with
-//!   `fixed by <tree id>`;
-//! - the tree is ABANDONED, or its landing is `held`: the ticket goes back to `open`, so the
-//!   launcher can try again (or park it once its cap is spent).
+//! - the ticket in the tree id `ticket-<n>-<anything>`: the launcher (`task_claims::launch`) starts
+//!   `ticket-<n>-<attempt>` on `fix/ticket-<n>`, and retries by hand take suffixes such as `r1`;
+//! - every `Fix ticket #<n>` in the tree's goal (hand-launched trees);
+//! - every `Fix ticket #<n>` in the subjects or trailers of the commits it landed.
+//!
+//! Only live tickets of the tree's own project close.
+//!
+//! A tree that is ABANDONED, or whose landing is `held`, gives the ticket in its id back to `open`,
+//! so the launcher can try again (or park it once its cap is spent).
 //!
 //! A reopen never touches `launch_attempts`: the launch already counted the attempt, and counting
 //! it again here would burn the cap twice for one try. Every hook is fail-open: a ticket that does
 //! not close is a ticket the sweeps close later, never a reason to fail the landing or the abandon.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -19,22 +25,41 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::SqlitePool;
 
+use super::driver::git;
 use super::store::TreeJob;
 use crate::task_claims::{Closer, Status, store};
 
 /// How long resolving the integration branch may take before the ticket is left for a later sweep.
 const INTEGRATION_LOOKUP: Duration = Duration::from_secs(20);
 
-/// The ticket a tree was launched for: `ticket-<id>-<attempt>` is the launcher's id, anything else
-/// (a feature tree, `ticket-<id>` the decision id) is not a ticket's tree.
+/// The ticket in a tree id of the shape `ticket-<n>-<anything>`; any other id (a feature tree,
+/// `ticket-<n>` the decision id) is not a ticket's tree.
 fn ticket_id_of(tree_id: &str) -> Option<i64> {
     let rest = tree_id.strip_prefix("ticket-")?;
-    let (id, attempt) = rest.split_once('-')?;
-    let numeric = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    if !numeric(id) || !numeric(attempt) {
+    let (id, suffix) = rest.split_once('-')?;
+    if suffix.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     id.parse().ok()
+}
+
+/// Every `<n>` that `text` names as `Fix ticket #<n>`, in any letter case.
+pub fn tickets_named(text: &str) -> BTreeSet<i64> {
+    const PHRASE: &str = "fix ticket #";
+    let text = text.to_ascii_lowercase();
+    let in_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    text.match_indices(PHRASE)
+        .filter_map(|(at, _)| {
+            let rest = &text[at + PHRASE.len()..];
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            if in_word(text[..at].chars().next_back()) || in_word(rest[end..].chars().next()) {
+                return None;
+            }
+            rest[..end].parse().ok()
+        })
+        .collect()
 }
 
 /// Closes ticket `ticket_id` as fixed when the tree landed on `integration`. A landing on any other
@@ -104,12 +129,60 @@ pub(super) async fn landed_target(pool: &SqlitePool, land_id: i64) -> Option<Str
     }
 }
 
-/// `settle_land` hook: the tree landed. Closes its ticket when the landing went into the project's
-/// integration branch. Fail-open.
-pub async fn on_tree_landed(pool: &SqlitePool, job: &TreeJob) {
-    let Some(ticket_id) = ticket_id_of(&job.id) else {
+/// The git range of what the `--no-ff` merge `sha` brought in. The queue only merges that way.
+fn merged_range(sha: &str) -> String {
+    format!("{sha}^1..{sha}")
+}
+
+/// Closes every ticket a landing names: in the tree id, the goal, and the commits in `ranges`. Does
+/// nothing unless the landing went into `integration`. Fail-open, one ticket at a time.
+async fn close_named(
+    pool: &SqlitePool,
+    job: &TreeJob,
+    ranges: &[String],
+    landed_target: &str,
+    integration: &str,
+    now: DateTime<Utc>,
+) {
+    let Some(project_id) = job.project_id.as_deref() else {
         return;
     };
+    if landed_target != integration {
+        return;
+    }
+    let mut named = tickets_named(&job.goal);
+    named.extend(ticket_id_of(&job.id));
+    for range in ranges {
+        let args = ["log", "--format=%s%n%(trailers:unfold)", range.as_str()];
+        match git(&job.manifest.project_root, &args).await {
+            Ok(messages) => named.extend(tickets_named(&messages)),
+            Err(error) => {
+                tracing::warn!(tree = %job.id, %range, %error, "could not read the landed commits for the tickets they name");
+            }
+        }
+    }
+    if named.is_empty() {
+        return;
+    }
+    // Only the project's own live rows: another project's ticket number closes nothing here.
+    let live = match store::list_live(pool, project_id, now).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(tree = %job.id, %error, "could not list the tickets a landing may close");
+            return;
+        }
+    };
+    for row in live.iter().filter(|row| named.contains(&row.id)) {
+        let closed = close_on_landing(pool, row.id, &job.id, landed_target, integration, now).await;
+        if let Err(error) = closed {
+            tracing::warn!(tree = %job.id, ticket_id = row.id, %error, "could not close the ticket a tree fixed");
+        }
+    }
+}
+
+/// `settle_land` hook: the tree landed. Closes the tickets it names when the landing went into the
+/// project's integration branch. Fail-open.
+pub async fn on_tree_landed(pool: &SqlitePool, job: &TreeJob) {
     let (Some(project_id), Some(land_id)) = (
         job.project_id.as_deref(),
         job.manifest.extra.get("land_id").and_then(Value::as_i64),
@@ -129,22 +202,37 @@ pub async fn on_tree_landed(pool: &SqlitePool, job: &TreeJob) {
     {
         Ok(branch) => branch,
         Err(error) => {
-            tracing::warn!(tree = %job.id, ticket_id, %error, "could not tell the integration branch; ticket left open");
+            tracing::warn!(tree = %job.id, %error, "could not tell the integration branch; tickets left open");
             return;
         }
     };
-    if let Err(error) = close_on_landing(
+    let land_sha = job.manifest.extra.get("land_sha").and_then(Value::as_str);
+    let ranges: Vec<String> = land_sha.map(merged_range).into_iter().collect();
+    close_named(
         pool,
-        ticket_id,
-        &job.id,
+        job,
+        &ranges,
         &target,
         integration.as_str(),
         Utc::now(),
     )
-    .await
-    {
-        tracing::warn!(tree = %job.id, ticket_id, %error, "could not close the ticket a tree fixed");
-    }
+    .await;
+}
+
+/// `finish_if_already_landed` hook: the tree's work was already on the integration branch (the
+/// caller checked), so the tickets it names are fixed. Fail-open.
+pub async fn on_tree_landed_elsewhere(pool: &SqlitePool, job: &TreeJob) {
+    // `land_sha` is only the integration tip here, so the tree's commits are read off the merges
+    // that brought its branches in.
+    let ranges: Vec<String> = job
+        .manifest
+        .branches
+        .values()
+        .filter(|branch| branch.state == "merged")
+        .filter_map(|branch| branch.extra.get("merge_sha").and_then(Value::as_str))
+        .map(merged_range)
+        .collect();
+    close_named(pool, job, &ranges, "", "", Utc::now()).await;
 }
 
 /// `post_abandon` hook: the tree was abandoned. Fail-open.
@@ -172,6 +260,7 @@ async fn reopen_logged(pool: &SqlitePool, job: &TreeJob, why: &str) {
 mod tests {
     use super::*;
     use crate::task_claims::{Holder, HolderKind, TaskKind, testing};
+    use crate::tree_job::model::Manifest;
 
     fn node() -> Holder {
         Holder {
@@ -209,14 +298,131 @@ mod tests {
             .unwrap();
     }
 
+    fn job(id: &str, goal: &str, root: &str) -> TreeJob {
+        TreeJob {
+            id: id.to_owned(),
+            root_node_id: format!("{id}-root"),
+            project_id: Some("alpha".to_owned()),
+            feature_branch: Some("feat/x".to_owned()),
+            manifest: Manifest::new(id, "feat/x", goal, root, &[]),
+            goal: goal.to_owned(),
+            state: "open".to_owned(),
+            contract: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn run_git(root: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=no-hooks",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A repository whose HEAD is a `--no-ff` merge of one commit carrying `message`.
+    fn merged_repo(message: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        run_git(root, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        run_git(root, &["checkout", "-q", "-b", "work"]);
+        run_git(root, &["commit", "-q", "--allow-empty", "-m", message]);
+        run_git(root, &["checkout", "-q", "-"]);
+        run_git(
+            root,
+            &["merge", "-q", "--no-ff", "-m", "merge work", "work"],
+        );
+        dir
+    }
+
     #[test]
-    fn only_the_launchers_tree_ids_name_a_ticket() {
+    fn a_tree_id_with_a_number_and_a_suffix_names_a_ticket() {
         assert_eq!(ticket_id_of("ticket-7-1"), Some(7));
         assert_eq!(ticket_id_of("ticket-12-3"), Some(12));
+        assert_eq!(ticket_id_of("ticket-232-r1"), Some(232));
+        assert_eq!(ticket_id_of("ticket-245-r1"), Some(245));
         assert_eq!(ticket_id_of("ticket-7"), None);
         assert_eq!(ticket_id_of("ticket-x-1"), None);
+        assert_eq!(ticket_id_of("ticket--1"), None);
         assert_eq!(ticket_id_of("ticket-7-"), None);
         assert_eq!(ticket_id_of("feat-x"), None);
+    }
+
+    #[test]
+    fn only_the_fix_ticket_phrase_names_a_ticket() {
+        let named = tickets_named("Fix ticket #7: x\nRefs: fix ticket #8, FIX TICKET #9.");
+        assert_eq!(named, BTreeSet::from([7, 8, 9]));
+        let other = "prefix ticket #7, Fix ticket #8a, see #9, Fix ticket #";
+        assert!(tickets_named(other).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_suffixed_tree_id_closes_its_ticket() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = open_ticket(&pool, "file:core/a.rs").await;
+        let tree = format!("ticket-{id}-r1");
+        on_tree_landed_elsewhere(&pool, &job(&tree, "goal", "/repo")).await;
+        assert_eq!(row(&pool, id).await.0, "done");
+    }
+
+    #[tokio::test]
+    async fn a_goal_naming_the_ticket_closes_it() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = open_ticket(&pool, "file:core/a.rs").await;
+        let goal = format!("Fix ticket #{id}: the thing");
+        on_tree_landed_elsewhere(&pool, &job("hand-tree", &goal, "/repo")).await;
+        let (status, note, _) = row(&pool, id).await;
+        assert_eq!(status, "done");
+        assert!(note.unwrap().contains("fixed by hand-tree"));
+    }
+
+    #[tokio::test]
+    async fn a_landed_subject_or_trailer_naming_the_ticket_closes_it() {
+        let pool = crate::testdb::fresh_pool().await;
+        let subject = open_ticket(&pool, "file:core/a.rs").await;
+        let trailer = open_ticket(&pool, "file:core/b.rs").await;
+        let repo = merged_repo(&format!(
+            "Fix ticket #{subject}\n\nCloses: Fix ticket #{trailer}"
+        ));
+        let job = job("hand-tree", "goal", repo.path().to_str().unwrap());
+        let ranges = [merged_range("HEAD")];
+        close_named(&pool, &job, &ranges, "master", "master", Utc::now()).await;
+        assert_eq!(row(&pool, subject).await.0, "done");
+        assert_eq!(row(&pool, trailer).await.0, "done");
+    }
+
+    #[tokio::test]
+    async fn a_named_ticket_stays_on_a_landing_outside_the_integration_branch() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = open_ticket(&pool, "file:core/a.rs").await;
+        let job = job("hand-tree", &format!("Fix ticket #{id}"), "/repo");
+        close_named(&pool, &job, &[], "release", "master", Utc::now()).await;
+        assert_eq!(row(&pool, id).await.0, "open");
+    }
+
+    #[tokio::test]
+    async fn another_projects_ticket_stays_open() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = open_ticket(&pool, "file:core/a.rs").await;
+        let mut job = job(
+            &format!("ticket-{id}-1"),
+            &format!("Fix ticket #{id}"),
+            "/repo",
+        );
+        job.project_id = Some("beta".to_owned());
+        close_named(&pool, &job, &[], "master", "master", Utc::now()).await;
+        assert_eq!(row(&pool, id).await.0, "open");
     }
 
     #[tokio::test]

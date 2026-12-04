@@ -5,7 +5,7 @@ import type { InputEvent, PromptAnswer } from "./liveRecords";
 /**
  * The seat nonces of the browser sessions this shell is driving.
  *
- * Memory only, on purpose: the nonce is a credential (spec §4.3), so it is
+ * Memory only, on purpose: the nonce is a credential, so it is
  * never written to storage. The cost is that a reload loses the ability to
  * drive a session — it can still be viewed, given back or closed.
  */

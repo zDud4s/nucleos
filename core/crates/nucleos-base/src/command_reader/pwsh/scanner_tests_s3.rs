@@ -1,4 +1,4 @@
-//! S3 RED: sub-expressions, parentheses, `@( )`, script blocks, hashtables, expressions vs commands.
+//! Sub-expressions, parentheses, `@( )`, script blocks, hashtables, expressions vs commands.
 //! Values fixed against the pwsh 7 parser.
 
 use super::scanner_tests_common::{err, ok};

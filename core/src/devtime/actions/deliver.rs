@@ -1,10 +1,12 @@
-//! Live delivery of the automatic actions (actions design spec, section 7 step 5).
+//! Live delivery of the automatic actions.
 //!
 //! `propose`: a `live` `fire` row of `devtime_shadow` with no proposal yet becomes one row of
-//! `proposals` (`kind` `devtime-script` for F1, `devtime-gotcha` for F2), and the shadow row keeps
-//! its id in `proposal_id`, so `close_propose_outcomes` reads the owner's answer from it.
+//! `proposals` (`kind` from [`proposal_kind`]: `devtime-script`, `devtime-gotcha` or
+//! `devtime-permission`), and the shadow row keeps its id in `proposal_id`, so
+//! `close_propose_outcomes` reads the owner's answer from it. Reasons exist for F1, F2, E2, B6, B2
+//! and B3; `inject` lines for D3, D4, D5 and D6.
 //!
-//! `inject`: [`inject_deliveries`] returns the lines the sub-project 4 summary surface prints at
+//! `inject`: [`inject_deliveries`] returns the lines the summary surface prints at
 //! session start, and marks each row delivered (`delivered_ms` in `params`) so one decision is shown
 //! once. Nothing here is free text: a line is a closed template filled with counts and minutes.
 //!
@@ -14,15 +16,7 @@
 use sqlx::SqlitePool;
 
 use crate::config::DevtimeActionsConfig;
-
-/// `proposals.kind` of a `propose` rule, `None` when the rule has no proposal kind.
-pub fn proposal_kind(rule_id: &str) -> Option<&'static str> {
-    match rule_id {
-        "F1" => Some("devtime-script"),
-        "F2" => Some("devtime-gotcha"),
-        _ => None,
-    }
-}
+use crate::devtime::actions::propose::proposal_kind;
 
 /// PURE: the owner-facing reason of a proposal, from the closed template and two numbers.
 pub fn proposal_reasoning(template_id: &str, count: i64, cost_ms: i64) -> Option<String> {
@@ -33,6 +27,18 @@ pub fn proposal_reasoning(template_id: &str, count: i64, cost_ms: i64) -> Option
         )),
         "propose.f2.v1" => Some(format!(
             "The same failure recurred {count} times across sessions, about {minutes} min in total. A gotcha note would save it."
+        )),
+        "propose.e2.v1" => Some(format!(
+            "Permission requests held up the work {count} times across sessions, about {minutes} min in total. A review of the permission rules would save it."
+        )),
+        "propose.b6.v1" => Some(format!(
+            "A permission was denied and something else was tried instead {count} times across sessions, about {minutes} min in total. A review of the permission rules would save it."
+        )),
+        "propose.b2.v1" => Some(format!(
+            "A hook blocked a call and the same tool was tried again {count} times across sessions, about {minutes} min in total. A gotcha note stating the hook's rule would save it."
+        )),
+        "propose.b3.v1" => Some(format!(
+            "A command failed in the wrong shell {count} times across sessions, about {minutes} min in total. A gotcha note naming the right shell would save it."
         )),
         _ => None,
     }
@@ -49,6 +55,12 @@ pub fn inject_line(
     match template_id {
         "inject.d3.v1" => Some(format!(
             "Devtime: {count} search bursts in the last {window_days} days here cost about {minutes} min; delegate wide searches to a subagent."
+        )),
+        "inject.d4.v1" => Some(format!(
+            "Devtime: {count} read-only rounds that did not need the previous result in the last {window_days} days here cost about {minutes} min; send independent reads together."
+        )),
+        "inject.d5.v1" => Some(format!(
+            "Devtime: {count} long foreground subagents whose result the next step did not use in the last {window_days} days here cost about {minutes} min; run them in the background."
         )),
         "inject.d6.v1" => Some(format!(
             "Devtime: {count} long foreground commands in the last {window_days} days here cost about {minutes} min; run them in the background."
@@ -456,5 +468,36 @@ mod tests {
         assert!(proposal_reasoning("inject.d3.v1", 3, 120_000).is_none());
         assert!(inject_line("propose.f1.v1", 3, 120_000, 14).is_none());
         assert_eq!(proposal_kind("D3"), None);
+    }
+
+    #[test]
+    fn inject_d4_and_d5_lines_carry_count_minutes_and_window() {
+        for (template, advice) in [
+            ("inject.d4.v1", "independent reads together"),
+            ("inject.d5.v1", "in the background"),
+        ] {
+            let line = inject_line(template, 3, 120_000, 14).expect(template);
+            assert!(line.starts_with("Devtime: 3 "), "{line}");
+            assert!(line.contains("last 14 days"), "{line}");
+            assert!(line.contains("about 2 min"), "{line}");
+            assert!(line.contains(advice), "{line}");
+            assert!(proposal_reasoning(template, 3, 120_000).is_none());
+        }
+    }
+
+    #[test]
+    fn propose_e2_b6_b2_b3_reasons_carry_count_and_minutes() {
+        for (template, remedy) in [
+            ("propose.e2.v1", "permission rules"),
+            ("propose.b6.v1", "permission rules"),
+            ("propose.b2.v1", "hook's rule"),
+            ("propose.b3.v1", "right shell"),
+        ] {
+            let reason = proposal_reasoning(template, 3, 120_000).expect(template);
+            assert!(reason.contains("3 times"), "{reason}");
+            assert!(reason.contains("about 2 min"), "{reason}");
+            assert!(reason.contains(remedy), "{reason}");
+            assert!(inject_line(template, 3, 120_000, 14).is_none());
+        }
     }
 }

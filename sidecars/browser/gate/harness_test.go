@@ -29,9 +29,8 @@ import (
 
 // chromium finds a browser to drive, or skips with a reason a person can act on.
 //
-// Skipping rather than failing is spec §11's rule for this group: a machine without the binary
-// downloaded is not a broken repository, and a group that failed there would train everyone to
-// ignore it. It is the neighbour of the CLAUDE.md note about echo.exe and PATH.
+// Skipping rather than failing: a machine without the binary downloaded is not a broken repository,
+// and a group that failed there would train everyone to ignore it.
 func chromium(t *testing.T) string {
 	t.Helper()
 	if fromEnv := os.Getenv("NUCLEOS_BROWSER_CHROMIUM"); fromEnv != "" {
@@ -43,12 +42,8 @@ func chromium(t *testing.T) string {
 	// The pinned install first: it is what production runs, and a gate that silently preferred the
 	// system browser would be proving things about a version nobody ships.
 	//
-	// Asked of `launch.Install` rather than globbed. An earlier version built the path by hand as
-	// `chromium-*/chrome.exe` and was one directory short — the archive unpacks to
-	// `chromium-<rev>/chrome-win/chrome.exe` — so it never matched, and this fell through to the
-	// system Chrome every time WITHOUT SAYING SO. That is why every result this group produced before
-	// today was about a browser nobody ships. One source of truth for the path is the fix, and
-	// `TestTheGateRunsAgainstThePinnedBuild` is what stops it drifting back.
+	// Asked of `launch.Install` rather than globbed: a hand-built path was one directory short and
+	// silently fell through to the system Chrome. `TestTheGateRunsAgainstThePinnedBuild` guards it.
 	if install := (launch.Install{Root: installRoot(t), Pin: launch.DefaultPin()}); install.Present() {
 		return install.ExecutablePath()
 	}
@@ -75,10 +70,10 @@ func systemCandidates() []string {
 	}
 }
 
-// site is a local server with pages we wrote. Never the live internet — §11.
+// site is a local server with pages we wrote. Never the live internet.
 //
 // Every handler records what ARRIVED. That is what separates "the fence blocked it" from "the
-// request was never made", and it is the difference three retracted spike results turned on.
+// request was never made".
 type site struct {
 	*httptest.Server
 	arrived chan string
@@ -165,12 +160,8 @@ func newSite(t *testing.T) *site {
 			<label>Search <input id=q name=q></label>`)
 	})
 
-	// A page that asks the PERSON a question, which is a thing the agent is not. confirm() blocks the
-	// renderer until somebody answers the dialog, and with Page.enable on (chrome/driver.go) that
-	// somebody has to be this driver: Chromium hands the dialog to the attached client and waits.
-	//
-	// The title says which way it was answered, because "the dialog went away" is not the fact worth
-	// measuring — WHICH answer the page received is, and a wrong one confirms deletions.
+	// A page that asks the PERSON a question. confirm() blocks the renderer until the attached client
+	// (this driver, with Page.enable on) answers. The title says WHICH answer the page received.
 	mux.HandleFunc("/dialog", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -178,10 +169,7 @@ func newSite(t *testing.T) *site {
 			<h1>Settings</h1>
 			<button id=go onclick="document.title = confirm('Delete everything?') ? 'accepted' : 'dismissed'">Delete</button>`)
 	})
-	// The other half of the same rule: a search box. Same page shape as /form, same button, and the
-	// only difference is the one the fence is supposed to care about. It carries a filled field
-	// rather than an empty form because what has to arrive at the server is the FIELD — a submission
-	// that navigates to /found and loses the query is a submission in name only.
+	// A search box. It carries a filled field because what has to arrive at the server is the FIELD.
 	mux.HandleFunc("/search", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -199,9 +187,8 @@ func newSite(t *testing.T) *site {
 	})
 	// ---- writing ---------------------------------------------------------------------------
 	//
-	// The pages the write rule is measured against. Every one of them is a form that would be
-	// perfectly ordinary on a real site — a reply box, a page that saves itself, a form aimed
-	// somewhere else — and the only thing separating them is which of the five conditions holds.
+	// The pages the write rule is measured against; they differ only in which of the five
+	// conditions holds.
 
 	// A reply form. The password field is not decoration: it is what the record has to name and must
 	// never carry, and a form with one is the ordinary case rather than an exotic one.
@@ -233,8 +220,7 @@ func newSite(t *testing.T) *site {
 			<script>setTimeout(() => document.getElementById('f').submit(), 50);</script>`)
 	})
 
-	// A form on this origin aimed at another one. The exfiltration shape §6.2 exists to close, and
-	// the one no grant turns into something else.
+	// A form on this origin aimed at another one: the exfiltration shape, which no grant changes.
 	mux.HandleFunc("/crosswrite", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -248,10 +234,8 @@ func newSite(t *testing.T) *site {
 	// One act, two forms. What makes the window a window and not a switch: the click submits the form
 	// the button belongs to, and that form's own handler slips a second submission through behind it.
 	//
-	// Both target iframes, so neither navigates the page away and both are observable. The button is
-	// INSIDE the first form and is a real submit button, because a button sitting outside every form
-	// arms nothing at all — which is a different rule, tested elsewhere, and would make this page
-	// measure that one instead.
+	// Both target iframes, so neither navigates the page away. The button is INSIDE the first form
+	// and is a real submit button: one outside every form arms nothing (a different rule).
 	mux.HandleFunc("/twowrites", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -324,14 +308,10 @@ func newSite(t *testing.T) *site {
 		fmt.Fprint(w, `self.addEventListener('install', () => self.skipWaiting());`)
 	})
 
-	// Pages report back with an image, not with fetch.
-	//
-	// The fence's CSP is connect-src 'none', so a page inside it cannot fetch, XHR or beacon — which
-	// is the whole point. img-src is deliberately not governed (see fence.Directives), so an <img>
-	// is the one channel a fenced page still has, and it is what these pages use to say what
-	// happened to them. Without it every test here could only observe silence.
-	// A page that frames whatever the query string says. Spec §5.4: an iframe is a document that is
-	// not top level, which is the gap the earlier wording left open.
+	// Pages report back with an image, not with fetch: the fence's CSP is connect-src 'none', and
+	// img-src is deliberately not governed (see fence.Directives), so an <img> is the one channel a
+	// fenced page still has.
+	// A page that frames whatever the query string says (an iframe is a non-top-level document).
 	mux.HandleFunc("/framing", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -340,12 +320,11 @@ func newSite(t *testing.T) *site {
 	})
 
 	// A page that points an RTCPeerConnection at whatever STUN address the query string names, and
-	// then does nothing else. Naming the address from outside is what makes this a measurement: the
-	// page chooses the destination, which is exactly the shape spec §6.2b describes.
+	// then does nothing else: the page chooses the destination.
 	//
-	// A data channel and no media, deliberately. Microphone and camera need a permission the fenced
-	// profile never grants; a data channel needs none, so this is the path that is actually open. The
-	// offer is what makes Chrome start ICE and send the first STUN binding request over UDP.
+	// A data channel and no media, deliberately: microphone and camera need a permission the fenced
+	// profile never grants, a data channel needs none. The offer makes Chrome start ICE and send the
+	// first STUN binding request over UDP.
 	mux.HandleFunc("/webrtc", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -365,17 +344,9 @@ func newSite(t *testing.T) *site {
 		</script>`, r.URL.Query().Get("stun"))
 	})
 
-	// A page with one link to wherever the query string says. It exists for the reporting half of
-	// spec §6.2 and not for the blocking half, and it was a link and not the form above because the
-	// injected CSP carried `form-action 'none'`, so a form POST was stopped twice over and the two
-	// stops raced. That is no longer true — the directive admits http: and https: now, and a
-	// same-origin POST meets the method rule alone — so the form would serve here too. It stays a
-	// link because nothing in `fence.Directives` bounds a top-level navigation at all (there is no
-	// `navigate-to` in it), which makes this the one channel with a single mechanism standing by
-	// construction rather than by the current value of a directive.
-	// A page with prose, a filled box and a ticked control, for the snapshot group. It is deliberately
-	// ordinary HTML with no ARIA: what matters is what Chromium's own accessibility tree makes of a
-	// page nobody wrote for a machine, which is every page the agent will actually meet.
+	// A page with prose, a filled box and a ticked control, for the snapshot group. Deliberately
+	// ordinary HTML with no ARIA: what matters is what Chromium's accessibility tree makes of a page
+	// nobody wrote for a machine.
 	mux.HandleFunc("/reading", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -397,8 +368,7 @@ func newSite(t *testing.T) *site {
 	})
 
 	// A page that arrives empty and fills itself from an API, which is most of the web this pillar
-	// exists to reach. `connect-src 'none'` closes the fetch, so what renders is a shell — and a
-	// shell is a correct reading of an empty page, which is why nothing used to contradict it.
+	// exists to reach. `connect-src 'none'` closes the fetch, so what renders is a shell.
 	mux.HandleFunc("/spa", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -418,11 +388,9 @@ func newSite(t *testing.T) *site {
 			});
 			</script>`, source)
 	})
-	// The SPA's other half, and the one the ferry is actually used through: a page that fetches when
-	// somebody presses something rather than when it loads. This does not navigate, so nothing in the
-	// load path is watching, and the fetch is started from a timeout rather than straight out of the
-	// handler because that is what a framework does — a version of this that called fetch inline
-	// would pass on the ordering of one CDP round trip and prove nothing about the wait.
+	// A page that fetches when somebody presses something rather than when it loads. The fetch starts
+	// from a timeout, as a framework does: an inline fetch would pass on the ordering of one CDP round
+	// trip and prove nothing about the wait.
 	mux.HandleFunc("/click-spa", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -458,20 +426,16 @@ func newSite(t *testing.T) *site {
 		fmt.Fprint(w, PAGE_FOCUS)
 	})
 
-	// A page whose content is drawn, not written: nothing of it reaches the accessibility tree. A
-	// chart, a map, a PDF viewer. The heading is there so the reading is not empty — an empty one
-	// would be ambiguous with a page that failed to load, and the claim is about a page that
-	// loaded fine and still cannot be read.
+	// A page whose content is drawn, not written (chart, map, PDF viewer). The heading is there so
+	// the reading is not empty, which would be ambiguous with a page that failed to load.
 	mux.HandleFunc("/canvas", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		fmt.Fprint(w, PAGE_CANVAS)
 	})
 
-	// The two halves of the look-at-a-cross-site-frame measurement, and they are laid out with
-	// absolute coordinates on purpose: the assertion is about WHERE a label lands, so the test has to
-	// know where the thing being labelled is without asking the browser — asking would mean asking
-	// the same process boundary the measurement is about.
+	// The two halves of the cross-site-frame look measurement, laid out with absolute coordinates so
+	// the test knows where a label should land without asking the browser across the process boundary.
 	mux.HandleFunc("/lookframe", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -483,9 +447,8 @@ func newSite(t *testing.T) *site {
 		fmt.Fprint(w, PAGE_LOOKBUTTON)
 	})
 
-	// A multipart form with a file input, and a server that records what actually ARRIVED. The whole
-	// upload verb is only worth anything if bytes reach the other end, and the only witness that can
-	// say so is the server — the same rule the write group already follows.
+	// A multipart form with a file input, and a server that records what actually ARRIVED: only the
+	// server can witness that bytes reached the other end.
 	mux.HandleFunc("/attach", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -513,40 +476,33 @@ func newSite(t *testing.T) *site {
 		fmt.Fprint(w, "<!doctype html><title>attached</title><h1>Attached</h1>")
 	})
 
-	// A page as crowded as a real application's toolbar: small buttons packed close together, a form
-	// beside them, and a table of rows that each carry their own control. It exists to answer a
-	// question the tidy fixtures cannot — whether the labels a look draws are still LEGIBLE once
-	// there are many of them near each other, which is the failure mode every set-of-marks design
-	// runs into and which no test of "was it labelled" can see.
+	// A page as crowded as a real toolbar: small buttons packed close together, a form, and a table
+	// of rows with their own controls. It asks whether look labels stay LEGIBLE when many are near
+	// each other, which "was it labelled" tests cannot see.
 	mux.HandleFunc("/dense", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		fmt.Fprint(w, PAGE_DENSE)
 	})
 
-	// A page that can be asked, from inside itself, whether the look left anything behind. The
-	// question has to be answered by the DOM rather than by a snapshot, because the overlay is
-	// aria-hidden — so a snapshot would report a clean page whether or not one was still there,
-	// which is exactly the failure that would go unnoticed.
+	// A page that can be asked, from inside itself, whether the look left anything behind. The DOM
+	// answers, not a snapshot: the overlay is aria-hidden, so a snapshot always looks clean.
 	mux.HandleFunc("/lookclean", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		fmt.Fprint(w, PAGE_LOOKCLEAN)
 	})
 
-	// An endless list: scrolling is what loads more, which is the case that made excluding scroll
-	// from the wait wrong. Two steps for the same reason as /click-render — the first inside the
-	// reaction window, the last well outside it.
+	// An endless list: scrolling is what loads more, so scroll must not be excluded from the wait.
 	mux.HandleFunc("/endless", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		fmt.Fprint(w, PAGE_ENDLESS)
 	})
 
-	// A click that changes the page and asks for NOTHING, which is the half the ferry cannot see: no
-	// request, no navigation, just the page redrawing itself. A menu opening, a route rendering from
-	// data already in memory, a list filtering. The delay is short and real — a framework does not
-	// paint inside the click handler.
+	// A click that changes the page and asks for NOTHING, which the ferry cannot see: no request, no
+	// navigation, just a redraw. The delay is short and real — a framework does not paint inside the
+	// click handler.
 	mux.HandleFunc("/click-render", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -576,10 +532,8 @@ func newSite(t *testing.T) *site {
 			<button id=ok>Approve the write-down</button>`)
 	})
 
-	// A server that answers and then does not stop, which is how most chat and progress APIs work.
-	// It declares itself, which is what lets the ferry refuse it at the headers instead of thirty
-	// seconds later — and the handler holds the connection open so that a version which read the
-	// body anyway would be measured doing it.
+	// A server that answers and then does not stop. It declares itself, so the ferry can refuse it at
+	// the headers; the handler holds the connection open so a version that read the body is caught.
 	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -629,10 +583,8 @@ func newSite(t *testing.T) *site {
 		fmt.Fprint(w, `<p>The neighbouring service answered.</p>`)
 	})
 
-	// A table, because the accessibility tree HAS the grid and the question is only what Chromium
-	// calls its parts. Three roles are assumed by the snapshot — row, cell, columnheader — and an
-	// assumption about role names is exactly the kind this repository has got wrong three times
-	// against a hand-built tree and only ever settled here.
+	// A table: the snapshot assumes the roles row, cell and columnheader, and role names must be
+	// checked against real Chromium rather than a hand-built tree.
 	mux.HandleFunc("/table", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -669,14 +621,12 @@ func newSite(t *testing.T) *site {
 			</script>`)
 	})
 
-	// Two pages for the profile group. They are about identity rather than the fence: one hands the
-	// browser a cookie, the other says which cookie came back — which is how "the profile is the
-	// identity" (spec §4.2) becomes something a test can observe from outside the browser.
+	// Two pages for the profile group: one hands the browser a cookie, the other says which cookie
+	// came back.
 	mux.HandleFunc("/set-cookie", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
-		// Persistent, not a session cookie: spec §4.2 measured that a session cookie is exactly the
-		// thing that does NOT survive, and a test built on one would measure the browser's memory
-		// instead of the profile on disk.
+		// Persistent, not a session cookie: a session cookie does NOT survive, and a test built on one
+		// would measure the browser's memory instead of the profile on disk.
 		http.SetCookie(w, &http.Cookie{Name: "gate", Value: "1", Path: "/", MaxAge: 3600})
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		fmt.Fprint(w, `<!doctype html><title>set-cookie</title><h1>set</h1>`)
@@ -746,7 +696,7 @@ func newSite(t *testing.T) *site {
 	mux.HandleFunc("/blob", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		// The blob document tries to reach the network from inside itself. Spec §6.2 says a blob: is
+		// The blob document tries to reach the network from inside itself. A blob: is
 		// CONTAINED and not closed — it navigates, and the parent's CSP is what stops anything
 		// leaving it. This page is that claim, executable.
 		// Inside a load handler: an earlier version appended to document.body from a script in the
@@ -781,10 +731,8 @@ func (s *site) note(r *http.Request) {
 
 // record puts an arbitrary observation on the same channel the arrivals go to.
 //
-// A handler that wants to say more than "something reached me" — which part arrived, what it was
-// called, what it contained — says it here, so a test asks one question of one place. Non-blocking
-// like note is, and for the same reason: a server that stalls because nobody is reading is a server
-// that changes the thing the test is measuring.
+// A handler that wants to say more than "something reached me" says it here. Non-blocking like
+// note: a server that stalls because nobody is reading changes what the test measures.
 func (s *site) record(label string) {
 	select {
 	case s.arrived <- label:
@@ -794,11 +742,9 @@ func (s *site) record(label string) {
 
 // arrivals collects everything that reached the server within a window.
 //
-// The plural of `reached`, and needed where the claim is about a COUNT rather than about one label:
-// asking `reached` twice would consume the answer to the second question while looking for the
-// first. "Exactly one of these two forms was sent" is that kind of claim, and it is also the only
-// race-free way to state it — which of the two wins the window is up to Chromium's ordering, and the
-// rule never said which.
+// The plural of `reached`, for claims about a COUNT: asking `reached` twice would consume the answer
+// to the second question while looking for the first. Which of two forms wins the window is up to
+// Chromium's ordering, so "exactly one was sent" is only race-free stated this way.
 func (s *site) arrivals(within time.Duration) []string {
 	var seen []string
 	deadline := time.After(within)
@@ -832,15 +778,12 @@ func (s *site) origin() string { return s.URL }
 
 // udpSink is a UDP socket that records that something arrived, and nothing else.
 //
-// It exists because UDP is the one egress path in this package that no HTTP server can observe.
-// Every other test here proves a negative by watching a *site — but WebRTC never speaks HTTP, so a
-// packet that leaves is invisible to all of them. This is the only listener in the group that would
-// notice.
+// UDP is the one egress path no HTTP *site can observe (WebRTC never speaks HTTP), so this is the
+// only listener in the group that would notice a packet leaving.
 //
-// It does not answer. A real STUN server would reply and let ICE proceed; that would measure whether
-// a connection can be ESTABLISHED, which is a larger claim than the one that matters. The claim that
-// matters is that a byte chosen by the page reached an address chosen by the page, and the first
-// binding request already settles it.
+// It does not answer: replying would let ICE proceed and measure whether a connection can be
+// ESTABLISHED, a larger claim than needed. The first binding request already shows a page-chosen
+// byte reached a page-chosen address.
 type udpSink struct {
 	conn    *net.UDPConn
 	arrived chan int
@@ -903,11 +846,8 @@ func admitting(s *site) fence.Policy {
 }
 
 // admittingWritable is `admitting` plus the grant a person gives at the login: this profile may also
-// submit forms to that origin.
-//
-// A separate helper and not a flag, so every test that uses it says in its own first line which of
-// the two permissions it is about — and so the pair of tests that differ only in this call is a pair
-// a reader can see is a pair.
+// submit forms to that origin. A separate helper, not a flag, so each test names which permission it
+// is about.
 func admittingWritable(s *site) fence.Policy {
 	policy := admitting(s)
 	policy.Writable = []string{s.origin()}
@@ -916,8 +856,7 @@ func admittingWritable(s *site) fence.Policy {
 
 // fenced launches a browser with the fence attached and returns the driver.
 //
-// A fresh profile every time: spec §5.6 keeps profiles apart, and a shared one would carry a service
-// worker from one test into the next — the exact state test 6 exists to detect.
+// A fresh profile every time: a shared one would carry a service worker from one test into the next.
 func fenced(t *testing.T, policy fence.Policy) (*chrome.Driver, string) {
 	t.Helper()
 	proxy, err := fence.NewProxy(policy)
@@ -951,8 +890,8 @@ func fenced(t *testing.T, policy fence.Policy) (*chrome.Driver, string) {
 
 // findOnDisk looks for a file the browser must never have written, and returns where it found it.
 //
-// It searches the profile AND the person's Downloads folder, because "deny" failing in either place
-// is the same failure: spec §11 test 8 is about a byte reaching a disk, not about which disk.
+// It searches the profile AND the person's Downloads folder: a byte reaching either disk is the same
+// failure.
 func findOnDisk(t *testing.T, profile, name string) string {
 	t.Helper()
 	roots := []string{profile}
@@ -984,11 +923,9 @@ func findOnDisk(t *testing.T, profile, name string) string {
 
 // control launches the SAME browser with the fence off, and drives it over raw CDP.
 //
-// It builds its own command line instead of calling launch.Args, and that is the point rather than
-// duplication: a control that shared the launcher would inherit the launcher's bugs, and the flags
-// launch.Args adds in agent mode ARE the fence. What is left here is a headless browser with no
-// interception, no proxy and no popup blocking — the "with the fence off" half that §11 requires
-// beside each of the eight, after three spike results came back inverted for want of one.
+// It builds its own command line instead of calling launch.Args on purpose: a control sharing the
+// launcher would inherit its bugs, and the flags launch.Args adds in agent mode ARE the fence. What
+// is left is a headless browser with no interception, no proxy and no popup blocking.
 func control(t *testing.T) *cdp.Conn {
 	t.Helper()
 	profile := t.TempDir()

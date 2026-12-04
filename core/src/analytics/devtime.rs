@@ -1,9 +1,9 @@
 //! Development time: the owner's own Claude Code sessions, read from the devtime tables for the
-//! analytics page (spec 2026-10-17-analytics-devtime). Read and assembled per request, no rollup.
+//! analytics page. Read and assembled per request, no rollup.
 //!
-//! Never summed with phase 1's cost: that is the daemon's runs, this is the owner's manual
-//! sessions — different populations (spec §2, non-goals). `devtime_findings.cost_ms` is a sort
-//! weight and is never added into a total here (§6.7); totals come from spans.
+//! Never summed with the daemon-run cost: that is the daemon's runs, this is the owner's manual
+//! sessions — different populations. `devtime_findings.cost_ms` is a sort
+//! weight and is never added into a total here; totals come from spans.
 
 use std::collections::BTreeMap;
 
@@ -31,13 +31,17 @@ pub use turn_efficiency::{
 mod agent_effectiveness;
 pub use agent_effectiveness::{AgentOutcomes, AgentTypeRow, AgentVerification, Agents};
 mod actions;
+#[path = "devtime_findings_machine.rs"]
+mod devtime_findings_machine;
+pub mod metrics;
+pub mod tasks;
 pub use actions::{
     ActionError, ActionPair, ActionPairs, ShadowCursor, ShadowItem, ShadowPage, ShadowQuery,
     action_pairs, decode_shadow_cursor, encode_shadow_cursor, mark_shadow, promote_pair,
     shadow_list,
 };
 
-/// The span kinds that are active time on the `main` lane (spec §6.3).
+/// The span kinds that are active time on the `main` lane.
 pub const ACTIVE_KINDS: [&str; 5] = [
     "model",
     "tool",
@@ -91,8 +95,8 @@ pub struct DevtimeDay {
     pub turns: i64,
     pub interrupted: i64,
     pub corrections: i64,
-    /// The day's estimated cost, priced exactly like `tokens.cost_usd` (Task 2.3 fills it); `None`
-    /// when none of the day's message rows could be priced (owner, 2026-10-18, open decision 5).
+    /// The day's estimated cost, priced exactly like `tokens.cost_usd`; `None`
+    /// when none of the day's message rows could be priced.
     pub cost_usd: Option<f64>,
 }
 
@@ -136,13 +140,13 @@ pub struct LeverWaste {
     pub ms: i64,
 }
 
-/// The data-quality strip (spec §6.5).
+/// The data-quality strip.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Quality {
     pub ingest_enabled: bool,
     pub last_cycle_at: Option<String>,
     /// From `devtime_ingest_status`, the LAST cycle only — those sessions are never stored, so they
-    /// cannot be counted per day or per project (spec risk 1). `None` before the first cycle.
+    /// cannot be counted per day or per project. `None` before the first cycle.
     pub unmapped_sessions_last_cycle: Option<i64>,
     pub skipped_daemon_sessions_last_cycle: Option<i64>,
     pub sessions: i64,
@@ -185,7 +189,7 @@ pub struct DevtimeTokens {
     /// The bounds of `cost_usd` over an unknown cache-write duration, as in [`ModelTokens`].
     pub cost_low: Option<f64>,
     pub cost_high: Option<f64>,
-    /// Always true: transcripts carry no cost, this is tokens x published price (spec §4.4).
+    /// Always true: transcripts carry no cost, this is tokens x published price.
     pub cost_estimated: bool,
     pub prices_as_of: Option<String>,
     pub unpriced_models: Vec<String>,
@@ -214,13 +218,13 @@ pub struct DevtimeOverview {
     pub waste_by_rule: Vec<RuleWaste>,
     pub waste_by_lever: Vec<LeverWaste>,
     pub tokens: DevtimeTokens,
-    /// Metric 7, follow-up A: present since it landed (spec §3: follow-ups add keys).
+    /// Metric 7: follow-ups add keys.
     pub tool_failures: ToolFailures,
-    /// Metric 9, follow-up B: present since it landed (spec §3: follow-ups add keys).
+    /// Metric 9.
     pub turn_classes: TurnClasses,
-    /// Metric 9, follow-up B: present since it landed (spec §3: follow-ups add keys).
+    /// Metric 9.
     pub unexplained: Unexplained,
-    /// Metric 10, follow-up C: present since it landed (spec §3: follow-ups add keys).
+    /// Metric 10.
     pub agents: Agents,
 }
 
@@ -466,7 +470,7 @@ pub(crate) fn assemble(
     totals.turns = current_turns.turns;
     totals.interruption_rate = ratio(current_turns.interrupted, current_turns.turns);
     totals.correction_rate = ratio(current_turns.corrections, current_turns.known);
-    // `None` without a known turn (spec §6.4's last sentence), so `turns` is non-zero here.
+    // `None` without a known turn, so `turns` is non-zero here.
     totals.correction_coverage =
         (current_turns.known != 0).then(|| current_turns.known as f64 / current_turns.turns as f64);
     prev.interruption_rate = ratio(previous_turns.interrupted, previous_turns.turns);
@@ -557,7 +561,7 @@ fn add_active(day: &mut DevtimeDay, kind: &str, waste: Option<&str>, ms: i64) {
             day.by_waste.avoidable += ms;
             day.wasted_ms += ms;
         }
-        // NULL waste is a session the rules have not reached yet: useful (spec §6.6).
+        // NULL waste is a session the rules have not reached yet: useful.
         _ => day.by_waste.useful += ms,
     }
 }
@@ -571,7 +575,7 @@ pub(crate) fn cap_list<T>(mut rows: Vec<T>, other: impl FnOnce(&[T]) -> T) -> Ve
     rows
 }
 
-/// Wasted active time of the current window, per rule (spec §6.1): `level`/`waste`/`lever` from the
+/// Wasted active time of the current window, per rule: `level`/`waste`/`lever` from the
 /// registry, `findings` from the window's findings.
 fn waste_by_rule(
     window: Window,
@@ -678,7 +682,7 @@ impl std::ops::Add for Cost {
 /// Cache writes: the known 1-hour ones at `cache_write_1h`, the known rest at `cache_write`, and an
 /// unknown split low at the 5-minute rate, high and best at the 1-hour one. An entry with only one
 /// of the two write rates prices an unknown split at it on both sides, and never a known write of
-/// the missing duration (a wrong cost is worse than none, spec devtime §4.4).
+/// the missing duration (a wrong cost is worse than none).
 fn row_cost(price: Option<&ModelPrice>, row: &MessageDayRow, thresholds: &[u64]) -> Option<Cost> {
     let price = price?;
     let prompt = match usize::try_from(row.bucket).unwrap_or(0) {
@@ -817,7 +821,7 @@ fn tokens_block(window: Window, reads: &Reads, models: &ModelsConfig) -> Devtime
     }
 }
 
-/// Each window day's estimated cost (owner, 2026-10-18, open decision 5), by the window's rules:
+/// Each window day's estimated cost, by the window's rules:
 /// only a (model, effort) the window priced counts, so a model unpriced over the window (no entry,
 /// or no price for a token kind it used on some day) adds nothing on any day and the days sum to
 /// `tokens.cost_usd`. A day absent from the map — no usage, or only unpriced usage — reads
@@ -853,7 +857,7 @@ fn cost_by_day(
 
 /* ------------------------------------------------------------- findings -- */
 
-/// `RulePrecision` as the page shows it (spec §4.5, §6.7): below `min_cases` the precision is
+/// `RulePrecision` as the page shows it: below `min_cases` the precision is
 /// `null` ("few cases"), never 0 % or 100 % and never the prior; `low_precision` needs enough
 /// cases AND a precision under the floor. Global: `rule_report` does not filter by project.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -866,7 +870,7 @@ pub struct RuleView {
     pub prior: f64,
     pub eligible: bool,
     pub low_precision: bool,
-    /// A correlation, not a proof (spec §5.7): the view shows it with `n_cases` as its case count.
+    /// A correlation, not a proof: the view shows it with `n_cases` as its case count.
     pub hypothesis: bool,
 }
 
@@ -905,7 +909,7 @@ pub struct FindingItem {
     pub lever: String,
     pub confidence: String,
     pub count: i64,
-    /// A sort weight ("weight" on the page), never minutes and never summed (spec §6.7).
+    /// A sort weight ("weight" on the page), never minutes and never summed.
     pub cost_ms: i64,
     pub feedback: Option<FeedbackView>,
     pub rule: Option<RuleView>,
@@ -934,7 +938,7 @@ fn order_tag(order: FindingOrder) -> &'static str {
     }
 }
 
-/// Opaque to the client: base64url of `["cost"|"recent", sort, key]` (spec §6.7).
+/// Opaque to the client: base64url of `["cost"|"recent", sort, key]`.
 pub fn encode_cursor(cursor: &FindingCursor, order: FindingOrder) -> String {
     let json = serde_json::to_string(&(order_tag(order), &cursor.sort, &cursor.key))
         .expect("strings serialise");
@@ -948,6 +952,7 @@ pub fn decode_cursor(raw: &str, order: FindingOrder) -> Option<FindingCursor> {
     (tag == order_tag(order)).then_some(FindingCursor { sort, key })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn devtime_findings(
     pool: &SqlitePool,
     rules: &DevtimeRulesConfig,
@@ -956,20 +961,29 @@ pub async fn devtime_findings(
     window: Window,
     now: DateTime<Utc>,
     query: &FindingsQuery<'_>,
+    machine: Option<&str>,
 ) -> sqlx::Result<DevtimeFindings> {
     let since = stamp(window.start());
     let until = stamp(now.min(window.end()));
-    let page = store::findings_page(
-        pool,
-        scope.project(),
-        &since,
-        &until,
-        query.rule_id,
-        query.order,
-        query.limit,
-        query.cursor.as_ref(),
-    )
-    .await?;
+    // Another machine's findings are not replicated: no items, the rules stay.
+    let page = if devtime_findings_machine::is_foreign(pool, machine).await? {
+        store::FindingsPage {
+            items: Vec::new(),
+            next: None,
+        }
+    } else {
+        store::findings_page(
+            pool,
+            scope.project(),
+            &since,
+            &until,
+            query.rule_id,
+            query.order,
+            query.limit,
+            query.cursor.as_ref(),
+        )
+        .await?
+    };
     let views: Vec<RuleView> = precision::rule_report(pool, rules, Some(since.as_str()))
         .await?
         .iter()
@@ -1014,7 +1028,7 @@ pub struct MarkOutcome {
     pub rule: Option<RuleView>,
 }
 
-/// `precision::mark_case` unchanged (spec §4.5), then the mark and the rule's precision read back:
+/// `precision::mark_case` unchanged, then the mark and the rule's precision read back:
 /// `mark_case` returns `()`. Re-marking replaces; the same mark twice is the same state.
 pub async fn mark_finding(
     pool: &SqlitePool,
@@ -1175,7 +1189,7 @@ mod tests {
         }
     }
 
-    /// `agent:*` / `bg:*` lanes run beside `main` and never add to active time (spec §6.3).
+    /// `agent:*` / `bg:*` lanes run beside `main` and never add to active time.
     #[tokio::test]
     async fn only_main_lane_counts_as_active() {
         let pool = pool().await;
@@ -1247,7 +1261,7 @@ mod tests {
         );
     }
 
-    /// Waste classes, the ratio, the inferred share, and NULL waste counted as useful (spec §6.6).
+    /// Waste classes, the ratio, the inferred share, and NULL waste counted as useful.
     #[tokio::test]
     async fn waste_is_split_by_class_and_the_ratio_is_over_active_time() {
         let pool = pool().await;
@@ -1291,7 +1305,7 @@ mod tests {
         );
     }
 
-    /// The window before has the same length and the same clipping (spec §4.3).
+    /// The window before has the same length and the same clipping.
     #[tokio::test]
     async fn previous_window_uses_the_same_clipping() {
         let pool = pool().await;
@@ -1383,7 +1397,7 @@ mod tests {
         );
     }
 
-    /// Spec risk 1: the unmapped and daemon counts are the last cycle's, read from the one status
+    /// The unmapped and daemon counts are the last cycle's, read from the one status
     /// row; nothing new is persisted for them.
     #[tokio::test]
     async fn unmapped_and_daemon_counts_come_from_ingest_status() {
@@ -1562,7 +1576,7 @@ mod tests {
         assert_eq!(tokens.unpriced_models, ["claude-sonnet-5"]);
     }
 
-    /// `days_series[].cost_usd` (owner, 2026-10-18, open decision 5): priced by the window's rules,
+    /// `days_series[].cost_usd`: priced by the window's rules,
     /// so a (model, effort) the window cannot price adds nothing on ANY day, and the days sum to
     /// `tokens.cost_usd`.
     #[tokio::test]
@@ -1866,7 +1880,7 @@ mod tests {
     }
 
     fn precision_cfg() -> DevtimeRulesConfig {
-        DevtimeRulesConfig::default() // floor 0.8, min_cases 20 (spec §4.5)
+        DevtimeRulesConfig::default() // floor 0.8, min_cases 20
     }
 
     fn counts(n_cases: i64, n_not_rework: i64) -> RulePrecision {
@@ -1987,17 +2001,76 @@ mod tests {
             window,
             now(),
             &query,
+            None,
         )
         .await
         .unwrap();
         assert_eq!(alpha.thresholds_source, ThresholdsSource::File);
         assert_eq!(alpha.items.len(), 1, "only alpha's finding is listed");
-        // ...but the rule's precision is global (spec §4.5): beta's marked finding is its one case.
+        // ...but the rule's precision is global: beta's marked finding is its one case.
         let rule = alpha.items[0].rule.as_ref().unwrap();
         assert_eq!((rule.n_cases, rule.n_not_rework), (1, 1));
         assert_eq!(alpha.rules.len(), RULES.len());
         assert!(alpha.items[0].feedback.is_none());
         assert_eq!(alpha.items[0].day, "2026-10-15");
+    }
+
+    async fn findings_of(pool: &SqlitePool, machine: Option<&str>) -> DevtimeFindings {
+        let query = FindingsQuery {
+            rule_id: None,
+            order: FindingOrder::Cost,
+            limit: 1,
+            cursor: None,
+        };
+        devtime_findings(
+            pool,
+            &precision_cfg(),
+            ThresholdsSource::File,
+            Scope::Global,
+            Window::new(7, now()).unwrap(),
+            now(),
+            &query,
+            machine,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn two_findings_on_this_machine() -> SqlitePool {
+        let pool = pool().await;
+        crate::analytics::tests::name_this_machine(&pool).await;
+        finding(&pool, "k1", "alpha", RULE, "2026-10-15T09:00:00.000Z", 10).await;
+        finding(&pool, "k2", "alpha", RULE, "2026-10-15T09:00:00.000Z", 5).await;
+        pool
+    }
+
+    #[tokio::test]
+    async fn findings_for_another_machine_have_no_items_but_keep_rules() {
+        let pool = two_findings_on_this_machine().await;
+        let own = findings_of(&pool, None).await;
+        assert!(own.next_cursor.is_some(), "limit 1 of 2 pages");
+        let foreign = findings_of(&pool, Some(crate::analytics::tests::NODE)).await;
+        assert!(foreign.items.is_empty());
+        assert_eq!(foreign.next_cursor, None);
+        assert_eq!(foreign.rules, own.rules);
+        assert_eq!(foreign.thresholds_source, ThresholdsSource::File);
+    }
+
+    #[tokio::test]
+    async fn findings_for_this_machine_id_match_the_unfiltered_list() {
+        let pool = two_findings_on_this_machine().await;
+        let all = findings_of(&pool, None).await;
+        let own = findings_of(&pool, Some(crate::analytics::tests::NATIVE)).await;
+        assert_eq!(own, all);
+        assert_eq!(all.items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn blank_machine_is_no_filter() {
+        let pool = two_findings_on_this_machine().await;
+        let all = findings_of(&pool, None).await;
+        assert_eq!(findings_of(&pool, Some("")).await, all);
+        assert_eq!(findings_of(&pool, Some("  ")).await, all);
     }
 
     #[tokio::test]
@@ -2078,7 +2151,7 @@ mod tests {
             .collect()
     }
 
-    /// Spec §6.5: the planner's answer is recorded. The turn and session project reads start from
+    /// The planner's answer is recorded. The turn and session project reads start from
     /// `idx_devtime_sessions_project` (migration 0210); no devtime table is scanned. The one-form
     /// `(?3 IS NULL OR ss.project_id = ?3)` reads these replaced planned `SCAN sp` for a single
     /// project. The span and message reads walk a day index instead — see the next test.
@@ -2102,7 +2175,7 @@ mod tests {
         }
     }
 
-    /// Spec §9 performance, the planner's answer recorded: both forms of the span and message
+    /// Performance, the planner's answer recorded: both forms of the span and message
     /// reads take their rows from the day indexes of migrations 0211/0214 in GROUP BY order, so the
     /// only sort left is the span read's last merge of a few rows per day. Joining spans to a
     /// recursive day list instead paired every span with every day: 20 s for the 50,000 spans of
@@ -2155,7 +2228,7 @@ mod tests {
         }
     }
 
-    /// Spec §9 performance: 90 days, 50,000 spans. Ignored by default — a timing test is not
+    /// Performance: 90 days, 50,000 spans. Ignored by default — a timing test is not
     /// evidence under load (CLAUDE.md, "Full-suite runs are not reliable under load"); run it
     /// alone, on purpose, and read the printed timings.
     #[tokio::test]

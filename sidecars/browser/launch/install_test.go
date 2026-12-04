@@ -184,7 +184,7 @@ func TestDownloadIsANoOpWhenAlreadyPresent(t *testing.T) {
 	}
 }
 
-// TestTheLayoutMatchesTheSpec pins spec §5.6, including the revision-scoped directory: a version
+// TestTheLayoutMatchesTheSpec pins the install layout, including the revision-scoped directory: a version
 // bump must be a new directory, not an overwrite of the binary a running session is executing.
 func TestTheLayoutMatchesTheSpec(t *testing.T) {
 	install := installInto(t, "abc")
@@ -302,8 +302,8 @@ func TestTheStagedArchiveIsRemovedOnSuccessAndOnDigestFailure(t *testing.T) {
 	}
 }
 
-// TestAFailedExtractionLeavesNothingPresent. Extraction used to write straight into Dir(), so an
-// archive that failed after chrome.exe was written left an install Present() took for whole.
+// TestAFailedExtractionLeavesNothingPresent. Extraction must not write straight into Dir(): an
+// archive failing after chrome.exe was written would leave an install Present() takes for whole.
 func TestAFailedExtractionLeavesNothingPresent(t *testing.T) {
 	var buf bytes.Buffer
 	writer := zip.NewWriter(&buf)

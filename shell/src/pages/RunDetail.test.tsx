@@ -467,7 +467,7 @@ describe("RunDetail — the gate", () => {
 
 describe("RunDetail — why it stopped", () => {
   /**
-   * §9's first requirement, and the one the whole block exists to satisfy: this
+   * The first requirement, and the one the whole block exists to satisfy: this
    * panel and the gate panel above it must not read as the same thing.
    *
    * "Gate" above is a test suite's exit code — a verdict about the CODE. Here,
@@ -525,7 +525,7 @@ describe("RunDetail — why it stopped", () => {
   });
 
   /**
-   * §9: nothing is rendered for a live run except that it is still going.
+   * Nothing is rendered for a live run except that it is still going.
    *
    * The two kind-specific blocks are asserted ABSENT rather than left unchecked,
    * because a timeout verdict on a run still going would be a statement about a
@@ -551,7 +551,7 @@ describe("RunDetail — why it stopped", () => {
     // Scoped to this panel and not to the page. "Exit code" is also a label in
     // the facts panel above, so a bare `queryByText` here asserts something
     // about a block this test is not about — and fails for a reason that has
-    // nothing to do with §9. Found by writing it the loose way first.
+    // nothing to do with this block.
     const panel = screen.getByText("Why it stopped").closest("section");
     expect(panel).not.toBeNull();
     expect(within(panel as HTMLElement).queryByText(/silence ceiling/)).toBeNull();
@@ -559,7 +559,7 @@ describe("RunDetail — why it stopped", () => {
   });
 
   /**
-   * §5.3, and it is the difference between an absence and a silence. An empty
+   * It is the difference between an absence and a silence. An empty
    * list is the same shape whether the mode records nothing or the run simply
    * asked for nothing, and only one of those is worth a person's attention.
    */
@@ -579,7 +579,7 @@ describe("RunDetail — why it stopped", () => {
   });
 
   /**
-   * §6. The verdict a person can act on is which ceiling fired, and `silence`
+   * The verdict a person can act on is which ceiling fired, and `silence`
    * is only claimable because the wall clock was nowhere near — which is what
    * the sentence has to convey, in minutes, without ever naming a `wall`
    * verdict the daemon cannot support.

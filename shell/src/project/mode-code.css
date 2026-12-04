@@ -1,0 +1,400 @@
+/**
+ * Review tab (`ModeCode.tsx`). Everything is scoped under `.ws-code`; the frame and primitives
+ * (`.ws-page`, `.ws-figure`, `.ws-eyebrow`, `Panel`) come from `workspace.css`.
+ *
+ * Reading order: which run (the head) first, then the changed files beside the diff.
+ */
+
+/* ------------------------------------------------------------------ run picker -- */
+
+.ws-code .ws-code-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.ws-code .ws-code-pill {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  max-width: 18rem;
+  min-height: var(--hit-min);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  transition: background var(--t3-fast), color var(--t3-fast);
+}
+
+.ws-code .ws-code-pill:hover {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+.ws-code .ws-code-pill[aria-current="true"] {
+  color: var(--text);
+}
+
+.ws-code .ws-code-pill span:last-child:not(:first-child) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------ run head -- */
+
+.ws-code .ws-code-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--card-pad);
+  border: 1px solid var(--border);
+  border-top: 2px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.ws-code .ws-code-headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.ws-code .ws-code-run {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-xl, 1.5rem);
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.ws-code .ws-code-branch {
+  padding: 0.125rem var(--space-2);
+  border: 1px solid var(--border-row);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.ws-code .ws-code-doors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  margin-inline-start: auto;
+  font-size: var(--text-sm);
+}
+
+.ws-code .ws-code-prompt {
+  max-width: 70ch;
+  margin: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: var(--text-sm);
+  line-height: var(--leading-snug);
+  color: var(--text-muted);
+}
+
+/* ------------------------------------------------------------------ body grid -- */
+
+.ws-code .ws-code-body {
+  display: grid;
+  grid-template-columns: minmax(15rem, 18rem) minmax(0, 1fr);
+  gap: var(--section-gap);
+  align-items: start;
+}
+
+@media (max-width: 62rem) {
+  .ws-code .ws-code-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.ws-code .ui-panel-aside {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* ------------------------------------------------------------------ changed files -- */
+
+.ws-code .ws-code-files {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ws-code .ws-code-tree {
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.ws-code .ws-code-stamp {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.ws-code .ws-code-note {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.ws-code .ws-code-tree,
+.ws-code .ws-code-tree ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ws-code .ws-code-tree {
+  margin-inline: calc(-1 * var(--space-2));
+}
+
+.ws-code .ws-code-dir {
+  margin: 0;
+  padding-block: var(--space-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.ws-code .ws-code-file {
+  width: 100%;
+  min-height: 1.75rem;
+  padding-block: var(--space-1);
+  padding-inline-end: var(--space-2);
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  transition: background var(--t3-fast), color var(--t3-fast);
+}
+
+/* A small square before each file: the row reads as a changed file, not a bare string. */
+.ws-code .ws-code-file::before {
+  content: "";
+  display: inline-block;
+  width: 0.375rem;
+  height: 0.375rem;
+  margin-inline-end: var(--space-2);
+  border-radius: 1px;
+  background: var(--border-strong);
+  vertical-align: 0.05em;
+}
+
+.ws-code .ws-code-file[aria-current="true"]::before {
+  background: var(--text);
+}
+
+.ws-code .ws-code-file:hover,
+.ws-code .ws-code-file[aria-current="true"] {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+/* ------------------------------------------------------------------ the reading side -- */
+
+.ws-code .ws-code-centre {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.ws-code .ws-code-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding-block-end: var(--space-3);
+  border-bottom: 1px solid var(--border-row);
+}
+
+.ws-code .ws-code-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.ws-code .ws-code-centre {
+  min-height: 20rem;
+}
+
+.ws-code .ws-code-bar .ui-switch {
+  align-self: auto;
+}
+
+.ws-code .ws-code-bar .ui-switch > * {
+  flex: 0 0 auto;
+}
+
+.ws-code .ws-code-edit {
+  font-size: var(--text-sm);
+}
+
+.ws-code .ws-code-source {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-3);
+  max-height: 32rem;
+  padding: var(--space-3) var(--space-4);
+  overflow: auto;
+  overscroll-behavior: none;
+  border: 1px solid var(--border-row);
+  border-radius: var(--radius-md);
+  background: var(--surface-sunken);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: var(--leading-snug);
+  tab-size: 4;
+}
+
+.ws-code .ws-code-gutter {
+  display: flex;
+  flex-direction: column;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+  user-select: none;
+}
+
+.ws-code .ws-code-pre {
+  margin: 0;
+  white-space: pre;
+  color: var(--text);
+}
+
+.ws-code .ws-code-ln {
+  color: inherit;
+}
+
+.ws-code .ws-code-ln:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+.ws-code .ws-code-blame {
+  max-height: 32rem;
+  overflow: auto;
+  overscroll-behavior: none;
+  border: 1px solid var(--border-row);
+  border-radius: var(--radius-md);
+  background: var(--surface-sunken);
+}
+
+.ws-code .ws-code-blame table {
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: var(--leading-snug);
+}
+
+.ws-code .ws-code-blame td {
+  vertical-align: top;
+}
+
+.ws-code .ws-code-num {
+  padding-inline: var(--space-3) var(--space-2);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+  user-select: none;
+}
+
+.ws-code .ws-code-who {
+  max-width: 8rem;
+  padding-inline-end: var(--space-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.ws-code .ws-code-text {
+  white-space: pre;
+  color: var(--text);
+}
+
+/* The two doors to the inspector come last: a quiet line, links underlined. */
+.ws-code .ws-code-doorline {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.ws-code .ws-code-doorline a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* ------------------------------------------------------------------ empty outline -- */
+
+/* The empty tab keeps the full tab's shape: files column, diff column, as faint bars. */
+.ws-code .ws-code-ghost {
+  display: grid;
+  grid-template-columns: minmax(15rem, 18rem) minmax(0, 1fr);
+  gap: var(--section-gap);
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.ws-code .ws-code-ghost > div {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--card-pad);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-lg);
+}
+
+.ws-code .ws-code-ghost span {
+  display: block;
+  height: 0.5rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+}
+
+.ws-code .ws-code-ghost-diff span {
+  height: 0.75rem;
+  background: var(--surface-sunken);
+}
+
+.ws-code .ws-code-ghost-diff span[data-tone="add"] {
+  background: var(--tone-success-bg, var(--surface-raised));
+  box-shadow: inset 2px 0 var(--tone-success-border, var(--border-strong));
+}
+
+.ws-code .ws-code-ghost-diff span[data-tone="del"] {
+  background: var(--tone-danger-bg);
+  box-shadow: inset 2px 0 var(--tone-danger-border);
+}
+
+@media (max-width: 62rem) {
+  .ws-code .ws-code-ghost {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

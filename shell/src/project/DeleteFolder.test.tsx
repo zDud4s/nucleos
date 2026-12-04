@@ -62,10 +62,7 @@ describe("deleting a project's folder", () => {
    * **The only irreversible thing this app does, and the whole of the interlock is typing the
    * name.**
    *
-   * `ConfirmButton`'s arm-then-confirm is the app's interlock for actions whose two labels are all
-   * there is to read. This has a path, a count of what exists nowhere else, and a field — stacking
-   * both would be theatre, and a third gesture teaches people the gestures are the ritual rather
-   * than the thought.
+   * Stacking `ConfirmButton`'s arm-then-confirm on top of the field would be theatre.
    */
   it("stays disabled until the project's own name is typed", async () => {
     const { state } = await openEstado();
@@ -104,10 +101,9 @@ describe("deleting a project's folder", () => {
   });
 
   /**
-   * **A folder git knows nothing about is the most dangerous case there is**, and it is the one a
-   * naive panel would reassure somebody about. `only_here: null` is not a missing reading — it says
-   * there are no commits, no remote and nowhere else, so the sentence the other branch offers does
-   * not apply. Printing `0 uncommitted` over it would be the reassurance that is exactly backwards.
+   * **A folder git knows nothing about is the most dangerous case there is.** `only_here: null` is
+   * not a missing reading — it says there are no commits, no remote and nowhere else, so printing
+   * `0 uncommitted` over it would be reassurance exactly backwards.
    */
   it("says a folder git does not know is only there, rather than reporting zero", async () => {
     await openEstado({
@@ -285,8 +281,7 @@ describe("deleting a project's folder", () => {
    * **Focus is handed over, and handed back.**
    *
    * Opening replaces the button that had focus and cancelling removes the panel that had it, so
-   * both used to drop focus to `<body>` in the middle of the one irreversible thing this app does.
-   * Opening lands on the warning, which is the first thing to read; closing lands back on the
+   * neither may drop focus to `<body>`. Opening lands on the warning, which is the first thing to read; closing lands back on the
    * button that opened it; and Escape closes, like every other disclosure here.
    */
   it("moves focus to the warning on opening and back to the trigger on cancel", async () => {

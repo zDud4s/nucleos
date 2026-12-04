@@ -83,6 +83,9 @@ class BatchTests(unittest.TestCase):
             os.environ.pop(k, None)
         os.environ["NUCLEOS_HEAVY_DIR"] = str(self.state)
         os.environ["NUCLEOS_HEAVY_POLL_S"] = "0.1"
+        # Planted arrivals are tiny synthetic epochs (10, 20, ...) that only encode order; with
+        # queue aging on they would read as decades of waiting and all age to prio 0.
+        os.environ["NUCLEOS_HEAVY_QUEUE_AGE_S"] = "0"
         self.queue = self.state / "queue"
         self.held = self.state / "held"
 

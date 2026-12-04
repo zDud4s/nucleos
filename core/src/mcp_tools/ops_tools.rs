@@ -544,6 +544,7 @@ impl NucleosTools {
             files,
             base,
             task_id,
+            force,
         }): Parameters<VerifyParams>,
     ) -> String {
         if let Some(refusal) = tree_leaf_verify_refusal(&self.served) {
@@ -562,6 +563,7 @@ impl NucleosTools {
                     files.as_deref(),
                     base.as_deref(),
                     task_id.as_deref(),
+                    force.unwrap_or(false),
                 )
                 .await
                 .map(|answer| with_wait_hint(&self.served, answer)),
@@ -652,7 +654,10 @@ impl NucleosTools {
     #[tool(
         description = "Update a work node: its status, a decision to record, or the peak context \
                        size it has reached. Only the fields you pass change. widen_paths: globs \
-                       you need beyond your owned paths; accepted unless a sibling owns them."
+                       you need beyond your owned paths; accepted unless a sibling owns them. \
+                       log {kind, text}: one journal entry for a node of a tree job; kind is \
+                       tried, failed, decided or note, text at most 300 characters (longer is \
+                       refused, never cut), at most 50 entries per node."
     )]
     pub(super) async fn node_update(
         &self,
@@ -663,6 +668,7 @@ impl NucleosTools {
             context_peak,
             widen_paths,
             pointers,
+            log,
         }): Parameters<NodeUpdateParams>,
     ) -> String {
         json_result(
@@ -675,6 +681,7 @@ impl NucleosTools {
                         "context_peak": context_peak,
                         "widen_paths": widen_paths,
                         "pointers": pointers,
+                        "log": log.map(|l| serde_json::json!({"kind": l.kind, "text": l.text})),
                     }),
                 )
                 .await,
@@ -683,7 +690,11 @@ impl NucleosTools {
 
     #[tool(
         description = "Close a work node with a final status and a summary of at most 1500 \
-                       characters (longer is refused). handoff_path must be a file that exists."
+                       characters (longer is refused). handoff_path must be a file that exists. \
+                       Every status (done, failed, blocked, handoff) also needs purpose, \
+                       what_it_did and what_changes_for_you, one sentence each of at most 300 \
+                       characters; a missing or longer one is refused by name and you repeat the \
+                       call."
     )]
     pub(super) async fn node_close(
         &self,
@@ -692,6 +703,9 @@ impl NucleosTools {
             status,
             summary,
             handoff_path,
+            purpose,
+            what_it_did,
+            what_changes_for_you,
         }): Parameters<NodeCloseParams>,
     ) -> String {
         json_result(
@@ -702,6 +716,9 @@ impl NucleosTools {
                         "status": status,
                         "summary": summary,
                         "handoff_path": handoff_path,
+                        "purpose": purpose,
+                        "what_it_did": what_it_did,
+                        "what_changes_for_you": what_changes_for_you,
                     }),
                 )
                 .await,
@@ -776,7 +793,9 @@ impl NucleosTools {
         description = "Read a verification ticket once: per-unit status, durations and output \
                        tails. It returns within seconds, finished or not. It is for reading a \
                        ticket, not for waiting: do not call it in a loop. A ticket that is not \
-                       done carries a wait_with field saying how to wait for it without polling."
+                       done carries a wait_with field saying how to wait for it without polling. \
+                       A queue field gives the daemon-wide verify queue depth: queued by \
+                       priority, oldest queued age in seconds, and running count."
     )]
     pub(super) async fn verify_status(
         &self,

@@ -1,4 +1,4 @@
-//! The worker half of the tree and land causes (spec 2026-11-16-memoria-agentes-captura, F1): what
+//! The worker half of the tree and land causes: what
 //! happens to a claimed `tree_landed`, `tree_failed`, `tree_parked`, `branch_recovered` or
 //! `branch_landed` row once `process_one_with` hands it over.
 
@@ -6,8 +6,8 @@ use chrono::{DateTime, Duration, Utc};
 use sqlx::SqlitePool;
 
 use super::tree::{
-    DISTILL_BACKFILL_DAYS, DISTILL_TREE_PER_PROJECT_DAY, next_day_start, tree_facts,
-    tree_has_lesson, tree_reads_today,
+    DISTILL_BACKFILL_DAYS, DISTILL_TREE_PER_PROJECT_DAY, close_coalesced, next_day_start,
+    tree_facts, tree_has_lesson, tree_reads_today,
 };
 use super::{
     Cause, DOSSIER_CEILING, Item, QueueRow, STATUS_FAILED, STATUS_PENDING, STATUS_RUNNING, Subject,
@@ -214,6 +214,10 @@ pub(super) async fn process(
         fail(pool, row, "vocabulary", "unknown cause", now).await;
         return;
     };
+    // One item per tree: its other pending rows are superseded by this one.
+    if let Err(error) = close_coalesced(pool, row, now).await {
+        tracing::warn!(%error, "distillation: could not coalesce rows of tree row {}", row.id);
+    }
     if is_stale(pool, row, now).await {
         close(pool, row, now, "nothing: stale").await;
         return;
@@ -259,7 +263,7 @@ pub(super) async fn process(
     {
         Ok(answer) => answer,
         Err(error) => {
-            fail(pool, row, "model", &format!("{:?}", error.kind()), now).await;
+            fail(pool, row, "model", &super::model_error_message(&error), now).await;
             return;
         }
     };
@@ -611,6 +615,51 @@ mod tests {
         );
         let (status, _, _, error) = queue_state(&pool, row).await;
         assert_eq!(status, "done", "error: {error:?}");
+    }
+
+    // ----- one queue item per tree -----
+
+    #[tokio::test]
+    async fn claiming_a_tree_row_coalesces_its_siblings_without_counting_them() {
+        let pool = crate::testdb::fresh_pool().await;
+        let now = noon();
+        let extra = [("finish", json!({ "status": "abandoned" }))];
+        seed_tree(&pool, "job-1", &extra, now).await;
+        seed_work_node(&pool, "node-api", "job-1", "failed").await;
+        let first = seed_tree_row(&pool, "tree_failed", "job-1", None, &now.to_rfc3339()).await;
+        let second = seed_tree_row(&pool, "tree_parked", "job-1", None, &now.to_rfc3339()).await;
+        let third =
+            seed_tree_row(&pool, "branch_recovered", "job-1", None, &now.to_rfc3339()).await;
+        // Another tree's row is not a sibling.
+        seed_tree(&pool, "job-2", &extra, now).await;
+        let other = seed_tree_row(&pool, "tree_failed", "job-2", None, &now.to_rfc3339()).await;
+        let runner = answering("[]");
+
+        claim_and_process(&pool, &runner, now).await;
+
+        let (status, _, _, error) = queue_state(&pool, first).await;
+        assert_eq!(status, "done", "error: {error:?}");
+        for sibling in [second, third] {
+            let (status, attempts, _, error) = queue_state(&pool, sibling).await;
+            assert_eq!(status, "done");
+            assert_eq!(attempts, 0, "a coalesced row is never processed");
+            let note = error.expect("a coalesced note");
+            assert!(note.starts_with("coalesced:"), "note: {note}");
+        }
+        assert_eq!(queue_state(&pool, other).await.0, "pending");
+        // Only the processed row counts toward either cap.
+        assert_eq!(
+            crate::distill::tree::tree_reads_today(&pool, "alpha", now)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            crate::distill::tree::model_calls_today(&pool, now)
+                .await
+                .unwrap(),
+            1
+        );
     }
 
     // ----- 47: stale rows -----

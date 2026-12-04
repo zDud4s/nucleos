@@ -37,7 +37,7 @@ pub const DEFAULT_COUNCIL_ROUNDS: u32 = 1;
 /// The most rounds this file accepts.
 ///
 /// Three, and the ceiling is a decision rather than an arbitrary stop. The owner chose 1-3 rounds
-/// with an early stop (spec 2026-10-02): each round after the first revises against the ranking
+/// with an early stop: each round after the first revises against the ranking
 /// and critiques of the one before, and a round whose Borda order did not move and that disputes
 /// no new answer ends the deliberation rather than paying for another (`council::tally::
 /// should_stop_early`). Three is where that stops being bounded by money the operator can see

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// One abstract capability an agent may hold (spec 2026-10-20 §4/§5). The catalogue stores these
-/// and nothing else about tools: the runner's `ToolPolicy` is derived from them, never stored.
+/// One abstract capability an agent may hold. The catalogue stores these and nothing else about
+/// tools: the runner's `ToolPolicy` is derived from them, never stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capability {
     FsRead,
@@ -57,14 +57,12 @@ pub fn policy_str_for(caps: &[Capability]) -> &'static str {
 
 /// One named agent in the house catalogue.
 ///
-/// Deliberately not owned by a team: a council seat is not a member of any department, and the
-/// alternative — a catalogue per team — is the second place the same truth gets declared.
+/// Deliberately not owned by a team: a council seat is not a member of any department.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Agent {
     pub id: String,
     pub name: String,
-    /// One line. This is what a director reads to decide who gets the work, so it is load-bearing
-    /// and not decoration.
+    /// One line. This is what a director reads to decide who gets the work.
     pub speciality: String,
     pub prompt: String,
     /// `None` = the router decides (every package row; a user row that pins nothing).
@@ -178,16 +176,14 @@ impl std::fmt::Display for AgentError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             // Says "or id" because both collisions arrive as the same unique violation: two names
-            // the UNIQUE lets coexist can still slug down to one id, and "that name already exists"
-            // would then be false in a way the owner cannot act on.
+            // the UNIQUE lets coexist can still slug down to one id.
             Self::DuplicateName => {
                 formatter.write_str("an agent with that name or id already exists")
             }
             Self::Invalid(message) => formatter.write_str(message),
             Self::NotFound => formatter.write_str("agent not found"),
             // Names the work as well as the rosters, because they are undone in different places
-            // and the owner has to be told which one to go to. Told only about teams, somebody who
-            // has already left every team reads this as the daemon being wrong.
+            // and the owner has to be told which one to go to.
             Self::InUse => formatter.write_str(
                 "that agent directs or belongs to a team, or is holding work that names it",
             ),
@@ -214,22 +210,20 @@ impl std::error::Error for AgentError {
 /// The engines an agent may declare.
 ///
 /// A constant rather than a `matches!` arm, because `council.rs` has to translate every one of them
-/// into a `SeatKind`: an engine added here with no translation there is a seat that cannot run, and
-/// the test that catches it needs both lists to be readable from one place.
+/// into a `SeatKind`: an engine added here with no translation there is a seat that cannot run.
 pub const ENGINES: &[&str] = &["claude", "codex", "local", "agy", "gemini-api"];
 
 /// PURE: what a `user` agent is allowed to declare about itself.
 ///
-/// A capability set deriving `unrestricted` is refused rather than accepted-and-ignored. That policy exists for code runs
-/// governed by the `PreToolUse` classifier (`runs::classifier_governs_tools`), and an agent of this
-/// catalogue has no worktree and no hook wired — accepting it would name a barrier that is not
-/// there. A `local` engine without a model is refused for the sibling reason: silently falling back
-/// to cloud would swap the model the owner chose for one that spends.
+/// A capability set deriving `unrestricted` is refused rather than accepted-and-ignored: that policy
+/// exists for code runs governed by the `PreToolUse` classifier (`runs::classifier_governs_tools`),
+/// and an agent of this catalogue has no worktree and no hook wired. A `local` engine without a
+/// model is refused because silently falling back to cloud would swap the model the owner chose
+/// for one that spends.
 ///
-/// Public because a recruitment is validated TWICE and by two callers: once when a director
-/// proposes, so the refusal reaches a model that can still fix it, and once over whatever the owner
-/// edited at approval — which is the one that decides. Two copies of these rules would be two
-/// answers to "what may an agent declare about itself".
+/// Public because a recruitment is validated TWICE: when a director proposes (so the refusal
+/// reaches a model that can still fix it) and over whatever the owner edited at approval, which
+/// decides. Keep one copy of these rules.
 pub fn validate_request(request: &AgentRequest) -> Result<(), &'static str> {
     validate(request).map_err(|error| match error {
         AgentError::Invalid(message) => message,
@@ -277,10 +271,9 @@ fn validate(request: &AgentRequest) -> Result<(), AgentError> {
 /// PURE: the id a name earns, ONCE.
 ///
 /// Derived here rather than accepted from the caller, so creating an agent cannot smuggle in an id
-/// that collides with one a team already references. It is computed at creation and then frozen:
-/// `update` never recomputes it, so after a rename the id and the name DO disagree, by design. The
-/// id is what `team_members`, `teams.director_agent_id` and `team_items.agent_id` point at, and a
-/// reference that changes when somebody edits a label is a reference that breaks in silence.
+/// that collides with one a team already references. Computed at creation and then frozen: after a
+/// rename the id and the name DO disagree, by design. The id is what `team_members`,
+/// `teams.director_agent_id` and `team_items.agent_id` point at.
 fn slug(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut last_was_dash = false;
@@ -444,17 +437,14 @@ pub async fn delete(pool: &sqlx::SqlitePool, id: &str) -> Result<(), AgentError>
     if get(pool, id).await?.is_some_and(|agent| agent.is_package()) {
         return Err(AgentError::PackageReadOnly);
     }
-    // Asked before the DELETE even though the foreign keys already refuse it — measured, not
-    // assumed: without this the same call comes back as
-    // `Db(SqliteError { code: 787, "FOREIGN KEY constraint failed" })`, which reaches the owner as
-    // a 500 naming nothing. This turns the identical refusal into a 409 that says which side is
-    // standing on the agent. It does not replace the constraint; it explains it.
+    // Asked before the DELETE even though the foreign keys already refuse it: otherwise the call
+    // comes back as `Db(SqliteError { code: 787, "FOREIGN KEY constraint failed" })`, a 500 naming
+    // nothing. This turns it into a 409 that says which side is standing on the agent; it does not
+    // replace the constraint.
     //
-    // The two WORK tables are named as well as the two roster ones, and the difference between them
-    // is the reason. Being on a roster and having been given work are separate facts: an agent taken
-    // off a team still owns every item already assigned to it, and the roster checks stop seeing it
-    // the moment the membership row goes. Without these two, the sequence "remove from the team,
-    // then delete the agent" reaches the owner as exactly the 500 this function exists to prevent.
+    // The two WORK tables are named as well as the two roster ones: an agent taken off a team still
+    // owns every item already assigned to it, and the roster checks stop seeing it once the
+    // membership row goes.
     let in_use: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM teams WHERE director_agent_id = ?)
              OR EXISTS (SELECT 1 FROM team_members WHERE agent_id = ?)
@@ -486,7 +476,7 @@ pub async fn delete(pool: &sqlx::SqlitePool, id: &str) -> Result<(), AgentError>
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    // Spec §4.4: the agent's context refs leave in the same transaction as the agent. Raw SQL
+    // The agent's context refs leave in the same transaction as the agent. Raw SQL
     // because `context_refs` lives in the core crate, which this crate cannot depend on. A
     // NotFound returns before the commit, and dropping the transaction rolls it back.
     sqlx::query("DELETE FROM context_refs WHERE owner_kind = 'agent' AND owner_id = ?")
@@ -506,7 +496,7 @@ pub async fn delete(pool: &sqlx::SqlitePool, id: &str) -> Result<(), AgentError>
 }
 
 /// Archives the live memory (`active` and `proposed` rows) of an owner that is being deleted, and
-/// writes one `knowledge_events` row per transition. Spec §4.4: plain SQL in the caller's own
+/// writes one `knowledge_events` row per transition. Plain SQL in the caller's own
 /// transaction, so the archive commits or rolls back together with the delete. Rows in any other
 /// status (rejected, already archived) are left alone.
 pub async fn archive_owner_memory(
@@ -572,10 +562,8 @@ mod tests {
         ));
     }
 
-    /// Named for the engine and not for "a local agent", because `cargo test agent::` matches by
-    /// substring and the run is filtered with `--skip local_agent` to keep `local_agent::`'s
-    /// fourteen tests out. A test whose own name contains `local_agent` would be skipped by that
-    /// same filter, silently, forever.
+    /// Named for the engine and not for "a local agent": `cargo test agent::` matches by substring
+    /// and the run uses `--skip local_agent`, which would silently skip a test with that in its name.
     #[tokio::test]
     async fn a_local_engine_without_a_model_is_refused() {
         let pool = pool().await;
@@ -615,7 +603,7 @@ mod tests {
         assert_eq!(validate_request(&asked), Ok(()));
     }
 
-    /// RED (plan Node 3, test 8). The Gemini API row exists in the core's table, so this crate's
+    /// The Gemini API row exists in the core's table, so this crate's
     /// hand-written list and its refusal sentence must name it too; the `engines_missing_from` guard
     /// in the core fails loudly otherwise.
     #[test]
@@ -681,9 +669,8 @@ mod tests {
         assert_eq!(created.id, "head-of-content");
     }
 
-    /// Two names the `UNIQUE` on `name` lets coexist, that the slug collapses into one id. Worth a
-    /// test because it is the only surprising thing in this slice: the row is refused for a reason
-    /// the owner did not type.
+    /// Two names the `UNIQUE` on `name` lets coexist, that the slug collapses into one id: the row is
+    /// refused for a reason the owner did not type.
     #[tokio::test]
     async fn two_names_that_slug_the_same_are_a_conflict() {
         let pool = pool().await;
@@ -736,11 +723,9 @@ mod tests {
 
     /// Off the team and still holding work, which is the case the two roster checks cannot see.
     ///
-    /// Being on a roster and having been given work are separate facts, and the second one outlives
-    /// the first: the membership row goes and the job item still names this agent. Without the work
-    /// tables in the check, "remove from the team, then delete" reaches the owner as the raw
-    /// `FOREIGN KEY constraint failed` — a 500 naming nothing, which is the exact outcome this
-    /// function exists to turn into a 409.
+    /// Being on a roster and having been given work are separate facts: the membership row goes and
+    /// the job item still names this agent. Without the work tables in the check, "remove from the
+    /// team, then delete" reaches the owner as the raw `FOREIGN KEY constraint failed`, a 500.
     #[tokio::test]
     async fn an_agent_taken_off_a_team_still_cannot_be_deleted_while_it_holds_work() {
         let pool = pool().await;
@@ -825,7 +810,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Spec §4.4: deleting an agent archives the memory that was scoped to it, in the same
+    /// Deleting an agent archives the memory that was scoped to it, in the same
     /// transaction, and touches nothing else. The `team` row carrying the agent's id proves the
     /// scope kind is honoured and not only the id; the `rejected` row proves a row that is already
     /// out of candidacy keeps the status it earned.
@@ -867,7 +852,7 @@ mod tests {
         }
     }
 
-    /// Spec §4.4: the archive rides the same transaction as the delete, so a refused delete leaves
+    /// The archive rides the same transaction as the delete, so a refused delete leaves
     /// the memory exactly as it was, with no event written.
     #[tokio::test]
     async fn an_agent_that_cannot_be_deleted_keeps_its_memory() {
@@ -930,7 +915,7 @@ mod tests {
         }
     }
 
-    /// Spec §4.4: `context_refs` is polymorphic (`owner_kind`, `owner_id`), so no foreign key can
+    /// `context_refs` is polymorphic (`owner_kind`, `owner_id`), so no foreign key can
     /// cascade it, and the owner's delete is what has to clear its rows. Deleting one agent
     /// removes that agent's references and leaves another owner's untouched.
     #[tokio::test]
@@ -1055,7 +1040,7 @@ mod tests {
         ));
     }
 
-    /// Spec 2026-10-20 §11: the rebuild keeps ids and the foreign keys that point at them, fills
+    /// The rebuild keeps ids and the foreign keys that point at them, fills
     /// `capabilities` from the old `tool_policy`, and leaves every old row a `user` row whose
     /// derived policy equals the one it had.
     #[tokio::test]

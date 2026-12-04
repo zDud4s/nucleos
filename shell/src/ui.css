@@ -613,7 +613,7 @@ a.ui-button:not(.ui-button-link):is(:hover, :focus-visible) {
 /* A clause that reports something wrong, and the door standing inside it.
 
    A class and not `text-tone-danger-fg`, because a Tailwind utility cannot win
-   here: `base.css` styles `a` unlayered (`color: var(--accent)`), and unlayered
+   here: `base.css` styles `a` unlayered (colour: the accent token), and unlayered
    CSS beats every utility whatever the specificity. A `<Link>` carrying
    `text-tone-danger-fg` would render Signal Cyan and look like a bug in the
    token. `.ui-wrong-door` takes the colour of the clause around it and keeps
@@ -4027,6 +4027,10 @@ ol.ui-well {
 }
 .ui-disclosure-region {
   padding-top: var(--space-2);
+}
+.ui-disclosure-region > .ui-learn-more {
+  display: inline-block;
+  margin-block-start: var(--space-2);
 }
 .ui-disclosure-region[hidden] {
   display: none;

@@ -201,19 +201,25 @@ async fn branch_exists(project_root: &Path, branch: &str) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// Picks what the audit reads. A spec tree lands into the integration branch with a `--no-ff`
-/// merge, and the queue deletes `spec/<stem>` afterwards: landed work is read on the integration
-/// branch, its change list taken from the merge's first parent. Work not landed is read on its
-/// spec branch against the integration branch; with neither, the integration branch is what is
-/// already done. Only a checkout that cannot be made falls back to the project root.
+/// Picks what the audit reads. Before a tree (`before_tree`, also the re-audit of a stuck one) it
+/// is always the integration branch, with itself as the diff base: Done means the work is there,
+/// and a `spec/<stem>` left over from an earlier run may be far behind it. After a tree: a spec
+/// tree lands into the integration branch with a `--no-ff` merge, and the queue deletes
+/// `spec/<stem>` afterwards: landed work is read on the integration branch, its change list taken
+/// from the merge's first parent. Work not landed is read on its spec branch against the
+/// integration branch; with neither, the integration branch is what is already done. Only a
+/// checkout that cannot be made falls back to the project root.
 async fn audit_checkout(
     project_root: &Path,
     spec: &Spec,
     integration_branch: &str,
     landed: Option<&str>,
+    before_tree: bool,
 ) -> AuditCheckout {
     let branch = derived_branch(&spec.path);
-    let (target, diff_base) = if let Some(merge) = landed {
+    let (target, diff_base) = if before_tree {
+        (integration_branch.to_owned(), integration_branch.to_owned())
+    } else if let Some(merge) = landed {
         (integration_branch.to_owned(), format!("{merge}^1"))
     } else if branch_exists(project_root, &branch).await {
         (branch, integration_branch.to_owned())
@@ -310,7 +316,8 @@ impl SpecPreparer for DaemonPreparer<'_> {
 }
 
 impl DaemonPreparer<'_> {
-    /// The audit both entry points share; `before_tree` raises no owner question.
+    /// The audit both entry points share; `before_tree` raises no owner question and reads the
+    /// integration branch.
     async fn audit_with(
         &self,
         spec_id: &str,
@@ -328,6 +335,7 @@ impl DaemonPreparer<'_> {
             &spec,
             &self.integration_branch,
             landed.as_deref(),
+            before_tree,
         )
         .await;
         let worktree = checkout.path;
@@ -368,6 +376,17 @@ struct DaemonLauncher<'a> {
     state: &'a AppState,
     /// The checkout the trees are built beside; its volume is the one the disk floor is read on.
     project_root: PathBuf,
+    /// The project already runs its global cap of live leaves (read once at the pass start): a new
+    /// tree is deferred, not failed (`TreeLauncher::at_global_cap`).
+    at_global_cap: bool,
+}
+
+/// What a pass may launch given the project's live leaves: the per-tree cap, shrunk to the room
+/// the project-wide cap leaves (never below 1; `finish_with` floors it there anyway), and whether
+/// the project is already at the global cap.
+fn pass_budget(tree_cap: usize, global_cap: usize, project_live: usize) -> (usize, bool) {
+    let room = global_cap.saturating_sub(project_live);
+    (tree_cap.min(room.max(1)), room == 0)
 }
 
 impl DaemonLauncher<'_> {
@@ -410,7 +429,7 @@ impl DaemonLauncher<'_> {
     }
 }
 
-/// The landing mode of every spec tree. Owner, 2026-11-04: "once a spec enters, the tree must
+/// The landing mode of every spec tree. Owner: "once a spec enters, the tree must
 /// guarantee everything is done until the end" — so the tree lands its work into the project's
 /// integration branch instead of leaving it held on `spec/<stem>`, and a Done audit means the work
 /// is on the integration branch.
@@ -422,9 +441,25 @@ fn spec_tree_body(request: &TreeRequest) -> Result<serde_json::Value, String> {
         .project_id
         .as_deref()
         .ok_or_else(|| "the spec has no project, and a tree needs one".to_owned())?;
+    let stem = request
+        .feature_branch
+        .strip_prefix("spec/")
+        .unwrap_or(&request.feature_branch);
+    let title: String = format!("Finish spec {stem}")
+        .chars()
+        .take(crate::tree_job::http::LAUNCH_TITLE_MAX)
+        .collect();
+    let purpose: String = format!(
+        "Carries the spec {stem} through to its end and lands it on the integration branch."
+    )
+    .chars()
+    .take(crate::tree_job::http::LAUNCH_PURPOSE_MAX)
+    .collect();
     Ok(serde_json::json!({
         "id": request.id,
         "goal": request.goal,
+        "title": title,
+        "purpose": purpose,
         "feature_branch": request.feature_branch,
         "project_root": request.project_root,
         "project_id": project_id,
@@ -485,6 +520,20 @@ impl TreeLauncher for DaemonLauncher<'_> {
     fn free_disk_bytes(&self) -> u64 {
         // A volume that cannot be read counts as full: the spec waits, it is not failed.
         crate::health::available_space(&self.project_root).unwrap_or(0)
+    }
+
+    fn at_global_cap(&self) -> bool {
+        self.at_global_cap
+    }
+
+    async fn tree_stuck(&self, tree_id: &str) -> bool {
+        crate::tree_job::superseded::is_stuck(&self.state.pool, tree_id)
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn supersede_tree(&self, tree_id: &str, reason: &str) -> Result<(), String> {
+        crate::tree_job::superseded::supersede(&self.state.pool, tree_id, reason).await
     }
 }
 
@@ -605,8 +654,24 @@ pub async fn finish(state: &AppState, scope: FinishScope) -> Result<FinishReport
         project_id.ok_or_else(|| FinishError::Config("a project is required".to_owned()))?;
     let paths = resolve_project(state, &project_id).await?;
     let (tree_cap, min_free_disk_bytes) = tree_speed(&paths.project_root);
+    // The owner's single-spec finish is explicit: it counts toward the global cap, never waits on it.
+    let (max_parallel, at_global_cap) = if matches!(scope, FinishScope::All { .. }) {
+        let live =
+            crate::tree_job::http::project_live_branches(&state.pool, &paths.project_root).await;
+        pass_budget(
+            tree_cap,
+            crate::tree_job::http::global_cap(&paths.project_root),
+            live,
+        )
+    } else {
+        (tree_cap, false)
+    };
+    let min_free_disk_bytes = defer_when_leaves_full(
+        min_free_disk_bytes,
+        crate::tree_job::budget::global_leaves_full(&state.pool, &paths.project_root).await,
+    );
     let config = FinishConfig {
-        max_parallel: tree_cap,
+        max_parallel,
         max_rounds: 2,
         integration_branch: paths.integration_branch.clone(),
         owned_paths: owned_paths_by_spec(&state.pool, &project_id).await,
@@ -618,6 +683,7 @@ pub async fn finish(state: &AppState, scope: FinishScope) -> Result<FinishReport
     let launcher = DaemonLauncher {
         state,
         project_root: PathBuf::from(&paths.project_root),
+        at_global_cap,
     };
     let preparer = daemon_preparer(state, &paths);
     finish_with(
@@ -630,6 +696,17 @@ pub async fn finish(state: &AppState, scope: FinishScope) -> Result<FinishReport
         scope,
     )
     .await
+}
+
+/// The free-disk floor a finish pass runs with. While the project holds its global limit of live
+/// leaves, an unreachable floor makes the pass defer every new tree (it reports them in `deferred`
+/// and the sweeper retries), the same way a full disk does. Trees already running are not touched.
+fn defer_when_leaves_full(min_free_disk_bytes: u64, leaves_full: bool) -> u64 {
+    if leaves_full {
+        u64::MAX
+    } else {
+        min_free_disk_bytes
+    }
 }
 
 /// `tree.max_live_branches` and `tree.floor_gb` (as bytes) of the project's `speed.yaml`: the
@@ -752,7 +829,11 @@ pub async fn settle_intent(
             false
         }
         Ok(report) => {
-            if intent_is_past_ceiling(created_at) {
+            if report.deferred_reason.is_some() {
+                // Held at the global branch cap: it clears by itself as branches land, so the
+                // intent keeps waiting and no disk line is written.
+                false
+            } else if intent_is_past_ceiling(created_at) {
                 // A line in the feed, never a decision: answering cannot make the disk bigger.
                 super::finish::announce_failure(
                     pool,
@@ -810,21 +891,25 @@ where
         if backing_off(&state.pool, &project_id).await {
             continue;
         }
+        // A pass that is only waiting holds no claim, and must not be started a second time.
+        let Some(in_flight) = super::gate::whole_pass(&state.pool, &project_id, &created_at) else {
+            continue;
+        };
         let Some(claim) = super::finish::claim_project(&project_id) else {
             continue;
         };
         let state = state.clone();
         let pass = pass.clone();
-        passes.spawn(async move {
-            // Held until the pass is settled, then free for an owner request to take.
-            let _claim = claim;
+        // The claim is given back while the pass waits on its trees, and for good once it settles.
+        passes.spawn(super::gate::holding(claim, async move {
+            let _in_flight = in_flight;
             let result = pass(state.clone(), project_id.clone()).await;
             // The sweep always runs a whole-project pass.
             let scope = FinishScope::All {
                 project_id: Some(project_id.clone()),
             };
             settle_intent(&state.pool, &project_id, &created_at, &scope, &result).await;
-        });
+        }));
     }
     while let Some(ended) = passes.join_next().await {
         if let Err(error) = ended {
@@ -833,9 +918,14 @@ where
     }
 }
 
-/// One sweep over the finish intents: a whole-project pass for each.
+/// One sweep over the finish intents: the queued single-spec requests first, then a whole-project
+/// pass for each project intent.
 pub async fn sweep_finishes(state: &AppState) {
-    sweep_with(state, |state, project_id| async move {
+    run_triage_rules(state).await;
+    let queued = super::gate::sweep_queued(state, |state, spec_id| async move {
+        finish(&state, FinishScope::One { spec_id }).await
+    });
+    let whole = sweep_with(state, |state, project_id| async move {
         finish(
             &state,
             FinishScope::All {
@@ -843,24 +933,54 @@ pub async fn sweep_finishes(state: &AppState) {
             },
         )
         .await
-    })
-    .await;
+    });
+    // Biased: a queued request claims its project before a whole-project pass does.
+    tokio::join!(biased; queued, whole);
+}
+
+/// Runs the triage rules (idempotent) on every sweep: the first run of the process, right after the
+/// migrations, also does the one-time backlog cleanup that reads free text. Errors are logged only.
+async fn run_triage_rules(state: &AppState) {
+    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    let cleanup = FIRST.swap(false, std::sync::atomic::Ordering::SeqCst);
+    match super::triage_rules::run_rules(&state.pool, cleanup).await {
+        Ok(report) if report.total_closed() > 0 => {
+            tracing::info!(closed = ?report.closed, skipped = ?report.skipped, "triage rules ran");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "triage rules failed"),
+    }
 }
 
 /// Sweeps the finish intents every `SWEEP_EVERY`, the first time one period after it starts.
 pub async fn run_sweep_loop(state: AppState) {
+    // The triage worker rides with the sweeper: started once, where the daemon already starts this loop.
+    tokio::spawn(super::triage_job::run_triage_loop(state.clone()));
     let mut ticker =
         tokio::time::interval_at(tokio::time::Instant::now() + SWEEP_EVERY, SWEEP_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        sweep_finishes(&state).await;
+        // Spawned: a pass can wait on trees for hours, and later sweeps must still run.
+        let state = state.clone();
+        tokio::spawn(async move { sweep_finishes(&state).await });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pass_launches_nothing_new_at_the_global_cap_and_only_the_room_below_it() {
+        // At or over the cap: deferred (the flag), budget floored at 1 for `finish_with`.
+        assert_eq!(pass_budget(4, 4, 4), (1, true));
+        assert_eq!(pass_budget(4, 4, 9), (1, true));
+        // Below it: the room left, never more than the per-tree cap.
+        assert_eq!(pass_budget(4, 4, 3), (1, false));
+        assert_eq!(pass_budget(4, 4, 1), (3, false));
+        assert_eq!(pass_budget(2, 8, 0), (2, false));
+    }
 
     #[test]
     fn boot_resumes_each_project_with_in_progress_specs_once() {
@@ -984,7 +1104,7 @@ mod tests {
         }
     }
 
-    /// Owner, 2026-11-04: once a spec enters, its tree carries the work to the end — the body asks
+    /// Owner: once a spec enters, its tree carries the work to the end — the body asks
     /// the daemon to land into the integration branch, never the route's `hold` default.
     #[test]
     fn a_spec_tree_is_launched_to_land_into_the_integration_branch() {
@@ -1145,7 +1265,8 @@ mod tests {
         repo.git(&["branch", "-q", "-D", &branch]);
         repo.park_elsewhere();
 
-        let checkout = audit_checkout(&repo.path, &spec, "master", Some(merge.as_str())).await;
+        let checkout =
+            audit_checkout(&repo.path, &spec, "master", Some(merge.as_str()), false).await;
 
         assert_ne!(checkout.path, repo.path, "the owner's checkout was audited");
         assert_eq!(head_of(&checkout.path), repo.git(&["rev-parse", "master"]));
@@ -1166,7 +1287,7 @@ mod tests {
         repo.commit("held.txt", "the spec's work\n");
         repo.git(&["checkout", "-q", "master"]);
 
-        let checkout = audit_checkout(&repo.path, &spec, "master", None).await;
+        let checkout = audit_checkout(&repo.path, &spec, "master", None, false).await;
 
         assert_eq!(head_of(&checkout.path), repo.git(&["rev-parse", &branch]));
         assert_eq!(checkout.diff_base, "master");
@@ -1182,9 +1303,35 @@ mod tests {
         let repo = AuditRepo::new();
         repo.park_elsewhere();
 
-        let checkout = audit_checkout(&repo.path, &spec, "master", None).await;
+        let checkout = audit_checkout(&repo.path, &spec, "master", None, false).await;
 
         assert_eq!(head_of(&checkout.path), repo.git(&["rev-parse", "master"]));
+    }
+
+    /// A `spec/<stem>` left behind by an earlier run, with master already past it: the audit
+    /// before a tree judges the integration branch, the audit after one still reads the branch.
+    #[tokio::test]
+    async fn a_stale_spec_branch_is_not_what_the_audit_before_a_tree_reads() {
+        let pool = crate::testdb::fresh_pool().await;
+        let spec = audit_spec(&pool, "stale").await;
+        let repo = AuditRepo::new();
+        let branch = derived_branch(&spec.path);
+        repo.git(&["checkout", "-q", "-b", &branch]);
+        repo.commit("stale.txt", "an abandoned attempt\n");
+        repo.git(&["checkout", "-q", "master"]);
+        repo.commit("shipped.txt", "the spec, shipped from another branch\n");
+
+        let before = audit_checkout(&repo.path, &spec, "master", None, true).await;
+
+        assert_eq!(head_of(&before.path), repo.git(&["rev-parse", "master"]));
+        assert_eq!(before.diff_base, "master");
+        assert!(changed_paths(&before).await.is_empty());
+
+        // The same audit worktree is then moved to the spec branch for the audit after a tree.
+        let after = audit_checkout(&repo.path, &spec, "master", None, false).await;
+
+        assert_eq!(head_of(&after.path), repo.git(&["rev-parse", &branch]));
+        assert_eq!(after.diff_base, "master");
     }
 
     // ---- Fix C: durable finish intents and the sweeper ---------------------------------------------
@@ -1727,6 +1874,18 @@ mod tests {
         assert_eq!(
             intent_projects(&state).await,
             vec!["proj-boot-intent".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_full_global_leaf_limit_makes_the_finish_pass_defer_new_trees() {
+        assert_eq!(defer_when_leaves_full(1_000, true), u64::MAX);
+        assert_eq!(defer_when_leaves_full(1_000, false), 1_000);
+        let source = include_str!("daemon.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            production.contains("global_leaves_full(&state.pool, &paths.project_root)"),
+            "the finish adapter asks the global leaf limit before it launches"
         );
     }
 

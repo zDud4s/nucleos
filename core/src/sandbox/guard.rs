@@ -1,4 +1,4 @@
-//! Source guard for the single spawn door (spec D3): an agent or gate process is started by
+//! Source guard for the single spawn door: an agent or gate process is started by
 //! `sandbox.rs` and by nothing else.
 //!
 //! A text scan, because there is no type that stops a module from calling `Command::new`. It looks
@@ -103,7 +103,34 @@ fn names_standalone(source: &str, needle: &str) -> bool {
     })
 }
 
-/// D7: the switch is read from the daemon's config directory and no route can change it, so no
+/// Spec A6: no child CLI survives an ungraceful daemon death, so every module that starts one also
+/// puts its pid in the kill-on-close litter (`KEPT_ALIVE`).
+#[test]
+fn every_module_that_starts_a_cli_holds_it_in_the_litter() {
+    let mut callers = Vec::new();
+    for path in source_scan::rust_files() {
+        let module = source_scan::module_path(&path);
+        if is_door_or_primitive(&module) || source_scan::is_test_only_module(&path) {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("a source file should be readable");
+        let source: String = source_scan::production_code(&source)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if names_standalone(&source, "start_cli(") && !source.contains("fn start_cli(") {
+            callers.push((module, source.contains("KEPT_ALIVE.adopt(")));
+        }
+    }
+    assert!(callers.len() >= 3, "claude, agy and codex: {callers:?}");
+    assert!(
+        callers.iter().all(|(_, held)| *held),
+        "a CLI started without KEPT_ALIVE.adopt outlives the daemon: {callers:?}"
+    );
+}
+
+/// The switch is read from the daemon's config directory and no route can change it, so no
 /// module outside the sandbox may name the file or the functions that read it.
 #[test]
 fn nothing_outside_the_sandbox_names_the_switch() {
@@ -129,7 +156,7 @@ fn nothing_outside_the_sandbox_names_the_switch() {
 
 /// Names that only a sandbox repository's folder goes by. The owner's git must never be given one
 /// as its working directory: a repository the sandbox account wrote may carry config, hooks and
-/// attributes that name programs, and the owner's git would run them as the owner (D11).
+/// attributes that name programs, and the owner's git would run them as the owner.
 const SANDBOX_REPO_MARKERS: &[&str] = &[
     "unit_dir",
     "queue_repo",
@@ -163,7 +190,7 @@ fn the_detector_sees_a_git_pointed_at_a_sandbox_repo() {
     assert!(!marked(good));
 }
 
-/// D11: the owner never runs git in a sandbox repository. Outside `sandbox/` (where git goes
+/// The owner never runs git in a sandbox repository. Outside `sandbox/` (where git goes
 /// through the door) no production `Command::new("git")` names a sandbox repo's folder, and the
 /// transport git stays on the list of spawners that are neither agent nor gate.
 #[test]

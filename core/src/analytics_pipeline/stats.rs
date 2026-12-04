@@ -1,4 +1,4 @@
-//! Pure arithmetic shared by every block (spec analytics-pipeline D3, §6.1): nearest-rank
+//! Pure arithmetic shared by every block: nearest-rank
 //! percentiles in Rust (SQLite has none), ratios that are `None` rather than 0 or NaN on an empty
 //! denominator, and the timestamp reading every table here needs.
 
@@ -28,7 +28,7 @@ pub fn percentile(sorted: &[i64], p: f64) -> Option<i64> {
 }
 
 /// p50 over any non-empty set, p95 from five values up. Global figures are computed over all
-/// the rows, never as an average of per-project percentiles (spec §6.1).
+/// the rows, never as an average of per-project percentiles.
 pub fn dist(mut values: Vec<i64>) -> Dist {
     values.sort_unstable();
     let n = values.len();
@@ -75,7 +75,7 @@ pub fn day_of(at: &str) -> Option<NaiveDate> {
 mod tests {
     use super::*;
 
-    /// Spec §11 and D3: `idx = ceil(p*n) - 1` over the sorted values; no p95 under five samples.
+    /// `idx = ceil(p*n) - 1` over the sorted values; no p95 under five samples.
     #[test]
     fn percentile_uses_nearest_rank_and_omits_p95_below_five_samples() {
         let ten: Vec<i64> = (1..=10).collect();
@@ -103,7 +103,7 @@ mod tests {
         assert_eq!(dist(vec![]), none);
     }
 
-    /// Spec §11 and §6.1: a ratio over nothing is absent, never 0 and never NaN.
+    /// A ratio over nothing is absent, never 0 and never NaN.
     #[test]
     fn a_ratio_with_a_zero_denominator_is_none_not_zero() {
         assert_eq!(ratio(0, 0), None);

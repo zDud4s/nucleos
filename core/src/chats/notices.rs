@@ -1,6 +1,6 @@
 //! What a department said in a conversation, without the conversation answering.
 //!
-//! A department's only voice used to be its delivery: a folder the owner opens when the work is
+//! A department's only other voice is its delivery: a folder the owner opens when the work is
 //! over. Anything it wanted to say before then — "the source you gave me is dead", "half of this is
 //! already done elsewhere" — waited for a document nobody had reason to open yet.
 //!
@@ -12,7 +12,7 @@
 //! - `relay::admit` refuses when the owner is away. Correct for delegation — a message handed over
 //!   should land where somebody is watching — and wrong for a report, which is precisely the thing
 //!   that should survive the night.
-//! - §13 gives a relayed turn `ToolPolicy::McpOnly`. The delegation that would justify the spend —
+//! - A relayed turn `ToolPolicy::McpOnly`. The delegation that would justify the spend —
 //!   "I found a bug, you have the tools, fix it" — arrives DISARMED, because we shut that door on
 //!   purpose.
 //! - `relay::chain_of` walks `runs.chat_id`, which a team node does not have. A team-sourced relay

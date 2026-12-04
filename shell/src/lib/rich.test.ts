@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { blocks, lines, spans } from "./rich";
 
 /**
- * What a model writes is markdown, and until now this app drew it as characters.
+ * What a model writes is markdown.
  *
  * Not a markdown library: a small, closed set of shapes that a chat answer actually uses, parsed
  * into data. Nothing here produces markup — the component decides what an element is, so no

@@ -1,36 +1,27 @@
 //! A tool-calling loop for a model running on this machine.
 //!
-//! The CLI runners get their loop for free: the agent CLI owns the conversation, decides when to
-//! call a tool, and hands back a finished answer. Ollama's chat endpoint does not — it answers one
-//! exchange at a time, and a turn that reads three things is three round trips somebody has to
-//! drive. This module is that somebody.
+//! Ollama's chat endpoint answers one exchange at a time, so a turn that reads three things is
+//! three round trips; this module drives them. Without it the local runner could only be given
+//! questions needing no facts, and the alternative is the question leaving the machine.
 //!
-//! It exists because the alternative to a local turn is not "a slightly worse answer": it is the
-//! question and everything it touches leaving the machine. A model with no tools cannot answer
-//! "what is running right now", so without a loop the local runner can only be given questions that
-//! need no facts, which is nearly none of them.
-//!
-//! What it is NOT is a general agent harness. There is a hard ceiling on rounds, no recursion, no
-//! planning, and no retry of a call that already failed the same way. A small model asked to choose
-//! among tools repeats itself, and every guard here exists because that is the failure to expect
-//! rather than the exception to handle.
+//! It is NOT a general agent harness: hard ceiling on rounds, no recursion, no planning, and no
+//! retry of a call that already failed the same way. A small model asked to choose among tools
+//! repeats itself, and every guard here exists because that is the failure to expect.
 
 use serde_json::Value;
 
 /// How many times the model may call tools before the turn ends with what it has.
 ///
-/// Not defensive decoration. A 4B model that cannot answer a question tends to call the same tool
-/// with the same arguments indefinitely rather than say so, and without a ceiling that is a turn
-/// which never ends, holding its chat slot, burning CPU, with a person watching a typing indicator.
-/// Eight is enough for "list the projects, then read the run" and several steps more.
+/// A 4B model that cannot answer tends to call the same tool with the same arguments indefinitely,
+/// which without a ceiling is a turn that never ends and holds its chat slot. Eight is enough for
+/// "list the projects, then read the run" and several steps more.
 pub const MAX_TOOL_ROUNDS: usize = 8;
 
 /// What a local assistant turn requires from a model, read by `capabilities::missing_capabilities`
-/// instead of a fourth copy of the `/api/show` probe `main.rs` runs today. Only the context window,
-/// and only the floor: the shared `local_ctx::local_num_ctx()` is clamped to the probed window at
-/// startup. `capabilities`' own guard test
-/// (`none_of_the_three_roles_requires_more_than_the_window_today`) fails if this ever claims more without
-/// that being a deliberate change.
+/// instead of another copy of the `/api/show` probe `main.rs` runs. Only the context window, and
+/// only the floor: the shared `local_ctx::local_num_ctx()` is clamped to the probed window at
+/// startup. `capabilities`' guard test (`none_of_the_three_roles_requires_more_than_the_window_today`)
+/// fails if this ever claims more without that being deliberate.
 pub const CAPABILITY_REQUIREMENT: crate::capabilities::Requirement =
     crate::capabilities::Requirement {
         context_tokens: crate::models::local_ctx::MIN_LOCAL_NUM_CTX,
@@ -41,9 +32,8 @@ pub const CAPABILITY_REQUIREMENT: crate::capabilities::Requirement =
 
 /// What a local turn is told it is.
 ///
-/// Explicit in a way a CLI agent's prompt need not be. A hosted agent arrives knowing it is an
-/// assistant with tools; a 4B served a bare question answers it from whatever it half-remembers,
-/// and the failure looks like confident nonsense about a project it has never read.
+/// Explicit because a 4B served a bare question answers from whatever it half-remembers: confident
+/// nonsense about a project it has never read.
 pub const SYSTEM_PROMPT: &str = "You are NucleOS, answering its owner in a chat window. \
 You can inspect this machine's projects, runs, proposals, budget and version-control queue \
 through the tools you have been given, you can read the mail that has arrived, and you can start \
@@ -60,9 +50,7 @@ Answer in the language the question was asked in. Be brief: this is a chat, not 
 
 /// What the loop can reach. Implemented over the MCP tool set in production and faked in tests.
 ///
-/// A trait rather than a concrete type because the loop's logic — rounds, repeats, malformed calls —
-/// is what needs testing, and testing it against real tools would mean standing up a daemon to
-/// assert on a counter.
+/// A trait so the loop's logic (rounds, repeats, malformed calls) is testable without a daemon.
 #[async_trait::async_trait]
 pub trait ToolBox: Send + Sync {
     /// Tool definitions in Ollama's schema, which is OpenAI's: `{type, function:{name,
@@ -73,12 +61,10 @@ pub trait ToolBox: Send + Sync {
     /// are values here, not `Err`: a tool that failed is something the model must be told about so
     /// it can try something else, not something that ends the turn.
     ///
-    /// The two answers come back together because they are one decision. They used to be two calls
-    /// — `call`, then `brings_untrusted_text` — and that was wrong twice over. The classification
-    /// ran AFTER the content was already in the conversation, and it ran a second time inside the
-    /// box to decide redaction; for `get_run` both answers depend on a database row that can be
-    /// deleted in between, so the redaction pass could see a triage run and the taint pass could see
-    /// nothing, leaving a stranger's words in a turn that still counted as clean.
+    /// The two answers come back together because they are one decision: for `get_run` both depend
+    /// on a database row that can be deleted in between, so two separate classifications could
+    /// disagree (redaction sees a triage run, the taint pass sees nothing) and leave a stranger's
+    /// words in a turn that still counted as clean.
     async fn call(&self, name: &str, arguments: &Value) -> ToolAnswer;
 
     /// A copy of this box that speaks for one run.
@@ -130,10 +116,8 @@ pub enum Ending {
     RepeatedAFailedCall,
     /// The model stopped without calling a tool and without writing anything.
     ///
-    /// Distinct from `Answered` because it is not one. An empty reply used to be recorded as a
-    /// completed turn with an empty answer: the chat showed nothing, `NO_ANSWER` never fired, and
-    /// the exchange was then dropped from history for having no text — so the conversation lost a
-    /// turn as well as an answer, and nothing anywhere said why.
+    /// Distinct from `Answered`: recording an empty reply as a completed turn shows nothing, never
+    /// fires `NO_ANSWER`, and drops the exchange from history without saying why.
     SaidNothing,
 }
 
@@ -147,20 +131,17 @@ pub struct Turn {
 
 /// What a turn says when the model spent every round on tools and never wrote an answer.
 ///
-/// Said in the first person and without jargon because it is delivered to a person in a chat
-/// window, not to an operator in a log. "Round ceiling exceeded" would be accurate and useless.
+/// First person and without jargon: it is delivered to a person in a chat window, not a log.
 pub const NO_ANSWER: &str =
     "I could not finish working that out. Try asking for one thing at a time.";
 
 /// An empty tool box, for the turns that have none.
 ///
-/// It lives beside the trait rather than in either of its two callers, because both a council's
-/// silent phases and a team agent declared `tool_policy: none` want exactly this and a second copy
-/// would be a second answer to "what does an unoffered tool call do".
+/// Shared by a council's silent phases and a team agent declared `tool_policy: none`, so there is
+/// one answer to "what does an unoffered tool call do".
 ///
-/// A type rather than an `Option` threaded through `run_turn`, because "no tools" and "tools that
-/// are all refused" are different things to a model: an empty schema list means it is never offered
-/// one, and never offered is never called.
+/// A type rather than an `Option` threaded through `run_turn`: "no tools" and "tools that are all
+/// refused" differ to a model; an empty schema list means none is ever offered, hence never called.
 pub struct NoTools;
 
 #[async_trait::async_trait]
@@ -182,15 +163,14 @@ impl ToolBox for NoTools {
 
 /// Drives one local turn to an answer.
 ///
-/// `system` is separated from `prompt` because a local model needs to be told what it is far more
-/// explicitly than a CLI agent does, and folding the two together would put that instruction inside
-/// the part a person wrote — where it reads as something they asked for.
+/// `system` is separated from `prompt` so the instruction is not folded into the part a person
+/// wrote, where it would read as something they asked for.
 ///
 /// `taint` is set the moment a stranger's words enter the turn, and it is a parameter rather than a
-/// field of the returned `Turn` because the two endings that lose a returned value are exactly the
-/// two that matter. A transport error propagates with `?` and a wall-clock timeout drops this
-/// future outright — in both cases the turn HAS read mail and there is no `Turn` to say so, and the
-/// run row would be written clean. Owned by the caller, it survives either.
+/// field of the returned `Turn` because the endings that lose a returned value are the ones that
+/// matter: a transport error propagating with `?` or a wall-clock timeout dropping this future
+/// would leave a turn that HAS read mail with no `Turn` to say so, and the run row written clean.
+/// Owned by the caller, it survives either.
 pub async fn run_turn(
     chat: &dyn LocalChat,
     tools: &dyn ToolBox,
@@ -211,8 +191,7 @@ pub async fn run_turn(
     // called again may well be the model checking whether something changed.
     let mut failed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut executed = 0;
-    // Set once and never cleared, because a turn cannot un-read a mail body. Everything after it is
-    // downstream of a stranger's words, which is the whole reason the flag is a latch and not a
+    // Set once and never cleared, because a turn cannot un-read a mail body: a latch, not a
     // property of the call being made.
     let mut untrusted = false;
 
@@ -258,30 +237,23 @@ pub async fn run_turn(
             // and counted as a failure, so asking a second time stops the loop instead of spending
             // every remaining round on the same refusal.
             // Refused on the name's own classification, and NOT on whether the name appears in the
-            // schemas. Gating on that was an attempt to fix the refusal's wording and it moved a
-            // security decision onto a presentation list: `schemas()` is the router's names filtered
-            // by `LOCAL_TOOLS`, and a tool renamed in one place and not the other would vanish from
-            // the schemas while still dispatching — which would have made it exempt from the
-            // barrier. `permitted_after_untrusted` is fail-closed on an unknown name, and that is
-            // the property worth keeping.
-            //
-            // The wording problem is solved where it belongs: in the wording.
+            // schemas: that would move a security decision onto a presentation list. `schemas()` is
+            // the router's names filtered by `LOCAL_TOOLS`, so a tool renamed in one place only
+            // would vanish from the schemas while still dispatching, exempt from the barrier.
+            // `permitted_after_untrusted` is fail-closed on an unknown name; keep that.
             let refused = untrusted && !tools.permitted_after_untrusted(&name);
             let offered = schemas
                 .iter()
                 .any(|schema| schema["function"]["name"] == name.as_str());
             let result = if refused {
-                // Built with `json!` and not with `format!`. `name` is whatever the model emitted,
-                // and a name carrying a quote produced a string `serde_json` could not parse — so
-                // `looks_like_failure` said no, the call never entered `failed`, and the model
-                // could re-ask the same refused action every remaining round. The guard this
-                // refusal leans on was defeated by the refusal's own punctuation.
+                // Built with `json!` and not with `format!`: `name` is whatever the model emitted,
+                // and a quote in it would produce a string `serde_json` cannot parse, so
+                // `looks_like_failure` would say no, the call would never enter `failed`, and the
+                // model could re-ask the same refused action every remaining round.
                 //
-                // Worded for the person, because the model relays it to them. The first version
-                // ended "ask again in a new message and it will be the first thing this turn does",
-                // and a 4B relayed that as "reading mail must be the first action" — the opposite
-                // instruction. A sentence a model has to paraphrase has to survive being
-                // paraphrased.
+                // Worded for the person, because the model relays it to them, and a sentence a
+                // model has to paraphrase has to survive being paraphrased (a 4B once turned "ask
+                // again in a new message" into the opposite instruction).
                 let reason = if offered {
                     format!(
                         "{name} cannot run now. This turn has read mail, and text written by \
@@ -304,9 +276,8 @@ pub async fn run_turn(
                 }
                 answer.text
             };
-            // Only calls that RAN are counted. `tool_calls` is read as "how much work did this turn
-            // do", to explain a slow one, and a refusal costs nothing — counting it made a turn
-            // that read one mail and was refused three actions report four.
+            // Only calls that RAN are counted: `tool_calls` explains a slow turn, and a refusal
+            // costs nothing.
             if !refused {
                 executed += 1;
             }
@@ -330,8 +301,7 @@ pub async fn run_turn(
 
 /// A model on this machine, its tools, and the loop that joins them — assembled once at startup.
 ///
-/// Held in `AppState` as an `Option`: `None` is the ship-dark default and means chat turns are
-/// answered the way they always were.
+/// Held in `AppState` as an `Option`: `None` is the ship-dark default (no local tool loop).
 pub struct LocalAssistant {
     chat: Box<dyn LocalChat>,
     tools: Box<dyn ToolBox>,
@@ -344,14 +314,13 @@ impl LocalAssistant {
 
     /// One question, one answer, and NO TOOLS.
     ///
-    /// This is what "a separate verifier" comes to in code. `answer` hands the model a toolbox and a
-    /// chat's history; this hands it a prompt and nothing else — it cannot search, cannot read a
-    /// file, cannot write one, and cannot start anything. A judge that could do the work is not a
-    /// judge, and a judge that could act on what it read is the injection barrier reopened at the
-    /// one point where the text it is reading was written by a turn that had been reading strangers.
+    /// The separate verifier: unlike `answer`, it gets a prompt and nothing else, so it cannot
+    /// search, read or write files, or start anything. A judge that could act on what it read
+    /// would reopen the injection barrier, since the text it reads was written by a turn that had
+    /// been reading strangers.
     ///
-    /// No taint flag either, and that is the same argument from the other side: nothing here can
-    /// carry what it read anywhere. The text goes in, one line comes out, and the caller decides.
+    /// No taint flag either: nothing here can carry what it read anywhere. The text goes in, one
+    /// line comes out, and the caller decides.
     pub async fn verdict(&self, prompt: &str) -> std::io::Result<String> {
         let messages = vec![serde_json::json!({ "role": "user", "content": prompt })];
         let reply = self.chat.exchange(messages, None).await?;
@@ -364,14 +333,13 @@ impl LocalAssistant {
 
     /// One question, one answer, no tools — and the answer's TEXT, whichever shape the chat hands back.
     ///
-    /// `verdict` reads only `/message/content`, which is the nested shape of an Ollama response; the
-    /// real chats (`runner::OllamaChat` and the hosted one) return the message object itself, `{"role",
-    /// "content"}`, so `verdict` reads a perfectly good answer from either as an empty string. This
-    /// reads the message's own `content` first and falls back to `/message/content`, so a caller
-    /// that wants the text gets it. `verdict` is left as it is: the judge's callers and tests pin it.
+    /// `verdict` reads only `/message/content` (the nested shape of an Ollama response), while the
+    /// real chats (`runner::OllamaChat` and the hosted one) return the message object itself,
+    /// `{"role", "content"}`, which `verdict` reads as an empty string. This reads the message's own
+    /// `content` first and falls back to `/message/content`. `verdict` is left as it is: the
+    /// judge's callers and tests pin it.
     ///
-    /// No tools for the reason `verdict` gives: the text goes in, the text comes out, and nothing
-    /// that read it can act on it.
+    /// No tools, for the reason `verdict` gives.
     pub async fn one_shot(&self, prompt: &str) -> std::io::Result<String> {
         let messages = vec![serde_json::json!({ "role": "user", "content": prompt })];
         let reply = self.chat.exchange(messages, None).await?;
@@ -573,9 +541,7 @@ mod tests {
                 .collect()
         }
 
-        /// A whitelist, like the real one: a name that is not offered runs nothing and says so. The
-        /// fake used to accept any name and report success, which made the test about invented
-        /// tools assert the opposite of its own premise.
+        /// A whitelist, like the real one: a name that is not offered runs nothing and says so.
         async fn call(&self, name: &str, _arguments: &Value) -> ToolAnswer {
             if !["read_mail", "start_work"].contains(&name) {
                 return ToolAnswer::own(
@@ -590,9 +556,8 @@ mod tests {
         }
 
         /// Fail-closed on anything it does not recognise, which is the shape the real box has:
-        /// `tool_effect` resolves an unknown name to `Acts`. Written as `!= "start_work"` at first,
-        /// which permitted every invented name and quietly moved the barrier test onto a path the
-        /// production code does not take.
+        /// `tool_effect` resolves an unknown name to `Acts`. Do not write it as `!= "start_work"`:
+        /// that permits every invented name and moves the test off the production path.
         fn permitted_after_untrusted(&self, name: &str) -> bool {
             name == "read_mail"
         }
@@ -719,10 +684,8 @@ mod tests {
             .unwrap();
 
         // Refused, not dispatched. An unrecognised name resolves to `Acts`, and after a mail read
-        // an action is refused — that is the fail-closed default and it stays. Gating the barrier
-        // on whether the name was advertised was tried, to fix the wording, and it moved the
-        // decision onto a presentation list: a tool renamed in one place and not another would
-        // disappear from the schemas and become exempt.
+        // an action is refused: the fail-closed default. Gating on whether the name was advertised
+        // would move the decision onto a presentation list.
         assert_eq!(*tools.calls.lock().unwrap(), ["read_mail"]);
 
         let last = chat.seen.lock().unwrap().last().unwrap().clone();
@@ -880,9 +843,8 @@ mod tests {
         assert_eq!(turn.tool_calls, 2);
     }
 
-    /// A reply with neither text nor a usable call is a stop, not an answer. Recorded as an answer
-    /// it produced a completed turn showing nothing, which was then dropped from history for having
-    /// no text — the conversation losing a turn as well as a reply, with nothing saying why.
+    /// A reply with neither text nor a usable call is a stop, not an answer: as an answer it would
+    /// be a completed turn showing nothing, dropped from history without saying why.
     #[tokio::test]
     async fn a_reply_with_no_text_and_no_calls_is_not_an_answer() {
         for reply in [

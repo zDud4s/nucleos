@@ -1,4 +1,4 @@
-//! The normalised engine event (spec motor-por-contrato §6.4): what one line of a CLI's stream
+//! The normalised engine event: what one line of a CLI's stream
 //! means, in one vocabulary for every engine.
 //!
 //! # Public API (stable; sibling branches build on it)

@@ -1,4 +1,4 @@
-//! The end of a real-mode run (sandbox plan D11, Phase 2d).
+//! The end of a real-mode run.
 //!
 //! A real run works in a repository of its own (see `repo::create_unit_repo`), never in the
 //! owner's checkout. When it ends its commits are imported at once into `nucleos/run-N` of the

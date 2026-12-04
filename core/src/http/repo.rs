@@ -45,9 +45,8 @@ pub(super) struct GrepQuery {
 
 /// The base commit a run's worktree was cut from, and the path to it.
 ///
-/// Both or neither: a worktree with no `base_sha` cannot be measured — the column is nullable, and
-/// a NULL there means the daemon never recorded where the branch started. Answering "nothing
-/// changed" for it would be the worst possible reading of "we do not know".
+/// Both or neither: a NULL `base_sha` means the daemon never recorded where the branch started, and
+/// answering "nothing changed" for it would misreport "we do not know".
 pub(super) async fn resolve_run_worktree(
     state: &AppState,
     id: &str,
@@ -74,17 +73,13 @@ pub(super) async fn resolve_run_worktree(
 
 /// What a project would lose by leaving, and what is stopping it.
 ///
-/// Fetched by the roster's remove control when somebody opens it, and not before: it is nine
-/// `COUNT(*)`s that only matter once a person is deciding, and a roster of twenty-five would
-/// otherwise run them all every three seconds to draw a button nobody pressed.
+/// Fetched only when the roster's remove control is opened: it is nine `COUNT(*)`s.
 pub(super) async fn get_project_record(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<crate::project_exit::ProjectRecord>, StatusCode> {
-    // No `resolve_project_root` here, and that is not an oversight: it 404s a project with no
-    // folder named, and `charlie` — registered, switched off, never pointed anywhere — is exactly
-    // the project somebody most wants to remove. The store answers whether the roster knows the
-    // name, which is the only thing this route needs to be sure of.
+    // Deliberately no `resolve_project_root`: it 404s a registered project with no folder, which is
+    // exactly one somebody wants to remove. The store answers whether the roster knows the name.
     match crate::project_exit::record(&state.pool, &id).await {
         Ok(Some(record)) => Ok(Json(record)),
         Ok(None) => Err(StatusCode::NOT_FOUND),
@@ -131,11 +126,9 @@ pub(super) async fn get_project_changed(
 
 /// Where one run's checkout is, and what it was cut from.
 ///
-/// **The absolute path is the point of this route.** Every door to VS Code needs one — the editor's
-/// URL handler takes a full path and nothing else — and the shell has no way to build one: it holds
-/// repository-relative paths, and a run's worktree is not under the project root but beside it. A
-/// link built from a relative path opens nothing, silently, which is the worst way for a seam to
-/// fail.
+/// **The absolute path is the point of this route.** The editor's URL handler takes a full path
+/// only, and the shell holds repository-relative paths (a run's worktree sits beside the project
+/// root, not under it).
 ///
 /// The same guard as every other run-aware read: the row must belong to the project being asked.
 pub(super) async fn get_project_worktree(
@@ -240,10 +233,9 @@ pub(super) async fn get_project_branches(
 
 /// The uncommitted diff of the project, or everything one run changed since it branched.
 ///
-/// The two are different questions and the `run` parameter chooses between them. Without it this is
-/// what it always was: the main checkout's working tree. With it, the comparison is against the
-/// branch point — because a run's checkpoints are commits, and a working-tree diff of a run
-/// halfway through a job shows nothing at all.
+/// The `run` parameter chooses: without it, the main checkout's working tree; with it, the
+/// comparison is against the branch point, since a run's checkpoints are commits and a working-tree
+/// diff of a run mid-job shows nothing.
 pub(super) async fn get_project_diff(
     State(state): State<AppState>,
     Path(id): Path<String>,

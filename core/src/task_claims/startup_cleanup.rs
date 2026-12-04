@@ -1,10 +1,10 @@
-//! The one-off startup cleanup of the tickets-despacho migration (S13, spec §10 item 3).
+//! The one-off startup cleanup of the tickets-despacho migration.
 //!
 //! `resolver::legacy_cleanup` settles the moot `vcs_requests` rows (the resolver's own rules c/d/e,
 //! which need git) and then calls [`close_legacy_at`]: it closes, with the note `legacy_cleanup`, the
-//! live `conflict:` tickets that have no unsettled row left and the live `direct-write:` tickets older
-//! than [`TICKET_TTL_DAYS`]. Idempotent: a closed ticket is no longer live. The data half of the
-//! migration is `migrations/0330_tickets_despacho.sql`.
+//! live `conflict:` tickets that have no unsettled row left and the live `direct-write:` tickets past
+//! their time by the TTL's own rules (`autoclose::stale_ids`). Idempotent: a closed ticket is no
+//! longer live. The data half of the migration is `migrations/0330_tickets_despacho.sql`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -12,17 +12,16 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-use super::autoclose::TICKET_TTL_DAYS;
+use super::autoclose::stale_ids;
 use super::{Closer, Status, keys, store};
 use crate::execution::vcs::Op;
-use crate::execution::wave::stamp;
 
 /// The note of a ticket closed by this cleanup.
 pub const LEGACY_NOTE: &str = "legacy_cleanup";
 
 /// Closes the legacy `conflict:` tickets with no unsettled escalated merge of their pair and the
-/// `direct-write:` tickets created more than [`TICKET_TTL_DAYS`] ago. A ticket a live holder works is
-/// left. Returns how many were closed.
+/// `direct-write:` tickets that `stale_ids` finds expired. A ticket a live holder works is left.
+/// Returns how many were closed.
 pub async fn close_legacy_at(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<u64> {
     // The "unsettled" test is `open_conflict_tickets`': escalated, not from a resolution, no `settled_at`.
     let open_rows: Vec<(String, String)> = sqlx::query_as(
@@ -42,20 +41,20 @@ pub async fn close_legacy_at(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Res
             unsettled.insert((project_id, key.as_str().to_owned()));
         }
     }
-    let cutoff = stamp(now - chrono::Duration::days(TICKET_TTL_DAYS));
-    let candidates: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT id, project_id, task_key, created_at FROM task_claims
+    let stale: BTreeSet<i64> = stale_ids(pool, now).await?.into_iter().collect();
+    let candidates: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, project_id, task_key FROM task_claims
           WHERE status IN ('open', 'claimed')
             AND (task_key LIKE 'conflict:%' OR task_key LIKE 'direct-write:%')",
     )
     .fetch_all(pool)
     .await?;
     let mut closed = 0;
-    for (id, project_id, task_key, created_at) in candidates {
+    for (id, project_id, task_key) in candidates {
         let wanted = if task_key.starts_with("conflict:") {
             !unsettled.contains(&(project_id, task_key))
         } else {
-            created_at < cutoff
+            stale.contains(&id)
         };
         if !wanted {
             continue;
@@ -79,6 +78,8 @@ pub async fn close_legacy_at(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Res
 mod tests {
     use super::*;
     use crate::execution::vcs;
+    use crate::execution::wave::stamp;
+    use crate::task_claims::autoclose::TICKET_TTL_DAYS;
     use chrono::Duration;
 
     async fn escalated_merge(pool: &SqlitePool, source: &str, target: &str) {
