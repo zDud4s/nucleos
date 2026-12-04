@@ -919,7 +919,7 @@ struct DecisionRow {
 }
 
 /// The owner's single list: every spec question not closed and, when the tree-job `decisions` table
-/// exists, every tree decision, oldest first. The `owner_decisions` view (0321) is the same
+/// exists, every tree decision, oldest first. The `owner_decisions` view (0389) is the same
 /// union for SQL readers; this reads the two tables so the Rust-only columns (obsolete reason) stay
 /// here and a pool without `decisions` still answers.
 pub async fn list_owner_decisions(pool: &SqlitePool) -> Result<Vec<OwnerDecision>, StoreError> {
