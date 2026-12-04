@@ -130,32 +130,13 @@ fn now() -> String {
 // ----- budget -----
 
 use super::slots::LIVE_STATES;
-pub(super) use super::slots::{live_code_branches, tree_limits};
+pub use super::slots::{apply_global_cap, branch_admission, overlap_outside_base_chain};
+pub(crate) use super::slots::{global_cap, global_cap_reached, project_live_branches};
 #[cfg(test)]
 use super::slots::{global_cap_from_yaml, slot_holding_branches};
-pub(crate) use super::slots::{global_cap, global_cap_reached, project_live_branches};
-pub use super::slots::{apply_global_cap, branch_admission, overlap_outside_base_chain};
+pub(super) use super::slots::{live_code_branches, tree_limits};
 
-fn dir_size_bytes(root: &FsPath) -> u64 {
-    let mut total = 0;
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                pending.push(entry.path());
-            } else if kind.is_file() {
-                total += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-            }
-        }
-    }
-    total
-}
+use super::branch_size::dir_size_bytes;
 
 /// The measured size in GB of each live code branch's target directory. A branch with none, or one
 /// that cannot be read, has no entry and counts as 0.
@@ -1065,16 +1046,6 @@ mod tests {
     /// `budget::SEED_COST_GB`, spelled out so that these sums read on their own.
     const SEED_GB: f64 = 8.0;
 
-    /// The states that hold a slot and grow on disk.
-    const LIVE_STATES: [&str; 7] = [
-        "open",
-        "building",
-        "gating",
-        "green",
-        "red",
-        "reviewing",
-        "fixing",
-    ];
     const NOT_LIVE_STATES: [&str; 4] = ["queued", "parked", "merged", "dropped"];
 
     // ----- fixtures -----
@@ -1495,13 +1466,22 @@ mod tests {
     }
 
     #[test]
-    fn admission_counts_growth_for_every_live_state() {
-        for state in LIVE_STATES {
+    fn admission_counts_growth_for_every_state_that_can_still_grow() {
+        for state in ["open", "building", "gating", "red", "fixing"] {
             let manifest = manifest_of("tree-1", vec![branch("a", state, CORE, &[], None)], &[]);
 
             let admission = admit(&manifest, FLOOR_GB + SEED_GB, &[]);
 
             assert!(!admission.admit, "{state}: {admission:?}");
+        }
+    }
+
+    #[test]
+    fn admission_reserves_no_growth_for_a_branch_that_has_already_built() {
+        for state in ["green", "reviewing"] {
+            let manifest = manifest_of("tree-1", vec![branch("a", state, CORE, &[], None)], &[]);
+
+            assert_admitted(&admit(&manifest, FLOOR_GB + SEED_GB, &[]));
         }
     }
 
