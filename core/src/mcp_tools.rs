@@ -3788,6 +3788,10 @@ mod tests {
             verify_properties.contains_key("task_id"),
             "verify lost its task_id"
         );
+        assert!(
+            verify_properties.contains_key("force"),
+            "verify lost its force"
+        );
     }
 
     #[test]
