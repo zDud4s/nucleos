@@ -13,7 +13,8 @@
 //! daemon answers on this environment's port - the same rule and probe as `--settings-reset` (`settings_cli`).
 //! The two that edit `nucleos.db` (uninstall, gc) also refuse while another process holds the data directory's
 //! instance lock. Off Windows every call answers "unsupported". Flag parsing is pure ([`invocation`]).
-//! `SandboxStatus` is untouched: it stays `NoBackend`.
+//! `--sandbox-probe` (phase 3a-probe, `sandbox::probe`) needs no elevation and runs beside a live daemon.
+//! No command changes the effective `SandboxStatus`: it stays `NoBackend`.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::daemon_client;
@@ -33,6 +34,10 @@ pub const GC_FLAG: &str = "--sandbox-gc";
 pub const POOL_SIZE_FLAG: &str = "--pool-size";
 pub const RESCAN_FLAG: &str = "--rescan";
 pub const DRY_RUN_FLAG: &str = "--dry-run";
+pub const PROBE_FLAG: &str = "--sandbox-probe";
+
+/// `--sandbox-probe` found no install to probe.
+pub const EXIT_NOT_INSTALLED: i32 = 7;
 
 /// The process is not elevated.
 pub const EXIT_NOT_ELEVATED: i32 = 5;
@@ -48,6 +53,7 @@ usage: nucleos-core --install-sandbox [--pool-size N]
        nucleos-core --install-sandbox [--rescan] --dry-run
        nucleos-core --uninstall-sandbox
        nucleos-core --sandbox-gc
+       nucleos-core --sandbox-probe
 
   --install-sandbox    create the 'NucleOS Sandbox' group, the pool nucleos-sbx-1..N (N: 1-64, default 16)
                        and the probe/queue/triage accounts; passwords go to the credential manager;
@@ -58,17 +64,20 @@ usage: nucleos-core --install-sandbox [--pool-size N]
                        (no elevation needed). More than 64 planned entries is refused either way
   --uninstall-sandbox  revert everything the install list records and drop the unit bindings
   --sandbox-gc         release the account of every removed unit and report the quarantined ones
+  --sandbox-probe      try, as the probe account, what a sandbox must not be able to do, and run the
+                       daemon-side checks; one logon attempt, no elevation, a live daemon is expected
 
-Windows only, and every command but a dry run needs an elevated shell. All of them but a dry run refuse
+Windows only. Every command but a dry run and the probe needs an elevated shell, and refuses
 while a daemon answers on this environment's port (NUCLEOS_PORT, else 8791); --uninstall-sandbox and
 --sandbox-gc also while another process holds the database's instance lock (nucleos.lock).
 
-exit codes: 0 done | 1 failed | 2 bad arguments | 3 a daemon is running | 4 no database | 5 not elevated | 6 unsupported platform";
+exit codes: 0 done | 1 failed | 2 bad arguments | 3 a daemon is running | 4 no database | 5 not elevated | 6 unsupported platform | 7 sandbox not installed
+--sandbox-probe: 0 every check ran and passed | 1 a check failed or did not run, or the probe could not run";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Invocation {
-    /// None of the three flags is present: `main` goes on to its other flags.
+    /// None of the command flags is present: `main` goes on to its other flags.
     NotSandbox,
     /// A flag is present and the rest does not parse. `run` turns it into exit 2.
     Usage(String),
@@ -84,11 +93,15 @@ pub enum Invocation {
     },
     Uninstall,
     Gc,
+    /// `--sandbox-probe`.
+    Probe,
+    /// `--sandbox-probe --child`: the half that runs as the probe account.
+    ProbeChild,
 }
 
 /// One predicate for the guard in `cli.rs` and the parser, so they cannot be two lists.
 pub fn is_sandbox_flag(arg: &str) -> bool {
-    arg == INSTALL_FLAG || arg == UNINSTALL_FLAG || arg == GC_FLAG
+    arg == INSTALL_FLAG || arg == UNINSTALL_FLAG || arg == GC_FLAG || arg == PROBE_FLAG
 }
 
 /// PURE: parse `std::env::args().collect()` (program name first). Strict like `settings_cli::invocation`: the
@@ -106,7 +119,8 @@ pub fn invocation(args: &[String]) -> Invocation {
     };
     if commands.len() > 1 {
         return Invocation::Usage(
-            "give one of --install-sandbox, --uninstall-sandbox and --sandbox-gc".into(),
+            "give one of --install-sandbox, --uninstall-sandbox, --sandbox-gc and --sandbox-probe"
+                .into(),
         );
     }
     if at > 0 {
@@ -134,6 +148,11 @@ pub fn invocation(args: &[String]) -> Invocation {
         },
         UNINSTALL_FLAG if rest.is_empty() => Invocation::Uninstall,
         UNINSTALL_FLAG => Invocation::Usage("--uninstall-sandbox takes no argument".into()),
+        PROBE_FLAG => match rest {
+            [] => Invocation::Probe,
+            [flag] if flag == crate::sandbox::probe::CHILD_FLAG => Invocation::ProbeChild,
+            _ => Invocation::Usage("--sandbox-probe takes no argument".into()),
+        },
         _ if rest.is_empty() => Invocation::Gc,
         _ => Invocation::Usage("--sandbox-gc takes no argument".into()),
     }
@@ -324,6 +343,9 @@ async fn run_platform(data_dir: &Path, port: u16, call: Invocation) -> Outcome {
     if let Invocation::DryRun { rescan } = call {
         return dry_run(data_dir, rescan).await;
     }
+    if call == Invocation::Probe {
+        return probe(data_dir, port).await;
+    }
     if !is_elevated() {
         return Outcome::refused(
             EXIT_NOT_ELEVATED,
@@ -355,8 +377,54 @@ async fn run_platform(data_dir: &Path, port: u16, call: Invocation) -> Outcome {
             })
             .await
         }
-        Invocation::DryRun { .. } => unreachable!("handled above"),
+        Invocation::DryRun { .. } | Invocation::Probe => unreachable!("handled above"),
+        Invocation::ProbeChild => unreachable!("handled by `dispatch`"),
         Invocation::Usage(_) | Invocation::NotSandbox => unreachable!("handled by `run`"),
+    }
+}
+
+/// Runs the probe and the daemon-side checks. Changes nothing but the canaries it removes again.
+#[cfg(windows)]
+async fn probe(data_dir: &Path, port: u16) -> Outcome {
+    use crate::sandbox::probe::{Outcome as Probed, run_installed};
+    let dir = data_dir.to_path_buf();
+    let done = tokio::task::spawn_blocking(move || run_installed(&dir, port))
+        .await
+        .unwrap_or_else(|error| Err(format!("task: {error}")));
+    let (probe, daemon) = match done {
+        Ok(Probed::Ran { probe, daemon }) => (probe, daemon),
+        Ok(Probed::NotInstalled) => {
+            return Outcome {
+                code: EXIT_NOT_INSTALLED,
+                stdout: "sandbox: not installed (run --install-sandbox first)\n".into(),
+                stderr: String::new(),
+            };
+        }
+        Err(error) => {
+            return Outcome::refused(
+                EXIT_FAILED,
+                format!("sandbox: probe could not run: {error}\n"),
+            );
+        }
+    };
+    let mut stdout: String = probe.lines.iter().map(|line| format!("{line}\n")).collect();
+    for finding in probe.findings.iter().chain(&daemon) {
+        stdout.push_str(&format!("FAIL {}: {}\n", finding.place, finding.why));
+    }
+    let status = crate::sandbox::judge(&probe.findings, &daemon);
+    match status.banner() {
+        None => {
+            stdout.push_str("sandbox: probe passed\n");
+            Outcome::done(stdout)
+        }
+        Some(banner) => {
+            stdout.push_str(&format!("{banner}\n"));
+            Outcome {
+                code: EXIT_FAILED,
+                stdout,
+                stderr: String::new(),
+            }
+        }
     }
 }
 
@@ -687,6 +755,11 @@ pub async fn dispatch(args: &[String]) -> Option<i32> {
         Invocation::NotSandbox => return None,
         call => call,
     };
+    // Before the data directory: the child runs as the probe account, which has none.
+    #[cfg(windows)]
+    if call == Invocation::ProbeChild {
+        return Some(crate::sandbox::probe::child_main());
+    }
     let outcome = match data_dir::data_dir() {
         Ok(dir) => run(&dir, daemon_client::port(), call).await,
         Err(reason) => Outcome::refused(EXIT_NO_DATABASE, format!("sandbox: {reason}\n")),
@@ -757,6 +830,12 @@ mod tests {
             Invocation::Uninstall
         );
         assert_eq!(invocation(&argv(&["--sandbox-gc"])), Invocation::Gc);
+        assert_eq!(invocation(&argv(&["--sandbox-probe"])), Invocation::Probe);
+        assert_eq!(
+            invocation(&argv(&["--sandbox-probe", "--child"])),
+            Invocation::ProbeChild
+        );
+        assert!(usage(&["--sandbox-probe", "now"]));
     }
 
     #[test]
@@ -876,6 +955,8 @@ mod tests {
             Invocation::DryRun { rescan: false },
             Invocation::Uninstall,
             Invocation::Gc,
+            Invocation::Probe,
+            Invocation::ProbeChild,
         ] {
             let out = run(dir.path(), 1, call).await;
             assert_eq!(out.code, EXIT_UNSUPPORTED);
