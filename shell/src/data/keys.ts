@@ -730,6 +730,7 @@ export const keys = {
     all: ["channels"] as const,
     identities: (channel: string) => ["channels", channel, "identities"] as const,
     pairing: (channel: string) => ["channels", channel, "pairing"] as const,
+    topics: (channel: string) => ["channels", channel, "topics"] as const,
   },
 
   /** The owner decisions inbox -- `GET /decisions?status=open`. */
@@ -739,6 +740,14 @@ export const keys = {
     handled: ["owner-decisions", "handled"] as const,
     /** Prefix of both, for invalidating them together. */
     all: ["owner-decisions"] as const,
+  },
+
+  /** The trees screen and the briefing -- `GET /journal/trees`, `GET /journal/briefing`. */
+  trees: {
+    all: ["trees"] as const,
+    briefing: ["trees", "briefing"] as const,
+    snapshot: (id: number) => ["trees", "briefing", id] as const,
+    diff: (id: string, branch: string) => ["trees", "diff", id, branch] as const,
   },
 
   /** Settings documents kept in the núcleo's database — `GET /settings…`. */

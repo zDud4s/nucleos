@@ -405,7 +405,7 @@ async fn a_user_agent_created_at_runtime_is_classified_without_a_restart() {
     );
 }
 
-use super::block::{block_for_agent, build_block, record_shown, truncate_chars};
+use super::block::{block_for_agent, build_block, build_block_with, record_shown, truncate_chars};
 
 async fn seed_area_row(
     pool: &SqlitePool,
@@ -435,14 +435,15 @@ async fn seed_area_row(
 async fn exam(pool: &SqlitePool, knowledge_id: i64, with: f64, without: f64) {
     for (condition, score) in [("with", with), ("without", without)] {
         sqlx::query(
-            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash)
-             VALUES (?, 1, 1, ?, ?, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?)",
+            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash, pair_seq, pair_order, arm_pos, seed, context_hash)
+             VALUES (?, 1, 1, ?, ?, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?, 1, 'with_first', ?, 0, 'ctx')",
         )
         .bind(knowledge_id)
         .bind(condition)
         .bind(score)
         .bind(exam::EXAM_PROTOCOL_VERSION)
         .bind(if condition == "with" { Some("hash") } else { None::<&str> })
+        .bind(if condition == "with" { 1_i64 } else { 2 })
         .execute(pool)
         .await
         .unwrap();
@@ -613,10 +614,60 @@ async fn trial_lines_are_at_most_three_on_their_own_cap_and_marked() {
             .await,
         );
     }
-    let block = build_block(&pool, "coding", "x").await.unwrap();
+    let block = build_block_with(&pool, "coding", "x", true).await.unwrap();
     assert_eq!(block.shown_ids.len(), AREA_TOP_N + AREA_TRIAL_LINES);
     assert_eq!(block.text.matches("(on trial) ").count(), 3);
     assert_eq!(&block.shown_ids[AREA_TOP_N..], &trial[..3]);
+}
+
+/// Seeds three permanent and two trial principles in `coding`.
+async fn seed_permanent_and_trial(pool: &SqlitePool) -> (Vec<i64>, Vec<i64>) {
+    let at = "2026-11-30T00:00:00+00:00";
+    let mut permanent = Vec::new();
+    for title in ["perm-a", "perm-b", "perm-c"] {
+        permanent.push(seed_area_row(pool, "coding", title, "kept", false, at).await);
+    }
+    let mut trial = Vec::new();
+    for title in ["trial-a", "trial-b"] {
+        trial.push(seed_area_row(pool, "coding", title, "probation", true, at).await);
+    }
+    (permanent, trial)
+}
+
+#[tokio::test]
+async fn trial_principles_reach_the_prompt_only_while_study_is_on() {
+    let pool = pool().await;
+    let (permanent, trial) = seed_permanent_and_trial(&pool).await;
+
+    // The default (study off): permanents only.
+    let off = build_block(&pool, "coding", "x").await.unwrap();
+    assert_eq!(off.shown_ids.len(), permanent.len());
+    assert!(permanent.iter().all(|id| off.shown_ids.contains(id)));
+    assert!(!off.text.contains("(on trial) ") && !off.text.contains("trial-a"));
+
+    // Study on, whatever the exam says: permanents first, then the trial lines.
+    for exam in [false, true] {
+        let _guard = super::settings::testing::scoped(true, exam);
+        let on = build_block(&pool, "coding", "x").await.unwrap();
+        let want = permanent.len() + trial.len();
+        assert_eq!(on.shown_ids.len(), want, "exam={exam}");
+        assert_eq!(&on.shown_ids[permanent.len()..], &trial[..]);
+        assert_eq!(on.text.matches("(on trial) ").count(), trial.len());
+    }
+
+    // Exam on with study off is not effective: still permanents only.
+    let _guard = super::settings::testing::scoped(false, true);
+    let blocked = build_block(&pool, "coding", "x").await.unwrap();
+    assert_eq!(blocked.shown_ids, off.shown_ids);
+}
+
+#[tokio::test]
+async fn an_area_with_only_trial_principles_has_an_empty_block_while_study_is_off() {
+    let pool = pool().await;
+    let at = "2026-11-30T00:00:00+00:00";
+    seed_area_row(&pool, "coding", "t", "probation", true, at).await;
+    let block = build_block(&pool, "coding", "x").await.unwrap();
+    assert!(block.text.is_empty() && block.shown_ids.is_empty());
 }
 
 #[test]
@@ -772,8 +823,8 @@ async fn exam_gain_is_mean_with_minus_mean_without_of_the_newest_round() {
         (2, 2, "without", 0.2),
     ] {
         sqlx::query(
-            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash)
-             VALUES (?, ?, ?, ?, ?, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?)",
+            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash, pair_seq, pair_order, arm_pos, seed, context_hash)
+             VALUES (?, ?, ?, ?, ?, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?, ?, 'with_first', ?, 0, 'ctx')",
         )
         .bind(id)
         .bind(task)
@@ -782,6 +833,8 @@ async fn exam_gain_is_mean_with_minus_mean_without_of_the_newest_round() {
         .bind(score)
         .bind(exam::EXAM_PROTOCOL_VERSION)
         .bind(if condition == "with" { Some("hash") } else { None::<&str> })
+        .bind((round - 1) * 5 + task)
+        .bind(if condition == "with" { 1_i64 } else { 2 })
         .execute(&pool)
         .await
         .unwrap();

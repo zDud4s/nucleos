@@ -809,6 +809,7 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     run "comments: history" . "$py" scripts/comment_history.py
     run "gates: warm seed" . "$py" scripts/test-gate-seed.py
     run "gates: build slot" . "$py" scripts/test-build-slot.py
+    run "gates: sandbox group" . "$py" scripts/tests/test_gates_sandbox_group.py
     run "daemon: from copy" . "$py" scripts/test-run-daemon.py
     # Hermetic like its neighbours: the network is behind one seam the test swaps out, so this
     # runs green on a machine with no route to OpenRouter at all.
@@ -841,6 +842,8 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     for bundle_test in core/assets/nucleos-dev/scripts/test_*.py; do
       run "workflow: $(basename "$bundle_test" .py)" . "$py" "$bundle_test"
     done
+    # The route index freshness gate: self-test plus the real http.rs vs. index comparison.
+    run "workflow: route index" . "$py" scripts/test-route-index-gate.py
   fi
 fi
 
@@ -923,10 +926,13 @@ if [ "$target" = broker ]; then
   fi
 fi
 
-# The sandbox group: the `#[ignore]` tests that need the installed Windows sandbox account (and, for
-# the install test, an elevated shell). Not in `all`: they log on as a real OS account. They run
-# ignored-only, so a machine without the account FAILS here ("not installed" / "not elevated" from
-# the tests' own panics, plus the line below): never a silent skip and never a pass. The selector
+# The sandbox group, opt-in (`bash scripts/gates.sh sandbox`): the daemon's `--sandbox-probe`, then
+# the `#[ignore]` tests that need the installed Windows sandbox account (and, for the install test,
+# an elevated shell). Not in `all`: both log on as a real OS account. A machine without the install
+# FAILS at the probe ("sandbox: not installed"): never a silent skip and never a pass. The account
+# tests run only after a green probe, even under NUCLEOS_GATE_KEEP_GOING=1, and the probe is never
+# retried: a bad logon is attempted once per run, or the account locks. The tests run
+# ignored-only. The selector
 # is by module, so win::install::tests::install_then_uninstall_leaves_no_account_group_or_filter
 # is picked up when it lands. Serial, fail-fast and `--retries 0` on the command line (the profile's
 # default of one retry would repeat a failed logon, which counts against the account's lockout).
@@ -939,15 +945,22 @@ if [ "$target" = sandbox ]; then
       print_summary
       exit "$?" ;;
   esac
-  if [ -z "${NUCLEOS_SANDBOX_TEST_USER:-}" ] || [ -z "${NUCLEOS_SANDBOX_TEST_PASSWORD:-}" ] || [ -z "${NUCLEOS_SANDBOX_TEST_SID:-}" ]; then
-    echo "sandbox: account not installed (NUCLEOS_SANDBOX_TEST_USER / _PASSWORD / _SID unset): the account tests will fail" >&2
-  fi
   gate_build_args
-  sandbox_filter='test(/^sandbox::win::launch::tests::/) | test(/^sandbox::win::install::tests::/)'
-  if cargo nextest --version >/dev/null 2>&1; then
-    run "sandbox: test" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-core --run-ignored ignored-only --max-fail=1 --test-threads 1 --retries 0 -E "$sandbox_filter"
+  run "sandbox: probe" . cargo run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon --bin nucleos-core -- --sandbox-probe
+  if [ -n "$failures" ] || [ -n "$unadmitted" ]; then
+    # Not left to `run`: its keep-going mode would still start them.
+    printf 'skip sandbox: test (the probe did not pass)\n'
+    skipped="$skipped  sandbox: test"$'\n'
   else
-    run "sandbox: test" . cargo test ${gate_args[@]+"${gate_args[@]}"} -p nucleos-core --lib sandbox::win:: -- --ignored --test-threads 1
+    if [ -z "${NUCLEOS_SANDBOX_TEST_USER:-}" ] || [ -z "${NUCLEOS_SANDBOX_TEST_PASSWORD:-}" ] || [ -z "${NUCLEOS_SANDBOX_TEST_SID:-}" ]; then
+      echo "sandbox: account not installed (NUCLEOS_SANDBOX_TEST_USER / _PASSWORD / _SID unset): the account tests will fail" >&2
+    fi
+    sandbox_filter='test(/^sandbox::win::launch::tests::/) | test(/^sandbox::win::install::tests::/)'
+    if cargo nextest --version >/dev/null 2>&1; then
+      run "sandbox: test" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-core --run-ignored ignored-only --max-fail=1 --test-threads 1 --retries 0 -E "$sandbox_filter"
+    else
+      run "sandbox: test" . cargo test ${gate_args[@]+"${gate_args[@]}"} -p nucleos-core --lib sandbox::win:: -- --ignored --test-threads 1
+    fi
   fi
 fi
 

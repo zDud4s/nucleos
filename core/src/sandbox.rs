@@ -30,6 +30,7 @@ pub mod empty_dir;
 pub mod gate;
 #[cfg(test)]
 mod guard;
+pub mod probe;
 pub mod real_run;
 pub mod repo;
 #[cfg(windows)]
@@ -323,13 +324,42 @@ pub fn switch_dir() -> Option<PathBuf> {
         .map(|dirs| dirs.config_dir().to_path_buf())
 }
 
-/// The status given the directory holding the switch file.
-pub fn status_with(config_dir: Option<&Path>) -> SandboxStatus {
-    if config_dir.is_some_and(switch_is_off) {
+/// False until phase 3b is done: no computed status takes effect, so nothing is armed and no
+/// refusal reaches production.
+const BACKEND_WIRED: bool = false;
+
+/// The status the findings of `--sandbox-probe` justify: [`SandboxStatus::Armed`] only when both
+/// the probe and the daemon-side checks found nothing; else refused, naming the first place.
+pub fn judge(probe: &[probe::Finding], daemon: &[probe::Finding]) -> SandboxStatus {
+    let mut findings = probe.iter().chain(daemon);
+    let Some(first) = findings.next() else {
+        return SandboxStatus::Armed;
+    };
+    let mut reason = format!("sandbox recusada: {} em {}", first.why, first.place);
+    let more = findings.count();
+    if more > 0 {
+        reason.push_str(&format!(" (e mais {more})"));
+    }
+    SandboxStatus::Refused { reason }
+}
+
+/// What the daemon reports: the switch wins, and `computed` counts only once a backend is wired.
+fn effective(off: bool, computed: SandboxStatus) -> SandboxStatus {
+    if off {
         SandboxStatus::Off
+    } else if BACKEND_WIRED {
+        computed
     } else {
         SandboxStatus::NoBackend
     }
+}
+
+/// The status given the directory holding the switch file.
+pub fn status_with(config_dir: Option<&Path>) -> SandboxStatus {
+    effective(
+        config_dir.is_some_and(switch_is_off),
+        SandboxStatus::NoBackend,
+    )
 }
 
 /// The status as the daemon sees it now.
@@ -585,6 +615,18 @@ fn launch(mut command: Command, profile: &Profile) -> io::Result<Contained> {
     #[cfg(windows)]
     let child = ContainedChild::Plain(child);
     Ok(Contained { killer, child })
+}
+
+/// The daemon binary's door to `win::grants::grant_project_objects`, which says what it does:
+/// nothing when the sandbox is not installed. `Ok(true)` only when the entry is in place.
+/// Blocking.
+#[cfg(windows)]
+pub fn grant_project_objects(
+    data_dir: &std::path::Path,
+    project_root: &std::path::Path,
+) -> io::Result<bool> {
+    win::grants::grant_project_objects(data_dir, project_root)
+        .map_err(|e| io::Error::other(e.to_string()))
 }
 
 /// The Windows launch: the child starts suspended in its kill-on-close job and is resumed
@@ -1008,6 +1050,30 @@ mod tests {
             !seen.contains("secret"),
             "the token reached the child: {seen}"
         );
+    }
+
+    #[test]
+    fn armed_requires_the_probe_and_the_daemon_checks() {
+        let bad = [probe::Finding::new("C:\\tools", "it can be written")];
+        assert_eq!(judge(&[], &[]), SandboxStatus::Armed);
+        assert!(judge(&bad, &[]).refuses_runs());
+        assert!(judge(&[], &bad).refuses_runs());
+        // Until a backend is wired, no verdict takes effect.
+        assert_eq!(effective(false, judge(&[], &[])), SandboxStatus::NoBackend);
+        assert_eq!(effective(false, judge(&bad, &[])), SandboxStatus::NoBackend);
+        assert_eq!(effective(true, judge(&bad, &[])), SandboxStatus::Off);
+    }
+
+    #[test]
+    fn refused_has_a_banner_naming_the_exact_place() {
+        let findings = [
+            probe::Finding::new("C:\\tools\\bin", "it can be written"),
+            probe::Finding::new("C:\\other", "it can be listed"),
+        ];
+        let banner = judge(&findings, &[]).banner().expect("a banner");
+        assert!(banner.contains("C:\\tools\\bin"), "{banner}");
+        assert!(banner.contains("it can be written"), "{banner}");
+        assert!(banner.contains("(e mais 1)"), "{banner}");
     }
 
     #[tokio::test]

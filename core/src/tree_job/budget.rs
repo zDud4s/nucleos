@@ -1,7 +1,7 @@
 //! The daemon-side branch budget: the admission book's slots and the measured cost per layer.
 
 use crate::execution::admission::AdmissionBook;
-use crate::tree_job::model::Manifest;
+use crate::tree_job::model::{Manifest, TERMINAL_STATES};
 use serde_json::Value;
 
 /// What an unmeasured layer is assumed to cost, in GB (`seed_gb_per_layer` in the python).
@@ -127,11 +127,28 @@ fn same_root(a: &str, b: &str) -> bool {
     !a.is_empty() && norm(a) == norm(b)
 }
 
-/// The live leaves of one tree: the same count the per-tree cap makes (code branches in a live
-/// state, the root included, a gate waiting on load excluded).
+/// The live leaves of one tree for the project-wide leaf limit: code branches in a live state,
+/// without a gate waiting on load, the root, or a parent of an unfinished or queued child. Those
+/// two only wait on children, so counting them could fill the limit for good.
 pub fn live_leaves_in(manifest: &Manifest) -> usize {
+    let queued = manifest
+        .extra
+        .get("pending_starts")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|starts| starts.values())
+        .filter_map(|record| record["parent"].as_str());
+    let waiting: std::collections::BTreeSet<&str> = manifest
+        .branches
+        .values()
+        .filter(|branch| !TERMINAL_STATES.contains(&branch.state.as_str()))
+        .filter_map(|branch| branch.parent.as_deref())
+        .chain(queued)
+        .collect();
     super::http::live_code_branches(manifest)
         .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
+        .filter(|branch| branch.name != super::root::ROOT_BRANCH)
+        .filter(|branch| !waiting.contains(branch.name.as_str()))
         .count()
 }
 
@@ -554,6 +571,30 @@ mod tests {
     }
 
     #[test]
+    fn nodes_that_only_wait_on_children_hold_no_leaf() {
+        let mut tree = tree_with_leaves("t1", PROJECT, 1);
+        let root = crate::tree_job::root::ROOT_BRANCH;
+        for (name, parent) in [
+            (root, None),
+            ("splitter", None),
+            ("child", Some("splitter")),
+            ("queuer", None),
+        ] {
+            let mut branch = crate::tree_job::model::Branch::new(name, &[], LAYER, None);
+            branch.state = "building".to_owned();
+            branch.parent = parent.map(str::to_owned);
+            tree.branches.insert(name.to_owned(), branch);
+        }
+        tree.extra.insert(
+            "pending_starts".to_owned(),
+            serde_json::json!({ "later": { "parent": "queuer" } }),
+        );
+
+        // `leaf-0` and `child` work; the root, `splitter` and `queuer` only wait.
+        assert_eq!(live_leaves_in(&tree), 2);
+    }
+
+    #[test]
     fn a_leaf_in_one_tree_waits_when_other_trees_fill_the_global_limit() {
         // Each tree is under the per-tree cap of 4; together they hold 4.
         let live = live_leaves_in(&tree_with_leaves("t2", PROJECT, 2))
@@ -586,7 +627,7 @@ mod tests {
 
     #[test]
     fn the_root_and_docs_are_never_refused_by_the_global_limit() {
-        // The root is what `tree_launch` and the launchers open: it counts, it is not refused.
+        // The root is what `tree_launch` and the launchers open: it is never refused.
         let root = leaf_limit_verdict(admitted(), crate::tree_job::root::ROOT_BRANCH, LAYER, 9, 4);
         let docs = leaf_limit_verdict(admitted(), "notes", "docs", 9, 4);
 

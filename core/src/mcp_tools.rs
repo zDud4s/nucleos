@@ -3240,6 +3240,8 @@ mod tests {
         let mut args = serde_json::json!({
             "id": "tree-1",
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": "feat/tree",
             "project_root": "C:/repo",
         });
@@ -3274,7 +3276,14 @@ mod tests {
     #[test]
     fn tree_launch_body_carries_every_field_of_the_daemon_route() {
         let body = tree_launch_args(None).into_body();
-        for field in ["id", "goal", "feature_branch", "project_root"] {
+        for field in [
+            "id",
+            "goal",
+            "title",
+            "purpose",
+            "feature_branch",
+            "project_root",
+        ] {
             assert!(body[field].is_string(), "{field} missing from {body}");
         }
         assert!(body["project_id"].is_null(), "{body}");
@@ -3286,6 +3295,8 @@ mod tests {
         let mut args = serde_json::json!({
             "id": "tree-2",
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": "feat/tree",
             "project_root": "C:/repo",
             "after": "tree-1",
@@ -3305,6 +3316,8 @@ mod tests {
         let mut args = serde_json::json!({
             "id": "tree-3",
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Ship the feature to the owner",
             "feature_branch": "feat/tree",
             "project_root": "C:/repo",
             "engine": "codex",
@@ -3774,6 +3787,10 @@ mod tests {
         assert!(
             verify_properties.contains_key("task_id"),
             "verify lost its task_id"
+        );
+        assert!(
+            verify_properties.contains_key("force"),
+            "verify lost its force"
         );
     }
 

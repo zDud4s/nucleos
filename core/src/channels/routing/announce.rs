@@ -5,11 +5,12 @@
 use chrono::{DateTime, Utc};
 use nucleos_base::notify_policy::Policy;
 use sqlx::SqlitePool;
-use std::collections::BTreeMap;
 
+use super::category::category_of;
 use super::policy::{passes, resolved_policy};
 use crate::channels::outbox::{self, Class, NewAction, Subject};
 use crate::channels::strings::{self, Text};
+use crate::channels::topics::TopicMap;
 use crate::channels::{access, contract, registry, tokens};
 use crate::state::AppState;
 
@@ -45,20 +46,19 @@ fn capture_subject(kind: &str, subject: Option<&str>) -> Option<Subject> {
     Some(Subject::Capture(id))
 }
 
-/// Where one feed line goes: a mapped project thread when the channel has threads, otherwise the
-/// home conversation, with the project named in front. Returns the conversation and the text.
-fn destination(row: &FeedRow, home: &str, projects: &BTreeMap<String, String>) -> (String, String) {
+/// Where one feed line goes: the topic of its category (see [`TopicMap::destination`]), the home
+/// conversation for Geral or with no topic. The project is named in front wherever it lands.
+/// Returns the conversation and the text.
+fn destination(row: &FeedRow, home: &str, topics: &TopicMap) -> (String, String) {
+    let conversation = topics.destination(category_of(&row.2), home).to_owned();
     let text = feed_text(&row.2, &row.3);
     let Some(project) = row.1.as_deref().filter(|p| !p.is_empty()) else {
-        return (home.to_owned(), text);
+        return (conversation, text);
     };
-    if let Some(thread) = projects.get(project) {
-        return (thread.clone(), text);
-    }
     let prefix = strings::render(&Text::ProjectPrefix {
         project: project.to_owned(),
     });
-    (home.to_owned(), format!("{prefix}{text}"))
+    (conversation, format!("{prefix}{text}"))
 }
 
 /// Advances the feed cursor of `channel` to at least `to`.
@@ -110,17 +110,9 @@ pub(super) async fn announce_feed(
         return Ok(0);
     };
     let threads = registry::capabilities(state, primary).await.threads;
-    let projects = if threads {
-        state
-            .channels
-            .config(primary)
-            .map(|config| config.projects)
-            .unwrap_or_default()
-    } else {
-        BTreeMap::new()
-    };
 
     let mut policy: Option<Policy> = None;
+    let mut topics: Option<TopicMap> = None;
     let mut announced = 0u32;
     loop {
         let cursor: i64 =
@@ -156,11 +148,32 @@ pub(super) async fn announce_feed(
             );
         }
         let policy = policy.as_ref().expect("policy was just loaded");
+        // Topics need a channel with threads; the map is loaded once per pass, like the policy.
+        if topics.is_none() {
+            let loaded = if threads {
+                let configured = state
+                    .channels
+                    .config(primary)
+                    .map(|config| config.topics)
+                    .unwrap_or_default();
+                // Fail open, as the policy does: without topics every line still reaches home.
+                TopicMap::load(pool, primary, &configured)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(error = %e, primary, "topics unreadable, using home");
+                        TopicMap::default()
+                    })
+            } else {
+                TopicMap::default()
+            };
+            topics = Some(loaded);
+        }
+        let topics = topics.as_ref().expect("topics were just loaded");
 
         let mut tx = pool.begin().await?;
         let mut batch = 0u32;
         for row in rows.iter().filter(|row| passes(policy, &row.2)) {
-            let (conversation, text) = destination(row, &home, &projects);
+            let (conversation, text) = destination(row, &home, topics);
             outbox::enqueue(
                 &mut tx,
                 &contract::ConversationKey::new(primary, conversation),
@@ -312,7 +325,7 @@ pub(super) async fn announce_proposals(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
 
     use chrono::{SecondsFormat, TimeZone};
@@ -330,7 +343,7 @@ mod tests {
     }
 
     /// A state whose primary is `telegram`, configured, with a home and a seeded routing row.
-    /// `projects` are the channel's thread map; `threads` the capability its hello declared.
+    /// `projects` is the channel's project map; `threads` the capability its hello declared.
     async fn ready(threads: bool, projects: &[(&str, &str)], with_home: bool) -> AppState {
         let mut state = testkit::state().await;
         let map: BTreeMap<String, String> = projects
@@ -344,6 +357,7 @@ mod tests {
                 doctrine: None,
                 projects: map,
                 stream_edits: None,
+                ..Default::default()
             },
         );
         state.channels = Arc::new(ChannelsRuntime::with_configs(configs));
@@ -601,36 +615,157 @@ mod tests {
         assert_eq!(sent(&state).await.len(), 1);
     }
 
-    #[tokio::test]
-    async fn route_feed_project_row_goes_to_mapped_thread_or_prefixed_home() {
-        // With threads: the mapped project goes to its thread, plain; an unmapped one is prefixed.
-        let state = ready(true, &[("alpha", "-100:5")], true).await;
-        line(&state, Some("alpha"), "job_done", "a", None).await;
-        line(&state, Some("beta"), "job_done", "b", None).await;
-        routing::route_once(&state, now(), feed_only())
+    const ALL_TOPICS: [(&str, &str); 5] = [
+        ("trabalho", "-100:1"),
+        ("verificacao", "-100:2"),
+        ("limpeza", "-100:3"),
+        ("falhas", "-100:4"),
+        ("outros", "-100:5"),
+    ];
+
+    /// Replaces the channel's configured topics, keeping the rest of its document.
+    fn set_topics(state: &AppState, topics: &[(&str, &str)]) {
+        let mut configs = state.channels.configs.write().unwrap();
+        configs.get_mut("telegram").unwrap().topics = topics
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+    }
+
+    /// Routes the feed once and returns `(conversation, text)` of every outbox row.
+    async fn routed(state: &AppState) -> Vec<(String, String)> {
+        routing::route_once(state, now(), feed_only())
             .await
             .unwrap();
-        let rows = sent(&state).await;
+        sent(state)
+            .await
+            .into_iter()
+            .map(|row| (row.0, row.1))
+            .collect()
+    }
+
+    fn pair(conversation: &str, text: &str) -> (String, String) {
+        (conversation.to_owned(), text.to_owned())
+    }
+
+    #[tokio::test]
+    async fn route_feed_geral_kinds_stay_home_with_every_topic_configured() {
+        let state = ready(true, &[], true).await;
+        set_topics(&state, &ALL_TOPICS);
+        for kind in [
+            "tree_needs_owner",
+            "account_needs_login",
+            "account_pinned_blocked",
+            "decision_triage_item",
+        ] {
+            line(&state, None, kind, "x", None).await;
+        }
+        let rows = routed(&state).await;
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|row| row.0 == HOME), "{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn route_feed_goes_to_the_category_topic_with_the_project_prefix() {
+        let state = ready(true, &[], true).await;
+        set_topics(&state, &ALL_TOPICS);
+        line(&state, None, "worktree_removed", "a", None).await;
+        line(&state, None, "session_wake_failed", "b", None).await;
+        line(&state, None, "verify_wake_refused", "c", None).await;
+        line(&state, Some("alpha"), "node_done", "d", None).await;
+        line(&state, None, "never_heard_of_it", "e", None).await;
+        line(&state, None, crate::capture::digest::FEED_KIND, "f", None).await;
+        line(&state, Some("alpha"), "tree_needs_owner", "g", None).await;
+        let rows = routed(&state).await;
         assert_eq!(
-            (rows[0].0.as_str(), rows[0].1.as_str()),
-            ("-100:5", "job_done: a")
+            rows,
+            vec![
+                pair("-100:3", "worktree_removed: a"),
+                pair("-100:4", "session_wake_failed: b"),
+                pair("-100:2", "verify_wake_refused: c"),
+                pair("-100:1", "[alpha] node_done: d"),
+                pair("-100:5", "never_heard_of_it: e"),
+                pair("-100:5", "f"),
+                pair(HOME, "[alpha] tree_needs_owner: g"),
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn route_feed_without_a_category_topic_falls_back_to_outros_then_home() {
+        let state = ready(true, &[], true).await;
+        set_topics(&state, &[("outros", "-100:5")]);
+        line(&state, Some("alpha"), "node_done", "a", None).await;
         assert_eq!(
-            (rows[1].0.as_str(), rows[1].1.as_str()),
-            (HOME, "[beta] job_done: b")
+            routed(&state).await,
+            vec![pair("-100:5", "[alpha] node_done: a")]
         );
 
-        // Without threads the mapping is ignored: home, prefixed.
-        let state = ready(false, &[("alpha", "-100:5")], true).await;
+        let state = ready(true, &[], true).await;
+        line(&state, Some("alpha"), "node_done", "a", None).await;
+        assert_eq!(
+            routed(&state).await,
+            vec![pair(HOME, "[alpha] node_done: a")]
+        );
+    }
+
+    #[tokio::test]
+    async fn route_feed_ignores_topics_on_a_channel_without_threads() {
+        let state = ready(false, &[], true).await;
+        set_topics(&state, &ALL_TOPICS);
+        line(&state, Some("alpha"), "node_done", "a", None).await;
+        assert_eq!(
+            routed(&state).await,
+            vec![pair(HOME, "[alpha] node_done: a")]
+        );
+    }
+
+    #[tokio::test]
+    async fn route_feed_projects_map_no_longer_decides_the_destination() {
+        let state = ready(true, &[("alpha", "-100:9")], true).await;
         line(&state, Some("alpha"), "job_done", "a", None).await;
-        routing::route_once(&state, now(), feed_only())
+        assert_eq!(
+            routed(&state).await,
+            vec![pair(HOME, "[alpha] job_done: a")]
+        );
+    }
+
+    #[tokio::test]
+    async fn route_feed_muted_kind_reaches_no_topic_and_the_cursor_advances() {
+        let state = ready(true, &[], true).await;
+        set_topics(&state, &ALL_TOPICS);
+        let muted = Policy {
+            families: Vec::new(),
+            kinds: vec![Rule {
+                selector: "node_done".into(),
+                enabled: false,
+            }],
+        };
+        routing::put_channel_policy(&state.pool, "telegram", &muted, now())
             .await
             .unwrap();
+        let last = line(&state, Some("alpha"), "node_done", "quiet", None).await;
+        assert!(routed(&state).await.is_empty());
+        assert_eq!(feed_cursor(&state).await, last);
+    }
+
+    #[tokio::test]
+    async fn route_proposals_go_home_even_with_topics_configured() {
+        let state = ready(true, &[], true).await;
+        set_topics(&state, &ALL_TOPICS);
+        crate::proposals::create_action_approval(&state.pool, 1, None, None, "Bash", "why", None)
+            .await
+            .unwrap();
+        crate::proposals::create_refused_action(&state.pool, 1, None, "Bash", "no", None, None)
+            .await
+            .unwrap();
+        let report = routing::route_once(&state, now(), proposals_only())
+            .await
+            .unwrap();
+        assert_eq!(report.proposals, 2);
         let rows = sent(&state).await;
-        assert_eq!(
-            (rows[0].0.as_str(), rows[0].1.as_str()),
-            (HOME, "[alpha] job_done: a")
-        );
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.0 == HOME), "{rows:?}");
     }
 
     #[tokio::test]

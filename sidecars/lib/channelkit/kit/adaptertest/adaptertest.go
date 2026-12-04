@@ -97,6 +97,8 @@ func lacks(c contract.Capabilities, capability string) bool {
 		return !c.Threads
 	case "reply_to":
 		return !c.ReplyTo
+	case "topics":
+		return !c.Topics
 	case "media_out":
 		return !has(c.MediaOut, contract.MediaFile) || !has(c.MediaOut, contract.MediaAudio)
 	}
@@ -133,6 +135,7 @@ func diff(a, b contract.Capabilities) []string {
 	add("typing", a.Typing == b.Typing)
 	add("threads", a.Threads == b.Threads)
 	add("reply_to", a.ReplyTo == b.ReplyTo)
+	add("topics", a.Topics == b.Topics)
 	add("max_text", reflect.DeepEqual(a.MaxText, b.MaxText))
 	add("media_in", sameKinds(a.MediaIn, b.MediaIn))
 	add("media_out", sameKinds(a.MediaOut, b.MediaOut))
@@ -217,6 +220,9 @@ func guardProblems(caps contract.Capabilities, sc []fixtures.Scenario) []string 
 	}
 	if caps.Edit {
 		check("edit", contract.Edit{ID: 1, Conversation: "c", Target: 1, TargetPlatformRefs: []string{"1"}, Parts: text})
+	}
+	if caps.Topics {
+		check("topics", contract.CreateTopic{ID: 1, Conversation: "c", Name: "n"})
 	}
 	for _, kind := range caps.MediaOut {
 		for _, p := range fullSendParts(sc) {
@@ -313,7 +319,16 @@ func executeValid(ctx context.Context, ad kit.Adapter) (executed int, skipped, p
 // kit cannot render, so parts stand for pieces; an adapter that refuses an edit whose
 // shapes match still fails.
 func executeOne(ctx context.Context, ad kit.Adapter, a contract.Action) error {
-	_, err := ad.Execute(ctx, a)
+	var err error
+	if ct, ok := a.(contract.CreateTopic); ok {
+		creator, ok := ad.(kit.TopicCreator)
+		if !ok {
+			return errors.New("topics is declared but the adapter does not implement kit.TopicCreator")
+		}
+		_, err = creator.CreateTopic(ctx, ct.Conversation, ct.Name)
+	} else {
+		_, err = ad.Execute(ctx, a)
+	}
 	if err == nil {
 		return nil
 	}

@@ -55,7 +55,8 @@ export type StateDomain =
   | "knowledge"
   | "context_fit"
   | "sidecar"
-  | "channel";
+  | "channel"
+  | "channel_topic";
 
 export interface StateReading {
   tone: BadgeTone;
@@ -240,6 +241,8 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     work_tree_stalled: { tone: "paused", label: "node tree stalled" },
     // The audit before a spec's tree could not run (`spec_backlog/finish.rs`): the spec went on unaudited, said once.
     spec_audit_unavailable: { tone: "info", label: "spec audit unavailable" },
+    // A channel could not give a category its topic (`channels/topics`): lines go elsewhere, said once.
+    channel_topics_unavailable: { tone: "info", label: "channel topics unavailable" },
     // Runs.
     run_retry: { tone: "info", label: "run retried" },
     run_failed_final: { tone: "danger", label: "run failed for good" },
@@ -719,6 +722,18 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
   },
 
   /**
+   * The forum topic of one category (`GET /channels/{channel}/topics`, `core/src/channels/topics/`).
+   * `stale` is a topic waiting to be replaced, so it is pending; `unavailable` stops that category
+   * reaching its own topic and takes the failure tone.
+   */
+  channel_topic: {
+    creating: { tone: "pending", label: "Creating" },
+    active: { tone: "active", label: "Active" },
+    stale: { tone: "pending", label: "Stale" },
+    unavailable: { tone: "danger", label: "Unavailable" },
+  },
+
+  /**
    * A council's run status — `core/src/council.rs:23-26`.
    *
    * `running` gets the pending tone rather than an active one: nothing has been
@@ -933,6 +948,8 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
  */
 const ABSENT: Partial<Record<StateDomain, StateReading>> = {
   gate: { tone: "off", label: "no gate configured" },
+  /** A category the daemon has not made a topic for yet. */
+  channel_topic: { tone: "off", label: "Not created", provisional: true },
   /**
    * A NULL `triage_class` (`core/src/integrations/email.rs:791`) is a message triage has
    * not reached yet, not a message that was read and found to be nothing —

@@ -27,7 +27,7 @@ const CLAIM_TICKET_LEAF: &str = "When a ticket is offered to you and it is indep
 const LEAF_TOO_LARGE: &str = "You are a leaf and a leaf does not open branches. If the work is too large for this node, make the best leaf you can and say in your report summary that your context ran out and list the work left.";
 
 /// The first line of every node prompt, the root's included, and the marker that makes
-/// `node_prompt` a no-op on a stored prompt.
+/// `node_prompt_with_spec` a no-op on a stored prompt.
 pub(super) const HEADLESS_PREAMBLE: &str = "You are a headless node of a tree: ignore conductor routing, `manual:`, `/compact` and `wait_advice`; this prompt and your cockpit are your instructions.";
 
 const NODE_PROMPT_HEADER: &str = HEADLESS_PREAMBLE;
@@ -45,11 +45,11 @@ pub(super) const ORCHESTRATOR_READING_RULES: &str = "Before adding a module, Gre
 const RED_EXPECTED_RULE: &str = "If you write tests that the gate must see red (the RED half of RED/GREEN), close with `red_expected: [<test names>]` in your report: the gate of that commit must be red on exactly those tests, which counts as success and spends no fix. You never run the tests yourself.";
 
 /// What every node, root included, is told about problems outside its owned paths. Appended once
-/// by `node_prompt` and by `root_prompt`.
+/// by `node_prompt_with_spec` and by `root_prompt`.
 pub(super) const TICKET_RULES: &str = "Problems outside your owned paths are not yours to fix. Report them with mcp__nucleos__task_report (key, title, paths), do the part of your work that does not depend on the fix, and do not wait in-run (a headless run has nobody to wake it). A prerequisite on an unlanded sibling uses the `waits-for:` first line of `## Blocked reason` (see Autonomy); otherwise, if you cannot continue without the fix, close the node `blocked` and name the ticket key on a later line of `## Blocked reason`. If you truly need a path you do not own, ask your parent with node_update widen_paths; if a sibling owns it you are refused: report a ticket and it goes to that sibling. Shared files (core/AGENTS.md, ask_daemon.py, core/migrations/) you may edit. A repeated migration number or an unresolved conflict at land is a ticket, not yours to renumber or resolve twice. When a ticket is offered to you and it is independent of your work, claim it and start a branch (a leaf) for it with tree_branch_start, then carry on. The daemon launches a new tree for a ticket nobody claims; it never starts a leaf for one you hold.";
 
 /// What every node is told about cargo and formatting: the one leaf cargo rule, verbatim.
-pub(super) const FORMAT_RULES: &str = "A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`. It fails open only when the check cannot run (broker/spawn/timeout/infra error); when `check_invariants.py` runs and reports a MODULE_MAP.md row missing or misplaced, or a file past its size ceiling, fix it before `node_close` (missing rows: `python scripts/fix_module_map.py`; size overrun: split the file, never raise the baseline silently) and re-run until clean. Never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`.";
+pub(crate) const FORMAT_RULES: &str = "A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`. It fails open only when the check cannot run (broker/spawn/timeout/infra error); when `check_invariants.py` runs and reports a MODULE_MAP.md row missing or misplaced, or a file past its size ceiling, fix it before `node_close` (missing rows: `python scripts/fix_module_map.py`; size overrun: split the file, never raise the baseline silently) and re-run until clean. Never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`.";
 
 /// Built-in tools a leaf never calls, so its CLI starts without their schemas. Its prompt and
 /// `wf-leaf` allow only Bash, Read, Edit, Write, Glob, Grep and the node tools.
@@ -66,10 +66,8 @@ pub(super) fn node_schema_diet(kind: &str) -> Vec<String> {
     }
 }
 
-/// Gives a tree node the protocol it needs to split work and report its result.
-///
-/// A relaunch receives the already stored prompt, so the marker must make this a no-op after the
-/// first launch rather than accumulating a second copy of the instructions.
+/// `node_prompt_with_spec` for a tree with no spec path, as the tests build it.
+#[cfg(test)]
 pub(super) fn node_prompt(
     node_id: &str,
     root_id: &str,
@@ -81,7 +79,11 @@ pub(super) fn node_prompt(
     node_prompt_with_spec(node_id, root_id, tree_job_id, kind, task, report_file, None)
 }
 
-/// `node_prompt` plus the tree's spec path, which the autonomy block points the node at.
+/// Gives a tree node the protocol it needs to split work and report its result. `spec_path` is the
+/// tree's spec, which the autonomy block points the node at.
+///
+/// A relaunch receives the already stored prompt, so the marker must make this a no-op after the
+/// first launch rather than accumulating a second copy of the instructions.
 pub(super) fn node_prompt_with_spec(
     node_id: &str,
     root_id: &str,
@@ -322,6 +324,8 @@ pub async fn apply(
 /// is not finished (they stay `running` after reporting, until the driver closes them), and every
 /// node of a job whose manifest cannot be read (named in the feed, once per job).
 pub async fn reconcile_running(pool: &SqlitePool) -> Result<Vec<String>, NodeRunError> {
+    // Every pass, run-end wake or sweep tick, also journals the runs that ended since the last one.
+    crate::tree_journal::facts_runs::sync_closed_runs(pool).await;
     let candidates: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT id, tree_job_id, run_id FROM work_nodes
          WHERE status = 'running' AND tree_job_id IS NOT NULL AND run_id IS NOT NULL",
@@ -387,6 +391,7 @@ pub async fn reconcile_running(pool: &SqlitePool) -> Result<Vec<String>, NodeRun
         .await?
         .rows_affected();
         if changed == 1 {
+            crate::work_nodes::journal_daemon_close(pool, &id).await;
             marked.push(id);
         }
     }
@@ -669,7 +674,7 @@ pub async fn launch_resuming(
         refuse_engine_change(previous.as_deref(), &tree.launch)?;
         keep_engine(previous.as_deref(), &mut tree.launch);
     }
-    let run_id = match tree_run {
+    let created = match tree_run {
         Some((project_id, project_root, tree)) => {
             let (prompt, session) = match resume {
                 Some((session, continuation)) => (continuation, Some(session)),
@@ -694,15 +699,20 @@ pub async fn launch_resuming(
                 root_id,
                 node_kind == crate::work_nodes::KIND_LEAF,
             )
-            .await?
+            .await
         }
         None => {
             crate::execution::runs::create_run_with_worktree_box(
                 state, prompt, project_id, cwd, mode, false,
             )
-            .await?
+            .await
         }
     };
+    // A launch the account limits refused is a brake that touched this node's branch.
+    if let Err(crate::execution::runs::CreateRunError::AccountLimit(message)) = &created {
+        crate::tree_journal::facts_runs::brake(pool, node_id, message).await;
+    }
+    let run_id = created?;
 
     sqlx::query(
         "UPDATE tree_transitions SET result = ? WHERE node_id = ? AND transition = ? AND key = ?",
@@ -730,6 +740,7 @@ pub async fn launch_resuming(
         .bind(run_id)
         .execute(pool)
         .await?;
+    crate::tree_journal::facts_runs::run_opened(pool, node_id, run_id).await;
     Ok(run_id)
 }
 
@@ -1136,6 +1147,60 @@ mod tests {
         assert_eq!(reconciled(&pool).await, ["node-1"]);
 
         assert_failed_naming_run(&pool, "node-1", DEAD_RUN).await;
+    }
+
+    #[tokio::test]
+    async fn a_node_whose_run_died_gets_the_daemon_close_entry() {
+        let pool = pool_with_job().await;
+        seed_run(&pool, DEAD_RUN, "interrupted").await;
+        seed_node(&pool, "node-1", "running", Some(JOB), Some(DEAD_RUN)).await;
+
+        assert_eq!(reconciled(&pool).await, ["node-1"]);
+
+        let entries = crate::tree_journal::list_tree(&pool, JOB).await.unwrap();
+        let close: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.kind == crate::tree_journal::Kind::Close)
+            .collect();
+        assert_eq!(close.len(), 1);
+        assert_eq!(close[0].author, "daemon");
+        assert_eq!(close[0].node_id.as_deref(), Some("node-1"));
+        assert_eq!(close[0].text, "node ended without closing");
+    }
+
+    #[tokio::test]
+    async fn a_finished_run_is_journaled_once_with_its_tokens_and_cost() {
+        let pool = pool_with_job().await;
+        seed_run(&pool, DEAD_RUN, "completed").await;
+        sqlx::query(
+            "UPDATE runs SET cost_usd = 1.5, input_tokens = 10, output_tokens = 20, \
+             cache_read_tokens = 30, cache_creation_tokens = 40 WHERE id = ?",
+        )
+        .bind(DEAD_RUN)
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_node(&pool, "node-1", "running", Some(JOB), Some(DEAD_RUN)).await;
+        crate::tree_journal::facts_runs::run_opened(&pool, "node-1", DEAD_RUN).await;
+
+        reconciled(&pool).await;
+        reconciled(&pool).await;
+
+        let entries = crate::tree_journal::list_tree(&pool, JOB).await.unwrap();
+        let closed: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.kind == crate::tree_journal::Kind::RunClosed)
+            .collect();
+        assert_eq!(closed.len(), 1, "a run closes once in the journal");
+        let payload = closed[0].payload.as_ref().unwrap();
+        assert_eq!(payload["tokens"], 100);
+        assert_eq!(payload["cost_usd"], 1.5);
+        assert_eq!(payload["status"], "completed");
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.kind == crate::tree_journal::Kind::RunOpened)
+        );
     }
 
     #[tokio::test]

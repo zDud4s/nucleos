@@ -68,6 +68,8 @@ pub enum LandingError {
     Refused(String),
     /// `land::submit` refused the landing; the text is its own.
     LandRefused(String),
+    /// `land::submit` found the feature branch already part of the target: not a failure.
+    NothingToLand(String),
     /// The branch's uncommitted work could not be committed, so nothing was queued.
     Checkpoint(String),
     Store(StoreError),
@@ -80,7 +82,9 @@ impl fmt::Display for LandingError {
             LandingError::UnknownBranch(name) => write!(f, "unknown branch {name}"),
             LandingError::InvalidFindings(reason) => write!(f, "invalid findings: {reason}"),
             LandingError::Refused(reason) => write!(f, "{reason}"),
-            LandingError::LandRefused(reason) => write!(f, "landing refused: {reason}"),
+            LandingError::LandRefused(reason) | LandingError::NothingToLand(reason) => {
+                write!(f, "landing refused: {reason}")
+            }
             LandingError::Checkpoint(reason) => {
                 write!(f, "could not commit the branch's work: {reason}")
             }
@@ -346,7 +350,21 @@ pub async fn gate_branch(
         .get_mut(branch)
         .ok_or_else(|| LandingError::UnknownBranch(branch.to_owned()))?;
     let result = apply_gate_verdict(held, &verdict)?;
+    let gate_index = held.gates.len().saturating_sub(1);
+    let gate_entry = held.gates.last().cloned();
+    let gate_node = held.node_id.clone();
     persist(&executor.pool, job).await?;
+    if let Some(entry) = gate_entry {
+        super::journal_facts::gate(
+            &executor.pool,
+            &job.id,
+            branch,
+            gate_node.as_deref(),
+            gate_index,
+            &entry,
+        )
+        .await;
+    }
     Ok(result)
 }
 
@@ -789,6 +807,8 @@ pub async fn settle_merge(
             let recovered_node = held.node_id.clone();
             let recovered_worktree = held.worktree.clone();
             persist(pool, job).await?;
+            super::journal_facts::merge(pool, &job.id, branch, recovered_node.as_deref(), &sha)
+                .await;
             // A branch that failed a verification and then passed one is a lesson; fail open.
             if let (Some(node_id), Some(worktree)) = (recovered_node, recovered_worktree)
                 && let Err(error) =
@@ -841,7 +861,8 @@ pub fn check_may_land(manifest: &Manifest) -> Result<(), LandingError> {
 /// Admits the landing of the feature branch into the project's integration branch through
 /// `land::submit` and records its id, which a second call answers without queuing again. Admission
 /// is not landing: the job stays live until `settle_land` sees the queue succeed. A refusal from
-/// `land::submit` is recorded as `land_refusal` and returned as `LandRefused`. `origin`: see the
+/// `land::submit` is recorded as `land_refusal` and returned as `LandRefused`; "nothing to land"
+/// is not recorded and is returned as `NothingToLand`. `origin`: see the
 /// module doc (`Origin::Shell`, so the claims gate applies).
 pub async fn land_job(
     pool: &SqlitePool,
@@ -869,8 +890,13 @@ pub async fn land_job(
         Ok(id) => {
             job.manifest.extra.insert("land_id".to_owned(), json!(id));
             job.manifest.extra.remove("land_refusal");
+            // An earlier request's failure is not this one's.
+            job.manifest.extra.remove("land_failure");
             persist(pool, job).await?;
             Ok(id)
+        }
+        Err(refusal @ crate::execution::land::LandRefusal::NothingToLand(..)) => {
+            Err(LandingError::NothingToLand(refusal.message().to_owned()))
         }
         Err(refusal) => {
             let reason = refusal.message().to_owned();
@@ -896,6 +922,37 @@ pub enum LandSettlement {
     Pending,
 }
 
+/// Ends a job as landed: the one path for a queue success and for work found already on the
+/// integration branch. The caller writes the `Estado:` files.
+pub(super) async fn finish_landed(
+    pool: &SqlitePool,
+    job: &mut TreeJob,
+    sha: Option<&str>,
+) -> Result<(), LandingError> {
+    job.state = JOB_TERMINAL_STATE.to_owned();
+    job.manifest.state = JOB_TERMINAL_STATE.to_owned();
+    job.manifest.extra.remove("land_failure");
+    job.manifest.extra.remove("land_refusal");
+    super::land_conflict::clear_grace(job);
+    if let Some(sha) = sha {
+        job.manifest.extra.insert("land_sha".to_owned(), json!(sha));
+    }
+    persist(pool, job).await?;
+    super::obsolete::close_tree_logged(pool, &job.id, &super::obsolete::tree_end_reason(job)).await;
+    // The specs this tree was opened for record that it landed.
+    crate::spec_backlog::estado::record_landed(pool, &job.id, sha).await;
+    // A `fix/ticket-N` tree that landed on the integration branch closes ticket N. With no
+    // request of its own, the tickets are matched against the merged branches instead.
+    if job.manifest.extra.contains_key("land_id") {
+        super::ticket_end::on_tree_landed(pool, job).await;
+    } else {
+        super::ticket_end::on_tree_landed_elsewhere(pool, job).await;
+    }
+    // The conflict ticket the landing opened (if any) is resolved: the tree landed.
+    super::land_conflict::close_ticket(pool, job).await;
+    Ok(())
+}
+
 /// Reads the outcome of the queued landing for up to `wait`. Only a success finishes the job. A
 /// failure is recorded as `land_failure` and drops the landing id so `land_job` can try again; a
 /// conflict keeps the id, because the conflict resolver owns that request and may still land it
@@ -915,27 +972,7 @@ pub async fn settle_land(
     match settle_request(pool, id, wait, false).await? {
         RequestEnd::Pending => Ok(LandSettlement::Pending),
         RequestEnd::Succeeded(sha) => {
-            job.state = JOB_TERMINAL_STATE.to_owned();
-            job.manifest.state = JOB_TERMINAL_STATE.to_owned();
-            job.manifest.extra.remove("land_failure");
-            job.manifest.extra.remove("land_refusal");
-            super::land_conflict::clear_grace(job);
-            if let Some(sha) = &sha {
-                job.manifest.extra.insert("land_sha".to_owned(), json!(sha));
-            }
-            persist(pool, job).await?;
-            super::obsolete::close_tree_logged(
-                pool,
-                &job.id,
-                &super::obsolete::tree_end_reason(job),
-            )
-            .await;
-            // The specs this tree was opened for record that it landed.
-            crate::spec_backlog::estado::record_landed(pool, &job.id, sha.as_deref()).await;
-            // A `fix/ticket-N` tree that landed on the integration branch closes ticket N.
-            super::ticket_end::on_tree_landed(pool, job).await;
-            // The conflict ticket the landing opened (if any) is resolved: the tree landed.
-            super::land_conflict::close_ticket(pool, job).await;
+            finish_landed(pool, job, sha.as_deref()).await?;
             Ok(LandSettlement::Finished { sha })
         }
         RequestEnd::Failed { reason, escalated } => {
@@ -2760,13 +2797,17 @@ mod tests {
         assert_eq!(request_count(&h.pool).await, 1);
     }
 
-    /// `feat/tree` is `master`, so `land::submit` answers `LandRefusal::NothingToLand`.
+    /// The declared integration branch does not exist, so `land::submit` refuses.
     #[tokio::test]
     async fn a_land_refusal_keeps_the_job_live_and_returns_and_records_the_reason() {
         let _lock = test_env_lock();
         let (_container, repo) = fresh_repo("nucleos-landing-refusal-");
         assert!(git_in(&repo, &["branch", "feat/tree"]));
         let h = harness(&repo).await;
+        sqlx::query("UPDATE autopilot_state SET integration_branch = 'gone'")
+            .execute(&h.pool)
+            .await
+            .unwrap();
         let mut job = saved_job(
             &h.pool,
             manifest_for_repo(&repo, vec![branch_at("api", "merged")]),
@@ -2785,7 +2826,7 @@ mod tests {
         let Err(LandingError::LandRefused(reason)) = result else {
             panic!("expected a land refusal, got {result:?}");
         };
-        assert!(reason.contains("nothing to land"), "{reason}");
+        assert!(reason.contains("does not exist"), "{reason}");
         assert_eq!(job.state, "open");
         assert_eq!(job.manifest.state, "open");
         assert_eq!(job.manifest.extra["land_refusal"], json!(reason));
@@ -2800,6 +2841,36 @@ mod tests {
             "persisted"
         );
         assert_eq!(listed_ids(&h.pool).await, ["job-1"]);
+    }
+
+    /// `feat/tree` is `master`: told apart by its variant, and not recorded as a refusal.
+    #[tokio::test]
+    async fn nothing_to_land_is_its_own_error_and_records_no_refusal() {
+        let _lock = test_env_lock();
+        let (_container, repo) = fresh_repo("nucleos-landing-nothing-");
+        assert!(git_in(&repo, &["branch", "feat/tree"]));
+        let h = harness(&repo).await;
+        let mut job = saved_job(
+            &h.pool,
+            manifest_for_repo(&repo, vec![branch_at("api", "merged")]),
+        )
+        .await;
+
+        let result = land_job(
+            &h.pool,
+            &h.resolved,
+            &mut job,
+            land_deadline(),
+            Origin::Daemon,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(LandingError::NothingToLand(_))),
+            "{result:?}"
+        );
+        assert!(!job.manifest.extra.contains_key("land_refusal"));
+        assert_eq!(request_count(&h.pool).await, 0);
     }
 
     #[tokio::test]

@@ -2,16 +2,19 @@
 //! owner commands of the Windows sandbox (plan 2026-11-11, phase 3a-install).
 //!
 //! - `--install-sandbox` creates the group, the pool `nucleos-sbx-1..N` and the out-of-pool accounts through
-//!   `sandbox::win::install` (every change is on the install list before it is made).
+//!   `sandbox::win::install` (every change is on the install list before it is made), then adds the file
+//!   access entries through `sandbox::win::grants`. With `--rescan` it only adds the missing entries. With
+//!   `--dry-run` (either form) it prints every planned entry and changes nothing.
 //! - `--uninstall-sandbox` reverts that list and drops the unit bindings, whose accounts are gone.
 //! - `--sandbox-gc` releases the account of every unit that no longer exists and reports the quarantined ones
 //!   (a quarantined account is never released here: the owner clears it).
 //!
-//! All three need an elevated process. The two that edit `nucleos.db` (uninstall, gc) also refuse, exit 3, while
-//! a daemon answers on this environment's port - the same rule and probe as `--settings-reset`
-//! (`settings_cli`), as they do while another process holds the data directory's instance lock. Off Windows every
-//! call answers "unsupported". Flag parsing is pure ([`invocation`]).
-//! `SandboxStatus` is untouched: it stays `NoBackend`.
+//! All but a dry run need an elevated process, and install, rescan, uninstall and gc refuse, exit 3, while a
+//! daemon answers on this environment's port - the same rule and probe as `--settings-reset` (`settings_cli`).
+//! The two that edit `nucleos.db` (uninstall, gc) also refuse while another process holds the data directory's
+//! instance lock. Off Windows every call answers "unsupported". Flag parsing is pure ([`invocation`]).
+//! `--sandbox-probe` (phase 3a-probe, `sandbox::probe`) needs no elevation and runs beside a live daemon.
+//! No command changes the effective `SandboxStatus`: it stays `NoBackend`.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::daemon_client;
@@ -29,6 +32,12 @@ pub const INSTALL_FLAG: &str = "--install-sandbox";
 pub const UNINSTALL_FLAG: &str = "--uninstall-sandbox";
 pub const GC_FLAG: &str = "--sandbox-gc";
 pub const POOL_SIZE_FLAG: &str = "--pool-size";
+pub const RESCAN_FLAG: &str = "--rescan";
+pub const DRY_RUN_FLAG: &str = "--dry-run";
+pub const PROBE_FLAG: &str = "--sandbox-probe";
+
+/// `--sandbox-probe` found no install to probe.
+pub const EXIT_NOT_INSTALLED: i32 = 7;
 
 /// The process is not elevated.
 pub const EXIT_NOT_ELEVATED: i32 = 5;
@@ -40,24 +49,35 @@ pub const MAX_POOL_SIZE: usize = 64;
 
 pub const USAGE: &str = "\
 usage: nucleos-core --install-sandbox [--pool-size N]
+       nucleos-core --install-sandbox --rescan
+       nucleos-core --install-sandbox [--rescan] --dry-run
        nucleos-core --uninstall-sandbox
        nucleos-core --sandbox-gc
+       nucleos-core --sandbox-probe
 
   --install-sandbox    create the 'NucleOS Sandbox' group, the pool nucleos-sbx-1..N (N: 1-64, default 16)
-                       and the probe/queue/triage accounts; passwords go to the credential manager
+                       and the probe/queue/triage accounts; passwords go to the credential manager;
+                       then add the file access entries
+  --rescan             scan again and add the entries for new targets, printing each path that would
+                       disarm the sandbox and how many objects were skipped
+  --dry-run            print every access entry the install or rescan would plan, and change nothing
+                       (no elevation needed). More than 64 planned entries is refused either way
   --uninstall-sandbox  revert everything the install list records and drop the unit bindings
   --sandbox-gc         release the account of every removed unit and report the quarantined ones
+  --sandbox-probe      try, as the probe account, what a sandbox must not be able to do, and run the
+                       daemon-side checks; one logon attempt, no elevation, a live daemon is expected
 
-Windows only, and every command needs an elevated shell. --uninstall-sandbox and --sandbox-gc edit the
-database, so they refuse while a daemon answers on this environment's port (NUCLEOS_PORT, else 8791) or
-another process holds the database's instance lock (nucleos.lock).
+Windows only. Every command but a dry run and the probe needs an elevated shell, and refuses
+while a daemon answers on this environment's port (NUCLEOS_PORT, else 8791); --uninstall-sandbox and
+--sandbox-gc also while another process holds the database's instance lock (nucleos.lock).
 
-exit codes: 0 done | 1 failed | 2 bad arguments | 3 a daemon is running | 4 no database | 5 not elevated | 6 unsupported platform";
+exit codes: 0 done | 1 failed | 2 bad arguments | 3 a daemon is running | 4 no database | 5 not elevated | 6 unsupported platform | 7 sandbox not installed
+--sandbox-probe: 0 every check ran and passed | 1 a check failed or did not run, or the probe could not run";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Invocation {
-    /// None of the three flags is present: `main` goes on to its other flags.
+    /// None of the command flags is present: `main` goes on to its other flags.
     NotSandbox,
     /// A flag is present and the rest does not parse. `run` turns it into exit 2.
     Usage(String),
@@ -65,13 +85,23 @@ pub enum Invocation {
         /// `None`: the default size.
         pool_size: Option<usize>,
     },
+    /// `--install-sandbox --rescan`: only the file access entries, for new targets.
+    Rescan,
+    /// `--install-sandbox [--rescan] --dry-run`: print the planned entries, change nothing.
+    DryRun {
+        rescan: bool,
+    },
     Uninstall,
     Gc,
+    /// `--sandbox-probe`.
+    Probe,
+    /// `--sandbox-probe --child`: the half that runs as the probe account.
+    ProbeChild,
 }
 
 /// One predicate for the guard in `cli.rs` and the parser, so they cannot be two lists.
 pub fn is_sandbox_flag(arg: &str) -> bool {
-    arg == INSTALL_FLAG || arg == UNINSTALL_FLAG || arg == GC_FLAG
+    arg == INSTALL_FLAG || arg == UNINSTALL_FLAG || arg == GC_FLAG || arg == PROBE_FLAG
 }
 
 /// PURE: parse `std::env::args().collect()` (program name first). Strict like `settings_cli::invocation`: the
@@ -89,7 +119,8 @@ pub fn invocation(args: &[String]) -> Invocation {
     };
     if commands.len() > 1 {
         return Invocation::Usage(
-            "give one of --install-sandbox, --uninstall-sandbox and --sandbox-gc".into(),
+            "give one of --install-sandbox, --uninstall-sandbox, --sandbox-gc and --sandbox-probe"
+                .into(),
         );
     }
     if at > 0 {
@@ -102,14 +133,26 @@ pub fn invocation(args: &[String]) -> Invocation {
     match operands[0].as_str() {
         INSTALL_FLAG => match rest {
             [] => Invocation::Install { pool_size: None },
+            [flag] if flag == RESCAN_FLAG => Invocation::Rescan,
+            [flag] if flag == DRY_RUN_FLAG => Invocation::DryRun { rescan: false },
+            [first, second] if first == RESCAN_FLAG && second == DRY_RUN_FLAG => {
+                Invocation::DryRun { rescan: true }
+            }
             [flag, size] if flag == POOL_SIZE_FLAG => parse_pool_size(size),
             [joined] if joined.starts_with("--pool-size=") => {
                 parse_pool_size(&joined["--pool-size=".len()..])
             }
-            _ => Invocation::Usage("--install-sandbox takes only [--pool-size N]".into()),
+            _ => Invocation::Usage(
+                "--install-sandbox takes only [--pool-size N], or [--rescan] [--dry-run]".into(),
+            ),
         },
         UNINSTALL_FLAG if rest.is_empty() => Invocation::Uninstall,
         UNINSTALL_FLAG => Invocation::Usage("--uninstall-sandbox takes no argument".into()),
+        PROBE_FLAG => match rest {
+            [] => Invocation::Probe,
+            [flag] if flag == crate::sandbox::probe::CHILD_FLAG => Invocation::ProbeChild,
+            _ => Invocation::Usage("--sandbox-probe takes no argument".into()),
+        },
         _ if rest.is_empty() => Invocation::Gc,
         _ => Invocation::Usage("--sandbox-gc takes no argument".into()),
     }
@@ -297,6 +340,12 @@ async fn run_platform(_: &Path, _: u16, _: Invocation) -> Outcome {
 
 #[cfg(windows)]
 async fn run_platform(data_dir: &Path, port: u16, call: Invocation) -> Outcome {
+    if let Invocation::DryRun { rescan } = call {
+        return dry_run(data_dir, rescan).await;
+    }
+    if call == Invocation::Probe {
+        return probe(data_dir, port).await;
+    }
     if !is_elevated() {
         return Outcome::refused(
             EXIT_NOT_ELEVATED,
@@ -304,8 +353,15 @@ async fn run_platform(data_dir: &Path, port: u16, call: Invocation) -> Outcome {
                 .into(),
         );
     }
+    // A running daemon adds entries of its own, from the scope it loaded.
+    if matches!(call, Invocation::Install { .. } | Invocation::Rescan)
+        && let Some(refusal) = refuse_live_daemon(port).await
+    {
+        return refusal;
+    }
     match call {
         Invocation::Install { pool_size } => install(data_dir, pool_size).await,
+        Invocation::Rescan => rescan(data_dir).await,
         Invocation::Uninstall => {
             with_database(data_dir, port, |pool| uninstall(data_dir, pool)).await
         }
@@ -321,8 +377,69 @@ async fn run_platform(data_dir: &Path, port: u16, call: Invocation) -> Outcome {
             })
             .await
         }
+        Invocation::DryRun { .. } | Invocation::Probe => unreachable!("handled above"),
+        Invocation::ProbeChild => unreachable!("handled by `dispatch`"),
         Invocation::Usage(_) | Invocation::NotSandbox => unreachable!("handled by `run`"),
     }
+}
+
+/// Runs the probe and the daemon-side checks. Changes nothing but the canaries it removes again.
+#[cfg(windows)]
+async fn probe(data_dir: &Path, port: u16) -> Outcome {
+    use crate::sandbox::probe::{Outcome as Probed, run_installed};
+    let dir = data_dir.to_path_buf();
+    let done = tokio::task::spawn_blocking(move || run_installed(&dir, port))
+        .await
+        .unwrap_or_else(|error| Err(format!("task: {error}")));
+    let (probe, daemon) = match done {
+        Ok(Probed::Ran { probe, daemon }) => (probe, daemon),
+        Ok(Probed::NotInstalled) => {
+            return Outcome {
+                code: EXIT_NOT_INSTALLED,
+                stdout: "sandbox: not installed (run --install-sandbox first)\n".into(),
+                stderr: String::new(),
+            };
+        }
+        Err(error) => {
+            return Outcome::refused(
+                EXIT_FAILED,
+                format!("sandbox: probe could not run: {error}\n"),
+            );
+        }
+    };
+    let mut stdout: String = probe.lines.iter().map(|line| format!("{line}\n")).collect();
+    for finding in probe.findings.iter().chain(&daemon) {
+        stdout.push_str(&format!("FAIL {}: {}\n", finding.place, finding.why));
+    }
+    let status = crate::sandbox::judge(&probe.findings, &daemon);
+    match status.banner() {
+        None => {
+            stdout.push_str("sandbox: probe passed\n");
+            Outcome::done(stdout)
+        }
+        Some(banner) => {
+            stdout.push_str(&format!("{banner}\n"));
+            Outcome {
+                code: EXIT_FAILED,
+                stdout,
+                stderr: String::new(),
+            }
+        }
+    }
+}
+
+/// The refusal (3) while a daemon answers on `port`.
+#[cfg(windows)]
+async fn refuse_live_daemon(port: u16) -> Option<Outcome> {
+    daemon_answers_on(port, PROBE_WAIT).await.then(|| {
+        Outcome::refused(
+            EXIT_DAEMON_LIVE,
+            format!(
+                "sandbox: a daemon answers on 127.0.0.1:{port}; it would not see this change. \
+                 Stop it first (Ctrl+C its terminal, or `Stop-Process -Id <pid>`) and run this again.\n"
+            ),
+        )
+    })
 }
 
 /// The daemon-stopped rule, then the database: refuse (3) while a daemon answers, (4) without a database.
@@ -332,14 +449,8 @@ where
     F: FnOnce(sqlx::SqlitePool) -> Fut,
     Fut: std::future::Future<Output = Outcome>,
 {
-    if daemon_answers_on(port, PROBE_WAIT).await {
-        return Outcome::refused(
-            EXIT_DAEMON_LIVE,
-            format!(
-                "sandbox: a daemon answers on 127.0.0.1:{port}; it would not see this change. \
-                 Stop it first (Ctrl+C its terminal, or `Stop-Process -Id <pid>`) and run this again.\n"
-            ),
-        );
+    if let Some(refusal) = refuse_live_daemon(port).await {
+        return refusal;
     }
     let db_path = data_dir::db_path(data_dir);
     if !db_path.is_file() {
@@ -371,10 +482,181 @@ where
     }
 }
 
+/// The roots of the registered projects; none when there is no database yet. Read-only, so it is
+/// safe beside a running daemon.
+#[cfg(windows)]
+async fn project_roots(data_dir: &Path) -> Result<Vec<PathBuf>, sqlx::Error> {
+    use sqlx::Connection;
+    let db_path = data_dir::db_path(data_dir);
+    if !db_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db_path)
+        .read_only(true);
+    let mut db = sqlx::SqliteConnection::connect_with(&options).await?;
+    let roots: Vec<String> = sqlx::query_scalar(
+        "SELECT project_root FROM autopilot_state WHERE project_root IS NOT NULL",
+    )
+    .fetch_all(&mut db)
+    .await?;
+    db.close().await?;
+    Ok(roots.into_iter().map(PathBuf::from).collect())
+}
+
+/// The entries wanted for the group with `sid`: write denials under `%ProgramData%` (never on the
+/// data or units folder, or above them), secrets there and in the registered projects, and the
+/// toolchain and project grants. Reads only. Blocking.
+#[cfg(windows)]
+fn build_plan(
+    data_dir: &Path,
+    sid: &str,
+    roots: &[PathBuf],
+) -> Result<crate::sandbox::win::grants::Plan, String> {
+    use crate::sandbox::win::grants;
+    let program_data = grants::program_data().map_err(|error| format!("scan: {error}"))?;
+    let protected = [data_dir.to_path_buf(), units_dir(data_dir)];
+    let targets = grants::discover(sid, &[program_data], roots, &protected)
+        .map_err(|error| format!("scan: {error}"))?;
+    Ok(grants::Plan {
+        toolchain: grants::toolchain_paths(),
+        projects: roots.iter().map(|r| grants::project_objects(r)).collect(),
+        targets,
+    })
+}
+
+/// The plan as it stands before anything is made: the group's SID when the group exists, else a
+/// stand-in. Returns the plan and a note for the output.
+#[cfg(windows)]
+async fn preview(data_dir: &Path) -> Result<(crate::sandbox::win::grants::Plan, String), String> {
+    use crate::sandbox::win::{
+        grants,
+        install::{self, SandboxOs},
+    };
+    let mut note = String::new();
+    let roots = project_roots(data_dir).await.unwrap_or_else(|error| {
+        note.push_str(&format!("sandbox: registered projects not read: {error}\n"));
+        Vec::new()
+    });
+    let dir = data_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let sid = install::WindowsOs
+            .group_sid(install::GROUP)
+            .unwrap_or_else(|_| {
+                note.push_str("sandbox: the group SID was not read (not installed yet?)\n");
+                grants::UNINSTALLED_SID.to_owned()
+            });
+        build_plan(&dir, &sid, &roots).map(|plan| (plan, note))
+    })
+    .await
+    .map_err(|error| format!("task: {error}"))?
+}
+
+/// Prints every planned entry and changes nothing. Fails above the ceiling, after the list.
+#[cfg(windows)]
+async fn dry_run(data_dir: &Path, rescan: bool) -> Outcome {
+    use crate::sandbox::win::grants;
+    let (plan, mut text) = match preview(data_dir).await {
+        Ok(preview) => preview,
+        Err(error) => {
+            return Outcome::refused(EXIT_FAILED, format!("sandbox: dry run: {error}\n"));
+        }
+    };
+    let lines = grants::planned(&plan);
+    for line in &lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    let command = if rescan { "rescan" } else { "install" };
+    text.push_str(&format!(
+        "sandbox: {command} dry run: {} entries planned, skipped {}; nothing was changed\n",
+        lines.len(),
+        plan.targets.skipped
+    ));
+    match grants::check_ceiling(lines.len()) {
+        Ok(()) => Outcome::done(text),
+        Err(error) => Outcome {
+            code: EXIT_FAILED,
+            stdout: text,
+            stderr: format!("{error}\n"),
+        },
+    }
+}
+
+/// Scans and adds the file access entries that are missing. `Ok` is the text to print:
+/// each newly protected target (the paths that would disarm), what failed and the skipped count.
+#[cfg(windows)]
+async fn protect(data_dir: &Path) -> Result<String, String> {
+    use crate::sandbox::win::{
+        grants,
+        install::{self, SandboxOs},
+    };
+    let mut text = String::new();
+    let roots = project_roots(data_dir).await.unwrap_or_else(|error| {
+        text.push_str(&format!(
+            "sandbox: registered projects not read, none granted: {error}\n"
+        ));
+        Vec::new()
+    });
+    let dir = data_dir.to_path_buf();
+    let done = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let sid = install::WindowsOs
+            .group_sid(install::GROUP)
+            .map_err(|error| format!("read the group SID: {error:?}"))?;
+        let plan = build_plan(&dir, &sid, &roots)?;
+        let targets = &plan.targets;
+        let skipped = targets.skipped;
+        let found: HashSet<&PathBuf> = targets
+            .secret_files
+            .iter()
+            .chain(&targets.secret_dirs)
+            .chain(&targets.write_open)
+            .collect();
+        let report = grants::add_aces(&install::WindowsOs, &dir, &plan)
+            .map_err(|error| error.to_string())?;
+        let mut text = String::new();
+        for path in report.added.iter().filter(|p| found.contains(p)) {
+            text.push_str(&format!("would disarm, now denied: {}\n", path.display()));
+        }
+        for (path, error) in &report.failed {
+            text.push_str(&format!("no entry on {}: {error}\n", path.display()));
+        }
+        text.push_str(&format!(
+            "sandbox: {} entries added, {} failed, skipped {skipped}\n",
+            report.added.len(),
+            report.failed.len()
+        ));
+        Ok(text)
+    })
+    .await
+    .map_err(|error| format!("task: {error}"))??;
+    text.push_str(&done);
+    Ok(text)
+}
+
+#[cfg(windows)]
+async fn rescan(data_dir: &Path) -> Outcome {
+    match protect(data_dir).await {
+        Ok(text) => Outcome::done(text),
+        Err(error) => Outcome::refused(EXIT_FAILED, format!("sandbox: rescan: {error}\n")),
+    }
+}
+
 #[cfg(windows)]
 async fn install(data_dir: &Path, pool_size: Option<usize>) -> Outcome {
     use crate::sandbox::win::{accounts::DEFAULT_POOL_SIZE, install};
     let size = pool_size.unwrap_or(DEFAULT_POOL_SIZE);
+    // The ceiling is checked before any account is made.
+    let checked = preview(data_dir).await.and_then(|(plan, _)| {
+        use crate::sandbox::win::grants;
+        grants::check_ceiling(grants::planned(&plan).len())
+    });
+    if let Err(error) = checked {
+        return Outcome::refused(
+            EXIT_FAILED,
+            format!("sandbox: install not started: {error}\n"),
+        );
+    }
     let dir = data_dir.to_path_buf();
     let done = tokio::task::spawn_blocking(move || {
         install::install(
@@ -387,9 +669,18 @@ async fn install(data_dir: &Path, pool_size: Option<usize>) -> Outcome {
     })
     .await;
     match done {
-        Ok(Ok(())) => Outcome::done(format!(
-            "sandbox: installed the group, {size} pool accounts and the probe/queue/triage accounts\n"
-        )),
+        Ok(Ok(())) => match protect(data_dir).await {
+            Ok(text) => Outcome::done(format!(
+                "sandbox: installed the group, {size} pool accounts and the probe/queue/triage accounts\n{text}"
+            )),
+            Err(error) => Outcome::refused(
+                EXIT_FAILED,
+                format!(
+                    "sandbox: accounts installed, file access entries not added: {error}\n\
+                     Run `--install-sandbox --rescan`, or `--uninstall-sandbox` to revert.\n"
+                ),
+            ),
+        },
         Ok(Err(error)) => Outcome::refused(
             EXIT_FAILED,
             format!(
@@ -464,6 +755,11 @@ pub async fn dispatch(args: &[String]) -> Option<i32> {
         Invocation::NotSandbox => return None,
         call => call,
     };
+    // Before the data directory: the child runs as the probe account, which has none.
+    #[cfg(windows)]
+    if call == Invocation::ProbeChild {
+        return Some(crate::sandbox::probe::child_main());
+    }
     let outcome = match data_dir::data_dir() {
         Ok(dir) => run(&dir, daemon_client::port(), call).await,
         Err(reason) => Outcome::refused(EXIT_NO_DATABASE, format!("sandbox: {reason}\n")),
@@ -517,10 +813,29 @@ mod tests {
             }
         );
         assert_eq!(
+            invocation(&argv(&["--install-sandbox", "--rescan"])),
+            Invocation::Rescan
+        );
+        assert!(usage(&["--install-sandbox", "--rescan", "now"]));
+        assert_eq!(
+            invocation(&argv(&["--install-sandbox", "--dry-run"])),
+            Invocation::DryRun { rescan: false }
+        );
+        assert_eq!(
+            invocation(&argv(&["--install-sandbox", "--rescan", "--dry-run"])),
+            Invocation::DryRun { rescan: true }
+        );
+        assert_eq!(
             invocation(&argv(&["--uninstall-sandbox"])),
             Invocation::Uninstall
         );
         assert_eq!(invocation(&argv(&["--sandbox-gc"])), Invocation::Gc);
+        assert_eq!(invocation(&argv(&["--sandbox-probe"])), Invocation::Probe);
+        assert_eq!(
+            invocation(&argv(&["--sandbox-probe", "--child"])),
+            Invocation::ProbeChild
+        );
+        assert!(usage(&["--sandbox-probe", "now"]));
     }
 
     #[test]
@@ -547,6 +862,11 @@ mod tests {
         assert!(usage(&["--install-sandbox", "--pool-size", "x"]), "text");
         assert!(usage(&["--install-sandbox", "--pool-size=-1"]), "negative");
         assert!(usage(&["--install-sandbox", "extra"]), "stray operand");
+        assert!(
+            usage(&["--install-sandbox", "--dry-run", "--rescan"]),
+            "order"
+        );
+        assert!(usage(&["--uninstall-sandbox", "--dry-run"]));
         assert!(usage(&["--uninstall-sandbox", "--pool-size", "2"]));
         assert!(usage(&["--sandbox-gc", "now"]));
         assert!(
@@ -631,8 +951,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         for call in [
             Invocation::Install { pool_size: None },
+            Invocation::Rescan,
+            Invocation::DryRun { rescan: false },
             Invocation::Uninstall,
             Invocation::Gc,
+            Invocation::Probe,
+            Invocation::ProbeChild,
         ] {
             let out = run(dir.path(), 1, call).await;
             assert_eq!(out.code, EXIT_UNSUPPORTED);

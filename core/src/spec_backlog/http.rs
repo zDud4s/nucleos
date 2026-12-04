@@ -10,10 +10,10 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::spec_backlog::accept::{AnswerError, answer_one, post_accept_proposals};
 use crate::spec_backlog::model::{DepSource, SpecStatus};
-use crate::spec_backlog::{finish, scan, store};
+use crate::spec_backlog::{finish, gate, scan, store};
 use crate::state::AppState;
-use crate::tree_job::decisions::DecisionError;
 
 #[derive(Debug, Deserialize)]
 struct FinishRequest {
@@ -96,6 +96,7 @@ pub fn routes() -> Router<AppState> {
         .route("/backlog/finish/cancel", post(post_finish_cancel))
         .route("/decisions", get(get_decisions))
         .route("/decisions/triage/rules/run", post(post_triage_rules_run))
+        .route("/decisions/accept-proposals", post(post_accept_proposals))
         .route("/decisions/{id}", post(post_decision))
         .route("/decisions/{id}/reopen", post(post_decision_reopen))
 }
@@ -276,8 +277,9 @@ async fn get_backlog(
     get_specs(State(state)).await
 }
 
-/// Starts a finish when it can run: the scope names a known spec or a project with a root, and no
-/// other finish holds that project. The claim lives as long as the finish does.
+/// Starts a finish: the scope names a known spec or a project with a root. A project finish is
+/// refused while another one holds the project's claim; a single-spec one is queued instead. The
+/// claim is given back while the finish waits on its trees.
 async fn post_finish(State(state): State<AppState>, Json(request): Json<FinishRequest>) -> Answer {
     let (scope, project_id) = if let Some(spec_id) = non_empty(request.spec_id) {
         match store::get_spec(&state.pool, &spec_id).await {
@@ -334,10 +336,32 @@ async fn post_finish(State(state): State<AppState>, Json(request): Json<FinishRe
     if let Err(error) = finish::lift_cancel(&state.pool, &scope).await {
         return failed("could not lift the finish cancel", error);
     }
-    // A whole-project request writes its intent before the claim is tried: a request refused with a
-    // 409 is not lost, the sweeper runs it once the live pass ends. A pass for one spec writes none
-    // up front; it leaves one behind only if it defers something.
     let requested_at = chrono::Utc::now().to_rfc3339();
+    // A single-spec request is persisted before the claim is tried and is never refused as busy:
+    // the sweeper runs it when it can, across a restart too.
+    if let finish::FinishScope::One { spec_id } = &scope {
+        if let Err(error) = gate::queue_spec(&state.pool, spec_id, &project_id, &requested_at).await
+        {
+            return failed("could not record the finish", error);
+        }
+        if let Some(in_flight) = gate::spec_pass(&state.pool, spec_id)
+            && let Some(claim) = finish::claim_project(&project_id)
+        {
+            let queued = (spec_id.clone(), project_id, requested_at);
+            tokio::spawn(gate::run_spec(
+                state,
+                claim,
+                in_flight,
+                queued,
+                |state, spec_id| async move {
+                    finish::finish(&state, finish::FinishScope::One { spec_id }).await
+                },
+            ));
+        }
+        return (StatusCode::ACCEPTED, Json(json!({ "accepted": true })));
+    }
+    // A whole-project request writes its intent before the claim is tried too: one refused with a
+    // 409 is not lost, the sweeper runs it once the live pass has launched what it had to.
     if matches!(scope, finish::FinishScope::All { .. })
         && let Err(error) =
             store::write_finish_intent_at(&state.pool, &project_id, &requested_at).await
@@ -350,13 +374,15 @@ async fn post_finish(State(state): State<AppState>, Json(request): Json<FinishRe
             format!("a finish is already running for project {project_id}"),
         );
     };
-    tokio::spawn(async move {
-        let _claim = claim;
+    // Keeps the sweeper from starting this request again while it only waits.
+    let in_flight = gate::whole_pass(&state.pool, &project_id, &requested_at);
+    tokio::spawn(gate::holding(claim, async move {
+        let _in_flight = in_flight;
         let result = finish::finish(&state, scope.clone()).await;
         // The owner is not watching this task: a failed finish shows in the feed, and a pass that
         // held specs for disk leaves its intent for the sweeper.
         finish::settle_intent(&state.pool, &project_id, &requested_at, &scope, &result).await;
-    });
+    }));
     (StatusCode::ACCEPTED, Json(json!({ "accepted": true })))
 }
 
@@ -492,73 +518,33 @@ async fn post_decision(
     Path(id): Path<String>,
     Json(request): Json<DecisionRequest>,
 ) -> Answer {
-    if id.starts_with("sq-") {
-        if request.answer.trim().is_empty() {
-            return refuse(StatusCode::BAD_REQUEST, "the answer is empty");
-        }
-        return match crate::spec_backlog::answer(&state.pool, &id, &request.answer, "shell").await {
-            Ok(answered) => {
-                if answered.reopened.is_some() {
-                    crate::spec_backlog::relaunch_answered(state);
-                }
-                (
-                    StatusCode::OK,
-                    Json(json!({ "question": answered.question })),
-                )
-            }
-            Err(store::StoreError::NotFound(_)) => {
-                refuse(StatusCode::NOT_FOUND, format!("decision {id} not found"))
-            }
-            Err(store::StoreError::AlreadyDecided(_)) => refuse(
-                StatusCode::CONFLICT,
-                format!("decision {id} is already decided"),
-            ),
-            Err(error) => failed("could not answer the decision", error),
+    let answered = if request.drop && id.starts_with("d-") {
+        let text = match request.answer.trim() {
+            "" => "drop the branch",
+            text => text,
         };
-    }
-    if id.starts_with("d-") {
-        let answered = if request.drop {
-            let text = match request.answer.trim() {
-                "" => "drop the branch",
-                text => text,
-            };
-            crate::tree_job::decisions::answer_dropping(&state.pool, &id, text, "shell")
-                .await
-                .map(|decision| crate::tree_job::open::Answered {
-                    decision,
-                    relaunched: None,
-                    widened: None,
-                })
-        } else {
-            crate::tree_job::open::answer_and_relaunch_widening(
-                &state,
-                &id,
-                &request.answer,
-                "shell",
-                request.widen_paths.as_deref(),
-            )
+        crate::tree_job::decisions::answer_dropping(&state.pool, &id, text, "shell")
             .await
-        };
-        return match answered {
-            Ok(answered) => (
-                StatusCode::OK,
-                Json(json!({ "question": answered.decision.question })),
-            ),
-            Err(DecisionError::NotFound(_)) => {
-                refuse(StatusCode::NOT_FOUND, format!("decision {id} not found"))
-            }
-            Err(DecisionError::AlreadyDecided(_)) => refuse(
-                StatusCode::CONFLICT,
-                format!("decision {id} is already decided"),
-            ),
-            Err(DecisionError::Invalid(reason)) => {
-                refuse(StatusCode::BAD_REQUEST, format!("invalid answer: {reason}"))
-            }
-            Err(DecisionError::Db(error)) => failed("could not answer the decision", error),
-            Err(error) => failed("could not answer the decision", error),
-        };
+            .map(|decision| decision.question)
+            .map_err(AnswerError::from)
+    } else {
+        answer_one(&state, &id, &request.answer, request.widen_paths.as_deref()).await
+    };
+    match answered {
+        Ok(question) => (StatusCode::OK, Json(json!({ "question": question }))),
+        Err(AnswerError::Blank) => refuse(StatusCode::BAD_REQUEST, "the answer is empty"),
+        Err(AnswerError::NotFound) => {
+            refuse(StatusCode::NOT_FOUND, format!("decision {id} not found"))
+        }
+        Err(AnswerError::AlreadyDecided) => refuse(
+            StatusCode::CONFLICT,
+            format!("decision {id} is already decided"),
+        ),
+        Err(AnswerError::Invalid(reason)) => {
+            refuse(StatusCode::BAD_REQUEST, format!("invalid answer: {reason}"))
+        }
+        Err(AnswerError::Failed(error)) => failed("could not answer the decision", error),
     }
-    refuse(StatusCode::NOT_FOUND, format!("decision {id} not found"))
 }
 
 #[cfg(test)]

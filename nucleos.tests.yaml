@@ -71,6 +71,7 @@ tests:
         - scripts/test-gate-seed.py
         - scripts/build-slot.sh
         - scripts/test-build-slot.py
+        - scripts/tests/test_gates_sandbox_group.py
         - scripts/run-daemon.ps1
         - scripts/test-run-daemon.py
         - scripts/refresh-models.py
@@ -82,6 +83,11 @@ tests:
         - scripts/migrate-ai-layout.py
         - scripts/test-migrate-ai-layout.py
         - core/assets/nucleos-dev/scripts/
+        - scripts/route_index_gate.py
+        - scripts/test-route-index-gate.py
+        - core/src/http.rs
+        - core/src/http/
+        - core/src/route_index/
         # One version across manifests (gates.sh hooks: "release: *").
         - VERSION
         - scripts/bump-version.py
@@ -116,6 +122,8 @@ tests:
         - scripts/heavy_failfirst.py
         # Its test, heavy_tests/test_heavy_watch.py, is picked up by the same unittest discovery.
         - scripts/heavy_watch.py
+        - scripts/tree_view.py
+        - scripts/broker_view.py
         - scripts/heavy_tests/
         # The gate script runs the broker's unittest line itself.
         - scripts/gates.sh
@@ -162,9 +170,6 @@ tests:
     - scripts/doctor.sh
     - scripts/leave-nothing-behind.mjs
     - scripts/update-shell.ps1
-    # Writes (or checks) the route table in core/src/route_index/generated*; run by hand, no gate
-    # calls it. The table it writes is covered by the core group's route_index tests.
-    - scripts/route_index_gate.py
     # Deletes regenerable build output on the owner's machine; run by hand.
     - scripts/free-disk.ps1
     # Serve the preview live for an agent-driven dev-browser window; run by hand.

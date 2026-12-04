@@ -44,6 +44,13 @@ pub const CONTRACT_VERSION: &str = "1.2.0";
 /// The largest `retry_after_ms` an adapter may report (24 h). Shared with the adapter kit.
 pub const MAX_RETRY_AFTER_MS: u64 = 86_400_000;
 
+/// Failure reasons of a topic, all `retryable: false`. Shared with the adapter kit.
+pub const REASON_NOT_FORUM: &str = "not_forum";
+/// The bot lacks the right to manage topics.
+pub const REASON_NO_RIGHTS: &str = "no_rights";
+/// The thread a message is addressed to is missing.
+pub const REASON_THREAD_NOT_FOUND: &str = "thread_not_found";
+
 /// `[a-z][a-z0-9-]{0,31}`. Starts with a letter so it can never be read as a run id.
 pub fn valid_channel_id(id: &str) -> bool {
     let b = id.as_bytes();
@@ -191,6 +198,9 @@ pub struct Capabilities {
     pub threads: bool,
     #[serde(default)]
     pub reply_to: bool,
+    /// The adapter can create a topic (`create_topic`); without it the núcleo never emits one.
+    #[serde(default)]
+    pub topics: bool,
     pub max_text: u32,
     #[serde(default)]
     pub media_in: Vec<MediaKind>,
@@ -206,6 +216,7 @@ impl Default for Capabilities {
             typing: false,
             threads: false,
             reply_to: false,
+            topics: false,
             max_text: 4096,
             media_in: Vec::new(),
             media_out: Vec::new(),
@@ -393,6 +404,13 @@ pub enum OutAction {
         conversation: String,
         action_ref: String,
         text: String,
+    },
+    /// Creates a topic in `conversation` (a chat ref without a thread). The `ok` ack carries
+    /// `platform_refs: ["<thread_id>"]`, a decimal string. Never degraded.
+    CreateTopic {
+        id: i64,
+        conversation: String,
+        name: String,
     },
 }
 
@@ -602,6 +620,7 @@ mod tests {
         let caps: Capabilities = serde_json::from_value(json!({"max_text": 2000})).unwrap();
         assert_eq!(caps.max_text, 2000);
         assert!(!caps.buttons && !caps.edit && !caps.typing && !caps.threads && !caps.reply_to);
+        assert!(!caps.topics);
         assert!(caps.media_in.is_empty() && caps.media_out.is_empty());
         assert_eq!(Capabilities::default().max_text, 4096);
     }

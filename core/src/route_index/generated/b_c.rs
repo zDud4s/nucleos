@@ -83,7 +83,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "POST",
         path: "/browser/embedded/prepare",
-        purpose: "The shell's embedded browser (phase 2).",
+        purpose: "The shell's embedded browser.",
         body: Body::Shapeless("PrepareBody"),
         handler: "post_prepare",
     },
@@ -132,14 +132,14 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "DELETE",
         path: "/browser/embedded/tabs/{tab}/bind",
-        purpose: "Owner tabs lent to the agent (spec 2026-11-18).",
+        purpose: "Owner tabs lent to the agent.",
         body: Body::None,
         handler: "delete_bind",
     },
     RouteEntry {
         method: "POST",
         path: "/browser/embedded/tabs/{tab}/bind",
-        purpose: "Owner tabs lent to the agent (spec 2026-11-18).",
+        purpose: "Owner tabs lent to the agent.",
         body: Body::Shapeless("BindBody"),
         handler: "post_bind",
     },
@@ -174,7 +174,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "POST",
         path: "/browser/handoff",
-        purpose: "The wheel (spec §4.4).",
+        purpose: "The wheel.",
         body: Body::Shapeless("HandoffBody"),
         handler: "post_handoff",
     },
@@ -188,7 +188,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "POST",
         path: "/browser/look",
-        purpose: "The agent's picture, beside the person's.",
+        purpose: "The agent's picture, beside the person's: two routes, since they differ in what is drawn, what it costs, and which one a session with a person at the wheel refuses.",
         body: Body::Shapeless("SessionBody"),
         handler: "post_look",
     },
@@ -356,14 +356,14 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "GET",
         path: "/calendar/events",
-        purpose: "The literal `/calendar/busy` and `/calendar/config` coexist with no `{id}` sibling at that depth, so no shadowing question arises here — unlike `/runs/awaiting-approval`.",
+        purpose: "List events.",
         body: Body::None,
         handler: "list_events",
     },
     RouteEntry {
         method: "POST",
         path: "/calendar/events",
-        purpose: "The literal `/calendar/busy` and `/calendar/config` coexist with no `{id}` sibling at that depth, so no shadowing question arises here — unlike `/runs/awaiting-approval`.",
+        purpose: "Create event.",
         body: Body::Shapeless("CreateEventRequest"),
         handler: "create_event",
     },
@@ -398,7 +398,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "GET",
         path: "/capture-requests",
-        purpose: "Capture requests (spec 2026-10-07-pedidos-captura).",
+        purpose: "Capture requests.",
         body: Body::None,
         handler: "get_capture_requests",
     },
@@ -656,6 +656,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/channels/{channel}/topics",
+        purpose: "Get topics.",
+        body: Body::None,
+        handler: "get_topics",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/channels/{channel}/topics/{category}/recreate",
+        purpose: "Post recreate.",
+        body: Body::None,
+        handler: "post_recreate",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/concurrency",
         purpose: "The fleet canvas's authority: how much fits, and who is inside it.",
         body: Body::None,
@@ -664,7 +678,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "POST",
         path: "/concurrency/waves",
-        purpose: "A controller's wave asks here for the slots its workers will hold, keeps them by renewing, and gives them back (perfil-de-velocidade spec §4.6).",
+        purpose: "A controller's wave asks here for the slots its workers will hold, keeps them by renewing, and gives them back.",
         body: Body::Shapeless("WaveRequest"),
         handler: "post_wave",
     },
@@ -797,7 +811,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "GET",
         path: "/contacts",
-        purpose: "The address travels in the body rather than the path: an email address is not a safe path segment, and encoding one into a route only to decode it again buys nothing here.",
+        purpose: "The address travels in the body: an email address is not a safe path segment.",
         body: Body::None,
         handler: "get_contacts",
     },

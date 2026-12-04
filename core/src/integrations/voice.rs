@@ -21,6 +21,8 @@ use std::time::Duration;
 
 use crate::state::AppState;
 
+pub mod turn;
+
 /// Longest capture accepted, and therefore the size of the biggest request body.
 ///
 /// Defined in the core, not the shell (`shell/src-tauri` is outside the workspace), so
@@ -1042,7 +1044,19 @@ async fn capture_and_record(
     )
     .await
     {
-        Ok(id) => id,
+        Ok(id) => {
+            // §7.1: a memo is a document and gets a feed line; a dictation is typing and gets none.
+            // The line names the row and never carries the words.
+            if kind == Kind::Memo {
+                let summary = format!("voice memo #{id} recorded ({}s)", duration.as_secs());
+                if let Err(error) =
+                    crate::feed::append(&pool, None, "voice.memo", &summary, None, None).await
+                {
+                    tracing::warn!(%error, "voice: could not add the memo to the feed");
+                }
+            }
+            id
+        }
         Err(error) => {
             tracing::warn!(%error, "voice: could not record the capture");
             // Losing the row is not worth losing the dictation; `id: 0` says no row exists.
@@ -1251,20 +1265,30 @@ pub fn transcriber_for(
     if !config.armed() {
         return None;
     }
+    // §6, the first of the two places hints apply: the engine's initial prompt, biasing the decoding.
+    // `apply_hints` is the second.
+    let prompt = config
+        .hints
+        .iter()
+        .map(|hint| hint.trim())
+        .filter(|hint| !hint.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
     let url = config.stt_url.trim();
     if url.is_empty() {
-        return Some(Arc::new(crate::transcribe::CommandTranscriber::new(
-            config.stt_command.clone(),
-        )));
+        return Some(Arc::new(
+            crate::transcribe::CommandTranscriber::new(config.stt_command.clone())
+                .with_prompt(prompt),
+        ));
     }
     if !config.stt_command.trim().is_empty() {
         tracing::warn!(
             "voice: both stt_url and stt_command are set; using stt_url, which is roughly six times faster per clip and thirteen on a short one"
         );
     }
-    Some(Arc::new(crate::transcribe::HttpTranscriber::new(
-        url.to_string(),
-    )))
+    Some(Arc::new(
+        crate::transcribe::HttpTranscriber::new(url.to_string()).with_prompt(prompt),
+    ))
 }
 
 #[cfg(test)]
@@ -1514,6 +1538,9 @@ mod tests {
             Some(crate::models::local_ctx::local_num_ctx() as u64)
         );
         assert_eq!(body["options"]["num_ctx"].as_u64(), Some(8192));
+        // Cleanup is prose: no grammar, which belongs to triage, and no thinking.
+        assert!(body.get("format").is_none_or(serde_json::Value::is_null));
+        assert_eq!(body["think"].as_bool(), Some(false));
     }
 
     /// With no model configured, cleanup is skipped rather than attempted — and still says `Raw`.
@@ -1659,6 +1686,109 @@ mod tests {
         // No cleanup model is configured, so the text is delivered raw and SAYS so.
         assert_eq!(captured.cleaned.state, CleanupState::Raw);
         assert_eq!(captured.cleaned.text, "the núcleo owns the db");
+    }
+
+    /// A memo leaves one feed line and a dictation none. A dictation also creates no run, so it has
+    /// nothing to charge a budget or a WIP slot with and nothing for the kill switch to stop.
+    #[tokio::test]
+    async fn only_a_memo_reaches_the_feed_and_a_dictation_creates_no_run() {
+        let pool = pool().await;
+        let voice = Arc::new(voice_with(crate::transcribe::FakeTranscriber::returning(
+            "buy milk",
+        )));
+        let count = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sql)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        let take = |kind| {
+            capture_and_record(
+                pool.clone(),
+                voice.clone(),
+                kind,
+                Bytes::from_static(b"RIFF"),
+                "wav",
+                Duration::from_secs(4),
+            )
+        };
+
+        take(Kind::Dictation).await.expect("dictation");
+        // Spend and WIP are both read off `runs`, so no run is no charge and no slot.
+        assert_eq!(count("SELECT COUNT(*) FROM runs").await, 0);
+        assert_eq!(count("SELECT COUNT(*) FROM feed").await, 0);
+        assert_eq!(count("SELECT COUNT(*) FROM proposals").await, 0);
+        assert_eq!(count("SELECT COUNT(*) FROM attention_heartbeats").await, 0);
+        assert_eq!(count("SELECT COUNT(*) FROM scoped_kill_switches").await, 0);
+
+        let memo = take(Kind::Memo).await.expect("memo");
+        let rows = crate::feed::list_feed(&pool, None, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "voice.memo");
+        assert!(rows[0].summary.contains(&format!("#{}", memo.id)));
+        assert!(!rows[0].summary.contains("milk"));
+    }
+
+    /// The first of the two places hints apply, for both engines: the initial prompt.
+    #[tokio::test]
+    async fn configured_hints_reach_the_engine_as_its_initial_prompt() {
+        let command = crate::config::VoiceConfig {
+            enabled: true,
+            stt_command: "echo".to_string(),
+            hints: hints(),
+            ..crate::config::VoiceConfig::default()
+        };
+        let echoed = transcriber_for(&command)
+            .expect("armed")
+            .transcribe(b"RIFF", "wav", Duration::from_secs(1))
+            .await
+            .expect("echo prints its arguments");
+        assert!(echoed.contains("--prompt"), "got {echoed:?}");
+        assert!(echoed.contains("NucleOS"), "got {echoed:?}");
+        assert!(echoed.ends_with(".wav"), "the path stays last: {echoed:?}");
+
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let recorder = seen.clone();
+        let app = axum::Router::new().fallback(axum::routing::post(move |body: Bytes| {
+            let recorder = recorder.clone();
+            async move {
+                *recorder.lock().unwrap() = String::from_utf8_lossy(&body).into_owned();
+                "heard"
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let resident = crate::config::VoiceConfig {
+            stt_url: format!("http://{address}"),
+            ..command
+        };
+        transcriber_for(&resident)
+            .expect("armed")
+            .transcribe(b"RIFF", "wav", Duration::from_secs(1))
+            .await
+            .expect("the stub answers");
+        let body = seen.lock().unwrap().clone();
+        assert!(body.contains("name=\"prompt\""), "got {body:?}");
+        assert!(body.contains("núcleo, NucleOS"), "got {body:?}");
+    }
+
+    #[test]
+    fn the_default_cleanup_prompt_forbids_all_four_things() {
+        let prompt = crate::config::VoiceConfig::default().cleanup_prompt;
+        for prohibition in [
+            "Do NOT add any information",
+            "Do NOT change the meaning",
+            "Do NOT translate",
+            "you are an editor, not a reader",
+        ] {
+            assert!(prompt.contains(prohibition), "missing: {prohibition}");
+        }
     }
 
     /// Silence is reported, never returned as an empty transcript.

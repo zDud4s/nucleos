@@ -751,7 +751,10 @@ impl NucleosTools {
         description = "Launch a tree job: opens a root work node for `goal` on `feature_branch` in \
                        `project_root` and stores the job. `id` is yours to choose and makes the call \
                        repeatable: launching the same id again answers with the stored job and \
-                       opens nothing. `project_id` is optional: without it the daemon uses the \
+                       opens nothing. `title` (max 120 characters) and `purpose` (max 300) are \
+                       required: plain language for the owner, trimmed and non-empty, saying what \
+                       the tree is called and what it is for. A launch without them, or over the \
+                       limit, is refused with 422 naming the field. `project_id` is optional: without it the daemon uses the \
                        project registered with `project_root`. `land` is `integration` (default: \
                        the finished tree lands its work into the project's integration branch) \
                        or `hold` (the work stays on `feature_branch` for the owner to land). \
@@ -978,7 +981,11 @@ impl NucleosTools {
                        run one tree per spec that is not done. Finishes one spec by `spec_id`, or \
                        every spec of a project by `project_id` or `project_root` (your cwd's \
                        project root). The daemon refuses a call that names none of the three, and \
-                       answers at once while the work goes on."
+                       answers at once while the work goes on. A `spec_id` request is never \
+                       refused as busy: it is stored and run as soon as possible, also after a \
+                       restart, until `spec_finish_cancel` drops it. A project request is refused \
+                       (409) only while another finish of that project is deciding what to launch, \
+                       not while it waits on trees; the refused request is still run later."
     )]
     pub(super) async fn spec_finish(
         &self,

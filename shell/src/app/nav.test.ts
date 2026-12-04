@@ -43,6 +43,7 @@ describe("the nav table", () => {
       // One row; the switcher owns the project list.
       "Projects",
       "Autopilot",
+      "Trees",
       "Waiting",
       "Runs",
       // Trends over the runs above it, after the list it summarises.

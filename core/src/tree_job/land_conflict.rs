@@ -136,16 +136,21 @@ pub(super) async fn close_ticket(pool: &SqlitePool, job: &TreeJob) {
     let Some(target) = landed_target(pool, request).await else {
         return;
     };
+    close_ticket_on(pool, job, project, &target).await;
+}
+
+/// [`close_ticket`] for a job whose landing has no request left: the target is named.
+pub(super) async fn close_ticket_on(pool: &SqlitePool, job: &TreeJob, project: &str, target: &str) {
     if let Err(error) = crate::task_claims::machine::close_conflict(
         pool,
         project,
         &job.manifest.feature_branch,
-        &target,
+        target,
         Utc::now(),
     )
     .await
     {
-        tracing::warn!(job = %job.id, request, %error, "could not close the landing's conflict ticket");
+        tracing::warn!(job = %job.id, %error, "could not close the landing's conflict ticket");
     }
 }
 

@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use super::{TaskKind, key_is_mechanical, score};
+use super::scoring::legacy_score;
+use super::{
+    Check, CheckKind, EXAM_MIN_CHECKS, Graded, TaskKind, grade, key_is_mechanical, parse_checks,
+};
 use crate::governance::autopilot::HOOK_INTERPRETER;
 
 /// The hard timeout of one whole harness run (all tests of one task).
@@ -22,7 +25,10 @@ const PER_TEST_TIMEOUT_SECS: u64 = 5;
 /// The outcome of scoring one task: a score, or an infrastructure failure that is not a score.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Scored {
+    /// A task without checks.
     Score(f64),
+    /// A task with checks.
+    Graded(Graded),
     Infra(String),
 }
 
@@ -171,41 +177,94 @@ impl Drop for WorkDir {
 }
 
 /// The last line of the harness tail that is a `{"passed":n,"total":m}` result with `total > 0`.
-fn parse_result(tail: &str) -> Option<f64> {
+fn parse_result(tail: &str) -> Option<Graded> {
     tail.lines().rev().find_map(|line| {
         let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
         let passed = v.get("passed")?.as_u64()?;
         let total = v.get("total")?.as_u64()?;
-        (total > 0).then(|| passed.min(total) as f64 / total as f64)
+        let count = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+        (total > 0).then(|| Graded {
+            passed: count(passed.min(total)),
+            total: count(total),
+        })
     })
 }
 
-pub async fn score_coding(key: &serde_json::Value, output: &str, exec: &dyn CodeExec) -> Scored {
+/// Runs the key's test cases on the code block of `output`; no code block fails them all.
+async fn run_tests(
+    key: &serde_json::Value,
+    output: &str,
+    exec: &dyn CodeExec,
+) -> Result<Graded, String> {
     if !key_is_mechanical(TaskKind::Coding, key) {
-        return Scored::Infra("broken key".to_string());
+        return Err("broken key".to_string());
     }
-    let Some(code) = extract_code(output) else {
-        return Scored::Score(0.0);
-    };
     let tests = key.get("tests").cloned().unwrap_or_default();
-    let dir = match WorkDir::create() {
-        Ok(dir) => dir,
-        Err(e) => return Scored::Infra(format!("cannot create the exam work dir: {e}")),
+    let Some(code) = extract_code(output) else {
+        let total = tests.as_array().map_or(0, Vec::len);
+        return Ok(Graded {
+            passed: 0,
+            total: u32::try_from(total).unwrap_or(u32::MAX),
+        });
     };
-    let written = std::fs::write(dir.0.join("solution.py"), code)
+    let dir = WorkDir::create().map_err(|e| format!("cannot create the exam work dir: {e}"))?;
+    std::fs::write(dir.0.join("solution.py"), code)
         .and_then(|()| std::fs::write(dir.0.join("tests.json"), tests.to_string()))
-        .and_then(|()| std::fs::write(dir.0.join("harness.py"), harness_source()));
-    if let Err(e) = written {
-        return Scored::Infra(format!("cannot write the exam files: {e}"));
-    }
-    match exec
+        .and_then(|()| std::fs::write(dir.0.join("harness.py"), harness_source()))
+        .map_err(|e| format!("cannot write the exam files: {e}"))?;
+    let tail = exec
         .run(&dir.0, Duration::from_secs(CODING_TASK_TIMEOUT_SECS))
-        .await
-    {
-        Err(e) => Scored::Infra(e),
-        Ok(tail) => match parse_result(&tail) {
-            Some(s) => Scored::Score(s),
-            None => Scored::Infra("the exam harness printed no result line".to_string()),
+        .await?;
+    parse_result(&tail).ok_or_else(|| "the exam harness printed no result line".to_string())
+}
+
+/// The test cases, plus the task's other checks graded against its prompt.
+async fn graded_coding(
+    key: &serde_json::Value,
+    output: &str,
+    task_prompt: &str,
+    checks: &[Check],
+    exec: &dyn CodeExec,
+) -> Scored {
+    if extract_code(output).is_some() && !exec.available() {
+        return Scored::Infra("the exam sandbox is unavailable".to_string());
+    }
+    let tests = match run_tests(key, output, exec).await {
+        Ok(tests) => tests,
+        Err(why) => return Scored::Infra(why),
+    };
+    let other: Vec<Check> = checks
+        .iter()
+        .filter(|c| c.kind != CheckKind::TestCase)
+        .cloned()
+        .collect();
+    let other = grade(&other, task_prompt, output);
+    let graded = Graded {
+        passed: tests.passed.saturating_add(other.passed),
+        total: tests.total.saturating_add(other.total),
+    };
+    if (graded.total as usize) < EXAM_MIN_CHECKS {
+        return Scored::Infra("the exam task has too few checks".to_string());
+    }
+    Scored::Graded(graded)
+}
+
+/// `checks` is the task's stored JSON; `None` is a legacy task.
+pub async fn score_coding(
+    key: &serde_json::Value,
+    output: &str,
+    task_prompt: &str,
+    checks: Option<&str>,
+    exec: &dyn CodeExec,
+) -> Scored {
+    match checks {
+        None => match run_tests(key, output, exec).await {
+            Ok(tests) => Scored::Score(tests.score()),
+            Err(why) => Scored::Infra(why),
+        },
+        Some(json) => match parse_checks(json) {
+            Some(checks) => graded_coding(key, output, task_prompt, &checks, exec).await,
+            None => Scored::Infra("broken checks".to_string()),
         },
     }
 }
@@ -214,11 +273,17 @@ pub async fn score_task(
     kind: TaskKind,
     key: &serde_json::Value,
     output: &str,
+    task_prompt: &str,
+    checks: Option<&str>,
     exec: &dyn CodeExec,
 ) -> Scored {
-    match kind {
-        TaskKind::Coding => score_coding(key, output, exec).await,
-        _ => Scored::Score(score(kind, key, output)),
+    match (kind, checks) {
+        (TaskKind::Coding, _) => score_coding(key, output, task_prompt, checks, exec).await,
+        (_, None) => Scored::Score(legacy_score(kind, key, output)),
+        (_, Some(json)) => match parse_checks(json) {
+            Some(checks) => Scored::Graded(grade(&checks, task_prompt, output)),
+            None => Scored::Infra("broken checks".to_string()),
+        },
     }
 }
 

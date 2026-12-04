@@ -831,6 +831,9 @@ pub(super) async fn post_project_onboard(
         }
     })?;
 
+    #[cfg(windows)]
+    grant_sandbox_objects(sandbox_data_dir(), root.clone()).await;
+
     let summary = match &gate {
         Some(command) => format!(
             "onboarded at {}: classifier hook installed, gate command confirmed as `{command}`",
@@ -865,6 +868,41 @@ pub(super) async fn post_project_onboard(
     }
 
     onboarding_view(&state, &id, root).await.map(Json)
+}
+
+/// The data directory holding the sandbox install list. None in tests, so that a test onboarding a
+/// temporary project never reads or writes the real list of the machine it runs on.
+#[cfg(windows)]
+fn sandbox_data_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::data_dir::data_dir()
+        .map_err(|error| tracing::warn!(%error, "sandbox grant skipped: no data directory"))
+        .ok()
+}
+
+/// Lets the sandbox group read a newly registered project's `.git\objects`
+/// (`sandbox::grant_project_objects`, which does nothing when the sandbox is not installed). A
+/// failure is logged and never fails the registration.
+#[cfg(windows)]
+async fn grant_sandbox_objects(data_dir: Option<PathBuf>, root: PathBuf) {
+    let Some(data_dir) = data_dir else {
+        return;
+    };
+    // The install list has its own cross-process lock, so no guard is needed here.
+    let granted = tokio::task::spawn_blocking(move || {
+        crate::sandbox::grant_project_objects(&data_dir, &root)
+    })
+    .await
+    .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+    match granted {
+        Ok(true) => {}
+        Ok(false) => tracing::debug!("no sandbox grant on a project's git objects"),
+        Err(error) => {
+            tracing::warn!(%error, "the sandbox grant on a project's git objects was not added");
+        }
+    }
 }
 
 /// Pin the default workflow for a project being brought in, place its files in the project, and
@@ -1096,5 +1134,27 @@ pub(super) async fn delete_project_judge(
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(refusal(StatusCode::NOT_FOUND, "no_judge"))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod sandbox_grant_tests {
+    use super::*;
+
+    /// A temporary data directory records no install, so no access entry is touched and nothing is
+    /// written to the list.
+    #[tokio::test]
+    async fn the_registration_grant_writes_nothing_without_an_install() {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".git").join("objects")).unwrap();
+
+        grant_sandbox_objects(
+            Some(data.path().to_path_buf()),
+            project.path().to_path_buf(),
+        )
+        .await;
+
+        assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
     }
 }

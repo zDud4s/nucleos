@@ -5401,6 +5401,27 @@ mod tests {
         }
     }
 
+    /// Approving a ticket's paths lifts `self-governing-file` (#483): a run that could call this
+    /// would grant itself.
+    #[test]
+    fn approving_a_tickets_paths_is_the_owners_alone() {
+        let route = "/projects/p/tasks/1/approve-paths";
+
+        for scope in [
+            Scope::Run(7),
+            Scope::ApiToken(ApiTokenLevel::ReadOnly),
+            Scope::ApiToken(ApiTokenLevel::RunCreating),
+            Scope::Service(Service::Email),
+            Scope::Service(Service::Council),
+            Scope::TeamRun("team-1".to_owned()),
+        ] {
+            assert!(!permits(&scope, &Method::POST, route), "{scope:?}");
+        }
+        for scope in [Scope::ApiToken(ApiTokenLevel::Admin), Scope::Control] {
+            assert!(permits(&scope, &Method::POST, route), "{scope:?}");
+        }
+    }
+
     /// This route is owner-only by omission from every scoped route table; this test holds that
     /// omission in place.
     #[test]
@@ -6933,6 +6954,8 @@ mod tests {
         ("GET", "/channels/telegram/identities"),
         ("DELETE", "/channels/telegram/identities/4242"),
         ("PUT", "/channels/telegram/home"),
+        ("GET", "/channels/telegram/topics"),
+        ("POST", "/channels/telegram/topics/falhas/recreate"),
     ];
 
     /// Stand-ins for the contract routes, the management routes and a few control routes, behind
@@ -6953,6 +6976,11 @@ mod tests {
             .route("/channels/{channel}/identities", get(|| async {}))
             .route("/channels/{channel}/identities/{id}", delete(|| async {}))
             .route("/channels/{channel}/home", put(|| async {}))
+            .route("/channels/{channel}/topics", get(|| async {}))
+            .route(
+                "/channels/{channel}/topics/{category}/recreate",
+                post(|| async {}),
+            )
             .route("/runs", get(|| async {}).post(|| async {}))
             .route("/proposals/{id}/approve", post(|| async {}))
             .route("/autopilot/kill", get(|| async {}).post(|| async {}))

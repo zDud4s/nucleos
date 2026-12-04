@@ -11,9 +11,11 @@
 //! only by `classify_text`, and only when a run asks for the one-time backlog cleanup.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::LazyLock;
 
 use chrono::Utc;
 use rand::RngExt;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
@@ -330,6 +332,33 @@ struct OpenDecision {
     cause: Option<Cause>,
 }
 
+/// The text a tree decision is compared by for dedup: `normalize_question`, then every word-bounded
+/// hex run of seven or more characters and then every run of digits becomes `#`. Spec questions keep
+/// `normalize_question`, which masks nothing.
+fn normalize_for_dedup(text: &str) -> String {
+    static HASH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b[0-9a-f]{7,}\b").expect("valid hash pattern"));
+    static DIGITS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\d+").expect("valid digit pattern"));
+    let base = normalize_question(text);
+    let hashed = HASH.replace_all(&base, "#");
+    DIGITS
+        .replace_all(&hashed, "#")
+        .trim_end_matches(['.', '?', '!', ':', ';', ','])
+        .trim()
+        .to_owned()
+}
+
+/// What makes two tree decisions copies of each other. `kind` is the id scheme, so rows of different
+/// kinds never merge.
+#[derive(PartialEq, Eq, Hash)]
+struct DedupKey {
+    tree_id: Option<String>,
+    node_id: Option<String>,
+    kind: &'static str,
+    text: String,
+}
+
 async fn triage_decisions(
     pool: &SqlitePool,
     backlog_cleanup: bool,
@@ -429,17 +458,32 @@ async fn triage_decisions(
         }
     }
 
-    // Plain copies: same tree, node and normalized text; notices and caused rows are left alone.
-    let mut keepers: HashMap<(Option<String>, Option<String>, String), String> = HashMap::new();
-    for row in &rows {
+    // Plain copies: same tree, node, id kind and masked text; `pending-*` notices and caused rows are
+    // left alone. `ticket-*` rows keep the newest open one as canonical (rows are oldest first, so
+    // they are walked last to first); every other kind keeps the oldest.
+    let is_ticket = |row: &OpenDecision| row.id.starts_with("ticket-");
+    let ordered = rows
+        .iter()
+        .filter(|row| !is_ticket(row))
+        .chain(rows.iter().rev().filter(|row| is_ticket(row)));
+    let mut keepers: HashMap<DedupKey, String> = HashMap::new();
+    for row in ordered {
         if row.cause.is_some() || row.id.starts_with("pending-") || closed_ids.contains(&row.id) {
             continue;
         }
-        let key = (
-            row.tree_id.clone(),
-            row.node_id.clone(),
-            normalize_question(&row.question),
-        );
+        let kind = if is_ticket(row) {
+            "ticket"
+        } else if row.id.starts_with("d-") {
+            "d"
+        } else {
+            "other"
+        };
+        let key = DedupKey {
+            tree_id: row.tree_id.clone(),
+            node_id: row.node_id.clone(),
+            kind,
+            text: normalize_for_dedup(&row.question),
+        };
         match keepers.get(&key) {
             Some(keeper) => {
                 if close_decision(
@@ -462,18 +506,20 @@ async fn triage_decisions(
     Ok(())
 }
 
-/// Puts a row a rule closed back to `open`, recording who reopened it. Only a row closed with a
-/// reason can be reopened; a rule never closes it again.
+/// Puts a row back to `open`, recording who reopened it. Only a row closed with a reason, or one
+/// answered with exactly its proposed answer (an accepted proposal), can be reopened; a rule never
+/// closes it again. Work an answer already relaunched is not undone.
 pub async fn reopen(pool: &SqlitePool, id: &str, by: &str) -> Result<(), StoreError> {
-    // A closed row, or a question the triage job answered (`answered` with a reason): both go back to
-    // `open`; the auto-answer is cleared so the owner decides, and the citation stays as context.
+    // A closed row, a question the triage job answered (`answered` with a reason) or an accepted
+    // proposal: all go back to `open`; the answer is cleared so the owner decides, and the citation
+    // stays as context.
     const SET: &str = "SET status = 'open', closed_reason = NULL, closed_by = NULL, \
         closed_at = NULL, duplicate_of = NULL, triage_run_id = NULL, reopened_at = ?, \
         reopened_by = ?, \
         answer = CASE WHEN status = 'answered' THEN NULL ELSE answer END, \
         answered_at = CASE WHEN status = 'answered' THEN NULL ELSE answered_at END \
-        WHERE id = ? AND closed_reason IS NOT NULL \
-        AND status IN ('closed', 'answered')";
+        WHERE id = ? AND ((closed_reason IS NOT NULL AND status IN ('closed', 'answered')) \
+        OR (status = 'answered' AND TRIM(proposed_answer) <> '' AND answer = proposed_answer))";
     let tables: &[&str] = if has_decisions(pool).await? {
         &["spec_questions", "decisions"]
     } else {
@@ -859,6 +905,107 @@ mod tests {
         assert_eq!(report.closed.get("duplicate"), Some(&1));
         assert_eq!(status_of(&pool, "decisions", "d-2").await, "closed");
         assert_eq!(status_of(&pool, "decisions", "d-3").await, "open");
+    }
+
+    async fn raw_null_tree(pool: &SqlitePool, id: &str, text: &str, at: &str) {
+        sqlx::query(
+            "INSERT INTO decisions (id, question, origin, at, status) \
+             VALUES (?, ?, 'agent', ?, 'open')",
+        )
+        .bind(id)
+        .bind(text)
+        .bind(at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_decisions_differing_only_in_digits_or_hashes_collapse() {
+        let pool = crate::testdb::fresh_pool().await;
+        let text = |n: u32| {
+            format!(
+                "Ticket #{n} direct-write:master master advanced outside the queue through NUCLEOS_ALLOW_DIRECT"
+            )
+        };
+        raw_null_tree(&pool, "ticket-253", &text(253), "2026-12-01T00:00:00+00:00").await;
+        raw_null_tree(&pool, "ticket-254", &text(254), "2026-12-01T01:00:00+00:00").await;
+        raw_null_tree(&pool, "ticket-255", &text(255), "2026-12-01T02:00:00+00:00").await;
+        raw_null_tree(
+            &pool,
+            "d-1",
+            "Merge abcdef1234 into master?",
+            "2026-12-01T03:00:00+00:00",
+        )
+        .await;
+        raw_null_tree(
+            &pool,
+            "d-2",
+            "Merge 0123456789ab into master?",
+            "2026-12-01T04:00:00+00:00",
+        )
+        .await;
+        let report = run_rules(&pool, false).await.unwrap();
+        assert_eq!(report.closed.get("duplicate"), Some(&3));
+        assert_eq!(status_of(&pool, "decisions", "ticket-255").await, "open");
+        assert_eq!(status_of(&pool, "decisions", "ticket-254").await, "closed");
+        assert_eq!(status_of(&pool, "decisions", "ticket-253").await, "closed");
+        let of: Option<String> =
+            sqlx::query_scalar("SELECT duplicate_of FROM decisions WHERE id = 'ticket-253'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(of.as_deref(), Some("ticket-255"));
+        assert_eq!(status_of(&pool, "decisions", "d-1").await, "open");
+        assert_eq!(status_of(&pool, "decisions", "d-2").await, "closed");
+        reopen(&pool, "ticket-253", "owner").await.unwrap();
+        assert_eq!(status_of(&pool, "decisions", "ticket-253").await, "open");
+    }
+
+    #[tokio::test]
+    async fn decisions_with_different_words_do_not_collapse_after_masking() {
+        let pool = crate::testdb::fresh_pool().await;
+        raw_null_tree(
+            &pool,
+            "ticket-1",
+            "Ticket #1 needs a retry",
+            "2026-12-01T00:00:00+00:00",
+        )
+        .await;
+        raw_null_tree(
+            &pool,
+            "ticket-2",
+            "Ticket #2 needs a rollback",
+            "2026-12-01T01:00:00+00:00",
+        )
+        .await;
+        let report = run_rules(&pool, false).await.unwrap();
+        assert_eq!(report.closed.get("duplicate"), None);
+        assert_eq!(status_of(&pool, "decisions", "ticket-1").await, "open");
+        assert_eq!(status_of(&pool, "decisions", "ticket-2").await, "open");
+    }
+
+    #[tokio::test]
+    async fn decisions_of_different_kinds_do_not_collapse() {
+        let pool = crate::testdb::fresh_pool().await;
+        raw_null_tree(
+            &pool,
+            "ticket-7",
+            "Item 7 needs a look",
+            "2026-12-01T00:00:00+00:00",
+        )
+        .await;
+        raw_null_tree(
+            &pool,
+            "d-7",
+            "Item 8 needs a look",
+            "2026-12-01T01:00:00+00:00",
+        )
+        .await;
+        let report = run_rules(&pool, false).await.unwrap();
+        assert_eq!(report.closed.get("duplicate"), None);
+        assert_eq!(status_of(&pool, "decisions", "ticket-7").await, "open");
+        assert_eq!(status_of(&pool, "decisions", "d-7").await, "open");
     }
 
     #[tokio::test]
