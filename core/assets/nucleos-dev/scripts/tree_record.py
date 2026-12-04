@@ -65,6 +65,29 @@ def _load_nodes_from(path):
         data = sys.stdin.buffer.read().decode("utf-8")
     except (OSError, ValueError) as exc:
         raise TreeError(f"cannot read the node_tree JSON from stdin: {exc}")
+    return _load_nodes_text(data, "<stdin>")
+
+def _fetch_nodes_from_daemon(tree_id):
+    """GET /nodes/tree/<root>?view=full from the daemon (bearer token) -> the JSON text."""
+    import os
+    import urllib.error
+    import urllib.request
+
+    import tree_doctor
+
+    url = (os.environ.get("NUCLEOS_DAEMON_URL") or tree_doctor.DEFAULT_DAEMON_URL).rstrip("/")
+    url += f"/nodes/tree/{tree_id}?view=full"
+    token = tree_doctor._real_token()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as resp:
+            return resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        raise TreeError(f"cannot read the nodes from the daemon: GET {url} returned {exc.code}")
+    except (OSError, ValueError) as exc:
+        raise TreeError(f"cannot read the nodes from the daemon at {url}: {exc}")
+
+def _load_nodes_text(data, label):
     import os
     import tempfile
 
@@ -74,7 +97,7 @@ def _load_nodes_from(path):
             handle.write(data)
         return load_nodes(tmp)
     except TreeError as exc:
-        raise TreeError(str(exc).replace(tmp, "<stdin>"))
+        raise TreeError(str(exc).replace(tmp, label))
     finally:
         Path(tmp).unlink(missing_ok=True)
 
@@ -378,14 +401,22 @@ def run_record(args):
     """record <node_id> --branch B --nodes FILE [--report-file F] [--owned FILE]."""
     node_id = args.node_id
     nodes_from = getattr(args, "nodes_from", None)
+    if getattr(args, "nodes_stdin", False) and nodes_from is None:
+        nodes_from = "-"
+    from_daemon = getattr(args, "nodes_from_daemon", False)
     source = args.nodes
-    if source is None and nodes_from is None:
-        raise TreeError("record needs --nodes or --nodes-from")
+    if source is None and nodes_from is None and not from_daemon:
+        raise TreeError("record needs --nodes, --nodes-from, --nodes-stdin or --nodes-from-daemon")
     if source is None:
-        source = nodes_from
+        source = "the daemon" if (from_daemon and nodes_from is None) else nodes_from
         if nodes_from == "-":
             source = "<stdin>"
-    root_id, nodes = load_nodes(args.nodes) if args.nodes is not None else _load_nodes_from(nodes_from)
+    if args.nodes is not None:
+        root_id, nodes = load_nodes(args.nodes)
+    elif nodes_from is not None:
+        root_id, nodes = _load_nodes_from(nodes_from)
+    else:
+        root_id, nodes = _load_nodes_text(_fetch_nodes_from_daemon(tree_state.resolve_tree_id(args)), "the daemon")
     attach_owned(nodes, getattr(args, "owned", None))
     by_id = {n["id"]: n for n in nodes}
     if node_id not in by_id:
@@ -476,6 +507,18 @@ def add_arguments(parser):
         dest="nodes_from",
         default=None,
         help="like --nodes, but `-` reads the node_tree JSON from stdin",
+    )
+    parser.add_argument(
+        "--nodes-stdin",
+        dest="nodes_stdin",
+        action="store_true",
+        help="same as --nodes-from -: the node_tree JSON arrives on stdin (then give the report with --report-file)",
+    )
+    parser.add_argument(
+        "--nodes-from-daemon",
+        dest="nodes_from_daemon",
+        action="store_true",
+        help="fetch the node_tree from the daemon (GET /nodes/tree/<root>?view=full); needs --tree",
     )
     parser.add_argument(
         "--report-file", default=None, help="read the report from this file instead of stdin"

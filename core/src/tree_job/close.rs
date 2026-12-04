@@ -14,7 +14,7 @@ use super::checklist::may_close;
 use super::engine::branch_node_may_close;
 use super::model::JOB_TERMINAL_STATE;
 use super::node_run::{self, NodeRunError};
-use super::report::{Report, parse_report, render_handoff, report_problems};
+use super::report::{Report, parse_findings, parse_report, render_handoff, report_problems};
 use super::store::{self, StoreError};
 use crate::work_nodes::{self, CloseArgs, Node, NodeError, NodeLimits, OwnerFields};
 
@@ -265,13 +265,23 @@ pub async fn close_node(
         .into());
     }
     if records {
-        return record_report(pool, state_dir, &node, &parsed, checked.as_ref()).await;
+        return record_report(
+            pool,
+            state_dir,
+            &job_id,
+            &node,
+            &parsed,
+            report,
+            checked.as_ref(),
+        )
+        .await;
     }
 
     let dir = state_dir.join("nodes").join(&node.root_id);
     tokio::fs::create_dir_all(&dir).await?;
     let file = dir.join(format!("{}.md", node.id));
     tokio::fs::write(&file, render_handoff(&parsed)).await?;
+    record_review_findings(pool, &job_id, &node, &parsed, report).await?;
     let args = CloseArgs {
         status: parsed.status.clone(),
         summary: parsed.summary.clone(),
@@ -296,8 +306,10 @@ pub async fn close_node(
 async fn record_report(
     pool: &SqlitePool,
     state_dir: &Path,
+    job_id: &str,
     node: &Node,
     parsed: &Report,
+    text: &str,
     owner: Option<&work_nodes::CheckedOwnerFields>,
 ) -> Result<Node, CloseError> {
     let Some(run_id) = node.run_id.as_deref() else {
@@ -322,6 +334,7 @@ async fn record_report(
     tokio::fs::create_dir_all(&dir).await?;
     let file = dir.join(format!("{}.md", node.id));
     tokio::fs::write(&file, render_handoff(parsed)).await?;
+    record_review_findings(pool, job_id, node, parsed, text).await?;
     sqlx::query(
         "UPDATE work_nodes SET handoff_path = ?, purpose = COALESCE(?, purpose), \
          what_it_did = COALESCE(?, what_it_did), \
@@ -350,6 +363,24 @@ async fn record_report(
         None => work_nodes::journal_daemon_close(pool, &node.id).await,
     }
     Ok(recorded)
+}
+
+/// R12: a reviewer's `## Findings` become rows the daemon keeps, keyed by the node and its run. Any
+/// other role's report has no findings to record. Re-recording replaces the run's rows, so a retried
+/// close never doubles them.
+async fn record_review_findings(
+    pool: &SqlitePool,
+    job_id: &str,
+    node: &Node,
+    parsed: &Report,
+    text: &str,
+) -> Result<(), CloseError> {
+    if parsed.role != "review" {
+        return Ok(());
+    }
+    let run_id = node.run_id.as_deref().unwrap_or_default();
+    store::record_findings(pool, job_id, &node.id, run_id, &parse_findings(text)).await?;
+    Ok(())
 }
 
 /// `node_run::apply` only fails on the database or, never here, on the store.
@@ -682,6 +713,124 @@ mod tests {
             CloseError::Node(NodeError::Conflict(message)) => message,
             other => panic!("expected Node(Conflict), got {other:?}"),
         }
+    }
+
+    // --- R12: a reviewer's findings are recorded as data --------------------------------------
+
+    /// A valid reviewer report: the review role edits no file, and `findings` is its own section.
+    fn review_report(node: &Node, findings: &str) -> String {
+        let base = done_report(node)
+            .replace("Role: leaf", "Role: review")
+            .replace("- core/src/tree_job/close.rs", "none");
+        format!("{base}\n## Findings\n{findings}\n")
+    }
+
+    async fn finding_texts(fx: &Fixture, node: &Node) -> Vec<String> {
+        store::findings_of_job(&fx.pool, JOB)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|finding| finding.node_id == node.id)
+            .map(|finding| finding.text)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_reviewers_findings_are_stored_as_rows_in_report_order_when_the_node_closes() {
+        let fx = Fixture::new(None).await;
+        set_run(&fx.pool, &fx.leaf.id, "run-7").await;
+        let report = review_report(
+            &fx.leaf,
+            "- core/a.rs:10 unchecked unwrap\n- missing test for B2",
+        );
+
+        let closed = fx.send(&fx.leaf, &report, None).await.unwrap();
+
+        fx.assert_closed(&fx.leaf, &closed, &report).await;
+        let rows = store::findings_of_job(&fx.pool, JOB).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["core/a.rs:10 unchecked unwrap", "missing test for B2"]
+        );
+        let keys: Vec<(&str, &str, i64)> = rows
+            .iter()
+            .map(|r| (r.node_id.as_str(), r.run_id.as_str(), r.idx))
+            .collect();
+        let leaf = fx.leaf.id.as_str();
+        assert_eq!(keys, [(leaf, "run-7", 0), (leaf, "run-7", 1)]);
+    }
+
+    #[tokio::test]
+    async fn a_review_with_no_findings_closes_and_records_nothing() {
+        let fx = Fixture::new(None).await;
+
+        fx.send(&fx.leaf, &review_report(&fx.leaf, "none"), None)
+            .await
+            .unwrap();
+
+        let rows = store::findings_of_job(&fx.pool, JOB).await.unwrap();
+        assert!(rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_review_records_findings_another_role_keeps_its_section_in_prose() {
+        let fx = Fixture::new(None).await;
+        let report = format!("{}\n## Findings\n- not a reviewer\n", done_report(&fx.leaf));
+
+        fx.send(&fx.leaf, &report, None).await.unwrap();
+
+        let rows = store::findings_of_job(&fx.pool, JOB).await.unwrap();
+        assert!(rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_review_report_records_no_finding_and_the_corrected_one_records_them() {
+        let fx = Fixture::new(None).await;
+        let good = review_report(&fx.leaf, "- one finding");
+        let bad = good.replace("Status: done", "Status: failed");
+
+        assert!(!invalid(fx.send(&fx.leaf, &bad, None).await).is_empty());
+        assert!(finding_texts(&fx, &fx.leaf).await.is_empty());
+
+        fx.send(&fx.leaf, &good, None).await.unwrap();
+        assert_eq!(finding_texts(&fx, &fx.leaf).await, ["one finding"]);
+    }
+
+    #[tokio::test]
+    async fn a_held_reviewer_records_findings_once_and_a_replay_does_not_double_them() {
+        let fx = Fixture::new(None).await;
+        set_run(&fx.pool, &fx.root.id, "run-root").await;
+        let report = review_report(&fx.root, "- first\n- second");
+
+        fx.send(&fx.root, &report, None).await.unwrap();
+        fx.send(&fx.root, &report, None).await.unwrap();
+
+        let row = work_nodes::get(&fx.pool, &fx.root.id).await.unwrap();
+        assert_eq!(row.status, "running", "the unfinished root only records");
+        assert_eq!(finding_texts(&fx, &fx.root).await, ["first", "second"]);
+    }
+
+    #[tokio::test]
+    async fn recording_findings_again_for_a_run_replaces_the_earlier_set() {
+        let fx = Fixture::new(None).await;
+        let again = |texts: &[&str]| {
+            let texts: Vec<String> = texts.iter().map(|t| (*t).to_owned()).collect();
+            let pool = fx.pool.clone();
+            let node = fx.leaf.id.clone();
+            async move {
+                store::record_findings(&pool, JOB, &node, "run-1", &texts)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert_eq!(again(&["a", "b", "c"]).await, 3);
+        assert_eq!(again(&["a", "b", "c"]).await, 3);
+        assert_eq!(finding_texts(&fx, &fx.leaf).await, ["a", "b", "c"]);
+        assert_eq!(again(&["only"]).await, 1);
+        assert_eq!(finding_texts(&fx, &fx.leaf).await, ["only"]);
+        assert_eq!(again(&[]).await, 0);
+        assert!(finding_texts(&fx, &fx.leaf).await.is_empty());
     }
 
     // --- Behaviour 1: a valid report closes the node ------------------------------------------
