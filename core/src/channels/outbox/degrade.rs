@@ -1,4 +1,4 @@
-//! Outbox degradation of unsupported content (section 6.5, Anexo D D.10.2). Applied to the copy
+//! Outbox degradation of unsupported content. Applied to the copy
 //! handed to the adapter at lease time; the outbox row itself stays as it was enqueued.
 
 use sqlx::SqliteConnection;
@@ -130,7 +130,7 @@ fn append_hint(parts: &mut Vec<OutPart>, hint: Text) {
 }
 
 /// Without `reply_to`: a capture request (`subject = capture:<job>`) says how to answer it, the
-/// typed `/cap <job>` form (§6.5). Anything else is left as it is.
+/// typed `/cap <job>` form. Anything else is left as it is.
 async fn degrade_capture(
     conn: &mut SqliteConnection,
     caps: &Capabilities,
@@ -263,7 +263,8 @@ pub(super) async fn degrade(
                 silent: false,
             }))
         }
-        answer @ OutAction::AnswerAction { .. } => Ok(Some(answer)),
+        // Nothing to rewrite: neither has a poorer form. `create_topic` is never degraded.
+        other @ (OutAction::AnswerAction { .. } | OutAction::CreateTopic { .. }) => Ok(Some(other)),
     }
 }
 

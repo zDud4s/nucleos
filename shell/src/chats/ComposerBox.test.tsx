@@ -48,7 +48,7 @@ describe("ComposerBox", () => {
         stop={{ onStop, pending: false }}
       />,
     );
-    // Empty box: today's single-button swap.
+    // Empty box: a single-button swap.
     expect(screen.getByLabelText("Stop")).toBeTruthy();
     expect(screen.queryByLabelText("Send")).toBeNull();
 

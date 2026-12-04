@@ -2,8 +2,7 @@
 //! file the branch changed.
 //!
 //! Repo-wide checks (`file_size`, `engine_names`, clippy, the hook mirror) go red for a file the
-//! branch never touched, and each such red used to spend a fix relaunch on a node that could do
-//! nothing about it. A failed unit counts as pre-existing when its group is already red on the
+//! branch never touched, and a fix relaunch could do nothing about them. A failed unit counts as pre-existing when its group is already red on the
 //! target (`UnitReport::already_failing`) and neither its failed files nor its output tail name any
 //! path of the branch's diff. A single failed unit that does not fit keeps the whole red the
 //! branch's own.
@@ -28,10 +27,12 @@ fn touches_diff(unit: &UnitReport, diff: &BTreeSet<String>) -> bool {
 pub(super) fn preexisting_note(ticket: &Ticket, diff: &BTreeSet<String>) -> Option<String> {
     if !ticket.done
         || ticket.verdict.as_deref() != Some("failed")
-        || ticket
-            .units
-            .iter()
-            .any(|unit| matches!(unit.status.as_str(), "errored" | "unknown" | "superseded"))
+        || ticket.units.iter().any(|unit| {
+            matches!(
+                unit.status.as_str(),
+                "errored" | "infra" | "unknown" | "superseded"
+            )
+        })
     {
         return None;
     }

@@ -218,7 +218,9 @@ impl Registry {
 
     /// How long an ack waits for the attach: strictly more than the attach bound itself.
     fn ack_result_wait(&self) -> Duration {
-        self.shared.open_wait + self.shared.open_wait / 2
+        // Half an `open_wait` plus a fixed second: the margin must outlast a coarse timer tick or a
+        // loaded runner at any `open_wait`, so the attach-side timeout always fires first.
+        self.shared.open_wait + self.shared.open_wait / 2 + Duration::from_secs(1)
     }
 
     pub(super) fn now(&self) -> Instant {
@@ -805,7 +807,7 @@ pub async fn post_prepare(
         Err(refused) => return refused,
     };
     // The same placement `browser_open` attaches with, so the sidecar's proxy and the attach agree:
-    // the project's site grants, or the no-project scope's one stable throwaway (plan D5).
+    // the project's site grants, or the no-project scope's one stable throwaway.
     let placement = match scope {
         None => crate::browser::no_project_placement(),
         Some(project) => match crate::browser::project_placement(&state.pool, project).await {
@@ -1082,7 +1084,7 @@ mod tests {
         assert_eq!(scope_of(None).ok(), Some(None));
     }
 
-    /// Spec §6 (criterion 7): the registry is per scope, and a project registration does not serve
+    /// The registry is per scope, and a project registration does not serve
     /// the no-project scope, nor the other way round.
     #[test]
     fn the_registry_keeps_the_no_project_scope_apart_from_every_project() {

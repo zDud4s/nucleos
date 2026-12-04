@@ -1,5 +1,5 @@
 //! Conversations as a distiller source: scope ids of a chat, the window of exchanges one queue row
-//! reads, and the owner's explicit ingestion mark. Spec 2026-10-22 4.1, B8, B14.
+//! reads, and the owner's explicit ingestion mark.
 
 use super::sources::{self, CHAT_KEY};
 use super::{

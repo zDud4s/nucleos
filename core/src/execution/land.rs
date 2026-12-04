@@ -1,31 +1,10 @@
 //! The owner of the main tree: which branch a project's landings merge into, and whether a given
 //! landing may be admitted at all.
 //!
-//! Design: `<state_dir>/specs/2026-08-27-dono-da-arvore-principal-design.md`, and — for a
-//! landing that names its own destination —
-//! `<state_dir>/specs/2026-09-03-alcada-por-projecto-design.md` §4.1.
-//!
-//! **The two documents number their decisions separately, and both have a decision #2.** An
-//! unqualified "decision #N" anywhere in this file is the 2026-08-27 design's, which is the
-//! numbering the module was written against; a citation of the authority design says "authority §4.1"
-//! before its number. Getting this wrong costs a reader the wrong document, so it is spelled out
-//! rather than left to be inferred.
-//!
-//! The owner asked for one thing in his own words — *"a responsabilidade do bom merge sem conflitos
-//! ser de um módulo específico"* — after watching the queue land on a tree nobody chose roughly
-//! ten times. Two defects composed to cause it: the target used to be read off the main checkout's
-//! HEAD (`http.rs`, before this module existed), and a checkout parked on the wrong branch silently
-//! redirected every landing there. This module exists so that answer has exactly one home.
-//!
-//! **What is this module's, and what stays where it already was.** `vcs.rs` still decides WHEN an
-//! admitted request runs — exclusivity, ordering, retrying a merge whose target moved underneath
-//! it (decision #4, `vcs::drain_once`). `git_exec.rs` still decides HOW a merge is computed and
-//! published. This module decides WHAT a landing's `Op::Merge` names — which branch is the
-//! project's integration branch, whether a caller may name a different destination for one landing,
-//! and whether a source is worth submitting at all — and it is the only site in the core that
-//! builds a landing's `Op::Merge`. `resolver.rs` keeps starting resolutions on its own schedule;
-//! what this module adds is linking a resolution's landing back to the escalation it answers, at
-//! the moment that landing is admitted.
+//! `vcs.rs` decides WHEN an admitted request runs and `git_exec.rs` HOW a merge is computed; this
+//! module decides WHAT a landing's `Op::Merge` names (the integration branch, an admitted
+//! destination, whether a source is worth submitting) and is the only site that builds one. The
+//! target is declared in a column and never read off any checkout's HEAD.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -39,48 +18,34 @@ pub mod migration_gate;
 mod tree_migrations;
 
 #[cfg(test)]
-pub(crate) use tree_migrations::seed_tree;
-pub(crate) use tree_migrations::{implicit_migration_step, is_tree_branch, steps_for};
+pub(crate) use tree_migrations::{implicit_migration_step, seed_tree};
+pub(crate) use tree_migrations::{is_tree_branch, steps_for};
 
-/// Decision #7's feed kind: a conflict resolution the agent could not produce, or that admission
+/// The feed kind for a conflict resolution the agent could not produce, or that admission
 /// otherwise refused. Named so it reads as this module's own line among `vcs_request_finished` and
 /// the rest, rather than blending into them.
 pub const RESOLUTION_FAILED_KIND: &str = "land_resolution_failed";
 
 /// Why a landing could not be submitted.
-///
-/// Four arms rather than one string because `http.rs` answers them with different status codes: a
-/// worktree already standing on the target is a conflict with itself, a source with nothing new to
-/// bring is the same in spirit, a target that cannot be resolved is something the caller has to
-/// change before anything lands, and an admission that failed after passing every check is this
-/// daemon's own database. `land.rs` stays free of `axum` either way — the mapping to a status code
-/// is `http.rs`'s to make, not this module's to import a web framework in order to state.
-///
-/// **`Refused` covers two kinds of thing, and the split does not separate them.** A project whose
-/// integration branch is misconfigured and a caller who typed a target the project does not admit
-/// both land here. The 422 `http.rs` answers with is right for both — one says "fix your project",
-/// the other "fix your argument", and neither is this daemon's fault — but a fifth arm was not
-/// added for the second, because nothing downstream would do anything different with it.
 #[derive(Debug)]
 pub enum LandRefusal {
     /// The worktree is already standing on the integration branch. Refused rather than admitted as
     /// a no-op: "land it" means "take my separate work", and there is none — a `Merge` naming one
     /// branch twice is a shape `git_exec` should never be handed.
     AlreadyOnTarget(String),
-    /// Decision #3: the source is already an ancestor of the target, so there is nothing to bring
+    /// The source is already an ancestor of the target, so there is nothing to bring
     /// in. Refused before a row is written, not during execution — a queued row is a promise to
     /// whoever is waiting on it, and "there was nothing to land" is not a promise worth making.
     NothingToLand(String),
-    /// The landing has no target it may use. Three causes, and after the authority design the last
-    /// two are the common ones: the integration branch could not be resolved — decision #2's
-    /// refusal (a declared branch that no longer exists, or nothing to derive one from), or a
-    /// database read that failed on the way; the caller named a target this project does not
-    /// admit (authority §4.1, decision #2); or the named target is admitted and its branch is gone.
+    /// The landing has no target it may use: the integration branch could not be resolved (a
+    /// declared branch that no longer exists, nothing to derive one from, or a failed database
+    /// read); the caller named a target this project does not admit; or the named target is
+    /// admitted and its branch is gone.
     Refused(String),
     /// Every check passed and the queue still would not admit the request.
     NotAdmitted(String),
     /// The branch changes files a live, claimed task guards, and it does not come from that
-    /// task's owner (spec 2026-10-22 task-claims §3 Land).
+    /// task's owner.
     Claimed(String),
 }
 
@@ -97,30 +62,9 @@ impl LandRefusal {
 }
 
 /// The branch a project's landings merge into — declared once, in `autopilot_state.integration_branch`,
-/// and never read off any worktree's HEAD.
-///
-/// **This is the 2026-08-27 design's decision #2 in full** — the authority design has a decision #2
-/// of its own, about a target a caller may NAME, which is `resolve_target`'s and not this
-/// function's — **and the sentence that matters is the negative one: nothing here
-/// ever runs `current_branch` on the project's main checkout.** That read is the exact line the
-/// design's defect 1 traces to (`http.rs`, before this module existed) — a checkout parked on a
-/// feature branch used to redirect every landing in the project to it. Answering from a column
-/// instead makes that redirection impossible to express, which is the whole of what the owner asked
-/// for.
-///
-/// Answered in this order, and the order is the design:
-///
-/// 1. **A value is recorded.** Confirmed against the repository — `refs/heads/<branch>` has to
-///    still exist — because a branch renamed or deleted out from under a stale column is a
-///    misconfigured project, not a project with no integration branch, and the two get different
-///    answers. Refused by name rather than failing three git commands deep inside a merge. One
-///    exception, documented on `resolve_target` rather than here because it is that function's
-///    choice: a landing that NAMES an admitted target which exists never reaches this function at
-///    all, so "nothing lands" is really "nothing lands by default".
-/// 2. **Nothing is recorded.** Derived once — `origin/HEAD`, else a local `master`, else a local
-///    `main`, else refused — and the derivation is written back so every landing after the first
-///    reads a column instead of asking git again. A project that is already healthy derives
-///    `master` on its first landing and nothing about its behaviour changes.
+/// and never read off any worktree's HEAD (a checkout parked on a feature branch must not redirect
+/// landings). A recorded value must still exist as `refs/heads/<branch>`, else it is refused by
+/// name as a misconfigured project; with none recorded, one is derived and written back.
 pub async fn integration_branch(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -165,7 +109,7 @@ pub async fn integration_branch(
     Branch::new(&derived)
 }
 
-/// PURE-ish (one repository, no database): the branch decision #2 derives when a project has never
+/// PURE-ish (one repository, no database): the branch derived when a project has never
 /// declared one. `origin/HEAD` first, because it is the one answer somebody else already chose —
 /// whoever ran `git remote add` or `git clone` set it. `master` and `main` after, in that order,
 /// because they are the two names a repository with no remote configured is plausibly using; a
@@ -196,62 +140,26 @@ async fn derive_integration_branch(
     ))
 }
 
-/// Where a landing with no argument would go, for somebody reading rather than landing.
-///
-/// **Four arms because a page that showed a branch name and called it admissible would be wrong in
-/// three of them**, and the wrongness is invisible: a name on screen looks equally true whether the
-/// column declared it, whether the ref still exists, and whether anything recorded it at all.
-///
-/// This is the answer `inspect::Branches::integration` is NOT. That field is
-/// `current_branch(project_root)` — whatever the main checkout happens to be parked on — and its own
-/// doc says so, naming this module's existence as the reason it may not be used for this. A project
-/// whose clone is sitting on a feature branch would otherwise have the page name that branch, caption
-/// it "always admissible", and be contradicted by `resolve_target` refusing it by name. That is
-/// decision #2's defect wearing a different coat, and it is the whole reason this function exists.
+/// Where a landing with no argument would go, for somebody reading rather than landing. Unlike
+/// `inspect::Branches::integration` (whatever the main checkout is parked on) it never names a
+/// branch as admissible that `resolve_target` would refuse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum IntegrationBranch {
     /// The column holds a branch and `refs/heads/<branch>` is there. Admissible, full stop.
     Declared { branch: String },
-    /// The column holds a branch and the ref is gone.
-    ///
-    /// Its own arm rather than folded into [`IntegrationBranch::Unknown`], because
-    /// [`integration_branch`] treats it as a misconfigured project and not as a project without one
-    /// — *"nothing lands by default until it is corrected"* — and a reader can only correct what they
-    /// can see the name of. Nothing lands here by default and the branch is still worth showing.
+    /// The column holds a branch and the ref is gone. Nothing lands by default until it is corrected.
     Stale { branch: String },
     /// Nothing is recorded, and this is what the first landing would derive and write down.
-    ///
-    /// A project that has never landed is the ordinary case, not a broken one: `--land` with no
-    /// argument works today and lands exactly here. Reporting `null` for it would be a fresh
-    /// falsehood in the other direction — this is where the work goes, it simply has not been
-    /// written down yet, and this arm says both halves.
     Derived { branch: String },
     /// There is no answer, and this is the daemon's own sentence for why.
-    ///
-    /// Both ways of having none: a project with no folder to ask git about, and a repository with no
-    /// `origin/HEAD` and no local `master` or `main` to derive from. They are one arm because the
-    /// page's response to each is the same — there is nothing to name and nothing to caption — while
-    /// the sentence that differs travels in `why`.
     Unknown { why: String },
 }
 
-/// [`integration_branch`], read rather than decided — **and it does not write.**
-///
-/// **The one difference from [`integration_branch`], and it is the reason there are two.** That one
-/// records a derived default as a side effect, so that every landing after the first reads a column
-/// instead of asking git. It is right for a landing to do that and wrong for a GET: a project that
-/// has never landed follows `origin/HEAD`, and a route that pinned the column would freeze it to
-/// whatever `origin/HEAD` said at the moment somebody opened a page. That is decision #2's defect
-/// once more — a landing target settled by something other than a declaration — with "a page was
-/// opened" standing in for "a checkout was parked". A display must not decide what it is displaying.
-///
-/// **Both functions derive through [`derive_integration_branch`] and neither has its own copy**, so
-/// the branch this reports and the branch a landing takes cannot come apart. What a reader is told
-/// would happen is what happens.
-///
-/// `Err` is the database failing and nothing else; every answer the filesystem or git can give is an
-/// arm of [`IntegrationBranch`].
+/// [`integration_branch`], read rather than decided — **and it does not write.** A GET must not pin
+/// a derived default. Both derive through [`derive_integration_branch`], so the reported branch is
+/// the one a landing takes. `Err` is the database failing; every other answer is an arm of
+/// [`IntegrationBranch`].
 pub async fn integration_branch_reading(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -304,55 +212,15 @@ pub async fn integration_branch_reading(
     })
 }
 
-/// The branch THIS landing is for.
+/// The branch THIS landing is for: a named target must be admitted before anything else, so a typo
+/// that happens to name a real branch cannot land.
 ///
-/// **Authority §4.1, decision #2, and it is the guard that lets that design's decision #1 exist at
-/// all.** This module was written because the target used to be *inferred* from a checkout's HEAD
-/// and the queue landed on a branch nobody chose about ten times. An argument is not that defect —
-/// inferred is not the same as said — but a typo that happens to name a real branch would be, so a
-/// named target has to be admitted before it is anything else.
-///
-/// **Entries may be glob patterns** (`feat/*`, see `policy::land_target_admits`). The typo guard
-/// still holds: a pattern needs a literal prefix (a bare `*` is refused at declare time), the
-/// requested name still goes through `Branch::new`, and it must still exist as `refs/heads/<name>`
-/// — a pattern widens which real branches are admitted, never what counts as a branch.
-///
-/// The integration branch is admissible whether or not the table names it. An empty table has to
-/// mean "only the usual place"; reading it as "nowhere" would break every project that never opens
-/// the page.
-///
-/// **The order below is load-bearing, and it is the table BEFORE `integration_branch`.** A named
-/// target that the project admits is answered without ever asking what the default would have
-/// been, because the default is not part of that question — and asking anyway made a project whose
-/// default cannot be derived (no `origin/HEAD`, no local `master` or `main`) refuse `--land
-/// release` for a reason with nothing to do with what was asked. It also spends one to three `git`
-/// spawns per landing on an answer the success path throws away. `declared` is needed for exactly
-/// three things, all of them off that path: the `None` default, the "you named the default"
-/// shortcut, and naming the alternatives in a refusal.
-///
-/// **The trade that order buys, stated rather than left to be found.** A project whose *recorded*
-/// integration branch has since been deleted can now still land on a declared target that exists,
-/// where before this function every landing was refused until the column was corrected. That is
-/// the right answer — you asked for `X`, the project admits `X`, and `X` exists — but it does
-/// weaken `integration_branch`'s "nothing lands until it is corrected" to "nothing lands *by
-/// default* until it is corrected".
-///
-/// **A conflict resolution's landing is also admitted onto its escalation's target**
-/// (`escalation_target`, from `resolver::escalated_target`), listed or not. The table answers which
-/// branches a `--land` may *choose*; a resolution chooses nothing — the merge it answers was queued,
-/// admitted and run onto that target before it conflicted. Without this, run 900615 (2026-10-09)
-/// resolved a merge between two feature branches, passed its gate, and was refused here, leaving the
-/// session that queued the merge to land it by hand. Only that one branch: a resolution naming any
-/// other unlisted target is refused like any landing, and the value comes from the escalated row,
-/// never from the caller.
-///
-/// **What the refusal can and cannot claim.** `land_targets` swallows a read failure into an empty
-/// `Vec` and a `tracing::warn!` — failing toward refusing, which is the direction this house wants
-/// and which `project_policy` chose deliberately. The cost is that a database hiccup is
-/// indistinguishable here from a project that declared nothing, so the message says what was
-/// *recorded* rather than what the project *admits*: on that one bad day the branch really is
-/// admitted and this function cannot know it, and a refusal that overstates its own certainty is
-/// worse than one that names its evidence.
+/// Admitted are the entries of the project's land-target table (glob patterns allowed, with a
+/// literal prefix; the name still goes through `Branch::new` and must exist as `refs/heads/<name>`),
+/// the integration branch (never "nowhere" on an empty table), and a conflict resolution's own
+/// `escalation_target`. The table is consulted BEFORE `integration_branch`, so a project whose
+/// default cannot be derived can still land on an admitted target. A table read failure yields an
+/// empty list (refusing is the safe side), so the message says what was recorded, not what is admitted.
 async fn resolve_target(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -379,15 +247,13 @@ async fn resolve_target(
     {
         // Validated BEFORE it reaches git, because `declare_land_target` trims a branch name but
         // does not check it: a name `Branch::new` rejects would otherwise be told it does not
-        // exist, which sends the caller looking for a missing branch when the problem is the name
-        // — and spawns a git process to reach that wrong conclusion.
+        // exist, which sends the caller looking for a missing branch when the problem is the name.
         let requested = Branch::new(requested)?;
 
         // Confirmed against the repository for `integration_branch`'s own reason: a branch declared
         // and then deleted is a misconfigured project, not a project with no target, and refusing
-        // it by name beats failing three git commands deep inside a merge. Wrapped like its sibling
-        // above, because a bare deadline error names neither the project nor the branch nor which
-        // of this module's two `branch_exists` calls produced it.
+        // it by name beats failing three git commands deep inside a merge. The deadline error is
+        // wrapped so it names the project and branch.
         let exists =
             crate::execution::git_exec::branch_exists(project_root, requested.as_str(), deadline)
                 .await
@@ -457,31 +323,12 @@ pub async fn submit(
 }
 
 /// Admits a landing: `source`, into `requested_target` when the caller named one the project
-/// admits, and otherwise into whatever `integration_branch` answers for `repo`.
-///
-/// **The only site in the core that builds a landing's `Op::Merge`.** `http.rs`'s route hands this
-/// a `cwd` already resolved to a branch and a repository; this decides whether that branch is
-/// admissible and, if so, submits it — through `vcs::submit_resolution` when the branch is a
-/// conflict resolver's output (`resolver::landing_is_a_resolution`) and `vcs::submit` otherwise.
-/// Neither constructs the `Op` itself; both take the one this function built.
-///
-/// **Linking a resolution to the escalation it answers happens here, at admission, not later.**
-/// Decision #5: the original escalated request is still terminal the moment this runs — nothing
-/// resumes it — so the only way `wait_for` can follow a session's ticket past it is a column set
-/// the instant the successor exists. Best-effort: a resolution that cannot be linked still lands,
-/// and the session waiting on the original ticket reads a stale `escalated` rather than the answer
-/// — worse for that one wait, never wrong, which is the trade `escalated_request_id`'s own doc
-/// comment makes explicit.
-///
-/// `origin` records who asked: `Origin::Shell` for a person's `--land`, `Origin::Daemon` for the
-/// resolver handing over a resolution it finished on its own (`resolver::land_finished`). Both
-/// carry their own approval, so the row starts `queued` either way; the column is what lets
-/// metric 2 tell a conflict the daemon closed alone from one a person landed.
-///
-/// `owner_override` is the project owner's override of the task-claims gate
-/// (`NUCLEOS_ALLOW_CLAIMED_LAND`): the landing is admitted and the override is recorded against
-/// each task it crossed. The route wiring that carries it from `POST /vcs/land` comes in chunk 3
-/// Task 10; until then only direct callers can set it.
+/// admits, and otherwise into whatever `integration_branch` answers for `repo`. The only site that
+/// builds a landing's `Op::Merge`, submitted through `vcs::submit_resolution` for a resolver's output
+/// and `vcs::submit` otherwise. A resolution's landing is linked at admission to the escalation it
+/// answers (best-effort; unlinked, a waiting ticket reads a stale `escalated`). `origin` is
+/// `Shell` for a person's `--land` and `Daemon` for the resolver; both start `queued`.
+/// `owner_override` admits a landing the task-claims gate would refuse and records it per task.
 #[allow(clippy::too_many_arguments)]
 pub async fn submit_with(
     pool: &sqlx::SqlitePool,
@@ -535,9 +382,9 @@ pub async fn submit_with(
         )));
     }
 
-    // Spec 2026-10-22 task-claims §3 Land. After the two "nothing to do" refusals (a landing
-    // that does nothing crosses nothing) and before a row is written (a refused landing queues
-    // nothing). A conflict resolver's output and the daemon's own landings are exempt.
+    // The task-claims gate: after the two "nothing to do" refusals (a landing that does nothing
+    // crosses nothing) and before a row is written (a refused landing queues nothing). A conflict
+    // resolver's output and the daemon's own landings are exempt.
     let run_id = match origin {
         Origin::Run(id) => Some(id),
         _ => None,
@@ -575,12 +422,10 @@ pub async fn submit_with(
     let id = match submission {
         Ok(id) => id,
         Err(error) => {
-            // Decision #7: a resolver agent's own session is not a person watching for the answer
-            // the way an ordinary landing's caller is, so a resolution that the agent could not get
-            // admitted has to say so on its own — through the feed's waiting room, since an
-            // unresolved landing is stuck work, not governance, and does not earn an immediate
-            // ping. An ordinary landing's admission failure is unchanged: its caller is a live
-            // session that already sees the refusal in its own response.
+            // A resolver agent's own session is not a person watching for the answer, so a
+            // resolution that could not be admitted has to say so on its own — through the feed's
+            // waiting room, since an unresolved landing is stuck work and earns no immediate ping.
+            // An ordinary landing's caller sees the refusal in its own response.
             if from_resolution {
                 let summary = format!(
                     "{}'s conflict resolution on {} could not be admitted: {error}",
@@ -623,23 +468,18 @@ pub async fn submit_with(
     Ok(id)
 }
 
-/// The per-branch cargo target directories a landed branch leaves behind, as bare directory names.
-///
-/// **Pure, and the whole of the safety argument for what may be deleted.** A branch built in its
-/// own worktree gets `C:/Projects/.cargo-target-<branch>`, and once it has landed that directory
-/// is dead weight of several GB. The names derived here are the only ones
-/// `remove_landed_target_dirs` will ever touch: `.cargo-target-` plus the branch with `/`
-/// replaced by `-`, and plus its last `/`-segment, deduplicated.
-///
-/// A suffix is dropped, never repaired, when it is empty, `.` or `..`, when it holds any character
-/// outside `[A-Za-z0-9._-]`, or when it is one of the shared directories (`test`, `gates`, `gate`)
-/// that belong to nobody's branch. A branch literally named `test` therefore derives nothing.
+/// Whether `suffix` names a leased slot of the broker's fixed cargo target pool (`pool-<k>`).
 fn is_pool_slot(suffix: &str) -> bool {
     suffix
         .strip_prefix("pool-")
         .is_some_and(|slot| !slot.is_empty() && slot.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// The per-branch cargo target directories a landed branch leaves behind, as bare directory names.
+/// Pure, and the whole safety argument for what may be deleted: `.cargo-target-` plus the branch
+/// with `/` replaced by `-`, and plus its last `/`-segment, deduplicated. A suffix is dropped, never
+/// repaired, when it is empty, `.`/`..`, holds a character outside `[A-Za-z0-9._-]`, or is a shared
+/// directory (`test`, `gates`, `gate`) or pool slot.
 pub fn target_dir_names(branch: &str) -> Vec<String> {
     const PREFIX: &str = ".cargo-target-";
     const SHARED: [&str; 3] = ["test", "gates", "gate"];
@@ -667,12 +507,8 @@ pub fn target_dir_names(branch: &str) -> Vec<String> {
     names
 }
 
-/// `target_dir_names(branch)`, less every name some OTHER local branch also derives.
-///
-/// The last-segment form is shared by construction — `feat/x` and `fix/x` both derive
-/// `.cargo-target-x` — and so is the full form between `feat/x` and a branch literally named
-/// `feat-x`. A directory two live branches could own is neither one's to delete on landing, so it
-/// is left for whoever owns it. `others` is every local branch except the landed one.
+/// `target_dir_names(branch)`, less every name some OTHER local branch also derives (`feat/x` and
+/// `fix/x` share `.cargo-target-x`). `others` is every local branch except the landed one.
 pub fn landed_target_dir_names(branch: &str, others: &[String]) -> Vec<String> {
     let claimed: std::collections::HashSet<String> = others
         .iter()
@@ -698,14 +534,9 @@ pub enum TargetDirRemoval {
 }
 
 /// Remove the target directories `landed_target_dir_names(branch, others)` derives, directly under
-/// `parent`.
-///
-/// **Blocking, and it never panics.** Every candidate is checked before anything is deleted: it
-/// must exist, must not be a symlink or (on Windows) a reparse point such as a junction — so a link
-/// planted at that name is never followed into somebody else's tree — must be a real directory, and
-/// once both it and `parent` are canonicalised it must be a direct child of `parent` carrying
-/// exactly the derived name. Anything else is `Skipped` with its reason, and a failed delete is
-/// `Failed`, never an error that propagates.
+/// `parent`. Blocking, never panics. Each candidate must exist, not be a symlink or junction (a
+/// planted link is never followed), be a real directory, and canonicalise to a direct child of
+/// `parent` with exactly the derived name; otherwise it is `Skipped`, and a failed delete is `Failed`.
 pub fn remove_landed_target_dirs(
     parent: &Path,
     branch: &str,
@@ -760,11 +591,9 @@ fn remove_one_target_dir(parent: &Path, name: &str) -> TargetDirRemoval {
 }
 
 /// PURE: whether a merge of `source` may clean up target directories at all, and if so every OTHER
-/// local branch, for `landed_target_dir_names`. `refs` is `git_exec::branch_refs`' answer.
-///
-/// `None` unless `source` is a local branch (`refs/heads/<source>`) that is not also a
-/// remote-tracking name: merging `origin/master` into `master` lands nobody's work-in-progress, and
-/// its last segment `master` would otherwise derive `.cargo-target-master`.
+/// local branch, for `landed_target_dir_names`. `refs` is `git_exec::branch_refs`' answer. `None`
+/// unless `source` is a local branch that is not also a remote-tracking name (merging `origin/master`
+/// into `master` must not derive `.cargo-target-master`).
 pub fn cleanup_others(source: &str, refs: &[String]) -> Option<Vec<String>> {
     let local: Vec<&str> = refs
         .iter()
@@ -787,14 +616,9 @@ pub fn cleanup_others(source: &str, refs: &[String]) -> Option<Vec<String>> {
 }
 
 /// After a landing succeeded, drop the landed branch's per-branch cargo target directory.
-///
-/// **Best-effort and fully detached.** This returns at once: the whole body, including the
-/// lookup of the integration branch, runs on a spawned task. The lookup runs git, so nothing of
-/// it may be awaited by the drain. Only a merge of a branch into the project's integration branch
-/// counts; a merge into any other branch, or of the integration branch itself, removes nothing.
-/// The directories live next to the project root (`<root>/..`), and the delete runs on a blocking
-/// thread, so several GB of files never hold the repository's drain. Every failure is a log line
-/// and nothing else: the landing already happened and is already recorded.
+/// Best-effort and fully detached: returns at once, the lookup (which runs git) and the blocking
+/// delete run on a spawned task so the drain never waits, and every failure is only a log line.
+/// Only a merge of a branch into the integration branch counts.
 pub fn clean_after_landing(
     pool: &sqlx::SqlitePool,
     claimed: &crate::execution::vcs::ClaimedRequest,
@@ -987,7 +811,7 @@ mod tests {
         (container, repo)
     }
 
-    /// **The regression the whole design exists to fix, and the spec's own first test.** The main
+    /// **The regression this module exists to fix.** The main
     /// checkout stands on `parked` — neither `master` nor `feat/x` — for the entire test. Before
     /// this module existed, `http.rs` read the target off exactly this checkout's HEAD, so a
     /// landing would have gone to `parked`. It has to land on `master` instead.
@@ -1383,15 +1207,6 @@ mod tests {
     }
 
     /// **The same regression as the test above, read instead of landed.**
-    ///
-    /// The panel at `/projects/{id}/github` reported this branch from
-    /// `inspect::Branches::integration` — `current_branch(project_root)` — and captioned it *"always
-    /// admissible"*. With the main checkout parked on `chore/other` that named a branch
-    /// `resolve_target` refuses by name, while the branch that IS admissible appeared nowhere. A
-    /// landing being right is not enough if the page that reports on landings is wrong: the owner
-    /// reads the page.
-    ///
-    /// Both halves are asserted, because the first alone would pass on a reading that named both.
     #[tokio::test]
     async fn a_reading_names_the_declared_branch_and_never_the_parked_checkout() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -1419,17 +1234,6 @@ mod tests {
     }
 
     /// **A read does not write, and this is the difference between the two functions.**
-    ///
-    /// [`integration_branch`] records a derived default so that every landing after the first reads
-    /// a column. That is right for a landing and wrong for a GET: `GET /projects/{id}/land-targets`
-    /// is opened by looking at a page, and a project that has never landed follows `origin/HEAD`
-    /// until something pins it. A page that pinned it would settle a landing target by a means that
-    /// is not a declaration — decision #2's defect with "a page was opened" in place of "a checkout
-    /// was parked".
-    ///
-    /// So: reading derives the same answer and leaves the column alone; landing writes it. Both
-    /// derive through `derive_integration_branch`, so the branch reported and the branch taken
-    /// cannot come apart — which is the other half of why this is safe.
     #[tokio::test]
     async fn reading_the_integration_branch_derives_without_recording_it() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -1469,11 +1273,6 @@ mod tests {
 
     /// A column naming a branch git cannot find is a misconfigured project, not one without a
     /// default — and the name is what somebody has to go and correct, so it is kept.
-    ///
-    /// [`integration_branch`] refuses this case in words: *"nothing lands by default until it is
-    /// corrected"*. The reading says the same thing in a shape a page can caption, which is the
-    /// point of the arm existing at all: a branch name on screen is a claim, and this arm is where
-    /// the claim must not be "always admissible".
     #[tokio::test]
     async fn a_declared_branch_whose_ref_is_gone_is_named_and_not_called_admissible() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -1587,7 +1386,7 @@ mod tests {
         assert!(refusal.contains("alpha"), "{refusal}");
     }
 
-    /// Authority §4.1, decision #2. A named target has to be admitted before it is anything else --
+    /// A named target has to be admitted before it is anything else --
     /// and the refusal NAMES what would have been admitted, because a caller who has to open the
     /// app to find out has lost the reason this command exists.
     #[tokio::test]
@@ -1626,7 +1425,7 @@ mod tests {
         );
     }
 
-    /// Authority §4.1: the integration branch is admissible without being in the table. An empty
+    /// The integration branch is admissible without being in the table. An empty
     /// table means "only the usual place", never "nowhere".
     #[tokio::test]
     async fn the_integration_branch_is_admitted_without_being_declared() {
@@ -1693,9 +1492,6 @@ mod tests {
     /// This project's branch is `trunk`: no `origin/HEAD`, no local `master`, no local `main`, so
     /// `derive_integration_branch` has nothing to derive from and refuses. That refusal has nothing
     /// to do with the question asked — `release` is declared, `refs/heads/release` exists — and a
-    /// caller who names an admitted target should never be handed it. Consulting
-    /// `integration_branch` first made this landing fail with "there is nothing to derive an
-    /// integration branch from"; the order is what fixes it, so the order needs a test.
     #[tokio::test]
     async fn an_admitted_target_lands_in_a_project_with_no_derivable_default() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -1765,7 +1561,7 @@ mod tests {
         assert!(refused.is_err());
     }
 
-    /// Authority §4.1: a target the project admits but git no longer has is refused HERE, not three
+    /// A target the project admits but git no longer has is refused HERE, not three
     /// git commands into a merge -- the same rule `integration_branch` already applies to a stale
     /// column.
     #[tokio::test]
@@ -1799,11 +1595,9 @@ mod tests {
         );
     }
 
-    /// **The test that pins the feature itself, rather than one of its refusals.** Every other test
-    /// here asserts about a message, or about a column that is supposed not to move; a
-    /// `resolve_target` that validated the argument and then returned the integration branch anyway
-    /// — the exact defect this module exists to prevent, arriving by the new door — would pass all
-    /// of them. This one reads the queued row back and asks where the merge actually goes.
+    /// Pins the feature itself rather than one of its refusals: a `resolve_target` that validated the
+    /// argument and then returned the integration branch anyway would pass every refusal test, so this
+    /// reads the queued row back and asks where the merge actually goes.
     #[tokio::test]
     async fn an_admitted_target_is_what_the_queued_row_merges_into() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -1844,16 +1638,8 @@ mod tests {
         assert_eq!(op["source"], "feat/x", "{args}");
     }
 
-    /// Authority §4.1's last line — decision #1's negative half, and the one that keeps the old defect
-    /// from returning by another door: naming a target for one landing must not declare the
-    /// project's default.
-    ///
-    /// **Seeded with no integration branch on purpose.** With a column already set, this test would
-    /// be a tautology — `integration_branch` would only read back what `seed_project` wrote, and no
-    /// code path could have failed it. `NULL` is the case where a write genuinely exists: the
-    /// derive-and-record path in `integration_branch` is the one thing in this module that ever
-    /// puts a value in that column, so a still-`NULL` column afterwards is proof the named target
-    /// never went near it.
+    /// Naming a target for one landing must not declare the project's default: that would let the
+    /// old defect (a landing target settled by something other than a declaration) return.
     #[tokio::test]
     async fn an_explicit_target_does_not_rewrite_the_integration_branch() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -2080,12 +1866,10 @@ mod tests {
         assert!(ticket.result_sha.is_some());
     }
 
-    /// Decision #7: a resolver agent's own session is nobody watching for the answer, so a
-    /// resolution that cannot be admitted has to say so through the feed itself. `vcs_requests` is
-    /// dropped on purpose — the cheapest way to force `submit_resolution` to fail deterministically
-    /// without standing up a real conflict — and it also makes `landing_is_a_resolution`'s own read
-    /// error, which that function documents as failing TOWARD treating the branch as a resolution;
-    /// this is what puts this landing on the path decision #7 covers rather than an ordinary one.
+    /// A resolver agent's own session is nobody watching for the answer, so a resolution that cannot
+    /// be admitted has to say so through the feed itself. `vcs_requests` is dropped on purpose to
+    /// force `submit_resolution` to fail deterministically without a real conflict; that also makes
+    /// `landing_is_a_resolution`'s own read error, which fails TOWARD treating the branch as one.
     #[tokio::test]
     async fn a_resolution_that_cannot_be_admitted_notifies_through_the_feed() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -2816,8 +2600,8 @@ mod tests {
         let pool = test_pool().await;
         let (_container, repo) = repo_parked_off_target("nucleos-claims-revert-", "chore/other");
         seed_project(&pool, "alpha", &repo, None).await;
-        // A postgate claim is live only while the project's `postgate_state` is red (spec §2
-        // `is_live`), so the incident below guards nothing unless master is red.
+        // A postgate claim is live only while the project's `postgate_state` is red
+        // (`is_live`), so the incident below guards nothing unless master is red.
         sqlx::query("INSERT INTO postgate_state (project_id, target, red_groups) VALUES ('alpha', 'master', '[\"core\"]')")
             .execute(&pool).await.unwrap();
         let postgate = crate::verify::postgate::postgate_worktree(&repo)

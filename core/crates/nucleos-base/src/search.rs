@@ -1,10 +1,7 @@
 //! Turning a person's words into an FTS5 query.
 //!
-//! One function, and it is here rather than in a caller because it had been written twice —
-//! `runs.rs` and `web.rs` each carried a copy, identical and independent. Two copies of a sanitiser
-//! is the arrangement where one of them is fixed and the other is not, and `sidecar.rs` already
-//! records the general form of that lesson: "the copy that drifts is always the one nobody is
-//! reading". A third caller is the moment to stop having copies.
+//! Kept in one place on purpose: two copies of a sanitiser is where one gets fixed and the other
+//! does not.
 
 /// Quotes each word so FTS5 reads a search box as words rather than as syntax.
 ///
@@ -14,8 +11,7 @@
 /// the whole category. The cost is that nobody can write an FTS expression on purpose; the benefit
 /// is that nobody can write one by accident either.
 ///
-/// Quotes are STRIPPED rather than doubled, and the two callers this was consolidated from
-/// disagreed on exactly that. `unicode61` treats every non-alphanumeric character as a separator, so
+/// Quotes are STRIPPED rather than doubled. `unicode61` treats every non-alphanumeric character as a separator, so
 /// a quote is never a token and stripping it cannot change which rows match. Doubling preserves a
 /// character that can never be searched for, and turns an input of nothing but quotes into a phrase
 /// containing no tokens — a query FTS5 has no good answer for. Stripping turns the same input into
@@ -37,9 +33,6 @@ pub fn fts_query(raw: &str) -> String {
 /// `%` and `_` are LIKE's own wildcards, so an unescaped query for `100%` matches every row that
 /// contains `100`, and `a_b` matches `axb`. Callers must pair this with `ESCAPE '\'`, which is what
 /// makes the backslash mean anything; the backslash is doubled first so a literal one still matches.
-///
-/// The same shape as `fts_query` and here for the same reason: it existed twice, in `runs.rs` and
-/// `feed.rs`, and a third caller made that two copies too many.
 pub fn escape_like(query: &str) -> String {
     query
         .replace('\\', "\\\\")

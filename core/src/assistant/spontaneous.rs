@@ -5,9 +5,8 @@ use super::*;
 /// How often a kept process is looked at between turns.
 pub(super) const BETWEEN_TURNS_TICK: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// The slowest a quiet kept process is looked at. A process that has said nothing for a while is
-/// almost always waiting on a long background task, so an unprompted answer starting up to this much
-/// late is invisible, while 200 ms forever per kept conversation is a permanent wake-up.
+/// The slowest a quiet kept process is looked at: it is almost always waiting on a long background
+/// task, and a permanent fast tick per kept conversation is a constant wake-up.
 pub(super) const BETWEEN_TURNS_TICK_MAX: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The wait before the next look: back to the fast tick as soon as the process showed any activity,
@@ -28,10 +27,9 @@ pub(super) static NEXT_WATCHER: std::sync::atomic::AtomicU64 = std::sync::atomic
 
 /// Starts the one reader of a kept process between turns, replacing any earlier one.
 ///
-/// Without it nothing reads a kept process's stream while no turn is in flight, so when a background
-/// task ends and the CLI answers on its own, those lines wait for the NEXT person's turn, who reads
-/// them as the reply to their own question and is billed for them. The reader notices such an answer
-/// beginning and gives it a turn of its own. A conversation with no kept process has nothing to read.
+/// Without it, an answer the CLI starts on its own when a background task ends would wait for the
+/// NEXT person's turn, who would read it as their reply. The reader notices such an answer
+/// beginning and gives it a turn of its own.
 pub(super) fn watch_between_turns(state: &crate::state::AppState, chat_id: &str) {
     let token = NEXT_WATCHER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     {
@@ -174,14 +172,12 @@ async fn open_task_run(
         return None;
     };
     // The rung the conversation is on NOW must be one this process can be on. `plan`, `acceptEdits`
-    // and bypass are the CLI's own `--permission-mode`, fixed at spawn, and the hook keeps a turn on
-    // its process's rung whenever `plan` is involved — so an owner who moved the conversation to
-    // `plan` since the last turn would otherwise watch this answer go on acting on the old one. A
-    // person's turn gets a new process for that (`serve_turn`); an answer nobody asked for gets
-    // none, and the process is stopped. A rung that cannot be read stops it too.
+    // and bypass are the CLI's `--permission-mode`, fixed at spawn, so an answer nobody asked for
+    // would keep acting on the old rung after a move; a person's turn gets a new process
+    // (`serve_turn`), this answer stops the process. A rung that cannot be read stops it too.
     //
-    // The three rungs that share one command line (`manual`, `auto`, `dont_ask`) need nothing here:
-    // the hook reads the conversation's current rung on every call (`hooks::rooted::rooted_turn`).
+    // `manual`, `auto` and `dont_ask` share one command line and need nothing here: the hook reads
+    // the current rung on every call (`hooks::rooted::rooted_turn`).
     let now_on = crate::chats::permission_mode_of(&state.pool, chat_id)
         .await
         .map(crate::execution::runner::Permission::for_chat);
@@ -274,9 +270,8 @@ pub(super) struct SetAside {
 
 /// Set-aside answers waiting to be recorded, by chat, oldest first.
 ///
-/// Not on the `LiveChat`, where one used to wait for the between-turns watcher: a process dropped
-/// before the watcher ran (it died, went silent, no longer fit) took the answer with it, and a
-/// queued turn that took the process first and set another one aside replaced it.
+/// Not on the `LiveChat`: a process dropped before the watcher ran would take the answer with it,
+/// and a queued turn that set another aside would replace it.
 pub(super) static SET_ASIDE: LazyLock<Mutex<HashMap<String, Vec<SetAside>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -378,7 +373,7 @@ pub(super) async fn start_spontaneous_turn(
         return;
     };
 
-    // Published before the body is spawned, for the reason `spawn_assistant_turn` gives.
+    // Published before the body is spawned, as in `spawn_assistant_turn`.
     let transcript = std::sync::Arc::new(Mutex::new(String::new()));
     state
         .run_tails

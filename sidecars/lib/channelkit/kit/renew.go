@@ -13,7 +13,7 @@ import (
 	"nucleoschannelkit/contract"
 )
 
-// RenewInterval is how often a lease is renewed (D-B6).
+// RenewInterval is how often a lease is renewed.
 const RenewInterval = 30 * time.Second
 
 // Renewer keeps the lease of in-flight actions alive.

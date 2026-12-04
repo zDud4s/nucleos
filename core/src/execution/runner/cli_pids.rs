@@ -1,14 +1,12 @@
 //! What the liveness sweep may ask the OS about a run: which process its CLI is, and when the
 //! current attempt began.
 //!
-//! The sweep used to read "this run has no entry in `run_handles`" as "its process is gone". The two
-//! are different facts: the handle is the daemon's bookkeeping for the driver TASK, the CLI is a child
-//! process, and a run whose handle was released while its CLI kept working was cancelled mid-work
-//! (2026-11-06, runs 365, 387, 419, 457). It also measured silence from the run's `created_at`, so a
-//! retry attempt (a fresh CLI, a fresh and empty transcript) inherited the age of the attempts before it.
+//! A missing `run_handles` entry does not mean the process is gone: the handle is the daemon's
+//! bookkeeping for the driver TASK, the CLI is a child process. Silence is measured from the
+//! current attempt, since a retry is a fresh CLI with a fresh, empty transcript.
 //!
-//! Process-global rather than a field of `AppState` because the runner is spawned without one: it
-//! learns which run it serves only from the `NUCLEOS_RUN_ID` the daemon put in the request's env.
+//! Process-global because the runner is spawned without `AppState`: it learns its run only from
+//! the `NUCLEOS_RUN_ID` in the request's env.
 
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;

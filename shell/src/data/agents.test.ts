@@ -17,11 +17,8 @@ import {
 /**
  * The readings the catalogue page is built out of.
  *
- * `slugOf` gets the most attention here for a reason the others do not share:
- * it is the one function in this file that is a COPY of a núcleo function
- * (`agent::slug`), and a copy that drifts is worse than no copy at all — it
- * would tell somebody their agent had been renamed when it had not, or stay
- * quiet when it had. Every case below is the Rust walked by hand.
+ * `slugOf` is a COPY of a núcleo function (`agent::slug`), and a copy that drifts would report a
+ * rename that never happened or miss one that did. Every case below is the Rust walked by hand.
  */
 
 function agent(overrides: Partial<Agent> = {}): Agent {
@@ -150,10 +147,8 @@ describe("employmentOf", () => {
 
   it("gives a department one standing, and directing is the one that wins", () => {
     // The daemon stores the director apart from the roster, so a director is
-    // usually in `members` too. Counted under both, the two figures sit side by
-    // side in a column headed Employed and cannot be added: one department
-    // reads as two. `RosterMatrix.standingOf` already resolves this exact
-    // overlap the same way, and the two pages have to agree.
+    // usually in `members` too. Counted under both, one department reads as
+    // two; `RosterMatrix.standingOf` resolves the overlap the same way.
     const both = [team({ name: "Segurança", director_agent_id: "sysadmin", members: ["sysadmin"] })];
     expect(employmentOf("sysadmin", both)).toEqual({ directs: ["Segurança"], staffs: [] });
   });

@@ -1,5 +1,5 @@
 //! Decisions a tree job asks its owner for: parking a branch on a question, and resuming it from
-//! the answer. Each one is a row of `decisions` (migration 0263).
+//! the answer. Each one is a row of `decisions`.
 //!
 //! `answer` only moves state: relaunching the node of a resumed branch is `open::answer_and_relaunch`,
 //! which every entry point that answers a decision calls. Both `park` and `answer` hold the job's
@@ -325,6 +325,8 @@ pub async fn park(
     )
     .await?;
     tx.commit().await?;
+    journal_asked(pool, &decision).await;
+    super::journal_facts::park(pool, node_id, &decision.id, question).await;
     Ok(decision)
 }
 
@@ -431,6 +433,7 @@ pub(super) async fn ask_pending_with_id(
     )
     .await?;
     tx.commit().await?;
+    journal_asked(pool, &decision).await;
     Ok(decision)
 }
 
@@ -619,7 +622,29 @@ async fn ask_root(
     )
     .await?;
     tx.commit().await?;
+    journal_asked(pool, &decision).await;
     Ok(Some(decision))
+}
+
+/// Journals that a decision was parked for an answer (a node's own, when it has one). Best effort.
+async fn journal_asked(pool: &SqlitePool, decision: &Decision) {
+    if let Some(node_id) = decision.node_id.as_deref() {
+        crate::tree_journal::facts_runs::decision_asked(
+            pool,
+            node_id,
+            &decision.id,
+            &decision.question,
+        )
+        .await;
+    }
+}
+
+/// Journals who answered a decision, by the origin the store recorded. Best effort.
+async fn journal_answered(pool: &SqlitePool, decision: &Decision, origin: &str, text: &str) {
+    if let Some(node_id) = decision.node_id.as_deref() {
+        let facts = crate::tree_journal::facts_runs::decision_answered;
+        facts(pool, node_id, &decision.id, origin, text).await;
+    }
 }
 
 /// Records the answer and, when the branch still waits on this very decision, puts it back in the
@@ -668,6 +693,8 @@ pub async fn answer_widening(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
+    // A paused landing's question: only the owner's `approve` or `reject` is written.
+    let land = super::land_owner::check_answer(pool, &decision, text, origin, widen).await?;
     let at = now();
     let (resumed, widened) = resumed_manifest(pool, &decision, text, origin, widen, &at).await?;
 
@@ -694,6 +721,26 @@ pub async fn answer_widening(
         write_manifest(&mut tx, tree_id, manifest, &at).await?;
     }
     tx.commit().await?;
+    journal_answered(pool, &decision, origin, text).await;
+    if resumed.is_some()
+        && let Some(node_id) = decision.node_id.as_deref()
+    {
+        super::journal_facts::unpark(pool, node_id, &decision.id, origin, text).await;
+    }
+    if let Some(paths) = widened.as_deref()
+        && let Some(node_id) = decision.node_id.as_deref()
+    {
+        crate::tree_journal::facts_runs::widen_paths(
+            pool,
+            node_id,
+            paths,
+            crate::tree_journal::facts_runs::author_for_origin(origin),
+        )
+        .await;
+    }
+    if let Some((request, approve)) = land {
+        super::land_owner::carry_out(pool, request, approve).await;
+    }
     // "Allow <origin> in this project": the owner's yes is what adds the origin to the project's
     // list. A refusal, or any other decision, does nothing here.
     crate::browser::local_origins::on_answered(pool, decision_id, text).await;
@@ -798,6 +845,14 @@ pub async fn answer_dropping(
             .await?;
     }
     tx.commit().await?;
+    journal_answered(pool, &decision, origin, text).await;
+    super::journal_facts::abandon_node(
+        pool,
+        &node_id,
+        text,
+        serde_json::json!({ "decision_id": decision_id, "origin": origin, "dropped": true }),
+    )
+    .await;
     // An earlier park of the same node may still be open: a dropped branch leaves none.
     super::obsolete::close_node_decisions_logged(pool, &tree_id, &node_id, "branch dropped").await;
     if finished {
@@ -1331,13 +1386,24 @@ mod tests {
             ("origin", 0, 0),
             ("at", 1, 0),
             ("status", 1, 0),
-            // Migration 0301, the default answer of `auto_default`.
+            // The default answer of `auto_default`.
             ("default_action", 0, 0),
             ("default_due", 0, 0),
             ("default_evidence", 0, 0),
-            // Migration 0310: when it was answered, and why it went obsolete.
+            // When it was answered, and why it went obsolete.
             ("answered_at", 0, 0),
             ("obsolete_reason", 0, 0),
+            // Triage (D1a): how, by whom and when it was closed, and what it duplicates.
+            ("closed_reason", 0, 0),
+            ("closed_by", 0, 0),
+            ("closed_at", 0, 0),
+            ("duplicate_of", 0, 0),
+            ("citation", 0, 0),
+            ("proposed_answer", 0, 0),
+            ("triage_run_id", 0, 0),
+            ("reopened_at", 0, 0),
+            ("reopened_by", 0, 0),
+            ("cause", 0, 0),
         ]
         .into_iter()
         .map(|(name, not_null, pk)| (name.to_owned(), "TEXT".to_owned(), not_null, pk))
@@ -1697,7 +1763,7 @@ mod tests {
         assert_eq!(branch_of(&pool, "root").await.state, "dropped");
     }
 
-    /// Incident 2026-11-24: an obsolete root decision with the same question must not be minted
+    /// An obsolete root decision with the same question must not be minted
     /// again on the next tick.
     #[tokio::test]
     async fn ask_root_does_not_remint_an_obsolete_identical_question() {
@@ -1774,7 +1840,7 @@ mod tests {
         assert_eq!(record["decision_id"].as_str(), Some(first.id.as_str()));
     }
 
-    /// Guard: passes today. `park_or_ask` becomes idempotent, but `park` remains strict.
+    /// `park_or_ask` is idempotent, but `park` remains strict.
     #[tokio::test]
     async fn park_still_refuses_a_double_park() {
         let pool = crate::testdb::fresh_pool().await;
@@ -1897,6 +1963,60 @@ mod tests {
                 .unwrap();
         assert_eq!(status, STATUS_ANSWERED);
         assert_eq!(reason, None);
+    }
+
+    #[tokio::test]
+    async fn park_then_answer_leaves_the_question_and_the_answer_in_the_tree_journal() {
+        use crate::tree_journal::{Kind, list_tree};
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        answer(&pool, &parked.id, ANSWER, CHANNEL).await.unwrap();
+
+        let entries = list_tree(&pool, TREE).await.unwrap();
+        let asked = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::DecisionAsked)
+            .expect("the park is journaled");
+        assert!(asked.text.contains(QUESTION), "{:?}", asked.text);
+        let answered = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::DecisionAnswered)
+            .expect("the answer is journaled");
+        assert!(answered.text.contains(ANSWER), "{:?}", answered.text);
+        assert!(asked.seq < answered.seq);
+    }
+
+    #[tokio::test]
+    async fn park_then_unpark_keeps_the_reason_in_the_journal() {
+        use crate::tree_journal::{Kind, list_tree};
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        answer(&pool, &parked.id, ANSWER, CHANNEL).await.unwrap();
+
+        // The branch is back at work, yet the journal still says why it was parked.
+        assert_eq!(branch_of(&pool, BRANCH).await.state, "building");
+        let entries = list_tree(&pool, TREE).await.unwrap();
+        let park_entry = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::Park)
+            .expect("the park is journaled");
+        assert!(park_entry.text.contains(QUESTION), "{:?}", park_entry.text);
+        let reason = park_entry
+            .payload
+            .as_ref()
+            .and_then(|payload| payload.get("reason"))
+            .and_then(Value::as_str)
+            .expect("the park keeps its reason");
+        assert!(reason.contains(QUESTION), "{reason:?}");
+        let unpark_entry = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::Unpark)
+            .expect("the unpark is journaled");
+        assert!(park_entry.seq < unpark_entry.seq);
     }
 
     #[tokio::test]
@@ -2380,7 +2500,7 @@ mod tests {
         assert_eq!(last_owner_answer_seq(&pool, NODE).await.unwrap(), owner_seq);
     }
 
-    /// Incident 2026-11-24 (14039 rows from 16 questions): a raise of a cause the node already has
+    /// A raise of a cause the node already has
     /// open writes no second row, even when only a count in the wording moved.
     #[tokio::test]
     async fn ask_pending_twice_for_one_cause_leaves_one_row() {

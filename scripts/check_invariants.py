@@ -9,12 +9,16 @@ Reproduces two core tests so a leaf can run them in well under a second instead 
   * `no_core_file_holds_more_code_than_its_ceiling` (core/tests/file_size.rs): production code per
     file stays under LIMIT lines, or under its ceiling in `core/file-size-baseline.txt`.
 
+A third check has no Rust twin: no plain `.begin()` (a deferred transaction) beyond the files and
+counts in `scripts/begin_allowlist.txt`; a transaction that reads first uses `storage::begin_write`.
+
 The Rust tests stay the authority; this is their mirror. If the two disagree, fix this script.
 
 Run from the repo root:  python scripts/check_invariants.py
 Exit 0 = OK. Exit 1 = one line per violation, each ending with the fix.
 """
 
+import re
 import sys
 from pathlib import Path
 
@@ -284,9 +288,108 @@ def file_size_problems(core):
     return size_problems_for(counts, baseline(base.read_text(encoding="utf-8", errors="replace")))
 
 
+BEGIN_RE = re.compile(r"\.begin\(\s*\)")
+BEGIN_ALLOWLIST = "scripts/begin_allowlist.txt"
+
+
+def begin_allowlist(text):
+    """`{path: ceiling}` from the allowlist text: `<count> <path>` lines, `#` comments, blanks."""
+    allowed = {}
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        count, _, path = line.partition(" ")
+        if count.isdigit() and path.strip():
+            allowed[path.strip()] = int(count)
+    return allowed
+
+
+def begin_counts(root):
+    """`{path from the repo root: lines holding a plain .begin()}` over core/src and core/crates/*/src."""
+    counts = {}
+    for _prefix, directory in source_dirs(Path(root) / "core"):
+        for _name, path in rust_files(directory):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            found = sum(1 for line in text.split("\n") if BEGIN_RE.search(line))
+            if found:
+                counts[path.relative_to(root).as_posix()] = found
+    return counts
+
+
+def begin_problems_for(counts, allowed):
+    problems = []
+    for path, found in sorted(counts.items()):
+        ceiling = allowed.get(path, 0)
+        if found > ceiling:
+            problems.append(
+                f"{path}: {found} plain `.begin()` (allowed {ceiling}): a transaction that reads "
+                f"before it writes must use `storage::begin_write` (BEGIN IMMEDIATE + retry on busy, "
+                f"else SQLITE_BUSY_SNAPSHOT); one that starts with a write is added to {BEGIN_ALLOWLIST}"
+            )
+    return problems
+
+
+def begin_problems(root):
+    """Mirror of G2's guard: no `.begin()` beyond the allowlisted sites (scripts/begin_allowlist.txt)."""
+    path = Path(root) / BEGIN_ALLOWLIST
+    if not path.is_file():
+        return [f"{BEGIN_ALLOWLIST} is missing: restore it from git"]
+    allowed = begin_allowlist(path.read_text(encoding="utf-8", errors="replace"))
+    return begin_problems_for(begin_counts(root), allowed)
+
+
+DDL_ONLY_FROM = 359  # migrations numbered above 358 carry DDL only (G13)
+# New migrations allowed a data statement, with the reason; keep empty unless the owner agrees.
+DATA_MIGRATION_ALLOWLIST = {
+    # Applied migrations whose fills predate the DDL-only rule (checksums must not change).
+    "0360_exam_result_validity.sql",
+    "0361_restore_wrongly_retired_exam_tasks.sql",
+    "0362_knowledge_revalidation.sql",
+    "0375_backfill_markers.sql",
+    "0375_backfills.sql",
+}
+DATA_STATEMENT_RE = re.compile(
+    r"^\s*(UPDATE\s|DELETE\s+FROM\s|INSERT\s+(OR\s+\w+\s+)?INTO\s[^;]*\bSELECT\b)",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
+
+
+def strip_sql_comments(text):
+    return "\n".join(line.split("--", 1)[0] for line in text.split("\n"))
+
+
+def data_migration_problems(root):
+    """A migration above 0358 holding UPDATE / DELETE FROM / INSERT..SELECT must not exist: the
+    fill goes through `backfill::register` (core/src/backfill.rs) instead."""
+    problems = []
+    for path in sorted((Path(root) / "core" / "migrations").glob("*.sql")):
+        number = path.name.split("_", 1)[0]
+        if not number.isdigit() or int(number) < DDL_ONLY_FROM:
+            continue
+        if path.name in DATA_MIGRATION_ALLOWLIST:
+            continue
+        text = strip_sql_comments(path.read_text(encoding="utf-8", errors="replace"))
+        # Statements inside a trigger body (CREATE TRIGGER ... BEGIN ... END) are DDL, not a fill.
+        text = re.sub(r"CREATE\s+TRIGGER\b.*?\bEND\s*;", "", text, flags=re.I | re.S)
+        if DATA_STATEMENT_RE.search(text):
+            problems.append(
+                f"core/migrations/{path.name}: a data statement (UPDATE / DELETE FROM / INSERT..SELECT) "
+                f"in a migration: migrations carry DDL only; register the fill with "
+                f"`backfill::register(name, batch_fn)` (core/src/backfill.rs), or add the file to "
+                f"DATA_MIGRATION_ALLOWLIST with the owner's agreement"
+            )
+    return problems
+
+
 def main(root=ROOT):
     core = Path(root) / "core"
-    problems = module_map_problems(core) + file_size_problems(core)
+    problems = (
+        module_map_problems(core)
+        + file_size_problems(core)
+        + begin_problems(root)
+        + data_migration_problems(root)
+    )
     for problem in problems:
         print(problem)
     return 1 if problems else 0

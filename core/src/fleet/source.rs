@@ -1,4 +1,4 @@
-//! What an adapter is, and what it reports (spec §4). Adapters are the only code that knows a
+//! What an adapter is, and what it reports. Adapters are the only code that knows a
 //! harness's on-disk format; everything downstream sees `Sighting`s.
 
 use std::fmt;
@@ -8,7 +8,7 @@ use async_trait::async_trait;
 
 use super::model::{Cursor, NodeKey, NodeState, TermLine, Timestamp, TranscriptPage};
 
-/// What an adapter reports when it cannot do what it was asked (contract amendment 13). `anyhow`
+/// What an adapter reports when it cannot do what it was asked. `anyhow`
 /// is not a dependency of the core and does not become one, so this is the one error type of
 /// both traits: a message, plus `From` for the error types adapters meet with `?`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,11 +92,11 @@ pub struct Sighting {
     pub label: String,
     /// Last path component of the cwd.
     pub project: Option<String>,
-    /// Decided by the adapter, per spec §3.
+    /// Decided by the adapter.
     pub state: NodeState,
     pub started_at: Timestamp,
     /// Adapters set `Some(last_activity_at)` on every `Done`/`Lost` sighting and `None` on a live
-    /// one (contract amendment 3). The hub overrides it with its own observation time when it saw
+    /// one. The hub overrides it with its own observation time when it saw
     /// the node live before.
     pub ended_at: Option<Timestamp>,
     pub last_activity_at: Timestamp,
@@ -128,8 +128,8 @@ pub trait AgentSource: Send + Sync {
     fn name(&self) -> &'static str;
     /// Directories to watch. An EMPTY list means "nothing to watch": the hub polls such a source.
     fn watch_paths(&self) -> Vec<PathBuf>;
-    /// Nodes with activity at or after `since`, plus every node still alive. Must be incremental
-    /// (spec §4): keep per-directory mtimes in `&self` and return the cached sightings for
+    /// Nodes with activity at or after `since`, plus every node still alive. Must be incremental:
+    /// keep per-directory mtimes in `&self` and return the cached sightings for
     /// directories that did not change.
     async fn discover(&self, since: Timestamp) -> SourceResult<Vec<Sighting>>;
     /// Resolve a sighted key to this source's handle (`None` = not mine).

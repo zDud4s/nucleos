@@ -3,6 +3,7 @@ import type { DeclarableGitOp, DeclarableOp, Landing, ShellRule } from "../data/
 import type { ProjectRepo, ReadOutcome } from "../data/project-github";
 import type { TestsMapView } from "../data/project-tests-map";
 import type { Agent } from "../data/agents";
+import type { AreaRowView, AreaSummary, AreaView } from "../data/areas";
 import type { Detected } from "../data/detect";
 import type { Known } from "../data/knowledge";
 import type { ThemeDetail, ThemeMember, ThemeRow, ThemeState } from "../data/themes";
@@ -17,7 +18,7 @@ import type {
 } from "../data/projects";
 import type { CalendarConfigView, EventOccurrence } from "../data/calendar";
 import type { ChannelNotifyPolicy, FeedEntry, FeedSeen, FeedTimeline, NotifyPolicy, PendingNotification } from "../data/feed";
-import type { ChannelIdentities, ChannelsReadout, PairingCode, PairingStatus } from "../data/channels";
+import type { ChannelIdentities, ChannelsReadout, ChannelTopics, PairingCode, PairingStatus } from "../data/channels";
 import type { MachineSecret } from "../data/secrets";
 import type { Branches } from "../data/project-git";
 import type { ProjectReadings } from "../data/project-readings";
@@ -641,7 +642,7 @@ export function previewDevtime(projectId: string | null, rawDays: string | null)
 }
 
 /**
- * Metric 9 (devtime follow-up B): per-call-class efficiency, scaled by the window. Each class's
+ * Metric 9: per-call-class efficiency, scaled by the window. Each class's
  * `unexplained_turns` counts that class's items in `previewUnexplained`, so the two blocks agree.
  */
 function previewTurnClasses(days: number, projectId: string | null): NonNullable<DevtimeOverview["turn_classes"]> {
@@ -672,8 +673,7 @@ function previewTurnClasses(days: number, projectId: string | null): NonNullable
 
 /**
  * Metric 9: the slow turns no rule explains, within the window. A project view keeps the `nucleos`
- * seeds under its own id. Projects only, never a session id, a worktree, a prompt or a path (spec
- * analytics-devtime §8).
+ * seeds under its own id. Projects only, never a session id, a worktree, a prompt or a path.
  */
 function previewUnexplained(days: number, projectId: string | null): NonNullable<DevtimeOverview["unexplained"]> {
   const at = (daysAgo: number, hour: number) => {
@@ -708,8 +708,8 @@ function previewUnexplained(days: number, projectId: string | null): NonNullable
 }
 
 /**
- * Metric 7 (devtime follow-up A), scaled by the window: programs only, never a path, an argument, a
- * worktree or a session (spec analytics-devtime §8).
+ * Metric 7, scaled by the window: programs only, never a path, an argument, a
+ * worktree or a session.
  */
 function previewToolFailures(days: number): NonNullable<DevtimeOverview["tool_failures"]> {
   const scale = (value: number) => Math.max(0, Math.round(value * days / 30));
@@ -743,8 +743,8 @@ function previewToolFailures(days: number): NonNullable<DevtimeOverview["tool_fa
 }
 
 /**
- * Metric 10 (devtime follow-up C), scaled by the window: agent types, roles and counts only, never a
- * session, an agent id, a worktree, a prompt or a path (spec analytics-devtime §8). Totals are the rows'
+ * Metric 10, scaled by the window: agent types, roles and counts only, never a
+ * session, an agent id, a worktree, a prompt or a path. Totals are the rows'
  * sums; a rate with no denominator is `null`.
  */
 function previewAgents(days: number): NonNullable<DevtimeOverview["agents"]> {
@@ -1509,19 +1509,10 @@ export const TEAM_ACTION_PROPOSALS: Proposal[] = ACTIONS.map((action) => ({
 /* ------------------------------------------------------------- the agents -- */
 
 /**
- * The catalogue, pinned to the app's own type.
+ * The catalogue, pinned to the app's own type: a builder that returns `Agent`, so a field
+ * renamed in the núcleo breaks the build instead of drifting through `answer`'s `unknown` return.
  *
- * It was nine copies of one row built by `NAMES.map` into an untyped object,
- * and every part of it that mattered was wrong: `speciality: ""` on all nine
- * when `agent::validate` refuses an empty one, `prompt: ""` likewise, and
- * `tool_policy: "read_only"` — a value the daemon has never accepted. `tsc`
- * never saw any of it, because the array went into `answer`'s `unknown` return
- * with nothing on the way to check it. That is precisely the drift the note on
- * the budget fixture below warns about, and the fix is the same one: a builder
- * that returns `Agent`, so a field renamed in the núcleo breaks the build.
- *
- * The ids are load-bearing — `TEAMS` above points at them — so they stay as
- * they were. Awkward on purpose, as the header asks: a renamed agent whose id
+ * The ids are load-bearing — `TEAMS` above points at them. Awkward on purpose, as the header asks: a renamed agent whose id
  * no longer matches, four rows with no model of their own, a `local` engine, an
  * agent with no tools, two nobody employs, and a name long enough to test the
  * column.
@@ -1549,6 +1540,7 @@ export const AGENTS: Agent[] = [
     speciality: "Runs the books: reconciles the ledger and decides what is worth chasing.",
     prompt: "You are the controller. Reconcile first, judge second, and never guess at a figure.",
     model: "claude-opus-5",
+    area: "coding",
     updated_at: ago(3 * DAY),
   }),
   /* Renamed after it was created, which is the permanent state of the id and the
@@ -1558,6 +1550,7 @@ export const AGENTS: Agent[] = [
     name: "Senior Auditor",
     speciality: "Checks the controller's work and says so plainly when it does not add up.",
     prompt: "You audit. Assume the number is wrong until the second source agrees with it.",
+    area: "review",
     updated_at: ago(11 * DAY),
   }),
   agent({
@@ -1566,6 +1559,7 @@ export const AGENTS: Agent[] = [
     speciality: "Goes and finds the thing nobody has bothered to look up yet.",
     prompt: "You research. Cite where each claim came from, or do not make it.",
     model: "claude-sonnet-5",
+    area: "research",
     updated_at: ago(21 * DAY),
   }),
   /* No tools at all — a policy that decides what the agent can do, and reads as
@@ -1665,18 +1659,11 @@ export const AGENTS: Agent[] = [
  * project silently, `charlie` has never been given a folder, and `delta` has a
  * folder and no rules at all — which is ordinary and must not read as a fault.
  *
- * **`alpha` is `promotable`, and it is the only one.** Until it was, no fixture
- * here had ever earned the third mode segment, so no shot had ever photographed
- * that segment enabled — and none could photograph what it says once armed. The
- * consequence sentence rode inside the segment as its armed label, wrapped, and
- * grew the roster row from 90.6 to 125.0 pixels under the pointer about to press
- * it again: a regression that shipped precisely because the state it broke had
- * no picture. It is `shadow` with every class clearing the bar and two of them
- * withheld, which is what the núcleo asks for, and it keeps `3 of 4` proposal
- * slots so the armed sentence in the shot is the sentence the tests pin. `delta`
- * took over the 2-of-5 classes, so the "still short of the bar" blocker is still
- * photographed somewhere — a folder with no RULES is not contradicted by having
- * shadow classes short of the bar.
+ * **`alpha` is `promotable`, and it is the only one**, so the third mode segment is photographed
+ * enabled and armed. It is `shadow` with every class clearing the bar and two of them withheld,
+ * which is what the núcleo asks for, and it keeps `3 of 4` proposal slots so the armed sentence
+ * in the shot is the sentence the tests pin. `delta` holds the 2-of-5 classes, so the "still short
+ * of the bar" blocker is still photographed somewhere.
  */
 function project(overrides: Partial<ProjectSummary>): ProjectSummary {
   return {
@@ -1746,11 +1733,6 @@ export const PROJECTS: ProjectSummary[] = [
 /**
  * Three rows through the queue that serialises every push, merge and rebase.
  *
- * There was no branch for this route at all, so every GET fell through to `[]` and the
- * queue photographed as "nothing has been through" on every surface that reads it. That is
- * the worst kind of missing fixture: an empty list is a legitimate state, so the picture
- * looked fine and simply showed a panel nobody had ever seen do anything.
- *
  * Two of the three want a person and one does not, which is the whole shape of the panel:
  * `escalated` means somebody owns a conflict now (the queue working, not breaking),
  * `blocked` is terminal without being a failure, and `succeeded` is the history kept behind
@@ -1795,10 +1777,7 @@ export const VCS_REQUESTS: VcsRequestSummary[] = [
 /**
  * What the classifier has recorded for each project, class by class.
  *
- * The route had no branch, so the daemon fell through to `[]` and `10-project-state` said
- * "Nothing recorded in shadow yet" beside a roster row claiming 5 of 5 classes clearing the
- * bar — the contradiction reached a screen for the first time when round 8 made alpha
- * promotable. The bar is `READINESS_MIN_REVIEWED` reviews at `READINESS_MIN_AGREE_PERCENT`
+ * The bar is `READINESS_MIN_REVIEWED` reviews at `READINESS_MIN_AGREE_PERCENT`
  * agreement, per class; `ClassTally` carries no single "withheld" field, so a class the classifier
  * held back is one with `would_allow: 0` and the total sitting in `would_pend`/`would_deny`;
  * the review-quality fields (stricter/looser/unreviewed/reviewed_*) say how far a human got.
@@ -1825,8 +1804,7 @@ export const SCOREBOARD: Record<string, ClassTally[]> = {
   ],
 };
 
-/** Alpha observes, six distinct actions reviewed, two classes — the panel's half-way state. */
-/** Alpha observes, six units reviewed, all agreeing: the panel's half-way state (spec B D11). */
+/** Alpha observes, six units reviewed, all agreeing: the panel's half-way state. */
 export const JUDGE_RESOLVE_STATUS: Record<string, JudgeResolveStatus> = {
   alpha: {
     project_id: "alpha",
@@ -1835,7 +1813,7 @@ export const JUDGE_RESOLVE_STATUS: Record<string, JudgeResolveStatus> = {
   },
 };
 
-/** Spec B D11: an opt-in, so every other project reads off. */
+/** An opt-in, so every other project reads off. */
 export function judgeResolveFixture(project: string): JudgeResolveStatus {
   return (
     JUDGE_RESOLVE_STATUS[project] ?? {
@@ -2333,12 +2311,9 @@ export const CALENDAR_CONFIG: CalendarConfigView = {
 /**
  * Representative feed rows, including the unmapped-device state.
  *
- * Every summary is in the shape the núcleo's own writer builds, and that is the point rather than
- * decoration. Two of the row's readings are PARSED out of the summary — `waitReasonFromSummary`
- * and `readEfficiencySignal` — and the round-10 fixture's generic sentences ("job 40 is waiting",
- * "efficiency observation") parsed to `null`, so neither device had ever appeared in a shot. The
- * generic summaries also made the badge look redundant: six of twelve badge/summary pairs on
- * `06-feed.png` were the same string, which is a fact about this fixture and not about the page.
+ * Every summary is in the shape the núcleo's own writer builds: two of the row's readings are
+ * PARSED out of the summary (`waitReasonFromSummary`, `readEfficiencySignal`), and generic
+ * sentences parse to `null`.
  */
 export const FEED: FeedEntry[] = [
   { id: 14, project_id: "alpha", kind: "job_finished", summary: "job 41 finished `completed` after 6 item(s)", run_id: 41, subject: "job:41", created_at: ago(3 * MINUTE) },
@@ -2366,7 +2341,7 @@ export const FEED: FeedEntry[] = [
  * silence in it, and a week of ordinary work behind it dense enough that a lane has to fold its
  * routine sequences into one row — and fourteen rows cannot photograph either.
  *
- * The night is the one the owner approved the direction on: two lines that went wrong (a gate, a
+ * The night: two lines that went wrong (a gate, a
  * run given up on after three attempts), two held (an item that did not merge, a run the núcleo
  * restarted under), two that ask for you (an urgent e-mail, a project ready for active mode), a
  * four-hour quiet from 02:41, and the seen marker at 21:10 the evening before. Two sequences are
@@ -2525,18 +2500,10 @@ export const HELD: PendingNotification[] = [
 /**
  * A project the size of this one, so the map can be looked at under load.
  *
- * **Generated rather than written out, and the numbers are measured and not
- * invented.** `GET /projects/nucleos/map` answers with 276 modules and 1067
- * imports -- 3.9 a file -- across communities whose sizes run from forty-odd
- * files down to three. Those are the proportions reproduced here. A tidy
- * fixture of eight boxes would photograph a picture that reads beautifully and
- * that nobody has ever seen, and the whole complaint this exists to reproduce
- * is what the drawing does when it is asked to hold a real project.
- *
- * The file names are plausible rather than real. What decides whether this
- * screen can be read is the geometry -- how many boxes, how wide a label, how
- * many communities down the side of a matrix -- and none of that changes with
- * the words in them.
+ * **Generated rather than written out, and the numbers are measured:**
+ * `GET /projects/nucleos/map` answers with 276 modules and 1067 imports -- 3.9 a file -- across
+ * communities from forty-odd files down to three. The file names are plausible rather than real;
+ * only the geometry matters.
  *
  * Deterministic, like `NOW` above and for the same reason: a screenshot taken
  * twice should be the same screenshot, so the pseudo-random walk that wires the
@@ -2757,10 +2724,7 @@ const SPECS: string[] = [
  * One conversation, so the composer can be photographed.
  *
  * The composer is the densest object in this app -- a text line, a microphone, four menus and a
- * send button inside one border -- and until now it was the one surface no shot covered. It is also
- * the surface where jsdom is least use: `Chats.test.tsx` renders every one of these controls and
- * asserts on all of them, and cannot see that a wrapper lost its rule and dropped the microphone
- * out of the box. That defect shipped and was found by a person looking at the screen.
+ * send button inside one border -- and jsdom cannot see a wrapper losing its rule.
  *
  * Rooted in a project and with tools, because that is the state where every rung of the permission
  * menu is reachable -- an unrooted conversation greys three of them and would photograph as a
@@ -3588,6 +3552,21 @@ export const CHANNELS: ChannelsReadout = {
   ],
 };
 
+/** Telegram shows one category in each state; any other channel does not support topics. */
+export const CHANNEL_TOPICS: Record<string, ChannelTopics> = {
+  telegram: {
+    supported: true,
+    topics_auto: true,
+    topics: [
+      { category: "trabalho", state: "active", reason: null },
+      { category: "verificacao", state: "creating", reason: null },
+      { category: "limpeza", state: "stale", reason: null },
+      { category: "falhas", state: "unavailable", reason: "no_rights" },
+      { category: "outros", state: null, reason: null },
+    ],
+  },
+};
+
 export const CHANNEL_IDENTITIES: Record<string, ChannelIdentities> = {
   telegram: {
     channel: "telegram",
@@ -3721,13 +3700,11 @@ const SIDECARS: SidecarState[] = [
 /**
  * One quota reading, carrying every visual the notch can draw.
  *
- * Deliberately awkward rather than tidy, the rule the fixtures above follow: `claude` is the
- * vendor's own endpoint, read a minute ago, with one comfortable window and one past the warning
- * threshold; `codex` is the derived kind — computed from files on this machine, so hours old is
- * normal rather than a fault — with a window that has since rolled over and no long window at all.
- * Between them that is all four tones (`ok`, `warn`, `stale`, and the dashed `unmeasured` a missing
- * window draws), both fidelities, and a countdown in days beside one in hours. A happy path here
- * would photograph a notch that has never been asked a question.
+ * `claude` is the vendor's own endpoint, read a minute ago, with one comfortable window and one
+ * past the warning threshold; `codex` is the derived kind — computed from files on this machine,
+ * so hours old is normal — with a window that has since rolled over and no long window at all.
+ * Between them that is all four tones (`ok`, `warn`, `stale`, and the dashed `unmeasured`), both
+ * fidelities, and a countdown in days beside one in hours.
  */
 const QUOTA: QuotaReport = {
   source: "sidecar",
@@ -3853,6 +3830,102 @@ const LOADOUT_PREVIEW = {
 };
 
 export const KNOWLEDGE: Known[] = [...PROJECT_KNOWLEDGE, ...SCOPED_KNOWLEDGE];
+
+function areaRow(over: Partial<AreaRowView> & Pick<AreaRowView, "id" | "title" | "body">): AreaRowView {
+  return {
+    trial: false,
+    source: "study",
+    evidence: null,
+    trial_started_at: null,
+    shown_count: 0,
+    outcome_count: 0,
+    green_count: 0,
+    exam: null,
+    ...over,
+  };
+}
+
+export const AREA_LIST: AreaSummary[] = [
+  { slug: "coding", display_name: "Coding", permanent: 3, trial: 2, agents: 1, study_in_flight: false, last_study_at: ago(2 * DAY) },
+  { slug: "review", display_name: "Review", permanent: 2, trial: 1, agents: 1, study_in_flight: true, last_study_at: ago(5 * DAY) },
+  { slug: "research", display_name: "Research", permanent: 1, trial: 0, agents: 1, study_in_flight: false, last_study_at: null },
+];
+
+export const AREA_VIEWS: Record<string, AreaView> = {
+  coding: {
+    slug: "coding",
+    display_name: "Coding",
+    study_in_flight: false,
+    last_study_at: ago(2 * DAY),
+    rows: [
+      areaRow({
+        id: 9101,
+        title: "Run the narrowest test first",
+        body: "Start with the single failing test before the suite.",
+        trial: true,
+        trial_started_at: ago(3 * DAY),
+        shown_count: 6,
+        outcome_count: 4,
+        green_count: 3,
+        exam: { rounds: 1, gain: 0.4 },
+      }),
+      areaRow({
+        id: 9102,
+        title: "Read the caller before changing a signature",
+        body: "List every caller first, then edit.",
+        trial: true,
+        trial_started_at: ago(1 * DAY),
+        shown_count: 1,
+        exam: { rounds: 0, gain: null },
+      }),
+      areaRow({
+        id: 9103,
+        title: "Keep a diff small",
+        body: "One concern per commit.",
+        source: "seed",
+        shown_count: 40,
+        outcome_count: 31,
+        green_count: 27,
+      }),
+      areaRow({
+        id: 9104,
+        title: "Name the failing assertion in the commit",
+        body: "State which check was red and why.",
+        source: "distiller",
+        evidence: JSON.stringify([{ t: "run", id: 812 }]),
+        shown_count: 18,
+        outcome_count: 12,
+        green_count: 10,
+      }),
+      areaRow({
+        id: 9105,
+        title: "Prefer a typed builder to a literal",
+        body: "A builder fails the build when the type drifts.",
+        shown_count: 22,
+        outcome_count: 15,
+        green_count: 12,
+      }),
+    ],
+  },
+  review: {
+    slug: "review",
+    display_name: "Review",
+    study_in_flight: true,
+    last_study_at: ago(5 * DAY),
+    rows: [
+      areaRow({ id: 9201, title: "Check the boundary, not the middle", body: "Edge values catch most defects.", trial: true, trial_started_at: ago(2 * DAY), exam: { rounds: 0, gain: null } }),
+      areaRow({ id: 9202, title: "Ask for the failing case", body: "A claim of a bug comes with a reproduction.", shown_count: 9 }),
+      areaRow({ id: 9203, title: "Read the test before the code", body: "The test states the intent.", source: "seed", shown_count: 12 }),
+    ],
+  },
+  research: {
+    slug: "research",
+    display_name: "Research",
+    study_in_flight: false,
+    last_study_at: null,
+    rows: [areaRow({ id: 9301, title: "Cite the source", body: "Every figure names where it came from.", source: "seed" })],
+  },
+};
 
 /*
   The themes the Brain groups notes and knowledge under: two accepted (one carrying its synthesis,
@@ -4256,6 +4329,15 @@ export function answer(path: string, init?: RequestInit): unknown {
     const body = JSON.parse(init.body as string) as { channel: string | null };
     // Clearing the primary only leaves `no_primary`; it never reseeds.
     return { primary: body.channel, reseeded: body.channel !== null && body.channel !== "telegram" };
+  }
+  const topicsRoute = /^\/channels\/([^/]+)\/topics(\/[^/]+\/recreate)?$/.exec(route);
+  if (topicsRoute !== null) {
+    if (topicsRoute[2] !== undefined) return undefined;
+    return CHANNEL_TOPICS[decodeURIComponent(topicsRoute[1])] ?? { supported: false, topics_auto: true, topics: [] };
+  }
+  if (path === "/settings/machine/channels%2Ftelegram") {
+    if (init?.method === "PUT") return { version: 2 };
+    return { body: { topics_auto: true }, version: 1, schema: { type: "object", properties: { topics_auto: { type: "boolean" } } } };
   }
   const channelRoute = /^\/channels\/([^/]+)\/(pairing|identities)(?:\/([^/]+)(\/home)?)?$/.exec(route);
   if (channelRoute !== null) {
@@ -4783,6 +4865,11 @@ export function answer(path: string, init?: RequestInit): unknown {
     );
   }
   if (path === "/knowledge") return KNOWLEDGE;
+  if (path === "/areas" && init?.method === undefined) return AREA_LIST;
+  const areaSlug = /^\/areas\/([^/]+)$/.exec(path);
+  if (areaSlug !== null && init?.method === undefined) return AREA_VIEWS[decodeURIComponent(areaSlug[1])] ?? null;
+  // Stateless write like every other here: the owner's choice answers, changes nothing.
+  if (/^\/agents\/[^/]+\/area$/.test(path) && init?.method === "PUT") return undefined;
   if (splitQuery(path)[0] === "/themes" && init?.method === undefined) {
     const state = splitQuery(path)[1].get("state");
     return THEMES.filter((t) => state === null || t.state === state).map(themeRow);
@@ -4880,10 +4967,7 @@ function splitQuery(path: string): [string, URLSearchParams] {
  * The routes that answer with text rather than JSON.
  *
  * `get_project_cat` and `get_project_diff` return a bare `String`, so the shell
- * reads them through `apiText` and not `apiFetch`. Without this split the
- * preview would hand both of them a JSON body and photograph a file whose
- * entire contents were `[]` — which is exactly the defect `Projects.test.tsx`
- * mocks two clients to avoid.
+ * reads them through `apiText` and not `apiFetch`; a JSON body would show a file containing `[]`.
  *
  * `null` means *not a text route*, which is different from a text route with
  * nothing in it: an empty file and a clean tree are both real answers.

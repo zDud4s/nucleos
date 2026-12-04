@@ -1,7 +1,7 @@
 //! Recording a finished unit survives a busy database. `verify_runs::finish` is the one write that
 //! turns a `running` row terminal; when it failed with `database is locked` the row stayed
 //! `running` for hours (verify_runs 4616 and 4640). A transient SQLite error is retried a few
-//! times with a short doubling backoff before the caller gives up and logs.
+//! times with a doubling backoff, about 46 s in all, before the caller gives up and logs.
 
 use std::future::Future;
 use std::time::Duration;
@@ -11,9 +11,21 @@ use sqlx::SqlitePool;
 use crate::verify::runs as verify_runs;
 
 /// Attempts in all, the first included.
-const TRIES: u32 = 5;
+const TRIES: u32 = 16;
 const FIRST_DELAY: Duration = Duration::from_millis(50);
-const MAX_DELAY: Duration = Duration::from_millis(400);
+const MAX_DELAY: Duration = Duration::from_secs(5);
+
+/// Total time slept when every attempt fails transiently.
+#[cfg(test)]
+fn total_backoff(tries: u32, first: Duration, max: Duration) -> Duration {
+    let mut delay = first;
+    let mut total = Duration::ZERO;
+    for _ in 1..tries {
+        total += delay;
+        delay = delay.saturating_mul(2).min(max);
+    }
+    total
+}
 
 /// A failure that a moment later may not repeat: the write lock was taken, or the pool had no
 /// free connection in time.
@@ -118,6 +130,13 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_budget_outlasts_a_long_lock() {
+        let total = total_backoff(TRIES, FIRST_DELAY, MAX_DELAY);
+        assert!(total >= Duration::from_secs(30), "{total:?}");
+        assert!(total <= Duration::from_secs(60), "{total:?}");
     }
 
     #[test]

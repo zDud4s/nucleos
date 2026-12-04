@@ -46,8 +46,6 @@ pub(super) fn fallback_checkpoint_message(gated: bool) -> String {
 }
 
 /// `nucleos(<id>): <title>` subject, then verdict, run and tree lines, then the trailer.
-///
-/// The title is flattened to one line and cut on a character boundary at 60 characters.
 pub fn checkpoint_message(ctx: &CheckpointContext) -> String {
     let flat = ctx.title.split_whitespace().collect::<Vec<_>>().join(" ");
     let title = if flat.chars().count() > CHECKPOINT_TITLE_CHARS {

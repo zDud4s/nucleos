@@ -40,6 +40,9 @@ Routing and the "One controller per node" rules live in `dispatch.md`; read it o
 6. **Write through.** Call `node_update` at the moment of each decision or state change
    (split chosen, child opened, child closed, a path reassigned, `context_peak` when known).
    The tree must be rebuildable from the daemon alone.
+   Log a failed approach, a choice not in the plan and a workaround with `node_update`
+   `log: {kind: tried|failed|decided|note, text}` (text at most 300 characters, no ids or paths as
+   the main content; `decided` means you decided alone). No volume obligation.
 7. **Read summaries only.** A child returns a summary of at most 1500 characters. Do not read
    its handoff file unless it closed `blocked` or `failed`.
 8. **Handle `handoff`.** A child that closes `handoff` ran out of budget, not out of ideas.
@@ -54,6 +57,10 @@ Routing and the "One controller per node" rules live in `dispatch.md`; read it o
     `<state_dir>/nodes/<root_id>/<node_id>.md`), shaped by `packets/handoff.md`: the one handoff format. For the root's
     verification, list the test and build commands for your branch under `## Commands for the
     root`, the one validation field the `node_close` parser accepts; do not run them.
+    Always fill `purpose`, `what_it_did` and `what_changes_for_you` (plain language, at most 300
+    characters each, no ids or paths as the main content), for every status. On `failed`, `blocked`
+    or `handoff`, `what_it_did` says what was tried and where it stopped. A refusal names the
+    missing fields: repeat the call with them.
 
 ## Boundaries
 
@@ -66,7 +73,10 @@ Routing and the "One controller per node" rules live in `dispatch.md`; read it o
 
 Everything in this section, and every `node_open`/`tree.py` mention above, applies only to trees
 driven by `tree.py`. In a daemon-run tree (`tree_launch`, `spec_finish`) the node prompt, the node
-packet and `packets/handoff.md` are the whole protocol; skip this section.
+packet and `packets/handoff.md` are the whole protocol; skip this section, except that the
+decide-yourself rule applies there too: the node prompt carries it (an `Autonomy.` block). Inside
+your goal and paths take the smallest reasonable reading, record it under `## Decisions`, and close
+`blocked` only for one of the four reasons it names.
 
 When your prompt came from `tree.py prompt`, its rules block and these rules both bind you. The
 prompt block is the single source; if they differ, the prompt wins.
@@ -87,7 +97,7 @@ prompt block is the single source; if they differ, the prompt wins.
   file belongs to the piece that declares it.
 - **Only leaves edit, and only in their own files.** An orchestrator that touches a file is reverted
   and its node fails.
-- **No commit, no merge, no stash, no push; cargo only as follows.** A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`, failing open; never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`. Orchestrators run no cargo at all. List the exact commands you would have run
+- **No commit, no merge, no stash, no push; cargo only as follows.** A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`. It fails open only when the check cannot run (broker/spawn/timeout/infra error); when `check_invariants.py` runs and reports a MODULE_MAP.md row missing or misplaced, or a file past its size ceiling, fix it before `node_close` (missing rows: `python scripts/fix_module_map.py`; size overrun: split the file, never raise the baseline silently) and re-run until clean. Never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`. Orchestrators run no cargo at all. List the exact commands you would have run
   under `## Commands for the root`; the controller runs them. The controller commits for you.
 - **Partition by report.** If your prompt says you do not launch children, return `Outcome: split`
   with each child's piece (goal, files, line hints, contract sections, budget, and its kind) in

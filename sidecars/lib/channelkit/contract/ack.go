@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// MaxRetryAfterMS is the ceiling of a failure's retry_after_ms (T8, Q5): 24 hours.
+// MaxRetryAfterMS is the ceiling of a failure's retry_after_ms: 24 hours.
 // It is the single constant shared with the core.
 const MaxRetryAfterMS = 86_400_000
 
@@ -77,7 +77,7 @@ type Failed struct {
 }
 
 // Ack is the adapter's answer to one outbox action: success (OK) or Failed.
-// Empty PlatformRefs are omitted when encoding (T6).
+// Empty PlatformRefs are omitted when encoding.
 //
 // Generation echoes the lease generation of the delivery being acknowledged
 // (contract 1.1). The core ignores an ack whose generation is no longer the
@@ -141,7 +141,7 @@ const (
 	AckFailed  AckState = "failed"
 )
 
-// UnmarshalJSON accepts only the known states (Q9).
+// UnmarshalJSON accepts only the known states.
 func (s *AckState) UnmarshalJSON(b []byte) error {
 	var v string
 	if err := json.Unmarshal(b, &v); err != nil {

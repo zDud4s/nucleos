@@ -31,10 +31,10 @@ pub async fn run_rules_pass(
 
 /// How long a project's cross-session findings stand before a cycle recomputes them.
 ///
-/// The F families read every main-lane attempt of the project inside `f_window_days` (31 496 rows,
-/// 1.5–17 s, on this repository on 2026-10-17), and any session that moved touches its project —
-/// so with one live session the read ran every cycle, every minute, for patterns that span a
-/// month and cannot change meaningfully in one. A new rules fingerprint is a new key, so a config
+/// The F families read every main-lane attempt of the project inside `f_window_days` (tens of
+/// thousands of rows, seconds per read), and any session that moved touches its project, so with
+/// one live session the read would run every cycle for patterns that span a month and cannot
+/// change meaningfully in one. A new rules fingerprint is a new key, so a config
 /// change recomputes at once.
 pub(super) const CROSS_PASS_EVERY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 

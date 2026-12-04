@@ -1,4 +1,4 @@
-//! The graph a job runs, overlay painted in (M4 C5, spec motor-de-workflows 5).
+//! The graph a job runs, overlay painted in.
 //!
 //! `graph::resolve` paints the overlay for the canvas (a picture, with provenance per field).
 //! This is the same painting as a VALUE the engine runs and snapshots: overrides are written into
@@ -18,7 +18,7 @@ use crate::project::commands::{ProjectCommand, resolve as resolve_rows};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EffectiveGraph {
     pub graph: Graph,
-    /// Nodes this project switched off. They stay in `graph` (spec 6.2: painted, not hidden).
+    /// Nodes this project switched off. They stay in `graph` (painted, not hidden).
     #[serde(default)]
     pub disabled: BTreeSet<String>,
     /// Overlay rows naming no node of the graph: reported, never dropped silently.
@@ -73,8 +73,7 @@ impl EffectiveGraph {
 
 /* ------------------------------------------------- commands, causes, versions -- */
 
-/// What a command node's `command` turned into once the project's declarations were consulted
-/// (spec motor-de-workflows 3.1.2).
+/// What a command node's `command` turned into once the project's declarations were consulted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedCommand {
     /// Run as written.
@@ -98,7 +97,7 @@ pub fn resolve_command(command: &str, rows: Vec<ProjectCommand>) -> ResolvedComm
     }
 }
 
-/// Every node that will be skipped, and WHY (spec 6 / 13). The mode's set and the project's overlay
+/// Every node that will be skipped, and WHY. The mode's set and the project's overlay
 /// are followed identically but stay apart so the inspector can say which. A node in both reads as
 /// the project's: that choice outlives a change of mode.
 pub fn disabled_causes(
@@ -180,8 +179,7 @@ pub fn running_vs_installed(frozen: &Frozen, pin: Option<&Pin>) -> RunningVersio
     RunningVersion::Same
 }
 
-/// Tests of the bundle store's contract (spec motor-de-workflows 12.3 and 13). They live under
-/// `store_tests/`, which this file mounts because `workflows.rs` is not this node's.
+/// Tests of the bundle store's contract. They live under `store_tests/`, which this file mounts.
 #[cfg(test)]
 #[path = "store_tests/mod.rs"]
 mod store_tests;

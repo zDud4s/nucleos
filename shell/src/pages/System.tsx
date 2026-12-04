@@ -7,6 +7,7 @@ import { registerPrefetcher } from "../lib/prefetch";
 import { formatBytes } from "../data/files";
 import { routeTriple, useRouteReport, type RoutePair } from "../data/route";
 import { NotchProviders } from "./NotchProviders";
+import { ClaudeRunCaps } from "./ClaudeRunCaps";
 import { AppearanceSettings } from "./AppearanceSettings";
 import {
   scopeEngaged,
@@ -112,27 +113,20 @@ import { BackupRowsSkeleton, PiiTableSkeleton, TokenRowsSkeleton } from "../syst
 /**
  * System — the machine's own state, not a project's.
  *
- * Tabs. S1 and S2 built the health view (the daemon's own subsystem
- * readout and the sidecars' own liveness) plus, on top of it, the project
- * brakes and the editable budget; and the whole backups view (snapshots,
- * staged restore and the PII tally). Health data is read off
- * `data/system.ts`'s `useSystemHealth`/`useSidecars` — the ONE health query in
- * the app, which every pillar's own health reading (Browser's included)
- * narrows rather than asking again.
+ * Tabs. The health view (the daemon's own subsystem readout and the sidecars'
+ * liveness) with the project brakes and the editable budget; backups (snapshots,
+ * staged restore, the PII tally); tokens (mint and revoke API tokens with a
+ * show-once secret). Health data is read off `data/system.ts`'s
+ * `useSystemHealth`/`useSidecars` — the ONE health query in the app, which every
+ * pillar's own health reading (Browser's included) narrows rather than asking again.
  *
- * S3 built the tokens view: minting and revoking API tokens with a show-once
- * secret, plus a config index reading the three `/config/*`-shaped routes that
- * existed — and naming, honestly, the four areas that had no route at all.
+ * `/settings` serves the whole of this machine's settings as documents whose
+ * author is the daemon rather than any project, so every pillar can be configured
+ * here. The config index shows what the daemon is RUNNING, which differs from what
+ * is stored whenever the two have drifted.
  *
- * The settings view is what answers that confession. `/settings` serves the whole of this machine's settings as
- * documents whose author is the daemon rather than any project, so every pillar can be configured here. The config
- * index above it stays, narrowed to what it is actually good at: showing what the daemon is RUNNING, which is a
- * different reading from what is stored whenever the two have been allowed to drift.
- *
- * The notifications tab is the newest, and belongs here for the same reason the
- * budget does: it is the machine's own behaviour, not a project's. It edits
- * which feed kinds still reach a channel — a preference the núcleo stores and
- * the sidecar obeys, so nothing on this page decides anything by itself.
+ * The notifications tab edits which feed kinds still reach a channel — a
+ * preference the núcleo stores and the sidecar obeys.
  */
 
 /** The tabs, in the order they read. */
@@ -187,7 +181,7 @@ export function System() {
         {view === "limits" && (
           <>
             <SpendBrakesPanel />
-            <BudgetPanel />
+            <BudgetPanel trail={<ClaudeRunCaps />} />
           </>
         )}
         {view === "backups" && <BackupsView />}
@@ -234,9 +228,7 @@ export function System() {
 /**
  * How the daemon is, in one sentence.
  *
- * Exported because Home reads it too, on its fifth stat card: the first screen is where
- * somebody finds out that a subsystem is down, and a reading that lives only on the page
- * you go to when you already suspect something is the wrong way round. One function, so
+ * Exported because Home reads it too, on its fifth stat card. One function, so
  * the two screens cannot describe the same readout differently.
  */
 export function headlineFor(readout: HealthReadout | undefined): string | undefined {
@@ -487,11 +479,10 @@ function pairLabel(
  * The llm-router over the last thirty days: how much it saw, how often its
  * advice matched what ran, and the pairings that account for the difference.
  *
- * It lives here and not on Runs because it answers a different question. It
- * reports on every routed run of the window, ignores the Runs page's filters,
- * and serves a config decision: is `shadow` ready to become `apply`, per
- * surface, in `router.yaml` (`core/src/route_report.rs`)? That sits beside the
- * subsystems readout and its `llm_router` row, not above a list of runs.
+ * It lives here and not on Runs: it reports on every routed run of the window,
+ * ignores the Runs page's filters, and serves a config decision — is `shadow`
+ * ready to become `apply`, per surface, in `router.yaml`
+ * (`core/src/route_report.rs`)?
  *
  * The Runs page has a run *mode* called "shadow" too (plan mode, no relation), so the
  * panel's tip spells the router's two words out.
@@ -680,8 +671,7 @@ function SidecarCard({ sidecar }: { sidecar: SidecarState }) {
  * Renders **only** `("project", id)` scopes — one row per project from
  * `useProjects()`. The trigger brakes (scheduled rules, repo triggers, e-mail
  * triage) stay on Autopilot, and the global switch lives in the frame's
- * footer on every page; a kill switch belongs in exactly one place, and
- * duplicating one here is the specific failure the design names.
+ * footer on every page; a kill switch belongs in exactly one place.
  */
 function SpendBrakesPanel() {
   const projects = useProjects();
@@ -917,13 +907,13 @@ function parseQuotaPercent(raw: string): number | null {
 /**
  * The budget, editable.
  *
- * `BudgetRequest` is a full replace of six fields (C5) — there is no partial
+ * `BudgetRequest` is a full replace of six fields — there is no partial
  * update, so every submit sends all six, pre-filled from the last value the
  * daemon confirmed. The form seeds itself from `useBudget()` exactly once
  * (`form === null` guard): the query polls at `POLL.fast`, and re-seeding on
  * every tick would erase whatever a person is in the middle of typing.
  */
-function BudgetPanel() {
+function BudgetPanel({ trail }: { trail?: ReactNode }) {
   const budget = useBudget();
   const setBudget = useSetBudget();
   const quotaBrake = useQuotaBrake();
@@ -1224,6 +1214,7 @@ function BudgetPanel() {
           </Panel>
         )}
         {quotaBrakeForm === null && (form === null ? !budget.isError : !quotaBrake.isError) && <LimitsSkeletonQuota />}
+        {trail}
       </div>
     </>
   );
@@ -1421,7 +1412,7 @@ export function takenAt(name: string): string | null {
  *
  * Restoring changes nothing immediately: the daemon only stages the swap, and
  * `StagedRestore.applies` is its own sentence about when the swap actually
- * happens (its next start) — rendered verbatim rather than paraphrased (C3).
+ * happens (its next start) — rendered verbatim rather than paraphrased.
  */
 function BackupsPanel() {
   const backups = useBackups();
@@ -2010,19 +2001,15 @@ function CalendarConfigDetail() {
  * A panel's own prose — in front of a list that has something in it, one click
  * behind the line when it has not.
  *
- * The sentences are the same either way and what changes is where a reader
- * meets them. Above a populated list the note is what somebody needs *before*
- * pressing a button: that a brake holds what a project would start rather than
- * stopping what it is doing, that staging a restore changes nothing until the
- * núcleo restarts. Above an empty one it is a paragraph explaining rows that
- * are not there. Keeping it rather than cutting it is the point of the
- * disclosure — "no project is registered" on its own reads as a list that
- * failed to load, and the paragraph is what makes the emptiness a fact.
+ * The sentences are the same either way; only where a reader meets them changes.
+ * Above a populated list the note is what somebody needs *before* pressing a
+ * button (a brake holds what a project would start rather than stopping what it
+ * is doing; staging a restore changes nothing until the núcleo restarts). Above
+ * an empty one it is kept behind the disclosure, because "no project is
+ * registered" alone reads as a list that failed to load.
  *
- * Not every note belongs behind one. `TokensPanel`'s explains the mint form
- * above it and not the list below, and the moment the list is empty is exactly
- * when somebody is about to mint their first token and most needs the three
- * levels spelled out.
+ * Not every note belongs behind one: `TokensPanel`'s explains the mint form above
+ * it, and an empty list is exactly when somebody needs the three levels spelled out.
  */
 /**
  * A `Callout` with the rhythm of the panel prose around it: `Callout` takes no `className`, and

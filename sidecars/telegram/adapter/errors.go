@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"nucleoschannelkit/contract"
 	"nucleoschannelkit/kit"
 
 	"nucleostelegram/telegram"
@@ -35,7 +36,12 @@ func Classify(err error) error {
 	case apiErr.StatusCode >= 500:
 		return kit.Retryable("telegram_5xx", 0)
 	case strings.Contains(desc, "message thread not found"):
-		return kit.Permanent("thread_not_found")
+		return kit.Permanent(contract.ReasonThreadNotFound)
+	case strings.Contains(desc, "the chat is not a forum"):
+		return kit.Permanent(contract.ReasonNotForum)
+	case strings.Contains(desc, "not enough rights"):
+		// Ahead of the 403 case: the core tells the owner which admin right is missing.
+		return kit.Permanent(contract.ReasonNoRights)
 	case strings.Contains(desc, "message to edit not found"), strings.Contains(desc, "message_id_invalid"):
 		// The edit target was deleted (or never existed): no retry can help, and the core drops a
 		// best-effort progress edit on this reason.

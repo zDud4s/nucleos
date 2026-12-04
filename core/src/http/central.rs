@@ -42,7 +42,7 @@ pub(super) fn routes() -> Router<AppState> {
 }
 
 /// Only the control token: not an API key of any level, not a run, not a paired device. The same
-/// lock as `/remote/setup`, so a device level added later cannot reach these routes.
+/// lock as `/remote/setup`.
 fn require_control(scope: &Scope) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if *scope == Scope::Control {
         Ok(())
@@ -55,7 +55,7 @@ fn require_control(scope: &Scope) -> Result<(), (StatusCode, Json<serde_json::Va
     }
 }
 
-/// The control token, or an owner device (Ruling 10): the two routes that act only on this daemon.
+/// The control token, or an owner device: for the two routes that act only on this daemon.
 /// Never a node device (it is a machine, not the owner), an admin device without the owner flag, an
 /// API key, or a run.
 fn require_control_or_owner_device(

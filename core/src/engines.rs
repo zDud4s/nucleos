@@ -4,7 +4,7 @@
 //! (contract E3), so a test can append a fourth row without any production registration path;
 //! production code passes `TABLE`.
 //!
-//! The vocabularies that used to repeat these facts (`capabilities::Engine`, `RunnerKind`,
+//! The vocabularies that would otherwise repeat these facts (`capabilities::Engine`, `RunnerKind`,
 //! `ChatEngine`, `ENGINE_SEAT_KINDS`, the runner and utility-default lookups) read from here.
 //! What stays engine-specific (capability walls in `translate`, Codex flags) lives beside its
 //! engine, not in a row.
@@ -18,6 +18,7 @@ use crate::models::model_catalog::Discovered;
 pub mod adapters;
 pub mod agy;
 mod agy_setting;
+pub mod choice;
 pub mod events;
 pub mod fold;
 // Sibling files of this one (not under `engines/`): the descriptor data and the per-unit config dir.
@@ -588,9 +589,8 @@ mod tests {
         assert!((row("local").runner)(&models).is_none());
     }
 
-    /// RED (plan Node 3, test 1; contract E6/E22). The Gemini API is ONE Http row with no CLI runner,
-    /// whose gate is "a key is stored". The gate is flipped through
-    /// `gemini_test_support::gemini_gate`, which GREEN adds beside `agy_test_support` and which
+    /// The Gemini API is ONE Http row with no CLI runner, whose gate is "a key is stored". The gate
+    /// is flipped through `gemini_test_support::gemini_gate`, beside `agy_test_support`, which
     /// replaces the credential-store read for the guard's lifetime; no real credential is touched.
     #[test]
     fn gemini_api_row_is_http_without_runner_and_off_cli_lists() {
@@ -1021,8 +1021,8 @@ pub mod gemini_test_support {
 
 /// Shared fixtures for the tests that need agy's opt-in on or off, or a stand-in `agy` binary.
 ///
-/// RED (plan Node 2, leaf D). The gate is turned on by publishing the real `AgyDoc` through the same
-/// settings snapshot the document is read from; there is no test-only registration path (E3).
+/// The gate is turned on by publishing the real `AgyDoc` through the same settings snapshot the
+/// document is read from; there is no test-only registration path.
 /// Lock order, for every test that uses both: the stand-in binary first (it takes
 /// `worktree::test_env_lock`), then the gate (it takes the settings serial lock).
 #[cfg(any(test, feature = "testkit"))]
@@ -1190,9 +1190,8 @@ pub mod agy_test_support {
     }
 }
 
-/// `runner_for_primary` and `RefusingRunner` (plan Node 2, test 32). They live here, not in
-/// `main.rs`, so they are unit-testable in the lib: the plan's `--bin nucleos-core` filter does not
-/// apply; the command is `cargo test -p nucleos-core --lib engines::primary_tests`.
+/// `runner_for_primary` and `RefusingRunner`. They live here, not in `main.rs`, so they are
+/// unit-testable in the lib: a `--bin nucleos-core` filter does not apply; the command is `cargo test -p nucleos-core --lib engines::primary_tests`.
 #[cfg(test)]
 mod primary_tests {
     use super::agy_test_support::{FakeAgyBin, agy_gate, run_once};

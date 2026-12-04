@@ -1,7 +1,5 @@
 //! The in-memory pool: every account, its latest usage, its live reservations. The decision is
 //! taken against a snapshot of it, under one lock, so two launches never both see the same room.
-//! W0 holds the state and answers "no decision" (today's launch); the decision branch fills in
-//! `decide_and_reserve`.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -121,7 +119,7 @@ impl PoolState {
     }
 
     /// The daemon's one pool. Empty until startup loads accounts; an empty pool makes every pick
-    /// `Decision::Default` (today's launch).
+    /// `Decision::Default` (a plain launch).
     pub fn global() -> Arc<Self> {
         static POOL: OnceLock<Arc<PoolState>> = OnceLock::new();
         POOL.get_or_init(PoolState::new).clone()
@@ -220,14 +218,14 @@ impl PoolState {
         Self::count(&self.lock(), account)
     }
 
-    /// Takes a slot on `account` for `holder`. For the decision branch, which calls it while
-    /// deciding; a reservation is only ever made through the pool that owns it.
+    /// Takes a slot on `account` for `holder`. A reservation is only ever made through the pool
+    /// that owns it.
     pub fn reserve(self: &Arc<Self>, account: &AccountId, holder: Holder) -> Reservation {
         let mut inner = self.lock();
         self.reserve_locked(&mut inner, account, holder)
     }
 
-    /// Snapshot, decision and reservation under ONE lock (B6): two concurrent launches never both
+    /// Snapshot, decision and reservation under ONE lock: two concurrent launches never both
     /// see the same room, because the second one sees the first one's reservation. Only
     /// `Decision::Use` reserves; every other decision hands back no reservation.
     pub fn decide_and_reserve(
@@ -282,7 +280,7 @@ impl PoolState {
         }
     }
 
-    /// §11: a failed launch of `account`. When the adapter reads the output as a limit error the
+    /// A failed launch of `account`. When the adapter reads the output as a limit error the
     /// window is marked exhausted until its reset, so the next pick skips it.
     pub fn note_failure(
         &self,

@@ -25,12 +25,10 @@ const EPOCH: &str = "1970-01-01T00:00:00+00:00";
 /// `feed.subject` of the cap line; one per hourly window.
 const CAP_SUBJECT: &str = "cap";
 
-/// The end of the pause a claude run's final output asks for, or `None` when it did not hit a
-/// plan limit. The reset the message names (`usage_limit_reset`), else `now` plus 60 minutes.
-///
-/// A time-only reset ("resets 5:10pm") names the first such time after `now`. When the run ended in
-/// the very minute after it, that rolls to tomorrow though the limit has just reset, so a time-only
-/// reset more than [`ROLLED_OVER_HOURS`] away pauses for [`ROLLED_OVER_PAUSE_MINUTES`] instead.
+/// The end of the pause a claude run's final output asks for, or `None` when it did not hit a plan
+/// limit. The reset the message names (`usage_limit_reset`), else `now` plus 60 minutes. A time-only
+/// reset more than [`ROLLED_OVER_HOURS`] away (rolled to tomorrow though it just passed) pauses for
+/// [`ROLLED_OVER_PAUSE_MINUTES`] instead.
 pub fn pause_until(stdout: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let reset = crate::execution::runner::usage_limit_reset(stdout, now)?;
     let Some(reset) = reset else {
@@ -170,13 +168,8 @@ fn brake_applies(engine: &str) -> bool {
 }
 
 /// `Ok` when a run on `engine` may start at `now`; else the refusal text (starting "try later").
-/// Codex is never gated. Claude is refused during a pause (plan limit or failure breaker), when
-/// `max_per_hour` (0 = off) claude runs were already created in the last hour, and when the exec
-/// ledger already holds the daily cap (`max_claude_runs_per_day`, 0 = off). Consumes no attempt and writes no run row; one
-/// [`FEED_KIND`] line per pause and per cap window.
-///
-/// Fails open: a database error is logged and lets the run through, so the brake never becomes the
-/// reason nothing launches.
+/// Codex is never gated. Consumes no attempt and writes no run row. Fails open: a database error
+/// lets the run through.
 pub async fn gate(
     pool: &SqlitePool,
     now: DateTime<Utc>,
@@ -240,9 +233,12 @@ async fn check(
         return Ok(Ok(()));
     }
     let window_start = now - Duration::hours(1);
+    // `created_at` is stored as RFC3339 text (`Utc::now().to_rfc3339()`), so a direct text compare
+    // is equivalent and lets `runs_by_created (created_at, id)` (migration 0198) serve the range
+    // instead of scanning the table.
     let recent: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM runs
-          WHERE COALESCE(runner, 'claude') != 'codex' AND datetime(created_at) > datetime(?)",
+          WHERE COALESCE(runner, 'claude') != 'codex' AND created_at > ?",
     )
     .bind(window_start.to_rfc3339())
     .fetch_one(pool)
@@ -274,6 +270,7 @@ static INSTALLED_POOL: std::sync::OnceLock<SqlitePool> = std::sync::OnceLock::ne
 
 tokio::task_local! {
     static USER_TURN: bool;
+    static OWNER_APPROVAL: bool;
     #[cfg(test)]
     static TEST_POOL: SqlitePool;
 }
@@ -310,7 +307,66 @@ pub fn is_user_turn() -> bool {
     USER_TURN.try_with(|flag| *flag).unwrap_or(false)
 }
 
-/// `schema_meta` key: the newest ledger id a breaker trip consumed; only later rows count afterwards.
+/// Runs `launch` under the owner's own decision on a refused action when `owner` is set: exempt
+/// from the hourly and daily caps, never from a pause or the breaker. Unlike [`as_user_turn`] it
+/// leaves the CLI arguments and the ledger row as an automated exec's.
+pub async fn as_owner_approval<F: std::future::Future>(owner: bool, launch: F) -> F::Output {
+    OWNER_APPROVAL.scope(owner, launch).await
+}
+
+/// [`as_owner_approval`] for the synchronous hand-over to a spawned launch task.
+pub fn in_owner_approval<R>(hand_over: impl FnOnce() -> R) -> R {
+    OWNER_APPROVAL.sync_scope(true, hand_over)
+}
+
+/// Whether the current task runs under an owner approval; `false` outside any scope. A task-local
+/// does not cross `tokio::spawn`: read it before spawning.
+pub fn is_owner_approval() -> bool {
+    OWNER_APPROVAL.try_with(|flag| *flag).unwrap_or(false)
+}
+
+/// The brake on an owner approval: [`gate`] without the caps. Fails open like it.
+pub async fn gate_owner_approval(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    engine: &str,
+) -> Result<(), String> {
+    if !brake_applies(engine) {
+        return Ok(());
+    }
+    match standing_refusal(pool, now).await {
+        Ok(refusal) => refusal.map_or(Ok(()), Err),
+        Err(error) => {
+            tracing::warn!(%error, "claude launch brake could not be read; letting the launch through");
+            Ok(())
+        }
+    }
+}
+
+/// The refusals only a user turn passes: a standing pause, else a breaker trip.
+async fn standing_refusal(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+) -> Result<Option<String>, sqlx::Error> {
+    if let Some((until, label)) = active_pause(pool, now).await? {
+        feed_once(
+            pool,
+            now,
+            &format!("pause:{}", until.to_rfc3339()),
+            &format!("claude runs paused until {} ({label})", until.to_rfc3339()),
+            None,
+        )
+        .await?;
+        return Ok(Some(format!(
+            "try later: claude runs are paused until {} ({label})",
+            until.to_rfc3339()
+        )));
+    }
+    breaker_trip(pool, now).await
+}
+
+/// `schema_meta` key: the newest ledger id a breaker trip consumed; only later rows count
+/// afterwards.
 const BREAKER_MARKER_KEY: &str = "claude_breaker_after_id";
 /// The breaker looks at this many of the latest finished automated execs.
 const BREAKER_STREAK: i64 = 10;
@@ -326,11 +382,10 @@ fn ledger_stamp(moment: DateTime<Utc>) -> String {
     moment.to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
 }
 
-/// Admits one claude exec at `now`: `Ok(Some(id))` with its new ledger row, `Ok(None)` for an engine
-/// that is never gated (codex), or the refusal text (starting "try later") with no ledger row. A turn
-/// run under [`as_user_turn`] is recorded with `user_turn = 1` and never refused.
-///
-/// Fails open: a database error is logged and admits the exec without a ledger row.
+/// Admits one claude exec at `now`: `Ok(Some(id))` with its new ledger row, `Ok(None)` for an
+/// engine that is never gated (codex), or the refusal text (starting "try later") with no ledger
+/// row. A turn run under [`as_user_turn`] is recorded with `user_turn = 1` and never refused; one
+/// under [`as_owner_approval`] is refused only by a pause or the breaker. Fails open: a database error admits the exec without a ledger row.
 pub async fn admit(
     pool: &SqlitePool,
     now: DateTime<Utc>,
@@ -372,7 +427,8 @@ async fn insert_launch(
 /// Ledger rows older than this are deleted.
 const RETENTION_DAYS: i64 = 7;
 
-/// Deletes ledger rows older than [`RETENTION_DAYS`]. Cheap (the `at` index); run on every 500th id.
+/// Deletes ledger rows older than [`RETENTION_DAYS`]. Cheap (the `at` index); run on every 500th
+/// id.
 async fn prune_ledger(pool: &SqlitePool, now: DateTime<Utc>) {
     if let Err(error) = sqlx::query("DELETE FROM claude_launches WHERE at < ?")
         .bind(ledger_stamp(now - Duration::days(RETENTION_DAYS)))
@@ -402,22 +458,11 @@ async fn admit_checked(
     if user_turn {
         return Ok(Ok(Some(insert_launch(pool, now, engine, true).await?)));
     }
-    if let Some((until, label)) = active_pause(pool, now).await? {
-        feed_once(
-            pool,
-            now,
-            &format!("pause:{}", until.to_rfc3339()),
-            &format!("claude runs paused until {} ({label})", until.to_rfc3339()),
-            None,
-        )
-        .await?;
-        return Ok(Err(format!(
-            "try later: claude runs are paused until {} ({label})",
-            until.to_rfc3339()
-        )));
-    }
-    if let Some(refusal) = breaker_trip(pool, now).await? {
+    if let Some(refusal) = standing_refusal(pool, now).await? {
         return Ok(Err(refusal));
+    }
+    if is_owner_approval() {
+        return Ok(Ok(Some(insert_launch(pool, now, engine, false).await?)));
     }
     if limits.max_per_hour > 0 {
         let window_start = now - Duration::hours(1);
@@ -553,8 +598,9 @@ pub async fn finish(pool: &SqlitePool, id: i64, errored: bool) {
     }
 }
 
-/// Records outcome `error` for an admitted exec whose future is dropped before [`LaunchGuard::finish`]
-/// (the wall-clock timeout, a cancel or an abort drop it mid-way), so no ledger row stays running.
+/// Records outcome `error` for an admitted exec whose future is dropped before
+/// [`LaunchGuard::finish`] (the wall-clock timeout, a cancel or an abort drop it mid-way), so no
+/// ledger row stays running.
 pub struct LaunchGuard {
     pool: SqlitePool,
     id: i64,
@@ -810,7 +856,54 @@ mod tests {
         assert_eq!(gate(&pool, now, "claude", 4).await, Ok(()));
     }
 
-    // --- the exec ledger (claude_launches: id, at, engine, user_turn, outcome NULL|'ok'|'error') ---
+    #[tokio::test]
+    async fn hourly_count_uses_created_at_index() {
+        use sqlx::Row;
+        let pool = crate::testdb::fresh_pool().await;
+        let rows = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM runs
+              WHERE COALESCE(runner, 'claude') != 'codex' AND created_at > ?",
+        )
+        .bind(at(2026, 7, 1, 11, 0).to_rfc3339())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let plan: Vec<String> = rows.iter().map(|r| r.get::<String, _>("detail")).collect();
+        let joined = plan.join("\n");
+        assert!(
+            joined.contains("runs_by_created") || joined.contains("runs_search_cover"),
+            "hourly count must use a created_at index: {joined}"
+        );
+        assert!(
+            !plan.iter().any(|d| d.trim() == "SCAN runs"),
+            "hourly count must not scan the table: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hourly_cap_counts_fractional_second_stamps_by_text_order() {
+        let pool = crate::testdb::fresh_pool().await;
+        let now = at(2026, 7, 1, 12, 0);
+        let window_start = now - Duration::hours(1);
+        // Real stamps come from `to_rfc3339()` and may carry a fraction.
+        let inside = window_start + Duration::seconds(1) + Duration::milliseconds(500);
+        let outside = window_start - Duration::seconds(1) + Duration::milliseconds(500);
+        for moment in [inside, outside] {
+            sqlx::query(
+                "INSERT INTO runs (prompt, status, mode, runner, created_at)
+                 VALUES ('p', 'completed', 'real', 'claude', ?)",
+            )
+            .bind(moment.to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // Only the inside row counts: cap 2 passes, cap 1 refuses.
+        assert_eq!(gate(&pool, now, "claude", 2).await, Ok(()));
+        assert!(gate(&pool, now, "claude", 1).await.is_err());
+    }
+
+    // --- the exec ledger (claude_launches) ---
 
     const OFF: Limits = Limits {
         max_per_hour: 0,

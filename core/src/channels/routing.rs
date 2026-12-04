@@ -1,4 +1,4 @@
-//! Notifications to the primary channel (flow H, Anexo D D.12). The state half (seed, reseed,
+//! Notifications to the primary channel. The state half (seed, reseed,
 //! watermark, destination) is in `seed`, the feed announcements in `announce`; kill and
 //! budget announcements in `alerts`; the loop is below.
 
@@ -12,10 +12,12 @@ use crate::state::AppState;
 
 mod alerts;
 mod announce;
+mod category;
 mod policy;
 mod seed;
 pub use crate::channels::outbox::NOTIFICATION_TTL;
 pub use alerts::SpendGate;
+pub use category::{Category, category_of};
 pub use policy::{PolicyError, channel_overrides, passes, put_channel_policy, resolved_policy};
 pub use seed::{
     advance_turn_watermark, reseed, reseed_at, routing_state, seed, seed_all, seed_at,
@@ -80,7 +82,7 @@ fn collect_changed(bus: &mut ChannelsBus, wanted: &mut Wanted) {
     wanted.budget_from_spend |= take(&mut bus.runs);
 }
 
-/// The routing loop, spawned once from `main.rs` when a channel instance exists. H5.
+/// The routing loop, spawned once from `main.rs` when a channel instance exists.
 ///
 /// Wakes on a topic signal or on the safety sweep (the first tick is the startup sweep, which
 /// seeds a channel that has no routing row). A signal waits `settle` so a burst is one pass; a
@@ -135,7 +137,7 @@ pub async fn route_once(
 }
 
 /// One pass over what `wanted` names. A channel with no `channel_routing_state` row yet only
-/// seeds (Anexo B, B.6.4). Budget (B.6.3): `wanted.budget` evaluates now, `budget_from_spend` only
+/// seeds. Budget: `wanted.budget` evaluates now, `budget_from_spend` only
 /// when `gate` lets it through, and the 60 s sweep (`Wanted::all()`) always does.
 pub async fn route_pass(
     state: &AppState,
@@ -159,6 +161,10 @@ pub async fn route_pass(
         return Ok(report);
     }
     let destination_ok = routing_state(state).await? == registry::RoutingState::Ok;
+    if destination_ok {
+        // A home that appeared after the hello, and `stale` topics, are served here.
+        crate::channels::topics::lifecycle::ensure(state, primary, now, false).await?;
+    }
     if wanted.feed {
         report.feed = announce::announce_feed(state, now, primary, destination_ok).await?;
     }
@@ -312,7 +318,7 @@ mod tests {
         assert!(rows[0].contains("a late commit"), "{rows:?}");
     }
 
-    /// B.6.1/B.10: a signal that precedes by 1 s the visibility of its row (a writer whose
+    /// A signal that precedes by 1 s the visibility of its row (a writer whose
     /// transaction is still open) is caught by the second look. The test pool has one connection,
     /// so the late commit is a task that writes after a pause instead of a held transaction.
     #[tokio::test]
@@ -352,7 +358,7 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
     }
 
-    /// B.6.3/B.10: a burst of `Runs` signals inside `budget_min_gap` is not evaluated (the
+    /// A burst of `Runs` signals inside `budget_min_gap` is not evaluated (the
     /// startup sweep was the last evaluation); a `Budget` (configuration) signal is, at once.
     #[tokio::test]
     async fn run_routing_loop_burst_of_run_signals_waits_for_the_budget_gap() {
@@ -361,8 +367,16 @@ mod tests {
         let (tx, bus) = private_bus();
         let mut spaced = cadence(60_000);
         spaced.budget_min_gap = Duration::from_secs(60);
+        // A feed line that only the startup sweep (the loop's first and, with no signal sent yet,
+        // only wake-up) can announce: seeing it in the outbox is a deterministic sign that the
+        // sweep ran, instead of a fixed sleep that loses the race under load.
+        line(&state, "startup marker").await;
         let task = tokio::spawn(run_routing_loop(state.clone(), bus, spaced));
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let startup = wait_for(&state, 1).await;
+        assert!(startup[0].contains("startup marker"), "{startup:?}");
+        // The sweep's budget step follows its feed step inside the same pass; let it finish
+        // (a few queries) before the configuration exists.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         // A limit the reserve alone overshoots: new runs are paused.
         set_budget_config(
             &state.pool,
@@ -381,15 +395,16 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
-        assert!(
-            announced(&state).await.is_empty(),
+        assert_eq!(
+            announced(&state).await,
+            startup,
             "spend signals inside the gap are held"
         );
         bump(&tx[3]);
-        let rows = wait_for(&state, 1).await;
+        let rows = wait_for(&state, 2).await;
         task.abort();
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(rows[0].contains("New runs are paused"), "{rows:?}");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[1].contains("New runs are paused"), "{rows:?}");
     }
 
     #[tokio::test]

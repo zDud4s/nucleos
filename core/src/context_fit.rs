@@ -1,4 +1,4 @@
-//! The context-fit card of a work node (spec 2026-11-12, sections 2 and 4): did the node get too
+//! The context-fit card of a work node: did the node get too
 //! little context (`under`), too much (`over`), or a task cut badly (`split`)?
 //!
 //! **Pure.** [`assess`] reads an [`Inputs`] the IO half (`store`) gathered from rows already in the

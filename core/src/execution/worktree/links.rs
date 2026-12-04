@@ -4,12 +4,9 @@ use std::io;
 use std::path::Path;
 
 /// Links `<tree>/shell/node_modules` to the project's own, when the project has one and the tree
-/// brings a `shell/` without it.
-///
-/// A resolution run's tree is born here and not through the Python tooling that links resources
-/// for job trees, so without this `scripts/gates.sh shell` fails there with "shell/node_modules
-/// missing". Best effort: a failure is logged and the tree stays usable. `unlink_links` removes
-/// the link before any deletion, because git deletes THROUGH a junction on Windows.
+/// brings a `shell/` without it. Best effort: a failure is logged and the tree stays usable.
+/// `unlink_links` must remove the link before any deletion, because git deletes THROUGH a junction
+/// on Windows.
 pub(super) async fn link_shell_node_modules(project_root: &Path, tree: &Path) {
     let source = project_root.join("shell").join("node_modules");
     let link = tree.join("shell").join("node_modules");

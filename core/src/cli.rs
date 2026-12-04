@@ -804,6 +804,51 @@ async fn workflow_sync() {
     }
 }
 
+/// Whether the command line asks for `--codex-mcp-install`.
+pub(super) fn codex_mcp_install_flag(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| arg == "--codex-mcp-install")
+}
+
+/// Registers the `nucleos` MCP server in `<codex_home>/config.toml`. A Codex home that does not
+/// exist is a clean no-op (`Ok(None)`): Codex is not installed, so nothing is created for it.
+/// The token is never written: the entry lists the variable NAME `NUCLEOS_DAEMON_TOKEN` only.
+pub(super) fn codex_mcp_install_at(
+    codex_home: &std::path::Path,
+    command: &str,
+) -> Result<Option<chats::codex_mcp_install::Change>, String> {
+    if !codex_home.is_dir() {
+        return Ok(None);
+    }
+    chats::codex_mcp_install::ensure_nucleos_mcp(
+        &codex_home.join("config.toml"),
+        command,
+        &["--mcp-tools".to_string()],
+        &["NUCLEOS_DAEMON_TOKEN".to_string()],
+    )
+    .map(Some)
+}
+
+// `nucleos-core --codex-mcp-install`: owner-run, one-shot, opt-in (never done by default). Adds
+// `[mcp_servers.nucleos]` to the Codex config dir's `config.toml`, no daemon needed.
+fn codex_mcp_install() {
+    let Some(dir) = engines::adapters::engine_facts::codex_config_dir() else {
+        eprintln!("this machine has no home directory, so it has no Codex config");
+        std::process::exit(1);
+    };
+    let command = match std::env::current_exe() {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => "nucleos-core".to_string(),
+    };
+    match codex_mcp_install_at(&dir, &command) {
+        Ok(None) => println!("no Codex home at {}; nothing to do", dir.display()),
+        Ok(Some(change)) => println!("{}: {change:?}", dir.join("config.toml").display()),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Whether the command line asks for `--agents-sync`.
 pub(super) fn agents_sync_flag(args: &[String]) -> bool {
     args.iter().skip(1).any(|arg| arg == "--agents-sync")
@@ -994,6 +1039,15 @@ pub(super) async fn run_subcommand() -> bool {
     if agents_sync_flag(&std::env::args().collect::<Vec<_>>()) {
         agents_sync();
         return true;
+    }
+    if codex_mcp_install_flag(&std::env::args().collect::<Vec<_>>()) {
+        codex_mcp_install();
+        return true;
+    }
+    // `--install-sandbox`, `--uninstall-sandbox`, `--sandbox-gc`: elevated owner commands; they exit with
+    // their own code (3 while a daemon answers) and never fall through to the daemon.
+    if let Some(code) = sandbox_cli::dispatch(&std::env::args().collect::<Vec<_>>()).await {
+        std::process::exit(code);
     }
     false
 }

@@ -1,10 +1,9 @@
-//! The automatic actions' owner-facing reads and writes (actions design spec; plan chunk 3.4): the
+//! The automatic actions' owner-facing reads and writes: the
 //! per-pair report with its state, the "what the system would have said" list of shadow decisions,
-//! the owner's `useful` / `noise` mark on one of them, and the manual shadow-to-live promotion (D2).
+//! the owner's `useful` / `noise` mark on one of them, and the manual shadow-to-live promotion.
 //! The HTTP layer (`http/analytics.rs`) only parses and maps [`ActionError`] to status codes.
 //!
-//! Contract (the GREEN step implements exactly this; where the plan was ambiguous the choice below
-//! is the one the tests pin):
+//! Contract (the choices below are the ones the tests pin):
 //! - [`action_pairs`]: one [`ActionPair`] per `(action, rule)` of `cfg.actions.pairs` (map order:
 //!   `inject` then `propose`, rules in the listed order). `mode` is the EFFECTIVE mode, as
 //!   `actions::pair_mode` reads it: the stored row's, and `shadow` when the pair has no row (a pair
@@ -484,23 +483,26 @@ mod tests {
         )
         .await
         .unwrap();
-        let got = action_pairs(&pool, &DevtimeConfig::default(), NOW_MS)
-            .await
-            .unwrap();
+        let cfg = DevtimeConfig::default();
+        let got = action_pairs(&pool, &cfg, NOW_MS).await.unwrap();
         let keys: Vec<_> = got
             .pairs
             .iter()
             .map(|p| (p.action.as_str(), p.rule_id.as_str()))
             .collect();
-        assert_eq!(
-            keys,
-            [
-                ("inject", "D3"),
-                ("inject", "D6"),
-                ("propose", "F1"),
-                ("propose", "F2")
-            ]
+        // Map order (inject, then propose), rule ids in configured order.
+        let expected: Vec<_> = cfg
+            .actions
+            .pairs
+            .iter()
+            .flat_map(|(action, rules)| rules.iter().map(move |r| (action.as_str(), r.as_str())))
+            .collect();
+        // Non-empty, and the two pairs read by index below come first.
+        assert!(
+            expected.starts_with(&[("inject", "D3"), ("inject", "D6")]),
+            "{expected:?}"
         );
+        assert_eq!(keys, expected);
         let d3 = &got.pairs[0];
         assert_eq!(d3.mode, "live");
         assert_eq!(d3.since.as_deref(), Some("2026-10-01T00:00:00.000Z"));

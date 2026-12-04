@@ -1,5 +1,6 @@
 //! The branches a refused `tree_branch_start` left behind ("ghosts"): how to tell one from a live
-//! branch, and how a later start of the same caller clears them out of its way. Split from `branch_start.rs`, which calls it before its first step.
+//! branch, and how a later start of the same caller clears them out of its way. `branch_start.rs`
+//! calls it before its first step.
 
 use chrono::Utc;
 use serde_json::{Value, json};

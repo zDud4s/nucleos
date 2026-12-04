@@ -3,8 +3,7 @@
  *
  * `team_members` is `(team_id, agent_id)` with no uniqueness across teams
  * (`core/src/team.rs:434`), so one specialist can serve several departments at
- * once — and until this component existed the app never said so anywhere. That
- * is the fact `shared` carries.
+ * once. That is the fact `shared` carries.
  *
  * Two marks, both of them structural rather than decorative:
  *

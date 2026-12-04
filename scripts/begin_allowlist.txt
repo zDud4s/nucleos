@@ -1,0 +1,121 @@
+# Files that may hold a plain `.begin()` (a DEFERRED transaction), and how many lines each may hold.
+# Checked by `python scripts/check_invariants.py` (see `begin_problems`) over core/src and
+# core/crates/*/src. Format: `<count> <path from the repo root>`; `#` starts a comment.
+#
+# Why: in WAL mode a deferred transaction that READS and then WRITES fails at once with
+# SQLITE_BUSY_SNAPSHOT when another writer commits in between, and busy_timeout does not help. A
+# transaction that reads first must take the lock up front with `storage::begin_write` (BEGIN
+# IMMEDIATE plus a bounded retry on busy). Only a transaction whose FIRST statement is a write may
+# stay a plain `.begin()`. The sites below are the ones that existed when the guard was added (G2,
+# 2026-11-30); the read-first ones among them were moved to `begin_write`, the rest were not audited
+# one by one and are grandfathered.
+#
+# A new `.begin()` is refused. If yours really starts with a write, add its file here (or raise the
+# count) in the same change and say so in the review; otherwise use `storage::begin_write`. A count
+# is a ceiling: when you remove a site, lower it.
+1 core/crates/nucleos-base/src/agent.rs
+1 core/crates/nucleos-base/src/handoff.rs
+1 core/crates/nucleos-base/src/notify_policy.rs
+1 core/crates/nucleos-base/src/project_exit.rs
+# The test that reproduces the deferred read-then-write failure on purpose.
+1 core/crates/nucleos-base/src/storage.rs
+1 core/src/accounts/store.rs
+1 core/src/analytics/devtime.rs
+1 core/src/analytics/devtime/tasks.rs
+1 core/src/analytics_pipeline/sampler.rs
+1 core/src/area/admission.rs
+# A test transaction whose first statement is an INSERT.
+1 core/src/area/exam/tests/history.rs
+4 core/src/area/study.rs
+1 core/src/area/study/ingest.rs
+2 core/src/brief.rs
+2 core/src/browser.rs
+3 core/src/capture.rs
+5 core/src/central/context/entries.rs
+2 core/src/central/context/file_sync.rs
+1 core/src/central/context/files.rs
+1 core/src/central/context/pull.rs
+1 core/src/central/context/pull/tests.rs
+2 core/src/central/handoff.rs
+1 core/src/central/ingest.rs
+8 core/src/central/outbox.rs
+3 core/src/central/registry.rs
+1 core/src/central/take/tests.rs
+3 core/src/channels/access/identities.rs
+2 core/src/channels/access/pairing.rs
+1 core/src/channels/outbox.rs
+1 core/src/channels/outbox/lease.rs
+1 core/src/channels/owner_notice.rs
+6 core/src/channels/replies.rs
+2 core/src/channels/routing/alerts.rs
+2 core/src/channels/routing/announce.rs
+1 core/src/channels/routing/policy.rs
+1 core/src/channels/routing/seed.rs
+1 core/src/channels/telegram_switch.rs
+1 core/src/chats/groups.rs
+2 core/src/chats/links.rs
+3 core/src/chats/notices.rs
+1 core/src/chats/transfer.rs
+1 core/src/chats/transfer_package.rs
+5 core/src/consolidate.rs
+1 core/src/council/rows.rs
+1 core/src/devtime/actions/deliver.rs
+2 core/src/devtime/store.rs
+2 core/src/devtime/store/rules.rs
+1 core/src/distill.rs
+2 core/src/distill/chats.rs
+1 core/src/distill/generalise.rs
+2 core/src/distill/origin.rs
+1 core/src/distill/sources.rs
+2 core/src/distill/team.rs
+2 core/src/distill/tree_worker.rs
+1 core/src/distill/week.rs
+1 core/src/distill/write.rs
+1 core/src/execution/concurrency.rs
+3 core/src/execution/job/gate.rs
+1 core/src/execution/job/ingest.rs
+1 core/src/execution/job/store.rs
+1 core/src/execution/runs/handoff.rs
+2 core/src/execution/runs/resume.rs
+1 core/src/execution/runs/resume/verify.rs
+1 core/src/execution/runs/run_stream.rs
+1 core/src/execution/vcs/drain.rs
+1 core/src/execution/vcs/queue.rs
+2 core/src/governance/autopilot.rs
+2 core/src/governance/exclusion.rs
+1 core/src/governance/shadow/rollup.rs
+5 core/src/governance/triage.rs
+1 core/src/http/chat_edit.rs
+2 core/src/http/judging.rs
+1 core/src/integrations/calendar.rs
+22 core/src/integrations/contacts.rs
+1 core/src/integrations/email.rs
+1 core/src/integrations/notify.rs
+1 core/src/judge/correction.rs
+1 core/src/judge/resolve_review.rs
+13 core/src/knowledge.rs
+2 core/src/knowledge/cover.rs
+5 core/src/knowledge/decide.rs
+2 core/src/knowledge/observe.rs
+11 core/src/knowledge/propose.rs
+1 core/src/knowledge/rework.rs
+2 core/src/knowledge/store.rs
+1 core/src/machine_id.rs
+2 core/src/map/store.rs
+5 core/src/owner_notes.rs
+1 core/src/owner_notes/review.rs
+12 core/src/proposals.rs
+3 core/src/quota.rs
+1 core/src/remote.rs
+2 core/src/remote/stepup.rs
+3 core/src/spec_backlog/store.rs
+1 core/src/team/actions.rs
+1 core/src/team/api.rs
+1 core/src/team/config.rs
+1 core/src/team/ingest.rs
+1 core/src/team/recruit.rs
+2 core/src/themes.rs
+3 core/src/tool_loadout.rs
+6 core/src/tree_job/decisions.rs
+2 core/src/verify/postgate.rs
+3 core/src/verify/postgate/revert.rs

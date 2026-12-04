@@ -109,6 +109,7 @@ $Copy = Join-Path $RunDir 'nucleos-shell.exe'
 if (-not $NoBuild) {
     Push-Location $ShellDir
     try {
+        # /docs/ is bundled only if the site was built first: `npm --prefix site ci; npm --prefix site run build`.
         npm run tauri build -- --no-bundle
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }

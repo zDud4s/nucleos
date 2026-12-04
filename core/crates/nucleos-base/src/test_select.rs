@@ -1,5 +1,4 @@
-//! Which groups of a project's test map a set of changed paths activates — spec
-//! `.ai/specs/2026-10-05-selecao-de-testes-design.md` §3.2.
+//! Which groups of a project's test map a set of changed paths activates.
 //!
 //! [`select`] is pure: the map and the paths in, the units out. The one question that needs the
 //! filesystem — which paths are safe to hand a test runner as arguments — is [`vet`], which the
@@ -35,12 +34,12 @@ pub enum Reason {
 pub struct Selection {
     pub units: Vec<Unit>,
     /// Paths nothing in the map accounts for. Not an error — the map is a conservative superset
-    /// (spec D6) — but a sign it is incomplete, which the caller reports.
+    /// — but a sign it is incomplete, which the caller reports.
     pub unclaimed: Vec<String>,
     pub full: bool,
 }
 
-/// The units `changed` needs, under the rules of spec §3.2, in this order:
+/// The units `changed` needs, in this order:
 /// 1. a path in `full_sweep` runs every group's `command`;
 /// 2. a path a group claims activates that group — before `no_test` is consulted;
 /// 3. a path in `no_test` is ignored;
@@ -212,7 +211,7 @@ pub fn recheck_argv(group: &Group, ids: &[String]) -> Option<Vec<String>> {
 }
 
 /// A template's words with each marker replaced by its paths, every one prefixed `./` so none
-/// can begin with `-` (spec §3.2, rule 2). `{dirs}` is each path's directory once, `.` for the
+/// can begin with `-` (rule 2). `{dirs}` is each path's directory once, `.` for the
 /// root.
 fn fill(template: &str, files: &[&String]) -> Option<Vec<String>> {
     let dirs: BTreeSet<String> = files
@@ -241,8 +240,8 @@ fn normalize(path: &str) -> String {
 }
 
 /// The paths among `paths` that may be handed to a test runner as arguments: relative, without
-/// `..`, existing in `worktree`, and still inside it once symlinks are resolved (spec §3.2,
-/// rule 1). They come from agents, so anything else is refused here rather than trusted. A deleted
+/// `..`, existing in `worktree`, and still inside it once symlinks are resolved (rule 1).
+/// They come from agents, so anything else is refused here rather than trusted. A deleted
 /// path is not refused as an error — it still activates its group in [`select`] — it just cannot
 /// be an argument.
 pub fn vet(worktree: &Path, paths: &[String]) -> BTreeSet<String> {
@@ -587,8 +586,9 @@ tests:
             .collect()
     }
 
-    /// The live case (2026-11-04): a tree branch whose only change was this file ran the whole
-    /// core suite as its gate. With filters on (a tree branch's gate) it runs its module alone.
+    /// A tree branch whose only change was this file ran the whole
+    /// core suite as its gate. With filters on (a tree branch's gate) the core group runs its module
+    /// alone; the hooks group claims all of `core/`, so it runs beside it.
     #[test]
     fn the_repository_s_map_narrows_a_model_adapter_change_to_its_module() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -602,8 +602,8 @@ tests:
         let changed = ["core/src/models/openai_compatible.rs"];
         let selection = select(&map, &paths(&changed), &all_fillable(&changed), true);
         assert!(!selection.full);
-        assert_eq!(selection.units.len(), 1, "{:?}", selection.units);
-        assert_eq!(selection.units[0].group, "core");
+        let groups: Vec<&str> = selection.units.iter().map(|u| u.group.as_str()).collect();
+        assert_eq!(groups, ["core", "hooks"], "{:?}", selection.units);
         assert_eq!(
             selection.units[0].argv.last().map(String::as_str),
             Some("test(/^models::/)"),

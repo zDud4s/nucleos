@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// `~/.nucleos/email.yaml` (spec §3.4). Every field has a default, so a partial file is valid and an
+/// `~/.nucleos/email.yaml`. Every field has a default, so a partial file is valid and an
 /// absent one switches the pillar off in silence rather than blocking startup.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq, Eq)]
 #[serde(default)]
@@ -29,14 +29,14 @@ pub struct EmailConfig {
     /// Which triage classes are worth interrupting a person for.
     ///
     /// An EMPTY list is a valid value meaning "notify about nothing" — only an ABSENT key gives
-    /// the `["urgent"]` default. The distinction carries the rollout's first week (spec §9), where
+    /// the `["urgent"]` default. The distinction carries the rollout's first week, where
     /// the whole point is to watch the classifier without being paged by it; treating `[]` as
     /// absent would notify from day one and burn the calibration ramp.
     pub notify_classes: Vec<String>,
     /// Hour (UTC) the daily digest is emitted. Validated to `0..=21` so its two-hour window cannot
-    /// straddle midnight and emit twice (§6.3).
+    /// straddle midnight and emit twice.
     pub digest_hour_utc: u8,
-    /// How long a classified message keeps its body (§7.2). Defaults to 14 rather than 0 because
+    /// How long a classified message keeps its body. Defaults to 14 rather than 0 because
     /// the pillar's first state after being switched on is always the calibration week, which is
     /// exactly when the bodies are needed. Capped at 30, where row pruning removes the row anyway.
     pub retain_bodies_days: u8,
@@ -180,7 +180,7 @@ pub fn load_calendar_config(path: &Path) -> CalendarConfig {
     }
 }
 
-/// Default queue aging period: a queued verify unit gains one priority level per 30 minutes.
+/// Default queue aging period: a queued verify unit gains one priority level (at most one) after 30 minutes.
 pub const DEFAULT_VERIFY_AGING_SECONDS: u64 = 1800;
 
 /// Default global cap on verify/gate units running at once.
@@ -194,15 +194,19 @@ pub struct VerifyConfig {
     pub capacity: u32,
     /// Verify/gate units that may run at once across all trees, whatever their weight; the rest stay queued (not failed). Orphans requeued by a restart wait their turn under it too.
     pub max_concurrent_units: u32,
-    /// A queued request moves up one priority level for every period this long it has waited.
+    /// A queued request moves up one priority level once it has waited this long, and no further.
     pub aging_seconds: u64,
+    /// How long a head that does not fit waits before smaller queued units may start around it.
+    pub bypass_after_seconds: u64,
+    /// How long that bypass lasts; after it the queue drains until the head fits. 0 turns bypass off.
+    pub bypass_window_seconds: u64,
     /// The wall clock one unit may take before it is killed.
     pub unit_timeout_seconds: u64,
     /// The ceiling, in GB, on the whole machine's warm state.
     pub disk_cap_gb: u64,
     /// The argv prefixed to every unit when it runs (a machine's broker). Empty means none.
     pub broker_prefix: Vec<String>,
-    /// Days a green unit stays reusable by the cache (spec §5.3).
+    /// Days a green unit stays reusable by the cache.
     pub cache_days: u64,
     /// The admission book bounding how many heavy commands runs launch at once.
     pub admission: AdmissionConfig,
@@ -249,6 +253,8 @@ impl Default for VerifyConfig {
             capacity: 4,
             max_concurrent_units: DEFAULT_VERIFY_MAX_CONCURRENT_UNITS,
             aging_seconds: DEFAULT_VERIFY_AGING_SECONDS,
+            bypass_after_seconds: 120,
+            bypass_window_seconds: 600,
             unit_timeout_seconds: 1800,
             disk_cap_gb: 60,
             broker_prefix: Vec::new(),
@@ -394,14 +400,14 @@ pub struct WebConfig {
     pub max_page_bytes: i64,
     pub fetch_timeout_seconds: u32,
     /// Hosts whose extracted text may reach an agent as written — and only then when the owner
-    /// asked (`trust.rs`, spec §5.2).
+    /// asked (`trust.rs`).
     ///
     /// Empty by default, and that is the load-bearing choice in this struct. Every other field's
     /// default is a convenience; this one's is a refusal. A `~/.nucleos/web.yaml` that is missing,
     /// unreadable, or malformed therefore trusts NOTHING rather than falling back to a list nobody
     /// can see — the opposite direction from `VoiceConfig`, whose defaults are all benign.
     pub trusted_hosts: Vec<String>,
-    /// Whether a pillar may search on its own, with nobody watching (spec §10.5).
+    /// Whether a pillar may search on its own, with nobody watching.
     ///
     /// Separate from `enabled`, and off by default, because the query leaves the machine: enriching
     /// a correspondent means searching a person's name, and nobody decided to share that.
@@ -463,20 +469,20 @@ pub fn load_web_config(path: &Path) -> WebConfig {
     }
 }
 
-/// `~/.nucleos/browser.yaml`. The browser pillar's switch and its ceilings (spec §8).
+/// `~/.nucleos/browser.yaml`. The browser pillar's switch and its ceilings.
 ///
 /// The site lists are deliberately NOT here, and that omission is the pillar's central invariant:
-/// they live in `browser_sites` and grow only when a person finishes a login (spec §5.2). A field in
+/// they live in `browser_sites` and grow only when a person finishes a login. A field in
 /// this file would be a way to grant a profile access to a host by editing a gitignored YAML, which
-/// is exactly the path §5.2 exists to close.
+/// is exactly the path the login-only rule exists to close.
 ///
-/// There is also no field that widens the fence. Spec §6.4: the boundary of §6.2 is not
+/// There is also no field that widens the fence: the boundary is not
 /// configurable, because a switch to loosen it is a switch somebody eventually finds a reason to
 /// flip at 2am.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct BrowserConfig {
-    /// Opt-in, like every pillar that reaches the network. Ships off (spec §14.2).
+    /// Opt-in, like every pillar that reaches the network. Ships off.
     pub enabled: bool,
     /// Live tabs. They compete with the local model for the same card, so this is a ceiling rather
     /// than a target.
@@ -491,7 +497,7 @@ pub struct BrowserConfig {
 
 impl Default for BrowserConfig {
     fn default() -> Self {
-        // The numbers spec §8 ships, so the documented file and an absent file behave alike.
+        // The shipped numbers, so the documented file and an absent file behave alike.
         Self {
             enabled: false,
             max_sessions: 2,

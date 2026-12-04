@@ -1,9 +1,8 @@
 //! One row per verification unit the daemon ran or skipped.
 //!
-//! Spec `2026-10-05-selecao-de-testes-design.md`, "Registo". F0 records the three gates the daemon
-//! already runs (a job item, a run, a gated merge) so that every later phase has a baseline to be
-//! measured against. Recording is best effort: a row that cannot be written is a warning, never a
-//! different verdict.
+//! Records the three gates the daemon already runs (a job item, a run, a gated merge) as a
+//! baseline to measure against. Recording is best effort: a row that cannot be written is a
+//! warning, never a different verdict.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -17,7 +16,7 @@ pub const ORIGIN_JOB_ITEM: &str = "job_item";
 pub const ORIGIN_JOB_NODE: &str = "job_node";
 pub const ORIGIN_RUN: &str = "run";
 pub const ORIGIN_MERGE: &str = "merge";
-/// A unit asked for through `verify`; `origin_id` is the `verify_requests` id (spec section 7).
+/// A unit asked for through `verify`; `origin_id` is the `verify_requests` id.
 pub const ORIGIN_VERIFY: &str = "verify";
 
 pub const SCOPE_FULL: &str = "full";
@@ -34,7 +33,14 @@ pub const REQUESTED_BY_PROBE: &str = "probe";
 pub const STATUS_PASSED: &str = "passed";
 pub const STATUS_FAILED: &str = "failed";
 pub const STATUS_ERRORED: &str = "errored";
-/// A unit that did not run because a green with the same fingerprint is still fresh (spec section 5.3).
+/// A unit the heavy broker never measured (exit 75 queue timeout or 76 stall, once the requeues ran
+/// out): the machine failed, not the code. Terminal, never `failed`, never reused by the replay
+/// cache (`store::prior_run`), so the next gate runs the unit again. The ticket reads `errored`.
+pub const STATUS_INFRA: &str = "infra";
+/// The words an infra unit's tail and the gate's reason start with; `tree_job::retry::is_load_reason`
+/// reads them as load, so the driver waits and re-submits instead of spending a fix.
+pub const INFRA_MARKER: &str = "infrastructure failure";
+/// A unit that did not run because a green with the same fingerprint is still fresh.
 pub const STATUS_SKIPPED_CACHED: &str = "skipped_cached";
 /// A queued unit that never ran because the same caller asked for the same group at a newer HEAD
 /// (`verify::supersede`). Terminal and not a failure: the ticket reads `superseded`, which is
@@ -43,7 +49,7 @@ pub const STATUS_SUPERSEDED: &str = "superseded";
 pub const STATUS_QUEUED: &str = "queued";
 pub const STATUS_RUNNING: &str = "running";
 
-/// Lower is served first (`verify_sched::pick`). The order is the autonomy-trees spec A7: a person
+/// Lower is served first (`verify_sched::pick`). The order: a person
 /// at the keyboard, then the re-gate of a fix (the branch is already late and a person's clock is
 /// running on it), then the gate of a new branch, then the daemon's own background measurements.
 pub const PRIORITY_INTERACTIVE: i64 = 0;
@@ -267,6 +273,9 @@ pub struct Queued {
     pub priority: i64,
     pub weight: i64,
     pub enqueued_ms: i64,
+    /// Read so the executor can tell, before it picks, whether the unit runs behind a broker.
+    pub worktree: String,
+    pub argv: Vec<String>,
 }
 
 /// A row the executor claimed and must now run.
@@ -282,7 +291,7 @@ pub struct Claimed {
 
 /// What a reader sees of one row.
 pub struct State {
-    // Read from F2a-2 (verify); until then nothing reads it.
+    // Read by `verify`.
     pub id: i64,
     pub status: String,
     pub exit_code: Option<i64>,
@@ -399,21 +408,25 @@ pub async fn queued(pool: &SqlitePool) -> sqlx::Result<Vec<Queued>> {
     // The tuple is the `SELECT`'s own shape and lives only until the `map` below builds `Queued`;
     // a named struct would repeat the column order in two places.
     #[allow(clippy::type_complexity)]
-    let rows: Vec<(i64, Option<String>, i64, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT id, project_id, priority, weight, enqueued_ms FROM verify_runs \
+    let rows: Vec<(i64, Option<String>, i64, i64, Option<i64>, String, String)> = sqlx::query_as(
+        "SELECT id, project_id, priority, weight, enqueued_ms, worktree, argv FROM verify_runs \
          WHERE status = 'queued' ORDER BY enqueued_ms, id",
     )
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, project_id, priority, weight, enqueued_ms)| Queued {
-            id,
-            project_id,
-            priority,
-            weight,
-            enqueued_ms: enqueued_ms.unwrap_or(0),
-        })
+        .map(
+            |(id, project_id, priority, weight, enqueued_ms, worktree, argv)| Queued {
+                id,
+                project_id,
+                priority,
+                weight,
+                enqueued_ms: enqueued_ms.unwrap_or(0),
+                worktree,
+                argv: serde_json::from_str(&argv).unwrap_or_default(),
+            },
+        )
         .collect())
 }
 
@@ -505,8 +518,10 @@ pub async fn cancel_queued(
 
 /// Ends every `queued` unit whose ticket was asked for by a run that no longer exists or that
 /// stopped without finishing (`ENDED_RUN_STATUSES`), so it fails fast with a reason instead of
-/// waiting for a reader that is gone. A ticket with a `pending` wake is kept: that wake is the
-/// path that delivers its verdict to the run. Tickets of other callers (owner, job, merge,
+/// waiting for a reader that is gone. A ticket with a *live* `pending` wake is kept: that wake is
+/// the path that delivers its verdict to the run (`ended_run` says what live means; a wake whose
+/// run can no longer be resumed is resolved `refused`, and a completed run counts as ended then).
+/// Tickets of other callers (owner, job, merge,
 /// post-merge gate) are never touched. Returns `(unit id, ticket id)` of each unit ended, so the
 /// caller can log it: nothing here ends silently.
 ///
@@ -521,7 +536,7 @@ pub async fn cancel_queued(
 /// path, and the rows are then ended by id, still conditioned on `status = 'queued'`. A ticket
 /// with a `pending` wake is kept here too. A relative or empty worktree is left alone.
 pub async fn cancel_orphaned_queued(pool: &SqlitePool) -> sqlx::Result<Vec<(i64, i64)>> {
-    let mut ended_rows = cancel_ended_run_queued(pool).await?;
+    let mut ended_rows = super::ended_run::cancel_ended_run_queued(pool).await?;
     ended_rows.extend(cancel_missing_worktree_queued(pool).await?);
     Ok(ended_rows)
 }
@@ -575,47 +590,6 @@ async fn cancel_missing_worktree_queued(pool: &SqlitePool) -> sqlx::Result<Vec<(
         }
     }
     Ok(ended)
-}
-
-async fn cancel_ended_run_queued(pool: &SqlitePool) -> sqlx::Result<Vec<(i64, i64)>> {
-    let ended = crate::execution::runs::ENDED_RUN_STATUSES;
-    let placeholders = vec!["?"; ended.len()].join(", ");
-    // Shared by the read and the write so they cannot drift. Binds, in order: origin, then each
-    // ended status.
-    let filter = format!(
-        "WHERE status = 'queued' AND origin = ? AND origin_id IN ( \
-           SELECT q.id FROM verify_requests q WHERE q.caller LIKE 'run:%' \
-           AND NOT EXISTS (SELECT 1 FROM verify_wakes w WHERE w.ticket_id = q.id \
-                           AND w.state = 'pending') \
-           AND NOT EXISTS (SELECT 1 FROM runs r \
-                           WHERE r.id = CAST(substr(q.caller, 5) AS INTEGER) \
-                           AND r.status NOT IN ({placeholders})))"
-    );
-    let probe = format!("SELECT EXISTS (SELECT 1 FROM verify_runs {filter})");
-    // Audited: `probe` only interpolates a run of `?` placeholders; every value is bound.
-    let mut query = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(probe)).bind(ORIGIN_VERIFY);
-    for status in ended {
-        query = query.bind(*status);
-    }
-    if !query.fetch_one(pool).await? {
-        return Ok(Vec::new());
-    }
-
-    let sql = format!(
-        "UPDATE verify_runs SET status = 'errored', finished_at = ?, \
-         output_tail = 'orphaned: the run that asked for this verification (run ' || \
-         CAST(substr((SELECT caller FROM verify_requests WHERE id = verify_runs.origin_id), 5) \
-         AS INTEGER) || ') has ended or no longer exists, so nobody can read the result' \
-         {filter} RETURNING id, origin_id"
-    );
-    // Audited: `sql` only interpolates a run of `?` placeholders; every value is bound.
-    let mut query = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(sql))
-        .bind(chrono::Utc::now().to_rfc3339())
-        .bind(ORIGIN_VERIFY);
-    for status in ended {
-        query = query.bind(*status);
-    }
-    query.fetch_all(pool).await
 }
 
 /// Depth of the verify queue, for `verify_status`.
@@ -727,6 +701,55 @@ pub async fn expire_vanished_worktrees(pool: &SqlitePool) -> sqlx::Result<Vec<i6
     Ok(ended)
 }
 
+/// Several rows as a reader sees them, in one query. Ids with no row are absent from the map.
+pub async fn get_many(
+    pool: &SqlitePool,
+    ids: &[i64],
+) -> sqlx::Result<std::collections::HashMap<i64, State>> {
+    let mut out = std::collections::HashMap::with_capacity(ids.len());
+    // SQLite caps bound variables; one query per chunk keeps a huge plan inside it.
+    for chunk in ids.chunks(500) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT id, status, exit_code, duration_ms, output_tail, interruptions, failed_tests \
+             FROM verify_runs WHERE id IN ({marks})"
+        );
+        #[allow(clippy::type_complexity)]
+        let mut query = sqlx::query_as::<
+            _,
+            (
+                i64,
+                String,
+                Option<i64>,
+                Option<i64>,
+                Option<String>,
+                i64,
+                Option<String>,
+            ),
+        >(sqlx::AssertSqlSafe(sql));
+        for id in chunk {
+            query = query.bind(id);
+        }
+        for (id, status, exit_code, duration_ms, output_tail, interruptions, failed_tests) in
+            query.fetch_all(pool).await?
+        {
+            out.insert(
+                id,
+                State {
+                    id,
+                    status,
+                    exit_code,
+                    duration_ms,
+                    output_tail,
+                    interruptions,
+                    failed_tests: failed_tests.and_then(|json| serde_json::from_str(&json).ok()),
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
 /// One row as a reader sees it.
 pub async fn get(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<State>> {
     // The tuple is the `SELECT`'s own shape and lives only until the `map` below builds `State`;
@@ -812,6 +835,23 @@ pub async fn requeue_infra(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
     )
     .bind(id)
     .bind(MAX_INFRA_RETRIES)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(done > 0)
+}
+
+/// Puts a `running` row whose broker gave up its queue wait (exit 75) back in the queue. Unlike
+/// [`requeue_infra`] it spends no interruption: the unit never started, and its `enqueued_ms` is
+/// kept so it holds its place. It is not bounded here: the executor counts the consecutive
+/// requeues of a row and stops calling this after `MAX_QUEUE_TIMEOUT_REQUEUES`. `true` when it
+/// was requeued.
+pub async fn requeue_queue_timeout(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE verify_runs SET status = 'queued', started_at = NULL \
+         WHERE id = ? AND status = 'running'",
+    )
+    .bind(id)
     .execute(pool)
     .await?
     .rows_affected();
@@ -983,6 +1023,24 @@ mod tests {
 
     async fn test_pool() -> SqlitePool {
         crate::testdb::fresh_pool().await
+    }
+
+    #[tokio::test]
+    async fn get_many_reads_every_unit_in_one_call_and_skips_missing_ids() {
+        let pool = test_pool().await;
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            let request = queue_request(ORIGIN_VERIFY, n, "/w", &["x"]);
+            ids.push(enqueue(&pool, &request, 1_000).await.unwrap().id);
+        }
+        ids.push(9_999_999);
+        let got = get_many(&pool, &ids).await.unwrap();
+        assert_eq!(got.len(), 3);
+        for id in &ids[..3] {
+            let one = get(&pool, *id).await.unwrap().unwrap();
+            assert_eq!(got[id].status, one.status);
+        }
+        assert!(get_many(&pool, &[]).await.unwrap().is_empty());
     }
 
     fn queue_request(origin: &str, origin_id: i64, worktree: &str, argv: &[&str]) -> Request {
@@ -1687,7 +1745,12 @@ mod tests {
         let pool = test_pool().await;
         let ended = seed_owner_run(&pool, "failed").await;
         let live = seed_owner_run(&pool, "running").await;
-        let woken = seed_owner_run(&pool, "cancelled").await;
+        let woken = seed_owner_run(&pool, "completed").await;
+        sqlx::query("UPDATE runs SET session_id = 's' WHERE id = ?")
+            .bind(woken)
+            .execute(&pool)
+            .await
+            .unwrap();
         let (t_ended, u_ended) = seed_ticket_unit(&pool, &format!("run:{ended}"), "a").await;
         let (_, u_live) = seed_ticket_unit(&pool, &format!("run:{live}"), "b").await;
         let (_, u_gone) = seed_ticket_unit(&pool, "run:99999", "c").await;
@@ -1729,6 +1792,87 @@ mod tests {
         for id in [u_live, u_owner, u_woken] {
             assert_eq!(get(&pool, id).await.unwrap().unwrap().status, STATUS_QUEUED);
         }
+    }
+
+    async fn seed_wake(pool: &SqlitePool, ticket: i64, run: i64, state: &str) {
+        sqlx::query(
+            "INSERT INTO verify_wakes (ticket_id, run_id, root_run_id, state, created_at) \
+             VALUES (?, ?, ?, ?, '2026-11-03T00:00:00Z')",
+        )
+        .bind(ticket)
+        .bind(run)
+        .bind(run)
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn wake_state(pool: &SqlitePool, ticket: i64) -> String {
+        sqlx::query_scalar("SELECT state FROM verify_wakes WHERE ticket_id = ?")
+            .bind(ticket)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_completed_run_that_can_no_longer_be_woken_loses_its_units_and_its_wake() {
+        let pool = test_pool().await;
+        let capped = seed_owner_run(&pool, "completed").await;
+        let no_session = seed_owner_run(&pool, "completed").await;
+        let ended = seed_owner_run(&pool, "cancelled").await;
+        sqlx::query("UPDATE runs SET session_id = 's' WHERE id IN (?, ?)")
+            .bind(capped)
+            .bind(ended)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut cases = Vec::new();
+        for run in [capped, no_session, ended] {
+            let (ticket, unit) = seed_ticket_unit(&pool, &format!("run:{run}"), "x").await;
+            seed_wake(&pool, ticket, run, "pending").await;
+            cases.push((ticket, unit));
+        }
+        // The lineage of `capped` already spent its wakes.
+        for n in 0..crate::execution::runs::verify_wake::WAKES_PER_LINEAGE {
+            seed_wake(&pool, 9000 + n, capped, "delivered").await;
+        }
+
+        let orphaned = cancel_orphaned_queued(&pool).await.unwrap();
+
+        assert_eq!(orphaned.len(), 3, "{orphaned:?}");
+        for (ticket, unit) in cases {
+            assert_eq!(
+                get(&pool, unit).await.unwrap().unwrap().status,
+                STATUS_ERRORED
+            );
+            assert_eq!(wake_state(&pool, ticket).await, "refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completed_run_with_a_live_wake_keeps_its_units_and_its_wake() {
+        let pool = test_pool().await;
+        let run = seed_owner_run(&pool, "completed").await;
+        sqlx::query("UPDATE runs SET session_id = 's' WHERE id = ?")
+            .bind(run)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (ticket, unit) = seed_ticket_unit(&pool, &format!("run:{run}"), "x").await;
+        seed_wake(&pool, ticket, run, "pending").await;
+        // A completed run with no wake row at all is left to its reader.
+        let bare = seed_owner_run(&pool, "completed").await;
+        let (_, bare_unit) = seed_ticket_unit(&pool, &format!("run:{bare}"), "y").await;
+
+        let orphaned = cancel_orphaned_queued(&pool).await.unwrap();
+
+        assert!(orphaned.is_empty(), "{orphaned:?}");
+        for id in [unit, bare_unit] {
+            assert_eq!(get(&pool, id).await.unwrap().unwrap().status, STATUS_QUEUED);
+        }
+        assert_eq!(wake_state(&pool, ticket).await, "pending");
     }
 
     async fn seed_ticket_unit_in(pool: &SqlitePool, worktree: &str, argv: &str) -> (i64, i64) {

@@ -2,14 +2,11 @@
 //! and the system temp directory.
 //!
 //! **Only a conversation gets it, and only for the length of one call.** An unattended run is
-//! confined to its own worktree on purpose — that isolation is what lets several of them work at
-//! once — so nothing here is on unless `within` is wrapped around the call. A rooted turn is the
-//! owner working, and the owner's work spans the project's worktrees and logs written to `$TEMP`:
-//! measured on the owner's transcripts on 2026-10-15, 384 of 400 asks the chat judge could not
-//! approve were a `cd` into a sibling worktree or a log redirected to the temp directory.
+//! confined to its own worktree on purpose, so nothing here is on unless `within` is wrapped
+//! around the call. A rooted turn is the owner working across the project's worktrees and `$TEMP`.
 //!
-//! The comparison stays lexical, as everywhere else in the classifier: these are more roots for
-//! the same `normalize_path` + `fold_for_containment` test, nothing more.
+//! The comparison stays lexical: these are more roots for the same `normalize_path` +
+//! `fold_for_containment` test.
 
 use super::*;
 use std::path::PathBuf;
@@ -21,9 +18,8 @@ use std::time::{Duration, Instant};
 pub struct Area {
     roots: Vec<String>,
     temp: Option<String>,
-    /// Where the daemon keeps its own worktrees, normalised and folded: `<root>/.nucleos/worktrees`
-    /// for every root, and `NUCLEOS_WORKTREE_ROOT` when a conversation's area is built under one.
-    /// See `daemon_tree`.
+    /// Where the daemon keeps its worktrees: `<root>/.nucleos/worktrees` per root, plus
+    /// `NUCLEOS_WORKTREE_ROOT` when set. See `daemon_tree`.
     daemon: Vec<String>,
 }
 
@@ -31,8 +27,7 @@ fn fold(path: &Path) -> String {
     fold_for_containment(&normalize_path(&path.to_string_lossy(), None))
 }
 
-/// `<root>/.nucleos/worktrees`, for a root already normalised and folded: the default
-/// `worktree::worktree_root`, spelled the way `inside` compares.
+/// `<root>/.nucleos/worktrees` (the default `worktree::worktree_root`) for a normalised, folded root.
 fn daemon_root_of(root: &str) -> String {
     fold_for_containment(&format!(
         "{root}/{}/worktrees",
@@ -50,8 +45,7 @@ impl Area {
         }
     }
 
-    /// The same area with one more place the daemon keeps its worktrees: the configured
-    /// `NUCLEOS_WORKTREE_ROOT`, which `worktree::worktree_root` uses instead of the default.
+    /// Adds the configured `NUCLEOS_WORKTREE_ROOT` as a daemon worktree location.
     pub fn with_daemon_root(mut self, root: Option<&Path>) -> Self {
         self.daemon.extend(root.map(fold));
         self
@@ -59,8 +53,7 @@ impl Area {
 }
 
 impl Area {
-    /// The same area with more roots, for a measurement that has to rebuild checkouts the disk no
-    /// longer holds.
+    /// The same area with more roots, for rebuilding checkouts the disk no longer holds.
     #[cfg(any(test, feature = "testkit"))]
     pub fn with_roots(mut self, roots: &[PathBuf]) -> Self {
         let more = Self::new(roots, None);
@@ -122,13 +115,11 @@ pub(super) fn inside(resolved: &str, workspace: &str) -> bool {
 /// root (`Area::daemon`, and the workspace's own `.nucleos/worktrees`) and not in a checkout of the
 /// conversation that itself lies there.
 ///
-/// Leaving those trees out of the checkout list (`daemon_worktree`) was not enough: they default to
-/// `<project>/.nucleos/worktrees/`, INSIDE the main checkout, which is a root of every chat's area.
-/// So `run-*`, `job-*`, the merge queue's `integration-*` and the post-merge gate's `postgate-*`
-/// were all writable by any chat, as plain files of the main checkout. A conversation rooted in one
-/// of those trees keeps it: its workspace lies under the daemon root, so it is the exception. So
-/// does a sibling checkout a human placed under a `NUCLEOS_WORKTREE_ROOT` they share with it.
-/// An unattended run is unaffected: it has no area, and its workspace is its own tree.
+/// Dropping those trees from the checkout list (`daemon_worktree`) is not enough: they default to
+/// `<project>/.nucleos/worktrees/`, INSIDE the main checkout, a root of every chat's area, so
+/// `run-*`, `job-*`, `integration-*` and `postgate-*` would be writable by any chat. A
+/// conversation rooted in one of those trees keeps it, and so does a human's sibling checkout under
+/// a shared `NUCLEOS_WORKTREE_ROOT`. An unattended run has no area and is unaffected.
 fn daemon_tree(resolved: &str, workspace: &str, area: &Area) -> bool {
     let own = daemon_root_of(workspace);
     area.daemon
@@ -188,28 +179,24 @@ pub(super) fn expand_temp(
 
 /// Whether an area is active on this thread, that is, whether the call runs inside `within`.
 ///
-/// The POSIX reader (`command_reader::parse`) spells assigned literals out for every line it reads,
-/// because it cannot know who asks; whether that spelling may be USED is this question, and the
-/// answer is the same one `inside` gives: only for the length of a conversation's call.
+/// The POSIX reader (`command_reader::parse`) spells assigned literals out for every line; whether
+/// that spelling may be USED is this question: only inside a conversation's call, as for `inside`.
 pub(super) fn active() -> bool {
     ACTIVE.with(|active| active.borrow().is_some())
 }
 
 /// A PowerShell line with the variables it assigned itself spelled out, when an area is active and
-/// the line has any: `$S = "<scratchpad>"; Get-Content $S\gate.log` is read as the path it is,
-/// rather than as a `$` the shell rewrites into somewhere unknown. `None` leaves the line as it was.
+/// the line has any: `$S = "<scratchpad>"; Get-Content $S\gate.log` is read as the path it is.
+/// `None` leaves the line as it was.
 ///
-/// POSIX lines are NOT spelled here. `command_reader::parse` reads them with a real grammar and
-/// remembers an assignment only for the commands of its own scope (not out of a subshell, a branch,
-/// a loop body or a pipeline), which is what this lexical pass could never tell; its answer is
-/// `SimpleCommand::spelled`. This pass stays for PowerShell, whose grammar the parser does not read
-/// until phase 2 of the command-parser design.
+/// POSIX lines are NOT spelled here: `command_reader::parse` knows an assignment's scope (subshell,
+/// branch, loop, pipeline), which this lexical pass cannot (`SimpleCommand::spelled`). This pass is
+/// for PowerShell, whose grammar the parser does not yet read.
 ///
-/// Only a segment that is nothing but one literal assignment counts (`$NAME = value`), and only for
-/// the segments after it. A value holding a `$`, a backtick or a `(` is not literal and is not
-/// recorded, so the reference keeps its old reading. Lexical, like the rest: an assignment inside a
-/// branch that did not run is spelled out anyway, and what is spelled out is still checked like any
-/// other path.
+/// Only a segment that is nothing but one literal assignment (`$NAME = value`) counts, and only for
+/// later segments. A value holding `$`, a backtick or `(` is not literal and is not recorded.
+/// Lexical: an assignment in a branch that did not run is spelled out anyway, and the result is
+/// still checked like any other path.
 pub(super) fn spelled_out_powershell(command: &str) -> Option<String> {
     use crate::command_reader::Shell;
     if !active() || !command.contains('$') {
@@ -283,8 +270,7 @@ fn substitute(segment: &str, assigned: &[(String, String)]) -> String {
     text
 }
 
-/// How long a conversation's area is reused before the disk is read again. A worktree made a
-/// minute ago is in the next one.
+/// How long a conversation's area is reused before the disk is read again.
 const AREA_TTL: Duration = Duration::from_secs(30);
 
 static AREAS: LazyLock<Mutex<std::collections::HashMap<String, (Instant, Area)>>> =
@@ -307,8 +293,7 @@ pub fn conversation_area(root: &Path) -> Area {
             .map(Path::new),
     );
     if let Ok(mut areas) = AREAS.lock() {
-        // Expired entries go on every insert, so the map holds at most the roots asked for within
-        // one TTL instead of every root the daemon has ever seen.
+        // Expired entries go on every insert, bounding the map to one TTL's roots.
         areas.retain(|_, (at, _)| at.elapsed() < AREA_TTL);
         areas.insert(key, (Instant::now(), area.clone()));
     }
@@ -321,9 +306,8 @@ fn checkouts_of(root: &Path) -> Vec<PathBuf> {
     let Some(main) = main_checkout_of(root) else {
         return Vec::new();
     };
-    // `normalize_path` drops a POSIX path's leading `/`, which is harmless to the lexical
-    // comparison but turns this into a path relative to the cwd: put the root back before
-    // reading the disk with it.
+    // `normalize_path` drops a POSIX path's leading `/`, which would make this cwd-relative: put
+    // it back before reading the disk.
     let main = PathBuf::from(main);
     let main = if root.has_root() && !main.has_root() {
         Path::new("/").join(main)
@@ -350,12 +334,10 @@ fn checkouts_of(root: &Path) -> Vec<PathBuf> {
     checkouts
 }
 
-/// The daemon's own worktrees stay out of every conversation's area: a run's branch
-/// (`nucleos/run-<id>`, and the rest under `nucleos/`) and the queue's merge workspaces
-/// (`integration-*`), which an autonomous run or `compute_merge` is using at that moment, and the
-/// post-merge gate's tree (`postgate-<project>`). That last one is checked out DETACHED, so no
-/// branch names it: only its directory does, and without the prefix here it counted as one of every
-/// conversation's checkouts, writable by any chat while the gate was measuring it.
+/// The daemon's own worktrees stay out of every conversation's area: a run's branch (under
+/// `nucleos/`), the queue's merge workspaces (`integration-*`) and the post-merge gate's tree
+/// (`postgate-<project>`). The gate's tree is checked out DETACHED, so only its directory prefix
+/// identifies it; without that it would be writable by any chat while the gate measures it.
 fn daemon_worktree(worktree: &Path, head: &str) -> bool {
     let name = worktree
         .file_name()
@@ -392,8 +374,7 @@ mod tests {
         assert!(!within(&area, || inside(&lookalike, &workspace)));
     }
 
-    /// The daemon's trees default to `<project>/.nucleos/worktrees/`, inside the main checkout, so
-    /// the main checkout being in the area must not carry them in with it.
+    /// The main checkout being in the area must not carry in the daemon's trees inside it.
     #[test]
     fn a_chat_rooted_at_the_main_checkout_does_not_reach_the_daemons_trees() {
         let main = PathBuf::from("C:/Projects/repo");
@@ -409,7 +390,6 @@ mod tests {
             r"C:\Projects\repo\.nucleos\worktrees\run-5\src\a.rs",
         ];
         if cfg!(windows) {
-            // Case folds the same way the rest of the classifier folds it.
             daemon.push("c:/projects/REPO/.Nucleos/Worktrees/run-5/x");
         }
         for path in daemon {
@@ -431,7 +411,7 @@ mod tests {
                 "a chat lost {path}"
             );
         }
-        // Even when the area does not list the main checkout, the workspace's own trees are out.
+        // The workspace's own trees are out even when the area omits the main checkout.
         let bare = Area::new(&[], None);
         let run = at("C:/Projects/repo/.nucleos/worktrees/run-5/src/a.rs");
         assert!(!within(&bare, || inside(&run, &workspace)));
@@ -528,10 +508,8 @@ mod tests {
         ));
     }
 
-    /// The post-merge gate's tree is detached at the tip it measures, so only its directory says
-    /// whose it is: it is the daemon's, and it is not in any conversation's area. Laid out as under
-    /// `NUCLEOS_WORKTREE_ROOT` (a worktree root outside the project), where the checkout list is
-    /// the only thing that would put the tree in the area.
+    /// The detached post-merge gate tree is the daemon's by directory alone, and is in no area,
+    /// even with a worktree root outside the project.
     #[test]
     fn the_post_merge_gate_tree_is_left_out_of_the_area() {
         let project = Path::new("C:/Projects/repo");
@@ -612,7 +590,7 @@ mod tests {
                 "{command}"
             );
         }
-        // G1 and G3 do not move with the area.
+        // The sensitive-source guard does not move with the area.
         assert_eq!(
             within(&area, || guard("cat /c/Projects/repo-wt/.env")),
             Some(JudgeGuard::SensitiveSource)
@@ -643,9 +621,7 @@ mod tests {
 
     #[test]
     fn a_line_reads_the_variables_it_assigned_itself_inside_an_area() {
-        // POSIX lines are spelled by `command_reader::parse`, so this goes through the two
-        // public doors a line can enter by, `judge_guard` and `classify`, and never calls the
-        // lexical spelling directly.
+        // POSIX lines are spelled by `command_reader::parse`: go through `judge_guard` and `classify`.
         let area = Area::new(&[], Some(Path::new("C:/Temp")));
         let guard_of = |command: &str| {
             judge_guard(
@@ -676,8 +652,7 @@ mod tests {
             assert_eq!(guard_of(assigned), None);
             assert_eq!(guard_of(braced), None);
             assert_eq!(guard_of(unassigned), Some(JudgeGuard::OutsideTheRun));
-            // Spelled out by the parser, the classifier sees what it would see for the
-            // literal path.
+            // The classifier sees what it would see for the literal path.
             assert_eq!(verdict_of(assigned), verdict_of(spelled));
             assert_ne!(verdict_of(assigned).0, "deny");
             // Not literal, so not recorded: the variable stays unknown.
@@ -690,14 +665,14 @@ mod tests {
                 guard_of(r#"cat "$S/x"; S=C:/Temp"#),
                 Some(JudgeGuard::OutsideTheRun)
             );
-            // PowerShell keeps its lexical spelling, under its new one-argument name.
+            // PowerShell keeps its lexical spelling.
             let ps = spelled_out_powershell(r#"$L = "C:/Temp/a"; Get-Content $l"#).unwrap();
             assert!(ps.contains(r"C:/Temp/a"), "{ps}");
         });
     }
 
-    /// A literal assignment is known only to the commands in its own scope, the way the shell
-    /// has it: a subshell's or a branch's assignment is gone when the construct ends.
+    /// A literal assignment is known only within its own scope: a subshell's or branch's is gone
+    /// when the construct ends.
     #[test]
     fn an_assignment_does_not_leave_its_subshell_or_branch() {
         let area = Area::new(&[], Some(Path::new("C:/Temp")));
@@ -722,8 +697,7 @@ mod tests {
         });
     }
 
-    /// The area is what turns an assigned literal into the path it names; without one the
-    /// variable stays unknown, exactly as before.
+    /// Without an area an assigned variable stays unknown.
     #[test]
     fn outside_an_area_an_assigned_variable_stays_unknown() {
         assert_eq!(

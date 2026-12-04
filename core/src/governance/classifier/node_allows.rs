@@ -1,16 +1,17 @@
-//! What a tree node does all day in its own worktree and the classifier used to park, so that the
-//! node closed `blocked` and raised an owner decision for an ordinary workspace command. Every
-//! function here answers for `Unrecognized::TreeNode` only: none of it widens an interactive
-//! session, a conversation or a job that was not asked for.
+//! Ordinary workspace commands a tree node runs in its own worktree. Every function here answers
+//! for `Unrecognized::TreeNode` only: none of it widens an interactive session, a conversation or
+//! a job that was not asked for.
 //!
 //! Everything is PURE but for the reads `leaf_self_check_scripts_intact` and `main_checkout_of` do.
-//! The shapes are small and each one names what it admits; a form not recognised here falls
-//! through to the rest of the classifier, which parks it as it always did.
+//! A form not recognised here falls through to the rest of the classifier.
 //!
-//! - the broker and the invariant checker run from the worktree's OWN `scripts/` (the form the
-//!   main-checkout unwrap in `write_guards::heavy_wrapper_inner` refuses, because the run could
-//!   have rewritten the script). The intent of that refusal is kept by comparing the copy with the
-//!   main checkout's, byte for byte, exactly as the leaf self-check does;
+//! - the broker and the invariant checker run from the worktree's OWN `scripts/` (the form
+//!   `write_guards::heavy_wrapper_inner` refuses, because the run could have rewritten the
+//!   script), admitted only when the copy is byte-identical to the main checkout's;
+//! - the route index gate, checking or with `--write`, bare or broker-wrapped, under the same
+//!   comparison;
+//! - the module map fixer, with no arguments, bare or broker-wrapped, while it and the checker it
+//!   loads match; it writes `core/MODULE_MAP.md` in the worktree;
 //! - a redirect whose target is a file the Write chain would accept;
 //! - `sed -i` with several plain scripts, and a `python` body that stays in the workspace;
 //! - `git fetch` of a named remote, which updates remote-tracking refs and nothing else;
@@ -76,8 +77,8 @@ fn only_simple_variables(text: &str) -> bool {
 }
 
 /// PURE but for reading the scripts: the command a `python scripts/heavy.py [options] [--] <argv>`
-/// line runs, when the script is the worktree's own copy AND that copy (with its `heavy_*.py`
-/// siblings) is byte-identical to the main checkout's. Only the known options are unwrapped, and
+/// line runs, when the script is the worktree's own copy AND that copy (with the `heavy_*`
+/// modules it imports) is byte-identical to the main checkout's. Only the known options are unwrapped, and
 /// their values may be plain words or plain variables (`--agent leaf-$N`).
 pub(super) fn own_heavy_inner(segment: &str, cwd: Option<&Path>) -> Option<String> {
     let cwd = cwd?;
@@ -97,23 +98,24 @@ pub(super) fn own_heavy_inner(segment: &str, cwd: Option<&Path>) -> Option<Strin
     if !plain || !only_simple_variables(options) {
         return None;
     }
-    // The broker is trusted to run commands, not another script of the workspace: the only python
-    // script it wraps is the invariant checker, judged on its own.
+    // The broker may not wrap another workspace script: only the invariant checker, the route
+    // index gate and the module map fixer, each judged itself.
     let wrapped = shell_words(inner);
     if let [program, script, ..] = wrapped.as_slice()
         && is_python(program)
         && script.ends_with(".py")
         && !is_own_invariants_run(inner, Some(cwd))
+        && !is_own_route_index_run(inner, Some(cwd))
+        && !is_own_module_map_fix(inner, Some(cwd))
     {
         return None;
     }
     leaf_self_check_scripts_intact(cwd, segment).then(|| inner.to_owned())
 }
 
-/// Whether `segment` is a python run of the worktree's own broker or invariant checker. A line that
-/// is one of those and was not admitted above (the copy differs from the main checkout's, or the
-/// options are not plain) must not fall back to the confinement rule, which sees a script inside
-/// the workspace.
+/// Whether `segment` is a python run of one of the worktree's own scripts judged here. One not
+/// admitted above (copy differs from the main checkout's, or options not plain) must not fall back
+/// to the confinement rule, which sees a script inside the workspace.
 pub(super) fn runs_own_script(segment: &str, cwd: Option<&Path>) -> bool {
     let Some(cwd) = cwd else {
         return false;
@@ -126,7 +128,88 @@ pub(super) fn runs_own_script(segment: &str, cwd: Option<&Path>) -> bool {
     };
     is_python(&program)
         && (is_own_script(&script, cwd, "heavy.py")
-            || is_own_script(&script, cwd, "check_invariants.py"))
+            || is_own_script(&script, cwd, "check_invariants.py")
+            || is_tree_script_absent_from_main_checkout(&script, cwd)
+            || runs_a_rewritten_route_index_gate(segment, cwd)
+            // The plain trusted form was admitted before this is asked, so any line left naming
+            // the fixer is refused.
+            || names_own_script(segment, cwd, "fix_module_map.py"))
+}
+
+/// Whether any word of the line is the worktree's `scripts/<name>`, wherever it stands.
+fn names_own_script(segment: &str, cwd: &Path, name: &str) -> bool {
+    shell_words(segment)
+        .iter()
+        .any(|word| is_own_script(word, cwd, name))
+}
+
+/// Whether a python line names the worktree's route index gate while that copy cannot be trusted,
+/// wherever on the line it stands (`python -u scripts/route_index_gate.py`).
+fn runs_a_rewritten_route_index_gate(segment: &str, cwd: &Path) -> bool {
+    names_own_script(segment, cwd, "route_index_gate.py") && !route_index_gate_intact(segment, cwd)
+}
+
+/// The comparison picks the scripts by the names the line spells, so a spelling that hides the name
+/// (quotes inside it, other case) is not trusted.
+fn route_index_gate_intact(segment: &str, cwd: &Path) -> bool {
+    segment.contains("route_index_gate.py") && leaf_self_check_scripts_intact(cwd, segment)
+}
+
+/// `python scripts/route_index_gate.py`, alone or with `--write`, the script being the worktree's
+/// own copy and unmodified. It writes only `core/src/route_index/generated*`.
+pub(super) fn is_own_route_index_run(segment: &str, cwd: Option<&Path>) -> bool {
+    let Some(cwd) = cwd else {
+        return false;
+    };
+    let words = shell_words(segment);
+    let (py, script) = match words.as_slice() {
+        [py, script] => (py, script),
+        [py, script, flag] if flag == "--write" => (py, script),
+        _ => return false,
+    };
+    is_python(py)
+        && is_own_script(script, cwd, "route_index_gate.py")
+        && route_index_gate_intact(segment, cwd)
+}
+
+/// `python scripts/fix_module_map.py` and nothing else on the line (it takes no arguments), while
+/// it, the checker it loads at run time and the broker match the main checkout's. It rewrites only
+/// `core/MODULE_MAP.md`. The comparison picks the scripts by the names the line spells, so a
+/// spelling that hides the name is not trusted.
+pub(super) fn is_own_module_map_fix(segment: &str, cwd: Option<&Path>) -> bool {
+    let Some(cwd) = cwd else {
+        return false;
+    };
+    let words = shell_words(segment);
+    matches!(words.as_slice(), [py, script] if is_python(py) && is_own_script(script, cwd, "fix_module_map.py"))
+        && segment.contains("fix_module_map.py")
+        && leaf_self_check_scripts_intact(cwd, segment)
+}
+
+/// Whether `script` lies under the worktree's `scripts/` but the same relative path does not exist
+/// under the main checkout's `scripts/`: a script the leaf could have written itself, which
+/// confinement must not wave through for pointing inside the workspace. A leaf cannot write to the
+/// main checkout, so a script present there is the project's own. An unresolved main checkout
+/// fails safe (the script counts as absent).
+fn is_tree_script_absent_from_main_checkout(script: &str, cwd: &Path) -> bool {
+    let Some(tree) = cwd.ancestors().find(|a| a.join(".git").exists()) else {
+        return false;
+    };
+    let dir = fold_for_containment(&normalize_path(
+        &format!("{}/scripts/", tree.to_string_lossy()),
+        None,
+    ));
+    let resolved = normalize_path(script, Some(cwd));
+    if !fold_for_containment(&resolved).starts_with(&dir) {
+        return false;
+    }
+    let Some(relative) = resolved.get(dir.len()..).filter(|r| !r.is_empty()) else {
+        return true;
+    };
+    match main_checkout_of(cwd) {
+        Some(main) => !Path::new(&main).join("scripts").join(relative).is_file(),
+        None => true,
+    }
 }
 
 /// Whether `segment` is a `git fetch` (after an optional `-C <dir>`), whatever its arguments.
@@ -322,8 +405,8 @@ pub(super) fn edit_verdict(
                 Some(files) if files.iter().all(|path| write_target_ok(path, cwd, rules)) => {
                     Some(Segment::ReadLocal)
                 }
-                // An in-place edit that is not the plain shape must not fall back to the
-                // confinement rule, which reads `s/a/b/e` or `-f script` as a path inside.
+                // A non-plain in-place edit must not fall back to confinement, which reads
+                // `s/a/b/e` or `-f script` as a path inside.
                 _ if in_place => Some(refused()),
                 _ => None,
             }
@@ -500,7 +583,7 @@ const PYTHON_NODE_FORBIDDEN: &[&str] = &[
 
 /// Whether a python program's text keeps to the workspace: none of `PYTHON_NODE_FORBIDDEN`, and no
 /// quoted literal that is an absolute path, a home path or a drive path. What it opens relative to
-/// its working directory is the file-system fence's business, which is the point of admitting it.
+/// its working directory is left to the file-system fence.
 fn python_body_stays_inside(code: &str) -> bool {
     if code.trim().is_empty() || PYTHON_NODE_FORBIDDEN.iter().any(|word| code.contains(word)) {
         return false;
@@ -699,9 +782,8 @@ mod tests {
         ] {
             allowed(&tree, command);
         }
-        // `MayBeConfined` already allows any script that lies in the workspace (the confinement
-        // rule, unchanged), so only an interactive session is asked, and the helper's second
-        // verdict is not a fit here.
+        // `MayBeConfined` already allows any script in the workspace, so only an interactive
+        // session is asked.
         let (decision, class) = judge(
             &tree,
             "python scripts/heavy.py -- cargo fmt -p core",
@@ -727,6 +809,176 @@ mod tests {
             &tree,
             "python scripts/heavy.py -- python scripts/check_invariants.py",
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Ticket #569: the only fix for a drifted route index is the gate's own `--write`.
+    #[test]
+    fn the_route_index_gate_runs_while_it_matches_the_main_checkouts() {
+        let (dir, tree) = fixture("route-index");
+        for root in [&dir.join("main"), &tree] {
+            std::fs::write(root.join("scripts/route_index_gate.py"), "gate").unwrap();
+        }
+        let bare = [
+            "python scripts/route_index_gate.py",
+            "python scripts/route_index_gate.py --write",
+        ];
+        let wrapped = [
+            "python scripts/heavy.py python scripts/route_index_gate.py",
+            "python scripts/heavy.py -- python scripts/route_index_gate.py --write",
+            "python scripts/heavy.py --agent leaf-x -- python scripts/route_index_gate.py --write 2>&1",
+            "python scripts/heavy.py --agent leaf-x python scripts/route_index_gate.py --write",
+        ];
+        for command in bare.iter().chain(&wrapped) {
+            allowed(&tree, command);
+        }
+        for command in bare.iter().chain(&wrapped) {
+            let (decision, class) = judge(&tree, command, Unrecognized::AsksAPerson);
+            assert_ne!(decision, "allow", "{command} -> {class}");
+        }
+        for command in [
+            "python scripts/heavy.py -- python scripts/route_index_gate.py --self-test",
+            "python scripts/heavy.py -- python scripts/route_index_gate.py --write extra",
+            "python scripts/heavy.py -- python scripts/other.py --write",
+        ] {
+            refused(&tree, command);
+        }
+        let rewritten = [
+            "python scripts/route_index_gate.py --self-test",
+            "python -u scripts/route_index_gate.py --write",
+        ];
+        std::fs::write(tree.join("scripts/route_index_gate.py"), "rewritten").unwrap();
+        for command in bare.iter().chain(&wrapped).chain(&rewritten) {
+            refused(&tree, command);
+        }
+        std::fs::write(tree.join("scripts/route_index_gate.py"), "gate").unwrap();
+        std::fs::write(tree.join("scripts/heavy.py"), "rewritten").unwrap();
+        for command in wrapped {
+            refused(&tree, command);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `fix_module_map.py` loads `check_invariants.py`, so both are compared.
+    #[test]
+    fn the_module_map_fixer_runs_while_it_and_the_checker_match_the_main_checkouts() {
+        let (dir, tree) = fixture("module-map");
+        for root in [&dir.join("main"), &tree] {
+            std::fs::write(root.join("scripts/fix_module_map.py"), "fixer").unwrap();
+        }
+        let bare = [
+            "python scripts/fix_module_map.py",
+            "python scripts/fix_module_map.py 2>&1",
+        ];
+        let wrapped = [
+            "python scripts/heavy.py -- python scripts/fix_module_map.py",
+            "python scripts/heavy.py --agent leaf-x -- python scripts/fix_module_map.py 2>&1",
+            "python scripts/heavy.py --agent leaf-x python scripts/fix_module_map.py",
+        ];
+        for command in bare.iter().chain(&wrapped) {
+            allowed(&tree, command);
+            let (decision, class) = judge(&tree, command, Unrecognized::AsksAPerson);
+            assert_ne!(decision, "allow", "{command} -> {class}");
+        }
+        let odd = [
+            "python -u scripts/fix_module_map.py",
+            "python scripts/fix_module_map.py --fix",
+            "python scripts/fix_module_map.py extra",
+            "python scripts/heavy.py -- python -u scripts/fix_module_map.py",
+            "python scripts/heavy.py -- python scripts/fix_module_map.py --write",
+        ];
+        for command in odd {
+            refused(&tree, command);
+        }
+        for (script, original) in [
+            ("scripts/fix_module_map.py", "fixer"),
+            ("scripts/check_invariants.py", "check"),
+        ] {
+            std::fs::write(tree.join(script), "rewritten").unwrap();
+            for command in bare.iter().chain(&wrapped).chain(&odd) {
+                refused(&tree, command);
+            }
+            std::fs::write(tree.join(script), original).unwrap();
+        }
+        std::fs::write(tree.join("scripts/heavy.py"), "rewritten").unwrap();
+        for command in wrapped {
+            refused(&tree, command);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A prompt that orders a node to run a script the gate refuses leaves the node stuck. The
+    /// names are read from the prompt texts themselves.
+    #[test]
+    fn every_script_the_node_prompts_name_is_admitted() {
+        let prompts = [
+            crate::tree_job::autonomy_rules::AUTONOMY_RULES,
+            crate::tree_job::node_run::FORMAT_RULES,
+        ];
+        let mut names = std::collections::BTreeSet::new();
+        for prompt in prompts {
+            for tail in prompt.split("scripts/").skip(1) {
+                let stem: String = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
+                if tail[stem.len()..].starts_with(".py") {
+                    names.insert(format!("{stem}.py"));
+                }
+            }
+        }
+        assert!(names.contains("fix_module_map.py"), "{names:?}");
+        let (dir, tree) = fixture("prompt-scripts");
+        for root in [&dir.join("main"), &tree] {
+            for name in &names {
+                std::fs::write(root.join("scripts").join(name), "same").unwrap();
+            }
+        }
+        for name in &names {
+            // The broker only runs something wrapped; the route index gate is told with `--write`.
+            if name == "heavy.py" {
+                allowed(&tree, "python scripts/heavy.py -- cargo fmt -p core");
+                continue;
+            }
+            let mut command = format!("python scripts/{name}");
+            if name == "route_index_gate.py" {
+                command.push_str(" --write");
+            }
+            allowed(&tree, &command);
+            allowed(&tree, &format!("python scripts/heavy.py -- {command}"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Ticket #566: the main checkout sat on a branch that changed `heavy_watch.py`, a script the
+    /// broker never imports, and every node's self-check was refused as unrecognized.
+    #[test]
+    fn a_script_the_broker_never_imports_may_differ_from_the_main_checkouts() {
+        let (dir, tree) = fixture("unimported");
+        let command = "python scripts/heavy.py --agent leaf-x -- cargo fmt -p nucleos-core";
+        let broker = "def main():\n    if True: import heavy_cache  # type: ignore\n";
+        let cache = "def f():\n    from heavy_failfirst import g\n";
+        let failfirst = "import os\n";
+        for root in [&dir.join("main"), &tree] {
+            std::fs::write(root.join("scripts/heavy.py"), broker).unwrap();
+            std::fs::write(root.join("scripts/heavy_cache.py"), cache).unwrap();
+            std::fs::write(root.join("scripts/heavy_failfirst.py"), failfirst).unwrap();
+            std::fs::write(root.join("scripts/heavy_watch.py"), "import heavy\n").unwrap();
+        }
+        std::fs::write(dir.join("main/scripts/heavy_watch.py"), "moved on\n").unwrap();
+        std::fs::write(dir.join("main/scripts/heavy_new.py"), "only in main\n").unwrap();
+        allowed(&tree, command);
+        for (imported, original) in [
+            ("scripts/heavy_cache.py", cache),
+            ("scripts/heavy_failfirst.py", failfirst),
+        ] {
+            std::fs::write(tree.join(imported), "rewritten").unwrap();
+            refused(&tree, command);
+            std::fs::remove_file(tree.join(imported)).unwrap();
+            refused(&tree, command);
+            std::fs::write(tree.join(imported), original).unwrap();
+        }
+        allowed(&tree, command);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -918,5 +1170,45 @@ mod tests {
         assert!(!python_body_stays_inside("open(\"C:/x\")"));
         assert!(!python_body_stays_inside("open('~/x')"));
         assert!(!python_body_stays_inside(""));
+    }
+
+    /// The Windows spelling of a leaf's self-check, behind the run wrapper Codex is told to type:
+    /// the gate unwraps the wrapper, then the inner line is judged as the whole line.
+    #[test]
+    fn a_leaf_runs_fmt_and_the_invariant_checker_through_the_filter_wrapper() {
+        use crate::engines::adapters::engine_facts::unwrapped_filter_run;
+        let (dir, tree) = fixture("filter-wrapper");
+        let exe = Path::new(r"C:\nucleos-dev\run\nucleos-core.exe");
+        let root = Path::new(r"C:\Users\x\AppData\Local\nucleos\run-output");
+        let log = r"C:\Users\x\AppData\Local\nucleos\run-output\7";
+        let judged = |inner: &str| {
+            let verdict = super::super::classify(
+                "PowerShell",
+                &json!({ "command": inner }),
+                Some(&tree),
+                &crate::integrations::github::Policy::empty(),
+                &crate::project::policy::ShellRules::default(),
+                Unrecognized::TreeNode,
+            );
+            (verdict.decision.decision, verdict.action_class)
+        };
+        for inner in [
+            r"python scripts\heavy.py --agent leaf-x cargo fmt -p nucleos-core",
+            r"python scripts\check_invariants.py",
+        ] {
+            let line = format!(
+                r#"& 'C:\nucleos-dev\run\nucleos-core.exe' --filter-run --log '{log}' -- {inner}"#
+            );
+            let unwrapped = unwrapped_filter_run(&line, exe, root);
+            assert_eq!(unwrapped.as_deref(), Some(inner), "{line}");
+            let (decision, class) = judged(inner);
+            assert_eq!(decision, "allow", "{inner} -> {class}");
+        }
+        // Control: the unwrap hands the inner line back, it does not vouch for it.
+        let (decision, class) = judged(r"python scripts\heavy.py cargo publish");
+        assert_ne!(decision, "allow", "{class}");
+        let (decision, class) = judged(r"python scripts\evil.py");
+        assert_ne!(decision, "allow", "{class}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
