@@ -4112,6 +4112,111 @@ pub mod tests {
         ));
     }
 
+    /// What `limit_brake::admit` answered, once the runner has asked it.
+    type SeenVerdict = Arc<std::sync::Mutex<Option<Result<Option<i64>, String>>>>;
+
+    /// Stands at the exec gate as the CLI runner does, with ledger caps of one, and keeps the
+    /// verdict.
+    struct GatedRunner {
+        pool: sqlx::SqlitePool,
+        verdict: SeenVerdict,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::execution::runner::CommandRunner for GatedRunner {
+        async fn run_prompt(
+            &self,
+            _request: crate::execution::runner::RunRequest,
+            _session_tx: tokio::sync::mpsc::UnboundedSender<String>,
+            _transcript: Arc<std::sync::Mutex<String>>,
+        ) -> std::io::Result<RunOutcome> {
+            let limits = limit_brake::Limits {
+                max_per_hour: 1,
+                max_per_day: 1,
+            };
+            let verdict =
+                limit_brake::admit(&self.pool, chrono::Utc::now(), "claude", limits).await;
+            *self.verdict.lock().unwrap() = Some(verdict);
+            Err(std::io::Error::other("the test launches nothing"))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_owner_approval_resumes_and_launches_while_the_caps_are_full() {
+        let (mut state, _runner) =
+            test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600)).await;
+        let (proposal_id, _branch, _container) =
+            seed_real_worktree_approval(&state, "cargo build").await;
+        let verdict = Arc::new(std::sync::Mutex::new(None));
+        state.runner = Arc::new(GatedRunner {
+            pool: state.pool.clone(),
+            verdict: Arc::clone(&verdict),
+        });
+        let now = chrono::Utc::now();
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+             INSERT INTO runs (prompt, status, mode, created_at)
+             SELECT 'x', 'completed', 'real', ? FROM n",
+        )
+        .bind(i64::from(
+            crate::accounts::settings::current().max_claude_runs_per_hour,
+        ))
+        .bind(now.to_rfc3339())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO claude_launches (at, engine, user_turn) VALUES (?, 'claude', 0)")
+            .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        resume_approved_run(&state, proposal_id).await.unwrap();
+
+        let admitted = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(seen) = verdict.lock().unwrap().clone() {
+                    break seen;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the resumed run reaches the exec gate");
+        assert!(matches!(admitted, Ok(Some(_))), "got {admitted:?}");
+    }
+
+    #[tokio::test]
+    async fn an_owner_approval_during_a_pause_is_refused_with_the_real_reason() {
+        let (state, _runner) =
+            test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600)).await;
+        let (proposal_id, _branch, _container) =
+            seed_real_worktree_approval(&state, "cargo build").await;
+        let until = chrono::Utc::now() + chrono::Duration::hours(1);
+        limit_brake::record_pause(&state.pool, until).await.unwrap();
+        let before = count(&state.pool, "SELECT COUNT(*) FROM runs").await;
+
+        let result = resume_approved_run(&state, proposal_id).await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(ResumeError::Braked(reason))
+                    if reason.starts_with("try later: claude runs are paused until ")
+                        && reason.ends_with("(plan limit)")
+            ),
+            "got {result:?}"
+        );
+        assert_eq!(
+            count(&state.pool, "SELECT COUNT(*) FROM runs").await,
+            before
+        );
+        assert_eq!(
+            text_of(&state.pool, PROPOSAL_STATUS, proposal_id).await,
+            "pending"
+        );
+    }
+
     #[tokio::test]
     async fn approve_unknown_proposal_is_not_found() {
         let state = test_state().await;
