@@ -443,7 +443,7 @@ async fn opened_within(pool: &SqlitePool, node_id: &str, secs: i64) -> bool {
 /// the reason, and the sweep's feed announces it.
 async fn fail_leaf(pool: &SqlitePool, node_id: &str, reason: &str) -> Result<(), String> {
     let now = Utc::now().to_rfc3339();
-    sqlx::query(
+    let changed = sqlx::query(
         "UPDATE work_nodes SET status = 'failed', summary = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status = 'running'",
     )
     .bind(format!("Watchdog: the leaf has no run and could not be started: {reason}"))
@@ -452,8 +452,12 @@ async fn fail_leaf(pool: &SqlitePool, node_id: &str, reason: &str) -> Result<(),
     .bind(node_id)
     .execute(pool)
     .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+    if changed == 1 {
+        crate::work_nodes::journal_daemon_close(pool, node_id).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
