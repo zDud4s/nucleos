@@ -278,6 +278,8 @@ pub(super) fn spawn_run(
         .as_ref()
         .is_some_and(crate::models::route_advice::judged_by_a_job_gate);
     let judged_by_a_gate = !matches!(gate_config, GateConfig::NotConfigured) || job_gate_will_judge;
+    // Read before the spawn: a task-local does not cross it.
+    let mut owner_approved = super::limit_brake::is_owner_approval();
 
     spawn_registered(state, id, async move {
         // The router is asked HERE, inside the run's own task and before its first attempt, so
@@ -499,11 +501,15 @@ pub(super) fn spawn_run(
                 admission.as_deref(),
                 id,
                 run_timeout,
-                runner.run_prompt_with_context_fill(
-                    request,
-                    session_tx,
-                    std::sync::Arc::clone(&transcript),
-                    std::sync::Arc::clone(&context_fill),
+                // Taken: the owner approved one launch, so every relaunch keeps the caps.
+                super::limit_brake::as_owner_approval(
+                    std::mem::take(&mut owner_approved),
+                    runner.run_prompt_with_context_fill(
+                        request,
+                        session_tx,
+                        std::sync::Arc::clone(&transcript),
+                        std::sync::Arc::clone(&context_fill),
+                    ),
                 ),
             )
             .await;
