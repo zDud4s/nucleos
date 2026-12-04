@@ -119,6 +119,28 @@ mod tests {
                 .unwrap();
         assert_eq!(row, ("spec_question".into(), "q1".into(), "open".into()));
 
+        // The same view lists a tree decision (0263), so the owner has one list.
+        sqlx::query(
+            "INSERT INTO decisions (id, tree_id, node_id, question, at, status) \
+             VALUES ('d1', 't1', 'n1', 'Park?', '2026-10-30T11:00:00+00:00', 'open')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut origins: Vec<(String, String)> =
+            sqlx::query_as("SELECT origin, id FROM owner_decisions")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        origins.sort();
+        assert_eq!(
+            origins,
+            vec![
+                ("spec_question".to_owned(), "q1".to_owned()),
+                ("tree_decision".to_owned(), "d1".to_owned()),
+            ]
+        );
+
         // A dependency source outside the closed vocabulary is refused.
         let bad = sqlx::query(
             "INSERT INTO spec_deps (spec_id, depends_on, source) VALUES ('a', 'b', 'guess')",
