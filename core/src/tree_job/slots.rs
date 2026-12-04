@@ -26,6 +26,9 @@ pub(super) const LIVE_STATES: [&str; 7] = [
     "reviewing",
     "fixing",
 ];
+/// The live states whose build output can still grow. `green` and `reviewing` have already built and
+/// only wait on a reviewer, so they reserve no disk for growth.
+const GROWING_STATES: [&str; 5] = ["open", "building", "gating", "red", "fixing"];
 /// The states in which a leaf really consumes build/test capacity. `green`, `red`, `reviewing` and
 /// `open` wait on a reviewer or an owner and hold no CPU, so they take no global slot.
 const ACTIVE_STATES: [&str; 3] = ["building", "gating", "fixing"];
@@ -42,8 +45,8 @@ pub(super) fn live_code_branches(manifest: &Manifest) -> impl Iterator<Item = &B
         .filter(|branch| branch.layer != DOCS_LAYER && LIVE_STATES.contains(&branch.state.as_str()))
 }
 
-/// Decides whether a new branch of `layer` may start. Growth first: every live code branch will
-/// still grow to its layer's cost, so what it has yet to take is subtracted from the free disk
+/// Decides whether a new branch of `layer` may start. Growth first: every live code branch that can
+/// still grow (`GROWING_STATES`) will grow to its layer's cost, so what it has yet to take is subtracted from the free disk
 /// (an absent size counts as 0). Then the cap on live branches, then [`check_admission`]. The root
 /// branch only plans and delegates, so it is charged no growth, though it still takes a slot.
 pub fn branch_admission(
@@ -60,6 +63,7 @@ pub fn branch_admission(
     }
     let growth_gb: f64 = live_code_branches(manifest)
         .filter(|branch| branch.name != ROOT_BRANCH)
+        .filter(|branch| GROWING_STATES.contains(&branch.state.as_str()))
         .map(|branch| {
             let size = live_sizes_gb.get(&branch.name).copied().unwrap_or(0.0);
             (layer_cost_gb(manifest, &branch.layer) - size).max(0.0)
