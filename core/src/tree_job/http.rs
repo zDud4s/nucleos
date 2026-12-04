@@ -1803,9 +1803,10 @@ mod tests {
         let state = test_state().await;
         let ticket = in_flight_ticket(&state.pool).await;
         let mut gating = with_node(branch(BRANCH, "gating", CORE, &[CODE_PATH], None), NODE);
-        gating
-            .extra
-            .insert("gate_ticket".to_owned(), json!({ "ticket": ticket, "head": "h" }));
+        gating.extra.insert(
+            "gate_ticket".to_owned(),
+            json!({ "ticket": ticket, "head": "h" }),
+        );
         seed_job(&state.pool, JOB, "open", vec![gating], &[]).await;
         // Its run ended, the gate is what still consumes capacity.
         give_node_a_run(&state.pool, NODE, "completed").await;

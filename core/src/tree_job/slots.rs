@@ -241,9 +241,7 @@ async fn node_has_live_run(pool: &sqlx::SqlitePool, node_id: &str) -> bool {
         .await
         .ok()
         .flatten();
-    status.is_some_and(|status| {
-        status == "queued" || LIVE_RUN_STATUSES.contains(&status.as_str())
-    })
+    status.is_some_and(|status| status == "queued" || LIVE_RUN_STATUSES.contains(&status.as_str()))
 }
 
 /// Whether any verify ticket the branch's gate holds exists and is not done yet.
