@@ -612,11 +612,15 @@ pub(super) async fn count_land_attempt(
             return persist(pool, job).await;
         }
     }
-    let count = land_record(job)
+    let mut count = land_record(job)
         .get("count")
         .and_then(Value::as_i64)
         .unwrap_or(0)
         + 1;
+    // The owner said no: submitting again would only ask the same thing, so the root asks now.
+    if reason.contains(crate::execution::vcs::OWNER_REFUSED_REASON) {
+        count = count.max(LAND_ATTEMPTS);
+    }
     set_land_record(job, count, reason);
     persist(pool, job).await?;
     if count >= LAND_ATTEMPTS {
