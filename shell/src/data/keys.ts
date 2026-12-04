@@ -742,6 +742,14 @@ export const keys = {
     all: ["owner-decisions"] as const,
   },
 
+  /** The trees screen and the briefing -- `GET /journal/trees`, `GET /journal/briefing`. */
+  trees: {
+    all: ["trees"] as const,
+    briefing: ["trees", "briefing"] as const,
+    snapshot: (id: number) => ["trees", "briefing", id] as const,
+    diff: (id: string, branch: string) => ["trees", "diff", id, branch] as const,
+  },
+
   /** Settings documents kept in the núcleo's database — `GET /settings…`. */
   settings: {
     all: ["settings"] as const,

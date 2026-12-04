@@ -70,6 +70,7 @@ pub(super) async fn record_done_from_file(
         &NodeLimits::default(),
         &text,
         None,
+        None,
     )
     .await
     {
