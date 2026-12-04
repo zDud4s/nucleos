@@ -20,7 +20,7 @@ use super::decisions;
 use super::http::job_lock;
 use super::ladder::{self, Kind, Spent, Step};
 use super::merge_recovery;
-use super::model::{JOB_TERMINAL_STATE, TERMINAL_STATES};
+use super::model::{JOB_TERMINAL_STATE, Manifest, TERMINAL_STATES};
 use super::relaunch::run_is_live;
 use super::rescue;
 use super::store::{self, TreeJob};
@@ -145,6 +145,37 @@ pub(super) async fn gate_progress(
         }
     }
     Ok(out)
+}
+
+/// Replaces every branch's stored gate view in `shown` (the serialized `manifest`) with its tickets
+/// as they are now: the stored view is only as fresh as the last [`check`], which does not run while
+/// the driver sits in a gate wait. A finished branch, or one holding no ticket, shows none. Writes
+/// nothing and takes no job lock.
+pub(super) async fn refresh_gate_views(
+    pool: &sqlx::SqlitePool,
+    manifest: &Manifest,
+    shown: &mut serde_json::Value,
+) -> Result<(), String> {
+    for (name, branch) in &manifest.branches {
+        let views = if TERMINAL_STATES.contains(&branch.state.as_str()) {
+            Vec::new()
+        } else {
+            super::gate::branch_progress(pool, branch).await?
+        };
+        let Some(entry) = shown
+            .get_mut("branches")
+            .and_then(|branches| branches.get_mut(name.as_str()))
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        if views.is_empty() {
+            entry.remove(GATE_VIEW_KEY);
+        } else {
+            entry.insert(GATE_VIEW_KEY.to_owned(), json!(views));
+        }
+    }
+    Ok(())
 }
 
 /// Drops the gate tickets of branches in play that the verify queue no longer knows, so the branch's
@@ -857,6 +888,54 @@ mod tests {
                 .timestamp(),
             later.timestamp()
         );
+    }
+
+    /// The stored view names only the finished check ticket while the branch waits on its gate
+    /// ticket: the read shows both as they are now, the live one first, and writes nothing.
+    #[tokio::test]
+    async fn the_read_view_shows_the_live_gate_ticket_a_stored_view_omits() {
+        let fx = Fixture::new().await;
+        fx.seed_job(
+            JOB,
+            vec![
+                code_branch("api", "green", None),
+                code_branch("web", "green", None),
+            ],
+            None,
+        )
+        .await;
+        let (check_ticket, check_run) = queued_ticket(&fx).await;
+        sqlx::query("UPDATE verify_runs SET status = 'passed' WHERE id = ?")
+            .bind(check_run)
+            .execute(&fx.state.pool)
+            .await
+            .unwrap();
+        let (gate_ticket, _) = queued_ticket(&fx).await;
+        wait_on(&fx, "gate_check_ticket", check_ticket).await;
+        wait_on(&fx, "gate_ticket", gate_ticket).await;
+        let mut job = fx.job(JOB).await;
+        let stale = json!([{ "ticket": check_ticket, "waiting_on_verify": true }]);
+        for branch in job.manifest.branches.values_mut() {
+            branch.extra.insert(GATE_VIEW_KEY.to_owned(), stale.clone());
+        }
+        store::update(&fx.state.pool, &job).await.unwrap();
+        let stored = serde_json::to_value(&job.manifest).unwrap();
+
+        let mut shown = stored.clone();
+        refresh_gate_views(&fx.state.pool, &job.manifest, &mut shown)
+            .await
+            .unwrap();
+
+        let views = &shown["branches"]["api"][GATE_VIEW_KEY];
+        assert_eq!(views[0]["key"], "gate_ticket");
+        assert_eq!(views[0]["ticket"], gate_ticket);
+        assert_eq!(views[0]["waiting_on_verify"], true);
+        assert!(views[0]["last_progress_at"].is_string());
+        assert_eq!(views[1]["ticket"], check_ticket);
+        assert_eq!(views[1]["done"], true);
+        assert!(shown["branches"]["web"].get(GATE_VIEW_KEY).is_none());
+        let after = serde_json::to_value(&fx.job(JOB).await.manifest).unwrap();
+        assert_eq!(after, stored);
     }
 
     #[tokio::test]
