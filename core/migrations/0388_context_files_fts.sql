@@ -22,8 +22,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS context_files_fts USING fts5(
 );
 
 -- Backfill every version written before this migration.
-INSERT INTO context_files_fts (rowid, rel_path, content)
-SELECT rowid, rel_path, content FROM context_files;
+-- (`rebuild` reads the content table: the same fill as an INSERT..SELECT, and DDL-only per G13.)
+INSERT INTO context_files_fts(context_files_fts) VALUES('rebuild');
 
 CREATE TRIGGER IF NOT EXISTS context_files_fts_insert AFTER INSERT ON context_files BEGIN
     INSERT INTO context_files_fts (rowid, rel_path, content)
