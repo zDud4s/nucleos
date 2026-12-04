@@ -313,9 +313,10 @@ export function Queue({
   const previous = useRef(count);
 
   function headings(): HTMLElement[] {
+    // A heading inside a closed group cannot take focus.
     return Array.from(
       root.current?.querySelectorAll<HTMLElement>("[data-waiting-heading]") ?? [],
-    );
+    ).filter((heading) => heading.closest("[hidden]") === null);
   }
 
   function noteFocus(event: FocusEvent<HTMLDivElement>) {
