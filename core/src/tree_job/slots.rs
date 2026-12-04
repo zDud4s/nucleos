@@ -8,6 +8,7 @@ use std::path::Path as FsPath;
 use serde_json::Value;
 
 use crate::execution::admission::AdmissionBook;
+use crate::execution::concurrency::LIVE_RUN_STATUSES;
 use crate::tree_job::budget::{Admission, check_admission, layer_cost_gb};
 use crate::tree_job::engine::overlapping_branch;
 use crate::tree_job::http::DOCS_LAYER;
@@ -175,10 +176,11 @@ pub(crate) fn global_cap(project_root: &str) -> usize {
         .unwrap_or(DEFAULT_MAX_LIVE_BRANCHES_GLOBAL)
 }
 
-/// Live leaves of `manifest` that hold a slot: the root only plans and delegates, so it is not a
+/// Live leaves of `manifest` that may hold a slot: the root only plans and delegates, so it is not a
 /// leaf, an orchestrator that only waits for its live children builds nothing (counting it would
-/// deadlock a nested tree), and a gate waiting out a load backoff runs nothing.
-pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
+/// deadlock a nested tree), and a gate waiting out a load backoff runs nothing. Whether such a leaf
+/// really consumes anything is [`consumes_capacity`].
+pub(crate) fn slot_candidates(manifest: &Manifest) -> Vec<&Branch> {
     // A parent of any non-terminal branch (queued children included) or of a pending start is an
     // orchestrator, whatever its own state.
     let pending_parents = manifest
@@ -200,7 +202,67 @@ pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
         .filter(|branch| branch.name != ROOT_BRANCH)
         .filter(|branch| !parents.contains(branch.name.as_str()))
         .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
-        .count()
+        .collect()
+}
+
+/// [`slot_candidates`] counted, with no look at the database.
+#[cfg(test)]
+pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
+    slot_candidates(manifest).len()
+}
+
+/// Whether a candidate leaf really consumes build/test capacity: its node has a live run, or a gate
+/// ticket of it is still in flight. A leaf in an active state with neither (its run ended and
+/// nothing relaunched it yet, e.g. after the run-rate cap refused a relaunch) takes no global slot,
+/// else a stuck tree would starve every other start. A leaf with no node yet is mid-open and
+/// counts; a storage error counts as nothing, as the cap is a throttle.
+async fn consumes_capacity(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
+    let Some(node_id) = branch.node_id.as_deref() else {
+        return true;
+    };
+    node_has_live_run(pool, node_id).await || gate_in_flight(pool, branch).await
+}
+
+/// Whether the current run of work node `node_id` is live (`running`, `awaiting_approval` or `queued`).
+async fn node_has_live_run(pool: &sqlx::SqlitePool, node_id: &str) -> bool {
+    let run_id: Option<String> =
+        sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ? AND run_id IS NOT NULL")
+            .bind(node_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some(run_id) = run_id.and_then(|text| text.parse::<i64>().ok()) else {
+        return false;
+    };
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?")
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    status.is_some_and(|status| status == "queued" || LIVE_RUN_STATUSES.contains(&status.as_str()))
+}
+
+/// Whether any verify ticket the branch's gate holds exists and is not done yet.
+async fn gate_in_flight(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
+    for key in super::gate::TICKET_KEYS {
+        let Some(id) = branch
+            .extra
+            .get(key)
+            .and_then(|held| held.get("ticket"))
+            .and_then(Value::as_i64)
+        else {
+            continue;
+        };
+        // Read-only: classifying would let a mere count inherit results.
+        if let Ok(Some((ticket, _))) = crate::verify::read_ticket_with(pool, None, id, false).await
+            && !ticket.done
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// A project root for comparison: forward slashes, no trailing slash, ASCII-lowercase on Windows.
@@ -221,15 +283,21 @@ pub(crate) async fn project_live_branches(pool: &sqlx::SqlitePool, project_root:
     // A manifest keeps its root with forward slashes (`Manifest::new`); a caller may hold a native
     // Windows path.
     let project_root = normalize_root(project_root);
-    store::list_non_terminal(pool)
-        .await
-        .map(|jobs| {
-            jobs.iter()
-                .filter(|job| normalize_root(&job.manifest.project_root) == project_root)
-                .map(|job| slot_holding_branches(&job.manifest))
-                .sum()
-        })
-        .unwrap_or(0)
+    let Ok(jobs) = store::list_non_terminal(pool).await else {
+        return 0;
+    };
+    let mut live = 0;
+    for job in jobs
+        .iter()
+        .filter(|job| normalize_root(&job.manifest.project_root) == project_root)
+    {
+        for branch in slot_candidates(&job.manifest) {
+            if consumes_capacity(pool, branch).await {
+                live += 1;
+            }
+        }
+    }
+    live
 }
 
 /// Whether the project already runs `cap` or more leaves.
