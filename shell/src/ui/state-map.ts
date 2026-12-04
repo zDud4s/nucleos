@@ -3,17 +3,13 @@ import type { BadgeTone } from "./Badge";
 /**
  * The states that must never collapse, in one table.
  *
- * The design's §7 is a contract about *rendering*: there are pairs of states in
- * this system that mean opposite things and that a careless UI merges into one
- * red pill. A gate that could not run is not a gate that failed — one says the
- * measurement did not happen and the other says the code is broken, and a
- * person who reads the first as the second stops the wrong work. A job that was
- * cancelled is not a job that failed. A run interrupted by the núcleo crashing
- * under it is not a run that exited non-zero.
+ * This is a contract about *rendering*: there are pairs of states that mean opposite things and
+ * that a careless UI merges into one red pill. A gate that could not run is not a gate that failed
+ * (the measurement did not happen vs the code is broken). A job that was cancelled is not a job
+ * that failed. A run interrupted by the núcleo crashing is not a run that exited non-zero.
  *
- * Putting the mapping in a pure table rather than in each page's JSX is what
- * makes those distinctions testable without rendering anything, and what stops
- * the fourteenth page from quietly picking a different colour for `expired`.
+ * A pure table rather than per-page JSX makes those distinctions testable without rendering, and
+ * stops a page from quietly picking a different colour for `expired`.
  *
  * Every domain backed by Rust literals is checked by
  * `state-map-completeness.test.ts`, which reads those literals rather than
@@ -59,7 +55,8 @@ export type StateDomain =
   | "knowledge"
   | "context_fit"
   | "sidecar"
-  | "channel";
+  | "channel"
+  | "channel_topic";
 
 export interface StateReading {
   tone: BadgeTone;
@@ -140,13 +137,10 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
   /**
    * Every `kind` the núcleo writes into the feed, mapped to a reading.
    *
-   * The enumeration is not this file's claim any more: `state-map-completeness.test.ts` reads the
-   * kind argument at every call of `feed::append` / `append_on` and of the
-   * two wrappers that forward a caller's kind (`job.rs::say`, `notify.rs::deliver_or_defer`)
-   * across `core/src`, outside the test modules, and fails on a difference in either direction.
-   * It went in at 46 rows and found eighteen kinds the núcleo writes and this table did not read —
-   * the two the Teams pillar writes most among them — each of which had been rendering
-   * `.ui-state-unmapped`, the device for a word the shell has never heard of.
+   * `state-map-completeness.test.ts` reads the kind argument at every call of `feed::append` /
+   * `append_on` and of the two wrappers that forward a caller's kind (`job.rs::say`,
+   * `notify.rs::deliver_or_defer`) across `core/src`, outside the test modules, and fails on a
+   * difference in either direction.
    *
    * The one exclusion is `email_urgent`: `triage.rs:835` builds `format!("email_{}", class)` from
    * a project's configured notify classes, so the shell can read the class everybody has and not
@@ -194,12 +188,10 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     job_walker_diverged: { tone: "info", label: "job walker diverged" },
     // A post-merge gate went red and was bisected to a merge (`verify/postgate.rs`). Nothing was
     // reverted, so it is a failure the owner must look at, not a recovered state.
-    // A round in which no item passed has nothing for a review to judge, so none runs (job 27,
-    // 2026-09-14: a review read a reverted tree and reported "no work was done"). A fact, not a
+    // A round in which no item passed has nothing for a review to judge, so none runs. A fact, not a
     // failure: the red items already said so.
     job_review_skipped: { tone: "info", label: "job review skipped" },
-    // A review that never reached the API is run once more (job 26, 2026-09-13: a DNS outage ended
-    // it and the next round opened without a verdict). Stated Blue and not amber: the verdict it
+    // A review that never reached the API is run once more. Stated Blue and not amber: the verdict it
     // stands for is still to come, but it comes from the job, not from the reader — the same
     // argument `job_waiting` makes below. The sequence stays open (`lanes.ts`) until it lands.
     job_review_retried: { tone: "info", label: "job review retried" },
@@ -234,6 +226,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     work_tree_waiting_after: { tone: "info", label: "tree waiting" },
     work_tree_after_released: { tone: "info", label: "tree released" },
     work_tree_relaunch_skipped: { tone: "info", label: "node relaunch skipped" },
+    session_wake_failed: { tone: "danger", label: "session could not be woken" },
     // A branch started as a new orchestrator, or was degraded to a leaf (`tree_job/start_log.rs`): a fact, said once.
     work_tree_descent: { tone: "info", label: "node tree descended" },
     // An expired default answer was applied to an owner question (`tree_job/auto_default.rs`): a fact, said once.
@@ -248,12 +241,14 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     work_tree_stalled: { tone: "paused", label: "node tree stalled" },
     // The audit before a spec's tree could not run (`spec_backlog/finish.rs`): the spec went on unaudited, said once.
     spec_audit_unavailable: { tone: "info", label: "spec audit unavailable" },
+    // A channel could not give a category its topic (`channels/topics`): lines go elsewhere, said once.
+    channel_topics_unavailable: { tone: "info", label: "channel topics unavailable" },
     // Runs.
     run_retry: { tone: "info", label: "run retried" },
     run_failed_final: { tone: "danger", label: "run failed for good" },
     run_interrupted: { tone: "paused", label: "run interrupted" },
     run_stopped_probing: { tone: "danger", label: "run stopped after repeated refusals" },
-    // The resolver stopped a run (spec <state_dir>/specs/2026-09-27-autopilot-juiz-resolve-bloqueios-design.md, E1): same reading as a run stopped after refusals.
+    // The resolver stopped a run: same reading as a run stopped after refusals.
     run_stopped_by_judge: { tone: "danger", label: "run stopped by the judge" },
     resume_did_not_act: { tone: "info", label: "approved action never attempted" },
     shadow_run_completed: { tone: "shadow", label: "shadow run completed" },
@@ -272,12 +267,12 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     account_limit_hit: { tone: "paused", label: "account hit its limit" },
     account_unpinned: { tone: "info", label: "chats moved back to Auto" },
     token_efficiency: { tone: "info", label: "efficiency observation" },
-    // A provider's usage window crossed one of the owner's thresholds (`core/src/quota.rs`, design
-    // D11). Held Ember and not Stated Blue: unlike a slot, this one waits on a hand — the reader
+    // A provider's usage window crossed one of the owner's thresholds (`core/src/quota.rs`).
+    // Held Ember and not Stated Blue: unlike a slot, this one waits on a hand — the reader
     // decides whether to spend the rest of the window, and nothing here frees itself before the
     // reset. The same argument budget makes in `wait_reason`, and this is the same kind of ceiling.
     quota_warning: { tone: "paused", label: "quota threshold crossed" },
-    // The resolver fell back to observe (spec <state_dir>/specs/2026-09-27-autopilot-juiz-resolve-bloqueios-design.md): the authorisation dropped and waits on reviews, like a quota warning.
+    // The resolver fell back to observe: the authorisation dropped and waits on reviews, like a quota warning.
     judge_resolve_demoted: { tone: "paused", label: "resolver back to observe" },
     quota_blind: { tone: "info", label: "quota brake ran blind" },
     // Worktrees.
@@ -289,8 +284,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     worktree_branch_kept: { tone: "info", label: "unmerged branch kept" },
     worktree_removed: { tone: "off", label: "worktree removed" },
     worktree_gc_failed: { tone: "danger", label: "worktree cleanup failed" },
-    // The resolver (spec <state_dir>/specs/2026-09-27-autopilot-juiz-resolve-bloqueios-design.md, D7). Its
-    // own lines, after today's: `worktree_gate_failed` is never edited. `judge_needs_owner` waits
+    // The resolver's own lines: `worktree_gate_failed` is never edited. `judge_needs_owner` waits
     // on a hand — the reader decides what the failed gate or the refused action needs — so it is
     // Awaiting-You Amber; a correction started is a fact; a correction that did not finish is a
     // failure of the automatic turn.
@@ -391,6 +385,8 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     backup_taken: { tone: "info", label: "automatic backup taken" },
     backup_failed: { tone: "danger", label: "automatic backup failed" },
     "web.read": { tone: "info", label: "web page read" },
+    // `execution/runs/limit_brake.rs` (raw SQL): claude launches are held while the plan limit or the failure breaker pauses them; the journal's briefing counts these lines.
+    claude_run_limit: { tone: "paused", label: "claude launches held by a limit" },
   },
   /** Rule settings are shell derivations: armed is stated, capped is a ceiling, and never-fires is a fault. */
   rule: { armed: { tone: "info", label: "armed" }, "never-fires": { tone: "danger", label: "never fires" }, capped: { tone: "paused", label: "capped today" }, unseen: { tone: "info", label: "no commit seen yet" } },
@@ -516,7 +512,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    *
    * The keys are the núcleo's own field names on `Collisions` (`declared`, `observed` —
    * `data/fleet.ts`, read off `core/src/execution/collision.rs`); the words and the tones are the shell's,
-   * and this docstring is the permission the header asks for. §7 asks for two badges because
+   * and this docstring is the permission the header asks for. Two badges because
    * *this collided* is a measurement and *this will collide* is a prediction, so the source is
    * worded apart AND toned apart: the measurement in Wrong Red, the prediction in Held Ember.
    */
@@ -565,11 +561,9 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * partner finish. Reading it as slot contention would send somebody looking
    * for capacity that is already there.
    *
-   * `disk` is the fourth, and until 2026-09-14 it was reported as the second: a
-   * checkout refused because the volume is below the free-space floor parked its
-   * job as `slot`. Somebody reading that waits for a run to finish, or goes
-   * looking for one, and nothing clears until somebody frees space. Paused
-   * rather than pending for that reason — like budget, it waits on a hand.
+   * `disk` is the fourth: a checkout refused because the volume is below the free-space floor.
+   * It must not read as `slot` — nothing clears until somebody frees space. Paused rather than
+   * pending — like budget, it waits on a hand.
    *
    * `slot` is Stated Blue and not amber: the slot frees itself when the run holding it ends, so the
    * wait asks nothing of the reader — it is a fact about the queue. Budget, exclusion and disk keep
@@ -621,8 +615,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * a fact with no verdict attached is not a verdict.
    *
    * Which *source* said it — declared or observed — is not in here. That is one
-   * distinction up: §7 asks for two badges, and a card renders one of these per
-   * source with the source named beside it.
+   * distinction up: a card renders one of these per source with the source named beside it.
    */
   collision: {
     collide: { tone: "danger", label: "trees overlap" },
@@ -729,6 +722,18 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
   },
 
   /**
+   * The forum topic of one category (`GET /channels/{channel}/topics`, `core/src/channels/topics/`).
+   * `stale` is a topic waiting to be replaced, so it is pending; `unavailable` stops that category
+   * reaching its own topic and takes the failure tone.
+   */
+  channel_topic: {
+    creating: { tone: "pending", label: "Creating" },
+    active: { tone: "active", label: "Active" },
+    stale: { tone: "pending", label: "Stale" },
+    unavailable: { tone: "danger", label: "Unavailable" },
+  },
+
+  /**
    * A council's run status — `core/src/council.rs:23-26`.
    *
    * `running` gets the pending tone rather than an active one: nothing has been
@@ -750,7 +755,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * literals serve every step a seat takes (answer, critique, revise); a card
    * reads this table once per step it draws.
    *
-   * Two pairs the design's §7 will not let collapse. `timeout` is a seat that
+   * Two pairs that must not collapse. `timeout` is a seat that
    * ran out of time, not a seat that failed — it gets the held tone, never the
    * danger one, so a card full of timeouts reads as "the deadline was too
    * short" rather than "these models are broken". And `skipped` is a seat that
@@ -837,7 +842,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
   /**
    * Whether a fetched page's text reaches an agent as written or only as a
    * summary — `core/src/integrations/web.rs`, `trust.rs:31-34`. The default is quarantine;
-   * `raw` is the narrower, earned case (spec §5.2's conjunction), not the
+   * `raw` is the narrower, earned case, not the
    * common one.
    */
   web_trust: {
@@ -876,10 +881,9 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * A department's run — `core/src/team.rs:38` and `:45`, asserted exhaustive
    * by `every_state_of_the_machine_is_live_or_terminal_and_never_both`.
    *
-   * §7's row, and the daemon wrote the argument for it in the same place it
-   * wrote the states: `stopped` and `expired` are not failures. One is a money
-   * ceiling reached, the other the run's four-hour one, and "an owner shown
-   * `failed` goes looking for an error that does not exist". Neither takes the
+   * `stopped` and `expired` are not failures. One is a money ceiling reached, the other the run's
+   * four-hour one, and "an owner shown `failed` goes looking for an error that does not exist".
+   * Neither takes the
    * danger tone, and neither says the word. `done` is terminal success, so it is Stated Blue
    * rather than Acting Green.
    */
@@ -899,8 +903,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * One item of one round. Exactly four, and these four: `core/src/team.rs` writes
    * `'pending'` (`:3398`), `'running'` (`:2890`), `'done'` (`:3253`) and `'failed'`
    * (`:2669, :2852, :3229, :3265, :3813, :3842`) and writes nothing else into
-   * `team_items.state`. `working`, `planned` and `skipped` were this shell's own invention —
-   * see `state-map-completeness.test.ts`, which reads the Rust rather than trusting this line.
+   * `team_items.state`. `state-map-completeness.test.ts` reads the Rust rather than trusting this line.
    * Awaiting-You Amber asks something of the reader; unstarted work is queued, not a summons.
    * `done` is a terminal fact, not work in flight, so it is Stated Blue.
    */
@@ -917,7 +920,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * `rejected` is not a state the daemon stores. A refused action is written
    * `state = 'failed', error = 'rejected'`, and `teamActionState` in
    * `data/teams.ts` is what turns that pair back into this key — the second
-   * half of §7's team row, that a human decision is not an execution result.
+   * half of it: a human decision is not an execution result.
    * `pending` is deliberately neutral: an action may be pending because
    * somebody has not answered, or because the grant was `allow` and nobody has
    * to. Which of the two it is comes from `proposal_id`, not from here. `done` is terminal
@@ -937,7 +940,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
  *
  * Absent is not zero and it is not failure. A NULL `gate_status` means no gate
  * was ever configured for this project — there is nothing to have passed or
- * failed. This is the row §7 calls out most sharply, because "no gate" rendered
+ * failed. This is the sharpest case, because "no gate" rendered
  * in red is the UI telling you your tests broke when you never wrote any.
  *
  * Domains missing from this table have no reading for absence, and `StateBadge`
@@ -945,6 +948,8 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
  */
 const ABSENT: Partial<Record<StateDomain, StateReading>> = {
   gate: { tone: "off", label: "no gate configured" },
+  /** A category the daemon has not made a topic for yet. */
+  channel_topic: { tone: "off", label: "Not created", provisional: true },
   /**
    * A NULL `triage_class` (`core/src/integrations/email.rs:791`) is a message triage has
    * not reached yet, not a message that was read and found to be nothing —

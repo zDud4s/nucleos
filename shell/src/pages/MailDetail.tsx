@@ -59,7 +59,7 @@ import { plural } from "../lib/plural";
  * prose, quoted rather than replaced. See `data/mail.ts`'s header for the
  * routes this reads and writes.
  *
- * Layout (B2): a label/value list of the message's own facts, with the standing decision about
+ * Layout: a label/value list of the message's own facts, with the standing decision about
  * the sender as one of its rows; the one related action on the message itself (requeue) in the
  * header; the body, attachments and reply; and the classifier's reading last.
  */
@@ -325,7 +325,7 @@ function standingWord(verdict: string | null): string {
   return "No standing decision";
 }
 
-/** What the press just recorded — "recorded" alone did not say which of three buttons it was. */
+/** What the press just recorded, naming which of the three buttons it was. */
 function verdictRecorded(verdict: "pin" | "mute" | null | undefined): string {
   if (verdict === "pin") return "recorded: this sender is pinned";
   if (verdict === "mute") return "recorded: this sender is muted";
@@ -584,7 +584,7 @@ function AttachmentError({ error, what }: { error: unknown; what: string }) {
  * shell's own generic copy.
  */
 function ReplyForm({ to, subject }: { to: string; subject: string | null }) {
-  // One Idempotency-Key per Send intent; a double press while in flight rejoins the same call (#19).
+  // One Idempotency-Key per Send intent; a double press while in flight rejoins the same call.
   const [outcome, setOutcome] = useState<
     { ok: true } | { ok: false; error: unknown } | null
   >(null);

@@ -18,10 +18,8 @@ impl NucleosTools {
         json_result(self.client.list_projects().await)
     }
 
-    // Here for `create_job`'s sake and not for its own. A caller that may name a team and cannot
-    // learn which teams exist can only guess an id, and `job::start` refuses a guess — so without
-    // this the `team_id` parameter beside it is reachable only by somebody who already knew the
-    // answer, which is nobody on a phone.
+    // Here for `create_job`'s sake: a caller that may name a team but cannot learn which teams
+    // exist can only guess an id, and `job::start` refuses a guess.
     #[tool(
         description = "List the teams this daemon knows: each one's id, mission, director, members \
                        and the ceilings it was given (max_rounds, max_parallel, budget_usd). Call \
@@ -32,11 +30,9 @@ impl NucleosTools {
         json_result(self.client.list_teams().await)
     }
 
-    // The four project reads (orchestrator eyes). Each reaches the project's OWN checkout — never
-    // a run's worktree — so there is no `run` parameter to any of them; that is a different
-    // question, answered by `get_run`. Use these BEFORE proposing work, to see what is actually
-    // there rather than dispatching a vague request as it arrived: `list_projects` to find the
-    // project, then these to look inside it.
+    // The four project reads (orchestrator eyes). Each reaches the project's OWN checkout, never a
+    // run's worktree (that is `get_run`'s question), so none takes a `run` parameter. Use them
+    // BEFORE proposing work: `list_projects` to find the project, then these to look inside it.
 
     #[tool(
         description = "List a directory inside a project's own checkout — files and subfolders, \
@@ -123,19 +119,15 @@ impl NucleosTools {
         }
     }
 
-    // The two shadow reads (the promotion door), and the tool that is deliberately not here.
-    //
-    // `list_projects` already answers WHETHER a project may leave shadow. These answer WHY NOT:
-    // `shadow_scoreboard` names the action class that is short of the bar, `shadow_queue` names the
-    // decisions waiting on a person.
+    // The two shadow reads (the promotion door). `list_projects` answers WHETHER a project may
+    // leave shadow; these answer WHY NOT: `shadow_scoreboard` names the action class short of the
+    // bar, `shadow_queue` the decisions waiting on a person.
     //
     // **There is no verdict tool, and the absence is the design.** A human verdict on a shadow
-    // decision is the evidence that unlocks `active` — the mode in which a project acts on its own.
-    // A tool for it would let the model mint the evidence for its own promotion, which is the one
-    // control that must not be self-served: every other brake (`budget`, the WIP ceiling, the kill
-    // switch) is a limit ON an active project, and this is the gate INTO being one. The reasoning
-    // is `LOCAL_TOOLS`'s, applied where it matters most — approvals "stay where the person can see
-    // what they are agreeing to". `the_shadow_verdict_is_not_a_tool` is what pins it.
+    // decision is the evidence that unlocks `active`, the mode in which a project acts on its own.
+    // A tool for it would let the model mint the evidence for its own promotion; every other brake
+    // (`budget`, the WIP ceiling, the kill switch) limits an active project, and this is the gate
+    // INTO being one. `the_shadow_verdict_is_not_a_tool` pins it.
 
     #[tool(
         description = "The shadow scoreboard for one project: for each action class, what the \
@@ -169,14 +161,11 @@ impl NucleosTools {
         json_result(self.client.shadow_queue(&project_id).await)
     }
 
-    // The council, as two tools rather than one. A deliberation takes minutes and `POST /council`
-    // answers `202` the moment the record exists, so a single tool could only ever return an id —
-    // and an id nothing can read back is a receipt for work the caller then goes blind to, which is
-    // the mistake `get_job` was added to undo after `create_job` shipped without it.
+    // The council, as two tools: a deliberation takes minutes and `POST /council` answers `202` the
+    // moment the record exists, so one tool could only return an id nothing can read back.
     //
-    // The description has to say the waiting part in the model's own terms. A tool that reads like
-    // "ask several models" gets called as though it answers, and the turn ends with an id in its
-    // mouth and nothing else.
+    // The description must say the waiting part in the model's own terms: a tool that reads like
+    // "ask several models" gets called as though it answers, and the turn ends holding only an id.
     #[tool(
         description = "Convene a NucleOS council: put ONE question to every seat of the roster the \
                        owner configured, each answering independently, then ranking the others \
@@ -222,18 +211,31 @@ impl NucleosTools {
         json_result(self.client.get_council(&council_id).await)
     }
 
-    #[tool(description = "Create a NucleOS run for a project")]
+    #[tool(
+        description = "Create a NucleOS run for a project. Optional: phase (plan, execute, \
+                       review, ...) picks the engine the project chose for it, engine pins the \
+                       run to one engine with no fallback, and parent_run_id (default: the \
+                       calling run) makes it a child of that run in the Fleet."
+    )]
     pub(super) async fn create_run(
         &self,
         Parameters(RunParams {
             project_id,
             prompt,
+            phase,
+            engine,
+            parent_run_id,
             session_id,
         }): Parameters<RunParams>,
     ) -> String {
+        let extras = crate::daemon_client::RunExtras {
+            phase,
+            engine,
+            parent_run_id,
+        };
         match self
             .client
-            .create_run_in_session(&project_id, &prompt, session_id.as_deref())
+            .create_run_in_session(&project_id, &prompt, session_id.as_deref(), extras)
             .await
         {
             Ok(id) => serde_json::json!({"run_id": id}).to_string(),
@@ -241,11 +243,10 @@ impl NucleosTools {
         }
     }
 
-    // The description has to distinguish this from `create_run` in the model's own terms, not in
-    // ours: if the two read alike it picks between them at random, and the two are not
-    // interchangeable in either direction. Asking for a run when a job was wanted gets one context
-    // window for a night's work; asking for a job when a run was wanted spends a worktree and a
-    // chain of runs on something one window would have finished.
+    // The description must distinguish this from `create_run` in the model's own terms: the two are
+    // not interchangeable. A run when a job was wanted gives one context window for a night's work;
+    // a job when a run was wanted spends a worktree and a chain of runs on something one window
+    // would have finished.
     #[tool(
         description = "Create a NucleOS job: a large task that runs as a SEQUENCE of runs over a \
                        git worktree of its own, each with a fresh context window. Use this when \
@@ -284,14 +285,12 @@ impl NucleosTools {
         }
     }
 
-    // Looking at a job, and stopping one. `create_job` was on this server from the start and
-    // nothing here could look at what it started: a caller with no screen opened a night's work and
-    // then went blind to it.
+    // Looking at a job, and stopping one: a caller with no screen that opens a night's work must be
+    // able to look at it.
     //
-    // `get_job` is the one that changes an answer rather than adding one. Every brake in `job.rs`
-    // parks rather than fails — budget, WIP, concurrency, the owner's attention — and a parked job
-    // writes WHY on its own row. Read it and "still going", "waiting for you to step away from the
-    // screen" and "out of budget" are three different sentences; without it they are one silence.
+    // Every brake in `job.rs` parks rather than fails (budget, WIP, concurrency, the owner's
+    // attention) and a parked job writes WHY on its own row; `get_job` surfaces it, so "still
+    // going", "waiting for you to step away from the screen" and "out of budget" are distinct.
 
     #[tool(
         description = "Read one NucleOS job: its status, its queue of items, and — if a brake has \
@@ -645,6 +644,7 @@ impl NucleosTools {
             model,
             tool_policy,
             why,
+            area,
         }): Parameters<ProposeTeammateParams>,
     ) -> String {
         json_result(
@@ -657,6 +657,7 @@ impl NucleosTools {
                     "model": model,
                     "tool_policy": tool_policy,
                     "why": why,
+                    "area": area,
                 }))
                 .await,
         )
@@ -750,13 +751,20 @@ impl NucleosTools {
         description = "Launch a tree job: opens a root work node for `goal` on `feature_branch` in \
                        `project_root` and stores the job. `id` is yours to choose and makes the call \
                        repeatable: launching the same id again answers with the stored job and \
-                       opens nothing. `project_id` is optional: without it the daemon uses the \
+                       opens nothing. `title` (max 120 characters) and `purpose` (max 300) are \
+                       required: plain language for the owner, trimmed and non-empty, saying what \
+                       the tree is called and what it is for. A launch without them, or over the \
+                       limit, is refused with 422 naming the field. `project_id` is optional: without it the daemon uses the \
                        project registered with `project_root`. `land` is `integration` (default: \
                        the finished tree lands its work into the project's integration branch) \
                        or `hold` (the work stays on `feature_branch` for the owner to land). \
                        `contract` and `dirty_owner_files` are optional. `after` is optional: \
                        the id of a tree that must land before this one starts; until then the \
-                       job waits in state `waiting_after` and no root run opens. Returns {id, \
+                       job waits in state `waiting_after` and no root run opens. `engine` is \
+                       optional: a runner name pins every node of the tree to that engine, an \
+                       object pins per role (`root`, `orchestrator`, `leaf`, `all`); a pin has no \
+                       fallback, so a node whose engine cannot take its run fails with the \
+                       reason. Returns {id, \
                        root_node_id, state, replayed} plus `reason` when `state` is \
                        \"root_pending\": the root run did NOT start (the reason says why, e.g. \
                        the disk floor) and the daemon retries it on its own each sweep; \
@@ -973,7 +981,11 @@ impl NucleosTools {
                        run one tree per spec that is not done. Finishes one spec by `spec_id`, or \
                        every spec of a project by `project_id` or `project_root` (your cwd's \
                        project root). The daemon refuses a call that names none of the three, and \
-                       answers at once while the work goes on."
+                       answers at once while the work goes on. A `spec_id` request is never \
+                       refused as busy: it is stored and run as soon as possible, also after a \
+                       restart, until `spec_finish_cancel` drops it. A project request is refused \
+                       (409) only while another finish of that project is deciding what to launch, \
+                       not while it waits on trees; the refused request is still run later."
     )]
     pub(super) async fn spec_finish(
         &self,

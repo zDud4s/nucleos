@@ -1,4 +1,4 @@
-//! The engine-name guard (spec 2026-11-18 motor-por-contrato, §6.9): outside `engines/adapters/`
+//! The engine-name guard: outside `engines/adapters/`
 //! the core never names an engine. A name branch is any of
 //!
 //! - an engine/runner enum or id constant: `Engine::Claude`, `Engine::Codex` (so `ChatEngine::…`
@@ -15,15 +15,15 @@
 //! SHRINK: never add a row to make a new match pass — route the new code through the descriptor
 //! (`agents::capabilities`, `engines_descriptor`, the probes) instead. A row whose file no longer
 //! matches fails the guard until the row is deleted, so the list cannot rot. The two permanent
-//! rows are the named ones (`pinned_to_codex`, `codex_refusal`); the rest migrate in phases 2/3 of
-//! the spec and each phase removes its rows.
+//! rows are the named ones (`pinned_to_codex`, `codex_refusal`); the rest migrate in phases 2/3
+//! and each phase removes its rows.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// (path under `core/src`, why it still names an engine). May only shrink — see the module doc.
 const EXCEPTIONS: &[(&str, &str)] = &[
-    // Permanent until the 2026-11-03 gate moves them behind a capability.
+    // Permanent until a gate moves them behind a capability.
     (
         "execution/runs/create.rs",
         "permanent: `pinned_to_codex` (the classifier governs tools unless the node is pinned to Codex)",

@@ -10,17 +10,12 @@ export interface StaleNoteProps {
  * The view you are looking at is not current, and here is how old it is.
  *
  * The rule this implements: a page whose refetch failed keeps showing the last
- * good data rather than blanking. An empty screen during a five-second daemon
- * restart destroys more context than it protects, and it is indistinguishable
- * from "there is nothing here" — which is a different and much more alarming
- * fact.
+ * good data rather than blanking, which would be indistinguishable from "there is nothing
+ * here".
  *
- * The timestamp is the whole point. "Stale" without a time is unusable: three
- * seconds old is fine and three minutes old means the daemon is gone, and only
- * the person can tell which one matters for what they are about to do. Controls
- * that would act on stale data disappear instead of failing after the click —
- * that decision belongs to each page, and this note is what explains why the
- * control went away.
+ * The timestamp is the whole point: three seconds old is fine, three minutes old means the daemon
+ * is gone. Controls that would act on stale data disappear instead of failing after the click
+ * (each page's decision); this note explains why the control went away.
  *
  * `role="status"`: polite. The data is old, not wrong.
  */

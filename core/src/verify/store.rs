@@ -8,7 +8,31 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{Row as _, SqlitePool};
 
+use crate::tree_job::is_infra_findings;
 use crate::verify::runs as verify_runs;
+
+/// Closes the tail of an `errored` row that measured nothing about the code (broker exit 75/76):
+/// the unit's "not measured" state. The row stays `errored`, so every existing reader counts it as
+/// neither a pass nor a red, and `prior_run` and the replay cache never reuse it.
+pub const NOT_MEASURED_MARK: &str = "[not measured:";
+
+/// `tail` with the not-measured mark and `reason` appended (at the end: a row keeps only the last
+/// characters of its tail).
+pub fn with_not_measured_mark(tail: &str, reason: &str) -> String {
+    let mark = format!("{NOT_MEASURED_MARK} {reason}; retry later]");
+    if tail.is_empty() {
+        mark
+    } else {
+        format!("{tail}\n{mark}")
+    }
+}
+
+/// True when a unit with this `status` and `output_tail` is "not measured": an infrastructure
+/// result (broker exit 75/76), distinct from `passed` and `failed`. Never true for a pass or a red.
+pub fn is_not_measured(status: &str, output_tail: Option<&str>) -> bool {
+    status == verify_runs::STATUS_ERRORED
+        && output_tail.is_some_and(|tail| tail.contains(NOT_MEASURED_MARK))
+}
 
 /// One unit of a plan, as the ticket keeps it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -364,6 +388,21 @@ pub const NOT_RERUN_MARK: &str = "[not re-run:";
 /// How long an empty "nothing changed" request keeps answering the same caller's repeats.
 pub const NOTHING_CHANGED_WINDOW_SECS: i64 = 600;
 
+/// The lines `scripts/gates.sh` writes under `gates FAILED:` when the checkout was not set up; the
+/// last one comes from the copies of the script on older branches. `frontend build failed` is not
+/// here: it can be a real error in the code.
+const ENVIRONMENT_FAILURE_LINES: [&str; 3] = [
+    "  shell: deps not installed",
+    "  site: deps not installed",
+    "  shell/src-tauri: frontend not built",
+];
+
+/// Whole lines only: test output may quote the words. `lines` also takes the CR of a CRLF.
+fn environment_failure(tail: &str) -> bool {
+    tail.lines()
+        .any(|line| ENVIRONMENT_FAILURE_LINES.contains(&line))
+}
+
 /// A finished `verify_runs` row at the same worktree and fingerprint as a unit about to be queued.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PriorRun {
@@ -375,7 +414,17 @@ pub struct PriorRun {
 
 /// The unit's newest conclusive finished row at this worktree and fingerprint: a pass, a real red
 /// (`failed`), or a timeout. An `errored` row of any other cause (cancelled, orphaned, a spawn
-/// failure) says nothing about the code, so it is never found: that unit runs again.
+/// failure) says nothing about the code, so it is never found: that unit runs again. The same goes
+/// for an `infra` row (the broker's queue timeout or stall) and, for rows written before that status
+/// existed, a `failed` row with the broker's exit 75/76 and its `heavy:` line: unmeasured, not red.
+/// A `failed` row whose tail the tree driver would retry as infrastructure
+/// (`tree_job::is_infra_findings`: a pool timeout, a broker that gave up or killed a stalled
+/// command, a compiler dying without a diagnostic) is skipped too, as are the `[not re-run:` copies
+/// of one: replaying it would keep the gate's back-off from ever measuring again. A tail that also
+/// names a compiler error, a panic or a failed test is a real red. So is a `failed` row, and
+/// its copies, skipped when its tail holds an environment-setup line of the gate's failure summary
+/// ([`ENVIRONMENT_FAILURE_LINES`]): the fingerprint does not cover installed dependencies or built
+/// frontends, so only running the unit again can tell whether they are there now.
 pub async fn prior_run(
     pool: &SqlitePool,
     worktree: &str,
@@ -384,12 +433,15 @@ pub async fn prior_run(
     argv: &[String],
     fingerprint: &str,
 ) -> sqlx::Result<Option<PriorRun>> {
-    let row = sqlx::query(
+    let rows = sqlx::query(
         "SELECT id, status, exit_code, output_tail FROM verify_runs \
          WHERE worktree = ? AND fingerprint = ? AND argv = ? AND group_name IS ? AND kind IS ? \
            AND (status IN (?, ?) \
                 OR (status = ? AND instr(COALESCE(output_tail, ''), '[timed out after') > 0)) \
-         ORDER BY id DESC LIMIT 1",
+           AND NOT (status = 'failed' AND exit_code IN (75, 76) \
+                    AND instr(COALESCE(output_tail, ''), 'heavy:') > 0) \
+           AND instr(COALESCE(output_tail, ''), '[not measured:') = 0 \
+         ORDER BY id DESC",
     )
     .bind(worktree)
     .bind(fingerprint)
@@ -399,17 +451,25 @@ pub async fn prior_run(
     .bind(verify_runs::STATUS_PASSED)
     .bind(verify_runs::STATUS_FAILED)
     .bind(verify_runs::STATUS_ERRORED)
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await?;
-    row.map(|row| {
-        Ok(PriorRun {
+    for row in rows {
+        let found = PriorRun {
             id: row.try_get("id")?,
             status: row.try_get("status")?,
             exit_code: row.try_get("exit_code")?,
             output_tail: row.try_get("output_tail")?,
-        })
-    })
-    .transpose()
+        };
+        let unmeasured = found.status == verify_runs::STATUS_FAILED
+            && found
+                .output_tail
+                .as_deref()
+                .is_some_and(|tail| is_infra_findings(tail) || environment_failure(tail));
+        if !unmeasured {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
 }
 
 /// Why a unit was answered from `prior` instead of running; the row's `output_tail` starts with it.
@@ -1060,6 +1120,244 @@ mod tests {
 
         let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some("x")).await;
         assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, red);
+    }
+
+    #[tokio::test]
+    async fn an_infra_unit_is_never_a_prior_result_so_the_next_gate_reruns_it() {
+        let pool = test_pool().await;
+        finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_INFRA,
+            Some("infrastructure failure: broker exit 75"),
+        )
+        .await;
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+        // A real red under it is still found, and a newer infra row does not hide it.
+        let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some("x")).await;
+        finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_INFRA,
+            Some("again"),
+        )
+        .await;
+        assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, red);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_failed_row_the_broker_gave_up_on_is_not_replayed() {
+        // Rows written before `infra` existed: a queue timeout recorded as `failed`, exit 75.
+        let pool = test_pool().await;
+        for code in [75_i64, 76] {
+            let id = finished(
+                &pool,
+                "/w/a",
+                None,
+                verify_runs::STATUS_FAILED,
+                Some("heavy: QUEUE TIMEOUT (exit 75, infra, retryable)"),
+            )
+            .await;
+            sqlx::query("UPDATE verify_runs SET exit_code = ? WHERE id = ?")
+                .bind(code)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(prior(&pool, "/w/a", None).await, None, "exit {code}");
+        }
+        // A program's own exit 75 with no broker line is a red like any other.
+        let own = finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_FAILED,
+            Some("boom"),
+        )
+        .await;
+        sqlx::query("UPDATE verify_runs SET exit_code = 75 WHERE id = ?")
+            .bind(own)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, own);
+    }
+
+    #[tokio::test]
+    async fn a_failed_infra_row_and_its_not_rerun_copy_are_never_replayed() {
+        let pool = test_pool().await;
+        let tail = "error: could not compile `tokio` (lib)\n\nCaused by:\n  \
+                    process didn't exit successfully: `sccache rustc` (exit status: 2)";
+        let id = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+
+        // A copy already written by the dedup, as the livelocked rows are.
+        let replayed = PriorRun {
+            id,
+            status: verify_runs::STATUS_FAILED.into(),
+            exit_code: Some(1),
+            output_tail: Some(tail.into()),
+        };
+        let args = argv(&["run-tests", "core"]);
+        let copy = record_prior_skip(
+            &pool, "alpha", "/w/a", "own", 9, None, "test", &args, "fp1:a", &replayed,
+        )
+        .await
+        .unwrap();
+        let copied: String = sqlx::query_scalar("SELECT output_tail FROM verify_runs WHERE id = ?")
+            .bind(copy)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(copied.starts_with(NOT_RERUN_MARK), "{copied}");
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_pool_timeout_red_and_its_not_rerun_copy_are_never_replayed() {
+        let pool = test_pool().await;
+        let tail = "Error: pool timed out while waiting for an open connection";
+        let id = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+
+        let replayed = PriorRun {
+            id,
+            status: verify_runs::STATUS_FAILED.into(),
+            exit_code: Some(1),
+            output_tail: Some(tail.into()),
+        };
+        let args = argv(&["run-tests", "core"]);
+        record_prior_skip(
+            &pool, "alpha", "/w/a", "own", 9, None, "test", &args, "fp1:a", &replayed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_diagnosed_red_that_mentions_a_pool_timeout_is_still_replayed() {
+        for tail in [
+            "thread 'a' panicked at src/lib.rs:1:\npool timed out",
+            "test a::b ... FAILED\npool timed out",
+        ] {
+            let pool = test_pool().await;
+            let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+            let found = prior(&pool, "/w/a", None).await.unwrap();
+            assert_eq!(found.id, red, "{tail}");
+
+            // The `[not re-run:` reason line does not turn the copy into infrastructure.
+            let args = argv(&["run-tests", "core"]);
+            let copy = record_prior_skip(
+                &pool, "alpha", "/w/a", "own", 9, None, "test", &args, "fp1:a", &found,
+            )
+            .await
+            .unwrap();
+            assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, copy, "{tail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_environment_setup_red_and_its_not_rerun_copy_are_never_replayed() {
+        let tails = [
+            "shell/node_modules missing\n\ngates FAILED:\n  shell: deps not installed\n",
+            "gates FAILED:\n  site: deps not installed\n",
+            "shell/dist missing\r\n\r\ngates FAILED:\r\n  shell/src-tauri: frontend not built\r\n",
+        ];
+        for tail in tails {
+            let pool = test_pool().await;
+            let id = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+            assert_eq!(prior(&pool, "/w/a", None).await, None, "{tail}");
+
+            let replayed = PriorRun {
+                id,
+                status: verify_runs::STATUS_FAILED.into(),
+                exit_code: Some(1),
+                output_tail: Some(tail.into()),
+            };
+            let args = argv(&["run-tests", "core"]);
+            record_prior_skip(
+                &pool, "alpha", "/w/a", "own", 9, None, "test", &args, "fp1:a", &replayed,
+            )
+            .await
+            .unwrap();
+            assert_eq!(prior(&pool, "/w/a", None).await, None, "copy of {tail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_red_that_only_quotes_an_environment_line_is_still_replayed() {
+        let pool = test_pool().await;
+        let tail = "assertion failed: \"  shell: deps not installed\"\n\
+                    note:   site: deps not installed\n\
+                    shell/src-tauri: frontend not built\n\
+                    gates FAILED:\n  shell/src-tauri: frontend build failed\n";
+        let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+        assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, red);
+    }
+
+    #[tokio::test]
+    async fn a_compile_error_is_still_a_prior_result_and_replayed() {
+        let pool = test_pool().await;
+        let tail = "error[E0308]: mismatched types\nerror: could not compile `core`\n  \
+                    process didn't exit successfully: `rustc` (exit status: 1)";
+        let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+        let found = prior(&pool, "/w/a", None).await.unwrap();
+        assert_eq!(found.id, red);
+        let args = argv(&["run-tests", "core"]);
+        let copy = record_prior_skip(
+            &pool, "alpha", "/w/a", "own", 9, None, "test", &args, "fp1:a", &found,
+        )
+        .await
+        .unwrap();
+        let again = prior(&pool, "/w/a", None).await.unwrap();
+        assert_eq!(again.id, copy);
+        assert_eq!(again.status, verify_runs::STATUS_FAILED);
+    }
+
+    #[tokio::test]
+    async fn a_not_measured_unit_is_never_a_prior_result_and_a_red_stays_failed() {
+        let pool = test_pool().await;
+        let tail = with_not_measured_mark("heavy: QUEUE TIMEOUT", "exit 75");
+        assert!(is_not_measured(verify_runs::STATUS_ERRORED, Some(&tail)));
+        finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_ERRORED,
+            Some(&tail),
+        )
+        .await;
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+
+        // Not-measured never hides behind an older pass or red either: the red is still found.
+        let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some("x")).await;
+        finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_ERRORED,
+            Some(&tail),
+        )
+        .await;
+        let found = prior(&pool, "/w/a", None).await.unwrap();
+        assert_eq!(found.id, red);
+        assert_eq!(found.status, verify_runs::STATUS_FAILED);
+    }
+
+    #[test]
+    fn only_an_errored_row_with_the_mark_is_not_measured() {
+        let tail = with_not_measured_mark("", "exit 76");
+        assert!(is_not_measured(verify_runs::STATUS_ERRORED, Some(&tail)));
+        assert!(!is_not_measured(
+            verify_runs::STATUS_ERRORED,
+            Some("cancelled")
+        ));
+        assert!(!is_not_measured(verify_runs::STATUS_ERRORED, None));
+        assert!(!is_not_measured(verify_runs::STATUS_FAILED, Some(&tail)));
+        assert!(!is_not_measured(verify_runs::STATUS_PASSED, Some(&tail)));
     }
 
     #[tokio::test]

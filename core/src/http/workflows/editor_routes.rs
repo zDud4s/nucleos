@@ -1,4 +1,4 @@
-//! The visual editor's doors (spec `2026-11-25-editor-visual-de-workflows-design`): read a project's
+//! The visual editor's doors: read a project's
 //! own copy of a workflow as filed, check a draft, save it, create a workflow, and take an adopted
 //! folder as the project's own.
 //!

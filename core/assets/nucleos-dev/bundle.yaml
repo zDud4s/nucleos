@@ -67,6 +67,14 @@ params:
     tier: 1
     file: project.yaml
     key: tree.max_live_branches
+  - name: tree.max_live_branches_global
+    type: int
+    min: 1
+    max: 12
+    default: 4
+    tier: 1
+    file: project.yaml
+    key: tree.max_live_branches_global
   - name: tree.floor_gb
     type: int
     min: 5

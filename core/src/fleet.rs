@@ -1,6 +1,5 @@
 //! The live fleet tree: every running agent session on this machine, normalised, pushed to the
-//! shell over one NDJSON stream. Design:
-//! `<state_dir>/specs/2026-10-20-fleet-arvore-viva-design.md`.
+//! shell over one NDJSON stream.
 
 pub mod book;
 // The per-engine fleet adapters live beside their engine; `fleet` compiles in the app crate, so

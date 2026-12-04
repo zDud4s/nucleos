@@ -25,8 +25,7 @@ import { CouncilRich } from "./CouncilRich";
  *
  * The verdict line is plain spans rather than `Badge`: a tone is a state-map
  * decision (`ui/badge-authorship.test.ts`), and neither the chairman's
- * confidence nor the ballots' agreement is a lifecycle state of anything. The
- * chairman's reason for its confidence is printed, not hidden in a `title`.
+ * confidence nor the ballots' agreement is a lifecycle state of anything.
  */
 export function CouncilSynthesis({ view }: { view: CouncilView }) {
   const structured = view.synthesis_structured;

@@ -511,7 +511,7 @@ mod tests {
         assert_eq!(hits(&pool, "zebra").await, 0, "delete trigger");
     }
 
-    /// The backfill statement of 0353, replayed over rows the triggers never saw.
+    /// The backfill statement of 0388, replayed over rows the triggers never saw.
     #[tokio::test]
     async fn the_files_index_backfills_rows_that_predate_it() {
         let pool = crate::testdb::fresh_pool().await;

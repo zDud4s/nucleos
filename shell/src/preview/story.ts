@@ -167,6 +167,14 @@ export const STORY_DECISIONS: OwnerDecision[] = [
     answer: null,
     kind: "decision",
     obsolete_reason: null,
+    origin: "tree_decision",
+    subject: STORY_TREE_ID,
+    closed_reason: null,
+    closed_by: null,
+    closed_at: null,
+    duplicate_of: null,
+    citation: null,
+    proposed_answer: null,
   },
 ];
 

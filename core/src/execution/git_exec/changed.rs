@@ -1,5 +1,5 @@
-//! Which files a commit or a branch changed. Read-only; used by the task-claims code (spec
-//! 2026-10-22 §3): the postgate's `hint_paths` and the land gate's changed-file set.
+//! Which files a commit or a branch changed. Read-only; used by the task-claims code:
+//! the postgate's `hint_paths` and the land gate's changed-file set.
 
 use super::resolution::{git_read, worktree_holding};
 
@@ -91,6 +91,69 @@ pub async fn list_dir_names(
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect())
+}
+
+/// Whether `path` (a file or a directory, taken literally) is in the tree of `branch`. An error when
+/// git cannot read the branch, so "absent" is only ever git's own answer.
+pub async fn path_on_branch(
+    project_root: &std::path::Path,
+    branch: &str,
+    path: &str,
+    deadline: std::time::Instant,
+) -> Result<bool, String> {
+    let rev = format!("refs/heads/{branch}");
+    let listed = git_read(
+        project_root,
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "--name-only",
+            &rev,
+            "--",
+            path,
+        ],
+        deadline,
+    )
+    .await?;
+    if !listed.succeeded() {
+        return Err(format!(
+            "could not look for {path} on {branch}: {}",
+            listed.output_tail
+        ));
+    }
+    Ok(!listed.stdout.trim().is_empty())
+}
+
+/// Whether any commit of `branch` ever touched `path` (taken literally): what tells a deleted file
+/// from one the branch never had.
+pub async fn path_in_branch_history(
+    project_root: &std::path::Path,
+    branch: &str,
+    path: &str,
+    deadline: std::time::Instant,
+) -> Result<bool, String> {
+    let rev = format!("refs/heads/{branch}");
+    let log = git_read(
+        project_root,
+        &[
+            "--literal-pathspecs",
+            "log",
+            "-1",
+            "--format=%H",
+            &rev,
+            "--",
+            path,
+        ],
+        deadline,
+    )
+    .await?;
+    if !log.succeeded() {
+        return Err(format!(
+            "could not read the history of {path} on {branch}: {}",
+            log.output_tail
+        ));
+    }
+    Ok(!log.stdout.trim().is_empty())
 }
 
 /// The worktree that has `branch` checked out, if any (the main checkout counts).

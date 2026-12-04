@@ -73,9 +73,8 @@ export function withMention(
 /**
  * The command being typed at `caret`, or nothing.
  *
- * Only at the very start of the box, which is not a simplification — it is what the CLI does. A
- * slash anywhere else is passed through as ordinary text, so a picker that opened mid-sentence
- * would offer to insert something that then does nothing at all. Verified before this was written:
+ * Only at the very start of the box, because that is what the CLI does: a slash anywhere else is
+ * ordinary text, so a mid-sentence picker would insert something that does nothing.
  * `claude -p "/thing"` answers `Launching skill: thing`, and only for a leading slash.
  *
  * Whitespace ends it, exactly as it ends a mention: once an argument has begun, the name is

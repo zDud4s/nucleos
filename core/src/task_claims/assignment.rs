@@ -1,4 +1,4 @@
-//! Binding assignment (spec 2026-11-21-tickets-despacho, section 4.1-4.3): which claims an
+//! Binding assignment: which claims an
 //! interactive claimer is refused.
 //!
 //! [`check`] is called by `store::claim` and `store::claim_by_id` before the compare-and-swap. It only
@@ -206,10 +206,34 @@ pub(in crate::task_claims) async fn reserved_tree(
     conn: &mut SqliteConnection,
     task_id: i64,
 ) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar("SELECT id FROM tree_jobs WHERE id LIKE ? AND state != 'finished' LIMIT 1")
-        .bind(format!("ticket-{task_id}-%"))
-        .fetch_optional(conn)
-        .await
+    // A conflict ticket of a branch that a ticket's tree carries (`fix/ticket-N`) is covered by the
+    // tree of N: it must not get a tree of its own while that one is live.
+    let key: Option<String> = sqlx::query_scalar("SELECT task_key FROM task_claims WHERE id = ?")
+        .bind(task_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let mut owners = vec![task_id];
+    if let Some(parent) = key
+        .as_deref()
+        .and_then(crate::task_claims::machine::conflict_source)
+        .and_then(crate::task_claims::machine::branch_ticket)
+    {
+        owners.push(parent);
+    }
+    for owner in owners {
+        // GLOB, as `launch::ticket_tree_is_live` does: the attempt must be a number, so a longer or
+        // odd id is never taken for this ticket's tree.
+        let tree: Option<String> =
+            sqlx::query_scalar("SELECT id FROM tree_jobs WHERE id GLOB ? AND state != ? LIMIT 1")
+                .bind(format!("ticket-{owner}-[0-9]*"))
+                .bind(crate::tree_job::model::JOB_TERMINAL_STATE)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if tree.is_some() {
+            return Ok(tree);
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the claimer is a node of the tree: its run (or, for a `job` holder, one of the job's runs)

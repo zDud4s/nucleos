@@ -3,11 +3,9 @@ import { useCallback, useEffect, useState } from "react";
 /**
  * Which providers the owner has taken off the quota notch.
  *
- * **Hidden is what is stored, not shown,** so a provider the sidecar starts reporting later — a
- * subscription bought next month — appears on its own, the way it always did, instead of waiting
- * behind a list somebody wrote before it existed. The sidecar already leaves out a provider that
- * was never signed in on this machine (`sidecars/quota/gemini`); this is for the one that is signed
- * in and still not wanted on the edge of the screen.
+ * **Hidden is what is stored, not shown,** so a provider the sidecar starts reporting later
+ * appears on its own. The sidecar already leaves out a provider never signed in on this machine
+ * (`sidecars/quota/gemini`); this is for one that is signed in and still not wanted.
  *
  * **Drawing only.** The quota brake (`core/src/quota.rs`) reads the readings whatever is ticked
  * here: taking a ring off the screen must not take the brake off the work.

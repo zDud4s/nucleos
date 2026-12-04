@@ -1,7 +1,7 @@
-//! The OS sandbox's single door (spec `2026-09-14-sandbox-de-so-design`, D3, D5, D7, D12).
+//! The OS sandbox's single door.
 //!
 //! Every agent and gate process is meant to start here and nowhere else, so the containment has one
-//! place to live. Phase 1 builds the door and nothing behind it: with no backend, [`spawn`] starts
+//! place to live. With no backend, [`spawn`] starts
 //! the child exactly as the runners do today (own process group, a [`TreeKiller`] that drops before
 //! the child) and the [`SandboxStatus`] says so (`NoBackend`), so the shell can show the banner.
 //!
@@ -30,15 +30,22 @@ pub mod empty_dir;
 pub mod gate;
 #[cfg(test)]
 mod guard;
+pub mod probe;
 pub mod real_run;
 pub mod repo;
+#[cfg(windows)]
+pub(crate) mod win;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use tokio::process::{Child, Command};
+#[cfg(windows)]
+use tokio::process::Child;
+use tokio::process::Command;
+#[cfg(not(windows))]
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
 use crate::process_tree::{TreeKiller, spawn_in_own_group};
 
@@ -47,7 +54,7 @@ pub use crossing::{
     write_crossing,
 };
 
-/// The one environment variable a sandbox never receives: the daemon's control token (D5).
+/// The one environment variable a sandbox never receives: the daemon's control token.
 const CONTROL_TOKEN_VAR: &str = "NUCLEOS_DAEMON_TOKEN";
 
 /// Points git's global config at an empty file inside the unit, so the owner's `~/.gitconfig`
@@ -66,13 +73,13 @@ pub enum Egress {
     Allow(Vec<String>),
 }
 
-/// What a contained unit is granted. Every other path is out of reach (D4).
+/// What a contained unit is granted. Every other path is out of reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
     pub writable: Vec<PathBuf>,
     pub readable: Vec<PathBuf>,
     pub egress: Egress,
-    /// The clean environment of the unit (D5), built from an allow-list. A sandbox never inherits.
+    /// The clean environment of the unit, built from an allow-list. A sandbox never inherits.
     pub env: BTreeMap<String, String>,
     /// Whether [`spawn`] / [`spawn_prepared`] give the child exactly `env` and nothing else. Off in
     /// [`profile_for`]: a runner that builds its own environment keeps it until its wiring turns
@@ -88,7 +95,7 @@ impl Profile {
     }
 }
 
-/// The kind of unit being started: the row of the D4 table, independent of the engine behind it.
+/// The kind of unit being started: the row of the profile table, independent of the engine behind it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
     /// A job node or item working in its tree folder.
@@ -122,9 +129,9 @@ pub struct RunScope {
     pub tree_caches: Vec<PathBuf>,
     /// Directories holding the toolchain; become `PATH` and are readable.
     pub toolchain: Vec<PathBuf>,
-    /// API domains of the engine, taken from its descriptor (D6).
+    /// API domains of the engine, taken from its descriptor.
     pub api_domains: Vec<String>,
-    /// Registry domains for gate profiles: crates.io, npm, the Go proxy, github (D6).
+    /// Registry domains for gate profiles: crates.io, npm, the Go proxy, github.
     pub registry_domains: Vec<String>,
     /// `NUCLEOS_*` variables of the run. The control token is dropped if it is here.
     pub run_env: BTreeMap<String, String>,
@@ -144,7 +151,7 @@ fn sorted_unique(mut items: Vec<String>) -> Vec<String> {
     items
 }
 
-/// The clean environment of D5: an allow-list, with the home and temp folders inside the unit.
+/// The clean environment: an allow-list, with the home and temp folders inside the unit.
 fn clean_env(scope: &RunScope) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for (key, value) in &scope.inherit {
@@ -206,7 +213,7 @@ fn clean_env(scope: &RunScope) -> BTreeMap<String, String> {
     env
 }
 
-/// The profile of a run, from its mode and provision (D3, D4). No engine is consulted.
+/// The profile of a run, from its mode and provision. No engine is consulted.
 pub fn profile_for(scope: &RunScope) -> Profile {
     let mut writable = vec![scope.unit_dir.clone()];
     let mut readable = Vec::new();
@@ -261,7 +268,7 @@ pub fn profile_for(scope: &RunScope) -> Profile {
     }
 }
 
-/// How the sandbox stands, for the shell to show (D7).
+/// How the sandbox stands, for the shell to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxStatus {
     /// Phases 1-3a: the door exists, nothing contains yet.
@@ -317,13 +324,42 @@ pub fn switch_dir() -> Option<PathBuf> {
         .map(|dirs| dirs.config_dir().to_path_buf())
 }
 
-/// The status given the directory holding the switch file.
-pub fn status_with(config_dir: Option<&Path>) -> SandboxStatus {
-    if config_dir.is_some_and(switch_is_off) {
+/// False until phase 3b is done: no computed status takes effect, so nothing is armed and no
+/// refusal reaches production.
+const BACKEND_WIRED: bool = false;
+
+/// The status the findings of `--sandbox-probe` justify: [`SandboxStatus::Armed`] only when both
+/// the probe and the daemon-side checks found nothing; else refused, naming the first place.
+pub fn judge(probe: &[probe::Finding], daemon: &[probe::Finding]) -> SandboxStatus {
+    let mut findings = probe.iter().chain(daemon);
+    let Some(first) = findings.next() else {
+        return SandboxStatus::Armed;
+    };
+    let mut reason = format!("sandbox recusada: {} em {}", first.why, first.place);
+    let more = findings.count();
+    if more > 0 {
+        reason.push_str(&format!(" (e mais {more})"));
+    }
+    SandboxStatus::Refused { reason }
+}
+
+/// What the daemon reports: the switch wins, and `computed` counts only once a backend is wired.
+fn effective(off: bool, computed: SandboxStatus) -> SandboxStatus {
+    if off {
         SandboxStatus::Off
+    } else if BACKEND_WIRED {
+        computed
     } else {
         SandboxStatus::NoBackend
     }
+}
+
+/// The status given the directory holding the switch file.
+pub fn status_with(config_dir: Option<&Path>) -> SandboxStatus {
+    effective(
+        config_dir.is_some_and(switch_is_off),
+        SandboxStatus::NoBackend,
+    )
 }
 
 /// The status as the daemon sees it now.
@@ -331,13 +367,159 @@ pub fn status() -> SandboxStatus {
     status_with(switch_dir().as_deref())
 }
 
+/// The child a [`Contained`] holds. Off Windows it is the tokio child, unchanged.
+#[cfg(not(windows))]
+pub type ContainedChild = Child;
+
+/// Boxed stdio of a [`ContainedChild`] on Windows, where a child is either a plain tokio child or a
+/// sandboxed one whose pipes are named pipes.
+#[cfg(windows)]
+pub type BoxedWrite = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
+#[cfg(windows)]
+pub type BoxedRead = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
+
+/// The child a [`Contained`] holds on Windows: a plain tokio child (no backend), or the sandboxed
+/// child of `win::launch`, which only its job can kill or enumerate.
+#[cfg(windows)]
+pub enum ContainedChild {
+    Plain(Child),
+    Win(win::launch::WinChild),
+}
+
+/// How a runner takes the stdio of a [`ContainedChild`], on both platforms.
+pub trait ChildStdio {
+    type Stdin;
+    type Stdout;
+    type Stderr;
+    fn take_stdin(&mut self) -> Option<Self::Stdin>;
+    fn take_stdout(&mut self) -> Option<Self::Stdout>;
+    fn take_stderr(&mut self) -> Option<Self::Stderr>;
+}
+
+#[cfg(not(windows))]
+impl ChildStdio for Child {
+    type Stdin = ChildStdin;
+    type Stdout = ChildStdout;
+    type Stderr = ChildStderr;
+    fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.stdin.take()
+    }
+    fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.stdout.take()
+    }
+    fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.stderr.take()
+    }
+}
+
+#[cfg(windows)]
+impl ChildStdio for ContainedChild {
+    type Stdin = BoxedWrite;
+    type Stdout = BoxedRead;
+    type Stderr = BoxedRead;
+    fn take_stdin(&mut self) -> Option<BoxedWrite> {
+        match self {
+            Self::Plain(c) => c.stdin.take().map(|s| Box::new(s) as BoxedWrite),
+            Self::Win(w) => w
+                .take_stdin()
+                .ok()
+                .flatten()
+                .map(|s| Box::new(s) as BoxedWrite),
+        }
+    }
+    fn take_stdout(&mut self) -> Option<BoxedRead> {
+        match self {
+            Self::Plain(c) => c.stdout.take().map(|s| Box::new(s) as BoxedRead),
+            Self::Win(w) => w
+                .take_stdout()
+                .ok()
+                .flatten()
+                .map(|s| Box::new(s) as BoxedRead),
+        }
+    }
+    fn take_stderr(&mut self) -> Option<BoxedRead> {
+        match self {
+            Self::Plain(c) => c.stderr.take().map(|s| Box::new(s) as BoxedRead),
+            Self::Win(w) => w
+                .take_stderr()
+                .ok()
+                .flatten()
+                .map(|s| Box::new(s) as BoxedRead),
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn drain_pipe(
+    pipe: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        match pipe.read_to_end(&mut buf).await {
+            Ok(_) => {}
+            // The client closing its end is the end of the stream.
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(buf)
+}
+
+#[cfg(windows)]
+impl ContainedChild {
+    pub fn id(&self) -> Option<u32> {
+        match self {
+            Self::Plain(c) => c.id(),
+            Self::Win(w) => Some(w.id()),
+        }
+    }
+
+    pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        use std::os::windows::process::ExitStatusExt;
+        match self {
+            Self::Plain(c) => c.wait().await,
+            Self::Win(w) => w.wait_async().await.map(std::process::ExitStatus::from_raw),
+        }
+    }
+
+    /// Starts killing the child; a sandboxed one dies with its whole job.
+    pub fn start_kill(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(c) => c.start_kill(),
+            Self::Win(w) => w.kill(),
+        }
+    }
+
+    pub async fn wait_with_output(self) -> io::Result<std::process::Output> {
+        use std::os::windows::process::ExitStatusExt;
+        match self {
+            Self::Plain(c) => c.wait_with_output().await,
+            Self::Win(mut w) => {
+                drop(w.take_stdin()?);
+                let (out, err) = (w.take_stdout()?, w.take_stderr()?);
+                let (stdout, stderr) = tokio::try_join!(drain_pipe(out), drain_pipe(err))?;
+                let code = w.wait_async().await?;
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(code),
+                    stdout,
+                    stderr,
+                })
+            }
+        }
+    }
+}
+
 /// A started child and the killer of its whole tree.
 ///
 /// **Field order is load-bearing**: fields drop in declaration order and the killer has to run
 /// before the child is dropped, so it stays first.
+///
+/// A sandboxed Windows child carries its job (inside the child, see [`Contained::job`]) and has no
+/// `killer`: its kill and its tree enumeration go through the job only, never a PID snapshot.
 pub struct Contained {
     pub killer: Option<TreeKiller>,
-    pub child: Child,
+    pub child: ContainedChild,
 }
 
 impl Contained {
@@ -345,10 +527,30 @@ impl Contained {
         self.child.id()
     }
 
+    /// The kill-on-close job of a sandboxed child; `None` for a plain one.
+    #[cfg(windows)]
+    pub fn job(&self) -> Option<&win::job::Job> {
+        match &self.child {
+            ContainedChild::Win(w) => Some(w.job()),
+            ContainedChild::Plain(_) => None,
+        }
+    }
+
+    /// Every process of a sandboxed child's tree, listed by the job. `None` for a plain child, whose
+    /// tree the [`TreeKiller`] owns.
+    #[cfg(windows)]
+    pub fn tree_pids(&self) -> Option<io::Result<Vec<u32>>> {
+        self.job().map(win::job::Job::process_ids)
+    }
+
     /// Kills the child and everything it started, now.
     pub fn kill_now(&mut self) {
         if let Some(killer) = self.killer.as_mut() {
             killer.kill_now();
+        }
+        #[cfg(windows)]
+        if let ContainedChild::Win(w) = &self.child {
+            let _ = w.kill();
         }
     }
 
@@ -367,12 +569,16 @@ impl Contained {
         if let Some(killer) = self.killer.as_mut() {
             killer.reap();
         }
+        #[cfg(windows)]
+        if let ContainedChild::Win(w) = &self.child {
+            let _ = w.kill();
+        }
     }
 }
 
 /// Gives `command` exactly the profile's environment: everything else is cleared, and the control
 /// token is dropped even if the caller had set it. Folders the env names (home, temp) and the empty
-/// global git config are created here, best effort, because the scope itself creates nothing (D13).
+/// global git config are created here, best effort, because the scope itself creates nothing.
 fn apply_profile_env(command: &mut Command, profile: &Profile) {
     for key in ["HOME", "TEMP", "TMPDIR"] {
         if let Some(dir) = profile.env.get(key) {
@@ -406,7 +612,57 @@ fn launch(mut command: Command, profile: &Profile) -> io::Result<Contained> {
     command.kill_on_drop(true);
     let child = command.spawn()?;
     let killer = child.id().map(TreeKiller::new);
+    #[cfg(windows)]
+    let child = ContainedChild::Plain(child);
     Ok(Contained { killer, child })
+}
+
+/// The daemon binary's door to `win::grants::grant_project_objects`, which says what it does:
+/// nothing when the sandbox is not installed. `Ok(true)` only when the entry is in place.
+/// Blocking.
+#[cfg(windows)]
+pub fn grant_project_objects(
+    data_dir: &std::path::Path,
+    project_root: &std::path::Path,
+) -> io::Result<bool> {
+    win::grants::grant_project_objects(data_dir, project_root)
+        .map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// The Windows launch: the child starts suspended in its kill-on-close job and is resumed
+/// there. Not reached from production: [`launch`] never calls it until the backend is armed.
+/// A failed logon is returned as it is and never retried.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn spawn_windows(spec: &win::launch::LaunchSpec) -> io::Result<Contained> {
+    // The WFP filters bake the daemon port in: refuse before any logon when the daemon moved.
+    // No readable data dir or no recorded ports means unknown, which is allowed.
+    if let Some(message) = crate::data_dir::data_dir()
+        .ok()
+        .and_then(|dir| win::install::ports_mismatch(&dir))
+    {
+        return Err(io::Error::other(message));
+    }
+    let child = win::launch::launch(spec).map_err(|e| match e {
+        win::launch::LaunchError::Setup(e) => e,
+        // The typed error stays the `io::Error`'s source: a pool downcasts it to
+        // `win::launch::LaunchError` and reads `class` (quarantine / wait) without parsing text.
+        other => io::Error::other(other),
+    })?;
+    Ok(Contained {
+        killer: None,
+        child: ContainedChild::Win(child),
+    })
+}
+
+/// The class of a failed logon behind an error from [`spawn_windows`], if it was one.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn logon_class_of(e: &io::Error) -> Option<win::launch::LogonClass> {
+    match e.get_ref()?.downcast_ref::<win::launch::LaunchError>()? {
+        win::launch::LaunchError::Logon { class, .. } => Some(*class),
+        win::launch::LaunchError::Setup(_) => None,
+    }
 }
 
 /// Starts `argv` in `cwd` with piped stdio, under `profile`.
@@ -794,6 +1050,30 @@ mod tests {
             !seen.contains("secret"),
             "the token reached the child: {seen}"
         );
+    }
+
+    #[test]
+    fn armed_requires_the_probe_and_the_daemon_checks() {
+        let bad = [probe::Finding::new("C:\\tools", "it can be written")];
+        assert_eq!(judge(&[], &[]), SandboxStatus::Armed);
+        assert!(judge(&bad, &[]).refuses_runs());
+        assert!(judge(&[], &bad).refuses_runs());
+        // Until a backend is wired, no verdict takes effect.
+        assert_eq!(effective(false, judge(&[], &[])), SandboxStatus::NoBackend);
+        assert_eq!(effective(false, judge(&bad, &[])), SandboxStatus::NoBackend);
+        assert_eq!(effective(true, judge(&bad, &[])), SandboxStatus::Off);
+    }
+
+    #[test]
+    fn refused_has_a_banner_naming_the_exact_place() {
+        let findings = [
+            probe::Finding::new("C:\\tools\\bin", "it can be written"),
+            probe::Finding::new("C:\\other", "it can be listed"),
+        ];
+        let banner = judge(&findings, &[]).banner().expect("a banner");
+        assert!(banner.contains("C:\\tools\\bin"), "{banner}");
+        assert!(banner.contains("it can be written"), "{banner}");
+        assert!(banner.contains("(e mais 1)"), "{banner}");
     }
 
     #[tokio::test]

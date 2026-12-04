@@ -128,7 +128,7 @@
     },
     "embedding_model": {
       "default": "qwen3-embedding:0.6b",
-      "description": "The Ollama model that embeds knowledge rows (spec 5.4, D6). Embeddings are always local:\nno text of a project leaves the machine for this.",
+      "description": "The Ollama model that embeds knowledge rows. Embeddings are always local:\nno text of a project leaves the machine for this.",
       "type": "string"
     },
     "hosted_assistant_model": {
@@ -185,7 +185,7 @@
     },
     "model_prices": {
       "default": {},
-      "description": "Vendor-published prices, USD per million tokens, keyed by normalised model id. Written by the\ndaemon's price refresh, never by hand: there is no hand-kept price catalogue (owner,\n2026-10-17). Read per request like the rest of this document, so a refresh needs no restart.\n\nAny shape is accepted, and converted entry by entry: a wrong type in one price costs that\nentry and never the document, because model routing must not depend on it (owner,\n2026-10-18). See [`PriceTable`]."
+      "description": "Vendor-published prices, USD per million tokens, keyed by normalised model id. Written by the\ndaemon's price refresh, never by hand: there is no hand-kept price catalogue (owner decision).\nRead per request like the rest of this document, so a refresh needs no restart.\n\nAny shape is accepted, and converted entry by entry: a wrong type in one price costs that\nentry and never the document, because model routing must not depend on it (owner decision).\nSee [`PriceTable`]."
     },
     "plan_model": {
       "default": null,
@@ -198,7 +198,7 @@
     },
     "prices_as_of": {
       "default": null,
-      "description": "When the vendors' price pages were last read (`YYYY-MM-DD`), or `None` when they never have\nbeen. Written by the daemon's own price refresh ([`crate::price_refresh`]), the only writer\nof the prices since `scripts/refresh-models.py` stopped writing them. Shown beside every\nestimated cost so its age is visible (spec devtime §4.4).",
+      "description": "When the vendors' price pages were last read (`YYYY-MM-DD`), or `None` when they never have\nbeen. Written by the daemon's own price refresh ([`crate::price_refresh`]), the only writer\nof the prices since `scripts/refresh-models.py` stopped writing them. Shown beside every\nestimated cost so its age is visible.",
       "type": [
         "string",
         "null"

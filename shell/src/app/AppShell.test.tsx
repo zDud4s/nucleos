@@ -25,13 +25,10 @@ beforeEach(() => {
 });
 
 /**
- * The whole app, every time, and that is the point of this file.
- *
- * The palette's own rules are unit-tested in `ui/Palette.test.tsx`. What cannot
- * be proven there is the only claim anybody actually cares about — that the
- * chord works on a page that has no palette of its own, and reaches every
- * destination the rail has — and proving it needs the real shell, the real rail
- * and the real router.
+ * The whole app, every time, on purpose. The palette's own rules are unit-tested in
+ * `ui/Palette.test.tsx`; what cannot be proven there is that the chord works on a page with no
+ * palette of its own and reaches every destination the rail has, which needs the real shell, rail
+ * and router.
  */
 const PALETTE = { name: "Go to anything" };
 const GO_TO = "Go to anything, Ctrl K";
@@ -47,9 +44,7 @@ describe("AppShell - the chord", () => {
     await renderApp({ initialPath: "/" });
     await screen.findByRole("navigation", { name: "Sections" });
 
-    // Home has no palette of its own and never had one. That is the whole
-    // ticket: the fastest path in the app used to work on two screens out of
-    // twenty-eight.
+    // Home has no palette of its own, so this proves the chord is global.
     expect(screen.queryByRole("dialog", PALETTE)).toBeNull();
 
     chord("ctrlKey");
@@ -218,5 +213,45 @@ describe("AppShell - the quota notch", () => {
     await waitFor(() => expect(daemon.apiFetch).toHaveBeenCalled());
     expect(daemon.apiFetch).not.toHaveBeenCalledWith("/quota");
     expect(document.querySelector(".quota-notch")).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------ voice shortcuts, any tab -- */
+
+describe("AppShell - the voice shortcuts", () => {
+  const CHORDS = { hotkey: "Ctrl+Alt+D", memo_hotkey: "Ctrl+Alt+M", conversation_hotkey: "Ctrl+Alt+C", capture_hotkey: "Ctrl+Alt+N" };
+  const registrations = () =>
+    vi.mocked(invoke).mock.calls.filter(([command]) => command === "voice_register_hotkeys");
+
+  function withVoiceConfig() {
+    const rest = daemonFetch(daemonState());
+    daemon.apiFetch.mockImplementation(async (path: string, init?: RequestInit) =>
+      path.startsWith("/voice/config") ? CHORDS : rest(path, init),
+    );
+    // The `invoke` mock is module-wide and nothing resets it between tests: without this the second
+    // test counts the first test's registration too.
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockImplementation(async (command: string) =>
+      command === "voice_register_hotkeys" ? [] : command === "notch_mode" ? "global" : null,
+    );
+  }
+
+  it("registers the chords with the Voz tab never mounted", async () => {
+    withVoiceConfig();
+    await renderApp({ initialPath: "/" });
+    await screen.findByRole("navigation", { name: "Sections" });
+    await waitFor(() => expect(registrations()).toHaveLength(1));
+    expect(registrations()[0][1]).toEqual({
+      dictation: "Ctrl+Alt+D", memo: "Ctrl+Alt+M", conversation: "Ctrl+Alt+C", capture: "Ctrl+Alt+N",
+    });
+  });
+
+  it("does not register a second time when the Voz tab mounts", async () => {
+    withVoiceConfig();
+    await renderApp({ initialPath: "/voice" });
+    await screen.findByRole("navigation", { name: "Sections" });
+    await waitFor(() => expect(registrations()).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(registrations()).toHaveLength(1);
   });
 });

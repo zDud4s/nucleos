@@ -1,4 +1,4 @@
-//! A tree job that waits for another tree to land ("after", spec 2026-11-18-tree-launch-after).
+//! A tree job that waits for another tree to land ("after").
 //!
 //! `POST /trees` with `after: <tree id>` stores the job with a mark in `manifest.extra["after"]`
 //! (`{tree, since, reason}`) and starts no root run: the job stays `open`, holds no admission slot
@@ -56,7 +56,7 @@ pub fn view(job: &TreeJob) -> Value {
     }
 }
 
-/// What a predecessor's state means for the job that waits on it (spec D3).
+/// What a predecessor's state means for the job that waits on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     /// The predecessor is done: the waiting job may start.
@@ -94,8 +94,8 @@ pub fn evaluate(pred: &TreeJob, successor_branch: Option<&str>) -> Verdict {
             }
         }
         Some("held") => {
-            // Q3: an empty tree has nothing to wait for. Q2: held work is on its feature branch, so
-            // only a successor on that same branch builds on it.
+            // An empty tree has nothing to wait for; held work is on its feature branch, so only a
+            // successor on that same branch builds on it.
             let empty = extra.get("empty").and_then(Value::as_bool) == Some(true);
             let same_branch =
                 successor_branch.is_some() && successor_branch == pred.feature_branch.as_deref();
@@ -216,7 +216,7 @@ async fn note_reason(state: &AppState, job_id: &str, reason: &str) -> Result<(),
 /// The refusal `POST /trees` answers with: a status and an `{error}` body.
 pub(super) type Refusal = (StatusCode, Json<Value>);
 
-/// The D5 rules of `after` at launch. `Ok(Some((tree, reason)))` when the job must wait,
+/// The rules of `after` at launch. `Ok(Some((tree, reason)))` when the job must wait,
 /// `Ok(None)` when no `after` was asked (blank counts as absent) or the predecessor is already
 /// satisfied (the root starts at once, no mark), a refusal otherwise.
 pub(super) async fn at_launch(

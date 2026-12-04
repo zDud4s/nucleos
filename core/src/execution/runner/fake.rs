@@ -3,9 +3,6 @@
 use super::*;
 
 /// What a run was launched WITH, as opposed to what it went on to do.
-///
-/// Its own type rather than four loose fields, because the four answer one question together --
-/// does this run start with a past?
 #[cfg(any(test, feature = "testkit"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -24,7 +21,7 @@ pub type JobMcpLaunch = (Option<std::path::PathBuf>, Option<i64>, Option<Vec<Str
 #[derive(Default)]
 pub struct FakeCommandRunner {
     pub canned: std::sync::Mutex<Option<RunOutcome>>,
-    // Set by Task 4's cancellation/timeout tests to simulate a slow/hung run.
+    // Set by the cancellation/timeout tests to simulate a slow/hung run.
     pub delay: std::sync::Mutex<Option<std::time::Duration>>,
     pub last_permission: std::sync::Mutex<Option<Permission>>,
     /// The prompt the launch was handed. Recorded because a turn's prompt is not always the text
@@ -59,9 +56,7 @@ pub struct FakeCommandRunner {
     pub last_env: std::sync::Mutex<Option<Vec<(String, String)>>>,
     /// Which model and effort the launch was handed. Recorded because there is nowhere else to
     /// observe them: `cli_args` proves the flags are BUILT from a request, and this proves the
-    /// request a conversation produces carries what that conversation chose. Between the two there
-    /// used to be a gap wide enough for `model: None` to sit in unnoticed for the life of the
-    /// feature.
+    /// request a conversation produces carries what that conversation chose.
     pub last_model: std::sync::Mutex<Option<Option<String>>>,
     pub last_effort: std::sync::Mutex<Option<Option<String>>>,
     /// Recorded for the reason `last_model` is: `cli_args` proves the flags are built out of a
@@ -74,19 +69,7 @@ pub struct FakeCommandRunner {
     pub last_denied_tools: std::sync::Mutex<Option<Vec<String>>>,
     pub last_session_name: std::sync::Mutex<Option<Option<String>>>,
     /// Test-only: whether this double answers `authored_prompt` the way `ClaudeCliRunner` does.
-    ///
-    /// `false` by default, and that default is the honest one: a fake builds no argument vector, so
-    /// the trait's own reasoning applies to it unchanged — it leaves `runs.authored_prompt_chars`
-    /// NULL, exactly as the local model and the Codex CLI do, and every existing test here wants
-    /// precisely that.
-    ///
-    /// Turned on by the handful of tests asking a question about a LAUNCH SITE rather than about a
-    /// runner: does this launcher record what it wrote into the prompt, and does it record the right
-    /// figure? There is no other way to ask it. The one runner that answers `Some(_)` is the one
-    /// that spawns a real `claude`, so a test wanting the recording to happen would have to spawn a
-    /// process — and what it would then be testing is the CLI's presence on the machine, not the
-    /// call this daemon makes. The arithmetic itself is not on trial here; it is pinned against the
-    /// real function in `runner`'s own tests.
+    /// `false` by default, as for any runner that builds no argument vector (the column stays NULL).
     pub prices_its_prompt: bool,
     /// Test-only: whether this double answers `honours_max_budget` the way `ClaudeCliRunner` does.
     /// `false` by default, which is the trait's own answer and the one a Codex daemon gives.
@@ -103,49 +86,23 @@ pub struct FakeCommandRunner {
     /// Test-only: count of run_prompt invocations.
     pub calls: std::sync::Mutex<u32>,
     /// Test-only: how the last call was launched.
-    ///
-    /// `runs.rs`'s context handoff is why this exists. Its successor was launched
-    /// `--resume <predecessor> --fork-session`, which copies a conversation rather than ending one,
-    /// and nothing here could see it: this fake recorded the environment and the outcome, never the
-    /// session shape, so a run inheriting everything looked exactly like one inheriting nothing. It
-    /// took a live CLI to notice.
     pub last_launch: std::sync::Mutex<Option<Launch>>,
     /// Test-only: whether a living process was STOPPED rather than allowed to end.
-    ///
-    /// Set by a guard the fake's own future holds, and disarmed just before that future returns —
-    /// so it says "this was dropped mid-flight" and not merely "this finished". Nothing else can
-    /// tell those apart from outside, and the difference is the whole of what a cancel has to do.
     pub stopped_early: std::sync::Arc<std::sync::Mutex<bool>>,
     /// Test-only: the turns written to a living process's stdin after the one it was launched with.
-    ///
-    /// Recorded because a later turn's pictures can only be observed here: they travel down a
-    /// channel into a task that writes them to a pipe, and a run given them and not steerable drops
-    /// them without a word.
     pub later_turns: std::sync::Mutex<Vec<LaterTurn>>,
     /// Test-only: the queue a plan node writes, taken by the first call that is given a handoff
-    /// directory.
-    ///
-    /// Written into the directory named by `NUCLEOS_JOB_ARTIFACTS`, exactly where a real plan node
-    /// would put it — so a test of the job chain goes through the env plumbing and reads the queue
-    /// off disk, instead of reaching around both to seed a queue the daemon never saw. Taken rather
-    /// than copied, because only the first node of a job plans: an implement node that rewrote the
-    /// queue it is working from is a fiction no real run can produce.
+    /// directory. Written into `NUCLEOS_JOB_ARTIFACTS` and taken, not copied: only a job's first
+    /// node plans.
     pub plan_to_write: std::sync::Mutex<Option<String>>,
     /// Test-only: a scripted agent. `(marker, path, contents)` — a run whose PROMPT contains the
     /// marker writes `contents` to `path` inside the checkout it was handed.
     ///
-    /// **Keyed on the prompt and not on the order of calls**, which is the whole point. Two items of
-    /// one batch start as two spawned tasks and reach this in whatever order the runtime picks, so a
-    /// queue taken one entry per call would hand item 3's file to item 1 about half the time, and
-    /// the test built on it would be measuring the scheduler's mood. The prompt carries the item's
-    /// description, which is the one thing that identifies the item from in here.
-    ///
-    /// It writes and does NOT commit, because that is what a real implement node does: the prompt
-    /// tells it to leave the tree uncommitted and `merge_item` is what commits. A double that
-    /// committed would put a fixture back to asserting something no code does.
+    /// Keyed on the prompt, not call order, since batch items reach the runner in any order. It
+    /// writes and does NOT commit, as a real implement node leaves that to `merge_item`.
     pub writes: std::sync::Mutex<Vec<(String, String, String)>>,
     /// Test-only: whole answers the process gives with no line written to its stdin -- what the CLI
-    /// does when a background task ends between turns (spike 2026-10-05 (c)). Each string is one
+    /// does when a background task ends between turns. Each string is one
     /// answer's stdout; it is split into turn events like any other answer.
     pub unprompted: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
 }
@@ -156,10 +113,8 @@ impl CommandRunner for FakeCommandRunner {
     /// `None` unless a test has explicitly asked this double to stand in for the CLI runner here —
     /// see [`FakeCommandRunner::prices_its_prompt`] for why that is opt-in and what it is for.
     ///
-    /// When it is asked, it answers through the very same free function `ClaudeCliRunner` calls, so
-    /// the double cannot come to price a request differently from the runner it is standing in for.
-    /// A second copy of that arithmetic living in the test double would be a test that keeps passing
-    /// after the production rule changes underneath it.
+    /// When asked, it answers through the same free function `ClaudeCliRunner` calls, so the double
+    /// cannot price a request differently.
     fn authored_prompt(
         &self,
         request: &RunRequest,
@@ -178,16 +133,9 @@ impl CommandRunner for FakeCommandRunner {
     /// The live-process door, so a conversation that keeps its CLI is exercised in tests rather than
     /// only in production.
     ///
-    /// Without this the default would delegate to `run_prompt`, which sends no turn events at all —
-    /// and a rooted chat turn would sit waiting for a boundary that never came, fail, and still let
-    /// every existing assertion pass, because those look at what the runner was HANDED. That is the
-    /// worst shape a gap can have.
-    ///
-    /// It answers the opening turn and then one more for every line written to its stdin, which is
-    /// what a real process does. A fresh `TurnSplitter` per turn, unlike the CLI runner's one across
-    /// the whole stream: a canned outcome is one answer repeated, so a shared splitter would report
-    /// every turn after the first as having cost nothing — true of the CLI's running total, and
-    /// nonsense for a double whose whole job is to be legible.
+    /// It answers the opening turn and then one more per line written to its stdin, with a fresh
+    /// `TurnSplitter` per turn: a canned outcome is one answer repeated, so a shared splitter would
+    /// report every later turn as free.
     async fn run_prompt_with_turns(
         &self,
         mut request: RunRequest,

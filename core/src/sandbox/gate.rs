@@ -1,4 +1,4 @@
-//! Gate processes through the sandbox door (spec `2026-09-14-sandbox-de-so-design`, D3, D13).
+//! Gate processes through the sandbox door.
 //!
 //! The gate runner lives in `nucleos-base`, below this crate, so it cannot name the door; it takes
 //! a launcher instead (`nucleos_base::gate::Launch`). This module is the launcher every caller in
@@ -13,7 +13,7 @@
 //!   to no one: the profile's `writable` never holds it. Nothing here says the queue gate is
 //!   contained, and with no backend nothing is enforced either way.
 //!
-//! D13: this only builds a scope. It creates no folder and reads no environment.
+//! This only builds a scope. It creates no folder and reads no environment.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -52,6 +52,17 @@ pub fn gate_profile(mode: RunMode, dir: &Path) -> Profile {
 fn start(command: Command, profile: &Profile) -> io::Result<Launched> {
     let contained = spawn_prepared(command, profile)?;
     let super::Contained { killer, child } = contained;
+    #[cfg(windows)]
+    let child = match child {
+        super::ContainedChild::Plain(child) => child,
+        // A sandboxed child's pipes are not tokio's own; the gate runner is wired in the arming step.
+        super::ContainedChild::Win(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the gate runner cannot drive a sandboxed Windows child yet",
+            ));
+        }
+    };
     Ok(Launched { killer, child })
 }
 

@@ -280,7 +280,7 @@ pub async fn propose_action(
     };
     // The ceiling check, inside the write transaction. The proposal insert above took SQLite's write
     // lock, so no other proposal can commit between this count and the action insert below — two
-    // concurrent proposals can no longer both pass at `ceiling - 1`. The proposal just created has
+    // concurrent proposals cannot both pass at `ceiling - 1`. The proposal just created has
     // no action row yet, so it is not counted. Returning drops the transaction: it rolls back.
     if let Some(ceiling) = ceiling {
         let open: i64 = sqlx::query_scalar(OPEN_ACTIONS_SQL)
@@ -547,6 +547,10 @@ pub async fn refuse_action(pool: &sqlx::SqlitePool, proposal_id: i64) -> sqlx::R
     .bind(chrono::Utc::now().to_rfc3339())
     .bind(proposal_id)
     .execute(pool)
-    .await
-    .map(|_| ())
+    .await?;
+    // A refusal after the run ended is a lesson the run's own row could not hold.
+    if let Err(e) = crate::distill::team::enqueue_team_refusal(pool, proposal_id).await {
+        tracing::warn!(proposal_id, error = %e, "could not queue a late refusal for distillation");
+    }
+    Ok(())
 }

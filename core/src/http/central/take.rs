@@ -1,6 +1,6 @@
 //! `POST /central/projects/{uid}/take` and `GET /central/clone-default`: taking a project over on
 //! this daemon ("continue elsewhere") and the folder a first-time clone would go into. Both act on
-//! the daemon they hit and no other machine, so the control token and an owner device (Ruling 10)
+//! the daemon they hit and no other machine, so the control token and an owner device
 //! may call them; every other `/central` route stays with `require_control`. Thin over
 //! `crate::central::take` and `crate::central::clone`.
 

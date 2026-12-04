@@ -14,11 +14,8 @@ import { ModeSwitch } from "./ModeSwitch";
  * with the same function the page uses would agree with itself whatever either one said.
  * `lib/mode.test.ts` is where the words themselves are pinned.
  *
- * Short, and it used to be the whole consequence sentence — "alpha acts on its own — 3 of 4
- * proposal slots, no approval", 52 characters inside a segment of a fixed track. It wrapped,
- * and the roster row grew from 90.6 to 125.0 pixels while armed: the button moving out from
- * under a pointer that has four seconds left to press it a second time. The sentence is the
- * caller's to print under the control now; this is what the segment says.
+ * Short on purpose: a long label wraps inside the fixed track and moves the button under the
+ * pointer while armed. The consequence sentence is the caller's to print under the control.
  */
 const LABEL = "Let alpha act";
 
@@ -74,8 +71,7 @@ describe("ModeSwitch", () => {
     const shadow = within(group).getByRole("button", { name: "Watch in shadow" });
     const act_ = within(group).getByRole("button", { name: "Let it act" });
 
-    // The verbs, and only the verbs — never `off / shadow / active`, which is
-    // what the project page used to say about the same decision.
+    // The verbs, and only the verbs — never `off / shadow / active`.
     expect(within(group).getAllByRole("button")).toHaveLength(3);
 
     // One pressed segment: the setting now. The other is an offer.
@@ -311,9 +307,8 @@ describe("ModeSwitch", () => {
    * and a paragraph it has no reason to associate with the button.
    *
    * Rendered through a caller because the class swap is the caller's: the element is in the
-   * document the whole time and only its visibility changes. That is the change this case
-   * pins — it used to assert the attribute was absent at rest, which was the bug written
-   * down as a guarantee.
+   * document the whole time and only its visibility changes. This case pins that the
+   * description is present at rest.
    */
   it("the armed segment is described at rest and announced on arm", () => {
     function Caller() {
@@ -416,8 +411,7 @@ describe("ModeSwitch", () => {
       />,
     );
 
-    // Changed from "aria-disabled, and does nothing": it is no longer locked, so it keeps the
-    // description that says what is missing but is not inert.
+    // Not locked: it keeps the description that says what is missing but is not inert.
     const offer = screen.getByRole("button", { name: "Let it act" });
     expect(offer.getAttribute("aria-disabled")).toBeNull();
     expect((offer as HTMLButtonElement).disabled).toBe(false);

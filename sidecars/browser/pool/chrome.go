@@ -19,9 +19,8 @@ import (
 // the four halves of that sentence are assembled: a proxy, a command line, a CDP connection and a
 // driver.
 //
-// The order below is load-bearing and each step is fatal, for spec §6.2a's reason: a browser that is
-// up while part of its fence is not is indistinguishable, from the outside, from a browser that is
-// properly fenced.
+// The order below is load-bearing and each step is fatal: a browser that is up while part of its
+// fence is not is indistinguishable, from the outside, from a properly fenced one.
 type ChromeLauncher struct {
 	// ExecutablePath is the pinned Chromium (launch.Install.ExecutablePath).
 	ExecutablePath string
@@ -47,8 +46,7 @@ func (l ChromeLauncher) Launch(ctx context.Context, dir string, policy fence.Pol
 }
 
 // LaunchVisible is Launch with a window: the same proxy, the same fence, the same CDP policy, only
-// without --headless=new (see launch.Options.Visible). The panel wiring that shows the window is
-// not here yet.
+// without --headless=new (see launch.Options.Visible).
 func (l ChromeLauncher) LaunchVisible(ctx context.Context, dir string, policy fence.Policy) (Instance, error) {
 	return l.launch(ctx, dir, policy, true)
 }
@@ -84,8 +82,8 @@ func (l ChromeLauncher) launch(ctx context.Context, dir string, policy fence.Pol
 	driver, err := chrome.Connect(ctx, conn, policy)
 	if err != nil {
 		// The browser is up and the fence is not. It does not get to stay up: this is the one
-		// failure spec §6.2a names, and leaving the process behind would leave an unfenced browser
-		// holding the profile.
+		// failure that must never happen, and leaving the process behind would leave an unfenced
+		// browser holding the profile.
 		instance.stop(ctx)
 		return nil, err
 	}
@@ -99,13 +97,9 @@ func (l ChromeLauncher) launch(ctx context.Context, dir string, policy fence.Pol
 
 // LaunchHuman starts a headful browser over a profile directory, with no fence at all.
 //
-// The missing proxy is spec §6.4 and not an oversight: the restrictions exist because an agent is
-// acting, and the whole point of a handover is that a person is. Fencing this window would block the
-// POST that submits the login the handover was requested for.
-//
-// The asymmetry with Launch is worth stating rather than inferring — one of these functions builds a
-// browser that may be trusted with the owner's cookies because nothing may act in it, and the other
-// builds one that may be trusted because only the owner can.
+// The missing proxy is not an oversight: the restrictions exist because an agent is acting, and the
+// point of a handover is that a person is. Fencing this window would block the POST that submits the
+// login the handover was requested for.
 func (l ChromeLauncher) LaunchHuman(ctx context.Context, dir string) (Instance, error) {
 	lifetime, cancel := context.WithCancel(context.Background())
 	instance := &humanInstance{cancel: cancel}
@@ -127,9 +121,8 @@ func (l ChromeLauncher) LaunchHuman(ctx context.Context, dir string) (Instance, 
 
 	human, err := chrome.ConnectHuman(ctx, conn)
 	if err != nil {
-		// A headful browser whose recorder never attached is a login whose chain cannot be granted
-		// (spec §5.3a). Refused rather than opened: the person would do the work and be offered
-		// nothing to keep, which is worse than being told to try again.
+		// A headful browser whose recorder never attached is a login whose chain cannot be granted.
+		// Refused rather than opened: the person would do the work and be offered nothing to keep.
 		instance.stop(ctx)
 		return nil, err
 	}
@@ -165,14 +158,13 @@ func (i *chromeInstance) Shutdown(ctx context.Context) { i.stop(ctx) }
 //
 // # Why it closes before it kills
 //
-// Spec §4.2 measured this: with Browser.close everything in the profile survives the cycle, and with
-// a kill a write from seconds earlier comes back empty — Chrome only flushes the profile on a
-// graceful close. The profile is the identity, so the difference between the two is whether a login
-// the person made minutes ago is still there next time.
+// With Browser.close everything in the profile survives the cycle; with a kill a write from seconds
+// earlier comes back empty, because Chrome only flushes the profile on a graceful close. The profile
+// is the identity, so this decides whether a login made minutes ago is still there next time.
 //
-// And then it kills anyway. The PID the launcher holds is not the browser (spec §9.3): a close that
-// hangs, or a renderer that ignores it, leaves a Chrome running with our argv holding the profile —
-// and the next launch over that directory inherits it instead of starting clean.
+// And then it kills anyway. The PID the launcher holds is not the browser: a close that hangs, or a
+// renderer that ignores it, leaves a Chrome running with our argv holding the profile, and the next
+// launch over that directory inherits it instead of starting clean.
 func (i *chromeInstance) stop(ctx context.Context) {
 	i.stopOnce.Do(func() { i.stopNow(ctx) })
 }
@@ -203,9 +195,8 @@ func (i *chromeInstance) stopNow(ctx context.Context) {
 
 // humanInstance is the person's browser: the same process management, none of the fence.
 //
-// Shutdown goes through the same graceful close for the reason spec §4.2 measured, and here it is the
-// one that pays: this is the process the login was made in, and a kill loses the cookie that login
-// produced.
+// Shutdown goes through the same graceful close (see chromeInstance.stop), and here it matters most:
+// this is the process the login was made in, and a kill loses the cookie that login produced.
 type humanInstance struct {
 	*chrome.Human
 	conn    *cdp.Conn

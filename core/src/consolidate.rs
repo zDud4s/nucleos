@@ -89,6 +89,15 @@ impl PassReport {
 }
 
 pub async fn run_pass(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<PassReport> {
+    run_pass_with(pool, now, crate::area::exam::exam_promotion()).await
+}
+
+/// [`run_pass`] with the exam switch passed in, so a test need not touch the environment.
+async fn run_pass_with(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    promotion: crate::area::exam::ExamPromotion,
+) -> sqlx::Result<PassReport> {
     let mut report = PassReport {
         merged: merge_duplicates(pool, now).await?,
         ..PassReport::default()
@@ -120,6 +129,7 @@ pub async fn run_pass(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Pas
         report.expired += expire_unconfirmed(pool, &project, now).await?;
         report.expired += expire_trials(pool, &project, now).await?;
     }
+    report.expired += crate::area::exam::expire_area_trials(pool, now, promotion).await?;
     promote_to_machine(pool, now).await?;
     Ok(report)
 }
@@ -740,7 +750,7 @@ mod tests {
 
     use super::{
         CONSOLIDATION_INTERVAL, archive_countless_rows, due, expire_trials, expire_unconfirmed,
-        merge_duplicates, promote_to_machine, run_pass,
+        merge_duplicates, promote_to_machine, run_pass, run_pass_with,
     };
     use crate::knowledge::{Known, Scope, approved, failure_signature, for_scope};
 
@@ -2876,6 +2886,44 @@ Finished in 3.2s\n";
         for _ in 0..3 {
             seed_trial(pool, project, "semantic", None, (10, 10, 7)).await;
         }
+    }
+
+    /// An active area trial row, raw: 12 outcomes of which 0 green, trial entered at `started`.
+    async fn insert_raw_area_trial(pool: &SqlitePool, area: &str, started: &str) -> i64 {
+        sqlx::query(
+            "INSERT INTO knowledge
+               (layer, scope_kind, scope_id, source, kind, title, body, status, trial,
+                trial_started_at, outcome_count, green_count, created_at)
+             VALUES ('procedural', 'area', ?, 'owner', 'memory', 'Name things well', 'a body',
+                     'active', 1, ?, 12, 0, '2026-06-01T00:00:00+00:00')",
+        )
+        .bind(area)
+        .bind(started)
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid()
+    }
+
+    #[tokio::test]
+    async fn run_pass_expires_overdue_area_trials_even_when_there_are_no_projects() {
+        let pool = test_pool().await;
+        // No probe task set, so the row is waiting for an exam: it is overdue only past 180 days.
+        let k = insert_raw_area_trial(&pool, "coding", "2026-01-01T00:00:00+00:00").await;
+        // Age expiry only acts while the exam is not suspended.
+        let report = run_pass_with(&pool, at(1), crate::area::exam::ExamPromotion::Active)
+            .await
+            .unwrap();
+        assert_eq!(report.expired, 1);
+        assert_eq!(status_of(&pool, k).await, "expired");
+    }
+
+    #[tokio::test]
+    async fn expire_trials_leaves_area_rows_alone_so_their_thresholds_never_apply() {
+        let pool = test_pool().await;
+        let k = insert_raw_area_trial(&pool, "coding", "2026-09-29T00:00:00+00:00").await;
+        assert_eq!(expire_trials(&pool, PROJECT, at(1)).await.unwrap(), 0);
+        assert_eq!(status_of(&pool, k).await, "active");
     }
 
     async fn status_of(pool: &SqlitePool, id: i64) -> String {

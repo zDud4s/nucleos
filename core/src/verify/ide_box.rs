@@ -1,4 +1,4 @@
-//! The liveness half of the IDE verify box (spec 2026-10-05 section 4.7; F2c-1).
+//! The liveness half of the IDE verify box.
 //!
 //! An interactive session in a registered worktree can be given a limited MCP box (`verify`,
 //! `verify_status`). The box beats this daemon every `BEAT_EVERY`; a worktree is live while its
@@ -419,7 +419,7 @@ mod tests {
         );
     }
 
-    /// The map F2c-3 mirrors into the hints file: one gated tool with an allowed subcommand, one
+    /// The map the hints file mirrors: one gated tool with an allowed subcommand, one
     /// bare tool, one gate entrypoint.
     const HINT_MAP: &str = "version: 1\ntests:\n  groups:\n    core:\n      paths: [core/]\n      command: bash scripts/gates.sh core\n  gate_entrypoints: [scripts/gates.sh]\n  tools:\n    cargo: { allow: [fmt] }\n    tsc: {}\n";
 

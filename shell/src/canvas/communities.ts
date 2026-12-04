@@ -3,17 +3,10 @@
 /**
  * Finding the groups a codebase already has, and ordering them so the picture can be read.
  *
- * **Seven decompositions were tried against this repository before this one, and six failed.**
- * `impl` blocks group 6% of the items. Reachability from entry points leaves 35% belonging to one
- * of them. Dominator trees give either a single chapter holding 288 of 360 items or 142 chapters
- * for 148. Type affinity leaves 52% of functions touching no local type. Name prefixes put 82 of
- * 100 modules in one bucket. Label propagation collapsed 100 modules into a community of 95.
- *
- * None of those is a decomposition; each is a measurement of the same fact, which is that these
- * files are flat. Modularity is the seventh, and the first that found groups a person recognises —
- * the nine `map_*` files, the browser trio, `speak` with `transcribe` — without being told any of
- * them. It is preferred here not because it is better in general but because **when it fails it
- * fails on a number**: the resolution is raised until the biggest community is small enough to
+ * Modularity was chosen after six other decompositions failed on this repository's flat files
+ * (`impl` blocks, entry-point reachability, dominator trees, type affinity, name prefixes, label
+ * propagation). It found groups a person recognises without being told any, and **when it fails
+ * it fails on a number**: the resolution is raised until the biggest community is small enough to
  * draw, and if that never happens the caller can see it.
  */
 
@@ -102,11 +95,9 @@ export function communities(names: string[], links: Link[], wantMax = WANT_MAX):
 /**
  * Order rows so that as little as possible ends up below the diagonal.
  *
- * **Ordering by depth in the graph was the obvious thing and it is not the right thing.** Measured
- * over the núcleo, depth put 146 of 372 dependencies below the diagonal where this puts 84. Sixty
- * of the arrows a reader saw pointing backwards were pointing backwards because of the sort, and
- * "how much of my architecture points the wrong way" is exactly the number somebody might act on.
- * What survives this ordering is coupling that no arrangement removes.
+ * **Ordering by depth is not the right thing:** measured over the núcleo it put 146 of 372
+ * dependencies below the diagonal where this puts 84, so the sort, not the code, made arrows point
+ * backwards. What survives this ordering is coupling that no arrangement removes.
  *
  * Eades, Lin and Smyth: peel sinks off the back and sources off the front, and when neither exists
  * take whichever node has the most weight leaving it relative to what enters.

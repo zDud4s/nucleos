@@ -119,7 +119,7 @@ pub(super) async fn warn_hint(state: &AppState, run_id: i64) -> Option<String> {
     }
 }
 
-/// The forced split (spec §4.2). A run behind a work node whose context reached its wrap limit
+/// The forced split. A run behind a work node whose context reached its wrap limit
 /// may do nothing but wind the node down: `allowed_for_node` names what is left (closing or
 /// updating the node, writing its own handoff, and opening a child for an orchestrator). It
 /// answers before the classifier, so a refusal never terminates the run or mints a proposal, and
@@ -365,6 +365,7 @@ fn docs_segment_changes_checkout(
 ) -> bool {
     let inner = docs_heavy_wrapper_inner(segment).unwrap_or(segment);
     docs_git_changes_index_or_history(inner)
+        || docs_program_writes_files(inner)
         || (!docs_workspace_navigation_or_creation(inner)
             && crate::governance::classifier::lands_inside_the_workspace(inner, cwd, shell)
             && !crate::governance::classifier::checks_formatting_without_writing(inner))
@@ -400,25 +401,78 @@ fn docs_heavy_wrapper_inner(segment: &str) -> Option<&str> {
 }
 
 fn docs_git_changes_index_or_history(segment: &str) -> bool {
-    let words = crate::governance::classifier::shell_words(segment);
-    if !words
-        .first()
-        .is_some_and(|word| word.eq_ignore_ascii_case("git"))
+    let mut words = crate::governance::classifier::shell_words(segment).into_iter();
+    // `env` and `command` run the next word; `git.exe` and `/usr/bin/git` are git.
+    let mut program = words.next();
+    while program
+        .as_deref()
+        .is_some_and(|word| ["env", "command"].contains(&word.to_ascii_lowercase().as_str()))
     {
+        program = words.next();
+    }
+    let is_git = program.as_deref().is_some_and(|word| {
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        let name = name.to_ascii_lowercase();
+        name == "git" || name == "git.exe"
+    });
+    if !is_git {
         return false;
     }
-    let mut words = words.into_iter().skip(1);
     while let Some(word) = words.next() {
-        if ["-C", "-c", "--git-dir", "--work-tree", "--namespace"]
-            .iter()
-            .any(|option| word.eq_ignore_ascii_case(option))
+        if word.eq_ignore_ascii_case("-c") {
+            // An alias can spell any subcommand, so one given on the line is refused outright.
+            if words
+                .next()
+                .is_some_and(|value| value.to_ascii_lowercase().starts_with("alias."))
+            {
+                return true;
+            }
+        } else if [
+            "-C",
+            "--config-env",
+            "--git-dir",
+            "--work-tree",
+            "--namespace",
+        ]
+        .iter()
+        .any(|option| word.eq_ignore_ascii_case(option))
         {
             let _ = words.next();
         } else if !word.starts_with('-') {
-            return word.eq_ignore_ascii_case("add") || word.eq_ignore_ascii_case("commit");
+            return [
+                "add",
+                "commit",
+                "checkout",
+                "restore",
+                "switch",
+                "reset",
+                "rm",
+                "mv",
+                "clean",
+                "stash",
+                "merge",
+                "rebase",
+                "cherry-pick",
+                "apply",
+            ]
+            .iter()
+            .any(|name| word.eq_ignore_ascii_case(name));
         }
     }
     false
+}
+
+/// A plain file-writing program (`cp`, `touch`...): a docs run writes with Write/Edit, not these.
+fn docs_program_writes_files(segment: &str) -> bool {
+    let words = crate::governance::classifier::shell_words(segment);
+    words.first().is_some_and(|program| {
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        let name = name.to_ascii_lowercase();
+        [
+            "cp", "mv", "touch", "rm", "install", "ln", "tee", "truncate",
+        ]
+        .contains(&name.as_str())
+    })
 }
 
 fn docs_write_deny(paths: &[String]) -> Json<Decision> {
@@ -693,6 +747,76 @@ mod tests {
         ));
         assert!(!owns("shell", "shell2/x.ts"));
         assert!(!owns("shell", "shell/../core/x.rs"));
+    }
+
+    /// The forced split reads only the run's node and `runs.context_fill`, never the engine, so a
+    /// Codex run over its wrap limit is refused everything but the wind-down tools exactly like a
+    /// Claude run. The fill is the one the Codex rollout mirror writes while the run works.
+    #[tokio::test]
+    async fn wind_down_denies_tools_over_the_ceiling_for_a_codex_run() {
+        let state = nucleos_core::channels::testkit::state().await;
+        let run_id = sqlx::query(
+            "INSERT INTO runs (prompt, status, mode, project_id, cwd, created_at, context_fill, model)
+             VALUES ('x', 'running', 'worktree', 'p', 'C:\\work\\repo', '2026-10-30T00:00:00Z',
+                     125000, 'gpt-5.6-terra')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let task =
+            tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_secs(60)).await });
+        state
+            .run_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run_id, task.abort_handle());
+        sqlx::query(
+            "INSERT INTO work_nodes
+               (id, project_id, root_id, depth, kind, title, goal, status, run_id, created_at,
+                updated_at)
+             VALUES ('n-codex', 'p', 'r-codex', 1, 'leaf', 't', 'g', 'running', ?,
+                '2026-10-30T00:00:00Z', '2026-10-30T00:00:00Z')",
+        )
+        .bind(run_id.to_string())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let call = |tool: &str, input: Value| PreToolUsePayload {
+            run_id,
+            tool_name: tool.to_owned(),
+            tool_input: input,
+            agent_id: None,
+            agent_type: None,
+            subagent: false,
+        };
+        let Json(denied) = wind_down_decision(
+            &state,
+            &call(
+                "Edit",
+                serde_json::json!({
+                    "file_path": "C:\\work\\repo\\src\\lib.rs",
+                    "old_string": "a",
+                    "new_string": "b",
+                }),
+            ),
+            run_id,
+        )
+        .await
+        .expect("a wrapped node run is answered by the forced split");
+        assert_eq!(denied.decision, "deny", "{}", denied.reason);
+        assert!(denied.reason.contains("handoff"), "{}", denied.reason);
+        let Json(allowed) = wind_down_decision(
+            &state,
+            &call(
+                "mcp__nucleos__node_close",
+                serde_json::json!({"outcome": "handoff"}),
+            ),
+            run_id,
+        )
+        .await
+        .expect("closing the node is answered too");
+        assert_eq!(allowed.decision, "allow", "{}", allowed.reason);
     }
 
     /// The hook looks a node up by run id on every tool call; that lookup must be an index search.

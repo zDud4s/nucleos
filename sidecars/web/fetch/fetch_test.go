@@ -141,7 +141,7 @@ func TestFetchFollowsRedirectsAndReportsWhereItLanded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a redirect was not followed: %v", err)
 	}
-	// This is the field the trust decision is made over (spec §10.1). If it reported the requested
+	// This is the field the trust decision is made over. If it reported the requested
 	// URL instead, an open redirect on an allowlisted host would launder any destination into "raw".
 	if page.FinalURL != destination.URL {
 		t.Errorf("final URL = %q, want the redirect target %q", page.FinalURL, destination.URL)

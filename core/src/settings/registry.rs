@@ -1,5 +1,5 @@
 //! The document kinds the settings store knows: a trait that ties a Rust type to a name and a scope kind,
-//! and the table of the documents: the 22 fixed ones plus one `channels/<id>` row per channel manifest.
+//! and the table of the documents: the 24 fixed ones plus one `channels/<id>` row per channel manifest.
 
 use std::sync::LazyLock;
 
@@ -18,6 +18,7 @@ use crate::config::{
     ModelsConfig, VerifyConfig, VoiceConfig, WebConfig, validate_devtime, validate_rules,
 };
 use crate::engines::agy::AgyDoc;
+use crate::engines::choice::RoleMap;
 use crate::machine_config as files;
 use crate::models::route_doc::RouterDoc;
 use crate::workflows::Pins;
@@ -177,6 +178,11 @@ static DOCUMENTS: LazyLock<Vec<DocType>> = LazyLock::new(|| {
         of::<KeepAwakeConfig>(files::KEEP_AWAKE_FILE, "when the daemon restarts"),
         of::<BackgroundConfig>(files::BACKGROUND_FILE, "when the daemon restarts"),
         of::<GitConfig>(files::GIT_FILE, "from the next merge"),
+        // New in the settings store: no legacy file ever held it (the name only satisfies the table).
+        of::<crate::area::settings::AreaConfig>(
+            "area.yaml",
+            "at once — the study loop and the exam read it at each tick, and a prompt reads it when it is built",
+        ),
         of::<CentralConfig>(files::CENTRAL_FILE, "from the next take of a project"),
         of::<DevtimeConfig>(
             files::DEVTIME_FILE,
@@ -198,6 +204,8 @@ static DOCUMENTS: LazyLock<Vec<DocType>> = LazyLock::new(|| {
             crate::project::state::BROWSER_PROJECT_FILE,
             "at the next browser session an agent opens for that project",
         ),
+        // New in the settings store: no legacy file ever held it (the name only satisfies the table).
+        of::<RoleMap>("engine_choice.yaml", "on the next node launch"),
     ];
     // One machine document per channel manifest, listed after the fixed machine documents.
     let machine_end = docs
@@ -384,6 +392,15 @@ impl Document for BrowserProject {
     }
 }
 
+impl Document for RoleMap {
+    const NAME: &'static str = "engine_choice";
+    const KIND: Kind = Kind::Project;
+    fn finish(self) -> Result<Self, String> {
+        self.validate().map_err(|error| error.to_string())?;
+        Ok(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -399,16 +416,16 @@ mod tests {
     }
 
     #[test]
-    fn there_are_twenty_two_documents_with_unique_names() {
-        // 22 fixed documents plus one `channels/<id>` per manifest.
+    fn there_are_twenty_four_documents_with_unique_names() {
+        // 24 fixed documents plus one `channels/<id>` per manifest.
         let channels = crate::channels::registry::MANIFESTS.len();
         let docs = documents();
-        assert_eq!(docs.len(), 22 + channels);
+        assert_eq!(docs.len(), 24 + channels);
         let names: BTreeSet<_> = docs.iter().map(|doc| doc.name).collect();
-        assert_eq!(names.len(), 22 + channels);
+        assert_eq!(names.len(), 24 + channels);
         assert_eq!(
             docs.iter().filter(|doc| doc.kind == Kind::Machine).count(),
-            18 + channels
+            19 + channels
         );
         let project: Vec<_> = docs
             .iter()
@@ -421,9 +438,33 @@ mod tests {
                 "autopilot",
                 "workflow_pins",
                 "automations",
-                "browser_project"
+                "browser_project",
+                "engine_choice"
             ]
         );
+    }
+
+    #[test]
+    fn the_engine_choice_document_is_declared_and_validated() {
+        let doc = doc_type("engine_choice").expect("engine_choice is registered");
+        assert_eq!(doc.kind, Kind::Project);
+        assert_eq!(doc.takes_effect, "on the next node launch");
+        let runner = crate::engines::TABLE
+            .iter()
+            .find(|row| row.transport == crate::engines::Transport::Cli)
+            .map(|row| row.id)
+            .expect("the table has a CLI row");
+        let good = json!({"leaf": runner, "phases": {"review": runner}});
+        assert!(prepared_text("engine_choice", &good).is_ok());
+        assert!(prepared_text("engine_choice", &json!({})).is_ok());
+    }
+
+    #[test]
+    fn an_invalid_engine_value_is_rejected_by_the_registry() {
+        let why = prepared_text("engine_choice", &json!({"leaf": "nope"})).unwrap_err();
+        assert!(why.contains("nope"), "{why}");
+        assert!(prepared_text("engine_choice", &json!({"phases": {"dance": "nope"}})).is_err());
+        assert!(prepared_text("engine_choice", &json!({"surprise": 1})).is_err());
     }
 
     #[test]
@@ -562,8 +603,7 @@ mod tests {
         );
     }
 
-    /// Ported from `machine_config`'s models door when that table was deleted. `local_engine`'s refusals
-    /// all deserialise perfectly, so a door that stopped at serde would accept the write and leave the
+    /// `local_engine`'s refusals all deserialise perfectly, so a door that stopped at serde would accept the write and leave the
     /// daemon to refuse the same document on its next start.
     #[test]
     fn the_models_document_refuses_a_local_engine_the_daemon_would_refuse_at_startup() {
@@ -608,7 +648,7 @@ mod tests {
         );
     }
 
-    /// Ported from `machine_config`'s channel door when that table was deleted: `stream_edits` is a bool
+    /// `stream_edits` is a bool
     /// or the write is refused, and absent means on.
     #[test]
     fn the_channel_document_takes_stream_edits_as_a_bool_and_absent_means_on() {
@@ -619,6 +659,22 @@ mod tests {
         assert!(!stored(&json!({"stream_edits": false})).stream_edits());
         assert!(stored(&json!({"doctrine": "x"})).stream_edits());
         assert!(prepared_text("channels/telegram", &json!({"stream_edits": "maybe"})).is_err());
+    }
+
+    /// A topic key that names no category refuses the write, and automatic topics default to on.
+    #[test]
+    fn the_channel_document_refuses_unknown_topic_keys() {
+        let text = prepared_text(
+            "channels/telegram",
+            &json!({"topics": {"falhas": "-100:4"}}),
+        )
+        .expect("a known category is accepted");
+        let config: ChannelConfig = serde_json::from_str(&text).unwrap();
+        assert!(config.topics_auto());
+        assert_eq!(config.topics["falhas"], "-100:4");
+        assert!(
+            prepared_text("channels/telegram", &json!({"topics": {"geral": "-100:1"}})).is_err()
+        );
     }
 
     #[test]
@@ -669,8 +725,7 @@ mod tests {
         .expect("channels/telegram is a registered document");
 
         let snapshot = crate::settings::global().snapshot();
-        // Contract request: the plan types `entry` as returning `&dyn Any`, but `Snapshot::entry` already
-        // returns `&Entry`. These tests use the new `entry_as::<T>` and `get_named::<T>` only.
+        // These tests use `entry_as::<T>` and `get_named::<T>` only.
         let config = snapshot
             .entry_as::<ChannelConfig>(&Scope::Machine, "channels/telegram")
             .expect("the published document is in the snapshot");

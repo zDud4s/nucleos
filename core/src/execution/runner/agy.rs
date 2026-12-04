@@ -4,8 +4,8 @@
 //! `agy -p` runs one prompt and prints a single JSON object. Anything the CLI cannot honour is
 //! refused by name before it is started, exactly as `CodexCliRunner` does, and a reply that does not
 //! carry an exact `SUCCESS` status fails closed. `--dangerously-skip-permissions` is never emitted:
-//! `Permission::Bypass` is refused, not translated. The tests below drive a fake binary chosen by
-//! `NUCLEOS_AGY_BIN`; the real `agy` is never started by them.
+//! `Permission::Bypass` is refused, not translated. The tests drive a fake binary chosen by
+//! `NUCLEOS_AGY_BIN`.
 
 use super::*;
 use std::ffi::{OsStr, OsString};
@@ -350,7 +350,7 @@ impl CommandRunner for AgyCliRunner {
         let mut cmd = Command::new(&agy_bin);
         cmd.args(args);
         // The control token is never handed to agy, not from the request and not inherited: agy has
-        // no MCP config, so it has no use for one (E15 F1).
+        // no MCP config, so it has no use for one.
         const CONTROL_TOKEN: &str = "NUCLEOS_DAEMON_TOKEN";
         for (k, v) in &request.env {
             if k.eq_ignore_ascii_case(CONTROL_TOKEN) {
@@ -370,6 +370,7 @@ impl CommandRunner for AgyCliRunner {
         // Through the sandbox door, which sets kill-on-drop and the own process group.
         let crate::sandbox::Contained { killer, child } = super::request::start_cli(cmd, &request)?;
         let mut child = child;
+        use crate::sandbox::ChildStdio as _;
         // Declared after the child so it drops first; see `TreeKiller`.
         let mut tree_killer: Option<TreeKiller> = killer;
         let _cli_pid = super::cli_pids::register(&request.env, child.id());
@@ -378,8 +379,8 @@ impl CommandRunner for AgyCliRunner {
             KEPT_ALIVE.adopt(pid);
         }
 
-        let stdout = child.stdout.take().expect("stdout piped above");
-        let stderr = child.stderr.take().expect("stderr piped above");
+        let stdout = child.take_stdout().expect("stdout piped above");
+        let stderr = child.take_stderr().expect("stderr piped above");
         let stderr_task = tokio::spawn(async move {
             let mut buf = String::new();
             let mut reader = BufReader::new(stderr);
@@ -958,7 +959,7 @@ mod tests {
         );
     }
 
-    // ---- E15 F4: controls the runner cannot honour ------------------------------------------
+    // ---- controls the runner cannot honour ------------------------------------------
 
     #[test]
     fn build_args_refuses_steerable_fork_session_mcp_job_and_mcp_team_run() {
@@ -979,7 +980,7 @@ mod tests {
         }
     }
 
-    // ---- E16 F6: a prompt can never become a flag --------------------------------------------
+    // ---- a prompt can never become a flag --------------------------------------------
 
     #[test]
     fn a_prompt_starting_with_a_dash_is_staged_not_passed_as_an_argument() {
@@ -1024,9 +1025,8 @@ mod tests {
     #[test]
     fn agy_never_receives_the_daemon_token() {
         let fake = FakeAgy::new(&success_json("ok"), 0, false);
-        // The variable is also inherited from the daemon's own environment.
-        let before = std::env::var_os("NUCLEOS_DAEMON_TOKEN");
-        unsafe { std::env::set_var("NUCLEOS_DAEMON_TOKEN", "inherited-secret") };
+        // The process env is not touched (set_var races with parallel tests); the token comes in
+        // through the request, and an inherited one is stripped by `env_remove` in the same place.
         let mut asked = request("hi");
         asked.env = vec![
             (
@@ -1036,11 +1036,6 @@ mod tests {
             ("NUCLEOS_AGY_TEST_MARKER".to_string(), "kept".to_string()),
         ];
         let outcome = fake.run(asked);
-        // Put back what a daemon run inherited, rather than leaving the rest of the process without it.
-        match before {
-            Some(value) => unsafe { std::env::set_var("NUCLEOS_DAEMON_TOKEN", value) },
-            None => unsafe { std::env::remove_var("NUCLEOS_DAEMON_TOKEN") },
-        }
 
         assert_eq!(outcome.exit_code, 0, "{}", outcome.stderr);
         let env = fake.recorded_env();
@@ -1050,12 +1045,14 @@ mod tests {
             "other request entries still arrive: {env:?}"
         );
         assert!(
-            !env.iter()
-                .any(|line| line.to_ascii_uppercase().contains("NUCLEOS_DAEMON_TOKEN")),
+            !env.iter().any(|line| line
+                .split('=')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("NUCLEOS_DAEMON_TOKEN"))),
             "agy must never see the control token: {env:?}"
         );
         assert!(
-            !env.iter().any(|line| line.contains("secret")),
+            !env.iter().any(|line| line.contains("request-secret")),
             "no value of the token either: {env:?}"
         );
     }

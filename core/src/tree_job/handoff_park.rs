@@ -1,6 +1,6 @@
-//! Parks the tree on a handoff chain that cannot go on (autonomy-trees spec B7).
+//! Parks the tree on a handoff chain that cannot go on.
 //!
-//! - A chain that reached `MAX_CONTINUATIONS` carries the B2 default "split the rest of the node
+//! - A chain that reached `MAX_CONTINUATIONS` carries the default "split the rest of the node
 //!   into new nodes" (declared through `auto_default`, applied by nobody yet).
 //! - A budget refusal carries none: budget questions always wait for the owner.
 //! - The question goes to the nearest ancestor of the handed-off node that tops a branch (or is
@@ -39,9 +39,13 @@ fn question(node_id: &str, cause: Cause<'_>) -> String {
             "Node {node_id} handed off too many times in a row and its chain stopped. Split what \
              is left into new nodes, or say how to go on."
         ),
-        Cause::Budget(reason) => format!(
-            "Node {node_id} handed off but the budget refused to continue it ({reason}). Raise the \
-             budget or say how to go on."
+        // Raised here, where the kind is known: it is tagged rather than guessed from the wording.
+        Cause::Budget(reason) => super::decision_kind::tag(
+            super::auto_resolve::DecisionKind::BudgetRaise,
+            &format!(
+                "Node {node_id} handed off but the budget refused to continue it ({reason}). \
+                 Raise the budget or say how to go on."
+            ),
         ),
     }
 }

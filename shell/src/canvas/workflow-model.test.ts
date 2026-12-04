@@ -7,9 +7,8 @@ import { buildWorkflow, inSequence, layerOf, nodeMeaning, nodeShape, placed, SHA
 /**
  * The layout, without a canvas.
  *
- * §13 names the overlay's resolution as one of the pure things worth testing without a render; this
- * is its neighbour. A workflow's layout IS its content — the sequence is the whole point — so a
- * layout bug is a picture that says something false, which is worse than one that looks untidy.
+ * A workflow's layout IS its content (the sequence is the whole point), so a layout bug is a picture
+ * that says something false, which is worse than one that looks untidy.
  */
 
 const NODES = [
@@ -50,9 +49,8 @@ describe("layerOf", () => {
   });
 
   /**
-   * A loop is a real workflow — a rescue that returns to the gate is the obvious one — so this has
-   * to terminate rather than refuse. A layout that would not draw a looping workflow would be
-   * refusing to draw the interesting ones.
+   * A loop is a real workflow (a rescue that returns to the gate), so this has to terminate rather
+   * than refuse.
    */
   it("terminates on a cycle instead of hanging or throwing", () => {
     const nodes = ["a", "b"].map((id) => graphNode({ id }));
@@ -99,9 +97,8 @@ describe("inSequence", () => {
 
 describe("nodeShape", () => {
   /**
-   * §6.4's two questions — where the money goes, where the pipeline stops — answered by shape, and
-   * no longer by colour: every hue this system has is a state, and a gate drawn permanently amber
-   * spent the one tone that means "this needs you" on something that never does. Five kinds, five
+   * Kinds are answered by shape, never colour: every hue this system has is a state, and a gate
+   * drawn permanently amber would spend the one tone that means "this needs you". Five kinds, five
    * shapes, and the role beats the kind.
    */
   it("gives every kind its own shape, and draws a gate as a gate whatever it runs", () => {
@@ -135,8 +132,8 @@ describe("buildWorkflow", () => {
   });
 
   /**
-   * §6.2: a node switched off here stays in the graph, and so do its edges — dimmed rather than
-   * removed. Dropping them would make the picture lie about what the workflow is.
+   * A node switched off here stays in the graph, and so do its edges, dimmed rather than removed.
+   * Dropping them would make the picture lie about what the workflow is.
    */
   it("keeps the edges of a node this project switched off, and marks them", () => {
     const nodes = [...NODES.slice(0, 3), graphNode({ id: "rescue", disabled: true }), NODES[4]];

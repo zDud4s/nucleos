@@ -1,8 +1,8 @@
 //! The resolver's one retry of a gate that failed on a finished resolution.
 //!
-//! A conflict resolution whose run `completed` with a committed merge but a `failed` gate used to be
-//! refused for good (`land_finished`). Two such refusals on 2026-11-14 were not about the conflict at
-//! all (a flaky test, a badly formatted file elsewhere) and still needed a person. So the gate is run
+//! A conflict resolution whose run `completed` with a committed merge but a `failed` gate must not be
+//! refused for good (`land_finished`) when the red was not about the conflict at
+//! all (a flaky test, a badly formatted file elsewhere). So the gate is run
 //! ONCE more on the resolution's worktree at the head the first one measured; only a second red is a
 //! refusal.
 //!
@@ -36,7 +36,8 @@ pub(super) struct GateRequest {
 pub(super) type GateRunner =
     Arc<dyn Fn(GateRequest) -> Pin<Box<dyn Future<Output = GateOutcome> + Send>> + Send + Sync>;
 
-/// The project's configured gate, run in full on the resolution's worktree and recorded as a
+/// The project's configured gate, scoped to the merge's diff when the worktree is a merge (see
+/// `merge_scope`), otherwise in full, run on the resolution's worktree and recorded as a
 /// `verify_runs` row of the run, like the gate the run itself ended with.
 pub(super) fn project_gate() -> GateRunner {
     Arc::new(|request| Box::pin(run_project_gate(request)))
@@ -65,6 +66,8 @@ async fn run_project_gate(request: GateRequest) -> GateOutcome {
         }
     };
     let project_root = std::path::PathBuf::from(repo.root());
+    // A merge is gated over what it changed (`merge_scope`); a parent's checkout keeps the full gate.
+    let command = super::merge_scope::command_for(&request.worktree, &project_root, &command).await;
     crate::verify::runs::timed_gate(
         Some(&request.pool),
         crate::verify::runs::GateContext {
@@ -104,6 +107,8 @@ enum Slot {
 pub(super) struct Refusals {
     refused: HashSet<(i64, String)>,
     retries: HashMap<(i64, String), Slot>,
+    /// The gate-only retries of resolutions whose gate hit an infrastructure error.
+    pub(super) infra: super::gate_infra::InfraRetries,
 }
 
 impl Refusals {
@@ -138,7 +143,8 @@ impl Refusals {
                     );
                 }
                 // `judged`: a red that every parent already has is not the resolution's.
-                let running = tokio::spawn(super::inherited::judged(runner.clone(), request));
+                let running =
+                    tokio::spawn(super::parent_red::judged_recorded(runner.clone(), request));
                 self.retries.insert(key, Slot::Running(running));
                 return Retry::Pending;
             }
@@ -165,6 +171,42 @@ impl Refusals {
         };
         self.retries.insert(key, Slot::Done(verdict.clone()));
         verdict
+    }
+}
+
+/// How many times one conflict's resolution may be redone because its gate `errored`, on top of
+/// `MAX_RESOLUTION_ATTEMPTS`. An errored gate is infrastructure, so such a release gives its attempt
+/// back; this bounds that, so a gate that errors for ever cannot redo the agent's work for ever.
+pub(super) const MAX_ERRORED_RELEASES: u32 = 3;
+
+fn errored_key(request_id: i64) -> String {
+    format!("errored-release/{request_id}")
+}
+
+/// How many errored-gate releases the request has had. A store error reads as "none yet".
+pub(super) async fn errored_releases(pool: &sqlx::SqlitePool, request_id: i64) -> u32 {
+    match backoff_store::get(pool, KIND_RESOLVER, &errored_key(request_id)).await {
+        Ok(state) => state.map_or(0, |state| state.attempts),
+        Err(error) => {
+            tracing::warn!(%error, request_id, "could not read an errored-release count");
+            0
+        }
+    }
+}
+
+/// Counts one more errored-gate release for the request, durably.
+pub(super) async fn note_errored_release(pool: &sqlx::SqlitePool, request_id: i64) {
+    let next = errored_releases(pool, request_id).await.saturating_add(1);
+    if let Err(error) = backoff_store::record_failure(
+        pool,
+        KIND_RESOLVER,
+        &errored_key(request_id),
+        next,
+        chrono::Utc::now(),
+    )
+    .await
+    {
+        tracing::warn!(%error, request_id, "could not record an errored-release count");
     }
 }
 
@@ -236,7 +278,7 @@ pub(super) fn excerpt(output: &str) -> String {
 
 /// The announcement for a resolution whose gate was not green. `first_output` is the output the
 /// run stored for its own gate; `retry` is what the re-run said, `None` when none was made (a gate
-/// that `errored` is not retried here, and a retry never ran for it).
+/// that was neither red nor errored has no retry).
 pub(super) fn refusal(
     project: &str,
     branch: &str,
@@ -254,7 +296,7 @@ pub(super) fn refusal(
         ),
         Some(Retry::Unrun(why)) => format!(
             "{project}'s conflict resolution on {branch} at {head} was resolved and committed by \
-             the resolver, but its gate failed ({first}) and the retry could not run ({why}); it \
+             the resolver, but its gate {gate} ({first}) and the retry could not run ({why}); it \
              was not handed to the queue and needs a person"
         ),
         _ => format!(

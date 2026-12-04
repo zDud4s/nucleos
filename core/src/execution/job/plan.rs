@@ -4,19 +4,14 @@ use super::*;
 
 /// Why a plan node produced no usable queue.
 ///
-/// `Absent` and an empty `items` list are different outcomes and must stay that way: the first says
-/// the plan node failed to produce anything, the second says it looked and found no work. Only the
-/// first is a failure.
+/// `Absent` and an empty `items` list are different: the first is a node that produced nothing (a
+/// failure), the second a node that looked and found no work.
 #[derive(Debug)]
 pub enum PlanError {
     Absent,
     Unreadable(String),
-    /// The plan parsed and the graph in it does not hold up.
-    ///
-    /// A THIRD variant and not an `Unreadable` with a different string, because the two are
-    /// different failures with different owners: unreadable is a node that wrote something that is
-    /// not JSON, and this is a node that answered the wrong thing. The message names the item, since
-    /// the whole plan is refused for one bad row and a reader otherwise cannot tell which.
+    /// The plan parsed and the graph in it does not hold up. Its own variant, since it is a node that
+    /// answered the wrong thing, not one that wrote non-JSON; the message names the offending item.
     Rejected(String),
 }
 
@@ -42,8 +37,7 @@ pub(super) struct PlanFile {
     /// carries it, reads as `false` rather than as a parse failure.
     #[serde(default)]
     pub(super) done: bool,
-    /// Why it is over, in the node's own words. Kept for the feed: "job 12 finished after 3 rounds"
-    /// is a fact, and the reason it stopped asking is the part a person can disagree with.
+    /// Why it is over, in the node's own words; kept for the feed.
     #[serde(default)]
     pub(super) why: Option<String>,
 }
@@ -55,37 +49,16 @@ pub(super) struct PlanItem {
     #[serde(default)]
     pub(super) replaces: Vec<i64>,
     pub(super) description: String,
-    /// `Option`, and the distinction it carries is the whole of decision 10: **an absent key is not
-    /// an empty list**.
-    ///
-    /// Without a team the two mean the same thing and both mean nothing — the field is younger than
-    /// the plans that have to keep parsing, and any planner may take the prompt's offer to decline.
-    /// With a team they are opposites. An empty list is a director saying "this item touches
-    /// nothing anyone else will"; an absent key is a director that did not answer, which is the most
-    /// likely thing an LLM does with a key it has not seen before. Read as empty, that answer
-    /// degenerates the job into something SLOWER than the sequential one it replaced: nothing can be
-    /// told apart, so nothing may run beside anything.
-    ///
-    /// `#[serde(default)]` on the `Option` keeps every plan written before this parsing, which is
-    /// what makes the strictness affordable.
+    /// `Option`: an absent key is not an empty list. With a team an empty list means "touches nothing
+    /// shared", while an absent key is an unanswered question; read as empty it would serialise the job.
     #[serde(default)]
     pub(super) files: Option<Vec<String>>,
-    /// Which earlier items this one may not start before, by global ordinal.
-    ///
-    /// `Option` for the same reason as `files`, and the stakes are higher: read as empty, an absent
-    /// key is a director saying every item is independent, and the queue would start work on top of
-    /// work that has not landed.
+    /// Which earlier items this one may not start before, by global ordinal. `Option` like `files`: an
+    /// absent key read as empty would start work on top of work that has not landed.
     #[serde(default)]
     pub(super) depends_on: Option<Vec<i64>>,
-    /// Which member of the team works this item.
-    ///
-    /// `Option` for a different reason from the other two. Absent and empty are not opposites here
-    /// — an empty agent id is not an answer anybody could act on — it is that a job WITHOUT a team
-    /// has nobody to name, so the key is required with one and never read without one.
-    ///
-    /// There is no fallback member and there must not be. Choosing for a director that did not
-    /// choose would put the assignment in two places — its judgement and a rule here — and the rule
-    /// would win silently on exactly the plans where the director had least to say.
+    /// Which member of the team works this item: required with a team, never read without one. There is
+    /// no fallback member, so the assignment stays the director's alone.
     #[serde(default)]
     pub(super) agent_id: Option<String>,
 }
@@ -114,35 +87,21 @@ pub struct PlannedItems {
     /// Items the daemon's ceiling cut. Carried rather than discarded so the feed can say what was
     /// left out — a queue silently trimmed reads downstream as the whole of what the planner found.
     pub dropped: usize,
-    /// A replan node declaring the work over, and why.
-    ///
-    /// Distinct from an empty `items` on purpose, and the distinction is the whole of ending #1
-    /// versus ending #3: "there is nothing more to do" is a claim the node is making, while an empty
-    /// queue is a round that happened to produce nothing and might not be the last. One ends the job
-    /// now; the other feeds a counter that ends it after two.
+    /// A replan node declaring the work over, and why. Distinct from an empty `items`: one ends the job
+    /// now, the other only feeds the dry-round counter.
     pub done: Option<String>,
 }
 
-/// A dependency list on its way into the row, or NULL when there is nothing to say.
-///
-/// **NULL for an empty list, and here that is right where the parsing's opposite rule is also
-/// right.** Coming IN, absent and empty are opposites: one is a director that did not answer and the
-/// other is one that answered "nothing". By the time a list has been checked, both survivors mean
-/// the same thing to every reader downstream — this item waits for nobody — and NULL is how this
-/// schema has spelled that since `files` (0056).
+/// A dependency list on its way into the row, or NULL when there is nothing to say (a checked list
+/// that is empty means the item waits for nobody).
 pub(super) fn edges(depends_on: &[i64]) -> Option<String> {
     (!depends_on.is_empty())
         .then(|| serde_json::to_string(depends_on).ok())
         .flatten()
 }
 
-/// The graph rules this job's next plan is held to, or `None` for a job with no team.
-///
-/// Reads the facts the rules need at the moment the plan is being read, and not earlier. The first
-/// ordinal in particular has to be current: it is what a `depends_on` is range-checked against, and
-/// it moves every time a round is ingested. The roster has to be current for the same kind of
-/// reason — somebody removed from the team between the plan and the replan may not be given work by
-/// the second one.
+/// The graph rules this job's next plan is held to, or `None` for a job with no team. Read when the plan
+/// is read, not earlier: the first ordinal and the roster both move between rounds.
 pub(super) async fn graph_rules(pool: &SqlitePool, job: &JobRow) -> Option<Graph> {
     let team: Option<String> =
         sqlx::query_scalar::<_, Option<String>>("SELECT team_id FROM jobs WHERE id = ?")
@@ -165,16 +124,8 @@ pub(super) async fn graph_rules(pool: &SqlitePool, job: &JobRow) -> Option<Graph
 
 /// Everyone this team's director may give work to, with the line it chooses them by.
 ///
-/// **The director is on its own roster**, and that is a decision rather than an oversight. A team of
-/// one — a director and no members — is an ordinary way to ask for parallel work under a single
-/// persona, and leaving it out would make every such team refuse every plan it ever wrote, for a
-/// reason no message could usefully explain. `team.rs` keeps its departments' directors off the
-/// roster because there a director hands work to specialists and does none itself; here the roster
-/// is "who may write code in this job", and the director qualifies.
-///
-/// Ordered and de-duplicated by the `UNION`, so the prompt lists the same people in the same order
-/// every round — a roster that reshuffles between rounds is a director being asked the same question
-/// twice in two different words.
+/// The director is on its own roster: a team of one is a valid way to ask for parallel work. The
+/// `UNION` orders and de-duplicates, so the prompt lists the same people in the same order each round.
 pub(super) async fn roster_of(pool: &SqlitePool, team_id: &str) -> Vec<TeamMate> {
     sqlx::query_as::<_, (String, String)>(
         "SELECT agents.id, agents.speciality FROM agents
@@ -203,42 +154,20 @@ pub struct TeamMate {
     pub speciality: String,
 }
 
-/// The rules a plan is held to when a team wrote it, and the facts those rules need.
-///
-/// Present only for a job a team directs. Its absence is not laxity for its own sake: without a team
-/// the items share one checkout and run one at a time, so none of the keys buys anything and
-/// demanding them would fail plans that were right.
-///
-/// No longer `Copy`, because the roster is a `Vec`. It travels by reference from here on; the three
-/// functions that take it never keep it.
+/// The rules a plan is held to when a team wrote it, and the facts those rules need. Present only for a
+/// job a team directs: without a team the items share one checkout and run one at a time.
 #[derive(Debug, Clone)]
 pub struct Graph {
-    /// The global ordinal the FIRST item of this round will be given.
-    ///
-    /// **The number without which the whole scheme silently mis-reads itself.** Ordinals continue
-    /// across rounds, so round 2's first item might be ordinal 5. A director writing
-    /// `"depends_on": [0]` meaning "the first item I just listed" would be naming an item from
-    /// round 1 — a plan that is wrong in a way nothing here can see, because ordinal 0 exists and is
-    /// finished. Range-checking against this makes the mistake visible instead, and the prompt is
-    /// told the same number so the director can be right in the first place.
+    /// The global ordinal the FIRST item of this round will be given. Ordinals continue across rounds,
+    /// so `depends_on` is range-checked against it; the prompt is told the same number.
     pub first_ordinal: usize,
-    /// Who may be given work, and what each of them is for.
-    ///
-    /// Empty only when the team's every agent has been deleted, which `foreign_keys` makes very
-    /// nearly impossible. An empty roster refuses every plan, and the message says the roster is
-    /// empty rather than that the name was wrong — the two are different problems and only one of
-    /// them is the director's.
+    /// Who may be given work, and what each of them is for. Empty only if every agent was deleted; an
+    /// empty roster refuses every plan and the message says so.
     pub roster: Vec<TeamMate>,
 }
 
 impl Graph {
     /// PURE: the three keys of one planned item, checked, or the reason the whole plan is refused.
-    ///
-    /// **One bad row refuses the plan rather than dropping the row**, and that is the decision worth
-    /// arguing with. Dropping it would leave a queue that looks complete and is missing the work
-    /// somebody asked for; refusing costs a round and says why. A job whose director cannot answer
-    /// the three questions is a job that should stop being run in parallel, not one that should be
-    /// run in parallel badly.
     pub(super) fn check(
         &self,
         index: usize,
@@ -273,11 +202,8 @@ impl Graph {
         // **Every dependency must be an EARLIER ordinal**, which is a range check and a cycle check
         // at once. A graph whose edges only ever point backwards cannot contain a cycle, so there is
         // nothing here to walk and nothing to get wrong — where a general cycle detector is a second
-        // algorithm that has to agree with this one about what an edge is.
-        //
-        // The cost is that a director has to list items in dependency order. That costs it nothing
-        // and the prompt says so; the alternative buys the freedom to write a plan whose order is
-        // misleading to the person who reads it afterwards.
+        // algorithm that has to agree with this one about what an edge is. The director must list items
+        // in dependency order.
         let own = (self.first_ordinal + index) as i64;
         for dependency in &depends_on {
             if *dependency < 0 || *dependency >= own {
@@ -313,19 +239,14 @@ impl Graph {
         Ok((files, depends_on, agent_id))
     }
 
-    /// The roster as a sentence for a prompt, one member per line.
-    ///
-    /// One per line rather than run together, because this is a list to choose FROM: a director
-    /// reading a comma-separated paragraph picks the first name whose speciality matches the word
-    /// it was thinking of, and the ones after the second comma stop being read. The refusals use
-    /// `who()` instead, which runs them together — there the roster is context for a mistake, not a
-    /// menu.
+    /// The roster as a sentence for a prompt, one member per line (a list to choose FROM). An empty roster
+    /// gets a different sentence: nobody to answer with is the owner's problem, not the director's.
     pub(super) fn introduce(&self) -> String {
         if self.roster.is_empty() {
             // Reachable only if the team's every agent has been deleted, which `foreign_keys` makes
             // very nearly impossible. Said plainly anyway: a director told "the team is:" followed
             // by nothing invents a name, and the plan is refused for a reason that reads as its
-            // fault.
+            // own fault.
             return "This team has no members on record, so there is nobody to give the work to \
                     and any plan will be refused. Say so instead of guessing at a name."
                 .to_owned();
@@ -341,11 +262,6 @@ impl Graph {
     }
 
     /// The roster as a sentence, for the two refusals that have to name it.
-    ///
-    /// An empty roster gets a different sentence, because it is a different problem: the director
-    /// answered as well as it could and there was nobody to answer with, which is the owner's to fix
-    /// and not the director's. Told as "nobody is on this team" it costs one reading; told as "`x`
-    /// is not on this team" it costs a round of guessing at names.
     pub(super) fn who(&self) -> String {
         if self.roster.is_empty() {
             return "this team has no members and no director, so there is nobody to give it to"
@@ -362,11 +278,9 @@ impl Graph {
     }
 }
 
-/// Reads the queue a plan node produced.
-///
-/// Takes bytes rather than a path so the decisions here stay testable without a filesystem, and so
-/// "the file was missing" is expressed by the caller as `None` rather than inferred from an IO error
-/// that could equally mean a permissions problem.
+/// Reads the queue a plan node produced. Takes bytes, not a path, so "the file was missing" is the
+/// caller's `None` and not inferred from an IO error. One bad row refuses the whole plan rather than
+/// dropping the row, which would leave a queue that looks complete.
 pub fn parse_plan(
     contents: Option<&[u8]>,
     max_items: usize,

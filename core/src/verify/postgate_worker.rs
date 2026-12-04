@@ -1,4 +1,4 @@
-//! The post-merge gate worker (spec 2026-10-05 §6.1, F3-2).
+//! The post-merge gate worker.
 //!
 //! `tick` is one stateless pass over the project roster. Everything it needs lives in
 //! `postgate_state` and `verify_requests`, so resuming after a restart is simply the next tick.
@@ -9,15 +9,16 @@
 //! `Caller::Postgate` at `PRIORITY_POSTGATE`, in the `postgate-<project>` worktree checked out at the land
 //! target's tip. The cache is never consulted.
 //!
-//! A red (F3-3, spec §6.2) is handled in two persisted phases, one action per tick, and by default
-//! nothing is reverted (F3-4 adds the opt-in revert, below). First the same sha is checked again (`Caller::FlakeCheck`): if it passes the red was
+//! A red is handled in two persisted phases, one action per tick, and by default nothing is
+//! reverted (the revert is opt-in, below). First the same sha is checked again
+//! (`Caller::FlakeCheck`): if it passes the red was
 //! not the target's, the sha counts green and nobody is told. Otherwise the first-parent commits of
 //! `(last green, red]` are bisected with `verify_bisect`, one full probe per step
 //! (`Caller::Bisect`), and the outcome goes to the owner as one `postgate_red` feed line. A probe
 //! left running is followed from its stored ticket, never submitted again, and while a red is being
 //! handled no new gate starts.
 //!
-//! With the project's `revert_on_red` on (F3-4, D4), a culprit is also reverted: the report starts
+//! With the project's `revert_on_red` on, a culprit is also reverted: the report starts
 //! the revert in the same transaction, the next ticks queue it as an `Op::Revert` and follow its
 //! ticket, and once the queue has published it `fix/<source>-<sha7>` is built on top of it. The
 //! correction run on that branch is opened by `run_correction_loop`, which holds an `AppState`.
@@ -30,7 +31,7 @@
 //! `incident::close_if_green` when the gate is green on a descendant of the red. The correction run
 //! never reads or writes it.
 //!
-//! F3-12 spares a gate that would only repeat a proof. When a new tip appears, the tick asks
+//! A gate that would only repeat a proof is spared. When a new tip appears, the tick asks
 //! whether a daemon `verify` already passed on that tip's exact tree over the last full green or the
 //! last covered tip (`verify::covering_request`); if so the tip is recorded as covered, with one
 //! feed line, and no gate runs. A cover never moves `last_green_sha`, so a later red still bisects
@@ -296,7 +297,7 @@ async fn tick_project(
     };
 
     // The `master-red` incident follows the gate's colour: a green closes it, whichever write
-    // turned the project green (spec 2026-10-22 task-claims §3).
+    // turned the project green.
     if let Some(state) = state.as_ref() {
         incident::close_if_green(pool, project_id, project_root, state).await;
         // With a release branch, the green sha is promoted to it by the queue.
@@ -326,7 +327,7 @@ async fn tick_project(
         return handle_red(executor, project_id, project_root, state).await;
     }
 
-    // A revert of a confirmed culprit is under way (F3-4): queue it, follow it, build the fix
+    // A revert of a confirmed culprit is under way: queue it, follow it, build the fix
     // branch. As with a red, no new gate starts meanwhile: the revert changes the tip anyway.
     if let Some(state) = state.as_ref()
         && state.revert_pending()
@@ -356,7 +357,7 @@ async fn tick_project(
             .and_then(|s| s.last_attempted_sha.as_deref()),
         running: false,
     };
-    // F3-12: a new tip is covered when a daemon `verify` passed on its exact tree over a base the
+    // A new tip is covered when a daemon `verify` passed on its exact tree over a base the
     // gate holds green or covered. Only asked for a tip the gate has not seen, and any error means
     // no proof: the worst outcome is one more gate, never a false green.
     let mut evidence: Option<verify::Evidence> = None;
@@ -394,8 +395,8 @@ async fn tick_project(
     match verify_batch::decide(&view, &since_green) {
         Decision::Idle(idle) => {
             // A red that was reported while someone else held the incident has no revert: if that
-            // claim has lapsed, take it and start the revert now (spec §3 Postgate, "O passo de
-            // revert pode repetir-se"). Only here: `Idle` means the tip is the one already
+            // claim has lapsed, take it and start the revert now (the revert step may be repeated).
+            // Only here: `Idle` means the tip is the one already
             // attempted, so the red is not stale. `retry` (unmeasured) never reaches this arm.
             if let Some(state) = stored
                 && let Some(step) =
@@ -469,7 +470,7 @@ async fn tick_project(
 /// How long the idle probe may run before the machine counts as busy.
 const IDLE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The two calm rules for a NEW batch gate (F3-12, decision 12), both off by default: the
+/// The two calm rules for a NEW batch gate, both off by default: the
 /// minimum interval since the last start, then the owner's idle command. `Some` is the step to
 /// return (a hold, or a failure to read the state); `None` lets the gate start. Each reason is
 /// written to the feed once per episode by `verify_postgate::hold`.
@@ -742,7 +743,7 @@ async fn handle_red(
         if matches!(phase, RedPhase::FlakeCheck)
             && verify_flaky::rerun_verdict(status) != Rerun::Flaky
         {
-            // Confirmed (spec §3 Postgate): open the incident now, with what the failing units
+            // Confirmed: open the incident now, with what the failing units
             // named. A crash before `begin_bisect` repeats this on the next pass: the ticket is
             // still there.
             let failures = incident::failures_of_ticket(&ticket);
@@ -951,8 +952,7 @@ async fn bisect_step(
 /// Stores `verdict` and tells the owner, in one transaction (`verify_postgate::report`). With the
 /// project's `revert_on_red` on, a culprit that is not already being reverted also starts its
 /// revert in that same transaction (`verify_postgate::report_with_revert`), and the line says so.
-/// With it off, and for every other verdict, the line and the state are exactly what they were
-/// before F3-4.
+/// With it off, and for every other verdict, the line and the state are those of a plain red.
 async fn report_red(
     executor: &Arc<Executor>,
     project_id: &str,
@@ -986,7 +986,7 @@ async fn report_red(
     let mut start_revert = reverting && base.is_some() && !in_flight && !repeats;
     let mut held_by = None;
     if start_revert && let Some(row) = incident_row.as_ref() {
-        // BEFORE the revert, spec §3. The claim is its own transaction (`BEGIN IMMEDIATE` in the
+        // BEFORE the revert. The claim is its own transaction (`BEGIN IMMEDIATE` in the
         // store), so it cannot share the one in `report_with_revert`; a crash between the two is
         // repaired by `incident::takeover_step`, which finds the gate's own claim without a revert.
         match incident::claim_for_revert(pool, project_id, project_root, state, row).await {
@@ -2023,7 +2023,7 @@ mod tests {
         assert_eq!(count(&f.pool, "verify_requests").await, 1);
     }
 
-    // --- F3-4: the revert of a confirmed culprit (spec 2026-10-05 §6.2, D4) ---
+    // --- the revert of a confirmed culprit ---
 
     /// The rules of the confirmed-culprit scenarios: the gate passes while `a.txt` says `good`.
     const REVERT_OFF: &str = "gate_command: \"git grep -q good -- a.txt\"\ngate_after_land: true\n";
@@ -2131,9 +2131,9 @@ mod tests {
     }
 
     /// What the gate ticket's failing units named reaches the incident: the tests in `red_tests`,
-    /// their files in `guard_paths` (the land gate bites on those, spec §3 Land), and a later pass
+    /// their files in `guard_paths` (the land gate bites on those), and a later pass
     /// without ids (`bisect_step`, `report_red`) wipes neither. The ticket-to-`RedFailures` step is
-    /// `fold_failures`, tested pure in Task 2; the runner output that fills the ticket is chunk 4's.
+    /// `fold_failures`, tested pure.
     #[tokio::test]
     async fn the_failing_tests_and_files_of_the_gate_ticket_reach_the_incident() {
         let f = fixture(Some(REVERT_OFF)).await;
@@ -2457,7 +2457,7 @@ mod tests {
         assert_eq!(git_in(&f.root, &["rev-parse", "main"]), c5);
     }
 
-    /// With the switch off (every project today) the owner gets the same line as before F3-4 and
+    /// With the switch off (every project today) the owner gets the plain red line and
     /// nothing else moves: no queued request, no revert columns, `main` where it was. This is the
     /// default's whole contract, so it is pinned beside the tests that turn the switch on.
     #[tokio::test]
@@ -2773,7 +2773,7 @@ mod tests {
         assert_eq!(git_in(&f.root, &["rev-parse", "main"]), c4);
     }
 
-    /// F3-9: rules that cannot be read at the moment of the submit do not drop the revert as if the
+    /// Rules that cannot be read at the moment of the submit do not drop the revert as if the
     /// switch were off. It is held (`Waiting`), nothing is queued, the feed says the rules could not
     /// be read, and once they are readable again the revert goes ahead.
     #[tokio::test]
@@ -3043,6 +3043,20 @@ gate_after_land: true
         let container = space_free_tempdir("nucleos-correction-");
         let root = container.path().join("repo");
         crate::execution::git_exec::testkit::initialize_repo(&root);
+        // `initialize_repo` copies one template, so every such repository shares the seed sha;
+        // an empty commit of its own keeps the `(project, sha)` process-wide caches apart, as in
+        // `fixture`.
+        let serial = FIXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        git_in(
+            &root,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                &format!("unique #{serial}"),
+            ],
+        );
         let roots = space_free_tempdir("nucleos-correction-wt-");
         let env = crate::execution::worktree::WorktreeRootOverride::set(&root, roots.path());
 
@@ -3140,7 +3154,7 @@ gate_after_land: true
         assert_eq!(count(&f.state.pool, "runs").await, 1);
     }
 
-    /// Spec §3 Postgate: the correction run reintroduces the reverted change, which is other work.
+    /// The correction run reintroduces the reverted change, which is other work.
     /// It claims the fix branch (`fix_run_id`) and nothing else; the incident is not read or written.
     #[tokio::test]
     async fn opening_a_correction_run_does_not_touch_the_incident() {
@@ -3237,7 +3251,7 @@ gate_after_land: true
         assert_eq!(s.fix_run_id, Some(opened[0]));
     }
 
-    /// F3-10: a definitive failure no longer leaves the claim at 0 for good. A branch may be
+    /// A definitive failure does not leave the claim at 0 for good. A branch may be
     /// tried `CORRECTION_ATTEMPTS` times, `CORRECTION_BACKOFF` apart; after the last it is given up.
     #[test]
     fn correction_retry_allows_three_attempts_spaced_by_the_backoff() {
@@ -3267,7 +3281,7 @@ gate_after_land: true
         assert!(!after_failure(3), "the third failure gives up");
     }
 
-    /// F3-10: a branch that cannot be opened (it does not exist) is a definitive failure. The claim
+    /// A branch that cannot be opened (it does not exist) is a definitive failure. The claim
     /// goes back to `None` and the feed says it will try again; a second pass straight after opens
     /// nothing and writes nothing, because the backoff has not elapsed.
     #[tokio::test]
@@ -3327,7 +3341,7 @@ gate_after_land: true
         );
     }
 
-    /// F3-11: the backoff in the feed is derived from `CORRECTION_BACKOFF`, not typed by hand.
+    /// The backoff in the feed is derived from `CORRECTION_BACKOFF`, not typed by hand.
     #[test]
     fn backoff_text_names_whole_minutes_and_falls_back_to_seconds() {
         assert_eq!(backoff_text(CORRECTION_BACKOFF), "10 minutes");
@@ -3335,13 +3349,13 @@ gate_after_land: true
         assert_eq!(backoff_text(Duration::from_secs(90)), "90 seconds");
     }
 
-    /// F3-11: a released claim will be picked again, and the feed says when.
+    /// A released claim will be picked again, and the feed says when.
     #[test]
     fn correction_outcome_after_a_released_claim_names_the_backoff() {
         assert_eq!(correction_outcome(true, true), "trying again in 10 minutes");
     }
 
-    /// F3-11: a claim that could not be released stays at 0, so the feed must not promise a retry.
+    /// A claim that could not be released stays at 0, so the feed must not promise a retry.
     #[test]
     fn correction_outcome_after_a_failed_release_says_nothing_will_retry() {
         let outcome = correction_outcome(true, false);
@@ -3349,14 +3363,14 @@ gate_after_land: true
         assert!(outcome.contains("nothing will retry"), "{outcome}");
     }
 
-    /// F3-11: on the last attempt the feed gives up, whether or not a release was tried.
+    /// On the last attempt the feed gives up, whether or not a release was tried.
     #[test]
     fn correction_outcome_after_the_last_attempt_says_it_gave_up() {
         assert_eq!(correction_outcome(false, true), "gave up");
         assert_eq!(correction_outcome(false, false), "gave up");
     }
 
-    /// F3-12: how many `postgate_held` lines the feed holds.
+    /// How many `postgate_held` lines the feed holds.
     async fn held_lines(pool: &sqlx::SqlitePool) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM feed WHERE kind = 'postgate_held'")
             .fetch_one(pool)
@@ -3364,7 +3378,7 @@ gate_after_land: true
             .unwrap()
     }
 
-    /// F3-12: plants what a passed daemon `verify` leaves behind: a `test`/`scope` ticket over
+    /// Plants what a passed daemon `verify` leaves behind: a `test`/`scope` ticket over
     /// `base` whose only unit counts as passed (reused from a green run) and whose recorded tree is
     /// the tree of `covered_tip`. Returns the ticket id.
     async fn seed_proof(f: &Fixture, base: &str, covered_tip: &str) -> i64 {
@@ -3561,7 +3575,7 @@ gate_after_land: true
         assert_eq!(count(&f.pool, "verify_requests").await, 1);
     }
 
-    // ---- Promotion of the integration branch to the release branch (spec 2026-11-11, D4) -------
+    // ---- Promotion of the integration branch to the release branch -------
 
     pub(super) const RELEASE_ON: &str =
         "gate_command: \"git --version\"\ngate_after_land: true\nrelease_branch: main\n";

@@ -1,4 +1,4 @@
-//! The daemon seeds `autopilot/1.0.0` (spec 12.3). The feed line is the caller's, see the handoff.
+//! The daemon seeds `autopilot/1.0.0`.
 use crate::seed::{NAME, Seeded, VERSION, digest, seed};
 use crate::workflows::{library, read_bundle};
 

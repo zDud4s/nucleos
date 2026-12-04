@@ -1,0 +1,119 @@
+//! The heavy-command broker side of a verification unit: the argv prefix a unit runs behind and how
+//! long the broker may keep it queued. The exit codes that are the broker's verdict live in
+//! `verify/exit_status.rs`. Split out of `verify/exec.rs`; behaviour is unchanged.
+
+use std::path::Path;
+
+use crate::verify::exec::weight_of;
+
+/// The argv that actually runs: the machine's broker, then the unit.
+pub(super) fn final_argv(prefix: &[String], argv: &[String]) -> Vec<String> {
+    prefix.iter().chain(argv.iter()).cloned().collect()
+}
+
+/// The broker a cargo unit runs behind when the machine configured no `broker_prefix`: the
+/// worktree's own `scripts/heavy.py`. WHY: a test unit reaches the broker through `gates.sh`, but a
+/// bare `cargo clippy`/`cargo check` unit has no such script, so with an empty prefix it would run
+/// outside the broker's admission (RAM, cores, target slots) and never show in `heavy.py status`.
+/// `None` when argv is not cargo or the worktree ships no broker (fail open).
+pub(super) fn default_broker_prefix(
+    argv: &[String],
+    worktree: &Path,
+    unit: i64,
+) -> Option<Vec<String>> {
+    if weight_of(argv, i64::MAX) != 2 || !worktree.join("scripts").join("heavy.py").is_file() {
+        return None;
+    }
+    // WHY `--wait-max`: `--agent` caps the queue wait at 540 s (`AGENT_WAIT_MAX_S`), sized for an
+    // agent tool call limited to 600 s. A daemon unit has no such limit, and a burst of clippy
+    // units would time out without ever running. `--agent` stays, it labels the job.
+    Some(
+        ["python", "scripts/heavy.py", "--agent"]
+            .iter()
+            .map(|word| (*word).to_owned())
+            .chain([
+                format!("verify-unit-{unit}"),
+                "--wait-max".to_owned(),
+                "3600".to_owned(),
+                "--".to_owned(),
+            ])
+            .collect(),
+    )
+}
+
+/// The argv that runs a unit and whether it runs behind a broker: the configured prefix, else the
+/// default one for a cargo unit ([`default_broker_prefix`]), so every cargo unit goes through it.
+pub(super) fn unit_argv(
+    prefix: &[String],
+    argv: &[String],
+    worktree: &Path,
+    unit: i64,
+) -> (Vec<String>, bool) {
+    if prefix.is_empty()
+        && let Some(default) = default_broker_prefix(argv, worktree, unit)
+    {
+        return (final_argv(&default, argv), true);
+    }
+    (final_argv(prefix, argv), !prefix.is_empty())
+}
+
+/// How long a broker may keep a unit queued before it admits it, in seconds. The unit timeout is
+/// wall clock around the whole broker process and `scripts/heavy.py` prints no reliable line when
+/// it admits the child (only a "waited ... for a free cargo target slot" note on one path), so the
+/// clock cannot start at admission. Instead the broker's own maximum queue wait is added on top of
+/// the timeout, so time spent queued never kills a unit. `heavy.py` waits `AGENT_WAIT_MAX_S`
+/// (540) with `--agent` and `CALLER_WAIT_MAX_S` (3600) without; an explicit positive `--wait-max N`
+/// or `--wait-max=N` in the prefix wins over both. `NUCLEOS_HEAVY_WAIT_MAX` is unknowable here, so a
+/// prefix without `--agent` gets the larger one.
+pub(super) fn broker_queue_wait_secs(prefix: &[String]) -> u64 {
+    let explicit = prefix.iter().enumerate().find_map(|(i, word)| {
+        let value = match word.strip_prefix("--wait-max=") {
+            Some(value) => value,
+            None if word == "--wait-max" => prefix.get(i + 1)?,
+            None => return None,
+        };
+        value
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n > 0.0)
+    });
+    if let Some(secs) = explicit {
+        return secs.ceil() as u64;
+    }
+    if prefix.iter().any(|word| word == "--agent") {
+        540
+    } else {
+        3600
+    }
+}
+
+/// True when `argv` runs the repository's gate script. `scripts/gates.sh` hands every cargo, go and
+/// npm step to `scripts/heavy.py` itself (`heavy_run`, `hold-worktree`), so such a unit is behind the
+/// broker without any prefix.
+fn runs_gates_script(argv: &[String]) -> bool {
+    argv.iter()
+        .any(|word| word.replace('\\', "/").ends_with("scripts/gates.sh"))
+}
+
+/// How long a broker may keep this unit queued, in seconds; `None` when the unit does not run
+/// behind a broker. Decided from the same facts [`unit_argv`] uses, per unit: the configured prefix,
+/// else the default one for a cargo unit, else the gate script (which calls `heavy.py` without
+/// `--agent`, hence the long wait).
+pub(super) fn unit_broker_wait(
+    prefix: &[String],
+    argv: &[String],
+    worktree: &Path,
+    unit: i64,
+) -> Option<u64> {
+    if !prefix.is_empty() {
+        return Some(broker_queue_wait_secs(prefix));
+    }
+    if let Some(default) = default_broker_prefix(argv, worktree, unit) {
+        return Some(broker_queue_wait_secs(&default));
+    }
+    runs_gates_script(argv).then(|| broker_queue_wait_secs(&[]))
+}
+
+/// How many times in a row a unit whose broker gave up its queue wait (exit 75) goes back to the
+/// queue before it is failed as before, so a program that itself exits 75 cannot loop forever.
+pub const MAX_QUEUE_TIMEOUT_REQUEUES: u32 = 5;

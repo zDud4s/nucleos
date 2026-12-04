@@ -48,14 +48,14 @@ class SuiteCap(unittest.TestCase):
         self.assertFalse(hc.is_suite_class(None))
 
     def test_denied_at_cap_with_room_everywhere_else(self):
-        ok, adm = fit(3)
+        ok, adm = fit(4)
         self.assertFalse(ok)
         self.assertEqual(adm["rule"], "suite_cap")
         self.assertEqual(adm["why"], ["suite_cap"])
-        self.assertEqual((adm["suites_held"], adm["suite_cap"]), (3, 3))
+        self.assertEqual((adm["suites_held"], adm["suite_cap"]), (4, 4))
 
     def test_admitted_under_cap(self):
-        ok, adm = fit(2)
+        ok, adm = fit(3)
         self.assertTrue(ok, adm)
         self.assertEqual(adm["rule"], "room")
 
@@ -72,7 +72,7 @@ class SuiteCap(unittest.TestCase):
 
     def test_garbage_env_takes_default(self):
         os.environ["NUCLEOS_HEAVY_SUITE_CAP"] = "lots"
-        self.assertEqual(hc.suite_cap(), 3)
+        self.assertEqual(hc.suite_cap(), 4)
 
     def test_dynamic_max_jobs_still_bounds_it(self):
         os.environ["NUCLEOS_HEAVY_SUITE_CAP"] = "8"
@@ -86,7 +86,7 @@ class SuiteCap(unittest.TestCase):
         self.assertEqual(adm["rule"], "alone")
 
     def test_holds_on_unreadable_probe_too(self):
-        ok, adm = fit(3, p=None)
+        ok, adm = fit(4, p=None)
         self.assertFalse(ok)
         self.assertEqual(adm["rule"], "suite_cap")
 

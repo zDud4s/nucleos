@@ -1,11 +1,9 @@
-//! A short-lived, per-run cache of what PreToolUse reads about the run it decides for (spec
-//! `2026-11-09-arvores-autonomia-design` F2: "~10 SELECTs per tool call").
+//! A short-lived, per-run cache of what PreToolUse reads about the run it decides for.
 //!
-//! One joined read of the run row, its tree node and the job's `requested` flag replaces what the
-//! hook used to ask four times per call (the mode lookup, the node verdict twice, the project of the
-//! output filter, the job of the unrecognized-tool policy). A warm `Read` then costs the hook two
-//! statements: the ticket-notice look (`take_run_notices`) and the shadow-decision INSERT; the
-//! heartbeat is throttled on its own.
+//! One joined read of the run row, its tree node and the job's `requested` flag serves the mode
+//! lookup, the node verdict, the output filter's project and the unrecognized-tool policy. A warm
+//! `Read` then costs the hook two statements: the ticket-notice look (`take_run_notices`) and the
+//! shadow-decision INSERT; the heartbeat is throttled on its own.
 //!
 //! **What is cached, and for how long.** Only what a run's own row fixes: `cwd`, `mode`, `project_id`,
 //! the judge snapshots, `job_id`, the node binding and whether the job was asked for. Two columns do
@@ -18,6 +16,11 @@
 //! bite at once: the project's shell and GitHub rules, declared git operations, grants, declined
 //! actions, queued requests, the role of the caller, the loadout and the ticket notices. Those are
 //! read fresh on the paths that need them, and a `Read` reaches none of them.
+//!
+//! **A busy database.** A read that fails with `storage::is_busy` is retried a few times within
+//! [`BUSY_BUDGET`]; if it still fails, an entry up to [`STALE_MAX`] old answers in its place (the
+//! columns that never change during a run are what decide the rules), and with no entry the error
+//! goes to the caller, which fails closed.
 //!
 //! **Only an in-flight run is cached.** The key also carries the pool, so two databases in one
 //! process (the tests) never share a run id; the entry holds a clone of that pool, so its address
@@ -36,6 +39,12 @@ use crate::state::AppState;
 /// How long an entry answers without a read. Tests run with their own (zero unless a test asks).
 #[cfg_attr(test, allow(dead_code))]
 pub(super) const TTL: Duration = Duration::from_secs(3);
+/// Busy-read retry: at most this many reads, none started after the budget, pausing between them.
+const BUSY_ATTEMPTS: u32 = 4;
+const BUSY_PAUSE: Duration = Duration::from_millis(50);
+const BUSY_BUDGET: Duration = Duration::from_secs(2);
+/// How old an expired entry may be and still answer when the database stays busy.
+const STALE_MAX: Duration = Duration::from_secs(60);
 /// A hard bound; the sweep on insert keeps the map far below it in practice.
 const MAX_ENTRIES: usize = 256;
 
@@ -78,7 +87,7 @@ static CACHE: LazyLock<Mutex<HashMap<Key, Entry>>> = LazyLock::new(Mutex::defaul
 
 #[cfg(test)]
 thread_local! {
-    /// Zero outside the cache's own tests, so every other test reads fresh exactly as before.
+    /// Zero outside the cache's own tests, so every other test reads fresh.
     static TEST_TTL: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     /// How many joined reads this thread's calls have made.
     static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -122,27 +131,80 @@ pub(super) async fn run_facts(
     run_id: i64,
     in_flight: bool,
 ) -> Result<Option<Arc<RunFacts>>, sqlx::Error> {
+    facts_via(state, run_id, in_flight, || load(&state.pool, run_id)).await
+}
+
+/// [`run_facts`] over an injectable read. A busy read ([`crate::storage::is_busy`]) is retried
+/// within [`BUSY_BUDGET`]; if it still fails and the run has an entry no older than [`STALE_MAX`],
+/// that entry answers instead of an error. What an entry holds that can move (`permission_mode`,
+/// `context_fill`) is then at most that much older; `mode`, the project and the judge snapshots are
+/// fixed by the run's row, so the rule set the run is held to cannot change under a stale answer.
+/// Without an entry the error is returned and the caller fails closed.
+async fn facts_via<F, Fut>(
+    state: &AppState,
+    run_id: i64,
+    in_flight: bool,
+    mut read: F,
+) -> Result<Option<Arc<RunFacts>>, sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<RunFacts>, sqlx::Error>>,
+{
     let key = (pool_id(&state.pool), run_id);
     let window = ttl();
+    let mut stale = None;
     if !in_flight {
         lock().remove(&key);
     } else if !window.is_zero() {
         let mut map = lock();
         match map.get(&key) {
             Some(entry) if entry.at.elapsed() < window => return Ok(Some(entry.facts.clone())),
+            Some(entry) if entry.at.elapsed() < STALE_MAX => stale = Some(entry.facts.clone()),
             Some(_) => {
                 map.remove(&key);
             }
             None => {}
         }
     }
-    let Some(facts) = load(&state.pool, run_id).await?.map(Arc::new) else {
+    let read = match read_bounded(&mut read).await {
+        Ok(read) => read,
+        Err(error) if crate::storage::is_busy(&error) && stale.is_some() => {
+            tracing::warn!(run_id, %error, "run_cache: database busy, answering from the last facts");
+            return Ok(stale);
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(facts) = read.map(Arc::new) else {
         return Ok(None);
     };
     if in_flight && !window.is_zero() {
         store(state, key, window, facts.clone());
     }
     Ok(Some(facts))
+}
+
+/// Runs `read`, retrying while the database is busy, until [`BUSY_ATTEMPTS`] or [`BUSY_BUDGET`] is
+/// spent. Any other error, and the last busy one, comes back as it was.
+async fn read_bounded<F, Fut>(read: &mut F) -> Result<Option<RunFacts>, sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<RunFacts>, sqlx::Error>>,
+{
+    let started = Instant::now();
+    let mut attempt = 1;
+    loop {
+        match read().await {
+            Err(error)
+                if crate::storage::is_busy(&error)
+                    && attempt < BUSY_ATTEMPTS
+                    && started.elapsed() < BUSY_BUDGET =>
+            {
+                attempt += 1;
+                tokio::time::sleep(BUSY_PAUSE).await;
+            }
+            done => return done,
+        }
+    }
 }
 
 fn store(state: &AppState, key: Key, window: Duration, facts: Arc<RunFacts>) {
@@ -155,7 +217,7 @@ fn store(state: &AppState, key: Key, window: Duration, facts: Arc<RunFacts>) {
         .collect();
     let mut map = lock();
     map.retain(|(pool, run), entry| {
-        entry.at.elapsed() < window && (*pool != key.0 || live.contains(run))
+        entry.at.elapsed() < STALE_MAX.max(window) && (*pool != key.0 || live.contains(run))
     });
     if map.len() >= MAX_ENTRIES {
         map.clear();
@@ -255,4 +317,113 @@ pub(super) fn loads() -> usize {
 pub(super) fn entries_for(pool: &SqlitePool) -> usize {
     let id = pool_id(pool);
     lock().keys().filter(|(pool, _)| *pool == id).count()
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn state() -> (AppState, i64) {
+        let state = nucleos_core::channels::testkit::state().await;
+        sqlx::query(
+            "INSERT INTO runs (prompt, status, mode, created_at) VALUES ('p', 'running', 'shadow', 0)",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let id = sqlx::query_scalar("SELECT MAX(id) FROM runs")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        (state, id)
+    }
+
+    fn facts(mode: &str) -> RunFacts {
+        RunFacts {
+            cwd: None,
+            mode: mode.to_owned(),
+            project_id: None,
+            permission_mode: None,
+            judge: "off".to_owned(),
+            lineage_root: 1,
+            job_id: None,
+            judge_resolve: "off".to_owned(),
+            context_fill: None,
+            node: None,
+            job_requested: false,
+            resolution: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transient_busy_read_is_retried_and_succeeds() {
+        let (state, id) = state().await;
+        let calls = AtomicUsize::new(0);
+        let got = facts_via(&state, id, false, || async {
+            if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(sqlx::Error::PoolTimedOut)
+            } else {
+                Ok(Some(facts("shadow")))
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.mode, "shadow");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_persistent_busy_read_is_an_error_after_bounded_tries() {
+        let (state, id) = state().await;
+        let calls = AtomicUsize::new(0);
+        let got = facts_via(&state, id, false, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(sqlx::Error::PoolTimedOut)
+        })
+        .await;
+        assert!(got.is_err(), "the caller must fail closed on this");
+        assert_eq!(calls.load(Ordering::SeqCst), BUSY_ATTEMPTS as usize);
+    }
+
+    #[tokio::test]
+    async fn a_non_busy_error_is_not_retried() {
+        let (state, id) = state().await;
+        let calls = AtomicUsize::new(0);
+        let got = facts_via(&state, id, false, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(sqlx::Error::RowNotFound)
+        })
+        .await;
+        assert!(got.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_entry_answers_while_the_database_stays_busy() {
+        set_test_ttl(Duration::from_millis(20));
+        let (state, id) = state().await;
+        state
+            .run_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                id,
+                tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await })
+                    .abort_handle(),
+            );
+        facts_via(&state, id, true, || async { Ok(Some(facts("shadow"))) })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let got = facts_via(&state, id, true, || async {
+            Err(sqlx::Error::PoolTimedOut)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.mode, "shadow");
+        set_test_ttl(Duration::ZERO);
+    }
 }

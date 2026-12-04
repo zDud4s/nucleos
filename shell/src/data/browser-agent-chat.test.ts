@@ -28,7 +28,7 @@ import { NO_PROJECT } from "./browser-tabs";
 import { createAppQueryClient } from "../app/queryClient";
 
 /**
- * The data layer of the linked browser agent (plan leaf P1), against the daemon
+ * The data layer of the linked browser agent, against the daemon
  * contract only: the network is `apiFetch`, mocked. `createElement` rather than
  * JSX, so this file stays a `.ts` like the other data tests.
  */
@@ -45,7 +45,7 @@ function wrapper({ children }: { children: ReactNode }) {
   return createElement(QueryClientProvider, { client: createAppQueryClient() }, children);
 }
 
-/** `GET /browser/sessions` rows carry `chat_id` once the daemon side lands; typed locally until then. */
+/** `GET /browser/sessions` rows carry `chat_id`; typed locally. */
 type SessionRow = BrowserSession & { chat_id: string | null };
 
 function session(id: number, chatId: string | null): SessionRow {

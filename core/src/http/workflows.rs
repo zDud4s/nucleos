@@ -8,21 +8,13 @@ use checkout_sync::post_workflow_sync;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        // The workflow library, and what one project uses out of it.
-        //
-        // The library is house-wide and hangs off no project — it is one folder on this machine,
-        // shared by everything — while a pin belongs to a project and is stored in the project's
-        // own files. Two prefixes, because they are two nouns and not two views of one.
-        //
-        // Everything that changes a pin is a POST or a DELETE on the project's side; nothing here
-        // ever writes into the library except publish, and that asymmetry is §6.3's second exit
-        // staying honest: "edit it in the library" means the editor, not a form in this app. The
-        // visual editor writes only a project's own ejected copy (`editor_routes`).
+        // The library is house-wide and hangs off no project; a pin belongs to a project. Pin
+        // changes are a POST or DELETE on the project's side, and only publish writes into the
+        // library. The visual editor writes only a project's own ejected copy (`editor_routes`).
         .route("/workflows/library", get(get_workflow_library))
-        // `nucleos-core --workflow-sync <path>`: materialize a project's pinned workflows into a
-        // worktree somebody made by hand. House-wide rather than under a project because the
-        // caller does not know which project the path belongs to — the daemon finds out, from the
-        // repository the worktree shares with a rostered root. In no scope table: it writes.
+        // `nucleos-core --workflow-sync <path>`: house-wide because the caller does not know which
+        // project owns the path; the daemon finds out from the shared repository. In no scope
+        // table: it writes.
         .route("/workflows/sync", post(post_workflow_sync))
         .route(
             "/projects/{id}/workflows",
@@ -44,10 +36,8 @@ pub(super) fn routes() -> Router<AppState> {
             "/projects/{id}/workflows/{name}/diff",
             get(get_project_workflow_diff),
         )
-        // Put the pinned bundle's files where agents read them (`workflows/materialize.rs`). The GET
-        // is the same computation with nothing written — which files would be written, replaced,
-        // adopted, removed, and which are left alone because somebody edited them. Both in no scope
-        // table: the POST writes files that govern what an agent does, and the GET names them.
+        // Put the pinned bundle's files where agents read them (`workflows/materialize.rs`); the GET
+        // is a dry run. Both in no scope table: the POST writes files that govern what an agent does.
         .route(
             "/projects/{id}/workflows/{name}/materialize",
             get(get_project_workflow_materialize).post(post_project_workflow_materialize),
@@ -56,31 +46,25 @@ pub(super) fn routes() -> Router<AppState> {
             "/projects/{id}/workflows/{name}/graph",
             get(get_project_workflow_graph).put(editor_routes::put_project_workflow_graph),
         )
-        // Every command a bundle version would run in this project, verbatim, and which of them
-        // differ from what the project runs today. What the install and update screens show before
-        // the person agrees — slice 10. A GET that writes nothing, in no scope table.
+        // Every command a bundle version would run in this project, verbatim, and which differ from
+        // what it runs today; shown before the person agrees. Writes nothing, in no scope table.
         .route(
             "/projects/{id}/workflows/{name}/consent",
             get(get_project_workflow_consent),
         )
-        // What this project overrides on one node. Under the workflow's name and then the node's,
-        // because that is what it is — and a flat `/overlay` taking both in the body would make the
-        // one thing being changed invisible in the log.
+        // What this project overrides on one node, in the path so the log shows what changed.
         .route(
             "/projects/{id}/workflows/{name}/nodes/{node}",
             post(post_project_workflow_node),
         )
-        // Adopting is not installing and gets its own route rather than a flag on that one: it
-        // takes a folder instead of a coordinate, copies nothing, and produces a pin that no
-        // library can ever update. One route with two meanings would hide exactly that.
+        // Adopting takes a folder, copies nothing and yields a pin no library can update, so it is
+        // not a flag on install.
         .route(
             "/projects/{id}/workflows/adopt",
             post(post_project_workflow_adopt),
         )
-        // Publishing is the only door that writes INTO the library, which the comment at the top
-        // says nothing else here does. Two routes for the two sources (§7.3) — a version of the
-        // library, or a project's own copy — because the second needs a project and the first has
-        // none. Both create a version that never changes; neither can overwrite one.
+        // The only door that writes into the library: one route per source (a library version, or a
+        // project's own copy). Each creates an immutable version and cannot overwrite one.
         .route("/workflows/{name}/publish", post(post_workflow_publish))
         .route(
             "/projects/{id}/workflows/{name}/publish",
@@ -92,11 +76,8 @@ pub(super) fn routes() -> Router<AppState> {
 
 /* ------------------------------------------------------------- workflows -- */
 
-/// Where the library is on this machine, refused as one answer when there is nowhere for it to be.
-///
-/// A machine with no home directory has no library. `503` rather than `500`: nothing broke, the
-/// answer simply does not exist here, and the page says so instead of showing an empty shelf that
-/// reads as "you have installed nothing".
+/// Where the library is on this machine. A machine with no home directory has none: `503` rather
+/// than `500`, since nothing broke and an empty shelf would read as "nothing installed".
 pub(super) fn library_or_refusal(
     state: &AppState,
 ) -> Result<PathBuf, (StatusCode, Json<serde_json::Value>)> {
@@ -108,9 +89,7 @@ pub(super) fn library_or_refusal(
 
 /// Every bundle on this machine, whatever any project uses.
 ///
-/// House-wide, under `/workflows` and not under a project, because that is what it is: one folder
-/// shared by everything. A library route hanging off a project id would answer identically for
-/// every project and teach the shell a relationship that does not exist.
+/// House-wide, so under `/workflows` and not a project id.
 pub(super) async fn get_workflow_library(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<crate::workflows::Bundle>>, (StatusCode, Json<serde_json::Value>)> {
@@ -127,9 +106,8 @@ pub(super) async fn get_workflow_library(
 
 /// What this project uses, measured against the library as it is right now.
 ///
-/// The measurement is the point. A listing that only replayed the pins file would say `referenced`
-/// for a bundle somebody has since edited, rewritten or deleted — which is the exact silence §6.1
-/// asks this page to break.
+/// Measured, not replayed: a listing of the pins file alone would say `referenced` for a bundle
+/// since edited, rewritten or deleted.
 pub(super) async fn get_project_workflows(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -144,10 +122,7 @@ pub(super) async fn get_project_workflows(
         .await
         .map_err(|_| refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?
         .map(Json)
-        // The parser's own words: a pins file that will not
-        // load is a file somebody has to fix, and "unprocessable entity" does not say which line.
-        // Prefixed with where the file is, because that is no longer the project's folder and the
-        // page should not have to know where the daemon keeps it.
+        // The parser's own words, prefixed with where the pins live so the page need not know.
         .map_err(|detail| {
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -176,18 +151,15 @@ pub(super) fn workflow_status(refused: &crate::workflows::Refused) -> (StatusCod
         crate::workflows::Refused::NotInstalled => (StatusCode::NOT_FOUND, "not_installed"),
         crate::workflows::Refused::BadName => (StatusCode::UNPROCESSABLE_ENTITY, "bad_name"),
         crate::workflows::Refused::AlreadyEjected => (StatusCode::CONFLICT, "already_ejected"),
-        // 409 beside it, and its own name: both are "you already have a copy", and they differ in
-        // where the copy came from — which decides what the page offers next.
+        // 409 with its own name: the copy came from elsewhere than an eject, which decides what the
+        // page offers next.
         crate::workflows::Refused::Adopted => (StatusCode::CONFLICT, "adopted"),
-        // 404 and not 422: the bundle is fine, it simply does not have a graph in it yet. A
-        // "cannot process" would send somebody looking for a syntax error in a file that is not
-        // there.
+        // 404 and not 422: the bundle is fine, it has no graph yet.
         crate::workflows::Refused::NoGraph => (StatusCode::NOT_FOUND, "no_graph"),
         crate::workflows::Refused::InvalidGraph(_) => {
             (StatusCode::UNPROCESSABLE_ENTITY, "invalid_graph")
         }
-        // 409: the version exists and is immutable, which is the answer to "publish it again" and
-        // nothing about the request being malformed.
+        // 409: the version exists and is immutable.
         crate::workflows::Refused::AlreadyPublished => (StatusCode::CONFLICT, "already_published"),
         crate::workflows::Refused::NotEjected => (StatusCode::CONFLICT, "not_ejected"),
         crate::workflows::Refused::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
@@ -220,24 +192,18 @@ pub(super) fn bundle_or_refusal(
         .filter(|bundle| bundle.name == name)
         .filter(|bundle| version.is_none_or(|wanted| bundle.version == wanted))
         .collect();
-    // Newest last, so `None` for the version means "the latest there is" — which is what an update
-    // asks for when the page offered it a version it read from this same listing.
+    // Newest last, so a `None` version means the latest.
     candidates.sort_by(|a, b| crate::workflows::compare_versions(&a.version, &b.version));
     candidates
         .pop()
         .ok_or(crate::workflows::Refused::NoSuchBundle)
 }
 
-/// Every route below writes this project's pins (the `workflow_pins` document in the settings store), so every one of them asks the same two questions
-/// first, in the same order.
+/// Every route below writes this project's pins (the `workflow_pins` settings document), so each
+/// checks the kill switch first: one of them copies a bundle into `.nucleos/workflows/`, bytes in
+/// the project's folder, unlike `POST /commands`, which writes only a database row.
 ///
-/// **The kill switch first.** These write the project's `workflow_pins`, and one of them copies a
-/// whole bundle into `.nucleos/workflows/` — bytes in the project's folder, which §7.5 says must go
-/// the way an agent's write goes. That is the line `POST /commands` sits on the other side of: that
-/// one writes a database row and touches nothing on disk.
-///
-/// Answers the project root (where an ejected copy goes) and the library; the pins themselves live
-/// in the settings store, keyed by the project id.
+/// Answers the project root (where an ejected copy goes) and the library.
 pub(super) async fn workflow_write_root(
     state: &AppState,
     id: &str,
@@ -259,9 +225,8 @@ pub(super) async fn workflow_write_root(
 
 /// Pin a bundle to this project.
 ///
-/// The version is required, unlike the update route below. Installing is choosing, and a request
-/// that said only `harness` would silently mean something different next week — which is the
-/// property a pin exists to remove.
+/// The version is required, unlike the update route: a name alone would mean something different
+/// next week, which a pin exists to prevent.
 pub(super) async fn post_project_workflow(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -309,8 +274,7 @@ pub(super) async fn post_project_workflow(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Where the installed agent packages live, `<machine root>/agents` (the same place the launcher
-/// and `startup` read). `None` on a state with no machine root.
+/// Where the installed agent packages live, `<machine root>/agents`; `None` with no machine root.
 fn agents_home(state: &AppState) -> Option<PathBuf> {
     state
         .machine_config_root
@@ -321,10 +285,9 @@ fn agents_home(state: &AppState) -> Option<PathBuf> {
 /// Refuse a bundle whose decisions compare an agent node's fact to a value that agent never
 /// declares (`workflows::graph::check_agent_facts`), before it is pinned.
 ///
-/// Lenient about everything that is not that one mistake: a bundle with no graph, or one that does
-/// not parse, passes here (`consent_gate` already reported a parse failure), and an agent that is
-/// not installed or has no readable `output.md` is skipped, since installing a workflow must not
-/// depend on the order its agents were installed in.
+/// Lenient about anything else: no graph or an unparseable one passes (`consent_gate` reports
+/// parse failures), and an agent not installed or lacking `output.md` is skipped, so install order
+/// does not matter.
 fn check_bundle_agent_facts(
     bundle: &crate::workflows::Bundle,
     agents_home: Option<&std::path::Path>,
@@ -351,10 +314,8 @@ pub(super) fn materialized_record(
 
 /// Put a just-pinned workflow's files into the project, and say in a few words what happened.
 ///
-/// **After the pin, and never undoing it.** The pin is the decision a person made; placing the
-/// files is its consequence, and a file that could not be placed — or one left alone because it
-/// was edited — is something to be told about, not a reason to take the decision back. The answer
-/// is the tail of the feed line, and `GET .../materialize` shows the whole report.
+/// Runs after the pin and never undoes it: a file that could not be placed, or was left alone
+/// because it was edited, is reported in the feed line's tail (`GET .../materialize` has the rest).
 pub(super) async fn materialize_after_pin(
     root: &std::path::Path,
     project_id: &str,
@@ -403,15 +364,14 @@ pub(super) async fn materialize_after_pin(
 
 /// Stop using a workflow, and take back the files it placed in the project.
 ///
-/// The pin goes first — a project that does not use `name` is refused before a file is touched —
-/// and then `workflows::materialize::unmaterialize` removes every file the record says this workflow
-/// wrote and that is still exactly what it wrote, the managed block in `AGENTS.md` included. An
-/// edited or missing file stays and is named under `kept`; what went is under `removed`.
+/// The pin goes first (a project not using `name` is refused before a file is touched), then
+/// `workflows::materialize::unmaterialize` removes every file the record says this workflow wrote
+/// and that is unchanged, including the managed block in `AGENTS.md`. Edited or missing files stay
+/// under `kept`.
 ///
-/// **Only the project's own root is cleaned.** A worktree synced from it keeps its copies and its
-/// own record under `materialized/` until it is synced again or removed. Never deletes an ejected
-/// copy — see `workflows::uninstall`. A cleanup that could not run (an unreadable record) does not
-/// undo the decision: the pin stays gone, nothing is removed, and the answer carries `error`.
+/// Only the project's own root is cleaned; a synced worktree keeps its copies. Never deletes an
+/// ejected copy (see `workflows::uninstall`). A cleanup that could not run leaves the pin gone and
+/// the answer carries `error`.
 pub(super) async fn delete_project_workflow(
     State(state): State<AppState>,
     Path((id, name)): Path<(String, String)>,
@@ -459,9 +419,8 @@ pub(super) async fn delete_project_workflow(
 
 /// Take a copy, and stop receiving updates.
 ///
-/// The one route here that puts a whole tree in somebody's repository, so it is the one the
-/// disclosure in §6.3 guards. It refuses rather than overwriting when a copy is already there: the
-/// edits in it are the entire reason it exists.
+/// Puts a whole tree in the project's repository. Refuses rather than overwriting an existing
+/// copy, whose edits are the reason it exists.
 pub(super) async fn post_project_workflow_eject(
     State(state): State<AppState>,
     Path((id, name)): Path<(String, String)>,
@@ -470,9 +429,7 @@ pub(super) async fn post_project_workflow_eject(
     let now = chrono::Utc::now();
     let ejected = name.clone();
 
-    // The pinned version and not the newest: ejecting is taking a copy of what this project
-    // uses, and quietly taking a copy of something else would be an upgrade nobody asked for
-    // performed at the one moment updates stop arriving.
+    // The pinned version, not the newest: copying something else would be an unrequested upgrade.
     let pinned = crate::project::rules::pins(&id)
         .map_err(|error| workflow_refusal(crate::workflows::Refused::Io(error.to_string())))?
         .workflows
@@ -500,8 +457,7 @@ pub(super) async fn post_project_workflow_eject(
 
 #[derive(Deserialize)]
 pub(super) struct UpdateRequest {
-    /// Absent means the newest the library has. The page always sends the version it showed, so
-    /// this is the CLI's affordance rather than the shell's.
+    /// Absent means the newest the library has.
     #[serde(default)]
     pub(super) version: Option<String>,
     /// The digest of the consent listing the person was shown; see [`require_consent`].
@@ -511,9 +467,8 @@ pub(super) struct UpdateRequest {
 
 /// Take the origin's current bytes.
 ///
-/// For a referenced workflow this re-stamps the pin. **For an ejected one it replaces the project's
-/// copy**, which is what update means — and why the page puts the diff in front of the button
-/// rather than beside it.
+/// For a referenced workflow this re-stamps the pin; for an ejected one it replaces the project's
+/// copy.
 pub(super) async fn post_project_workflow_update(
     State(state): State<AppState>,
     Path((id, name)): Path<(String, String)>,
@@ -564,19 +519,15 @@ pub(super) async fn post_project_workflow_update(
 /// What this project's copy has that the origin does not.
 #[derive(serde::Serialize)]
 pub(super) struct WorkflowDiff {
-    /// The bundle both sides were measured against, so the answer names what it compared.
+    /// The bundle version both sides were measured against.
     pub(super) origin_version: String,
     pub(super) changes: Vec<crate::workflows::FileChange>,
-    /// Files that are identical in both. Counted rather than listed: the interesting half is the
-    /// short one, and a hundred unchanged paths would bury it.
+    /// Files identical in both, counted rather than listed.
     pub(super) unchanged: usize,
 }
 
-/// The diff §6.1 asks for, file by file.
-///
-/// Only for an ejected workflow, and the 409 says so rather than answering with an empty list. A
-/// referenced bundle IS the library's — there is no second copy to compare — so "no differences"
-/// would be true and useless, and would read as *your copy matches* to somebody who has no copy.
+/// The diff, file by file. Only for an ejected workflow: a referenced bundle has no second copy,
+/// and an empty list would read as "your copy matches".
 pub(super) async fn get_project_workflow_diff(
     State(state): State<AppState>,
     Path((id, name)): Path<(String, String)>,
@@ -622,11 +573,8 @@ pub(super) async fn get_project_workflow_diff(
 /// The graph a project's canvas draws, with this project's overlay painted on.
 #[derive(serde::Serialize)]
 pub(super) struct GraphView {
-    /// Which copy this came out of. `project` for an ejected workflow, `library` otherwise.
-    ///
-    /// Said out loud because it changes what editing the graph would mean: one is this project's
-    /// file and the other is shared by every project that references the bundle, which is the whole
-    /// of §6.3.
+    /// Which copy this came out of: `project` for an ejected workflow, `library` otherwise (shared
+    /// by every project that references the bundle).
     pub(super) source: &'static str,
     pub(super) version: String,
     #[serde(flatten)]
@@ -635,15 +583,9 @@ pub(super) struct GraphView {
 
 /// What this project's workflow looks like, ready to be drawn.
 ///
-/// **The graph comes from the copy the project actually uses.** An ejected workflow is drawn from
-/// the folder in the project, because that is the one that would run; a referenced one from the
-/// library. Reading the library's for an ejected workflow would draw a picture of somebody else's
-/// bundle and label it as theirs.
-///
-/// Four refusals, and `no_graph` is the one worth naming separately. A bundle with skills and
-/// scripts and no sequence yet is an ordinary halfway state, not a broken bundle — and a page that
-/// reported it as a parse failure would send somebody looking for a syntax error in a file that is
-/// not there.
+/// The graph comes from the copy the project actually uses: the project's folder for an ejected or
+/// adopted workflow, the library otherwise. `no_graph` is a refusal of its own: a bundle with no
+/// sequence yet is an ordinary halfway state, not a parse failure.
 pub(super) async fn get_project_workflow_graph(
     State(state): State<AppState>,
     Path((id, name)): Path<(String, String)>,
@@ -662,9 +604,7 @@ pub(super) async fn get_project_workflow_graph(
             .ok_or(crate::workflows::Refused::NotInstalled)?;
 
         // `copy_path` and not `ejected_path`: an adopted workflow's copy is the folder the project
-        // already had — this repository's former `.ai/` harness was one — rather than the one an
-        // eject would have created. Reading the library instead would draw somebody else's bundle
-        // and label it as this project's.
+        // already had.
         let mine = crate::workflows::copy_path(&root, &pinned).filter(|path| path.is_dir());
         let (source, from) = match mine {
             Some(path) => ("project", path),
@@ -698,8 +638,7 @@ pub(super) async fn get_project_workflow_graph(
 
 #[derive(Deserialize)]
 pub(super) struct ConsentQuery {
-    /// The version about to be installed or updated to. Absent means the newest the library has,
-    /// which is what an update without a version would take.
+    /// The version about to be installed or updated to. Absent means the newest the library has.
     #[serde(default)]
     pub(super) version: Option<String>,
 }
@@ -770,10 +709,9 @@ fn compute_consent(
 
 /// Refuse with `422 consent_required` unless the person agreed to exactly these commands.
 ///
-/// Slice 10, server side. The listing is recomputed here, at POST time, so a bundle edited between
-/// the listing and the POST no longer matches the digest the shell sends back and the person is
-/// asked again. Nothing to agree to (no command node is new or changed) needs no digest. The body
-/// is the `Consent` itself, plus the `refusal` name and the `digest` that would be accepted.
+/// The listing is recomputed at POST time, so a bundle edited since the listing no longer matches
+/// the digest sent back and the person is asked again. Nothing new or changed needs no digest. The
+/// body is the `Consent` plus `refusal` and the `digest` that would be accepted.
 fn require_consent(
     consent: &crate::workflows::consent::Consent,
     given: Option<&str>,
@@ -812,14 +750,11 @@ async fn consent_gate(
 /// What installing or updating to this version would let run, so the person can agree to exactly
 /// that.
 ///
-/// **The target is the library's bundle, and the baseline is the copy the project runs today** —
-/// its own folder when it has one (an ejected or adopted workflow), the library's pinned version
-/// otherwise. A project with no pin has no baseline, and every command is then new.
+/// The target is the library's bundle; the baseline is the copy the project runs today (its own
+/// folder, else the library's pinned version). No pin means no baseline, so every command is new.
 ///
-/// A target bundle with no graph lists nothing: it has no command nodes, and that is an answer. A
-/// target graph that does not parse is refused with the parser's words, because installing it
-/// would pin something the canvas cannot draw. A baseline that will not parse is treated as empty,
-/// which errs toward showing more as new rather than refusing the update that would fix it.
+/// A target with no graph lists nothing; one that does not parse is refused with the parser's
+/// words. A baseline that will not parse is treated as empty, erring toward showing more as new.
 pub(super) async fn get_project_workflow_consent(
     State(state): State<AppState>,
     Path((id, name)): Path<(String, String)>,
@@ -841,8 +776,7 @@ pub(super) async fn get_project_workflow_consent(
 
 #[derive(Deserialize)]
 pub(super) struct OverlayRequest {
-    /// Absent means *inherit*, which is a third answer that `false` would have collapsed into
-    /// "explicitly on". The same reasoning as the fields below.
+    /// Absent means inherit, distinct from an explicit `false`.
     #[serde(default)]
     pub(super) disabled: Option<bool>,
     #[serde(default)]
@@ -855,12 +789,8 @@ pub(super) struct OverlayRequest {
 
 /// Change what this project overrides on one node — or clear it back to inherited.
 ///
-/// **A write, so the stop applies.** It changes the project's `workflow_pins`, which the app
-/// holds on the project's behalf, and §7.5 says that goes the way an agent's write goes.
-///
-/// A body in which everything is absent clears the row, because an override that overrides nothing
-/// is not an override. That makes "go back to what the bundle says" the same request with an empty
-/// body rather than a second route with a different verb.
+/// A write to the project's `workflow_pins`, so the stop applies. A body with everything absent
+/// clears the row: going back to the bundle's values is an empty request, not a second route.
 pub(super) async fn post_project_workflow_node(
     State(state): State<AppState>,
     Path((id, name, node)): Path<(String, String, String)>,
@@ -871,9 +801,7 @@ pub(super) async fn post_project_workflow_node(
 
     let overlay = crate::workflows::NodeOverlay {
         disabled: body.disabled,
-        // Empty is cleared, not "the empty model". A form that sends "" for a field somebody
-        // emptied has to be able to mean *stop overriding this*, and there is no model, tool or
-        // command whose name is nothing.
+        // Empty means stop overriding, not "the empty model".
         model: body.model.filter(|value| !value.trim().is_empty()),
         tool: body.tool.filter(|value| !value.trim().is_empty()),
         command: body.command.filter(|value| !value.trim().is_empty()),
@@ -889,7 +817,7 @@ pub(super) async fn post_project_workflow_node(
 
 #[derive(Deserialize)]
 pub(super) struct AdoptRequest {
-    /// What to call it. The project's own choice: an adopted folder has no published name.
+    /// What to call it; an adopted folder has no published name.
     pub(super) name: String,
     /// The folder, relative to the project root — `.ai`, `.claude`.
     pub(super) path: String,
@@ -917,21 +845,15 @@ fn adopt_consent(root: &std::path::Path, path: &str) -> crate::workflows::consen
 
 /// Record a folder this project already has as its workflow.
 ///
-/// **Copies nothing and writes nothing into the folder.** §9's second step exists because a project
-/// that already works must not be asked to describe itself again before the app will admit it. So
-/// this writes one pin, and the folder stays exactly as it was — no manifest, no rewrite.
-///
-/// It has no library origin, so it is ejected from birth and can never be updated. That is not a
-/// gap: it is what an adopted folder is, and the page says so rather than offering a button that
-/// would have to refuse.
+/// Copies nothing and writes nothing into the folder: one pin only. With no library origin it is
+/// ejected from birth and can never be updated.
 pub(super) async fn post_project_workflow_adopt(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<AdoptRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
     let (root, _) = workflow_write_root(&state, &id).await?;
-    // Adopting is a first pin of a folder the project already has: its command nodes, if it has a
-    // graph, are all new, and the person agrees to them like any other install.
+    // Its command nodes are all new, so the person agrees to them like any install.
     let consent = adopt_consent(&root, &body.path);
     require_consent(&consent, body.consent_digest.as_deref())?;
     let now = chrono::Utc::now();
@@ -950,8 +872,7 @@ pub(super) struct PublishLibraryRequest {
     /// The library version to copy from. Absent means the newest the library has.
     #[serde(default)]
     pub(super) from_version: Option<String>,
-    /// The new version. Required and never defaulted: a version number invented on the caller's
-    /// behalf would be a coordinate nobody chose.
+    /// The new version. Required and never defaulted.
     pub(super) version: String,
 }
 
@@ -960,17 +881,14 @@ pub(super) struct PublishProjectRequest {
     pub(super) version: String,
 }
 
-/// Publish a new version of a library workflow, from another version of it.
-///
-/// This is how a workflow is edited without ejecting it (§7.3): copy a version, change it in the
-/// editor, publish the result. Nothing is pinned or changed in any project.
+/// Publish a new version of a library workflow, from another version of it. Nothing is pinned or
+/// changed in any project.
 pub(super) async fn post_workflow_publish(
     State(state): State<AppState>,
     Path(name): Path<String>,
     Json(body): Json<PublishLibraryRequest>,
 ) -> Result<(StatusCode, Json<crate::workflows::Bundle>), (StatusCode, Json<serde_json::Value>)> {
-    // The kill switch, though no project is involved: this writes bytes agents will later be
-    // given, and a halted house is halted for that too.
+    // Kill switch applies though no project is involved: this writes bytes agents will be given.
     let halted = crate::governance::autopilot::kill_switch_engaged(&state.pool)
         .await
         .unwrap_or(true);
@@ -991,10 +909,8 @@ pub(super) async fn post_workflow_publish(
     Ok((StatusCode::CREATED, Json(published)))
 }
 
-/// Publish this project's own copy of a workflow as a new library version.
-///
-/// The way a copy that turned out good becomes everyone's (§7.3). The project's pin is not touched;
-/// following the new version is a separate `install`.
+/// Publish this project's own copy of a workflow as a new library version. The project's pin is
+/// not touched; following the new version is a separate `install`.
 pub(super) async fn post_project_workflow_publish(
     State(state): State<AppState>,
     Path((id, name)): Path<(String, String)>,
@@ -1017,8 +933,7 @@ pub(super) async fn post_project_workflow_publish(
 
 /// Materialize one pinned workflow in `root`, or say only what it would do.
 ///
-/// The pin is looked up first so that a workflow this project does not use is a 404, the same
-/// `not_installed` every route beside this one answers, rather than an empty list.
+/// The pin is looked up first so a workflow this project does not use is a 404 `not_installed`.
 pub(super) fn materialize_one(
     root: &std::path::Path,
     project_id: &str,
@@ -1061,8 +976,7 @@ pub(super) fn materialize_one(
 
 /// What materializing this workflow into the project would do, with nothing written.
 ///
-/// The preview the page shows before the button, and the one place a conflict can be read in
-/// full: both hashes and the bundle's copy of the file, which is enough to diff it.
+/// Also where a conflict can be read in full: both hashes and the bundle's copy of the file.
 pub(super) async fn get_project_workflow_materialize(
     State(state): State<AppState>,
     Path((id, name)): Path<(String, String)>,
@@ -1093,9 +1007,7 @@ pub(super) async fn get_project_workflow_materialize(
 /// Put this workflow's files into the project. Never over a file somebody edited — see
 /// `workflows/materialize.rs` — and the answer lists every file left alone and why.
 ///
-/// **The stop first**, through `workflow_write_root` like every workflow write: these are files
-/// that govern what an agent does, the same class of write `PUT /settings/{scope}/{name}` refuses
-/// while the kill switch is engaged.
+/// The kill switch applies, through `workflow_write_root`: these files govern what an agent does.
 pub(super) async fn post_project_workflow_materialize(
     State(state): State<AppState>,
     Path((id, name)): Path<(String, String)>,
@@ -1129,10 +1041,7 @@ pub(super) async fn post_project_workflow_materialize(
     Ok(Json(outcome))
 }
 
-/// One feed line, after the fact and loudly on failure.
-///
-/// A line about a change that then failed claims something
-/// that did not happen, and a change whose line was lost is recoverable from the log.
+/// One feed line, written after the change and logged loudly on failure.
 pub(super) async fn workflow_feed(state: &AppState, project_id: &str, said: &str) {
     if let Err(error) = feed::append(
         &state.pool,
@@ -1349,10 +1258,7 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     }
 
-    /* ------------------------------------------------- R9: the project registry -- */
-
-    /// How long a sync may take before a test calls it stuck. Shorter than [`LONG_LEASE`], so a
-    /// sync that answers inside it did not sit out a repair's lease.
+    /// How long a sync may take before a test calls it stuck; shorter than [`LONG_LEASE`].
     const WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
     const LONG_LEASE: u64 = 60;
     const WORKFLOW_FILE: &str = ".nucleos/workflow/workflow.md";
@@ -1403,9 +1309,8 @@ mod tests {
         (trees, tree)
     }
 
-    /// Lesson L3 and L12: `alpha` is rostered and pinned, but its root is a path that no longer
-    /// resolves, so the repository it really lives in is `no_project` to the daemon. Everything is
-    /// under temp dirs, the registry included: `machine_config_root` is the stand-in home.
+    /// `alpha` is rostered and pinned, but its root no longer resolves, so its real repository is
+    /// `no_project` to the daemon. Everything, registry included, is under temp dirs.
     struct StaleProject {
         state: crate::state::AppState,
         home: tempfile::TempDir,
@@ -1543,15 +1448,15 @@ mod tests {
         answer
     }
 
-    /// R9: the repair is an operation of the daemon. After it the roster row is what resolves the
-    /// repository, for the main checkout's worktrees too, and the state stays in the daemon's home.
+    /// After a repair the roster row resolves the repository, worktrees included, and state stays
+    /// in the daemon's home.
     #[tokio::test]
     async fn a_repair_points_the_roster_at_the_checkout_and_its_worktree_then_syncs() {
         let fixture = stale_project().await;
         let state = &fixture.state;
         let (_trees, tree) = worktree_of(fixture.repo.path());
 
-        // Nothing under way: the refusal answers at once, and it stays the same refusal.
+        // Nothing under way: the refusal answers at once.
         let (status, answer) = sync(state, &tree).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
         assert_eq!(answer["refusal"], "no_project");
@@ -1561,8 +1466,7 @@ mod tests {
         assert_eq!(answer["project_id"], "alpha");
         assert_eq!(answer["previous_root"], fixture.stale.as_str());
 
-        // Stored in the spelling git can use, as `set_project_mode` stores it: the queue hands this
-        // root to `git worktree add`.
+        // Stored in the spelling git can use: the queue hands this root to `git worktree add`.
         let stored = rostered_root(state, "alpha").await.unwrap();
         assert_eq!(answer["project_root"], stored.as_str());
         assert_ne!(stored, fixture.stale);
@@ -1583,8 +1487,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&records).unwrap().count(), 1);
     }
 
-    /// Repairing where a project lives changes nothing about what it is allowed to do: the repair
-    /// is not a way to re-activate one, and it is not `set_project_mode` under another name.
+    /// A repair changes nothing about what a project is allowed to do.
     #[tokio::test]
     async fn a_repair_keeps_the_projects_mode_and_judge() {
         let fixture = stale_project().await;
@@ -1608,8 +1511,7 @@ mod tests {
         assert_eq!(judge.as_deref(), Some("enforce"));
     }
 
-    /// Each refusal by the name `POST /workflows/sync` already gives the same fact, and the roster
-    /// is left as it was: a failed repair must not make a bad row worse.
+    /// Each refusal uses the name `POST /workflows/sync` gives it, and the roster is left alone.
     #[tokio::test]
     async fn a_repair_refuses_by_name_and_leaves_the_roster_alone() {
         let fixture = stale_project().await;
@@ -1649,9 +1551,8 @@ mod tests {
         }
     }
 
-    /// Lesson L12's own trap: the session that repairs is usually standing in a worktree. A root
-    /// that is a worktree shares the repository, so it would match and work today, and then the
-    /// project would have lost its root the day that branch lands and the worktree is removed.
+    /// A linked worktree shares the repository so it would match today, but the project would lose
+    /// its root once that worktree is removed.
     #[tokio::test]
     async fn a_repair_refuses_a_linked_worktree_as_the_root() {
         let fixture = stale_project().await;
@@ -1667,9 +1568,8 @@ mod tests {
         );
     }
 
-    /// The repair mends a row, it does not enrol a project: bringing one under NucleOS is
-    /// `/projects/{id}/onboard`, with its own confirmation. An id that cannot name a state
-    /// directory is refused before anything else is asked of it.
+    /// A repair mends a row, it does not enrol a project; an id that cannot name a state directory
+    /// is refused first.
     #[tokio::test]
     async fn a_repair_never_adds_a_project_or_takes_a_bad_id() {
         let fixture = stale_project().await;
@@ -1718,8 +1618,8 @@ mod tests {
         );
     }
 
-    /// Re-rooting a project decides which checkout its workflow and its gate run in, so no run and
-    /// no lesser API token reach it. Safe by being in no table; this says no to filing it in one.
+    /// Re-rooting decides where a project's workflow and gate run, so no run or lesser API token
+    /// may reach it: it must stay in no scope table.
     #[test]
     fn a_repair_is_in_no_scope_table() {
         use crate::auth::{ApiTokenLevel, Scope, permits};
@@ -1738,8 +1638,7 @@ mod tests {
         }
     }
 
-    /// R9's second half, lessons L12 and L33: a tree that syncs while another session repairs the
-    /// roster waits for that repair and goes on, instead of failing with `no_project`.
+    /// A sync during a repair waits for it instead of failing with `no_project`.
     #[tokio::test]
     async fn a_sync_waits_for_a_repair_under_way_and_then_resolves() {
         let fixture = stale_project().await;
@@ -1756,17 +1655,15 @@ mod tests {
             "the pipeline"
         );
 
-        // The finished repair let go: a repository nobody rosters is refused without sitting out
-        // the rest of the lease.
+        // The finished repair let go: an unrostered repository is refused without waiting.
         let stranger = git_repository();
         let (status, answer) = sync(state, stranger.path()).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
         assert_eq!(answer["refusal"], "no_project");
     }
 
-    /// The handler takes one deadline for its git calls before it reads the roster. A wait longer
-    /// than that budget must not spend it: resolving again with a deadline already past would make
-    /// every root unreadable, and a repair that took a while would still end in `no_project`.
+    /// A wait longer than the git budget must not spend it, or every root would read as unreadable
+    /// and the sync would still end in `no_project`.
     #[tokio::test]
     async fn a_sync_that_waited_past_the_git_budget_still_resolves() {
         let fixture = stale_project().await;
@@ -1779,8 +1676,7 @@ mod tests {
         assert_eq!(answer["project_id"], "alpha");
     }
 
-    /// Only what cannot be resolved waits. A repair of a project must not stop the syncs of every
-    /// checkout the roster can already answer for.
+    /// Only what cannot be resolved waits.
     #[tokio::test]
     async fn a_sync_that_already_resolves_does_not_wait_for_a_repair() {
         let fixture = stale_project().await;
@@ -1808,9 +1704,8 @@ mod tests {
             .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
-    /// Plan master-fechado-3 C: a sync records the branch the `reference-transaction` hook closes,
-    /// in the repository's local config. The roster column is empty, so the branch is the derived
-    /// one (`master`, no `origin`), and the column stays empty: a sync reads, it does not pin.
+    /// A sync records the branch the `reference-transaction` hook closes in the local config. The
+    /// branch is the derived one (`master`) and the roster column stays empty: a sync does not pin.
     #[tokio::test]
     async fn a_workflow_sync_records_the_integration_branch_in_git_config() {
         let fixture = stale_project().await;
@@ -1836,8 +1731,7 @@ mod tests {
         assert_eq!(column, None, "a sync must not pin the roster column");
     }
 
-    /// A branch the daemon cannot name is not written: a guessed one would close the wrong branch.
-    /// The sync itself still succeeds, because the config write is fail-open.
+    /// An unknown branch is not written (a guess would close the wrong one); the sync still succeeds.
     #[tokio::test]
     async fn a_workflow_sync_leaves_the_config_alone_when_the_branch_is_unknown() {
         let fixture = stale_project().await;
@@ -1854,8 +1748,7 @@ mod tests {
         assert_eq!(integration_config(fixture.repo.path()), None);
     }
 
-    /// The session repairing can die. Its lease ends the wait, and what the sync then says is the
-    /// plain refusal, so nothing hangs on a repair nobody will finish.
+    /// An abandoned repair's lease ends the wait with the plain refusal.
     #[tokio::test]
     async fn an_abandoned_repair_ends_the_wait_at_its_lease() {
         let fixture = stale_project().await;
@@ -1874,9 +1767,7 @@ mod tests {
         );
     }
 
-    /// While a repair is under way every sync without a match waits, whichever project it is about:
-    /// the daemon cannot tell which one the repository will turn out to be. So nobody gets to hold
-    /// that for a day, and a request that names no lease still gets a finite one.
+    /// Every unmatched sync waits during a repair, so a lease is always finite and capped.
     #[tokio::test]
     async fn a_repair_lease_is_finite_and_capped() {
         let fixture = stale_project().await;
@@ -1900,8 +1791,7 @@ mod tests {
         assert!((1..=600).contains(&default), "{answer}");
     }
 
-    /// A wait can outlast the kill-switch check at the top of the handler. A switch thrown during
-    /// it stops the sync: nothing gets written on a check made minutes earlier.
+    /// A kill switch thrown during the wait stops the sync; the earlier check is not enough.
     #[tokio::test]
     async fn the_kill_switch_thrown_during_the_wait_stops_the_sync() {
         let fixture = stale_project().await;
@@ -1922,9 +1812,8 @@ mod tests {
         assert!(!fixture.repo.path().join(WORKFLOW_FILE).exists());
     }
 
-    /// Lesson L3: a `project.json` copied from another machine names a state directory that is not
-    /// this daemon's. It is no source: it does not make the repository a project, nothing is
-    /// written where it points, and once the roster answers the daemon's own paths replace it.
+    /// A `project.json` copied from another machine is no source: nothing is written where it
+    /// points, and the daemon's own paths replace it once the roster answers.
     #[tokio::test]
     async fn a_copied_project_pointer_is_no_source_and_the_daemon_rewrites_it() {
         let fixture = stale_project().await;
