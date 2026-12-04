@@ -5,13 +5,14 @@ import {
   fenceParkFiles,
   groupDecisions,
   isAnswerable,
+  useAcceptProposals,
   useAnswerOwnerDecision,
   useReopenOwnerDecision,
   type DecisionFamily,
   type DecisionKind,
   type OwnerDecision,
 } from "../../data/owner-decisions";
-import { Button, Disclosure, ErrorNote, RelativeTime, Row, Rows, Segmented, Tip } from "../../ui";
+import { Button, Disclosure, ErrorNote, Modal, RelativeTime, Row, Rows, Segmented, Tip } from "../../ui";
 import type { Reading } from "./reading";
 import { QUEUES, Queue } from "./shared";
 
@@ -177,9 +178,38 @@ function AutoHandled({ rows }: { rows: OwnerDecision[] }) {
   );
 }
 
+/** The rows of a group that a bulk accept would answer: answerable, with a proposal. */
+function acceptable(rows: OwnerDecision[]): OwnerDecision[] {
+  return rows.filter((d) => isAnswerable(d) && d.proposed_answer !== null && d.proposed_answer !== "");
+}
+
+function proposalsLabel(n: number): string {
+  return `Accept ${n} ${n === 1 ? "proposal" : "proposals"}`;
+}
+
+/** What the last bulk accept did; it outlives the group it was made on. */
+function AcceptOutcome({ accept }: { accept: ReturnType<typeof useAcceptProposals> }) {
+  if (accept.isError) return <ErrorNote>The proposals could not be accepted.</ErrorNote>;
+  const result = accept.data;
+  if (result === undefined) return null;
+  return (
+    <div role="status" className="text-sm">
+      <p>{`Accepted ${result.accepted} · Skipped ${result.skipped} · Failed ${result.failed.length}`}</p>
+      {result.failed.length === 0 ? null : (
+        <ul>
+          {result.failed.map((f) => (
+            <li key={f.id}>{`${f.id}: ${f.reason}`}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 /**
- * Open decisions, by spec or tree, with kind and family filters. Every row is answered on its
- * own; there is no bulk action, on purpose.
+ * Open decisions, by spec or tree, with kind and family filters. Each row can be answered on its
+ * own, and by owner decision a group's proposed answers can also all be accepted in a single
+ * action, after a confirmation that lists them.
  */
 export function DecisionsSection({
   view,
@@ -190,6 +220,10 @@ export function DecisionsSection({
 }) {
   const [kind, setKind] = useState<KindFilter>("all");
   const [family, setFamily] = useState<FamilyFilter>("all");
+  // A snapshot taken on click: what is sent is exactly what the confirmation lists, even if a
+  // refetch changes the group while it is open.
+  const [confirming, setConfirming] = useState<OwnerDecision[] | null>(null);
+  const accept = useAcceptProposals();
   const rows = (view.rows ?? []).filter((d) => d.status === "open");
   const shown = rows.filter(
     (d) =>
@@ -206,26 +240,73 @@ export function DecisionsSection({
         what="the open decisions"
         count={rows.length}
         says={QUEUES.decisions.says}
+        notes={<AcceptOutcome accept={accept} />}
       >
         <div className="flex flex-wrap gap-3">
           <Segmented label="Kind" value={kind} options={KIND_OPTIONS} onChange={setKind} />
           <Segmented label="Family" value={family} options={FAMILY_OPTIONS} onChange={setFamily} />
         </div>
-        {groups.map((group) => (
-          <Disclosure key={group.key} label={`${group.name} (${group.rows.length})`} defaultOpen>
-            <Rows label={group.name}>
-              {group.rows.map((d) => (
-                <Row className="waiting-card waiting-item" key={d.id}>
-                  <div className="waiting-item-main">
-                    <DecisionRow decision={d} />
-                  </div>
-                </Row>
-              ))}
-            </Rows>
-          </Disclosure>
-        ))}
+        {groups.map((group) => {
+          const proposals = acceptable(group.rows);
+          return (
+            // The accept button sits beside the disclosure, never inside its toggle.
+            <div className="flex items-start gap-2" key={group.key}>
+              <div className="min-w-0 flex-1">
+                <Disclosure label={`${group.name} (${group.rows.length})`} defaultOpen>
+                  <Rows label={group.name}>
+                    {group.rows.map((d) => (
+                      <Row className="waiting-card waiting-item" key={d.id}>
+                        <div className="waiting-item-main">
+                          <DecisionRow decision={d} />
+                        </div>
+                      </Row>
+                    ))}
+                  </Rows>
+                </Disclosure>
+              </div>
+              {proposals.length === 0 ? null : (
+                <Button disabled={accept.isPending} onClick={() => setConfirming(proposals)}>
+                  {proposalsLabel(proposals.length)}
+                </Button>
+              )}
+            </div>
+          );
+        })}
       </Queue>
       <AutoHandled rows={handled} />
+      <Modal
+        open={confirming !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirming(null);
+        }}
+        title={proposalsLabel(confirming?.length ?? 0)}
+        size="md"
+        footer={
+          <>
+            <Button onClick={() => setConfirming(null)}>Cancel</Button>
+            <Button
+              variant="primary"
+              onClick={() => {
+                if (confirming !== null) accept.mutate(confirming.map((d) => d.id));
+                setConfirming(null);
+              }}
+            >
+              Confirm
+            </Button>
+          </>
+        }
+      >
+        <ul className="flex flex-col gap-2 text-sm" style={{ maxHeight: "50vh", overflow: "auto" }}>
+          {(confirming ?? []).map((d) => (
+            <li key={d.id}>
+              <p className="truncate text-text-faint" title={d.question}>
+                {d.question.split("\n")[0]}
+              </p>
+              <p style={{ whiteSpace: "pre-wrap" }}>{d.proposed_answer}</p>
+            </li>
+          ))}
+        </ul>
+      </Modal>
     </div>
   );
 }
