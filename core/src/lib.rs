@@ -100,6 +100,7 @@ pub mod relaunch;
 pub mod remote;
 pub mod repo_trigger;
 pub mod resolver;
+pub mod resources;
 pub mod restart_cli;
 pub mod role_policy;
 pub mod sandbox;
