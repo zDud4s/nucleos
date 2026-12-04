@@ -506,18 +506,20 @@ async fn triage_decisions(
     Ok(())
 }
 
-/// Puts a row a rule closed back to `open`, recording who reopened it. Only a row closed with a
-/// reason can be reopened; a rule never closes it again.
+/// Puts a row back to `open`, recording who reopened it. Only a row closed with a reason, or one
+/// answered with exactly its proposed answer (an accepted proposal), can be reopened; a rule never
+/// closes it again. Work an answer already relaunched is not undone.
 pub async fn reopen(pool: &SqlitePool, id: &str, by: &str) -> Result<(), StoreError> {
-    // A closed row, or a question the triage job answered (`answered` with a reason): both go back to
-    // `open`; the auto-answer is cleared so the owner decides, and the citation stays as context.
+    // A closed row, a question the triage job answered (`answered` with a reason) or an accepted
+    // proposal: all go back to `open`; the answer is cleared so the owner decides, and the citation
+    // stays as context.
     const SET: &str = "SET status = 'open', closed_reason = NULL, closed_by = NULL, \
         closed_at = NULL, duplicate_of = NULL, triage_run_id = NULL, reopened_at = ?, \
         reopened_by = ?, \
         answer = CASE WHEN status = 'answered' THEN NULL ELSE answer END, \
         answered_at = CASE WHEN status = 'answered' THEN NULL ELSE answered_at END \
-        WHERE id = ? AND closed_reason IS NOT NULL \
-        AND status IN ('closed', 'answered')";
+        WHERE id = ? AND ((closed_reason IS NOT NULL AND status IN ('closed', 'answered')) \
+        OR (status = 'answered' AND TRIM(proposed_answer) <> '' AND answer = proposed_answer))";
     let tables: &[&str] = if has_decisions(pool).await? {
         &["spec_questions", "decisions"]
     } else {
