@@ -1,9 +1,8 @@
-//! The shadow-to-live promotion report of one `(action, rule)` pair (actions design spec, section 5;
-//! plan chunk 3.3). One read-only query over `devtime_shadow`, shown to the owner with its numbers.
-//! The report only signals `ready`; promoting is the owner's act (D2).
+//! The shadow-to-live promotion report of one `(action, rule)` pair. One read-only query over
+//! `devtime_shadow`, shown to the owner with its numbers. The report only signals `ready`;
+//! promoting is the owner's act.
 //!
-//! Contract of [`action_promotion_report`] (the GREEN step implements exactly this; where the plan is
-//! ambiguous the choice below is the one the tests pin):
+//! Contract of [`action_promotion_report`], as the tests pin it:
 //! - The precision of the rule is an INPUT (`precision`, from `precision::rule_report`), not queried
 //!   here, so the report stays testable with a hand-made `RulePrecision`. `action_eligible` =
 //!   `precision::action_eligible(precision, cfg)`; `wilson_lower` = `precision::wilson_lower(n_cases -
@@ -27,7 +26,7 @@
 //!   hits); `median_hit_cost_ms` the same sample's median (mean of the two middle values when even).
 //!   `shadow_approved` = `hit_rate >= cfg.shadow_hit_rate_min.<action>` && `mean_hit_cost_ms >=
 //!   cfg.min_mean_hit_cost_ms`.
-//! - Avoidable fraction (spec 6.1) = sum of `cost_ms` of the rule's non-cross findings at
+//! - Avoidable fraction = sum of `cost_ms` of the rule's non-cross findings at
 //!   `scope.rule_version` / sum of `active_ms` of `devtime_turn_stats` (same project filter), by
 //!   `started_at` window. `avoidable_now` = window `(now - W, now]`, `avoidable_prev` = window
 //!   `(now - 2W, now - W]`, with `W = cfg.effect_min_days` days. A window without `active_ms` gives

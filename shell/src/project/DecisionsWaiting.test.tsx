@@ -86,9 +86,7 @@ const THREE = [
 
 describe("the pile nobody has read", () => {
   /**
-   * The decision, and where it came from. Not a summary of it: a surface that summarised twelve
-   * lines would be the thousand-line plan again, only shorter — which is the thing this whole
-   * feature exists to replace.
+   * The decision, and where it came from. Not a summary of it.
    */
   it("draws one line per decision, with the section it came from", async () => {
     openPile({ decisions: THREE });
@@ -105,7 +103,7 @@ describe("the pile nobody has read", () => {
   });
 
   /**
-   * §4.1: the two kinds ask different things of the owner later — one reaches them only when it
+   * The two kinds ask different things of the owner later — one reaches them only when it
    * breaks, the other is answerable by nothing but a stamp. A list that hid the difference would
    * make the cost of the map unreadable.
    */
@@ -118,9 +116,8 @@ describe("the pile nobody has read", () => {
   });
 
   /**
-   * **The absence is the assertion.** A button that took the whole list in one gesture would be
-   * precisely the gesture this feature exists to replace, so the count of controls on this surface
-   * is exactly two per line and nothing else — not a bulk approve, not a "rest of them", nothing.
+   * **The absence is the assertion.** The count of controls on this surface is exactly two per
+   * line and nothing else — no bulk approve, no "rest of them".
    */
   it("answers one line at a time, and offers no control that answers more than one", async () => {
     openPile({ decisions: THREE });
@@ -184,7 +181,7 @@ describe("the pile nobody has read", () => {
     await screen.findByText(THREE[0].text);
 
     fireEvent.click(screen.getByRole("button", { name: "approve line 1" }));
-    expect(await screen.findByText(/not yours to answer now/)).toBeTruthy();
+    expect(await screen.findByText(/already answered, or is gone/)).toBeTruthy();
     expect(screen.getByText(THREE[0].text)).toBeTruthy();
   });
 });

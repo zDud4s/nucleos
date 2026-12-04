@@ -5,6 +5,12 @@ use super::*;
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/agents", get(list_agents).post(create_agent))
+        // Cost per completed task and the shadow -> apply gate for subagent spawns. Only numbers;
+        // see `agent_report.rs`.
+        .route(
+            "/agents/route-report",
+            get(crate::models::agent_report::get_agent_report),
+        )
         .route(
             "/agents/{id}",
             get(get_agent).put(update_agent).delete(delete_agent),
@@ -53,38 +59,86 @@ pub(super) struct AgentView {
     #[serde(flatten)]
     agent: agent::Agent,
     tool_policy: &'static str,
+    /// The agent's area slug; `From<Agent>` leaves it `None` and `with_area` fills it.
+    area: Option<String>,
 }
 
 impl From<agent::Agent> for AgentView {
     fn from(agent: agent::Agent) -> Self {
         let tool_policy = agent.tool_policy();
-        Self { agent, tool_policy }
+        Self {
+            agent,
+            tool_policy,
+            area: None,
+        }
+    }
+}
+
+impl AgentView {
+    fn with_area(mut self, area: Option<String>) -> Self {
+        self.area = area;
+        self
+    }
+}
+
+/// The agent as the API answers it, with its area read from the registry.
+async fn view_with_area(pool: &sqlx::SqlitePool, agent: agent::Agent) -> AgentView {
+    let area = match crate::area::area_of(pool, &agent.id).await {
+        Ok(area) => area,
+        Err(error) => {
+            tracing::warn!(agent_id = %agent.id, %error, "reading the agent's area failed");
+            None
+        }
+    };
+    AgentView::from(agent).with_area(area)
+}
+
+/// Puts a just-created or just-edited user agent into an area by its speciality, best effort: a
+/// failure leaves it area-less, as the startup sweep would have found it.
+async fn classify_new(pool: &sqlx::SqlitePool, id: &str) {
+    if let Err(error) = crate::area::classify::classify_user_agent(pool, id).await {
+        tracing::warn!(agent_id = %id, %error, "classifying the agent's area failed");
     }
 }
 
 pub(super) async fn list_agents(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<AgentView>>, StatusCode> {
-    agent::list(&state.pool)
+    let agents = agent::list(&state.pool).await.map_err(|error| {
+        tracing::warn!(%error, "listing agents failed");
+        agent_status(&error)
+    })?;
+    let mut areas = crate::area::areas_of_all(&state.pool)
         .await
-        .map(|agents| Json(agents.into_iter().map(AgentView::from).collect()))
-        .map_err(|error| {
-            tracing::warn!(%error, "listing agents failed");
-            agent_status(&error)
-        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "reading the agents' areas failed");
+            Default::default()
+        });
+    Ok(Json(
+        agents
+            .into_iter()
+            .map(|agent| {
+                let area = areas.remove(&agent.id);
+                AgentView::from(agent).with_area(area)
+            })
+            .collect(),
+    ))
 }
 
 pub(super) async fn create_agent(
     State(state): State<AppState>,
     Json(request): Json<agent::AgentRequest>,
 ) -> Result<Json<AgentView>, StatusCode> {
-    agent::create(&state.pool, request)
-        .await
-        .map(|created| Json(created.into()))
-        .map_err(|error| {
+    match agent::create(&state.pool, request).await {
+        Ok(created) => {
+            classify_new(&state.pool, &created.id).await;
+            Ok(Json(view_with_area(&state.pool, created).await))
+        }
+        Err(error) => {
             tracing::warn!(%error, "creating agent failed");
-            agent_status(&error)
-        })
+            Err(agent_status(&error))
+        }
+    }
 }
 
 pub(super) async fn get_agent(
@@ -92,7 +146,7 @@ pub(super) async fn get_agent(
     Path(id): Path<String>,
 ) -> Result<Json<AgentView>, StatusCode> {
     match agent::get(&state.pool, &id).await {
-        Ok(Some(found)) => Ok(Json(found.into())),
+        Ok(Some(found)) => Ok(Json(view_with_area(&state.pool, found).await)),
         Ok(None) => Err(StatusCode::NOT_FOUND),
         Err(error) => {
             tracing::warn!(agent_id = %id, %error, "reading agent failed");
@@ -106,13 +160,16 @@ pub(super) async fn update_agent(
     Path(id): Path<String>,
     Json(request): Json<agent::AgentRequest>,
 ) -> Result<Json<AgentView>, StatusCode> {
-    agent::update(&state.pool, &id, request)
-        .await
-        .map(|updated| Json(updated.into()))
-        .map_err(|error| {
+    match agent::update(&state.pool, &id, request).await {
+        Ok(updated) => {
+            classify_new(&state.pool, &updated.id).await;
+            Ok(Json(view_with_area(&state.pool, updated).await))
+        }
+        Err(error) => {
             tracing::warn!(agent_id = %id, %error, "updating agent failed");
-            agent_status(&error)
-        })
+            Err(agent_status(&error))
+        }
+    }
 }
 
 pub(super) async fn delete_agent(
@@ -414,6 +471,8 @@ pub(super) async fn preview_loadout(
         &crate::loadout::LoadoutInput {
             agent: Some(&body.agent_id),
             team,
+            // The area block is rendered by `area::block`, not by the generic brief.
+            area: None,
             project: body
                 .project_id
                 .as_deref()
@@ -590,14 +649,9 @@ pub(super) async fn run_preset(
     // Delegate to the sole person-initiated run front door. It owns the fail-closed global kill
     // switch, uncancellable launch window, and conversion from run-domain errors to HTTP status.
     //
-    // **Which now includes the project's autopilot mode, and a preset is subject to it like any
-    // other request.** A preset stored with an unattended mode against a project since switched off
-    // is refused here rather than run — the alternative being a saved button that quietly does what
-    // the same request typed by hand would be refused for, which is the shape of hole this door was
-    // just closed against.
-    //
-    // The refusal's own sentence travels back out through this route rather than being flattened to
-    // a bare status, which is why this signature changed with the door's.
+    // The project's autopilot mode applies to a preset like any other request: one stored with an
+    // unattended mode against a project since switched off is refused, not run. The refusal's own
+    // sentence travels back out rather than a bare status.
     runs::create_run(
         State(state),
         Json(runs::CreateRunRequest {
@@ -605,13 +659,14 @@ pub(super) async fn run_preset(
             project_id: preset.project_id,
             cwd: preset.cwd,
             mode: preset.mode,
-            // A preset records what to run, not who may speak into it afterwards, and there is no
-            // column here that could say otherwise. Every preset already stored was written before
-            // steering existed, so `false` is the answer each of them was saved with — a preset must
-            // not become a way to obtain a listening run that its author never asked for.
+            // A preset records what to run, not who may speak into it afterwards: it must not become
+            // a way to obtain a listening run its author never asked for.
             steerable: false,
             permission_mode: None,
             account_choice: None,
+            phase: None,
+            engine: None,
+            parent_run_id: None,
         }),
     )
     .await

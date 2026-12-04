@@ -13,6 +13,7 @@ import {
   type RemoteSetup,
 } from "../data/remote";
 import { QrCode } from "./QrCode";
+import { levelWord } from "./levelLabel";
 import { TokenRowsSkeleton } from "./SkeletonLists";
 import type { ApiTokenLevel } from "../data/system";
 import { DAEMON_NAME } from "../copy";
@@ -27,6 +28,7 @@ import {
   Quiet,
   RefusalNote,
   RelativeTime,
+  Tip,
   Row,
   Rows,
   Select,
@@ -81,10 +83,16 @@ export function RemoteDevices() {
   }
 
   return (
-    <Panel title="Remote devices">
-      <p className="sy-note">
-        Pair a browser on another device. Create a code here, then enter it on that device.
-      </p>
+    <Panel
+      title="Remote devices"
+      tip={
+        <Tip
+          name="About pairing a device"
+          docs="use/remote-access/"
+          tip={`Pair a browser on another device. Create a code here, then enter it on that device. The ${level === "owner" ? "Owner" : level} level ${LEVEL_HINT[level]}`}
+        />
+      }
+    >
       {setup.data !== undefined && <SetupWizard setup={setup.data} />}
       {setup.data === undefined && !setup.isError && (<div className="sy-note" aria-hidden="true">
           <p style={{ display: "flex", alignItems: "center", minHeight: "1lh" }}>
@@ -101,9 +109,14 @@ export function RemoteDevices() {
             onDismiss={() => setCreated(null)}
           />
           <p className="sy-note">
-            Valid 5 minutes, single use. On the device, open{" "}
-            {setup.data?.public_origin ? setup.data.public_origin : "this machine's remote address"}{" "}
-            in the browser and enter this code.
+            Expires in 5 minutes
+            <Tip
+              name="About this code"
+              persist
+              tip={`Valid 5 minutes, single use. On the device, open ${
+                setup.data?.public_origin ? setup.data.public_origin : "this machine's remote address"
+              } in the browser and enter this code.`}
+            />
           </p>
           {setup.data?.enabled === true && setup.data.public_origin !== "" && (
             <QrCode
@@ -149,9 +162,6 @@ export function RemoteDevices() {
           Create code
         </Button>
       </form>
-      <p className="sy-note">
-        The {level === "owner" ? "Owner" : level} level {LEVEL_HINT[level]}
-      </p>
       {createCode.isError && <CreateError error={createCode.error} />}
 
       {devices.isError && devices.data === undefined && (
@@ -199,18 +209,19 @@ function SetupWizard({ setup }: { setup: RemoteSetup }) {
   if (setup.enabled) {
     return (
       <div className="sy-note">
-        <p>
-          Remote access is on at <strong>{setup.public_origin}</strong>.
-          {setup.serving ? " Tailscale is publishing it." : ""}
-        </p>
+        <div className="sy-remote-on">
+          <p title={setup.serving ? "Tailscale is publishing it." : undefined}>
+            Remote access is on at <strong>{setup.public_origin}</strong>
+          </p>
+          <Button
+            variant="ghost"
+            disabled={disable.isPending}
+            onClick={() => disable.mutate()}
+          >
+            Turn off remote access
+          </Button>
+        </div>
         {exposed}
-        <Button
-          variant="ghost"
-          disabled={disable.isPending}
-          onClick={() => disable.mutate()}
-        >
-          Turn off remote access
-        </Button>
         {disable.isError && <ErrorNote>remote access was not turned off</ErrorNote>}
       </div>
     );
@@ -227,13 +238,18 @@ function SetupWizard({ setup }: { setup: RemoteSetup }) {
         </>
       )}
       {ts.installed && !ts.signed_in && (
-        <p>Tailscale is installed but not signed in. Open Tailscale, sign in, then reopen this page.</p>
+        <p title="Tailscale is installed but not signed in. Open Tailscale, sign in, then reopen this page.">
+          Tailscale not signed in
+        </p>
       )}
       {ts.installed && ts.signed_in && !ts.https_ok && (
         <>
           <p>
-            Your tailnet has HTTPS certificates switched off. Turn on MagicDNS and HTTPS
-            certificates in the Tailscale admin console, then come back.
+            Tailnet HTTPS is off
+            <Tip
+              name="About tailnet HTTPS"
+              tip="Your tailnet has HTTPS certificates switched off. Turn on MagicDNS and HTTPS certificates in the Tailscale admin console, then come back."
+            />
           </p>
           <Button variant="ghost" onClick={() => void openUrl(TAILSCALE_ADMIN_DNS)}>
             Open the Tailscale admin console
@@ -243,14 +259,20 @@ function SetupWizard({ setup }: { setup: RemoteSetup }) {
       {exposed}
       {setup.port_taken && !setup.funnel && (
         <p>
-          Tailscale is already serving something else on this machine&apos;s HTTPS port. NucleOS
-          leaves it alone, so it cannot publish the page there. Free that port, or use an address you
-          already have.
+          Tailscale is serving on the HTTPS port
+          <Tip
+            name="About the HTTPS port"
+            persist
+            tip="Tailscale is already serving something else on this machine's HTTPS port. NucleOS leaves it alone, so it cannot publish the page there. Free that port, or use an address you already have."
+          />
         </p>
       )}
       {ready && (
         <>
-          <p>Ready: {ts.dns_name}. Remote access is published on your tailnet only, never the public internet.</p>
+          <p>
+            Ready: {ts.dns_name}
+            <Tip name="About publishing" tip="Remote access is published on your tailnet only, never the public internet." />
+          </p>
           <Button
             variant="ghost"
             disabled={enable.isPending || setup.funnel || setup.port_taken}
@@ -294,10 +316,11 @@ function EnableError({ error }: { error: unknown }) {
       const approval = error.detail;
       return (
         <>
-          <ErrorNote>
-            Tailscale needs you to approve Serve for your tailnet first. Open the page, approve it,
-            then press Turn on remote access again.
-          </ErrorNote>
+          <ErrorNote>Approve Serve in Tailscale</ErrorNote>
+          <Tip
+            name="About approving Serve"
+            tip="Tailscale needs you to approve Serve for your tailnet first. Open the page, approve it, then press Turn on remote access again."
+          />
           <Button variant="ghost" onClick={() => void openUrl(approval)}>
             Open the Tailscale approval page
           </Button>
@@ -354,7 +377,13 @@ function DeviceRow({ device }: { device: RemoteDevice }) {
         {device.name}
       </span>
       <span>
-        <Badge tone="info">{device.owner ? "Owner" : device.access_level}</Badge>
+        <Badge
+          tone="info"
+          className="sy-level-badge"
+          title={device.owner ? "Owner" : device.access_level}
+        >
+          {levelWord(device.owner ? "owner" : device.access_level)}
+        </Badge>
       </span>
       <span className="sy-token-meta">
         {device.revoked_at !== null ? (

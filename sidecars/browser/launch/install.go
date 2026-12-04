@@ -19,10 +19,9 @@ import (
 
 // Pin is the exact Chromium this installation owns.
 //
-// Spec §3.3 chose to pin our own build rather than drive whatever browser the person happens to
-// have: a Chrome that updates underneath us changes the fence's behaviour without anyone deciding
-// to. The cost is ~250-300MB once per installation, and a patching cadence that still needs an
-// owner (spec §13).
+// We pin our own build rather than drive whatever browser the person happens to have: a Chrome that
+// updates underneath us changes the fence's behaviour without anyone deciding to. The cost is
+// ~250-300MB once per installation, and a patching cadence that still needs an owner.
 type Pin struct {
 	// Revision is the Chromium snapshot number, and names the directory on disk.
 	Revision string
@@ -52,7 +51,7 @@ var ErrArchiveTooLarge = errors.New("launch: chromium archive is implausibly lar
 // ErrDigestMismatch means the bytes are not the bytes we pinned.
 var ErrDigestMismatch = errors.New("launch: chromium archive does not match its pinned sha256")
 
-// Install is the on-disk layout of spec §5.6.
+// Install is the on-disk layout of the browser install.
 type Install struct {
 	// Root is %LOCALAPPDATA%\NucleOS\browser on Windows.
 	Root string
@@ -70,13 +69,9 @@ func (i Install) ExecutablePath() string {
 	return filepath.Join(i.Dir(), filepath.FromSlash(i.Pin.ExecutableInArchive))
 }
 
-// ProfilesDir holds both kinds of profile (spec §5.6). It is a sibling of the Chromium directory and
-// never a parent of it, which is what lets `profile.Store` delete inside it without being able to
-// reach the browser binary.
-//
-// What lives in there, and under which name, is `profile`'s business and not this package's. An
-// earlier version had ProjectProfile and EphemeralProfile here, building a path by concatenating an
-// ID that nobody had validated — two path builders, one of them unguarded, for one layout.
+// ProfilesDir holds both kinds of profile. It is a sibling of the Chromium directory and never a
+// parent of it, which is what lets `profile.Store` delete inside it without being able to reach the
+// browser binary. What lives in there, and under which name, is `profile`'s business.
 func (i Install) ProfilesDir() string { return filepath.Join(i.Root, "profiles") }
 
 // Present reports whether the pinned Chromium is installed and executable.
@@ -179,7 +174,7 @@ func (i Install) extractInto(dir string, source io.ReaderAt, size int64) error {
 	}
 	// Off Windows the archive's symlinks and permission bits are kept: the macOS bundle reaches its
 	// frameworks through symlinks, and a binary without its execute bit does not run. On Windows
-	// every entry is still written as a plain file, as before.
+	// every entry is written as a plain file.
 	keepLinks := runtime.GOOS != "windows"
 	for _, entry := range reader.File {
 		target, err := safeJoin(dir, entry.Name)
@@ -258,8 +253,7 @@ const (
 
 // fileMode is the permission a regular file is extracted with off Windows. An archive made on Unix
 // or macOS keeps its own bits, minus group and world write, plus owner read and write so a later
-// extraction can overwrite the file. Any other archive records no Unix bits and gets 0o755, the mode
-// every entry had before the bits were kept.
+// extraction can overwrite the file. Any other archive records no Unix bits and gets 0o755.
 func fileMode(header *zip.FileHeader) os.FileMode {
 	switch header.CreatorVersion >> 8 {
 	case creatorUnix, creatorMacOS:

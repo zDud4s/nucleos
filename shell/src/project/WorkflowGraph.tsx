@@ -12,25 +12,23 @@ import {
   type WorkflowGraph as Graph,
 } from "../data/workflow-graph";
 import { editorAvailable, openInVscode } from "../lib/vscode";
-import { Button, ErrorNote, Quiet, RefusalNote, Well } from "../ui";
+import { Button, ErrorNote, Quiet, RefusalNote, Switch, Well } from "../ui";
 
 /**
  * The canvas, its inspector, and the guard that stands between an overlay and an eject.
  *
- * **Two different edits, and telling them apart is the whole of §6.2 and §6.3.** Which model runs a
- * node, which tool, and whether it runs here at all are the *overlay* — this project's to change,
- * with no copy of anything taken, which is what an overlay is for. Changing what the node actually
- * says — its instructions file — is changing the bundle, and that is where the three exits belong.
+ * **Two different edits, and telling them apart is the whole point.** Which model runs a
+ * node, which tool, and whether it runs here at all are the *overlay*: this project's to change,
+ * with no copy taken. Changing what the node says (its instructions file) changes the bundle, and
+ * that is where the three exits belong.
  *
- * Reading the second as the first is how every project ends up ejected: somebody wants a cheaper
- * model on one node, is offered "eject and edit", takes it, and stops receiving updates forever
- * over a one-word change.
+ * Offering "eject and edit" for an overlay change would eject every project over a one-word edit.
  */
 
 export interface WorkflowGraphProps {
   projectId: string;
   name: string;
-  /** Where the bundle is on this machine, for §6.3's second exit. `null` when it is not here. */
+  /** Where the bundle is on this machine, for the second exit. `null` when it is not here. */
   originPath: string | null;
   ejected: boolean;
 }
@@ -38,11 +36,9 @@ export interface WorkflowGraphProps {
 /**
  * An inline panel that gives focus back to what opened it.
  *
- * Both guards on this surface replace the button that opened them, so the moment one opens, the
- * element that had focus is gone and focus falls to the document — and closing it again left
- * somebody on the keyboard at the top of the page. PRODUCT.md names the project switcher's
- * behaviour as the pattern: Escape closes, and focus returns to the trigger. The trigger is found
- * by id rather than by ref because `Button` does not forward one.
+ * Both guards on this surface replace the button that opened them, so focus falls to the document
+ * when one opens. Pattern (PRODUCT.md, project switcher): Escape closes, and focus returns to the
+ * trigger. The trigger is found by id rather than by ref because `Button` does not forward one.
  */
 export function useInlinePanel(triggerId: string) {
   const [open, setOpen] = useState(false);
@@ -96,7 +92,9 @@ export function WorkflowGraph({ projectId, name, originPath, ejected }: Workflow
       it simply has no order declared in it yet, and `Teach` would answer that with a poster.
     */
     return (
-      <Quiet says="This bundle has no sequence in it yet: skills and scripts and nothing saying in what order." />
+      <Quiet says="No sequence yet">
+        <p>This bundle has skills and scripts and nothing saying in what order.</p>
+      </Quiet>
     );
   }
 
@@ -160,9 +158,8 @@ export function WorkflowGraph({ projectId, name, originPath, ejected }: Workflow
 /**
  * Why there is no picture, in the daemon's words.
  *
- * A bundle with no graph and a graph that does not parse are different facts and get different
- * sentences: one sends somebody to write a file, the other to fix one, and a shared "could not draw
- * the workflow" would send them to the wrong place half the time.
+ * A bundle with no graph and a graph that does not parse get different sentences: one sends
+ * somebody to write a file, the other to fix one.
  */
 function GraphMissing({ error }: { error: unknown }) {
   if (!isApiRefusal(error)) {
@@ -176,8 +173,7 @@ function GraphMissing({ error }: { error: unknown }) {
   if (error.code === "no_graph") {
     return (
       <p className="max-w-prose text-sm text-text-muted">
-        This bundle has no <span className="font-mono">graph.yaml</span> in it. Skills and scripts
-        with no sequence yet is a halfway state, not a broken bundle.
+        This bundle has no <span className="font-mono">graph.yaml</span> yet.
       </p>
     );
   }
@@ -185,8 +181,7 @@ function GraphMissing({ error }: { error: unknown }) {
     return (
       <div className="max-w-prose rounded-md border border-tone-paused-border bg-tone-paused-bg p-3">
         <p className="text-sm text-text">
-          <span className="font-mono">graph.yaml</span> does not parse, so nothing here can be drawn
-          honestly.
+          <span className="font-mono">graph.yaml</span> does not parse.
         </p>
         <p className="mt-1 font-mono text-xs text-text-muted">{error.detail}</p>
       </div>
@@ -198,13 +193,12 @@ function GraphMissing({ error }: { error: unknown }) {
 /**
  * Overrides applying to nothing.
  *
- * §12 asks for `switched off here` ≠ `not in the bundle`. The first is dotted on the canvas; the
- * second cannot be drawn at all, so it is said here — and this is the only moment somebody learns
- * that a bundle they updated dropped the node they had configured.
+ * `switched off here` ≠ `not in the bundle`. The first is dotted on the canvas; the
+ * second cannot be drawn, so it is said here, the only place somebody learns that an updated
+ * bundle dropped a node they had configured.
  *
- * A well and not an ember box: nothing has stopped, so Held Ember was a claim this is not making.
- * The ids are a list in mono rather than a comma-joined run of body text, because they are the
- * núcleo's names and there can be a dozen of them.
+ * A well and not an ember box: nothing has stopped. The ids are a mono list because they are the
+ * núcleo's names and there can be a dozen.
  */
 function Orphaned({ graph }: { graph: Graph }) {
   if (graph.orphaned.length === 0) return null;
@@ -214,8 +208,7 @@ function Orphaned({ graph }: { graph: Graph }) {
       <p>
         This project overrides {count === 1 ? "a node" : `${count} nodes`} that{" "}
         <span className="font-mono">{graph.version}</span> does not have. Those overrides apply to
-        nothing; they are kept rather than dropped, so installing an older version again loses none
-        of them.
+        nothing and are kept.
       </p>
       <ul
         aria-label="Overrides that apply to nothing"
@@ -232,10 +225,9 @@ function Orphaned({ graph }: { graph: Graph }) {
 /**
  * The key, under the canvas, listing only what this graph actually draws.
  *
- * DESIGN.md: a glyph vocabulary carries a key where it is read. The node already says its kind in
- * a word, so the key's real work is the marks that have no word on them — the dashed fail path,
- * the dotted edge of a node switched off here, the seal. A mark this graph does not use is left
- * out: a key longer than the picture is its own kind of noise.
+ * DESIGN.md: a glyph vocabulary carries a key where it is read. Nodes already say their kind in a
+ * word, so the key covers the marks with no word (dashed fail path, dotted edge of a node switched
+ * off here, the seal). A mark this graph does not use is left out.
  */
 function WorkflowKey({ nodes, edges }: { nodes: GraphNode[]; edges: GraphEdge[] }) {
   const drawn = new Set(nodes.map((node) => nodeShape(node.type, node.role)));
@@ -296,8 +288,7 @@ function Inspector({
     return (
       <aside aria-label="Node inspector" className={INSPECTOR}>
         <p className="text-sm text-text-muted">
-          Pick a node to see what it is and what this project has changed about it. Click it, or
-          Tab to it and press Enter.
+          Pick a node.
         </p>
       </aside>
     );
@@ -358,24 +349,18 @@ function Inspector({
         change is how every project ends up ejected over one word.
       */}
       <div className="flex flex-col gap-2 border-t border-border pt-3">
-        <label className="flex items-center gap-2 text-xs text-text-muted">
-          <input
-            type="checkbox"
-            // The neutral ladder's top rung, not the browser's blue: an unstyled checkbox was the one
-            // control on this surface wearing a colour the system never chose.
-            className="accent-text"
-            checked={node.disabled}
-            onChange={(event) =>
-              overlay.mutate({
-                projectId,
-                name,
-                node: node.id,
-                disabled: event.target.checked ? true : null,
-              })
-            }
-          />
-          skip this node in this project
-        </label>
+        <Switch
+          label="skip this node in this project"
+          checked={node.disabled}
+          onChange={(checked) =>
+            overlay.mutate({
+              projectId,
+              name,
+              node: node.id,
+              disabled: checked ? true : null,
+            })
+          }
+        />
         <ModelField
           label="model"
           value={node.fields.find((field) => field.name === "model")?.value ?? ""}
@@ -454,18 +439,18 @@ function Inspector({
       <div className="border-t border-border pt-3">
         {node.fields.find((field) => field.name === "body") === undefined ? (
           <p className="text-xs text-text-muted">
-            This node has no instructions file: there is nothing to open.
+            This node has no instructions file.
           </p>
         ) : !editorAvailable() ? (
           <p className="text-xs text-text-muted">
-            The instructions are edited in VS Code, which opens on the main machine only.
+            Instructions open in VS Code on the main machine only.
           </p>
         ) : ejected || source === "project" ? (
           <Button
             disabled={originPath === null}
             onClick={() => originPath !== null && void openInVscode(originPath, null)}
           >
-            edit the instructions
+            Edit the instructions
           </Button>
         ) : guard.open ? (
           <EditGuard
@@ -475,7 +460,7 @@ function Inspector({
           />
         ) : (
           <Button id={editId} onClick={guard.show}>
-            edit the instructions
+            Edit the instructions
           </Button>
         )}
       </div>
@@ -486,13 +471,12 @@ function Inspector({
 /**
  * One overlay field, saved on blur or on Enter.
  *
- * `defaultValue` and an uncontrolled input, keyed by node above: typing a model name is not
- * something to send a request per keystroke for, and a controlled field that saved on change would
- * write `o`, `op`, `opu` into somebody's repository.
+ * `defaultValue` and an uncontrolled input, keyed by node above: a controlled field saving on
+ * change would write `o`, `op`, `opu` into somebody's repository.
  *
- * Escape puts the value back before anything is sent, and lets the key through so the inspector
- * closes behind it — the blur that follows then finds nothing changed. `sent` is what stops Enter
- * and the blur after it from saving the same value twice.
+ * Escape puts the value back before anything is sent and lets the key through so the inspector
+ * closes; the blur that follows finds nothing changed. `sent` stops Enter and the following blur
+ * from saving the same value twice.
  */
 function ModelField({
   label,
@@ -537,19 +521,17 @@ function ModelField({
 }
 
 /**
- * §6.3, inline in the inspector and never a modal.
+ * Inline in the inspector and never a modal.
  *
  * Three exits, and the middle one is the point: **most of the time what somebody wants is to
- * improve the workflow, not to diverge from it.** Offering both side by side is what makes ejecting
- * a deliberate choice instead of the path of least resistance.
+ * improve the workflow, not to diverge from it.** Offering both side by side makes ejecting a
+ * deliberate choice.
  *
- * `eject and edit` is not a button here — it is the row's, one level up, where the sentence about
- * losing updates already lives. Two places to eject from would be two places for that sentence to
- * be worded differently.
+ * `eject and edit` is not a button here: it is the row's, one level up, where the sentence about
+ * losing updates lives. Two places to eject from would be two wordings.
  *
- * A well rather than a bordered box: this sits inside the inspector's column, and a third outline
- * there was the boxes-in-boxes the system refuses. The classes are `Well`'s own, written out,
- * because the primitive does not take the ref, role and key handler a focusable group needs.
+ * A well rather than a bordered box (no boxes-in-boxes). The classes are `Well`'s own, written
+ * out, because the primitive does not take the ref, role and key handler a focusable group needs.
  */
 function EditGuard({
   originPath,
@@ -576,9 +558,8 @@ function EditGuard({
       className="ui-well ui-well-reading flex flex-col gap-2"
     >
       <p>
-        This node belongs to a bundle this project references. Editing it in the library changes it
-        for every project that uses it, which is usually what improving a workflow means. Ejecting
-        gives this project its own copy and stops the updates.
+        Editing it in the library changes it for every project that uses it. Ejecting gives this
+        project its own copy.
       </p>
       <div className="flex flex-wrap items-center gap-3">
         <Button
@@ -589,13 +570,12 @@ function EditGuard({
             onOpened();
           }}
         >
-          edit in the library
+          Edit in the library
         </Button>
         <Button variant="quiet" onClick={onCancel}>
-          cancel
+          Cancel
         </Button>
       </div>
-      <p className="text-xs text-text-muted">To diverge instead, eject the workflow above.</p>
     </div>
   );
 }
@@ -603,11 +583,10 @@ function EditGuard({
 /* ------------------------------------------------------------ miniature -- */
 
 /**
- * §4.5's miniature: the installed workflow as a chain, with the running node lit.
+ * The miniature: the installed workflow as a chain, with the running node lit.
  *
- * The same data as the canvas and a fraction of the ink, because the Estado mode's question is *how
- * is this now* and the answer is a glance. Reading left to right in the same order the canvas lays
- * out, so the two cannot teach different shapes for one workflow.
+ * The same data as the canvas, as a glance. Reads left to right in the order the canvas lays out,
+ * so the two cannot teach different shapes for one workflow.
  */
 export function WorkflowChain({
   projectId,
@@ -627,9 +606,8 @@ export function WorkflowChain({
         <li
           key={node.id}
           title={`${node.label}: ${nodeMeaning(node.type, node.role)}`}
-          // Neutral, with the kind as the canvas's own icon: the tone this carried per kind was the
-          // canvas's violet-and-amber, and it is gone from both for the same reason. The 3px rung,
-          // because a pill is what a badge looks like. A gate keeps its heavier edge.
+          // Neutral, with the kind as the canvas's own icon. The 3px rung, because a pill is what a
+          // badge looks like. A gate keeps its heavier edge.
           className={`flex items-center gap-1 rounded-sm border px-2 py-0.5 text-xs ${
             node.role === "gate" ? "border-border-strong" : "border-border"
           } ${node.disabled ? "border-dotted opacity-50" : ""}`}

@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// The configured role controls shared-machine work, independently of development-instance mode.
+pub(super) fn starts_channel_sidecar(
+    is_primary_instance: bool,
+    machine: &config::MachineConfig,
+) -> bool {
+    is_primary_instance && machine.role == config::MachineRole::Primary
+}
+
+/// Scheduled routine loops belong to the configured primary machine, not the development instance.
+pub(super) fn runs_scheduled_routine(machine: &config::MachineConfig) -> bool {
+    machine.role == config::MachineRole::Primary
+}
+
 /// The workflow library, with the built-in autopilot in it.
 ///
 /// **Seeding failing does not stop the daemon**, and that is the whole of the error handling here.
@@ -9,7 +22,10 @@ use super::*;
 /// over it would take away email, chats, runs and the autopilot itself because a picture could not
 /// be drawn. It is said out loud and then let go — the same shape [`crate::backup`] uses for a
 /// restore that could not be applied.
-pub(super) fn seeded_library() -> Option<std::path::PathBuf> {
+///
+/// A seed or a restore also leaves one feed line, so the person sees it where they look; failing
+/// to write that line is logged and let go like the seed itself.
+pub(super) async fn seeded_library(pool: &sqlx::SqlitePool) -> Option<std::path::PathBuf> {
     let root = workflows::library_root()?;
     match seed::seed(&root) {
         // The ordinary case, on every start after the first, and it says nothing.
@@ -19,20 +35,50 @@ pub(super) fn seeded_library() -> Option<std::path::PathBuf> {
                 name = seed::NAME,
                 version = seed::VERSION,
                 "seeded the built-in workflow"
+            );
+            seed_feed_line(
+                pool,
+                &format!(
+                    "Installed the built-in workflow {}/{}",
+                    seed::NAME,
+                    seed::VERSION
+                ),
             )
+            .await;
         }
         // The one case a person needs told: their disk changed under a name that means one thing.
-        Ok(seed::Seeded::Restored) => tracing::warn!(
-            name = seed::NAME,
-            version = seed::VERSION,
-            "the built-in workflow had been changed on disk and was restored; publish a new version \
-             to keep your own"
-        ),
+        Ok(seed::Seeded::Restored) => {
+            tracing::warn!(
+                name = seed::NAME,
+                version = seed::VERSION,
+                "the built-in workflow had been changed on disk and was restored; publish a new version \
+                 to keep your own"
+            );
+            seed_feed_line(
+                pool,
+                &format!(
+                    "The built-in workflow {}/{} had been changed on disk and was restored; publish a new version to keep your own",
+                    seed::NAME,
+                    seed::VERSION
+                ),
+            )
+            .await;
+        }
         Err(error) => {
             tracing::warn!(%error, "could not seed the built-in workflow; the library is short one")
         }
     }
     Some(root)
+}
+
+const WORKFLOW_SEEDED_KIND: &str = "workflow_seeded";
+
+async fn seed_feed_line(pool: &sqlx::SqlitePool, summary: &str) {
+    if let Err(error) =
+        crate::feed::append(pool, None, WORKFLOW_SEEDED_KIND, summary, None, None).await
+    {
+        tracing::warn!(%error, "could not write the built-in workflow feed line");
+    }
 }
 
 pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
@@ -58,7 +104,7 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
         );
     }
 
-    // Spec 2026-10-04 §4.2 item 5: a task caught mid-flight by a restart is `orphaned`, beside the
+    // A task caught mid-flight by a restart is `orphaned`, beside the
     // turns marked `interrupted` above. Best effort: a stale task row must not stop the daemon.
     match chats::tasks::orphan_running(pool).await {
         Ok(0) => {}
@@ -88,6 +134,9 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
         ),
         Err(error) => tracing::warn!(%error, "could not expire orphaned approvals at startup"),
     }
+
+    // Tickets-despacho S13: best-effort and idempotent, it never refuses a start.
+    crate::resolver::legacy_cleanup(pool).await;
 
     // After the run reconciliations, and for a reason worth stating: they mark every run left
     // `running` as `interrupted`, so by now no job has a live node under it — which means "has no
@@ -131,7 +180,7 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
     // after `verify::runs::MAX_INTERRUPTIONS` instead of looping.
     match verify::runs::requeue_interrupted(pool).await {
         Ok((requeued, given_up)) if requeued + given_up > 0 => tracing::warn!(
-            "requeued {requeued} verification unit(s) interrupted by the restart; gave up on {given_up}"
+            "requeued {requeued} verification unit(s) interrupted by the restart (they wait their turn under the concurrent-unit cap); gave up on {given_up}"
         ),
         Ok(_) => {}
         Err(error) => tracing::error!(%error, "verification queue reconciliation failed"),
@@ -261,4 +310,144 @@ pub(super) async fn install_agents(pool: &sqlx::SqlitePool, is_primary: bool) {
         }
         Err(error) => tracing::warn!(%error, "agent harness sync failed"),
     }
+}
+
+/// The local triage model's runner, or the reason it is switched off. A bad probe disables triage
+/// and never stops the daemon.
+pub(super) async fn local_triage_runner(
+    models_config: &config::ModelsConfig,
+) -> (
+    Option<Arc<dyn execution::runner::CommandRunner>>,
+    Option<String>,
+) {
+    if let Some(model) = models_config.local_triage_model.clone() {
+        let local_runner = execution::runner::OllamaRunner::new(
+            execution::runner::OLLAMA_BASE_URL.to_string(),
+            model.clone(),
+        );
+        // Probed against the shared value; a window between the floor and it clamps the value
+        // instead of refusing the model.
+        let mut declared = capabilities::discover_ollama_as(
+            &reqwest::Client::new(),
+            execution::runner::OLLAMA_BASE_URL,
+            &model,
+            models::local_ctx::local_num_ctx(),
+            "local model",
+        )
+        .await;
+        models::local_ctx::clamp_local_num_ctx_to_probe(&mut declared.context);
+        let missing = capabilities::missing_capabilities(
+            &governance::triage::CAPABILITY_REQUIREMENT,
+            &declared,
+        );
+        match capabilities::triage_posture(&missing) {
+            capabilities::Posture::Unaffected => {
+                tracing::info!(%model, "local triage model enabled");
+                (Some(Arc::new(local_runner)), None)
+            }
+            capabilities::Posture::SwitchedOff(reason) => {
+                // Local triage is optional at startup: a bad probe must not take down unrelated
+                // daemon services, just as a failed autostart registration does not.
+                tracing::warn!(%model, %reason, "local triage model disabled");
+                (None, Some(reason))
+            }
+            // `triage_posture` only ever returns `Unaffected` or `SwitchedOff` today —
+            // `Posture` is shared across three roles, so the compiler still requires this arm.
+            // `nucleos-core` is a daemon the OS autostarts; panicking here over a local triage
+            // model's posture would take down email, chats, runs and the scheduler along with
+            // it, which is exactly what the comment above this match says a bad probe must not
+            // do. Fail closed onto the same posture as `SwitchedOff`: triage refusing to run is
+            // the privacy-preserving direction, the whole reason this role switches off rather
+            // than falling back like the other two roles in `daemon_main`.
+            other => {
+                tracing::error!(
+                    %model,
+                    ?other,
+                    "triage_posture returned an unexpected posture; disabling local triage"
+                );
+                let reason = format!("unexpected local-triage posture: {other:?}");
+                (None, Some(reason))
+            }
+        }
+    } else {
+        (None, None)
+    }
+}
+
+/// Resolves the configured local engine once and probes the local assistant model against it.
+///
+/// Returns the resolution, which the assistant factory must read too (two resolutions could
+/// disagree about which engine is configured), and the model when the probe leaves the route on.
+/// A refused engine disables the route rather than falling back to Ollama; a failed probe falls
+/// back to the CLI rather than disabling, because a turn only reads the daemon's own state.
+pub(super) async fn local_assistant(
+    models_config: &config::ModelsConfig,
+) -> (Option<config::ResolvedLocalEngine>, Option<String>) {
+    let resolved_local_engine = match models_config.local_engine() {
+        Ok(resolved) => Some(resolved),
+        Err(refusal) => {
+            // `error!` and not `warn!`: this is a line somebody WROTE that this daemon will not
+            // honour, and the message names the key that repairs it.
+            tracing::error!(
+                reason = %refusal.message(),
+                "the configured local engine is refused; chats marked local will refuse \
+                 rather than answer"
+            );
+            None
+        }
+    };
+
+    // Probed against this feature's own window, in the dialect the resolved engine names: a turn
+    // accumulates its tool schemas and every result on each round, so it needs more room than a
+    // single triage prompt.
+    let local_model = match (
+        models_config.local_assistant_model.clone(),
+        resolved_local_engine.as_ref(),
+    ) {
+        (Some(model), Some(resolved)) => {
+            // Probed against the shared value; only Ollama receives `num_ctx`, so only its window
+            // may lower it (an OpenAI-compatible server's window must not).
+            let mut declared = capabilities::discover_local_as(
+                &reqwest::Client::new(),
+                resolved.engine,
+                &resolved.base_url,
+                &model,
+                models::local_ctx::local_num_ctx(),
+                resolved.declared_context_tokens,
+                "local assistant",
+            )
+            .await;
+            if resolved.engine == config::LocalEngine::Ollama {
+                models::local_ctx::clamp_local_num_ctx_to_probe(&mut declared.context);
+            }
+            let missing = capabilities::missing_capabilities(
+                &models::local_agent::CAPABILITY_REQUIREMENT,
+                &declared,
+            );
+            match capabilities::local_assistant_posture(&missing) {
+                capabilities::Posture::Unaffected => {
+                    tracing::info!(%model, "local assistant enabled for chat turns that ask for it");
+                    Some(model)
+                }
+                capabilities::Posture::FellBackToCli(reason) => {
+                    tracing::warn!(%model, %reason, "local assistant disabled; chat turns stay on the CLI");
+                    None
+                }
+                // `Posture` is shared across three roles; treat an unexpected one as
+                // FellBackToCli rather than panic — the CLI already exists as the fallback.
+                other => {
+                    tracing::error!(
+                        %model,
+                        ?other,
+                        "local_assistant_posture returned an unexpected posture; falling back to the CLI"
+                    );
+                    None
+                }
+            }
+        }
+        // No model named, or an engine this daemon refused: nothing to probe, nothing to enable.
+        _ => None,
+    };
+
+    (resolved_local_engine, local_model)
 }

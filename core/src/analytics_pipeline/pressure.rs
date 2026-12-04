@@ -1,9 +1,9 @@
-//! Metric 10, slot pressure (spec analytics-pipeline §6.1 "10. Pressão"): how much of the window
+//! Metric 10, slot pressure: how much of the window
 //! the scope sat at its slot limit, from raw `slot_samples` for 7 days and `slot_samples_daily`
 //! for 30 and 90 (raw rows are kept 8 days), plus the share of the window's jobs that waited for
 //! a slot.
 //!
-//! A project skips its idle ticks (spec §5.3), so its own rows cannot say how long it was idle.
+//! A project skips its idle ticks, so its own rows cannot say how long it was idle.
 //! Every share and average here is read against the house's samples, which are written every tick,
 //! and a house tick with no row for the project counts as 0 in use.
 
@@ -384,7 +384,7 @@ mod tests {
             .unwrap()
     }
 
-    /// Spec §6.1, 10: 7 days read the raw ticks, the previous 7 the daily rows (past raw
+    /// 7 days read the raw ticks, the previous 7 the daily rows (past raw
     /// retention); 30 and 90 read only the daily rows and carry no p95.
     #[tokio::test]
     async fn pressure_reads_raw_samples_for_seven_days_and_daily_rows_for_thirty_and_ninety() {
@@ -443,7 +443,7 @@ mod tests {
         assert_eq!(quarter.daily.len(), 90);
     }
 
-    /// Spec §5.3 and §6.1, 10: a project skips its idle ticks, so its share is over the house's
+    /// A project skips its idle ticks, so its share is over the house's
     /// ticks and a tick with no project row is 0 in use, raw and daily alike.
     #[tokio::test]
     async fn a_project_at_limit_share_is_read_against_the_house_samples() {
@@ -506,7 +506,7 @@ mod tests {
         );
     }
 
-    /// Spec §6.1, 10: `wait_reason` is current state (cleared when a job stops waiting), so the
+    /// `wait_reason` is current state (cleared when a job stops waiting), so the
     /// share counts the jobs still waiting for a slot and says it is a lower bound.
     #[tokio::test]
     async fn slot_wait_share_counts_live_waiting_jobs_and_says_it_is_a_lower_bound() {
@@ -526,7 +526,7 @@ mod tests {
         assert_eq!(project.slot_wait_share, Some(1.0 / 3.0));
     }
 
-    /// Spec §6.1, 10 and §8: a window without samples has no share, no peak and empty points,
+    /// A window without samples has no share, no peak and empty points,
     /// never zeros.
     #[tokio::test]
     async fn no_samples_in_the_window_is_no_history_not_zero() {

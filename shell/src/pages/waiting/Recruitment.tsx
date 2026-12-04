@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { AGENT_CAPABILITIES, proposedCapabilities, sameCapabilities, type AgentEngine, type AgentRequest } from "../../data/agents";
 import type { Proposal } from "../../data/system";
+import { useAreas } from "../../data/areas";
 import { parseActionPayload, useHireRecruit } from "../../data/teams";
 import { useRejectProposal } from "../../data/waiting";
-import { Button, Callout, ConfirmButton, Field, RelativeTime, Row, Rows, Select } from "../../ui";
+import { Badge, Button, Callout, ConfirmButton, Field, RelativeTime, Row, Rows, Select, Tip, Checkbox } from "../../ui";
 import type { Reading } from "./reading";
 import { DecisionRefusal, QUEUES, Queue, Reasoning, dense, useOrderFreeze } from "./shared";
 import { DepartmentContext, hasDepartmentContext } from "./TeamActions";
@@ -91,6 +92,18 @@ function seedRecruitForm(raw: string | null): AgentRequest | null {
   };
 }
 
+/**
+ * The area a recruit was proposed into, and whether approving it creates that area.
+ *
+ * The owner may pick another existing area; the approve body carries it only when it differs.
+ */
+function proposedArea(raw: string | null): { area: string; isNew: boolean } | null {
+  if (raw === null) return null;
+  const parsed = parseActionPayload(raw);
+  if (parsed === null || typeof parsed.area !== "string" || parsed.area === "") return null;
+  return { area: parsed.area, isNew: parsed.area_is_new === true };
+}
+
 function RecruitmentCard({
   proposal,
   count,
@@ -116,6 +129,15 @@ function RecruitmentCard({
   }, [form, proposal.tool_input]);
   const proposalChanged = form !== null && proposal.tool_input !== seededFrom;
   const proposed = useMemo(() => seedRecruitForm(seededFrom), [seededFrom]);
+  const area = useMemo(() => proposedArea(proposal.tool_input), [proposal.tool_input]);
+  // The owner may file the hire under another existing area; null means "as proposed".
+  const areas = useAreas();
+  const [pickedArea, setPickedArea] = useState<string | null>(null);
+  const chosenArea = pickedArea ?? area?.area ?? "";
+  const areaOptions = useMemo(() => {
+    const slugs = (areas.data ?? []).map((row) => row.slug);
+    return area === null || slugs.includes(area.area) ? slugs : [area.area, ...slugs];
+  }, [areas.data, area]);
 
   function loadChangedProposal() {
     setForm(seedRecruitForm(proposal.tool_input));
@@ -155,6 +177,7 @@ function RecruitmentCard({
         <div className="waiting-card-head">
           <span className="waiting-card-id" tabIndex={-1} data-waiting-heading>recruit #{proposal.id}</span>
           <RelativeTime at={proposal.created_at} />
+          {form !== null && <Tip tip={careful} name="About engine and capabilities" persist />}
         </div>
         <Reasoning>
           {proposal.reasoning.trim() === ""
@@ -177,6 +200,33 @@ function RecruitmentCard({
                   Load the new proposal
                 </Button>
               </Callout>
+            )}
+            {area !== null && (
+              <div data-testid="recruit-area">
+                <Field label="Area">
+                  <Select
+                    block
+                    id={idFor("area")}
+                    title="Approving files the agent under this area. The proposed area is created if it is new."
+                    value={chosenArea}
+                    onChange={(event) => setPickedArea(event.target.value)}
+                  >
+                    {areaOptions.map((slug) => (
+                      <option key={slug} value={slug}>
+                        {slug}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                {area.isNew && chosenArea === area.area && (
+                  <Badge
+                    tone="pending"
+                    title="No existing area fits, so approving this creates it and starts a study."
+                  >
+                    New
+                  </Badge>
+                )}
+              </div>
             )}
             <div className="waiting-recruit">
               <div className="waiting-recruit-form">
@@ -245,8 +295,7 @@ function RecruitmentCard({
   >
     {[...AGENT_CAPABILITIES, ...form.capabilities.filter((held) => !(AGENT_CAPABILITIES as readonly string[]).includes(held))].map((capability) => (
       <label key={capability} style={{ display: "inline-flex", gap: 4, marginRight: 12 }}>
-        <input
-          type="checkbox"
+        <Checkbox
           checked={form.capabilities.includes(capability)}
           onChange={(event) =>
             field(
@@ -262,20 +311,17 @@ function RecruitmentCard({
     ))}
   </div>
 </div>
-                {/* Visible, not a `title`: this is what costs money per turn, and a tooltip waits,
-                    never shows on touch and is not read by most readers. It is also the two
-                    fields' description. */}
-                <p
-                  className={
-                    carefulChanged
-                      ? "waiting-recruit-careful waiting-recruit-careful-changed waiting-recruit-span-all"
-                      : "waiting-recruit-careful waiting-recruit-span-all"
-                  }
-                  id={carefulId}
-                >
+                {/* The caution is the two fields' description for assistive tech only; sighted
+                    readers get it from the Tip beside the card id. */}
+                <p className="sr-only" id={carefulId}>
                   {careful}
                   {carefulChanged && " Changed from what the director proposed."}
                 </p>
+                {carefulChanged && (
+                  <p className="waiting-recruit-careful waiting-recruit-careful-changed waiting-recruit-span-all">
+                    Changed from proposal
+                  </p>
+                )}
               </div>
             </div>
           </>
@@ -289,7 +335,12 @@ function RecruitmentCard({
             onArmedChange={onArmedChange}
             onConfirm={() => {
               if (form !== null)
-                hire.mutate({ proposalId: proposal.id, hire: form });
+                hire.mutate({
+                  proposalId: proposal.id,
+                  hire: form,
+                  // Sent only when it differs from the proposal, so an unchanged hire is as before.
+                  ...(area !== null && chosenArea !== area.area ? { area: chosenArea } : {}),
+                });
             }}
           />
           <ConfirmButton

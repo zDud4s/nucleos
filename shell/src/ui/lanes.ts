@@ -47,6 +47,7 @@ export const FEED_LANES: readonly FeedLaneInfo[] = [
  * - `land_resolution_failed` is git: what failed was landing a resolution on the branch.
  * - `postgate_red` is git: what went red is what reached the repository.
  * - `postgate_held` is git: the gate that watches the repository chose not to run, and says why.
+ * - `automation_firing` is git: a project rule acted on a green (a push, a CI incident) or says why not.
  * - `direct_write_violation` and `direct_write_bypass` are git: the target branch moved outside the queue.
  * - `integration_step` is git: the files an integration step changed once a publish landed.
  * - `schedule_rule_invalid` sits in the mail lane, with the other lines about the outside world.
@@ -60,6 +61,9 @@ const LANE_OF: Record<string, FeedLane> = {
   job_item_failed: "jobs",
   job_item_conflicted: "jobs",
   job_item_orphaned: "jobs",
+  job_item_account_limit: "jobs",
+  account_limit_wait: "runs",
+  run_parked: "runs",
   job_item_retry: "jobs",
   job_gate_failed: "jobs",
   job_gate_scoped: "jobs",
@@ -82,17 +86,25 @@ const LANE_OF: Record<string, FeedLane> = {
   job_expired: "jobs",
   job_interrupted: "jobs",
   work_tree_parked: "jobs",
+  work_tree_context_fit: "jobs",
   work_tree_finished: "jobs",
   work_tree_pending: "jobs",
   work_tree_conflict: "jobs",
   work_tree_corrupt: "jobs",
   work_tree_root_start_failed: "jobs",
   work_tree_root_started: "jobs",
+  work_tree_waiting_after: "jobs",
+  work_tree_after_released: "jobs",
   work_tree_relaunch_skipped: "jobs",
+  session_wake_failed: "jobs",
   work_tree_descent: "jobs",
   work_tree_auto_default: "jobs",
+  work_tree_auto_resolve: "jobs",
   work_tree_stalled: "jobs",
+  spec_tree_superseded: "jobs",
+  tree_needs_owner: "jobs",
   spec_audit_unavailable: "machine",
+  channel_topics_unavailable: "machine",
 
   run_retry: "runs",
   run_failed_final: "runs",
@@ -106,6 +118,7 @@ const LANE_OF: Record<string, FeedLane> = {
   run_on_api_key: "runs",
   run_on_subscription: "runs",
   run_rate_limited: "runs",
+  run_auth_refused: "runs",
   account_needs_login: "runs",
   account_limit_hit: "runs",
   account_unpinned: "machine",
@@ -128,12 +141,19 @@ const LANE_OF: Record<string, FeedLane> = {
   vcs_request_settled: "git",
   vcs_resolution_started: "git",
   vcs_resolution_cancelled: "git",
+  vcs_resolution_skipped: "git",
   vcs_resolution_discarded: "git",
   land_resolution_failed: "git",
+  vcs_discard: "git",
+  vcs_discard_ahead: "git",
+  vcs_discard_refused: "git",
+  discarded_refs_pruned: "git",
   postgate_red: "git",
   postgate_held: "git",
+  automation_firing: "git",
   direct_write_violation: "git",
   direct_write_bypass: "git",
+  branch_gc: "git",
   integration_step: "git",
 
   team_run_started: "teams",
@@ -163,6 +183,7 @@ const LANE_OF: Record<string, FeedLane> = {
   workflow_changed: "machine",
   workflow_param_written: "machine",
   workflow_param_mode: "machine",
+  workflow_seeded: "machine",
   command_finished: "machine",
   action_authorized: "machine",
   proposal_record_failed: "machine",
@@ -179,6 +200,7 @@ const LANE_OF: Record<string, FeedLane> = {
   secret_forgotten: "machine",
   backup_taken: "machine",
   backup_failed: "machine",
+  claude_run_limit: "machine",
 };
 
 /** The kinds this module places by name. For the completeness test. */
@@ -209,7 +231,7 @@ export function feedLaneOf(kind: string): FeedLane {
  * line: Wrong Red went wrong, Held Ember was held, Awaiting-You Amber asks something of the
  * reader, and every other tone — a fact, a shadow decision, something switched off — is routine.
  *
- * `job_waiting` is the one kind the owner named: routine unless its wait is an approval. No park
+ * `job_waiting` is routine unless its wait is an approval. No park
  * reason the núcleo writes is one (see the row's comment in `state-map.ts`), and the row is Stated
  * Blue, so the rule falls out of the tone rather than being a second special case here. An
  * unmapped kind is routine: the shell does not know it, and weight would be a claim.
@@ -222,6 +244,35 @@ export function feedGravityOf(kind: string): FeedGravity {
   if (tone === "paused") return "held";
   if (tone === "pending") return "asks";
   return "routine";
+}
+
+/** The fields of a feed line that say what it is about. */
+interface FeedSubjectLine {
+  kind: string;
+  subject: string | null;
+  run_id: number | null;
+}
+
+/**
+ * How many distinct things sit at each gravity, not how many lines say so.
+ *
+ * A parked work tree writes a line on every poll and an interrupted run one per restart, so
+ * counting lines would inflate the numbers. One subject with one kind is one thing; the
+ * same subject with another kind is another. The subject falls back to the run, then to the kind
+ * alone, in the same order the Feed's sequences key on.
+ */
+export function feedGravityCounts(lines: readonly FeedSubjectLine[]): Record<FeedGravity, number> {
+  const counts: Record<FeedGravity, number> = { wrong: 0, held: 0, asks: 0, routine: 0 };
+  const seen = new Set<string>();
+  for (const line of lines) {
+    const who =
+      line.subject !== null && line.subject !== "" ? line.subject : line.run_id !== null ? `run:${line.run_id}` : "";
+    const identity = `${who}\u0000${line.kind}`;
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    counts[feedGravityOf(line.kind)] += 1;
+  }
+  return counts;
 }
 
 /** The tone a mark is drawn in: the map's, or Switched Off Grey for a kind it cannot read. */
@@ -250,7 +301,7 @@ export function feedGravityTone(gravity: Exclude<FeedGravity, "routine">): Badge
  *   started, a council stage, a conflict resolution started — are open only because nothing has
  *   been written after them yet; the next line from the same subject closes or continues them.
  * - a correction started (`judge_correction_started`) is open until its own run ends it —
- *   `worktree_run_completed` or `judge_correction_failed` (spec <state_dir>/specs/2026-09-27-autopilot-juiz-resolve-bloqueios-design.md, D7).
+ *   `worktree_run_completed` or `judge_correction_failed`.
  */
 const OPEN_KINDS: ReadonlySet<string> = new Set([
   "job_started",

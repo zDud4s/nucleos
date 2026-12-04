@@ -13,7 +13,7 @@ use sqlx::SqlitePool;
 
 use super::model::{
     Criterion, CriterionKind, CriterionStatus, Dep, DepSource, NewCriterion, OwnerDecision,
-    Question, Spec, SpecKind, SpecStatus, spec_id,
+    Question, Spec, SpecKind, SpecStatus, TriageMeta, spec_id,
 };
 
 #[derive(Debug)]
@@ -360,6 +360,8 @@ pub async fn set_status(
     if result.rows_affected() == 0 {
         return Err(StoreError::NotFound(format!("spec {spec_id}")));
     }
+    // A finished spec has nothing left to ask: the owner's open questions on it close, as a rule.
+    super::triage_rules::close_questions_of_spec(pool, spec_id, status).await?;
     Ok(())
 }
 
@@ -499,20 +501,57 @@ struct QuestionRow {
     status: String,
     created_at: String,
     answered_at: Option<String>,
+    closed_reason: Option<String>,
+    closed_by: Option<String>,
+    closed_at: Option<String>,
+    duplicate_of: Option<String>,
+    citation: Option<String>,
+    proposed_answer: Option<String>,
+    triage_run_id: Option<String>,
+    reopened_at: Option<String>,
+    reopened_by: Option<String>,
 }
 
-fn new_question_id() -> String {
+pub(super) fn new_question_id() -> String {
     let bytes = rand::rng().random::<[u8; 8]>();
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     format!("sq-{hex}")
 }
 
-/// Puts a question to the owner and returns its id. Asking the same text twice makes two questions.
+/// The text a question is compared by for dedup: lower-cased, every run of whitespace one space,
+/// surrounding whitespace and trailing sentence punctuation dropped. Two asks that differ only in
+/// that are the same ask.
+pub fn normalize_question(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let squashed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    squashed
+        .trim_end_matches(['.', '?', '!', ':', ';', ','])
+        .trim()
+        .to_owned()
+}
+
+/// Puts a question to the owner and returns its id. A spec that already has the same question
+/// (after `normalize_question`) open or waiting in triage gets that row's id back instead of a
+/// second row: asking twice is one question.
 pub async fn add_question(
     pool: &SqlitePool,
     spec_id: &str,
     question: &str,
 ) -> Result<String, StoreError> {
+    let wanted = normalize_question(question);
+    let existing: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, question FROM spec_questions \
+         WHERE spec_id = ? AND status IN ('open', 'triage') ORDER BY created_at, id",
+    )
+    .bind(spec_id)
+    .fetch_all(pool)
+    .await?;
+    if let Some((id, _)) = existing
+        .into_iter()
+        .find(|(_, text)| normalize_question(text) == wanted)
+    {
+        return Ok(id);
+    }
     let id = new_question_id();
     sqlx::query(
         "INSERT INTO spec_questions (id, spec_id, question, status, created_at) \
@@ -728,9 +767,14 @@ pub async fn delete_finish_intent(
     Ok(())
 }
 
-/// Deletes the intent of `project_id` whatever its `created_at`: the owner cancelled its finish.
+/// Deletes the intent of `project_id` whatever its `created_at`, and its queued single-spec
+/// requests: the owner cancelled its finish.
 pub async fn drop_finish_intent(pool: &SqlitePool, project_id: &str) -> Result<(), StoreError> {
     sqlx::query("DELETE FROM spec_finish_intents WHERE project_id = ?")
+        .bind(project_id)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM spec_finish_spec_intents WHERE project_id = ?")
         .bind(project_id)
         .execute(pool)
         .await?;
@@ -748,6 +792,11 @@ pub async fn cancel_finish(pool: &SqlitePool, spec_ids: &[String]) -> Result<(),
         .bind(now())
         .execute(&mut *tx)
         .await?;
+        // A queued single-spec request of a cancelled spec goes with it.
+        sqlx::query("DELETE FROM spec_finish_spec_intents WHERE spec_id = ?")
+            .bind(spec_id)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(())
@@ -799,7 +848,9 @@ pub async fn answered_audit_questions(
     prefix: &str,
 ) -> Result<Vec<Question>, StoreError> {
     let rows: Vec<QuestionRow> = sqlx::query_as(
-        "SELECT id, spec_id, question, answer, status, created_at, answered_at \
+        "SELECT id, spec_id, question, answer, status, created_at, answered_at, \
+         closed_reason, closed_by, closed_at, duplicate_of, citation, proposed_answer, \
+         triage_run_id, reopened_at, reopened_by \
          FROM spec_questions WHERE spec_id = ? AND status = 'answered' AND question LIKE ? \
          ORDER BY created_at, id",
     )
@@ -823,7 +874,9 @@ pub async fn answered_audit_questions(
 
 pub async fn list_questions(pool: &SqlitePool, spec_id: &str) -> Result<Vec<Question>, StoreError> {
     let rows: Vec<QuestionRow> = sqlx::query_as(
-        "SELECT id, spec_id, question, answer, status, created_at, answered_at \
+        "SELECT id, spec_id, question, answer, status, created_at, answered_at, \
+         closed_reason, closed_by, closed_at, duplicate_of, citation, proposed_answer, \
+         triage_run_id, reopened_at, reopened_by \
          FROM spec_questions WHERE spec_id = ? ORDER BY created_at, id",
     )
     .bind(spec_id)
@@ -852,6 +905,17 @@ struct DecisionRow {
     answer: Option<String>,
     status: String,
     at: String,
+    answered_at: Option<String>,
+    obsolete_reason: Option<String>,
+    closed_reason: Option<String>,
+    closed_by: Option<String>,
+    closed_at: Option<String>,
+    duplicate_of: Option<String>,
+    citation: Option<String>,
+    proposed_answer: Option<String>,
+    triage_run_id: Option<String>,
+    reopened_at: Option<String>,
+    reopened_by: Option<String>,
 }
 
 /// The owner's single list: every spec question not closed and, when the tree-job `decisions` table
@@ -863,27 +927,80 @@ pub async fn list_owner_decisions(pool: &SqlitePool) -> Result<Vec<OwnerDecision
 }
 
 /// Same list, optionally narrowed to one status (`open`, `answered`, ...) across both sources.
-/// `None` keeps the unfiltered behaviour: spec questions not closed, every tree decision.
+/// `None` keeps the default listing: not `closed` (by re-extraction or by a triage rule) and not
+/// `triage` (the hidden proposal state), tree decisions of every other status.
 pub async fn list_owner_decisions_by_status(
     pool: &SqlitePool,
     status: Option<&str>,
 ) -> Result<Vec<OwnerDecision>, StoreError> {
-    let questions: Vec<QuestionRow> =
-        match status {
-            Some(status) => sqlx::query_as(
-                "SELECT id, subject AS spec_id, question, answer, status, created_at, answered_at \
-                 FROM owner_decisions WHERE status = ?",
-            )
+    list_owner_decisions_filtered(
+        pool,
+        &DecisionFilter {
+            status: status.map(str::to_owned),
+            ..DecisionFilter::default()
+        },
+    )
+    .await
+}
+
+/// The narrowing of the owner's list: every field set must match. `spec` is the subject (a spec id
+/// for a question, the tree id for a tree decision).
+#[derive(Debug, Clone, Default)]
+pub struct DecisionFilter {
+    pub status: Option<String>,
+    pub kind: Option<String>,
+    pub spec: Option<String>,
+    pub tree: Option<String>,
+    pub closed_by: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl DecisionFilter {
+    fn keeps(&self, row: &OwnerDecision) -> bool {
+        let same = |want: &Option<String>, have: Option<&str>| {
+            want.as_deref().is_none_or(|want| have == Some(want))
+        };
+        same(&self.kind, Some(&row.kind))
+            && same(&self.spec, Some(&row.subject))
+            && same(&self.tree, row.tree_id.as_deref())
+            && same(&self.closed_by, row.triage.closed_by.as_deref())
+            && same(&self.reason, row.triage.closed_reason.as_deref())
+    }
+}
+
+const QUESTION_COLUMNS: &str = "id, subject AS spec_id, question, answer, status, created_at, \
+     answered_at, closed_reason, closed_by, closed_at, duplicate_of, citation, proposed_answer, \
+     triage_run_id, reopened_at, reopened_by";
+const DECISION_COLUMNS: &str = "id, tree_id, node_id, question, answer, status, at, answered_at, \
+     obsolete_reason, closed_reason, closed_by, closed_at, duplicate_of, citation, proposed_answer, \
+     triage_run_id, reopened_at, reopened_by";
+
+/// The owner's list under a `DecisionFilter`. Without a status the default listing applies (see
+/// `list_owner_decisions_by_status`); both sources carry the same reason columns, so a close by a
+/// rule reads the same wherever the row lives.
+pub async fn list_owner_decisions_filtered(
+    pool: &SqlitePool,
+    filter: &DecisionFilter,
+) -> Result<Vec<OwnerDecision>, StoreError> {
+    let status = filter.status.as_deref();
+    let questions: Vec<QuestionRow> = match status {
+        Some(status) => {
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {QUESTION_COLUMNS} FROM owner_decisions WHERE status = ?"
+            )))
             .bind(status)
             .fetch_all(pool)
-            .await?,
-            None => sqlx::query_as(
-                "SELECT id, subject AS spec_id, question, answer, status, created_at, answered_at \
-                 FROM owner_decisions WHERE status <> 'closed'",
-            )
+            .await?
+        }
+        None => {
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {QUESTION_COLUMNS} FROM owner_decisions \
+                 WHERE status NOT IN ('closed', 'triage')"
+            )))
             .fetch_all(pool)
-            .await?,
-        };
+            .await?
+        }
+    };
     let mut rows: Vec<OwnerDecision> = questions
         .into_iter()
         .map(|row| OwnerDecision {
@@ -899,6 +1016,19 @@ pub async fn list_owner_decisions_by_status(
             kind: "decision".to_owned(),
             tree_id: None,
             node_id: None,
+            // A row closed by a rule says why in the same field a tree decision does.
+            obsolete_reason: row.closed_reason.clone(),
+            triage: TriageMeta {
+                closed_reason: row.closed_reason,
+                closed_by: row.closed_by,
+                closed_at: row.closed_at,
+                duplicate_of: row.duplicate_of,
+                citation: row.citation,
+                proposed_answer: row.proposed_answer,
+                triage_run_id: row.triage_run_id,
+                reopened_at: row.reopened_at,
+                reopened_by: row.reopened_by,
+            },
         })
         .collect();
 
@@ -910,18 +1040,18 @@ pub async fn list_owner_decisions_by_status(
     if has_decisions > 0 {
         let decisions: Vec<DecisionRow> = match status {
             Some(status) => {
-                sqlx::query_as(
-                    "SELECT id, tree_id, node_id, question, answer, status, at FROM decisions \
-                     WHERE status = ?",
-                )
+                sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT {DECISION_COLUMNS} FROM decisions WHERE status = ?"
+                )))
                 .bind(status)
                 .fetch_all(pool)
                 .await?
             }
             None => {
-                sqlx::query_as(
-                    "SELECT id, tree_id, node_id, question, answer, status, at FROM decisions",
-                )
+                sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT {DECISION_COLUMNS} FROM decisions \
+                     WHERE status NOT IN ('closed', 'triage')"
+                )))
                 .fetch_all(pool)
                 .await?
             }
@@ -945,10 +1075,23 @@ pub async fn list_owner_decisions_by_status(
                 status: row.status,
                 at: row.at.clone(),
                 created_at: row.at,
-                answered_at: None,
+                answered_at: row.answered_at,
+                obsolete_reason: row.obsolete_reason,
+                triage: TriageMeta {
+                    closed_reason: row.closed_reason,
+                    closed_by: row.closed_by,
+                    closed_at: row.closed_at,
+                    duplicate_of: row.duplicate_of,
+                    citation: row.citation,
+                    proposed_answer: row.proposed_answer,
+                    triage_run_id: row.triage_run_id,
+                    reopened_at: row.reopened_at,
+                    reopened_by: row.reopened_by,
+                },
             }
         }));
     }
+    rows.retain(|row| filter.keeps(row));
 
     // Parsed instants first, so differing fractional-second or offset spellings still order by time.
     rows.sort_by_cached_key(|row| {
@@ -1047,7 +1190,10 @@ mod tests {
             pool,
             "CREATE TABLE decisions (id TEXT PRIMARY KEY, tree_id TEXT, node_id TEXT, \
              question TEXT NOT NULL, answer TEXT, origin TEXT, at TEXT NOT NULL, \
-             status TEXT NOT NULL)",
+             status TEXT NOT NULL, answered_at TEXT, obsolete_reason TEXT, \
+             closed_reason TEXT, closed_by TEXT, closed_at TEXT, duplicate_of TEXT, citation TEXT, \
+             proposed_answer TEXT, triage_run_id TEXT, reopened_at TEXT, reopened_by TEXT, \
+             cause TEXT)",
             &[],
         )
         .await;
@@ -1446,7 +1592,14 @@ mod tests {
         let other = seed(&pool, None, OTHER_PATH).await;
 
         let asked = add_question(&pool, &spec.id, "Which port?").await.unwrap();
-        let pending = add_question(&pool, &spec.id, "Which port?").await.unwrap();
+        // The same open text asked again is the same question (dedup at insert).
+        assert_eq!(
+            add_question(&pool, &spec.id, "Which port?").await.unwrap(),
+            asked
+        );
+        let pending = add_question(&pool, &spec.id, "Which database?")
+            .await
+            .unwrap();
         let elsewhere = add_question(&pool, &other.id, "Which host?").await.unwrap();
         assert_ne!(asked, pending);
 
@@ -1744,6 +1897,72 @@ mod tests {
         // No filter: unchanged, the answered rows are still there.
         let all = list_owner_decisions(&pool).await.unwrap();
         assert_eq!(all.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn listing_exposes_answered_at_and_obsolete_reason_of_tree_decisions() {
+        let pool = crate::testdb::fresh_pool().await;
+        recreate_decisions(&pool).await;
+        seed_tree_decision(&pool, "d-open", "Open?", None).await;
+        seed_tree_decision(&pool, "d-stale", "Stale?", None).await;
+        seed_tree_decision(&pool, "d-done", "Done?", Some("yes")).await;
+        exec(
+            &pool,
+            "UPDATE decisions SET answered_at = '2026-10-30T10:00:00+00:00' WHERE id = 'd-done'",
+            &[],
+        )
+        .await;
+        assert!(
+            crate::tree_job::decisions::mark_obsolete(&pool, "d-stale", "tree finished")
+                .await
+                .unwrap()
+        );
+
+        let open = list_owner_decisions_by_status(&pool, Some("open"))
+            .await
+            .unwrap();
+        assert_eq!(
+            open.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["d-open"]
+        );
+        assert_eq!(open[0].obsolete_reason, None);
+
+        let obsolete = list_owner_decisions_by_status(&pool, Some("obsolete"))
+            .await
+            .unwrap();
+        assert_eq!(obsolete.len(), 1);
+        assert_eq!(obsolete[0].id, "d-stale");
+        assert_eq!(obsolete[0].status, "obsolete");
+        assert_eq!(
+            obsolete[0].obsolete_reason.as_deref(),
+            Some("tree finished")
+        );
+
+        let answered = list_owner_decisions_by_status(&pool, Some("answered"))
+            .await
+            .unwrap();
+        assert_eq!(answered.len(), 1);
+        assert_eq!(
+            answered[0].answered_at.as_deref(),
+            Some("2026-10-30T10:00:00+00:00")
+        );
+    }
+
+    #[tokio::test]
+    async fn answering_through_the_store_fills_answered_at_in_the_listing() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree_decision(&pool, "d-1", "Q?", None).await;
+
+        crate::tree_job::decisions::answer(&pool, "d-1", "yes", "owner")
+            .await
+            .unwrap();
+
+        let rows = list_owner_decisions_by_status(&pool, Some("answered"))
+            .await
+            .unwrap();
+        let row = rows.iter().find(|row| row.id == "d-1").unwrap();
+        let at = row.answered_at.as_deref().expect("answered_at set");
+        assert!(chrono::DateTime::parse_from_rfc3339(at).is_ok());
     }
 
     #[tokio::test]

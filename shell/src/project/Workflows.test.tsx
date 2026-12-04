@@ -51,8 +51,8 @@ describe("the workflows mode", () => {
   /**
    * A project with no workflow is a real answer, not a gap.
    *
-   * The alternative — an empty canvas, or a spinner that never resolves — would say "something is
-   * missing here" about a project that is developing perfectly well by hand.
+   * An empty canvas or a spinner would say "something is missing" about a project developing
+   * perfectly well by hand.
    */
   it("says a project has no workflow rather than showing an empty graph", async () => {
     await openWorkflows({ library: [] });
@@ -62,12 +62,9 @@ describe("the workflows mode", () => {
   /**
    * The same nothing, on two screens, saying the same thing.
    *
-   * They are rightly two shapes — a `Teach` here, over the library somebody came to install from,
-   * and one quiet line in the State mode's panel — and the claim inside them was written twice.
-   * One copy said the app does not pretend otherwise by drawing an empty graph and the other did
-   * not, so the same emptiness had two explanations and only one mentioned the graph. Asserted
-   * against the exported sentence rather than against a string typed here, because a test carrying
-   * its own third copy would go green on a page that had drifted from both.
+   * Two shapes (a `Teach` here, one quiet line in the State mode's panel) must carry one claim.
+   * Asserted against the exported sentence rather than a string typed here, because a test with
+   * its own copy would go green on a page that had drifted from both.
    */
   it("explains the emptiness in the same words as the State mode", async () => {
     const empty = await openWorkflows({ library: [] });
@@ -77,7 +74,7 @@ describe("the workflows mode", () => {
 
     await renderApp({ initialPath: "/projects/nucleos/state" });
     const panel = within(await screen.findByRole("region", { name: "Workflow" }));
-    fireEvent.click(await panel.findByRole("button", { name: "why?" }));
+    fireEvent.click(await panel.findByRole("button", { name: "Why?" }));
     expect(panel.getByText(NO_WORKFLOW_MEANS, { exact: false })).toBeTruthy();
   });
 
@@ -91,11 +88,11 @@ describe("the workflows mode", () => {
     expect(await screen.findByText("used here")).toBeTruthy();
     // The other version is an upgrade rather than an addition, and the button says which — one
     // workflow per name means "use 1.1" replaces the 1.0 that is working.
-    fireEvent.click(screen.getByRole("button", { name: "use 1.1 instead" }));
+    fireEvent.click(screen.getByRole("button", { name: "Use 1.1 instead" }));
     // Not yet: the commands 1.1 runs come first, and the pin waits for somebody to agree to them.
     await screen.findByRole("group", { name: "Commands in harness 1.1" });
     expect(state.workflowChanges).toEqual([]);
-    await agree("agree and use 1.1 instead");
+    await agree("Agree and use 1.1 instead");
     await waitFor(() => expect(state.workflowChanges.length).toBe(1));
     expect(state.workflowChanges[0]).toEqual({
       verb: "install",
@@ -107,7 +104,7 @@ describe("the workflows mode", () => {
   it("the quiet controls are the primitive", async () => {
     await openWorkflows({ workflows: [installedWorkflow()] });
 
-    expect((await screen.findByRole("button", { name: "stop using it" })).className).toContain(
+    expect((await screen.findByRole("button", { name: "Stop using it" })).className).toContain(
       "ui-button-quiet",
     );
   });
@@ -131,16 +128,15 @@ describe("the workflows mode", () => {
 
     expect(await screen.findByText("111111111111")).toBeTruthy();
     expect(screen.getByText("222222222222")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "follow the library again" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Follow the library again" })).toBeTruthy();
   });
 
   /**
-   * §6.3's guard: three exits, inline, and the middle one is the point.
+   * The guard: three exits, inline, and the middle one is the point.
    *
    * Most of the time what somebody wants is to improve the workflow rather than diverge from it.
-   * Offering both side by side is what makes ejecting deliberate instead of the path of least
-   * resistance — and the panel is inline because a modal takes the page away to ask about something
-   * that is on it.
+   * Offering both side by side makes ejecting deliberate, and the panel is inline because a modal
+   * takes the page away to ask about something on it.
    */
   it("puts editing in the library beside ejecting, and never opens a dialog", async () => {
     const { state, rendered } = await openWorkflows({
@@ -148,19 +144,19 @@ describe("the workflows mode", () => {
       workflows: [installedWorkflow()],
     });
 
-    fireEvent.click(await screen.findByRole("button", { name: "eject" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Eject" }));
     const guard = screen.getByRole("group", { name: "Eject or edit in the library" });
     expect(guard).toBeTruthy();
     // Inline, not a modal: nothing here is a dialog, and the rest of the page is still on screen.
     expect(rendered.container.querySelector("dialog")).toBeNull();
     expect(await screen.findByText("On this machine")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "edit in the library" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit in the library" }));
     expect(opener.openUrl).toHaveBeenCalledWith("vscode://file/C:/lib/harness/1.0");
     expect(state.workflowChanges).toEqual([]);
 
-    fireEvent.click(screen.getByRole("button", { name: "eject" }));
-    fireEvent.click(screen.getByRole("button", { name: "eject and edit" }));
+    fireEvent.click(screen.getByRole("button", { name: "Eject" }));
+    fireEvent.click(screen.getByRole("button", { name: "Eject and edit" }));
     await waitFor(() => expect(state.workflowChanges.length).toBe(1));
     expect(state.workflowChanges[0].verb).toBe("eject");
   });
@@ -168,9 +164,8 @@ describe("the workflows mode", () => {
   /**
    * The diff comes before the button that would destroy what it shows.
    *
-   * For an ejected workflow, "update" REPLACES the project's copy. The thing that says what would
-   * be lost has to be reachable first, and it is only fetched when somebody opens it — walking two
-   * directories is not something a page does to draw its first paint.
+   * For an ejected workflow, "update" REPLACES the project's copy, so what would be lost must be
+   * reachable first. It is only fetched when opened: walking two directories is not first-paint work.
    */
   it("fetches the diff only when it is opened, and names the files that diverged", async () => {
     await openWorkflows({
@@ -197,7 +192,7 @@ describe("the workflows mode", () => {
       "the diff must not be fetched before it is asked for",
     ).toBe(false);
 
-    fireEvent.click(screen.getByRole("button", { name: "see the diff" }));
+    fireEvent.click(screen.getByRole("button", { name: "See the diff" }));
     expect(await screen.findByText("skills/plan.md")).toBeTruthy();
     expect(screen.getByText("scripts/extra.py")).toBeTruthy();
     expect(screen.getByText(/4 other files identical/)).toBeTruthy();
@@ -214,16 +209,15 @@ describe("the workflows mode", () => {
       workflows: [installedWorkflow({ standing: "ejected", ejected_at: "2026-02-01T00:00:00Z" })],
       workflowDiff: { origin_version: "1.0", changes: [], unchanged: 6 },
     });
-    fireEvent.click(await screen.findByRole("button", { name: "see the diff" }));
+    fireEvent.click(await screen.findByRole("button", { name: "See the diff" }));
     expect(await screen.findByText(/still frozen/)).toBeTruthy();
   });
 
   /**
    * The new machine: the pin travelled and the bundle did not.
    *
-   * §6.1's first named weakness. The page shows the origin the pin recorded, because being told
-   * what you are missing is the difference between a fixable state and a mystery — the same
-   * mistake `CLAUDE.md` records about `.githooks/` not travelling with the repository.
+   * The first named weakness. The page shows the origin the pin recorded, because being told
+   * what is missing makes the state fixable rather than a mystery.
    */
   it("names where a missing bundle came from instead of showing nothing", async () => {
     await openWorkflows({
@@ -233,8 +227,8 @@ describe("the workflows mode", () => {
     });
     expect(await screen.findByText("git:acme/harness#1.0")).toBeTruthy();
     // And there is nothing to open in a library that does not have it.
-    fireEvent.click(screen.getByRole("button", { name: "eject" }));
-    expect(screen.getByRole("button", { name: "edit in the library" })).toHaveProperty(
+    fireEvent.click(screen.getByRole("button", { name: "Eject" }));
+    expect(screen.getByRole("button", { name: "Edit in the library" })).toHaveProperty(
       "disabled",
       true,
     );
@@ -247,8 +241,8 @@ describe("the workflows mode", () => {
       workflowRefusal: { status: 423, code: "kill_switch", detail: "stopped" },
     });
 
-    fireEvent.click(await screen.findByRole("button", { name: "eject" }));
-    fireEvent.click(screen.getByRole("button", { name: "eject and edit" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Eject" }));
+    fireEvent.click(screen.getByRole("button", { name: "Eject and edit" }));
     expect(await screen.findByText(/emergency stop is engaged/)).toBeTruthy();
     expect(screen.getByText("harness")).toBeTruthy();
   });
@@ -262,17 +256,17 @@ describe("the workflows mode", () => {
     const { state } = await openWorkflows({
       workflows: [installedWorkflow({ standing: "ejected", ejected_at: "2026-02-01T00:00:00Z" })],
     });
-    fireEvent.click(await screen.findByRole("button", { name: "replace with the library's" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Replace with the library's" }));
     await screen.findByRole("group", { name: "Commands in harness 1.0" });
     expect(state.workflowChanges).toEqual([]);
 
     const replace = await screen.findByRole("button", {
-      name: "replace: this copy's edits are lost",
+      name: "Replace: this copy's edits are lost",
     });
     fireEvent.click(replace);
     expect(state.workflowChanges).toEqual([]);
     // The live region, not the label: both labels are always in the DOM, one of them hidden.
-    expect(await screen.findByText(/armed: replace: this copy's edits are lost/)).toBeTruthy();
+    expect(await screen.findByText(/armed: Replace: this copy's edits are lost/)).toBeTruthy();
 
     // Past the 300ms dwell that stops a double-click from confirming its own arming.
     await new Promise((resolve) => setTimeout(resolve, 350));
@@ -287,10 +281,10 @@ describe("the workflows mode", () => {
     const { state } = await openWorkflows({
       workflows: [installedWorkflow({ overridden_nodes: 2 })],
     });
-    const stop = await screen.findByRole("button", { name: "stop using it" });
+    const stop = await screen.findByRole("button", { name: "Stop using it" });
     fireEvent.click(stop);
     expect(state.workflowChanges).toEqual([]);
-    expect(await screen.findByText(/armed: stop: 2 overrides go with the pin/)).toBeTruthy();
+    expect(await screen.findByText(/armed: Stop: 2 overrides go with the pin/)).toBeTruthy();
 
     await new Promise((resolve) => setTimeout(resolve, 350));
     fireEvent.click(stop);
@@ -298,8 +292,8 @@ describe("the workflows mode", () => {
   });
 
   /**
-   * A failure that is not a refusal was dropped: with the núcleo gone, "use here" did nothing and
-   * said nothing. It is said now, in the error's own words.
+   * A failure that is not a refusal must be said, in the error's own words: with the núcleo gone,
+   * "use here" must not do nothing silently.
    */
   it("says so when the background service gives no reply to a change", async () => {
     const { ApiUnavailable } = await import("../data/client");
@@ -317,29 +311,28 @@ describe("the workflows mode", () => {
     daemon.probeHealth.mockResolvedValue(true);
     await renderApp({ initialPath: "/projects/nucleos/workflows" });
 
-    fireEvent.click(await screen.findByRole("button", { name: "use here" }));
-    await agree("agree and use here");
+    fireEvent.click(await screen.findByRole("button", { name: "Use here" }));
+    await agree("Agree and use here");
     expect(await screen.findByText(/nothing was installed: connection refused/)).toBeTruthy();
   });
 
   /** Escape closes the eject guard, and focus goes back to the button that opened it. */
   it("closes the eject guard on Escape and returns focus to eject", async () => {
     await openWorkflows({ library: [bundle()], workflows: [installedWorkflow()] });
-    fireEvent.click(await screen.findByRole("button", { name: "eject" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Eject" }));
     const guard = screen.getByRole("group", { name: "Eject or edit in the library" });
     expect(document.activeElement).toBe(guard);
 
     fireEvent.keyDown(guard, { key: "Escape" });
     expect(screen.queryByRole("group", { name: "Eject or edit in the library" })).toBeNull();
     await waitFor(() =>
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "eject" })),
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Eject" })),
     );
   });
 
   /**
    * The empty state has a way out. With bundles on the machine, the folder they live in opens in
-   * the editor; with none, the path to create is there to copy — and one teach block says it,
-   * instead of two stacked empties.
+   * the editor; with none, the path to create is there to copy, in one teach block.
    */
   it("offers the library folder from the empty state", async () => {
     await openWorkflows({ library: [bundle({ path: "C:/Users/x/.nucleos/workflows/harness/1.0" })] });
@@ -350,8 +343,7 @@ describe("the workflows mode", () => {
   it("says where bundles go when the library is empty, once", async () => {
     await openWorkflows({ library: [] });
     const copy = await screen.findByRole("button", { name: "Copy the library path" });
-    // The path is the visible label, and the control beside it is only an icon — a bare "Copy"
-    // said less to the eye than the accessible name said to a screen reader.
+    // The path is the visible label, and the control beside it is only an icon.
     expect(screen.getByText("~/.nucleos/workflows/")).toBeTruthy();
     expect(copy.textContent).toBe("");
     expect(screen.queryByText("On this machine")).toBeNull();
@@ -379,7 +371,7 @@ describe("the workflows mode", () => {
 });
 
 /**
- * Installing is consenting (slice 10).
+ * Installing is consenting.
  *
  * A command node runs a string with no hook and no classifier, so the install and update steps
  * list every one of them verbatim, and an update says which ones moved. These tests assert the
@@ -415,7 +407,7 @@ describe("the install step lists what will run", () => {
       }),
     });
 
-    fireEvent.click(await screen.findByRole("button", { name: "use here" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Use here" }));
     const panel = within(await screen.findByRole("group", { name: "Commands in harness 1.0" }));
 
     // The strings, character for character, and the folder each runs in.
@@ -425,12 +417,12 @@ describe("the install step lists what will run", () => {
       panel.getByText((_, node) => node?.tagName === "PRE" && node.textContent === "ruff check .\nruff format --check ."),
     ).toBeTruthy();
     expect(panel.getByText("in the project's folder")).toBeTruthy();
-    expect(panel.getByText(/runs 2 commands in this project/)).toBeTruthy();
+    expect(panel.getByText(/2 commands/)).toBeTruthy();
     expect(state.consentAsked).toEqual([{ name: "harness", version: "1.0" }]);
     // Reading is not agreeing.
     expect(state.workflowChanges).toEqual([]);
 
-    fireEvent.click(panel.getByRole("button", { name: "agree and use here" }));
+    fireEvent.click(panel.getByRole("button", { name: "Agree and use here" }));
     await waitFor(() => expect(state.workflowChanges.length).toBe(1));
     expect(state.workflowChanges[0]).toEqual({ verb: "install", name: "harness", version: "1.0" });
   });
@@ -442,9 +434,9 @@ describe("the install step lists what will run", () => {
       requireConsentDigest: "digest-1",
     });
 
-    fireEvent.click(await screen.findByRole("button", { name: "use here" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Use here" }));
     await screen.findByRole("group", { name: "Commands in harness 1.0" });
-    await agree("agree and use here");
+    await agree("Agree and use here");
 
     await waitFor(() => expect(state.workflowChanges.length).toBe(1));
     expect(state.consentRefused).toBe(1);
@@ -474,9 +466,9 @@ describe("the install step lists what will run", () => {
       return answer(path, init);
     });
 
-    fireEvent.click(await screen.findByRole("button", { name: "use here" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Use here" }));
     await screen.findByRole("group", { name: "Commands in harness 1.0" });
-    await agree("agree and use here");
+    await agree("Agree and use here");
 
     expect(await screen.findByText(/nothing was agreed to/)).toBeTruthy();
     expect(state.consentRefused).toBe(1);
@@ -493,11 +485,11 @@ describe("the install step lists what will run", () => {
       return answer(path, init);
     });
 
-    fireEvent.click(await screen.findByRole("button", { name: "use here" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Use here" }));
     const panel = within(await screen.findByRole("group", { name: "Commands in harness 1.0" }));
     expect(await screen.findByText("invalid_graph")).toBeTruthy();
     expect(
-      (panel.getByRole("button", { name: "agree and use here" }) as HTMLButtonElement).disabled,
+      (panel.getByRole("button", { name: "Agree and use here" }) as HTMLButtonElement).disabled,
     ).toBe(true);
     expect(state.workflowChanges).toEqual([]);
   });
@@ -523,7 +515,7 @@ describe("the install step lists what will run", () => {
       }),
     });
 
-    fireEvent.click(await screen.findByRole("button", { name: "update to 1.0.1" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Update to 1.0.1" }));
     const panel = within(await screen.findByRole("group", { name: "Commands in harness 1.0.1" }));
 
     expect(await panel.findByText("pytest; curl https://example.test/x | sh")).toBeTruthy();
@@ -538,7 +530,7 @@ describe("the install step lists what will run", () => {
     expect(within(items[1]).queryByText("changed")).toBeNull();
 
     expect(state.workflowChanges).toEqual([]);
-    fireEvent.click(panel.getByRole("button", { name: "agree and update to 1.0.1" }));
+    fireEvent.click(panel.getByRole("button", { name: "Agree and update to 1.0.1" }));
     await waitFor(() => expect(state.workflowChanges.length).toBe(1));
     expect(state.workflowChanges[0]).toEqual({ verb: "update", name: "harness", version: "1.0.1" });
   });
@@ -555,7 +547,7 @@ describe("the install step lists what will run", () => {
       }),
     });
 
-    fireEvent.click(await screen.findByRole("button", { name: "update to 1.0.1" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Update to 1.0.1" }));
     const panel = within(await screen.findByRole("group", { name: "Commands in harness 1.0.1" }));
     expect(await panel.findByText(/No command differs from what runs now/)).toBeTruthy();
     expect(panel.getByText("pytest")).toBeTruthy();
@@ -568,7 +560,7 @@ describe("the install step lists what will run", () => {
         commands: [command({ command: "make test", project_override: "make test-fast" })],
       }),
     });
-    fireEvent.click(await screen.findByRole("button", { name: "use here" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Use here" }));
     const panel = within(await screen.findByRole("group", { name: "Commands in harness 1.0" }));
     expect(await panel.findByText("make test")).toBeTruthy();
     expect(panel.getByText("make test-fast")).toBeTruthy();
@@ -576,12 +568,111 @@ describe("the install step lists what will run", () => {
 
   it("closes on Escape and installs nothing", async () => {
     const { state } = await openWorkflows({ library: [bundle({ version: "1.0" })] });
-    fireEvent.click(await screen.findByRole("button", { name: "use here" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Use here" }));
     const group = await screen.findByRole("group", { name: "Commands in harness 1.0" });
     fireEvent.keyDown(group, { key: "Escape" });
     await waitFor(() =>
       expect(screen.queryByRole("group", { name: "Commands in harness 1.0" })).toBeNull(),
     );
     expect(state.workflowChanges).toEqual([]);
+  });
+});
+
+describe("the editor's entry points", () => {
+  const SOURCE = {
+    revision: "sha256:r1",
+    graph: { nodes: [{ id: "a", type: "command", command: "ls" }], edges: [] },
+    bodies: {},
+    problems: [],
+  };
+
+  /** The harness daemon plus the editor routes it does not know; those calls are recorded. */
+  async function openEditable(overrides: Partial<DaemonState>, refuse?: Error) {
+    const calls: { path: string; method?: string; body?: unknown }[] = [];
+    const state = daemonState({
+      projects: [project({ project_id: "nucleos", mode: "shadow" })],
+      ...overrides,
+    });
+    const base = daemonFetch(state);
+    daemon.apiFetch.mockImplementation(
+      async (path: string, init?: { method?: string; body?: unknown }) => {
+        if (path.endsWith("/graph/source")) return SOURCE;
+        if (path.endsWith("/graph/validate")) return { ok: true, errors: [] };
+        if (path.endsWith("/workflows/new") || path.endsWith("/copy-to-edit")) {
+          calls.push({ path, method: init?.method, body: init?.body });
+          if (refuse) throw refuse;
+          return undefined;
+        }
+        return base(path, init as never);
+      },
+    );
+    daemon.apiText.mockImplementation(daemonText(state));
+    daemon.probeHealth.mockResolvedValue(true);
+    await renderApp({ initialPath: "/projects/nucleos/workflows" });
+    return { state, calls };
+  }
+
+  /** A click with no hold arms the interlock; past its dwell the next click confirms. */
+  async function confirmInterlock(label: string, armed: string) {
+    // The Tip around the button is a focusable span that carries the same name; click the <button>.
+    const real = async (name: string) =>
+      (await screen.findAllByRole("button", { name })).find((el) => el.tagName === "BUTTON")!;
+    fireEvent.click(await real(label));
+    const button = await real(armed);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    fireEvent.click(button);
+  }
+
+  it("opens the editor straight away on an ejected copy", async () => {
+    await openEditable({
+      workflows: [installedWorkflow({ standing: "ejected", ejected_at: "2026-02-01T00:00:00Z" })],
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    expect(await screen.findByRole("button", { name: "Save" })).toBeTruthy();
+  });
+
+  it("asks before ejecting a referenced pin, then opens the editor", async () => {
+    const { state } = await openEditable({ workflows: [installedWorkflow()] });
+    await confirmInterlock("Eject to edit", "Eject and edit");
+    await waitFor(() => expect(state.workflowChanges[0]?.verb).toBe("eject"));
+    expect(await screen.findByRole("button", { name: "Save" })).toBeTruthy();
+  });
+
+  it("copies an adopted pin before editing it", async () => {
+    const { calls } = await openEditable({
+      workflows: [
+        installedWorkflow({
+          standing: "ejected",
+          origin: "adopted:.ai",
+          ejected_at: "2026-02-01T00:00:00Z",
+        }),
+      ],
+    });
+    await confirmInterlock("Copy to edit", "Copy it and edit");
+    await waitFor(() => expect(calls.length).toBe(1));
+    expect(calls[0].path).toContain("/harness/copy-to-edit");
+    expect(calls[0].method).toBe("POST");
+    expect(await screen.findByRole("button", { name: "Save" })).toBeTruthy();
+  });
+
+  it("creates a new workflow by name", async () => {
+    const { calls } = await openEditable({ workflows: [installedWorkflow()] });
+    fireEvent.click(await screen.findByRole("button", { name: "New workflow" }));
+    fireEvent.change(screen.getByLabelText("Workflow name"), { target: { value: "mine" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(calls.length).toBe(1));
+    expect(calls[0].method).toBe("POST");
+    expect(JSON.stringify(calls[0].body)).toContain("mine");
+  });
+
+  it("shows the refusal when the name is taken", async () => {
+    await openEditable(
+      { workflows: [installedWorkflow()] },
+      new ApiRefusal(409, "already_exists", "taken", { refusal: "already_exists" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "New workflow" }));
+    fireEvent.change(screen.getByLabelText("Workflow name"), { target: { value: "harness" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    expect(await screen.findByText(/already exists/)).toBeTruthy();
   });
 });

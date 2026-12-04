@@ -78,12 +78,12 @@ def git(cwd, *args):
 
 class Registry(CliCase):
     def test_both_register_styles_reach_the_parser(self):
-        def resources(verbs):  # chunk 5 style: an argparse-like add_parser plus set_defaults(func=)
+        def resources(verbs):  # an argparse-like add_parser plus set_defaults(func=)
             p = verbs.add_parser("budget", help="x")
             p.add_argument("--tree", default=None)
             p.set_defaults(func=lambda args: {"verb": "budget", "tree": args.tree})
 
-        def record(verbs):  # chunk 6 style: a dict entry (add_arguments, run)
+        def record(verbs):  # a dict entry (add_arguments, run)
             verbs["record"] = (lambda p: p.add_argument("node_id"),
                                lambda args: {"verb": "record", "node": args.node_id})
 
@@ -261,7 +261,7 @@ class PromptGoalFile(CliCase):
 
 
 class Prompt(CliCase):
-    NO_CARGO = "never `cargo check`, `test`, `build`, `clippy` or `--workspace`"
+    NO_CARGO = "Never `cargo check`, `test`, `build`, `clippy` or `--workspace`"
     FMT_EXCEPTION = "runs only `cargo fmt -p <crate>`"
 
     def setUp(self):
@@ -304,6 +304,21 @@ class Prompt(CliCase):
         with mock.patch.dict(ts.OUTCOME_STATUS, {"split": "blocked"}):
             self.assertIn("done -> done; split and contract_request and blocked -> blocked", self.prompt()["prompt"])
 
+    def test_pointers_reach_the_node_record_as_a_node_update_payload(self):
+        out = self.ok("prompt", "n-7", "--branch", "core", "--kind", "leaf", "--goal", "Add the wheel",
+                      "--paths", "core/src/wheel.rs", "--pointers", "core/src/wheel.rs:222-275 - the loop",
+                      "docs/spec.md - background", "core/src/wheel.rs:300-310 - again")
+        self.assertEqual(out["pointers"], ["core/src/wheel.rs", "docs/spec.md"])
+        self.assertEqual(out["mcp"], [{"tool": "node_update",
+                                       "args": {"id": "n-7", "pointers": ["core/src/wheel.rs", "docs/spec.md"]}}])
+        self.assertIn("core/src/wheel.rs:222-275 - the loop", out["prompt"])
+
+    def test_no_pointers_means_no_node_update(self):
+        out = self.ok("prompt", "n-8", "--branch", "core", "--kind", "leaf", "--goal", "Add the wheel",
+                      "--paths", "core/src/wheel.rs")
+        self.assertEqual(out["pointers"], [])
+        self.assertEqual(out["mcp"], [])
+
     def test_the_packet_fields_are_filled_and_nothing_is_left_over(self):
         out = self.prompt("n-5", "leaf", "--depth", "2", "--parent", "n-3", "--task-id", "T9")
         text = out["prompt"]
@@ -319,6 +334,9 @@ class Prompt(CliCase):
         self.assertIn(str(ts.contract_path("root-1")).replace("\\", "/"), text)
         self.assertIn(str(ts.handoff_file("root-1", "n-5")).replace("\\", "/"), text)
         self.assertIn("Write it to", text)
+        self.assertIn("Contract used: none", text)
+        self.assertNotIn("<your node id>", text)
+        self.assertNotIn("<the root id>", text)
         self.assertEqual(Path(out["prompt_file"]).read_text(encoding="utf-8"), text)
         self.assertEqual(Path(out["prompt_file"]).parent, ts.tree_dir("root-1") / "prompts")
 

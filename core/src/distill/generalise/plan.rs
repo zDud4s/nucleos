@@ -10,7 +10,6 @@ pub const MAX_PASS_ATTEMPTS: i64 = 3;
 pub const MAX_EVIDENCE: usize = 20;
 pub const MEMORY_CEILING: usize = 200;
 pub const MAX_GROUP_SIZE: usize = 12;
-pub const CLUSTER_THRESHOLD: f32 = 0.80;
 pub const PASS_EVERY: chrono::Duration = chrono::Duration::hours(24);
 
 /// A `knowledge` row as the pass reads it.

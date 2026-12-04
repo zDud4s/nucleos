@@ -1,18 +1,26 @@
 //! Spec backlog: a registry of spec files, their criteria, dependencies and owner questions.
 
+mod accept;
 pub mod audit;
+mod backoff;
+mod cancel;
 pub mod criteria;
 mod daemon;
 pub mod deps;
 pub mod estado;
 pub mod extract;
 pub mod finish;
+mod gate;
 pub mod http;
 pub mod model;
 pub mod prompts;
 mod review;
 pub mod scan;
 pub mod store;
+mod stuck_audit;
+pub mod triage;
+pub mod triage_job;
+pub mod triage_rules;
 pub mod verdict;
 
 use sqlx::SqlitePool;
@@ -55,6 +63,20 @@ mod tests {
         .fetch_all(pool)
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn spec_tables_have_no_foreign_keys() {
+        let pool = crate::testdb::fresh_pool().await;
+        for table in ["specs", "spec_criteria", "spec_deps", "spec_questions"] {
+            let fks: Vec<(String,)> =
+                sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_list(?)")
+                    .bind(table)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert!(fks.is_empty(), "{table} must not reference {fks:?}");
+        }
     }
 
     #[tokio::test]

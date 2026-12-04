@@ -1,4 +1,4 @@
-//! `/compact [focus]` from the command route (spec §7): the answer and refusals of a compaction
+//! `/compact [focus]` from the command route: the answer and refusals of a compaction
 //! turn. The turn itself, its `chat_compactions` row and what a settled one does are
 //! `assistant::compaction`; this file only maps its outcome onto the route's wire shape.
 //!

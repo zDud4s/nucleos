@@ -1,4 +1,4 @@
-//! Project-level task claims (spec 2026-10-22-task-claims-design).
+//! Project-level task claims.
 //!
 //! A problem the daemon detects (an incident such as a red master) or an agent declares becomes a TASK
 //! with one owner per project: the first to claim it holds it, and the other worktrees of the same
@@ -14,23 +14,32 @@
 
 use serde::Serialize;
 
+pub mod approved_paths;
+pub mod autoclose;
+pub mod branch_gc;
 pub mod competence;
 pub mod detect;
 pub mod direct_write;
 pub mod keys;
 pub mod launch;
+pub mod list_compact;
 pub mod machine;
+pub mod offer_sweep;
 pub mod offers;
 pub mod probes;
+pub mod report_gate;
 pub mod reports;
 pub mod sessions;
+pub mod startup_cleanup;
 pub mod store;
+pub mod ticket_context;
+pub(crate) mod vanished;
 
 pub use keys::{KeyError, TaskKey};
 
-/// How long an interactive session's claims outlive its last hook call (spec section 2: 30 minutes).
+/// How long an interactive session's claims outlive its last hook call (30 minutes).
 pub const SESSION_LEASE_SECONDS: i64 = 1800;
-/// How long a `probing` row and a master-red re-proof hold their single flight (section 3: 10 minutes).
+/// How long a `probing` row and a master-red re-proof hold their single flight (10 minutes).
 pub const PROBE_LEASE_SECONDS: i64 = 600;
 /// The one live incident key per project; the shas live in `detail`.
 pub const MASTER_RED_KEY: &str = "master-red";
@@ -241,7 +250,7 @@ pub enum Notice {
     ClaimLost { task: TaskRow, new_holder: Holder },
     /// To the holder: the incident closed, "stop your fix".
     IncidentClosed { task: TaskRow, sha: Option<String> },
-    /// To the sessions whose verify inherited the incident: "rebase and re-verify". Produced by chunk 4.
+    /// To the sessions whose verify inherited the incident: "rebase and re-verify".
     InheritedClosed { task: TaskRow, sha: Option<String> },
     /// A ticket closed by resolution, or one this session reported as blocking: "stop or rebase".
     TicketClosed { task: TaskRow, note: String },

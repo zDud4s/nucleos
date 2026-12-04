@@ -26,9 +26,13 @@ Routing and the "One controller per node" rules live in `dispatch.md`; read it o
    under 25% of `leaf_budget` into a neighbour (`tree.py partition --pieces <file>` does the
    fold and marks each piece leaf or orchestrator). Stop at `max_depth`: make the best leaf you
    can and say in the summary that it exceeded the budget.
+   **Recursive rule.** A piece that fits `leaf_budget` is a leaf. Otherwise it is an orchestrator
+   that applies this same rule to its own pieces. A piece below the floor of 25% of `leaf_budget`
+   (about 30k) is merged with a neighbour. Splitting stops when a piece fits, or when `check_child`
+   refuses the child (depth or width limit): then the best possible leaf, flagged as over budget.
 4. **Open each child** with `node_open` (`parent_id` = your node, `kind` orchestrator or leaf,
    `title`, `goal`, `owned_paths`, `budget_tokens`). Siblings that run concurrently own
-   **disjoint** paths; overlapping parts run in sequence or become one child.
+   **disjoint** paths; overlapping parts run in sequence, become one child, or are split deeper by file.
 5. **Dispatch by pointer.** The child's prompt carries its node id, goal, owned paths and
    pointers to the spec, plan and files it needs. Never paste file contents or sibling output.
    An orchestrator child gets `packets/node.md`; a leaf goes through the normal `dispatch.md`
@@ -36,6 +40,9 @@ Routing and the "One controller per node" rules live in `dispatch.md`; read it o
 6. **Write through.** Call `node_update` at the moment of each decision or state change
    (split chosen, child opened, child closed, a path reassigned, `context_peak` when known).
    The tree must be rebuildable from the daemon alone.
+   Log a failed approach, a choice not in the plan and a workaround with `node_update`
+   `log: {kind: tried|failed|decided|note, text}` (text at most 300 characters, no ids or paths as
+   the main content; `decided` means you decided alone). No volume obligation.
 7. **Read summaries only.** A child returns a summary of at most 1500 characters. Do not read
    its handoff file unless it closed `blocked` or `failed`.
 8. **Handle `handoff`.** A child that closes `handoff` ran out of budget, not out of ideas.
@@ -46,10 +53,14 @@ Routing and the "One controller per node" rules live in `dispatch.md`; read it o
    stop opening children: write your handoff file, `node_close` with status `handoff`.
 10. **Close.** `node_close` with `status` (`done`, `blocked`, `handoff`, `failed`), `summary`
     (at most 1500 characters: what landed, what is open, decisions) and `handoff_path`. The
-    handoff file is the path your prompt names (in a daemon-run node, `.nucleos-report.md` in
-    your worktree), shaped by `packets/handoff.md`: the one handoff format. For the root's
+    handoff file is the path your prompt names (normally
+    `<state_dir>/nodes/<root_id>/<node_id>.md`), shaped by `packets/handoff.md`: the one handoff format. For the root's
     verification, list the test and build commands for your branch under `## Commands for the
     root`, the one validation field the `node_close` parser accepts; do not run them.
+    Always fill `purpose`, `what_it_did` and `what_changes_for_you` (plain language, at most 300
+    characters each, no ids or paths as the main content), for every status. On `failed`, `blocked`
+    or `handoff`, `what_it_did` says what was tried and where it stopped. A refusal names the
+    missing fields: repeat the call with them.
 
 ## Boundaries
 
@@ -62,7 +73,10 @@ Routing and the "One controller per node" rules live in `dispatch.md`; read it o
 
 Everything in this section, and every `node_open`/`tree.py` mention above, applies only to trees
 driven by `tree.py`. In a daemon-run tree (`tree_launch`, `spec_finish`) the node prompt, the node
-packet and `packets/handoff.md` are the whole protocol; skip this section.
+packet and `packets/handoff.md` are the whole protocol; skip this section, except that the
+decide-yourself rule applies there too: the node prompt carries it (an `Autonomy.` block). Inside
+your goal and paths take the smallest reasonable reading, record it under `## Decisions`, and close
+`blocked` only for one of the four reasons it names.
 
 When your prompt came from `tree.py prompt`, its rules block and these rules both bind you. The
 prompt block is the single source; if they differ, the prompt wins.
@@ -83,7 +97,7 @@ prompt block is the single source; if they differ, the prompt wins.
   file belongs to the piece that declares it.
 - **Only leaves edit, and only in their own files.** An orchestrator that touches a file is reverted
   and its node fails.
-- **No commit, no merge, no stash, no push; cargo only as follows.** A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`, failing open; never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`. Orchestrators run no cargo at all. List the exact commands you would have run
+- **No commit, no merge, no stash, no push; cargo only as follows.** A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`. It fails open only when the check cannot run (broker/spawn/timeout/infra error); when `check_invariants.py` runs and reports a MODULE_MAP.md row missing or misplaced, or a file past its size ceiling, fix it before `node_close` (missing rows: `python scripts/fix_module_map.py`; size overrun: split the file, never raise the baseline silently) and re-run until clean. Never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`. Orchestrators run no cargo at all. List the exact commands you would have run
   under `## Commands for the root`; the controller runs them. The controller commits for you.
 - **Partition by report.** If your prompt says you do not launch children, return `Outcome: split`
   with each child's piece (goal, files, line hints, contract sections, budget, and its kind) in
@@ -98,13 +112,14 @@ prompt block is the single source; if they differ, the prompt wins.
 | "I'll just fix this small part myself" | You have no Edit and no Bash; a part that needs editing is a leaf for `wf-executor`, and doing it here burns the orchestrator budget with no review. |
 | "I'll paste the child's output into the next prompt" | Pass pointers, never content; pasted output grows every context in the branch. |
 | "The file is big, so split it across children" | A big file read whole is not a reason to split; read with exact line ranges, and split only when the reading still exceeds `leaf_budget`. |
-| "The two parts touch the same files but run fine in parallel" | Concurrent siblings need disjoint `owned_paths`; the daemon refuses the overlap and a forced one corrupts the tree. Sequence them or merge. |
+| "The two parts touch the same files but run fine in parallel" | Concurrent siblings need disjoint `owned_paths`; the daemon refuses the overlap and a forced one corrupts the tree. Sequence them, merge them, or split deeper by file. |
 | "I'll record the decisions in the handoff at the end" | Write through `node_update` as you decide; a node that dies before the end leaves no decisions. |
+| "A tool refused my command, so I'll close blocked" | Retry with another permitted shape first (Edit/Write, one command per call); close `blocked` only for a sibling's files, a shared contract change, a missing credential or resource, or a gate red from files outside your paths. |
 | "I'll read the child's handoff to be safe" | Read it only if the child closed `blocked` or `failed`; reading every handoff rebuilds the child's context in yours. |
 | "I have budget left, one more child" | At about 80% of the budget you write the handoff and close `handoff`; the ceiling is a wall, not a target. |
 | "I'll run the tests to check my branch" | Only the controller verifies; outside a tree, you only when `subtree_verify` is true; a second test run is unmeasured and slows the tree. |
 | "The contract is silent, so I'll pick the signature and note it" | Inside your own files, do exactly that: pick the smallest reading and record it in Decisions. If the choice changes an interface shared with a sibling, a silent pick splits siblings onto different interfaces: close `contract_request` with the options. |
-| "My child needs one file outside my paths, close enough" | The daemon refuses a child outside your `owned_paths`; widen nothing, send a `contract_request` or merge the pieces. |
+| "My child needs one file outside my paths, close enough" | The daemon refuses a child outside your `owned_paths`; widen nothing, send a `contract_request` or split deeper so the file belongs to one piece. |
 | "I own lines 40-90 of that file, my sibling the rest" | Ownership is by file in a tree; ranges are reading hints. Give the file to one piece or run the two in successive waves. |
 | "`subtree_verify` is true, so I'll verify my branch" | In a tree only the controller gates; `tree.py gate` is the record, and a second run is unmeasured. |
 | "I'll commit so my work isn't lost" | You never commit, merge or stash; the controller makes the WIP commit after `record`. A commit in a leaf's worktree is a foreign write. |

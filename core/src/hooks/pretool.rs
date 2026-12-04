@@ -2,12 +2,24 @@
 
 use super::*;
 
+mod approved_ticket;
+mod filter_rewrite;
+mod generated_context;
 mod job_tools;
+mod leaf_self_check;
+mod node_checkout;
 mod node_context;
+mod own_merge;
+mod queued_git;
 mod run_cache;
 mod web_builtin;
 
+use filter_rewrite::filter_rewrite;
+pub use generated_context::is_generated_context_file;
 use job_tools::{job_id_of, job_node_web_builtin};
+use leaf_self_check::leaf_self_check_admitted;
+use node_checkout::node_checkout_decision;
+use queued_git::{Queueable, queued_git_decision};
 
 pub async fn pretooluse_decision(
     State(state): State<AppState>,
@@ -21,7 +33,7 @@ pub async fn pretooluse_decision(
     let tool_name = payload.tool_name.clone();
     let tool_input = payload.tool_input.clone();
     tracing::debug!(run_id, agent_id = ?payload.agent_id, agent_type = ?payload.agent_type, "pretooluse: caller");
-    // Every tool call is a sign of life of the node that owns the run (spec B5), throttled inside.
+    // Every tool call is a sign of life of the node that owns the run, throttled inside.
     crate::tree_job::heartbeat::beat_run(&state.pool, run_id).await;
     let Json(decision) =
         pretooluse_decision_from(state.clone(), scope, payload, Instant::now()).await;
@@ -41,7 +53,7 @@ pub async fn pretooluse_decision(
                 tracing::warn!(run_id, %error, "pretooluse-decision: could not read the run's ticket notices");
                 Vec::new()
             });
-        parts.extend(node_context::warn_hint(&state, run_id).await);
+        parts.extend(node_context::hints(&state, run_id, &tool_name, &tool_input).await);
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     } else {
         None
@@ -51,65 +63,6 @@ pub async fn pretooluse_decision(
         updated_input,
         additional_context,
     })
-}
-
-/// PURE: `autonomy.leaf_self_check` of a `speed.yaml` text. Absent, mistyped or unreadable is
-/// `false`, the closed side.
-pub(super) fn leaf_self_check_from_yaml(text: &str) -> bool {
-    serde_yaml::from_str::<serde_yaml::Value>(text)
-        .ok()
-        .and_then(|doc| doc.get("autonomy")?.get("leaf_self_check")?.as_bool())
-        .unwrap_or(false)
-}
-
-/// Whether the project's `speed.yaml` turns the leaf's `cargo check -p <crate> --tests` on. Read
-/// from the MAIN checkout, never from the run's own worktree: the run could flip a switch it holds.
-fn leaf_self_check_enabled(cwd: &Path) -> bool {
-    cwd.ancestors()
-        .find_map(crate::governance::autopilot::main_checkout_of)
-        .is_some_and(|main| {
-            std::fs::read_to_string(main.join(".nucleos/workflow/speed.yaml"))
-                .is_ok_and(|text| leaf_self_check_from_yaml(&text))
-        })
-}
-
-/// Whether this call is a tree leaf's self-check (S2): an `unrecognized` shell line that is exactly
-/// one of the broker-wrapped forms `classifier::leaf_self_check_form` admits, run by a `Leaf`, with
-/// the broker scripts byte-identical to the main checkout's. The cheap pure parse goes first, and
-/// the role is read only once it matched. Never lifts a `deny` or a destructive class.
-async fn leaf_self_check_admitted(
-    state: &AppState,
-    payload: &PreToolUsePayload,
-    run_id: i64,
-    cwd: Option<&str>,
-    classification: &classifier::Classification,
-) -> bool {
-    if classification.action_class != "unrecognized"
-        || !matches!(payload.tool_name.as_str(), "Bash" | "PowerShell")
-    {
-        return false;
-    }
-    let (Some(command), Some(cwd)) = (
-        payload.tool_input.get("command").and_then(Value::as_str),
-        cwd.map(Path::new),
-    ) else {
-        return false;
-    };
-    if !classifier::leaf_self_check_form(command, leaf_self_check_enabled(cwd))
-        || !classifier::leaf_self_check_scripts_intact(cwd, command)
-    {
-        return false;
-    }
-    let caller = crate::role_policy::Caller {
-        agent_id: payload.agent_id.clone(),
-        agent_type: payload.agent_type.clone(),
-        // A call with subagent markers but no usable `agent_id` must not resolve to a leaf (D12).
-        subagent: payload.subagent,
-    };
-    matches!(
-        crate::role_policy::resolve(&state.pool, &caller, Some(run_id)).await,
-        crate::role_policy::Role::Leaf
-    )
 }
 
 /// Whether any simple command of the line is `git [global options] push ...`. Deliberately wider
@@ -137,51 +90,6 @@ fn command_runs_git_push(command: &str) -> bool {
         })
 }
 
-/// The replacement input that routes a recognized test/check/build command of an in-flight run
-/// through `--filter-run`, or `None` for anything else. Best effort: never panics, and a failure
-/// to read anything simply leaves the command untouched.
-pub(super) async fn filter_rewrite(
-    state: &AppState,
-    run_id: i64,
-    tool_name: &str,
-    tool_input: &Value,
-) -> Option<Value> {
-    if !state
-        .run_handles
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(&run_id)
-    {
-        return None;
-    }
-    let project_id: Option<String> = run_cache::run_facts(state, run_id, true)
-        .await
-        .ok()??
-        .project_id
-        .clone();
-    let kinds = match project_id.as_deref() {
-        Some(pid) => crate::project::rules::autopilot(pid)
-            .map(|r| r.command_kinds)
-            .unwrap_or_default(),
-        None => crate::config::CommandKinds::default(),
-    };
-    let command = tool_input.get("command").and_then(Value::as_str)?;
-    if crate::governance::command_kind::kind_of(command, classifier::shell_for(tool_name), &kinds)
-        == crate::governance::command_kind::Kind::Other
-    {
-        return None;
-    }
-    // A replaced binary names a path that no longer exists (Linux: "<path> (deleted)"): fail open.
-    let exe = std::env::current_exe().ok().filter(|p| p.is_file())?;
-    let data = crate::daemon_client::data_dir()?;
-    crate::execution::output_filter::rewrite_input(
-        tool_name,
-        tool_input,
-        &exe,
-        &crate::execution::output_filter::run_log_dir(&data, run_id),
-    )
-}
-
 /// `pretooluse_decision` with the moment the request began taken as a parameter, so the budget the
 /// judge may spend (`judge_wait`) can be tested without sleeping through the probes that use it up.
 pub(super) async fn pretooluse_decision_from(
@@ -196,11 +104,9 @@ pub(super) async fn pretooluse_decision_from(
     // and the claim is dropped. A run cannot borrow another run's rules, or spend another run's
     // denial allowance to have it stopped, because it has no way to say which run it is.
     //
-    // Dropped rather than compared-and-refused, which is what this was. The guarantee is the same
-    // one, kept by construction instead of by inspection; the difference is that a stale claim is
-    // now irrelevant instead of fatal. A CLI kept alive across turns is handed its environment once,
-    // at spawn, and `ask_daemon.py` echoes `NUCLEOS_RUN_ID` out of it — so from the second turn on,
-    // a comparison would refuse every tool call the conversation made.
+    // The claim is dropped, not compared-and-refused: a CLI kept alive across turns is handed its
+    // environment once, at spawn, and `ask_daemon.py` echoes `NUCLEOS_RUN_ID` out of it, so from the
+    // second turn on a comparison would refuse every tool call the conversation made.
     //
     // A key that names no run — the control token an orchestrator turn carries, which it can hold
     // because `ToolPolicy::McpOnly` leaves it no way to read its own environment — leaves the claim
@@ -213,18 +119,17 @@ pub(super) async fn pretooluse_decision_from(
     // Corrected IN the payload, and not merely beside it. Every branch below is handed `&payload`
     // and several read the id back out of it — `rooted_decision` checks the read-untrusted barrier
     // with it, `assistant_decision` both checks and SETS it — so leaving the claim in place would
-    // fix the id in this function and leave it stale in the ones that decide with it.
+    // leave it stale in the ones that decide with it.
     //
-    // Which is the hole a kept process opens, and it is not the one the key closed: a CLI is handed
-    // its environment once, so from the second turn on `ask_daemon.py` echoes the FIRST turn's id
-    // for the rest of the conversation. A turn that read a stranger's text is marked on its own row;
-    // a barrier reading the first turn's row finds nothing there, and the ordering rule holds on
-    // turn one and is walked around on every turn after it.
+    // This is the hole a kept process opens: from the second turn on `ask_daemon.py` echoes the
+    // FIRST turn's id. A turn that read a stranger's text is marked on its own row; a barrier
+    // reading the first turn's row finds nothing there, and the ordering rule would hold on turn
+    // one and be walked around on every turn after it.
     payload.run_id = run_id;
 
-    // Validate run_id against runs actually in flight before trusting anything derived from it (spec
-    // §3.4 — the hook's environment sits inside the same cooperative trust model as the token, so the
-    // core never blindly trusts what the hook sends).
+    // Validate run_id against runs actually in flight before trusting anything derived from it: the
+    // hook's environment sits inside the same cooperative trust model as the token, so the core
+    // never blindly trusts what the hook sends.
     let is_in_flight = state
         .run_handles
         .lock()
@@ -238,29 +143,25 @@ pub(super) async fn pretooluse_decision_from(
     // check: it only feeds the classifier's path sensitivity, which is meaningful for a run that is
     // actually executing.
     //
-    // `project_id` sits with `mode` and NOT with `cwd`, for the same sentence: a project's two shell
-    // lists say what may run at all, not where a path may point, and a run that has left
-    // `run_handles` is precisely when losing that project's `deny` would cost the most. One more
-    // column on a query that already ran, so the reach costs nothing.
+    // `project_id` sits with `mode` and NOT with `cwd`: a project's two shell lists say what may run
+    // at all, not where a path may point, and a run that has left `run_handles` is precisely when
+    // losing that project's `deny` would cost the most.
     //
-    // `permission_mode` rides along for the same sentence, and it is the turn's SNAPSHOT: what
-    // governs `plan` (the CLI's own flag, fixed at spawn) and what non-chat callers are held to. A
-    // rooted conversation's live rung comes from `rooted_turn` instead, so moving the selector
-    // mid-turn takes effect on the next call. NULL means no CLI turn wrote one — every autopilot
-    // run, and every turn the local brain answered — and reads as `Auto`, which is what a rooted
-    // conversation did before the column existed. One more column on a query that already ran, so
-    // the reach costs nothing.
-    // `judge` rides along for the sentence `permission_mode` gives above: it is the SNAPSHOT the
-    // run was launched with (spec A D2), so changing a project's judge while a run is working
-    // does not change the rules underneath it. `off` when the row is gone.
-    // Spec B D6.1: the lineage root rides along for D12's mark. NULL means this run is its own
-    // root, hence the COALESCE; an absent row is its own root too, with nothing to match.
-    // Spec B D2/D10: `job_id` and the run's `judge_resolve` snapshot ride along too, for the
-    // resolver's eligibility; the same query, so no extra read on the hook's path.
+    // `permission_mode` is the turn's SNAPSHOT: what governs `plan` (the CLI's own flag, fixed at
+    // spawn) and what non-chat callers are held to. A rooted conversation's live rung comes from
+    // `rooted_turn` instead, so moving the selector mid-turn takes effect on the next call. NULL
+    // means no CLI turn wrote one (every autopilot run, every turn the local brain answered) and
+    // reads as `Auto`.
+    // `judge` is the SNAPSHOT the run was launched with, so changing a project's judge while a run
+    // is working does not change the rules underneath it. `off` when the row is gone.
+    // The lineage root rides along for the resolver's mark. NULL means this run is its own root,
+    // hence the COALESCE; an absent row is its own root too, with nothing to match.
+    // `job_id` and the run's `judge_resolve` snapshot ride along too, for the resolver's
+    // eligibility.
     //
-    // F2: all of it comes from `run_cache`, one joined read per run per `run_cache::TTL` instead of
-    // one per tool call. `permission_mode` is therefore at most that old; see the module for why
-    // that is acceptable and what stays fresh.
+    // All of it comes from `run_cache`, one joined read per run per `run_cache::TTL` instead of one
+    // per tool call. `permission_mode` is therefore at most that old; see the module for why that
+    // is acceptable and what stays fresh.
     let facts = run_cache::run_facts(&state, run_id, is_in_flight).await;
     let (cwd, mode, project_id, permission, judge_snapshot, lineage_root, job_id, resolve_snapshot) =
         match facts.as_ref().map(|found| {
@@ -330,7 +231,7 @@ pub(super) async fn pretooluse_decision_from(
             }
         };
 
-    // Barrier 2 of spec §5.5. A triage run is launched with no tools at all (barrier 1), so a tool
+    // Second barrier for triage. A triage run is launched with no tools at all (barrier 1), so a tool
     // call arriving here means barrier 1 is not in force — which is the entire reason this branch
     // exists. There is no allowlist and no read-only exception: the run's whole job is to read text
     // a stranger wrote and answer with a verdict, and every tool is a way for that text to act.
@@ -400,23 +301,34 @@ pub(super) async fn pretooluse_decision_from(
     // A department is in the same position as a seat, and for the question of WHICH tools this
     // branch is the SECOND layer rather than the first. `team.rs` launches with `cwd: None`, so no
     // `.claude/settings.json` of the owner's resolves and this hook may never fire at all — which
-    // is why `auth::TEAM_ROUTES` is the barrier that has to hold alone there, and does.
+    // is why `auth::TEAM_ROUTES` is the barrier that has to hold alone there.
     //
-    // For the other question — having read, may it still act — this branch is not a second layer at
-    // all. It is the ONLY one on the cloud path. `auth::permits` is a pure function over
-    // `(Scope, Method, path)` and cannot know what a turn has read, and `permitted_after_untrusted`
-    // has exactly one caller in this codebase (`local_agent.rs`), which is the Ollama path.
-    //
-    // The two sentences that used to stand here said `TEAM_TOOLS` carried no `Acts` and that there
-    // was nothing for the ordering rule to bite on. Both were true when written and stopped being
-    // true when the alçada landed: `propose_action` and `propose_teammate` are `Acts` today, and
+    // For the other question — having read, may it still act — this branch is the ONLY layer on the
+    // cloud path. `auth::permits` is a pure function over `(Scope, Method, path)` and cannot know
+    // what a turn has read, and `permitted_after_untrusted` has exactly one caller
+    // (`local_agent.rs`), the Ollama path. `propose_action` and `propose_teammate` are `Acts`, and
     // `propose_action`'s own grading exists precisely so this door shuts.
     if mode == crate::team::TEAM_MODE {
         return team_decision(&state, &payload).await;
     }
 
-    // The forced split (spec §4.2): a node over its wrap limit may only wind itself down.
+    // The forced split: a node over its wrap limit may only wind itself down.
     if let Some(decision) = node_context::wind_down_decision(&state, &payload, run_id).await {
+        return decision;
+    }
+
+    // A node's own handoff report lives in the state dir, outside its worktree: allow exactly that
+    // path, at any fill, before the classifier (which refuses writes outside the cwd) and the
+    // node scope fence.
+    if let Some(decision) = node_context::own_report_decision(&state, &payload, run_id).await {
+        return decision;
+    }
+
+    // A node run stays in its own worktree: no write outside it, no mutating git aimed
+    // at the main checkout or run on the integration branch. After the report allowance above.
+    if let Some(decision) =
+        node_checkout_decision(&state, &payload, run_id, cwd.as_deref().map(Path::new)).await
+    {
         return decision;
     }
 
@@ -424,6 +336,15 @@ pub(super) async fn pretooluse_decision_from(
     // `<state_dir>` now. Before the docs rule, so a docs run is told where to write instead.
     if let Some(decision) =
         node_context::legacy_ai_write_decision(&payload, cwd.as_deref().map(Path::new))
+    {
+        return decision;
+    }
+
+    // The generated context files take no direct edit from any run: entries go through the
+    // `memory_append` / `decision_append` tools. Before the docs rule, so a docs run is told the
+    // same thing and not just "outside your paths".
+    if let Some(decision) =
+        generated_context::write_decision(&payload, cwd.as_deref().map(Path::new))
     {
         return decision;
     }
@@ -455,6 +376,7 @@ pub(super) async fn pretooluse_decision_from(
         )
         .await
         {
+            node_context::record_fence_refusal(&state, run_id, &payload).await;
             let _ = count_denial_and_stop_a_prober(&state, run_id, &payload.tool_name).await;
             return Json(Decision {
                 decision: "deny".to_owned(),
@@ -487,12 +409,10 @@ pub(super) async fn pretooluse_decision_from(
     // uses, so the filter cannot drift away from what it filters; see `shell_rules_of` for why a
     // read nobody would consult is still worth not taking.
     //
-    // The GitHub policy comes from the same place under its OWN gate, and the two gates were one
-    // until the rules learned about writes. `classify` consults `policy` only in `classify_segment`,
-    // reached only for the two shell tools — a `Read` cannot be a `gh` line, and neither can an
-    // `Edit`. But an `Edit` does now read the rules, so a shared gate would have started building a
-    // per-project GitHub policy in front of every file edit, for an argument that branch can never
-    // reach. `reads_github_policy` is the half that stayed still.
+    // The GitHub policy comes from the same place under its OWN gate. `classify` consults `policy`
+    // only in `classify_segment`, reached only for the two shell tools — a `Read` or `Edit` cannot
+    // be a `gh` line. An `Edit` does read the shell rules, so a shared gate would build a
+    // per-project GitHub policy in front of every file edit for nothing.
     let rules = if classifier::reads_shell_rules(&payload.tool_name) {
         shell_rules_of(&state, project_id.as_deref()).await
     } else {
@@ -503,16 +423,25 @@ pub(super) async fn pretooluse_decision_from(
     } else {
         std::borrow::Cow::Borrowed(&state.github.policy)
     };
+    let mut unrecognized = run_cache::unrecognized(
+        facts.as_ref().ok().and_then(|found| found.as_deref()),
+        &mode,
+    );
+    // A docs node's writes are fenced to its declared paths, so it never gets the tree-node
+    // "confined to the workspace" allowance; an unrecognized command asks a person, which a tree
+    // run turns into a deny.
+    if unrecognized == classifier::Unrecognized::TreeNode
+        && node_context::is_docs_node(&state, run_id).await
+    {
+        unrecognized = classifier::Unrecognized::AsksAPerson;
+    }
     let mut classification = rules.downgrade_if_unreadable(classifier::classify(
         &payload.tool_name,
         &payload.tool_input,
         cwd.as_deref().map(Path::new),
         policy.as_ref(),
         rules.declared(),
-        run_cache::unrecognized(
-            facts.as_ref().ok().and_then(|found| found.as_deref()),
-            &mode,
-        ),
+        unrecognized,
     ));
     if leaf_self_check_admitted(&state, &payload, run_id, cwd.as_deref(), &classification).await {
         classification = classifier::Classification {
@@ -522,6 +451,8 @@ pub(super) async fn pretooluse_decision_from(
             },
             action_class: "read-local",
             reason: "a leaf's self-check through the broker is allowed".to_owned(),
+            culprit: None,
+            segments: Vec::new(),
         };
     }
     tracing::info!(
@@ -533,9 +464,8 @@ pub(super) async fn pretooluse_decision_from(
     );
 
     if mode == "shadow" {
-        // Gated on the run being in flight, which is what the mode lookup above used to guarantee
-        // implicitly. A scoreboard is a record of decisions taken over live runs; a stray call
-        // naming a finished run is not one of those.
+        // Gated on the run being in flight: a scoreboard is a record of decisions taken over live
+        // runs, and a stray call naming a finished run is not one of those.
         //
         // The digest is the EFFECTIVE policy's — the project's, where there is one — because the row
         // records a decision and this is the policy the decision was taken under. Recording the
@@ -618,12 +548,12 @@ pub(super) async fn pretooluse_decision_from(
         None
     };
 
-    // F2b steps 1-3: an in-flight worktree run that ran a verification command by itself is
-    // recorded, after the decision above is taken. Under an explicit `verify_guard: refuse` the
-    // call is refused here, before D12 / grants / judge / pause, so a verification command never
-    // parks a run or fetches a person, and it is not counted against the prober allowance.
-    // Step 3: detection reads the union of the worktree's map and the project root's, so the run
-    // cannot escape by deleting, corrupting or widening its own copy.
+    // An in-flight worktree run that ran a verification command by itself is recorded, after the
+    // decision above is taken. Under an explicit `verify_guard: refuse` the call is refused here,
+    // before the decline check / grants / judge / pause, so a verification command never parks a
+    // run or fetches a person, and it is not counted against the prober allowance. Detection reads
+    // the union of the worktree's map and the project root's, so the run cannot escape by deleting,
+    // corrupting or widening its own copy.
     if mode == "worktree"
         && is_in_flight
         && matches!(payload.tool_name.as_str(), "Bash" | "PowerShell")
@@ -645,27 +575,25 @@ pub(super) async fn pretooluse_decision_from(
         );
         return Json(Decision {
             decision: "deny".to_owned(),
-            reason: VERIFY_GUARD_REFUSAL.to_owned(),
+            reason: verify_guard_refusal(&mode).to_owned(),
         });
     }
 
-    // **Spec B D12: a person already declined this exact action in this lineage.**
+    // **A person already declined this exact action in this lineage.**
     //
-    // Answered with the same no, without waking anybody: the answer was already given, and
-    // without this the agent could ask again at once and put the same proposal back in front of
-    // the owner, so the owner's no would stop meaning anything. Exact equality on the hashed
-    // input, never "similar": deciding that two actions are the same by resemblance is a
-    // judgement, and nothing here is a judge. A variant parks as it does today.
+    // Answered with the same no, without waking anybody: without this the agent could ask again at
+    // once and put the same proposal back in front of the owner, so the owner's no would stop
+    // meaning anything. Exact equality on the hashed input, never "similar": deciding that two
+    // actions are the same by resemblance is a judgement, and nothing here is a judge. A variant
+    // parks as usual.
     //
-    // HERE, ahead of spec A's judge and not just before the pause as spec B places it: a person's
-    // decision comes before the judge, and with spec A in `enforce` a mark placed any later would
-    // let the judge approve the very action the owner declined. And ahead of the grants below: a
-    // grant covers a whole CLASS, a decline names one concrete action, and the specific refusal
-    // wins over the general permission.
+    // HERE, ahead of the judge: a person's decision comes before the judge, and with the judge in
+    // `enforce` a check placed any later would let it approve the very action the owner declined.
+    // And ahead of the grants below: a grant covers a whole CLASS, a decline names one concrete
+    // action, and the specific refusal wins over the general permission.
     //
-    // Counted (D9): repeating what the owner refused is what the prober's brake exists for. And it
-    // holds whatever `judge_resolve` says, `off` included: it is the owner's decision, not the
-    // judge's.
+    // Counted: repeating what the owner refused is what the prober's brake exists for. And it holds
+    // whatever `judge_resolve` says, `off` included: it is the owner's decision, not the judge's.
     if classification.decision.decision == "pending_approval" && is_in_flight {
         match crate::proposals::declined_in_lineage(
             &state.pool,
@@ -683,7 +611,7 @@ pub(super) async fn pretooluse_decision_from(
                 });
             }
             Ok(false) => {}
-            // Falling through is the direction that asks a person again, which is today.
+            // Falling through is the direction that asks a person again.
             Err(error) => tracing::warn!(
                 run_id,
                 %error,
@@ -692,7 +620,7 @@ pub(super) async fn pretooluse_decision_from(
         }
     }
 
-    // Class-scoped authorization (spec §8.4 step 6): once a human has approved an action, every
+    // Class-scoped authorization: once a human has approved an action, every
     // later action of that CLASS is allowed for the rest of the resume run, overriding the
     // pending_approval. Only a pending_approval is ever lifted — a `deny` (destructive) never
     // reaches this check, so a grant can never launder a denied action.
@@ -702,16 +630,15 @@ pub(super) async fn pretooluse_decision_from(
     // whatever this run tried next, while the exact input put the identical question a second time
     // for the next push. The class is what the human actually agreed to.
     if classification.decision.decision == "pending_approval" && is_in_flight {
-        // Already taken over by the queue (migration 0054). Answered BEFORE the grant lookup and
-        // before the pause below, because both would be wrong here: there is no grant to consume —
-        // the approval deliberately minted none — and pausing would fetch a person to approve a
-        // merge that is already queued, whose approval would queue it a second time.
+        // Already taken over by the queue. Answered BEFORE the grant lookup and before the pause
+        // below, because both would be wrong here: there is no grant to consume — the approval
+        // deliberately minted none — and pausing would fetch a person to approve a merge that is
+        // already queued, whose approval would queue it a second time.
         //
         // A `deny` rather than a pause, because the run is being told where its work went, not asked
-        // to wait. Counted against the ordinary prober allowance, and that is deliberate: a run told
-        // in its resume prompt and again in this reason that the merge is queued and must not be
-        // retried, which does it three times regardless, is not obeying. One that reads either
-        // message spends none of it.
+        // to wait. Counted against the ordinary prober allowance, deliberately: a run told in its
+        // resume prompt and again in this reason that the merge is queued, which retries it three
+        // times regardless, is not obeying. One that reads either message spends none of it.
         match crate::proposals::matching_queued_request(
             &state.pool,
             run_id,
@@ -738,7 +665,7 @@ pub(super) async fn pretooluse_decision_from(
             }
             Ok(None) => {}
             // Falling through to the grant lookup is the safe direction: the worst that follows is
-            // a pause and a question for a person, which is what happened before any of this.
+            // a pause and a question for a person.
             Err(error) => {
                 tracing::warn!(
                     run_id = run_id,
@@ -754,9 +681,9 @@ pub(super) async fn pretooluse_decision_from(
         // stands. Without this gate `downgrade_if_unreadable` is defeated for the rest of a resume
         // run by one earlier approval: it hands the grant lookup a `pending_approval` carrying an
         // allow-only class, and `read-local` covers `ls`, `cat`, `git status` and `cargo test`
-        // between them. Measured — an outage, one grant of class `read-local`, and `ls -la` came
-        // back `allow` under a project that denies `ls`. The declared-operation branch below has
-        // the same failure in a sharper form: without this gate it would queue the forbidden push.
+        // between them (one grant of class `read-local` made `ls -la` come back `allow` under a
+        // project that denies `ls`). The declared-operation branch below has the same failure in a
+        // sharper form: without this gate it would queue the forbidden push.
         //
         // `matching_queued_request` above is deliberately NOT gated. It answers a run that is
         // retrying something the queue already took over, which is a fact about a request that
@@ -765,108 +692,18 @@ pub(super) async fn pretooluse_decision_from(
             // **A declaration admits the operation; it never lets the shell perform it.** The
             // classifier has already said this call needs approval, and readable project rules
             // have had their chance to make that verdict a refusal. What the project declared in
-            // advance replaces the pause and the question, not the queue: the run still receives a
-            // `deny`, names the ticket now carrying its work, and must leave the operation alone.
-            //
-            // The declared list is deliberately the first I/O in this branch. A project that
-            // granted nothing pays no git subprocess on every shell command that was going to ask,
-            // which is the common case and the reason `session_git_decision`'s unavoidable probes
-            // are not simply copied in front of every run. Every later failure falls through to the
-            // existing approval path. That direction withholds autonomy without refusing an action
-            // a person could still approve, and a failed submission leaves no ticket to name.
-            let declared_git_decision: Option<Decision> = async {
-                let project_id = project_id.as_deref()?;
-                let declared = crate::project::policy::git_ops(&state.pool, project_id).await;
-                if declared.is_empty() {
-                    return None;
-                }
-
-                let cwd = cwd.as_deref()?;
-                let command = payload.tool_input.get("command").and_then(Value::as_str)?;
-                // The branch is read where the segment RUNS, not where the run stands: `cd x &&`
-                // and `git -C x` move it. A directory change this reader cannot follow is not
-                // auto-queued; it falls to the approval path, where a person sees the line.
-                let segments = crate::execution::vcs::directed_segments(command);
-                let segment = segments
-                    .iter()
-                    .find(|segment| queue_op(&segment.command, QUEUE_OP_PROBE_BRANCH).is_some())?;
-                let cwd = match &segment.dir {
-                    crate::execution::vcs::SegmentDir::Session => std::path::PathBuf::from(cwd),
-                    crate::execution::vcs::SegmentDir::Steps(steps) => {
-                        crate::execution::vcs::resolve_segment_dir(Path::new(cwd), steps)
-                    }
-                    crate::execution::vcs::SegmentDir::Unfollowable(_) => return None,
-                };
-                let deadline =
-                    std::time::Instant::now() + crate::execution::git_exec::OPERATION_TIMEOUT;
-                let root = crate::execution::git_exec::toplevel(&cwd, deadline)
-                    .await
-                    .ok()?;
-                let branch = crate::execution::git_exec::current_branch(&root, deadline)
-                    .await
-                    .ok()?;
-
-                let worktree_project =
-                    crate::execution::vcs::project_for_worktree(&state.pool, &root, deadline)
-                        .await
-                        .ok()?;
-                if worktree_project != project_id {
-                    return None;
-                }
-                let repo = crate::execution::vcs::resolve_repo(&state.pool, project_id)
-                    .await
-                    .ok()?;
-
-                let op = queue_op(&segment.command, &branch)?;
-                let (_, permission) = declared.iter().find(|(kind, _)| kind == op.kind())?;
-                // The declaration is a grant. One that does not cover this requester is not a
-                // refusal: it simply does not apply, and the call takes the normal path, which
-                // means "ask as before". The push refusal below stays unconditional.
-                if *permission != crate::role_policy::Permission::default()
-                    && !matches!(op, crate::execution::vcs::Op::Push { .. })
-                {
-                    let caller = crate::role_policy::Caller {
-                        agent_id: payload.agent_id.clone(),
-                        agent_type: payload.agent_type.clone(),
-                        // As at the leaf self-check: `agent_id` is the signal here.
-                        subagent: false,
-                    };
-                    let who =
-                        crate::role_policy::resolve_requester(&state.pool, &caller, Some(run_id))
-                            .await;
-                    if !permission.admits(&who) {
-                        return None;
-                    }
-                }
-                // A run is never the owner's top-level session, so a declared push does not
-                // auto-queue: it is refused and says who may push.
-                if matches!(op, crate::execution::vcs::Op::Push { .. }) {
-                    return Some(Decision {
-                        decision: "deny".to_owned(),
-                        reason: crate::role_policy::PUSH_REFUSAL.to_owned(),
-                    });
-                }
-
-                let request_id = crate::execution::vcs::submit_declared(
-                    &state.pool,
-                    &repo,
-                    &op,
-                    crate::execution::vcs::Origin::Run(run_id),
-                )
-                .await
-                .ok()?;
-                Some(Decision {
-                    decision: "deny".to_owned(),
-                    reason: format!(
-                        "this action was handed to the daemon's git queue as request {request_id} \
-                         because {project_id} declared {} in advance, and will be carried out \
-                         there — do not attempt it again",
-                        op.kind()
-                    ),
-                })
-            }
-            .await;
-            if let Some(decision) = declared_git_decision {
+            // advance replaces the pause and the question, not the queue. Every failure inside
+            // falls through to the existing approval path.
+            if let Some(decision) = queued_git_decision(
+                &state,
+                run_id,
+                project_id.as_deref(),
+                cwd.as_deref(),
+                &payload,
+                Queueable::Any,
+            )
+            .await
+            {
                 tracing::info!(
                     run_id,
                     reason = %decision.reason,
@@ -944,31 +781,56 @@ pub(super) async fn pretooluse_decision_from(
         }
     }
 
-    // **The judge's point (spec A D4), and why it is exactly here.**
+    // **An allowed merge is still the queue's.** Git's pre-merge-commit hook refuses it in the
+    // shell, so a merge the queue would admit is submitted here and the run told where it went.
+    // Same gate on readable rules as above; a merge it does not cover keeps its `allow`.
+    if classification.decision.decision == "allow"
+        && is_in_flight
+        && rules.were_read()
+        && matches!(payload.tool_name.as_str(), "Bash" | "PowerShell")
+        && let Some(decision) = queued_git_decision(
+            &state,
+            run_id,
+            project_id.as_deref(),
+            cwd.as_deref(),
+            &payload,
+            Queueable::MergeOnly,
+        )
+        .await
+    {
+        tracing::info!(
+            run_id,
+            reason = %decision.reason,
+            "pretooluse-decision: queued an allowed merge"
+        );
+        return Json(decision);
+    }
+
+    // **The judge's point, and why it is exactly here.**
     //
     // - After the queued request, the declared git operation and the grants: each is an explicit
     //   human decision or already returned its own verdict, and a judge ahead of them could refuse
-    //   what a person approved and spend that person's denial allowance. It also means the
-    //   judge is NOT free of the declared-git branch: that branch's git probes (each allowed
-    //   up to 300 s) run first and can return `None`, and the judge's wait then follows them.
-    //   Both sit inside the `HOOK_BUDGET` the hook's caller allows, so the judge is given only what
+    //   what a person approved and spend that person's denial allowance. The judge is NOT free of
+    //   the declared-git branch: that branch's git probes (each allowed up to 300 s) run first and
+    //   can return `None`, and the judge's wait then follows them. Both sit inside the
+    //   `HOOK_BUDGET` the hook's caller allows, so the judge is given only what
     //   `judge_wait(started)` says is left, and below that it merely observes.
     // - OUTSIDE the `pending && in_flight` block above, because a classifier `allow` never enters
-    //   it, and D6 sends writes the classifier allowed to the judge.
+    //   it, and writes the classifier allowed go to the judge.
     // - Before the unattended conversions and the pause below, which only ever see what the judge
     //   left alone.
     // - In flight only: without it there is no cwd, no task and no run to charge.
     //
     // Observe changes nothing and waits for nothing. The judge NEVER rewrites `classification`:
     // the generic counter below counts every `deny` of a run in flight, and a judge's refusal must
-    // be counted by D7's rule and not by that one.
+    // be counted by the judge's own rule and not by that one.
     //
-    // Spec B D10: with both judges in `enforce`, the resolver's park question is put HERE, beside
-    // spec A's and in parallel with it, and its answer is carried to the E3 point below. The
-    // eligibility is built once, for both places that read it. `early_park` records itself as
-    // `moot` if the hook returns before the E3 point (D13); `b_stood_aside` says the resolver
+    // With both the judge and the resolver in `enforce`, the resolver's park question is put HERE,
+    // beside the judge's and in parallel with it, and its answer is carried to the park point
+    // below. The eligibility is built once, for both places that read it. `early_park` records
+    // itself as `moot` if the hook returns before the park point; `b_stood_aside` says the resolver
     // already declined to speak here (a resolution lineage, or a lineage read that failed or ran
-    // out of time), so the E3 point does not ask again.
+    // out of time), so the park point does not ask again.
     let eligibility = crate::judge::resolve::Eligibility {
         in_flight: is_in_flight,
         run_mode: &mode,
@@ -998,7 +860,7 @@ pub(super) async fn pretooluse_decision_from(
                     &classification,
                 ),
             ),
-            // Not while the project's rules are unreadable (review item 9), the gate the grants and
+            // Not while the project's rules are unreadable, the gate the grants and
             // declared git operations above already have: a refusal nobody can read is not a
             // permission, and an approval by the judge would lift a `pending_approval` that
             // `downgrade_if_unreadable` may have produced for exactly that reason. The judge still
@@ -1044,16 +906,16 @@ pub(super) async fn pretooluse_decision_from(
                 );
                 // Read again at the call: the budget only shrinks, and the guard above held a moment ago.
                 let wait = judge_wait(started).unwrap_or(JUDGE_FLOOR);
-                // Spec B D10: the resolver is asked here only where the E3 point would ask it in
-                // `enforce` — a real park, eligible, with the project's rules read.
+                // The resolver is asked here only where the park point would ask it in `enforce` —
+                // a real park, eligible, with the project's rules read.
                 let b_parks_here = resolve_snapshot == crate::judge::JudgeMode::Enforce
                     && rules.were_read()
                     && classification.decision.decision == "pending_approval"
                     && crate::judge::resolve::park_eligible(&eligibility);
                 // Both questions at once. Each holds itself to the same `wait`, so the pair takes
-                // as long as the slower of the two, never the sum. The lineage read (D2/S1) is
-                // INSIDE the resolver's future and its budget, never before the join: outside it,
-                // a slow read would be added to spec A's whole budget.
+                // as long as the slower of the two, never the sum. The lineage read is INSIDE the
+                // resolver's future and its budget, never before the join: outside it, a slow read
+                // would be added to the judge's whole budget.
                 let ruling = if b_parks_here {
                     let run = RunSnapshot {
                         run_id,
@@ -1082,11 +944,11 @@ pub(super) async fn pretooluse_decision_from(
                             early_park =
                                 Some(crate::judge::resolve::PendingPark::new(&state.pool, b_row));
                         }
-                        // The resolver stood aside: the park stands, and the E3 point must not
+                        // The resolver stood aside: the park stands, and the park point must not
                         // ask again.
                         (crate::judge::Ruling::Classifier, None) => b_stood_aside = true,
-                        // Spec A decided the call; the resolver's answer no longer matters. Its
-                        // cost still counts, and it never enters the review queue (D13).
+                        // The judge decided the call; the resolver's answer no longer matters. Its
+                        // cost still counts, and it never enters the review queue.
                         (_, Some(b_row)) => crate::judge::resolve::record_later(
                             &state.pool,
                             b_row.settled(crate::judge::resolve::Outcome::Moot, false),
@@ -1123,11 +985,9 @@ pub(super) async fn pretooluse_decision_from(
         }
     }
 
-    // A denied action is answered and then counted. Answering was all this used to do, which left
-    // the run free to try the next spelling immediately — and against an unbounded number of
-    // attempts a lexical classifier is a puzzle with a solution rather than a boundary. The two
-    // verdicts were also the wrong way round in cost: `pending_approval` stopped the run and
-    // fetched a human, while `deny` — the harsher judgement — cost the run nothing at all.
+    // A denied action is answered and then counted: against an unbounded number of attempts a
+    // lexical classifier is a puzzle with a solution rather than a boundary, and without the count
+    // `deny` (the harsher verdict) would cost a run nothing while `pending_approval` stops it.
     //
     // Not every deny is evidence of probing: a project's own written refusal is information, and the
     // reason names what it denies, so it is answered and not counted (`counts_toward_limit`), and
@@ -1137,18 +997,18 @@ pub(super) async fn pretooluse_decision_from(
         && counts_toward_limit(classification.action_class)
     {
         let counted = count_denial_and_stop_a_prober(&state, run_id, &payload.tool_name).await;
-        // Spec B E1 (D9): only on `Counted`. A spent allowance (`Stopped`) or a count that could
-        // not be written (`NotCounted`) is never put to the judge: the limit exists to stop an
-        // agent searching the classifier's grammar, and the judge has no defence against injection.
-        // The judge may stop a run before the limit, never after it. Only the B's questions are
-        // asked here (D10: a hard refusal never reaches spec A's judge). Observe decides nothing:
-        // the answer is already `deny` and stays `deny` (D11).
+        // Only on `Counted`. A spent allowance (`Stopped`) or a count that could not be written
+        // (`NotCounted`) is never put to the resolver: the limit exists to stop an agent searching
+        // the classifier's grammar, and the judge has no defence against injection. The resolver may
+        // stop a run before the limit, never after it. Only the resolver's question is asked here (a
+        // hard refusal never reaches the judge). Observe decides nothing: the answer is already
+        // `deny` and stays `deny`.
         if matches!(counted, DenialCount::Counted(_))
             && let Some(cwd) = cwd.as_deref()
         {
-            // The lineage read (D2) is NOT here. In observe, `observe` does it inside its own task,
-            // off the response path (D10); in enforce, `ask_unless_resolution` does it inside the
-            // question's deadline.
+            // The lineage read is NOT here. In observe, `observe` does it inside its own task, off
+            // the response path; in enforce, `ask_unless_resolution` does it inside the question's
+            // deadline.
             if crate::judge::resolve::hard_deny_eligible(&eligibility) {
                 let run = RunSnapshot {
                     run_id,
@@ -1168,13 +1028,13 @@ pub(super) async fn pretooluse_decision_from(
                     crate::judge::JudgeMode::Observe => {
                         crate::judge::resolve::observe(&state.pool, &state.judge, asked)
                     }
-                    // Out of the hook's budget, as spec A's hook does: a ruling that arrives after
+                    // Out of the hook's budget, as the judge's point does: a ruling that arrives after
                     // the caller gave up is never delivered. Observe only; the refusal stands.
                     crate::judge::JudgeMode::Enforce if judge_wait(started).is_none() => {
                         crate::judge::resolve::observe(&state.pool, &state.judge, asked)
                     }
-                    // No `Enforce if !rules.were_read()` arm here, unlike the E3 point: spec A's
-                    // lock exists so the judge never approves over a refusal nobody can read. Here
+                    // No `Enforce if !rules.were_read()` arm here, unlike the park point: that lock
+                    // exists so the judge never approves over a refusal nobody can read. Here
                     // the refusal is already given and stays, and stopping the run or telling the
                     // owner never widens what the run may do.
                     crate::judge::JudgeMode::Enforce => {
@@ -1199,17 +1059,13 @@ pub(super) async fn pretooluse_decision_from(
     // to the files that ARE the policy, a git operation with consequences. Those keep parking, and
     // must — the whole design is that nobody but the owner authorises them.
     //
-    // `unrecognized-tool` is not that, and the hyphen is load-bearing. Until 2026-08-28 both this
-    // and the shell path's unrecognized COMMANDS shared one label, and keying on it here refused
-    // `git branch -D`, `cargo fix` and `gh run list` -- real decisions -- while meaning to refuse
-    // only tool names. Two job-node tests caught it, and the classifier now names the two apart.
+    // `unrecognized-tool` is not that, and the hyphen is load-bearing: the shell path's
+    // unrecognized COMMANDS use a different label, so keying on this one refuses only tool names
+    // and never `git branch -D`, `cargo fix` or `gh run list`, which are real decisions.
     //
     // A tool nobody has reasoned about is a capability nobody has bounded, which is a gap in
-    // `classifier.rs` rather than a question about the work. Parked, it stopped an autonomous run
-    // dead and minted a proposal saying, in effect,
-    // "somebody please decide about WebSearch" — a question no owner asleep at 4am was going to
-    // answer, and one that has the same answer every time. Measured 2026-08-27: two overnight
-    // attempts died exactly here, hours of work each, having asked for a tool once.
+    // `classifier.rs` rather than a question about the work. Parked, it would stop an autonomous
+    // run dead and mint a proposal nobody asleep will answer, always with the same answer.
     //
     // Refused, the run is told no and carries on with the tools it has, which is what a person
     // would have replied. **Deliberately not counted by `count_denial_and_stop_a_prober`**: that
@@ -1238,9 +1094,7 @@ pub(super) async fn pretooluse_decision_from(
     // a refusal.** See `a_park_here_would_only_destroy` for the whole argument; the short of it is
     // that a job node's park never becomes an `action-approval` — it becomes a `skipped-item` — so
     // the command is refused either way and the only question is whether the item's work survives
-    // the asking. Job 22 on 2026-08-30 is the measurement: it asked about one path outside its
-    // worktree, was correctly refused, and lost the whole item plus everything it had already
-    // written for it.
+    // the asking.
     //
     // Placed AFTER the two `deny` branches above and before the pause below, so it can only ever
     // convert a `pending_approval`, never soften a `deny`.
@@ -1261,12 +1115,8 @@ pub(super) async fn pretooluse_decision_from(
         });
     }
 
-    // **The rung that asks nobody, on the side of the house where nobody was ever going to be
-    // asked.** `dont_ask` has governed a CONVERSATION since `0132`: it permits precisely what
-    // `auto` permits and refuses everything `auto` would have stopped to ask about. Every word
-    // of that describes an unattended run better than it describes a chat, and until now the
-    // column was read on this path and never consulted — `permission` was bound at the top of
-    // this function and reached only `rooted_decision`.
+    // **The rung that asks nobody.** `dont_ask` permits precisely what `auto` permits and refuses
+    // everything `auto` would have stopped to ask about.
     //
     // What it replaces is not an approval. It is a park nobody answers: `finalize_termination`
     // kills the CLI, the row sits in `awaiting_approval`, and `concurrency::LIVE_RUN_STATUSES`
@@ -1276,8 +1126,7 @@ pub(super) async fn pretooluse_decision_from(
     // the whole job behind it. So the choice this rung offers is not "ask or refuse"; it is
     // "refuse one call and finish the work" against "stop everything until somebody looks".
     //
-    // The three positions are the rooted rung's, for the rooted rung's reasons, and they are
-    // load-bearing:
+    // The three positions are the rooted rung's, and they are load-bearing:
     //
     // - **After both `deny` returns above**, so this can only ever convert a `pending_approval`.
     //   Moved above them it would restate their refusals with a weaker reason and lose the
@@ -1314,33 +1163,51 @@ pub(super) async fn pretooluse_decision_from(
     // A tree run's park is never answered (no timeout, and `reconcile_running` reads the parked
     // run as live), so it is spelled as a refusal the agent can act on. Same position and shape
     // as the two conversions above: it only ever converts a `pending_approval`.
-    if classification.decision.decision == "pending_approval"
-        && is_in_flight
-        && node_context::is_tree_run(&state, run_id).await
-    {
-        tracing::info!(
-            run_id,
-            tool_name = %payload.tool_name,
-            action_class = classification.action_class,
-            "pretooluse-decision: refused rather than parked — a tree run has nobody to ask"
-        );
-        record_refused_action(&state, &payload, &payload.tool_name, &classification.reason).await;
-        return Json(Decision {
-            decision: "deny".to_owned(),
-            reason: format!(
-                "{} {}",
-                classification.reason,
-                node_context::TREE_RUN_CANNOT_WAIT_FOR_APPROVAL
-            ),
-        });
+    // A conflict resolver run is the same: unattended, and its park sat a median hour while the
+    // merge it was resolving went stale.
+    if classification.decision.decision == "pending_approval" && is_in_flight {
+        let cannot_wait = if node_context::is_tree_run(&state, run_id).await {
+            Some(node_context::TREE_RUN_CANNOT_WAIT_FOR_APPROVAL)
+        } else if node_context::is_resolution_run(&state, run_id).await {
+            Some(node_context::RESOLVER_RUN_CANNOT_WAIT_FOR_APPROVAL)
+        } else {
+            None
+        };
+        if let Some(sentence) = cannot_wait {
+            // The one lift such a run has: a path the owner approved on its ticket (#483).
+            if classification.action_class == "self-governing-file"
+                && let Some(allow) = approved_ticket::allow(
+                    &state,
+                    &payload,
+                    run_id,
+                    cwd.as_deref(),
+                    project_id.as_deref(),
+                )
+                .await
+            {
+                return Json(allow);
+            }
+            tracing::info!(
+                run_id,
+                tool_name = %payload.tool_name,
+                action_class = classification.action_class,
+                "pretooluse-decision: refused rather than parked — this run has nobody to ask"
+            );
+            record_refused_action(&state, &payload, &payload.tool_name, &classification.reason)
+                .await;
+            return Json(Decision {
+                decision: "deny".to_owned(),
+                reason: format!("{} {sentence}", classification.reason),
+            });
+        }
     }
 
-    // Spec B E3, D10: after the branches above that already turn a park into a refusal
+    // The park point: after the branches above that already turn a park into a refusal
     // (`unrecognized-tool`, a job node's park, `dont_ask`), so only a real park is asked about;
-    // after spec A's judge, so what reaches here is what it left alone. In observe the question is
-    // detached and never delays the hook, and the park below is unchanged (D11). In enforce the
-    // resolver may stop the run, or refuse without parking (D5); anything else — a failure, the
-    // deadline, no opinion, a redirect D5 does not allow — is the park below, as today (D1).
+    // after the judge, so what reaches here is what it left alone. In observe the question is
+    // detached and never delays the hook, and the park below is unchanged. In enforce the
+    // resolver may stop the run, or refuse without parking; anything else — a failure, the
+    // deadline, no opinion, a redirect — is the park below.
     if classification.decision.decision == "pending_approval"
         && is_in_flight
         && let Some(cwd) = cwd.as_deref()
@@ -1364,15 +1231,15 @@ pub(super) async fn pretooluse_decision_from(
             crate::judge::JudgeMode::Observe => {
                 crate::judge::resolve::observe(&state.pool, &state.judge, asked)
             }
-            // As spec A's hook does: with the project's rules unread, a refusal nobody can read is
+            // As the judge's point does: with the project's rules unread, a refusal nobody can read is
             // not a permission, so the resolver only observes — no redirect over it, and no stop
             // decided on a picture that is missing the project's own refusals.
             crate::judge::JudgeMode::Enforce if !rules.were_read() => {
                 crate::judge::resolve::observe(&state.pool, &state.judge, asked)
             }
             crate::judge::JudgeMode::Enforce => {
-                // The lineage read runs inside the question's budget here too (D10), alone or
-                // carried from spec A's point; `None` is the resolver standing aside, and the park
+                // The lineage read runs inside the question's budget here too, alone or
+                // carried from the judge's point; `None` is the resolver standing aside, and the park
                 // below stands — never an allow.
                 let row = match early_park.take() {
                     Some(carried) => carried.take(),
@@ -1387,7 +1254,7 @@ pub(super) async fn pretooluse_decision_from(
                             )
                             .await
                         }
-                        // Out of the hook's budget, as spec A's hook does: observe only, and park.
+                        // Out of the hook's budget, as the judge's point does: observe only, and park.
                         None => {
                             crate::judge::resolve::observe(&state.pool, &state.judge, asked);
                             None
@@ -1410,7 +1277,7 @@ pub(super) async fn pretooluse_decision_from(
             }
         }
     }
-    // Whatever was carried and not taken is recorded `moot` here at the latest (D13).
+    // Whatever was carried and not taken is recorded `moot` here at the latest.
     drop(early_park);
 
     if classification.decision.decision == "pending_approval" {
@@ -1422,12 +1289,19 @@ pub(super) async fn pretooluse_decision_from(
             // dropped request drops the handler future exactly the way `abort()` does. Awaiting the
             // JoinHandle keeps the response as synchronous as before; dropping a JoinHandle only
             // detaches its task, so the pause still gets recorded when the request goes away.
+            let park = crate::proposals::ParkContext {
+                action_class: Some(classification.action_class.to_string()),
+                culprit_segment: classification.culprit.as_ref().map(|c| c.segment.clone()),
+                culprit_reason: classification.culprit.as_ref().map(|c| c.reason.clone()),
+                segments: classification.segments.clone(),
+            };
             let _ = tokio::spawn(pause_for_approval(
                 state.clone(),
                 run_id,
                 payload.tool_name.clone(),
                 payload.tool_input.to_string(),
                 classification.reason.clone(),
+                park,
             ))
             .await;
         } else {
@@ -1463,6 +1337,8 @@ mod tests {
 
     #[test]
     fn the_leaf_self_check_flag_is_off_unless_the_yaml_says_true() {
+        use super::leaf_self_check::leaf_self_check_from_yaml;
+
         assert!(leaf_self_check_from_yaml(
             "autonomy:\n  leaf_self_check: true\n"
         ));
@@ -1682,6 +1558,119 @@ mod tests {
         assert_eq!(decision.decision, "allow", "{what}: {}", decision.reason);
     }
 
+    /// A main checkout (`main/.git` a directory, HEAD on master) and a linked worktree of it
+    /// (`wt/.git` a file) whose HEAD is `wt_head`, under one temp dir.
+    fn checkout_pair(wt_head: &str) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        let admin = main.join(".git").join("worktrees").join("wt");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(main.join(".git").join("HEAD"), "ref: refs/heads/master\n").unwrap();
+        std::fs::write(admin.join("HEAD"), format!("ref: refs/heads/{wt_head}\n")).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", admin.to_string_lossy().replace('\\', "/")),
+        )
+        .unwrap();
+        (tmp, main, wt)
+    }
+
+    /// `node_checkout_decision` for a node run whose cwd is `cwd`: `Some(reason)` on a refusal.
+    async fn checkout_refusal(cwd: &Path, tool: &str, input: Value) -> Option<String> {
+        let state = test_state().await;
+        let (run_id, _, _) = seed_node_run(&state, "worktree", "leaf", Some(1_000)).await;
+        sqlx::query("UPDATE runs SET cwd = ? WHERE id = ?")
+            .bind(cwd.to_str().unwrap())
+            .bind(run_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let payload = payload(run_id, tool, input);
+        node_checkout_decision(&state, &payload, run_id, Some(cwd))
+            .await
+            .map(|Json(decision)| {
+                assert_eq!(decision.decision, "deny");
+                decision.reason
+            })
+    }
+
+    #[tokio::test]
+    async fn a_node_run_may_write_inside_its_worktree_but_not_into_the_main_checkout() {
+        let (_tmp, main, wt) = checkout_pair("tree/x");
+        let inside = json!({"file_path": wt.join("src").join("lib.rs").to_str().unwrap()});
+        assert_eq!(checkout_refusal(&wt, "Write", inside).await, None);
+        let relative = json!({"file_path": "src/lib.rs"});
+        assert_eq!(checkout_refusal(&wt, "Edit", relative).await, None);
+        for (tool, key) in [
+            ("Write", "file_path"),
+            ("Edit", "file_path"),
+            ("NotebookEdit", "notebook_path"),
+        ] {
+            let outside = json!({ key: main.join("src").join("lib.rs").to_str().unwrap() });
+            let reason = checkout_refusal(&wt, tool, outside).await;
+            assert!(reason.is_some_and(|r| r.contains("own worktree")), "{tool}");
+        }
+        let climbing = json!({"file_path": "../main/src/lib.rs"});
+        assert!(checkout_refusal(&wt, "Write", climbing).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_node_run_may_not_aim_a_mutating_git_at_the_main_checkout() {
+        let (_tmp, main, wt) = checkout_pair("tree/x");
+        let main_dir = main.to_str().unwrap().replace('\\', "/");
+        for command in [
+            format!("git -C {main_dir} commit -m x"),
+            format!("cd {main_dir} && git add ."),
+            format!("git --git-dir={main_dir}/.git --work-tree={main_dir} commit -m x"),
+            "git -C ../main reset --hard".to_owned(),
+        ] {
+            let refusal = checkout_refusal(&wt, "Bash", json!({ "command": command })).await;
+            assert!(refusal.is_some(), "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_run_on_a_tree_branch_may_commit_in_its_worktree() {
+        let (_tmp, _main, wt) = checkout_pair("tree/x");
+        for command in [
+            "git commit -m x",
+            "git add -A && git commit -m x",
+            "git status",
+            "git -C . log -1",
+        ] {
+            let refusal = checkout_refusal(&wt, "Bash", json!({ "command": command })).await;
+            assert_eq!(refusal, None, "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_run_whose_head_is_the_integration_branch_may_not_change_it() {
+        let (_tmp, _main, wt) = checkout_pair("master");
+        let refusal = checkout_refusal(&wt, "Bash", json!({"command": "git commit -m x"})).await;
+        assert!(refusal.is_some_and(|r| r.contains("integration branch")));
+        // Leaving the branch is the way out, and reading it is harmless.
+        for command in ["git checkout -b tree/y", "git log -1"] {
+            let refusal = checkout_refusal(&wt, "Bash", json!({ "command": command })).await;
+            assert_eq!(refusal, None, "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_with_no_node_is_not_held_to_a_worktree() {
+        let (_tmp, main, wt) = checkout_pair("master");
+        let state = test_state().await;
+        let run_id = seed_run(&state, "worktree", None).await;
+        let input = json!({"file_path": main.join("a.rs").to_str().unwrap()});
+        let payload = payload(run_id, "Write", input);
+        assert!(
+            node_checkout_decision(&state, &payload, run_id, Some(&wt))
+                .await
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn node_run_over_wrap_limit_denies_an_edit() {
         let state = test_state().await;
@@ -1740,6 +1729,100 @@ mod tests {
             .expect("a warn must reach the agent");
         assert!(context.contains("handoff"), "got {context:?}");
         assert!(!context.contains("split the rest"), "got {context:?}");
+    }
+
+    async fn context_warning_rows(state: &AppState) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM shadow_decisions WHERE reason = 'context_warning'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn set_context_warning_mode(state: &AppState, mode: &str) {
+        sqlx::query(
+            "INSERT INTO devtime_action_state (action, rule_id, mode, since, changed_by)
+             VALUES ('inject', 'CTX', ?, '2026-11-12T00:00:00Z', 'test')",
+        )
+        .bind(mode)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_looping_node_run_in_shadow_records_the_warning_and_says_nothing() {
+        let state = test_state().await;
+        let (run_id, _, _) = seed_node_run(&state, "shadow", "leaf", Some(1_000)).await;
+
+        let mut last = None;
+        for _ in 0..3 {
+            last = Some(answer(&state, run_id, "Read", read_input()).await);
+        }
+        let last = last.unwrap();
+
+        assert_allowed(&last.decision, "the third identical read");
+        assert!(
+            last.additional_context.is_none(),
+            "{:?}",
+            last.additional_context
+        );
+        assert_eq!(context_warning_rows(&state).await, 1);
+        let again = answer(&state, run_id, "Read", read_input()).await;
+        assert!(again.additional_context.is_none());
+        assert_eq!(context_warning_rows(&state).await, 1, "said once");
+    }
+
+    #[tokio::test]
+    async fn a_looping_node_run_in_live_mode_gets_the_advisory_and_the_same_decision() {
+        let state = test_state().await;
+        set_context_warning_mode(&state, "live").await;
+        let (run_id, _, _) = seed_node_run(&state, "shadow", "leaf", Some(1_000)).await;
+
+        let first = answer(&state, run_id, "Read", read_input()).await;
+        answer(&state, run_id, "Read", read_input()).await;
+        let third = answer(&state, run_id, "Read", read_input()).await;
+
+        assert_eq!(third.decision.decision, first.decision.decision);
+        assert_eq!(third.decision.reason, first.decision.reason);
+        let context = third.additional_context.expect("the advisory");
+        assert!(context.contains("contract_request"), "got {context:?}");
+        assert!(context.contains("lib.rs"), "got {context:?}");
+        assert!(first.additional_context.is_none());
+        assert_eq!(context_warning_rows(&state).await, 0);
+    }
+
+    #[tokio::test]
+    async fn the_context_warning_ignores_a_run_without_a_node_and_a_mode_that_is_off() {
+        let state = test_state().await;
+        set_context_warning_mode(&state, "live").await;
+        let plain = seed_run(&state, "shadow", Some(1_000)).await;
+        for _ in 0..4 {
+            let answer = answer(&state, plain, "Read", read_input()).await;
+            assert!(answer.additional_context.is_none());
+        }
+        assert_eq!(context_warning_rows(&state).await, 0);
+
+        sqlx::query("UPDATE devtime_action_state SET mode = 'off'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (run_id, _, _) = seed_node_run(&state, "shadow", "leaf", Some(1_000)).await;
+        for _ in 0..4 {
+            let answer = answer(&state, run_id, "Read", read_input()).await;
+            assert!(answer.additional_context.is_none());
+        }
+        assert_eq!(context_warning_rows(&state).await, 0);
+    }
+
+    #[tokio::test]
+    async fn two_identical_reads_of_a_node_run_say_nothing() {
+        let state = test_state().await;
+        let (run_id, _, _) = seed_node_run(&state, "shadow", "leaf", Some(1_000)).await;
+        for _ in 0..2 {
+            let answer = answer(&state, run_id, "Read", read_input()).await;
+            assert!(answer.additional_context.is_none());
+        }
+        assert_eq!(context_warning_rows(&state).await, 0);
     }
 
     /// An `open` ticket of the test project guarding `core/a.rs`, routed to the run whose node owns
@@ -1960,7 +2043,7 @@ mod tests {
 
     /// A command that writes a file by redirection: unrecognized by the classifier, so a
     /// `worktree` run is parked for it (`redirects_a_file`).
-    const REDIRECTING_COMMAND: &str = "cat > .nucleos-report.md <<'EOF'\nx\nEOF";
+    const REDIRECTING_COMMAND: &str = "python -c \"open('.nucleos-report.md','w').write('x')\"";
 
     async fn run_status_and_action_approvals(state: &AppState, run_id: i64) -> (String, i64) {
         let status: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?")
@@ -2212,6 +2295,68 @@ mod tests {
         .await;
 
         assert_eq!(decision.decision, "deny", "got {:?}", decision.reason);
+    }
+
+    /// The generated context files take no direct edit from any run, a docs run or an ordinary
+    /// worktree run, and the reason names the tools and the `supersedes` way to correct.
+    #[tokio::test]
+    async fn a_write_or_edit_of_memory_md_or_decisions_md_is_denied_for_every_run() {
+        let state = test_state().await;
+        let (docs_run, _tmp, _root, state_dir) =
+            seed_docs_run_in_state_dir(&state, &["<state_dir>/**"]).await;
+        let (_tmp2, plain_root, plain_state_dir) = state_dir_project();
+        let plain_run = seed_run(&state, "worktree", None).await;
+        sqlx::query("UPDATE runs SET cwd = ? WHERE id = ?")
+            .bind(plain_root.to_str().unwrap())
+            .bind(plain_run)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        for (run_id, dir) in [(docs_run, &state_dir), (plain_run, &plain_state_dir)] {
+            for file in ["memory.md", "decisions.md", "memory-archive.md"] {
+                for tool in ["Write", "Edit"] {
+                    let decision = decide(&state, run_id, tool, write_input(&dir.join(file))).await;
+                    assert_eq!(
+                        decision.decision, "deny",
+                        "{tool} {file}: {}",
+                        decision.reason
+                    );
+                    for word in ["memory_append", "decision_append", "supersedes"] {
+                        assert!(
+                            decision.reason.contains(word),
+                            "{tool} {file}: {word} missing from {:?}",
+                            decision.reason
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reading_memory_md_is_still_allowed() {
+        let state = test_state().await;
+        let (_tmp, root, state_dir) = state_dir_project();
+        let run_id = seed_run(&state, "worktree", None).await;
+        sqlx::query("UPDATE runs SET cwd = ? WHERE id = ?")
+            .bind(root.to_str().unwrap())
+            .bind(run_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let decision = decide(
+            &state,
+            run_id,
+            "Read",
+            json!({"file_path": state_dir.join("memory.md").to_str().unwrap()}),
+        )
+        .await;
+        assert!(
+            !decision.reason.contains("memory_append"),
+            "a read is not refused by the generated-file rule: {:?}",
+            decision.reason
+        );
     }
 
     #[tokio::test]
@@ -2466,7 +2611,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn docs_run_powershell_quoted_semicolon_fails_closed() {
+    async fn docs_run_powershell_quoted_semicolon_is_literal() {
         let state = test_state().await;
         let run_id = seed_tree_branch_run(&state, "docs", &["<state_dir>/notes/**"]).await;
 
@@ -2478,10 +2623,9 @@ mod tests {
         )
         .await;
 
-        // The PowerShell reader splits inside quotes on purpose (`blind_walk`), so this reads as a
-        // `git add`. A rare false refusal is the safe side for a run in the main checkout.
-        assert_eq!(decision.decision, "deny");
-        assert!(decision.reason.contains("docs"), "{}", decision.reason);
+        // The PowerShell reader is quote-aware (`blind_walk`): the quoted `;` is literal text in
+        // an `rg` pattern, so this is one read-only command and no `git add` is read.
+        assert_eq!(decision.decision, "allow");
     }
 
     #[tokio::test]
@@ -2640,10 +2784,48 @@ mod tests {
         assert_allowed(&decision, "a code branch commit");
     }
 
-    /// F2: a warm `Read` of a node run does not read the run again. The joined read behind
-    /// `run_cache` is the only thing that used to repeat (mode, node verdict twice, output-filter
-    /// project, job flag); what a warm call still asks the database is the ticket-notice look and the
-    /// shadow-decision INSERT, which is the two statements the spec allows. The pool offers no
+    /// The node scope fence leaves the refused call in `shadow_decisions` (marker `node_scope`,
+    /// input capped to 2 KB) and answers exactly what it answered before.
+    #[tokio::test]
+    async fn a_fence_refusal_is_recorded_with_its_call() {
+        let state = test_state().await;
+        let run_id = seed_tree_branch_run(&state, "core", &["core/src/**"]).await;
+        sqlx::query("UPDATE work_nodes SET owned_paths = '[\"core/src/**\"]' WHERE run_id = ?")
+            .bind(run_id.to_string())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let mut input = write_input(Path::new(r"C:\work\repo\shell\x.ts"));
+        input["content"] = json!("x".repeat(10_000));
+
+        let decision = decide(&state, run_id, "Write", input).await;
+
+        assert_eq!(decision.decision, "deny");
+        assert!(!decision.reason.is_empty());
+        let rows: Vec<(String, Option<String>, String, Option<String>)> = sqlx::query_as(
+            "SELECT tool_name, tool_input, decision, reason FROM shadow_decisions WHERE run_id = ?",
+        )
+        .bind(run_id)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let (tool, stored, verdict, reason) = &rows[0];
+        assert_eq!(tool, "Write");
+        assert_eq!(verdict, "deny");
+        assert_eq!(reason.as_deref(), Some("node_scope"));
+        let stored = stored.as_deref().unwrap();
+        assert!(stored.contains("shell"), "{stored}");
+        assert!(
+            stored.len() < 3_000,
+            "the input must be capped: {}",
+            stored.len()
+        );
+    }
+
+    /// A warm `Read` of a node run does not read the run again: the joined read behind `run_cache`
+    /// (mode, node verdict, output-filter project, job flag) is cached, and a warm call still asks
+    /// the database only the ticket-notice look and the shadow-decision INSERT. The pool offers no
     /// statement counter, so the seam is the cache's own read counter, per thread (the tests run on
     /// the current-thread runtime), and the cache's TTL is zero in every other test.
     #[tokio::test]
@@ -2733,5 +2915,190 @@ mod tests {
         let (status, approvals) = run_status_and_action_approvals(&state, run_id).await;
         assert_eq!(status, "awaiting_approval");
         assert_eq!(approvals, 1);
+    }
+
+    const SKILL: &str = ".claude/skills/x/SKILL.md";
+
+    fn skill_write(relative: &str) -> Value {
+        json!({"file_path": format!("C:\\work\\repo\\{relative}"), "content": "text"})
+    }
+
+    /// A ticket held by the job `holder_job`, whose agent-written paths name `SKILL`.
+    async fn seed_ticket(state: &AppState, holder_job: &str) -> i64 {
+        use crate::task_claims::{Holder, HolderKind, NewTask, TaskKind, keys};
+        let new = NewTask {
+            key: keys::normalize("topic:skill-fix", Path::new("/repo")).unwrap(),
+            kind: TaskKind::Declared,
+            title: "fix the skill".to_owned(),
+            detail: json!({}),
+            guard_paths: vec![SKILL.to_owned()],
+            hint_paths: vec![SKILL.to_owned()],
+        };
+        let holder = Holder {
+            kind: HolderKind::Job,
+            id: holder_job.to_owned(),
+            worktree: r"C:\work\repo".to_owned(),
+        };
+        let outcome = crate::task_claims::store::claim(
+            &state.pool,
+            PROJECT,
+            new,
+            &holder,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.is_won());
+        sqlx::query_scalar("SELECT MAX(id) FROM task_claims")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn approve_skill(state: &AppState, ticket: i64) {
+        assert!(
+            crate::task_claims::approved_paths::replace(
+                &state.pool,
+                PROJECT,
+                ticket,
+                &[SKILL.to_owned()],
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap()
+        );
+    }
+
+    /// Refused at the approval gate itself, not by an earlier fence that would let these tests
+    /// pass with the lift broken.
+    fn assert_unapproved(decision: &Decision) {
+        assert_eq!(decision.decision, "deny", "got {:?}", decision.reason);
+        assert!(
+            decision
+                .reason
+                .contains(node_context::TREE_RUN_CANNOT_WAIT_FOR_APPROVAL),
+            "got {:?}",
+            decision.reason
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tree_run_writes_only_the_paths_its_ticket_was_approved_for() {
+        let state = test_state().await;
+        // Not a `docs` branch: that one is fenced to its declared paths before the lift.
+        let run_id = seed_tree_branch_run(&state, "code", &[".claude/**"]).await;
+        let ticket = seed_ticket(&state, &format!("tree-{run_id}")).await;
+
+        // Hint and guard paths alone are agent-written: they approve nothing.
+        let decision = decide(&state, run_id, "Write", skill_write(SKILL)).await;
+        assert_unapproved(&decision);
+
+        approve_skill(&state, ticket).await;
+        let decision = decide(&state, run_id, "Write", skill_write(SKILL)).await;
+        assert_eq!(decision.decision, "allow", "got {:?}", decision.reason);
+
+        for other in [".claude/skills/y/SKILL.md", ".claude/settings.json"] {
+            let decision = decide(&state, run_id, "Write", skill_write(other)).await;
+            assert_unapproved(&decision);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_on_another_holders_ticket_does_not_lift_the_refusal() {
+        let state = test_state().await;
+        let run_id = seed_tree_branch_run(&state, "code", &[".claude/**"]).await;
+        let ticket = seed_ticket(&state, "some-other-job").await;
+        approve_skill(&state, ticket).await;
+
+        let decision = decide(&state, run_id, "Write", skill_write(SKILL)).await;
+        assert_unapproved(&decision);
+    }
+
+    #[tokio::test]
+    async fn a_failed_approval_lookup_refuses_the_write() {
+        let state = test_state().await;
+        let run_id = seed_tree_branch_run(&state, "code", &[".claude/**"]).await;
+        let ticket = seed_ticket(&state, &format!("tree-{run_id}")).await;
+        approve_skill(&state, ticket).await;
+        sqlx::query("DROP TABLE task_approved_paths")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let decision = decide(&state, run_id, "Write", skill_write(SKILL)).await;
+        assert_unapproved(&decision);
+    }
+
+    #[tokio::test]
+    async fn a_resolver_run_writes_a_path_approved_for_the_tree_it_merges() {
+        let state = test_state().await;
+        let node_run = seed_tree_branch_run(&state, "code", &[".claude/**"]).await;
+        let ticket = seed_ticket(&state, &format!("tree-{node_run}")).await;
+        approve_skill(&state, ticket).await;
+        let resolver = seed_run(&state, "worktree", Some(1_000)).await;
+        make_resolver(&state, resolver).await;
+        sqlx::query("UPDATE vcs_requests SET args = ? WHERE resolution_run_id = ?")
+            .bind(r#"{"op":"merge","source":"feature/docs","target":"master"}"#)
+            .bind(resolver)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let decision = decide(&state, resolver, "Write", skill_write(SKILL)).await;
+        assert_eq!(decision.decision, "allow", "got {:?}", decision.reason);
+    }
+
+    /// Hands `run_id` to an escalated merge as its resolver, as `launch_once` does.
+    async fn make_resolver(state: &AppState, run_id: i64) {
+        sqlx::query(
+            "INSERT INTO vcs_requests
+               (op, args, project_id, project_root, origin, status, created_at, resolution_run_id)
+             VALUES ('merge', '{}', ?, 'C:/repo', 'shell', 'escalated', '2026-11-25T00:00:00Z', ?)",
+        )
+        .bind(PROJECT)
+        .bind(run_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_conflict_resolver_run_is_flagged_and_other_runs_are_not() {
+        let state = test_state().await;
+        let resolver = seed_run(&state, "worktree", None).await;
+        let other = seed_run(&state, "worktree", None).await;
+        make_resolver(&state, resolver).await;
+
+        assert!(node_context::is_resolution_run(&state, resolver).await);
+        assert!(!node_context::is_resolution_run(&state, other).await);
+        let facts = run_cache::run_facts(&state, resolver, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(facts.resolution);
+        assert_eq!(
+            run_cache::unrecognized(Some(facts.as_ref()), "worktree"),
+            crate::governance::classifier::Unrecognized::MayBeConfined
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gated_command_in_a_resolver_run_is_refused_not_parked() {
+        let state = test_state().await;
+        let run_id = seed_run(&state, "worktree", Some(1_000)).await;
+        make_resolver(&state, run_id).await;
+
+        let decision = decide(
+            &state,
+            run_id,
+            "Bash",
+            json!({"command": REDIRECTING_COMMAND}),
+        )
+        .await;
+
+        assert_eq!(decision.decision, "deny", "got {:?}", decision.reason);
+        let (status, approvals) = run_status_and_action_approvals(&state, run_id).await;
+        assert_eq!(status, "running");
+        assert_eq!(approvals, 0);
     }
 }

@@ -135,7 +135,7 @@ pub(super) async fn resolve_seat(
         })?;
 
     // A seat's `SeatKind` is decided here, and an agent with no engine of its own (every package
-    // agent) only gets one once the router has chosen — so it cannot hold a seat (spec 2026-10-20 R3).
+    // agent) only gets one once the router has chosen — so it cannot hold a seat.
     let Some(engine) = agent.engine.as_deref() else {
         return Err(StartError::Invalid(format!(
             "{who} names the agent `{agent_id}`, which declares no engine — a package agent              cannot take a council seat"

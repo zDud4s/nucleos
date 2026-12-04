@@ -4,8 +4,7 @@ import { detectDrift, snapshotFromView, type TeamSnapshot } from "./drift";
 import type { TeamView } from "../data/teams";
 
 /**
- * Table tests, and they are written before any of the tab that uses this
- * exists. The failure being guarded against — a hire deleted by somebody
+ * Table tests. The failure being guarded against — a hire deleted by somebody
  * saving a form they opened before the hire happened — leaves no trace on
  * screen, so it has to be provable without a screen.
  */
@@ -28,7 +27,7 @@ function snapshot(overrides: Partial<TeamSnapshot> = {}): TeamSnapshot {
 
 describe("detectDrift", () => {
   it("reports a field the daemon changed under a form that was not editing it", () => {
-    // 09:41 the form was seeded with two; 09:52 a recruit was hired elsewhere.
+    // The form was seeded with two; a recruit was then hired elsewhere.
     const seed = snapshot();
     const current = snapshot({ members: ["controller", "auditor", "tax-analyst"] });
 

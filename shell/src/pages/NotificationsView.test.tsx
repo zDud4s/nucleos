@@ -65,7 +65,8 @@ describe("the notifications view", () => {
 
     // Both sentences are on screen rather than discovered by experiment: that
     // governance is never silenced, and that nothing needs restarting.
-    expect(await screen.findByText(/never silenced/i)).toBeDefined();
+    fireEvent.click(await screen.findByRole("button", { name: "About notification switches" }));
+    expect(screen.getByText(/never silenced/i)).toBeDefined();
     expect(screen.getByText(/nothing needs restarting/i)).toBeDefined();
   });
 
@@ -134,7 +135,7 @@ describe("the notifications view", () => {
 
   it("keeps an explicit `enabled: true` family rule through a flip and flip back", async () => {
     // A stored `true` is inert — absence behaves the same — but it is a decision
-    // somebody wrote down ("the jobs stay on"), and spec §5.3 keeps it. Mapping
+    // somebody wrote down ("the jobs stay on"), and it must be kept. Mapping
     // "on" to rule-removal would delete it on the way past, and the screen would
     // offer to save that deletion.
     serve({ families: [{ selector: "job_", enabled: true }], kinds: [] }, OBSERVED);
@@ -186,7 +187,7 @@ describe("the notifications view", () => {
     // Asserting the SELECTOR and not just the code is the point. `RefusalNote`
     // prints the code unconditionally, so a test that looked only for
     // `malformed_selector` would pass with the detail thrown away — which is
-    // exactly the generic message spec §7.4 refuses.
+    // exactly the generic message the screen must refuse.
     serve({ families: [], kinds: [] }, OBSERVED, () => {
       throw new ApiRefusal(
         400,
@@ -250,7 +251,7 @@ describe("the notifications view", () => {
       const base = daemon.apiFetch.getMockImplementation()!;
       daemon.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
         if (path === "/channels") return channels();
-        // Channel mode (chunk 10) reads the channel's own policy; an empty one is enough here.
+        // Channel mode reads the channel's own policy; an empty one is enough here.
         if (path.startsWith("/notifications/policy?channel=")) {
           const empty = { families: [], kinds: [] };
           return { channel: "telegram", primary: true, default: empty, overrides: empty, resolved: empty };

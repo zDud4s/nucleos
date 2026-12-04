@@ -1,4 +1,4 @@
-//! The slot sampler (spec analytics-pipeline §5.3, §10): every 60 s, one row per project holding
+//! The slot sampler: every 60 s, one row per project holding
 //! or configured for slots plus one for the house, from one `concurrency::readout`; once a day,
 //! the closed UTC days rolled up into `slot_samples_daily` and old rows pruned in batches.
 //!
@@ -22,7 +22,7 @@ pub struct Snapshot {
 pub type Last = HashMap<String, (i64, i64)>;
 
 /// The sampler's cadence: slots last minutes to hours, and the question is "time at the limit",
-/// not "instantaneous peak" (spec §5.3).
+/// not "instantaneous peak".
 pub const SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The tick as the readout describes it. `held` and `slots.len()` are the same counting the
@@ -46,7 +46,7 @@ pub fn snapshot_of(readout: &crate::execution::concurrency::Readout) -> Snapshot
 }
 
 /// Writes one tick and returns how many rows it wrote. Never fails: a failed readout or write is
-/// logged and the tick is skipped (spec §5.3, "Falha").
+/// logged and the tick is skipped.
 pub async fn write_tick(
     pool: &SqlitePool,
     now: DateTime<Utc>,
@@ -136,7 +136,7 @@ pub async fn rollup_day(pool: &SqlitePool, day: NaiveDate) -> sqlx::Result<u64> 
 }
 
 /// Rolls up every closed day after the last daily row (or from the oldest raw sample) up to
-/// yesterday, as far as raw rows still exist (spec §10, "Rollup"). Returns the days that had
+/// yesterday, as far as raw rows still exist. Returns the days that had
 /// samples. A day already pruned and never rolled stays without data, without an error.
 pub async fn catch_up(pool: &SqlitePool, today: NaiveDate) -> sqlx::Result<u32> {
     let last_daily: Option<String> = sqlx::query_scalar("SELECT MAX(day) FROM slot_samples_daily")
@@ -163,7 +163,7 @@ pub async fn catch_up(pool: &SqlitePool, today: NaiveDate) -> sqlx::Result<u32> 
     Ok(rolled)
 }
 
-/// Raw samples: the 7-day window plus a day for the partial one (spec §10).
+/// Raw samples: the 7-day window plus a day for the partial one.
 pub const RAW_RETENTION_DAYS: i64 = 8;
 /// Daily rows: 90 days and the 90 before them, with room to spare.
 pub const DAILY_RETENTION_DAYS: i64 = 400;
@@ -354,7 +354,7 @@ mod tests {
             .unwrap()
     }
 
-    /// Spec §11: the house row every tick (it is the clock); an idle project is written once
+    /// The house row every tick (it is the clock); an idle project is written once
     /// when it goes idle and skipped while it stays idle; a busy one every tick.
     #[tokio::test]
     async fn the_sampler_writes_one_house_row_every_tick_and_skips_idle_projects() {
@@ -407,7 +407,7 @@ mod tests {
         }
     }
 
-    /// Spec §11: a failing readout writes nothing for that tick and leaves the idle memory as it
+    /// A failing readout writes nothing for that tick and leaves the idle memory as it
     /// was, so the next good tick behaves as if the bad one never happened.
     #[tokio::test]
     async fn the_sampler_survives_a_failing_readout_and_writes_nothing_for_that_tick() {
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(rows(&pool).await.len(), 2, "only the first tick's two rows");
     }
 
-    /// Spec §11: one row per scope for a closed day; running it again changes nothing.
+    /// One row per scope for a closed day; running it again changes nothing.
     #[tokio::test]
     async fn rollup_aggregates_a_closed_day_per_scope_and_is_idempotent() {
         let pool = crate::testdb::fresh_pool().await;
@@ -450,7 +450,7 @@ mod tests {
         );
     }
 
-    /// Spec §11: on start, every closed day between the last daily row and yesterday that still
+    /// On start, every closed day between the last daily row and yesterday that still
     /// has raw rows is rolled up; today never is.
     #[tokio::test]
     async fn rollup_catches_up_missed_days_on_start() {
@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(catch_up(&pool, day("2026-10-17")).await.unwrap(), 0);
     }
 
-    /// Spec §11: raw rows older than 8 days go, in batches smaller than the work; newer ones stay.
+    /// Raw rows older than 8 days go, in batches smaller than the work; newer ones stay.
     #[tokio::test]
     async fn pruning_removes_only_rows_older_than_the_retention_in_batches() {
         let pool = crate::testdb::fresh_pool().await;
@@ -489,7 +489,7 @@ mod tests {
         assert_eq!(count(&pool, "slot_samples").await, 1);
     }
 
-    /// Spec §11: a day with samples but no daily row is never pruned.
+    /// A day with samples but no daily row is never pruned.
     #[tokio::test]
     async fn raw_pruning_never_drops_a_day_without_its_daily_row() {
         let pool = crate::testdb::fresh_pool().await;
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(count(&pool, "slot_samples").await, 1);
     }
 
-    /// Spec §11 and §10: daily rows after 400 days, transitions after 365.
+    /// Daily rows after 400 days, transitions after 365.
     #[tokio::test]
     async fn daily_rows_are_pruned_after_400_days() {
         let pool = crate::testdb::fresh_pool().await;

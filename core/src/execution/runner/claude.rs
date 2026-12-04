@@ -16,9 +16,7 @@ pub struct ClaudeCliRunner {
 
 /// Reads the next stdout line, giving up after `silence` without one.
 ///
-/// Not while a tool call is open: a long Bash or Agent call prints nothing until its result, and
-/// that quiet is work in progress, not a stalled run — the same exemption `LiveChat::gather` makes
-/// for a kept process. The run's wall clock still bounds the wait. `Err` carries the deadline that
+/// Not while a tool call is open: that quiet is work in progress. `Err` carries the deadline that
 /// expired.
 #[cfg(test)]
 pub(super) async fn next_line_unless_silent<R>(
@@ -48,17 +46,14 @@ where
 
 /// How long an open tool call (a Bash, an Agent) may print nothing before the run is cut off.
 ///
-/// An open tool call is exempt from the ordinary progress deadline because a long build streams
-/// nothing until its result. Exempt without bound, though, a hung tool (a wedged shell, a command
-/// waiting on input nobody gives) holds the run until its wall clock, and says nothing. This is its
-/// own, longer deadline: 30 minutes without a stdout line (spec D6). It sits well above the
-/// child's own Bash ceiling (`bash_timeout_env`), so a tool that honours its timeout never meets it.
-pub(super) const OPEN_TOOL_SILENCE: Duration = Duration::from_secs(30 * 60);
+/// Longer than the ordinary progress deadline and well above the child's own Bash ceiling
+/// (`bash_timeout_env`), so a tool that honours its timeout never meets it.
+pub(crate) const OPEN_TOOL_SILENCE: Duration = Duration::from_secs(30 * 60);
 
 /// `read`, given up after `silence` unless a tool call is open — the rule of
 /// `next_line_unless_silent`, for any read of the next line. With a tool open the deadline is
 /// `open_tool_silence` instead, and only for a run that has a silence deadline at all.
-async fn unless_silent<F, T>(
+pub(crate) async fn unless_silent<F, T>(
     read: F,
     silence: Option<Duration>,
     open_tools: &std::collections::HashSet<String>,
@@ -84,20 +79,15 @@ pub const RESOLVE_STAGE: &str = "resolve";
 
 /// How long stdout and stderr are still drained once the CLI process itself has exited.
 ///
-/// EOF on a pipe means every holder of its write end has closed it, not that the CLI has. A
-/// grandchild that inherited the pipe — a background shell, an MCP server — keeps it open after
-/// the CLI is gone, and waiting for EOF then waits on that grandchild: until the progress deadline,
-/// or forever for a run that has none. Whatever the CLI wrote before exiting is already in the pipe
-/// and reads back in well under this; anything after it is not the CLI's to report.
+/// EOF waits on every holder of the pipe, so a grandchild (a background shell, an MCP server) would
+/// otherwise keep the read open after the CLI is gone.
 const CHILD_EXIT_STDIO_GRACE: Duration = Duration::from_millis(1500);
 
 /// The next stdout line, or `Ok(None)` once the stream is over — which is EOF, or the direct child
 /// having exited `grace` ago, whichever comes first.
 ///
-/// `child_exit` is polled only until it first completes, and `exited_at` records when; it must be
-/// cancel safe (tokio's `Child::wait` is), since a fresh one is passed on every call and dropped
-/// unfinished whenever a line arrives first. Lines win ties, so what is already buffered is read
-/// before the exit is even noticed.
+/// `child_exit` must be cancel safe (tokio's `Child::wait` is): a fresh one is passed on every call
+/// and dropped unfinished when a line arrives first. Lines win ties.
 async fn next_line_until_exit_grace<R, E>(
     lines: &mut tokio::io::Lines<R>,
     child_exit: E,
@@ -128,7 +118,7 @@ const DAEMON_TOKEN_VAR: &str = "NUCLEOS_DAEMON_TOKEN";
 
 /// The request's environment without the daemon key, and the key. Case-insensitive like agy's
 /// filter, because Windows reads environment names that way. An empty key is no key.
-pub(super) fn split_daemon_token(
+pub(crate) fn split_daemon_token(
     env: &[(String, String)],
 ) -> (Vec<&(String, String)>, Option<&str>) {
     let mut token = None;
@@ -152,16 +142,14 @@ pub(super) fn split_daemon_token(
 
 /// One run's daemon key, on disk for as long as the run's CLI lives; removed on drop.
 ///
-/// In the per-user temp directory (on Windows its ACL admits only the user, SYSTEM and
-/// Administrators), under a name with a fresh UUID so no other run can guess it, created with
-/// `create_new` so a file planted at that name is refused rather than reused, and `0600` off
-/// Windows. Outside every worktree, so it can never be committed.
-pub(super) struct RunTokenFile {
-    pub(super) path: PathBuf,
+/// Per-user temp directory, fresh-UUID name, `create_new` (a planted file is refused, not reused),
+/// `0600` off Windows; outside every worktree, so it can never be committed.
+pub(crate) struct RunTokenFile {
+    pub(crate) path: PathBuf,
 }
 
 impl RunTokenFile {
-    pub(super) fn write(token: &str) -> std::io::Result<Self> {
+    pub(crate) fn write(token: &str) -> std::io::Result<Self> {
         let path = std::env::temp_dir().join(format!(
             "nucleos-run-token-{}-{}",
             std::process::id(),
@@ -186,6 +174,14 @@ impl Drop for RunTokenFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// The session id a run starts with: the caller's, else the resumed one.
+fn initial_session_id(request: &RunRequest) -> Option<String> {
+    request
+        .session_id
+        .clone()
+        .or_else(|| request.resume_session_id.clone())
 }
 
 #[async_trait]
@@ -258,6 +254,55 @@ impl CommandRunner for ClaudeCliRunner {
 
     async fn run_prompt_with_turns(
         &self,
+        request: RunRequest,
+        session_tx: UnboundedSender<String>,
+        transcript: std::sync::Arc<std::sync::Mutex<String>>,
+        context_fill: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
+        turn_events: Option<UnboundedSender<TurnEvent>>,
+    ) -> std::io::Result<RunOutcome> {
+        use crate::execution::runs::limit_brake;
+        // The exec gate: every claude process start passes it. No installed pool = fail open.
+        let Some(pool) = limit_brake::installed_pool() else {
+            return self
+                .exec_cli(request, session_tx, transcript, context_fill, turn_events)
+                .await;
+        };
+        let settings = crate::accounts::settings::current();
+        let limits = limit_brake::Limits {
+            max_per_hour: settings.max_claude_runs_per_hour,
+            max_per_day: settings.max_claude_runs_per_day,
+        };
+        let admitted = limit_brake::admit(&pool, chrono::Utc::now(), "claude", limits)
+            .await
+            .map_err(std::io::Error::other)?;
+        // Dropped mid-way (wall-clock timeout, cancel, abort), the guard records `error`.
+        let guard = admitted.map(|id| limit_brake::LaunchGuard::new(pool.clone(), id));
+        let result = self
+            .exec_cli(request, session_tx, transcript, context_fill, turn_events)
+            .await;
+        if let Some(guard) = guard {
+            guard.finish(outcome_errored(&result)).await;
+        }
+        result
+    }
+}
+
+/// Whether an exec counts as errored in the launch ledger: it never ran, exited non-zero, or ended
+/// on the plan's usage limit.
+fn outcome_errored(result: &std::io::Result<RunOutcome>) -> bool {
+    match result {
+        Err(_) => true,
+        Ok(outcome) => {
+            outcome.exit_code != 0
+                || usage_limit_reset(&outcome.stdout, chrono::Utc::now()).is_some()
+        }
+    }
+}
+
+impl ClaudeCliRunner {
+    /// The CLI process itself, without the exec gate.
+    async fn exec_cli(
+        &self,
         mut request: RunRequest,
         session_tx: UnboundedSender<String>,
         transcript: std::sync::Arc<std::sync::Mutex<String>>,
@@ -270,7 +315,9 @@ impl CommandRunner for ClaudeCliRunner {
         let claude_bin =
             std::env::var("NUCLEOS_CLAUDE_BIN").unwrap_or_else(|_| "claude".to_string());
         let mut cmd = Command::new(&claude_bin);
-        cmd.args(cli_args(&request, &self.model));
+        // Lean for every automated launch, not for owner-typed turns (same marker as the brake).
+        let lean = lean_for_launch(crate::accounts::settings::current().lean_claude_runs);
+        cmd.args(cli_args_with(&request, &self.model, lean));
         // Before `request.env` and not after, so an explicit entry still wins. That is what a test
         // needs to force a window the CLI would otherwise clamp away, and it costs nothing here:
         // no caller sets both.
@@ -302,8 +349,7 @@ impl CommandRunner for ClaudeCliRunner {
         // `read-local` action. The key goes to a per-run file instead, and the CLI gets only its
         // path, which the hook and the MCP server read (`ask_daemon.py`'s `run_token`,
         // `DaemonClient::from_env`). Written before the spawn, so a failure to write is the `Err`
-        // that means the CLI never ran. Lives until this function returns, which is after the CLI
-        // has been reaped.
+        // that means the CLI never ran; held until the CLI has been reaped.
         let (child_env, daemon_token) = split_daemon_token(&request.env);
         let token_file = match daemon_token {
             Some(token) => Some(RunTokenFile::write(token)?),
@@ -327,8 +373,8 @@ impl CommandRunner for ClaudeCliRunner {
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-        // kill_on_drop turns an aborted awaiting-task (cancel/timeout, Task 4) into the OS `claude`
-        // process actually dying. DO NOT drop this line — Chunk 5 Task 1 adds `--model` and preserves it.
+        // kill_on_drop turns an aborted awaiting-task (cancel/timeout) into the OS `claude`
+        // process actually dying. Direct child only; the tree is the `TreeKiller`'s job.
         cmd.kill_on_drop(true);
 
         // The ONLY `?` from here on. Everything below turns a failure into a failed RunOutcome
@@ -336,40 +382,26 @@ impl CommandRunner for ClaudeCliRunner {
         // retry cannot double-apply a mutation". A non-UTF-8 byte on stdout or a broken pipe used
         // to share that type with a spawn failure, so a run that had already worked for minutes
         // inside a worktree — and committed — was re-run from the top.
-        //
-        // Through the sandbox door, which also makes the child lead its own process group (the
-        // other half of the `TreeKiller`: off Windows a tree is killed as a GROUP).
+        // The sandbox door also makes the child lead its own process group, so off Windows the
+        // `TreeKiller` kills a GROUP.
         let crate::sandbox::Contained { killer, child } = super::request::start_cli(cmd, &request)?;
         // Re-bound child first, killer second: locals drop in reverse declaration order, and the
         // pattern above declares them the other way round.
         let mut child = child;
+        use crate::sandbox::ChildStdio as _;
         let mut tree_killer: Option<TreeKiller> = killer;
 
         // Dropped BEFORE `child` (reverse declaration order), which is what keeps this sound: tokio
         // holds the process handle for as long as `child` lives, and Windows will not reuse a pid
         // while a handle to it is open. So an armed killer always names the process we spawned.
-        //
-        // `kill_on_drop` alone terminates the direct child only. `claude` spawns its own tools —
-        // bash, cargo, git, node — and TerminateProcess on the parent orphans every one of them:
-        // a cancelled run leaves a `cargo build` holding file locks in the worktree, which is
-        // exactly what makes `git worktree remove` fail through its whole backoff afterwards.
-        // (Armed by the sandbox door, which owns the `TreeKiller`; see `tree_killer` above.)
-        // After the killer, so it drops first; lets the liveness sweep ask the OS about this process.
+        // `kill_on_drop` alone orphans the CLI's own tools (bash, cargo, git), which keep file locks
+        // in the worktree; the killer takes the whole tree.
+        // Registered after the killer so it drops first; lets the liveness sweep ask the OS about it.
         let _cli_pid = super::cli_pids::register(&request.env, child.id());
 
         // A process meant to outlive its TURN must not outlive the DAEMON.
-        //
-        // `TreeKiller` above covers being dropped, which is a thing that happens in a program that
-        // is still running. It does nothing for `TerminateProcess` — what Task Manager,
-        // `Stop-Process` and a crash all do — which runs no destructor and leaves every child
-        // alive. `process_tree` records what that costs, measured this month: two days of daemon
-        // restarts left 31 orphaned sidecars, each holding the loopback port its own replacement
-        // then died trying to bind.
-        //
-        // Every run is enrolled, one-turn ones included: a turn is bounded only while the daemon is
-        // alive to enforce it, and a hard-killed daemon left the CLI (and its cargo/git) running
-        // against a worktree the next boot then reused. `KEPT_ALIVE` is a `Litter`, so the kernel
-        // takes the whole tree down when this process goes; `TreeKiller` keeps its disarm semantics.
+        // `TreeKiller` only runs on drop; a hard-killed daemon runs no destructor. `KEPT_ALIVE` is a
+        // `Litter`, so the kernel takes the whole tree down with this process. Every run is enrolled.
         if let Some(pid) = child.id() {
             KEPT_ALIVE.adopt(pid);
         }
@@ -377,24 +409,20 @@ impl CommandRunner for ClaudeCliRunner {
         // A steerable run's turns are written in their OWN task, concurrently with the stdout loop
         // below, for the same reason stderr is drained in one: a turn written while the CLI is
         // mid-answer must not stop anything reading what it is saying.
-        //
-        // The task owns the writer, so its end closes the CLI's stdin. That is deliberate and is the
-        // whole of the lifetime rule: with no channel it ends after the opening turn, which is the
-        // one-turn run the argv path performs; with one it ends when the sender is dropped, or when
-        // the abort below reaps it.
+        // The task owns the writer, so its end closes the CLI's stdin: it ends after the opening
+        // turn with no channel, or when the sender is dropped or the abort below reaps it.
         let mut steering_task;
         if !request.steerable {
             // Plain-text prompt, then EOF. In its own task so a prompt larger than the pipe buffer
             // cannot block the stdout loop; dropping the writer at the end of the task is the EOF.
-            let mut stdin = child.stdin.take().expect("stdin piped above");
+            let mut stdin = child.take_stdin().expect("stdin piped above");
             let prompt = request.prompt.clone();
             steering_task = Some(tokio::spawn(async move {
                 let _ = stdin.write_all(prompt.as_bytes()).await;
             }));
         } else {
             let mut stdin = child
-                .stdin
-                .take()
+                .take_stdin()
                 .expect("stdin piped above when steerable");
             let opening = user_message_line(&request.prompt, &request.images);
             // A process started ahead of its first message (a conversation opened in the window):
@@ -414,11 +442,8 @@ impl CommandRunner for ClaudeCliRunner {
                     return;
                 };
                 while let Some(turn) = messages.recv().await {
-                    // Its own pictures, not none. The opening turn is no longer the only one
-                    // anybody attaches anything to: a conversation that keeps its process makes
-                    // every turn after the first arrive here.
-                    //
-                    // An interrupt is not a turn: it is one control line and carries no text.
+                    // Each turn carries its own pictures. An interrupt is not a turn: it is one
+                    // control line and carries no text.
                     let line = if turn.interrupt {
                         interrupt_line()
                     } else if let Some(task) = &turn.stop_task {
@@ -433,15 +458,12 @@ impl CommandRunner for ClaudeCliRunner {
             }));
         }
 
-        let stdout = child.stdout.take().expect("stdout piped above");
-        let stderr = child.stderr.take().expect("stderr piped above");
+        let stdout = child.take_stdout().expect("stdout piped above");
+        let stderr = child.take_stderr().expect("stderr piped above");
 
         // Drain stderr in a *concurrent* task — reading only stdout while the child writes stderr would
-        // deadlock the moment the OS stderr pipe buffer fills (spec §3.3's explicit trap).
-        //
-        // Into a shared buffer, chunk by chunk, rather than one `read_to_string`: stderr can be held
-        // open by a grandchild exactly as stdout can (see `CHILD_EXIT_STDIO_GRACE`), and a task
-        // abandoned after the grace must still leave behind what it had read.
+        // deadlock the moment the OS stderr pipe buffer fills. Read chunk by chunk into a shared
+        // buffer: a grandchild can hold stderr open, and an abandoned task must keep what it read.
         let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let mut stderr_task = tokio::spawn({
             let stderr_buf = stderr_buf.clone();
@@ -463,10 +485,7 @@ impl CommandRunner for ClaudeCliRunner {
 
         let mut lines = BufReader::new(stdout).lines();
         let mut stdout_acc = String::new();
-        let mut session_id = request
-            .session_id
-            .clone()
-            .or_else(|| request.resume_session_id.clone());
+        let mut session_id = initial_session_id(&request);
         let mut cli_session_seen = false;
         let mut cost_usd: Option<f64> = None;
         // Where one answer ends and the next begins. Held across the whole stream because that is
@@ -563,7 +582,7 @@ impl CommandRunner for ClaudeCliRunner {
                     // The earliest point a model request may be in flight — not `session_id`
                     // above, which a `hook_started` line can carry before any request. Sent before
                     // the policy check, since a run stopped by it may already have asked.
-                    // Best-effort, like `session_tx`: the watcher may be gone.
+                    // Best-effort: the watcher may be gone.
                     if let Some(request_tx) = request_tx.take() {
                         let _ = request_tx.send(());
                     }
@@ -585,18 +604,52 @@ impl CommandRunner for ClaudeCliRunner {
                 // is written down — the cost a result carries is a running total and the counts
                 // beside it are not — so it is read here even when nobody is listening for turns,
                 // rather than kept as a second account that can drift from this one.
-                //
-                // What this loop reports is unchanged: `cost_usd` is still the process's whole bill,
-                // and `usage` still describes the turn that ended last.
+                // `cost_usd` stays the process's whole bill; `usage` the turn that ended last.
                 for event in splitter.line(line.clone()) {
                     if let TurnEvent::Ended(turn) = &event {
                         // A turn that ended has no tool call left running, whatever it opened.
                         open_tools.clear();
                         turn_ended = true;
                         // `line` is the `result` that ended the turn, which is all the 429 test reads.
+                        let reset = usage_limit_reset(&line, chrono::Utc::now());
+                        let rate_limited = failed_on_rate_limit(&line) || reset.is_some();
                         super::auth_watch::report(super::auth_watch::AuthSignal::TurnEnded {
-                            rate_limited: failed_on_rate_limit(&line),
+                            rate_limited,
                         });
+                        // A plan-limit end ("You've hit your 5-hour limit · resets ...") pauses every
+                        // claude launch until its reset; the watch persists it and the gate in
+                        // `create_run_with_policy` refuses with "try later".
+                        if let Some(until) = crate::execution::runs::limit_brake::pause_until(
+                            &line,
+                            chrono::Utc::now(),
+                        ) {
+                            super::auth_watch::report(
+                                super::auth_watch::AuthSignal::UsageLimited { until },
+                            );
+                        } else if !rate_limited
+                            && serde_json::from_str::<serde_json::Value>(line.trim())
+                                .ok()
+                                .and_then(|event| event.get("is_error").and_then(|f| f.as_bool()))
+                                != Some(true)
+                        {
+                            // A turn that succeeded proves the limit is over, so a pause set on a
+                            // guessed reset does not outlive it.
+                            super::auth_watch::report(super::auth_watch::AuthSignal::UsageOk);
+                        }
+                        // A pooled account that hit its limit mid-session is marked exhausted, so
+                        // the next pick skips it; the reset is the CLI's when it named one.
+                        if rate_limited
+                            && let (Some(engine), _) = super::fold::events_of(&line)
+                            && let Some(account) = crate::accounts::account_of(&request.env)
+                        {
+                            super::auth_watch::report(
+                                super::auth_watch::AuthSignal::AccountLimited {
+                                    engine,
+                                    account: account.to_owned(),
+                                    resets_at: reset.flatten(),
+                                },
+                            );
+                        }
                         usage = turn.usage;
                         if turn.cost_usd.is_some() {
                             cost_usd = Some(splitter.spent());
@@ -651,9 +704,11 @@ impl CommandRunner for ClaudeCliRunner {
                 None
             }
         };
-        // Reaped, so the process is gone and there is nothing left to kill.
+        // The CLI is reaped and stdout has ended, so terminate whatever it left running (a tool's
+        // background process) rather than letting it outlive the run. Bytes the CLI already wrote
+        // to stderr stay readable in the pipe after its writers die, so the drain below loses none.
         if let Some(killer) = tree_killer.as_mut() {
-            killer.disarm();
+            killer.reap();
         }
 
         // The CLI has been reaped, so whatever still holds stderr open is a descendant of it; give the
@@ -734,11 +789,8 @@ impl CommandRunner for ClaudeCliRunner {
             (None, None, None, None) if !orphaned.is_empty() => -1,
             (None, None, None, None) => {
                 let code = status.and_then(|status| status.code());
-                if exits_zero_without_a_result(code, turn_ended, request.steerable) {
-                    stderr_str.push_str(
-                        "\nnucleos: the CLI exited 0 without a `result` event; the turn never \
-                         reported an end, so the run is not recorded as completed\n",
-                    );
+                if super::fold::exits_zero_without_a_result(code, turn_ended, request.steerable) {
+                    stderr_str.push_str(super::fold::NO_RESULT_NOTE);
                     -1
                 } else {
                     code.unwrap_or(-1)
@@ -766,32 +818,6 @@ impl CommandRunner for ClaudeCliRunner {
             compacted,
             model_requested: init_seen,
         })
-    }
-}
-
-/// Whether a clean exit is not to be believed: the CLI said 0 but never emitted the `result` event
-/// that closes a turn, so the stream was cut short (a crash after flush, a killed pipe). A steerable
-/// run is exempt because its process may legitimately be closed between turns; a cancelled run never
-/// gets here, its future is dropped.
-fn exits_zero_without_a_result(code: Option<i32>, turn_ended: bool, steerable: bool) -> bool {
-    code == Some(0) && !turn_ended && !steerable
-}
-
-#[cfg(test)]
-mod exit_without_result_tests {
-    use super::exits_zero_without_a_result;
-
-    #[test]
-    fn a_zero_exit_with_no_result_is_not_a_success() {
-        assert!(exits_zero_without_a_result(Some(0), false, false));
-    }
-
-    #[test]
-    fn a_result_a_steerable_run_or_a_real_failure_keeps_its_own_code() {
-        assert!(!exits_zero_without_a_result(Some(0), true, false));
-        assert!(!exits_zero_without_a_result(Some(0), false, true));
-        assert!(!exits_zero_without_a_result(Some(1), false, false));
-        assert!(!exits_zero_without_a_result(None, false, false));
     }
 }
 
@@ -936,6 +962,21 @@ mod stdio_grace_tests {
 mod tests {
     use super::*;
 
+    /// Claude takes its session id from the caller (the pre-generated uuid of the run row) before
+    /// any stream line arrives; only without one does it fall back to the resumed id.
+    #[test]
+    fn claude_keeps_its_pregenerated_id() {
+        let mut request = crate::execution::runner::request::neutral_request("hi");
+        request.session_id = Some("pregenerated-uuid".to_string());
+        request.resume_session_id = Some("resumed".to_string());
+        assert_eq!(
+            initial_session_id(&request).as_deref(),
+            Some("pregenerated-uuid")
+        );
+        request.session_id = None;
+        assert_eq!(initial_session_id(&request).as_deref(), Some("resumed"));
+    }
+
     /// A workflow node id the runner has no role for (finding 8: "the default of each") routes
     /// nowhere, even when every configured role is set.
     #[test]
@@ -974,6 +1015,79 @@ mod tests {
                     )
                     .await;
                 assert!(outcome.is_err(), "the missing binary fails the spawn");
+            });
+        assert_eq!(launches, 1);
+    }
+
+    fn test_runner() -> ClaudeCliRunner {
+        ClaudeCliRunner {
+            model: "claude-sonnet-5".to_string(),
+            plan_model: None,
+            review_model: None,
+            resolve_model: None,
+            resolve_effort: None,
+        }
+    }
+
+    /// A refusal from the exec gate is an `Err("try later: ...")` and nothing is launched.
+    #[test]
+    fn refused_exec_returns_try_later_and_spawns_nothing() {
+        let runner = test_runner();
+        let launches =
+            super::super::request::launches_with_missing_bin("NUCLEOS_CLAUDE_BIN", async {
+                use crate::execution::runs::limit_brake;
+                let pool = crate::testdb::fresh_pool().await;
+                limit_brake::record_pause(&pool, chrono::Utc::now() + chrono::Duration::hours(1))
+                    .await
+                    .unwrap();
+                let (session_tx, _session_rx) = tokio::sync::mpsc::unbounded_channel();
+                let transcript = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+
+                let outcome = limit_brake::with_test_pool(
+                    pool,
+                    runner.run_prompt(
+                        super::super::request::neutral_request("hello"),
+                        session_tx,
+                        transcript,
+                    ),
+                )
+                .await;
+
+                let error = outcome.expect_err("a paused gate refuses the exec");
+                assert!(error.to_string().contains("try later"), "{error}");
+            });
+        assert_eq!(launches, 0, "a refused exec never reaches the CLI door");
+    }
+
+    /// An admitted exec leaves its ledger row finished with the outcome. The missing binary makes
+    /// the exec fail, and a failed exec is recorded as `error`.
+    #[test]
+    fn finished_exec_updates_its_ledger_row() {
+        let runner = test_runner();
+        let launches =
+            super::super::request::launches_with_missing_bin("NUCLEOS_CLAUDE_BIN", async {
+                use crate::execution::runs::limit_brake;
+                let pool = crate::testdb::fresh_pool().await;
+                let (session_tx, _session_rx) = tokio::sync::mpsc::unbounded_channel();
+                let transcript = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+
+                let outcome = limit_brake::with_test_pool(
+                    pool.clone(),
+                    runner.run_prompt(
+                        super::super::request::neutral_request("hello"),
+                        session_tx,
+                        transcript,
+                    ),
+                )
+                .await;
+                assert!(outcome.is_err(), "the missing binary fails the exec");
+
+                let rows: Vec<(i64, Option<String>)> =
+                    sqlx::query_as("SELECT user_turn, outcome FROM claude_launches")
+                        .fetch_all(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(rows, vec![(0, Some("error".to_string()))]);
             });
         assert_eq!(launches, 1);
     }

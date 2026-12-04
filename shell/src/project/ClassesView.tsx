@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { DAEMON_NAME } from "../copy";
 import { useFileItems, type FileItems, type ItemMember } from "../data/project-map";
-import { ErrorNote, Select } from "../ui";
+import { ErrorNote, Select, Skeleton } from "../ui";
 
 /**
  * The shapes one Rust file declares, drawn as boxes: a struct lists its fields, an enum its
@@ -17,14 +17,17 @@ export function ClassesView({ projectId, modules }: { projectId: string; modules
 
   if (path === null) {
     return (
-      <p className="m-0 text-sm text-text-muted">
-        This project has no Rust file to draw classes from.
+      <p
+        className="ws-map-quiet"
+        title="This project has no Rust file to draw classes from."
+      >
+        No Rust file
       </p>
     );
   }
   return (
-    <div className="flex flex-col gap-4">
-      <label className="flex items-baseline gap-2 text-sm">
+    <div className="ws-map-stack">
+      <label className="ws-map-pick">
         File
         <Select aria-label="File" value={path} onChange={(event) => setPicked(event.target.value)}>
           {rust.map((candidate) => (
@@ -39,7 +42,7 @@ export function ClassesView({ projectId, modules }: { projectId: string; modules
           The {DAEMON_NAME} could not read the items of {path}.
         </ErrorNote>
       ) : items.data === undefined ? (
-        <p className="text-sm text-text-faint">Reading {path}…</p>
+        <Skeleton label={`Reading ${path}`} variant="lines" lines={3} />
       ) : (
         <Diagram file={items.data} />
       )}
@@ -62,29 +65,29 @@ function Diagram({ file }: { file: FileItems }) {
     byOwner.set(member.owner, [...(byOwner.get(member.owner) ?? []), member]);
   }
   return (
-    <div className="flex flex-col gap-4">
+    <div className="ws-map-stack">
       {boxes.length === 0 ? (
-        <p className="m-0 text-sm text-text-muted">This file declares no struct, enum or trait.</p>
+        <p className="ws-map-quiet">This file declares no struct, enum or trait.</p>
       ) : (
-        <div className="flex flex-wrap gap-3">
+        <div className="ws-map-ground ws-map-boxes">
           {boxes.map((box) => (
             <section
               key={box.id}
               aria-label={box.name}
-              className="min-w-40 rounded border border-border p-2 text-sm"
+              className="ws-map-box"
             >
-              <h3 className="m-0 text-sm">
+              <h3 className="ws-map-box-name">
                 {box.name}
-                <span className="ml-2 text-text-faint">
+                <span className="ws-map-box-kind">
                   {box.kind === "contract" ? "trait" : box.exported ? "pub" : "private"}
                 </span>
               </h3>
-              <ul className="m-0 mt-1 list-none p-0">
+              <ul className="ws-map-members">
                 {(byOwner.get(box.id) ?? []).map((member) => (
-                  <li key={`${member.name}:${member.line}`} className="flex gap-2">
+                  <li key={`${member.name}:${member.line}`}>
                     <span>{member.name}</span>
                     {member.ty === null ? null : (
-                      <span className="text-text-faint">{member.ty}</span>
+                      <span className="ws-map-faint">{member.ty}</span>
                     )}
                   </li>
                 ))}
@@ -94,29 +97,41 @@ function Diagram({ file }: { file: FileItems }) {
         </div>
       )}
       {relations.length === 0 ? null : (
-        <section aria-label="Relations">
-          <h3 className="m-0 text-sm">Relations</h3>
-          <ul className="m-0 list-none p-0 text-sm">
+        <section aria-label="Relations" className="ui-panel">
+          <div className="ui-panel-head">
+            <h3 className="ui-panel-title">Relations</h3>
+            <div className="ui-panel-aside">
+              <span className="ws-figure">{relations.length}</span>
+            </div>
+          </div>
+          <ul className="ws-list">
             {relations.map((relation) => (
-              <li key={`${relation.from}>${relation.to}`}>
-                {`${relation.from} → ${relation.to}`}
+              <li key={`${relation.from}>${relation.to}`} className="ws-li">
+                <span className="ws-li-name ws-mono">{`${relation.from} → ${relation.to}`}</span>
               </li>
             ))}
           </ul>
         </section>
       )}
       {uses.length === 0 ? null : (
-        <section aria-label="Uses">
-          <h3 className="m-0 text-sm">Uses</h3>
-          <ul className="m-0 list-none p-0 text-sm">
+        <section aria-label="Uses" className="ui-panel">
+          <div className="ui-panel-head">
+            <h3 className="ui-panel-title">Uses</h3>
+            <div className="ui-panel-aside">
+              <span className="ws-figure">{uses.length}</span>
+            </div>
+          </div>
+          <ul className="ws-list">
             {uses.map((use) => (
-              <li key={`${use.path}:${use.line}`}>{use.path}</li>
+              <li key={`${use.path}:${use.line}`} className="ws-li">
+                <span className="ws-li-name ws-mono">{use.path}</span>
+              </li>
             ))}
           </ul>
         </section>
       )}
       {file.missed.length === 0 ? null : (
-        <p className="m-0 text-sm text-text-faint">
+        <p className="ws-map-note">
           {`Not seen by the reader: ${file.missed.join("; ")}`}
         </p>
       )}

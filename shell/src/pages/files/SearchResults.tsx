@@ -1,5 +1,5 @@
 import { formatBytes, useFileSearch, type Hit } from "../../data/files";
-import { Button, Count, Panel, Quiet, RelativeTime, Row, Rows, Skeleton, StaleNote } from "../../ui";
+import { Button, Count, Panel, RelativeTime, Row, Rows, Skeleton, StateView, StaleNote } from "../../ui";
 import { RefusalOrError, SEARCH_SENTENCES } from "./shared";
 
 /* -------------------------------------------------------------- search -- */
@@ -10,8 +10,11 @@ export function SearchResults({
   onOpenFile,
   onReveal,
   onContextMenu,
+  onClear,
 }: {
   result: ReturnType<typeof useFileSearch>;
+  /** Empties the search box, which closes this panel. */
+  onClear: () => void;
   onOpenFolder: (path: string) => void;
   /** The table's own open: a hit is the same file, and it used to download instead. */
   onOpenFile: (path: string) => void;
@@ -36,11 +39,25 @@ export function SearchResults({
           here the sentence IS what the panel has to say, and an answer set
           fainter than the labels around it reads as failure rather than as
           emptiness. The wait above keeps the faint rung for the same reason. */}
-      {result.data !== undefined && hits.length === 0 && <Quiet says="nothing under this folder matches." />}
+      {result.data !== undefined && hits.length === 0 && (
+        <StateView
+          kind="empty"
+          size="inline"
+          title="No matches"
+          action={
+            <Button variant="ghost" onClick={onClear}>
+              Clear search
+            </Button>
+          }
+        />
+      )}
       {result.data?.truncated === true && (
-        <p className="fi-truncated" role="status">
-          stopped early: this search hit the daemon's own ceiling before finishing the whole tree. Narrow it to
-          see everything.
+        <p
+          className="fi-truncated"
+          role="status"
+          title="This search hit the daemon's own ceiling before finishing the whole tree. Narrow it to see everything."
+        >
+          Stopped early
         </p>
       )}
       {hits.length > 0 && (

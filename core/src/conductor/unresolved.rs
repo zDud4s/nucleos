@@ -1,8 +1,8 @@
 //! The ticks a launch key stays reserved without a run, counted so the silence ends.
 //!
 //! A handoff continuation whose launch answers `NodeRunError::Unresolved` (the key is reserved but
-//! holds no run id) used to be skipped with no trace, tick after tick, for as long as the daemon ran:
-//! only a boot cleared such a reservation. Now each such tick is counted per node in
+//! holds no run id) must not be skipped with no trace, tick after tick, for as long as the daemon runs
+//! (only a boot clears such a reservation). So each such tick is counted per node in
 //! `node_watchdog.unresolved_ticks`, and at [`UNRESOLVED_CAP`] the reservation is cleared, as boot
 //! recovery would, and a feed line says so. The count restarts from zero after a clear or a launch.
 

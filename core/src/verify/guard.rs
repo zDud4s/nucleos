@@ -1,9 +1,9 @@
 //! Whether a shell line is a verification use under a project's test map.
 //!
-//! F2b step 1 (spec 2026-10-05 §4.5/§4.6): a line counts as verification when it runs a
-//! `tools:` program minus that tool's `allow` subcommands, a `gate_entrypoints:` script, or the
-//! project's gate command / a group's `command` by exact argv, after the §4.6 normalization
-//! (env prefixes, `time`/`nice`/`xargs`, shell wrappers, the broker, runners, project wrappers).
+//! A line counts as verification when it runs a `tools:` program minus that tool's `allow`
+//! subcommands, a `gate_entrypoints:` script, or the project's gate command / a group's `command`
+//! by exact argv, after normalization (env prefixes, `time`/`nice`/`xargs`, shell wrappers, the
+//! broker, runners, project wrappers).
 //!
 //! Observe-only and pure: no disk, no database, no process. It decides nothing — the caller
 //! records what it finds.
@@ -119,7 +119,7 @@ pub fn detect(
 }
 
 /// PURE: the one map `detect` reads when a run's worktree map and the target's map both exist
-/// (spec 2026-10-05 §3.4 defence 5). The agent owns the worktree's file, so it can only add to
+/// The agent owns the worktree's file, so it can only add to
 /// what the target already guards, never subtract.
 ///
 /// Tools listed in either map stay listed, keys folded to lowercase (the lookup is

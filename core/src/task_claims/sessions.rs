@@ -1,4 +1,4 @@
-//! Interactive sessions and the notices they are owed (spec task-claims section 2).
+//! Interactive sessions and the notices they are owed.
 //!
 //! The hooks send `(session_id, cwd)` on every PreToolUse and PostToolUse. `touch_session` registers it
 //! and renews the lease of every claim the session still holds; `take_notices` answers "what happened
@@ -16,7 +16,7 @@ use std::path::Path;
 
 /// Registers (or refreshes) a session and renews every claim it holds that has not already lapsed.
 ///
-/// A lapsed lease is NOT revived: the spec renews "live" claims only, and a session that went silent
+/// A lapsed lease is NOT revived: only "live" claims are renewed, and a session that went silent
 /// past the lease learns of it through `take_notices` if somebody took the task. A session registered
 /// for the first time starts its cursor at the current end of the event log, so it is not told about
 /// history that predates it.
@@ -82,18 +82,21 @@ pub async fn register_pseudo(
     Ok(())
 }
 
-/// Was `session_id` registered from this worktree? Plan B validates a session id passed by an agent
-/// against this: the id must have been seen coming from the very worktree the MCP box serves.
+/// Was `session_id` registered from a checkout of this project? The MCP box validates a session id passed
+/// by an agent against this: the id must have been seen by a hook in the project the MCP box serves.
+/// The worktree is NOT compared: `task_sessions` keeps the cwd of the session's LAST hook call, and an
+/// interactive session that `cd`s into another worktree of the project (a conductor driving one)
+/// would otherwise never match the worktree its MCP box serves, whatever it retried.
 pub async fn session_seen_in(
     pool: &SqlitePool,
     session_id: &str,
-    worktree: &str,
+    project_id: &str,
 ) -> sqlx::Result<bool> {
     let found: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM task_sessions WHERE session_id = ? AND worktree = ?)",
+        "SELECT EXISTS(SELECT 1 FROM task_sessions WHERE session_id = ? AND project_id = ?)",
     )
     .bind(session_id)
-    .bind(worktree)
+    .bind(project_id)
     .fetch_one(pool)
     .await?;
     Ok(found != 0)
@@ -330,7 +333,7 @@ async fn worktree_key_of(path: &str) -> Option<String> {
 }
 
 /// The sessions whose verify ticket inherited an incident that just closed are owed "#N resolved at
-/// <sha>, rebase and re-verify" (spec section 3, "Aviso de fecho"). A `done` event is read for ANY
+/// <sha>, rebase and re-verify". A `done` event is read for ANY
 /// holder; the session that held the incident gets `IncidentClosed` instead and is skipped here.
 /// The `verify_requests.worktree` is git's toplevel and `task_sessions.worktree` is what the hook sent:
 /// both are canonicalised and compared by `worktree_key`; a ticket whose worktree is gone is skipped.
@@ -612,12 +615,12 @@ mod tests {
             Some(stamp(t0() - secs(5))),
             "a lapsed lease is not revived"
         );
-        assert!(session_seen_in(&pool, "s1", "/wt/s1").await.unwrap());
+        assert!(session_seen_in(&pool, "s1", "p").await.unwrap());
         assert!(
-            !session_seen_in(&pool, "s1", "/wt/elsewhere").await.unwrap(),
-            "only the worktree it was seen in"
+            !session_seen_in(&pool, "s1", "other-project").await.unwrap(),
+            "only the project it was seen in"
         );
-        assert!(!session_seen_in(&pool, "ghost", "/wt/s1").await.unwrap());
+        assert!(!session_seen_in(&pool, "ghost", "p").await.unwrap());
     }
 
     #[tokio::test]
@@ -1165,11 +1168,14 @@ mod tests {
         let pool = pool().await;
         let id = offerable_ticket(&pool, "s1").await;
         offers::route(&pool, id, t0()).await.unwrap();
-        store::claim_by_id(&pool, id, &holder("s2"), t0() + secs(1))
+        // A live offer binds, so another session can only take the ticket once the offer has expired.
+        let later = t0() + secs(crate::task_claims::store::assignment::OFFER_TTL_SECONDS + 1);
+        let outcome = store::claim_by_id(&pool, id, &holder("s2"), later)
             .await
             .unwrap();
+        assert!(matches!(outcome, ClaimOutcome::Won { .. }), "{outcome:?}");
 
-        let notices = take_notices(&pool, "s1", HolderKind::Session, "s1", t0() + secs(2))
+        let notices = take_notices(&pool, "s1", HolderKind::Session, "s1", later + secs(1))
             .await
             .unwrap();
         assert!(

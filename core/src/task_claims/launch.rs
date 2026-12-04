@@ -1,5 +1,4 @@
-//! Automatic launch of a ticket nobody took (spec 2026-11-06-tickets-globais, "automatic launch, cap
-//! 2, then parking").
+//! Automatic launch of a ticket nobody took (cap 2, then parking).
 //!
 //! Every minute `run_launch_loop` runs [`tick`]: first the sweep (`store::reopen_lapsed`, so a claim
 //! whose holder died counts as free), then, for every `open` ticket that is not parked, the pure
@@ -8,7 +7,11 @@
 //! the owner is asked, through an ownerless decision, to pick an owner or close it. The cap counts
 //! every row of the key, closed ones included, so a problem that keeps coming back is not relaunched
 //! forever. `master-red`, `migration:` and `direct-write:` tickets have their own owners and are never
-//! touched here.
+//! touched here. Nor is a ticket whose tree job `ticket-<id>-<k>` has not finished, whatever its claim
+//! says.
+//!
+//! A due ticket whose subject is gone (`vanished::close_if_vanished`) is closed with that reason
+//! instead of launched.
 //!
 //! A launch is a single flight on `launch_attempts`: the attempt is counted before the launcher runs,
 //! and a launch that fails still counts.
@@ -23,6 +26,8 @@ use sqlx::SqlitePool;
 
 use super::competence;
 use super::store;
+use super::store::assignment::reserved_tree;
+use super::vanished;
 use super::{MASTER_RED_KEY, Status, TaskRow};
 use crate::execution::wave::stamp;
 use crate::state::AppState;
@@ -41,6 +46,7 @@ const MIGRATION_PREFIX: &str = "migration:";
 const DIRECT_WRITE_PREFIX: &str = "direct-write:";
 /// Keys that belong to a spec's own tree.
 const SPEC_ITEM_PREFIX: &str = "spec-item:";
+const CI_RED_PREFIX: &str = "ci-red:";
 
 /// What a launch asks for: one branch with no sub-nodes, or a full tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +98,10 @@ fn package_of(path: &str) -> &str {
 /// `Leaf` when the ticket's paths span at most one package and it carries no spec; `Tree` otherwise.
 pub fn launch_kind(task: &TaskRow) -> LaunchKind {
     let has_spec = !matches!(task.detail.get("spec"), None | Some(Value::Null));
-    if has_spec || task.key.as_str().starts_with(SPEC_ITEM_PREFIX) {
+    if has_spec
+        || task.key.as_str().starts_with(SPEC_ITEM_PREFIX)
+        || task.key.as_str().starts_with(CI_RED_PREFIX)
+    {
         return LaunchKind::Tree;
     }
     let packages: BTreeSet<&str> = task
@@ -110,12 +119,16 @@ pub fn launch_kind(task: &TaskRow) -> LaunchKind {
 
 /// False for the keys whose owners are decided elsewhere: `master-red` (verify and the postgate) and
 /// `migration:` (the branch the land gate refused) and `direct-write:` (the owner resolves it), and
-/// `release-diverged` (the release branch moved outside the promotion; the incident needs the owner).
+/// `release-diverged` (the release branch moved outside the promotion; the incident needs the owner),
+/// and `remote-diverged:` (the remote branch split from the local green sha; only the owner decides
+/// which history wins). `ci-red:` is launchable here; whether one actually launches is the ticket's
+/// `detail.auto_fix` (see [`due`]).
 pub fn auto_launchable(key: &str) -> bool {
     key != MASTER_RED_KEY
         && key != crate::task_claims::keys::TaskKey::release_diverged().as_str()
         && !key.starts_with(MIGRATION_PREFIX)
         && !key.starts_with(DIRECT_WRITE_PREFIX)
+        && !key.starts_with("remote-diverged:")
 }
 
 fn parse(at: &str) -> Option<DateTime<Utc>> {
@@ -138,6 +151,12 @@ pub fn due(task: &TaskRow, history: &KeyHistory, all_declined: bool, now: DateTi
     if !auto_launchable(task.key.as_str())
         || task.status != Status::Open
         || task.parked_at.is_some()
+    {
+        return Due::No;
+    }
+    // `auto_fix: false` (explicit) means the owner wants a ci-red incident reported, not fixed.
+    if task.key.as_str().starts_with(CI_RED_PREFIX)
+        && task.detail.get("auto_fix") == Some(&Value::Bool(false))
     {
         return Due::No;
     }
@@ -202,6 +221,9 @@ pub async fn tick(
     now: DateTime<Utc>,
 ) -> sqlx::Result<()> {
     store::reopen_lapsed(pool, now).await?;
+    if let Err(error) = super::offer_sweep::sweep(pool, now).await {
+        tracing::warn!(%error, "offer sweep failed");
+    }
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM task_claims WHERE status = 'open' AND parked_at IS NULL ORDER BY id",
     )
@@ -227,13 +249,72 @@ async fn step(
     if !auto_launchable(task.key.as_str()) {
         return Ok(());
     }
+    // A tree still working on the ticket outlives the claim of the node run that held it (the sweep
+    // reopens it): neither launch another one nor park.
+    let mut conn = pool.acquire().await?;
+    let reserved = reserved_tree(&mut conn, task.id).await?;
+    drop(conn);
+    if reserved.is_some() {
+        return Ok(());
+    }
     let history = key_history(pool, &task, now).await?;
     let declined = all_declined(pool, &task, now).await?;
     match due(&task, &history, declined, now) {
         Due::No => Ok(()),
+        // The claim lapses when its holder (a session lease, a run) ends, but the tree it was
+        // launched as may still be running (mid-merge, say): no second tree for the same ticket.
+        Due::Launch if ticket_tree_is_live(pool, task.id).await? => Ok(()),
+        // At the project-wide cap of live leaves the pass is skipped before the attempt is counted:
+        // the ticket keeps its launches and is looked at again on the next tick.
+        Due::Launch if project_at_global_cap(pool, &task.project_id).await => Ok(()),
+        // The project already holds its limit of live leaves across all trees: this automatic launch
+        // waits its turn, without counting an attempt.
+        Due::Launch if global_leaves_full_for(pool, &task.project_id).await => Ok(()),
+        // A ticket whose subject is gone is closed with that reason instead of getting a tree. The
+        // check fails open: what it cannot tell still launches.
+        Due::Launch if vanished::close_if_vanished(pool, &task, now).await? => Ok(()),
         Due::Launch => launch(pool, launcher, &task, now).await,
         Due::Park => park(pool, &task, now).await,
     }
+}
+
+/// Whether the project of `project_id` already runs its global cap of live leaves. A project with
+/// no recorded root, or a read that fails, is never at the cap: the throttle must not stop a launch
+/// it cannot measure.
+async fn project_at_global_cap(pool: &SqlitePool, project_id: &str) -> bool {
+    let root: Option<String> =
+        sqlx::query_scalar("SELECT project_root FROM autopilot_state WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some(root) = root.filter(|root| !root.trim().is_empty()) else {
+        return false;
+    };
+    let live = crate::tree_job::http::project_live_branches(pool, &root).await;
+    crate::tree_job::http::global_cap_reached(live, crate::tree_job::http::global_cap(&root))
+}
+
+/// Whether `project_id` already holds its global limit of live leaves. Fails open: a project with no
+/// registered root, or an unreadable store, never defers a launch.
+async fn global_leaves_full_for(pool: &SqlitePool, project_id: &str) -> bool {
+    match crate::governance::autopilot::root_of(pool, project_id).await {
+        Ok(Some(root)) => crate::tree_job::budget::global_leaves_full(pool, &root).await,
+        _ => false,
+    }
+}
+
+/// Whether a tree launched for ticket `id` (`ticket-<id>-<attempt>`) has not finished yet. Every end
+/// of a tree (landing, abandon, held) sets its state to `finished`.
+async fn ticket_tree_is_live(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
+    let found: i64 =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tree_jobs WHERE id GLOB ? AND state != ?)")
+            .bind(format!("ticket-{id}-[0-9]*"))
+            .bind(crate::tree_job::model::JOB_TERMINAL_STATE)
+            .fetch_one(pool)
+            .await?;
+    Ok(found != 0)
 }
 
 /// Counts the attempt first (compare-and-swap on the count read with the row: a second tick that read
@@ -271,6 +352,25 @@ async fn launch(
 /// Parks the ticket (single flight on `parked_at`), records `parked` and asks the owner. The decision
 /// is fail-open: the ticket stays parked and the error is logged.
 async fn park(pool: &SqlitePool, task: &TaskRow, now: DateTime<Utc>) -> sqlx::Result<()> {
+    let note = format!("{MAX_AUTO_LAUNCHES} launches left it unowned");
+    let question = format!(
+        "Ticket #{} {} {} was launched twice and nobody fixed it. Pick an owner or close it.",
+        task.id,
+        task.key.as_str(),
+        task.title
+    );
+    park_with(pool, task, now, &note, &question).await
+}
+
+/// [`park`] with its own event note and owner question (the offer sweep parks keys that were never
+/// launched).
+pub(super) async fn park_with(
+    pool: &SqlitePool,
+    task: &TaskRow,
+    now: DateTime<Utc>,
+    note: &str,
+    question: &str,
+) -> sqlx::Result<()> {
     let won =
         sqlx::query("UPDATE task_claims SET parked_at = ? WHERE id = ? AND parked_at IS NULL")
             .bind(stamp(now))
@@ -281,63 +381,20 @@ async fn park(pool: &SqlitePool, task: &TaskRow, now: DateTime<Utc>) -> sqlx::Re
     if won == 0 {
         return Ok(());
     }
-    let note = format!("{MAX_AUTO_LAUNCHES} launches left it unowned");
-    store::record_event(pool, task.id, "parked", None, &note, now).await?;
-    let question = format!(
-        "Ticket #{} {} {} was launched twice and nobody fixed it. Pick an owner or close it.",
-        task.id,
-        task.key.as_str(),
-        task.title
-    );
+    store::record_event(pool, task.id, "parked", None, note, now).await?;
     let decision_id = format!("ticket-{}", task.id);
     if let Err(error) =
-        crate::tree_job::decisions::ask_ownerless(pool, &decision_id, &question).await
+        crate::tree_job::decisions::ask_ownerless(pool, &decision_id, question).await
     {
         tracing::warn!(%error, task_id = task.id, "could not ask the owner about a parked ticket");
     }
     Ok(())
 }
 
-/// Every stored report of the ticket: its text and its paths.
-async fn reports_of(pool: &SqlitePool, task_id: i64) -> sqlx::Result<Vec<(String, Vec<String>)>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT detail, paths FROM task_claim_reports WHERE task_id = ? ORDER BY id",
-    )
-    .bind(task_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(detail, paths)| {
-            let paths = serde_json::from_str::<Vec<String>>(&paths).unwrap_or_default();
-            (detail, paths)
-        })
-        .collect())
-}
-
-/// The goal of the launched tree: the title, every report, the paths and the claim to take first.
-fn goal_of(task: &TaskRow, reports: &[(String, Vec<String>)], kind: LaunchKind) -> String {
-    let mut goal = format!("Fix ticket #{}: {}\n", task.id, task.title);
-    if !reports.is_empty() {
-        goal.push_str("\nReports:\n");
-        for (detail, paths) in reports {
-            goal.push_str(&format!("- {detail}"));
-            if !paths.is_empty() {
-                goal.push_str(&format!(" (paths: {})", paths.join(", ")));
-            }
-            goal.push('\n');
-        }
-    }
-    let paths: BTreeSet<&str> = task
-        .guard_paths
-        .iter()
-        .chain(&task.hint_paths)
-        .map(String::as_str)
-        .collect();
-    if !paths.is_empty() {
-        let paths: Vec<&str> = paths.into_iter().collect();
-        goal.push_str(&format!("\nPaths: {}\n", paths.join(", ")));
-    }
+/// The goal of the launched tree: the title, the ticket's context block (identity, paths, latest
+/// reports, what "done" means) and the claim to take first.
+fn goal_of(task: &TaskRow, block: &str, kind: LaunchKind) -> String {
+    let mut goal = format!("Fix ticket #{}: {}\n\n{block}\n", task.id, task.title);
     if kind == LaunchKind::Leaf {
         goal.push_str("\nKeep it to one branch, no sub-nodes.\n");
     }
@@ -367,20 +424,46 @@ impl TicketLauncher for DaemonTicketLauncher {
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("project {} has no registered root", task.project_id))?;
-        let reports = reports_of(pool, task.id)
+        let block = super::ticket_context::block(pool, task)
             .await
             .map_err(|error| error.to_string())?;
         let id = format!("ticket-{}-{attempt}", task.id);
-        let body = json!({
-            "id": id,
-            "goal": goal_of(task, &reports, kind),
-            "feature_branch": format!("fix/ticket-{}", task.id),
-            "project_root": root,
-            "project_id": task.project_id,
-        });
+        let body = tree_body(task, &id, goal_of(task, &block, kind), &root);
         post_tree(&self.state, body).await?;
         Ok(id)
     }
+}
+
+/// The `POST /trees` body of a ticket's tree. `land: integration` makes a finished tree land
+/// `fix/ticket-N` on the integration branch; without it the tree defaults to `hold`, finishes held,
+/// and the ticket is reopened with the fix never landed (ticket #280).
+fn tree_body(task: &TaskRow, id: &str, goal: String, root: &str) -> Value {
+    let name = task.title.trim();
+    let title: String = if name.is_empty() {
+        format!("Fix ticket {}", task.id)
+    } else {
+        format!("Fix ticket {}: {name}", task.id)
+    }
+    .chars()
+    .take(crate::tree_job::http::LAUNCH_TITLE_MAX)
+    .collect();
+    let purpose: String = format!(
+        "Fixes ticket {} and lands the fix on the integration branch.",
+        task.id
+    )
+    .chars()
+    .take(crate::tree_job::http::LAUNCH_PURPOSE_MAX)
+    .collect();
+    json!({
+        "id": id,
+        "goal": goal,
+        "title": title,
+        "purpose": purpose,
+        "feature_branch": format!("fix/ticket-{}", task.id),
+        "project_root": root,
+        "project_id": task.project_id,
+        "land": "integration",
+    })
 }
 
 async fn post_tree(state: &AppState, body: Value) -> Result<(), String> {
@@ -422,6 +505,7 @@ pub async fn run_launch_loop(state: AppState) {
         if let Err(error) = tick(&state.pool, &launcher, Utc::now()).await {
             tracing::warn!(%error, "ticket launch tick failed");
         }
+        crate::task_claims::branch_gc::gc_all(&state.pool).await;
     }
 }
 
@@ -431,6 +515,34 @@ mod tests {
     use crate::task_claims::{ClaimOutcome, Holder, HolderKind, TaskKind, testing};
     use chrono::TimeZone;
     use std::sync::Mutex;
+
+    #[test]
+    fn the_tree_goal_carries_the_ticket_context_block_and_the_claim_line() {
+        let mut ticket = testing::row("file:core/a.rs", 7);
+        ticket.title = "the title".to_owned();
+        let block =
+            crate::task_claims::ticket_context::render(&ticket, &["first report".to_owned()]);
+        let goal = goal_of(&ticket, &block, LaunchKind::Leaf);
+        assert!(goal.starts_with("Fix ticket #7: the title\n"), "{goal}");
+        assert!(goal.contains(&block), "{goal}");
+        assert!(goal.contains("report: first report"), "{goal}");
+        assert!(goal.contains("done when: verify is green"), "{goal}");
+        assert!(goal.contains("Keep it to one branch"), "{goal}");
+        assert!(
+            goal.ends_with("Claim `file:core/a.rs` with task_claim before working.\n"),
+            "{goal}"
+        );
+        let tree = goal_of(&ticket, &block, LaunchKind::Tree);
+        assert!(!tree.contains("Keep it to one branch"), "{tree}");
+    }
+
+    #[test]
+    fn a_ticket_tree_is_launched_to_land_on_the_integration_branch() {
+        let ticket = testing::row("file:core/a.rs", 7);
+        let body = tree_body(&ticket, "ticket-7-1", "goal".to_owned(), "/root");
+        assert_eq!(body["land"], "integration", "{body}");
+        assert_eq!(body["feature_branch"], "fix/ticket-7", "{body}");
+    }
 
     fn t0() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 7, 10, 0, 0).unwrap()
@@ -586,6 +698,57 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_diverged_ticket_is_never_auto_launched() {
+        assert!(!auto_launchable("remote-diverged:master"));
+        assert!(auto_launchable("file:core/a.rs"));
+    }
+
+    #[test]
+    fn a_ci_red_ticket_is_auto_launchable_with_auto_fix_and_not_without() {
+        assert!(auto_launchable("ci-red:master"));
+        let mut fixing = ticket_row("ci-red:master", t0() - mins(10));
+        fixing.detail = json!({ "auto_fix": true });
+        assert_eq!(due(&fixing, &never(), false, t0()), Due::Launch);
+        let mut absent = ticket_row("ci-red:master", t0() - mins(10));
+        absent.detail = json!({});
+        assert_eq!(due(&absent, &never(), false, t0()), Due::Launch);
+        let mut reporting = ticket_row("ci-red:master", t0() - mins(10));
+        reporting.detail = json!({ "auto_fix": false });
+        assert_eq!(due(&reporting, &never(), false, t0()), Due::No);
+        assert_eq!(due(&reporting, &never(), true, t0()), Due::No);
+    }
+
+    #[test]
+    fn a_ci_red_ticket_launches_a_tree() {
+        let row = ticket_row("ci-red:master", t0());
+        assert!(row.hint_paths.is_empty());
+        assert_eq!(launch_kind(&row), LaunchKind::Tree);
+    }
+
+    #[test]
+    fn the_cap_parks_a_ci_red_ticket_after_two_launches() {
+        let mut row = ticket_row("ci-red:master", t0() - mins(60));
+        row.detail = json!({ "auto_fix": true });
+        assert_eq!(
+            due(&row, &launched(2, t0() - mins(10)), false, t0()),
+            Due::Park
+        );
+        assert_eq!(
+            due(&row, &launched(2, t0() - mins(5)), false, t0()),
+            Due::No
+        );
+    }
+
+    #[test]
+    fn master_red_and_direct_write_stay_excluded() {
+        assert!(!auto_launchable(MASTER_RED_KEY));
+        assert!(!auto_launchable("direct-write:master"));
+        assert!(!auto_launchable("migration:master:0286"));
+        assert!(!auto_launchable("remote-diverged:master"));
+        assert!(!auto_launchable("release-diverged"));
+    }
+
+    #[test]
     fn a_direct_write_ticket_is_never_auto_launched() {
         let key = "direct-write:master";
         assert!(!auto_launchable(key));
@@ -712,6 +875,156 @@ mod tests {
         );
     }
 
+    /// A project `alpha` rooted in a temp dir whose `speed.yaml` caps live leaves at `cap`, with one
+    /// live leaf in each of two trees. Returns the dir to keep it alive.
+    async fn busy_project(pool: &SqlitePool, cap: usize) -> tempfile::TempDir {
+        use crate::tree_job::model::{Branch, Manifest};
+        use crate::tree_job::store::{TreeJob, save};
+        let dir = tempfile::tempdir().unwrap();
+        let workflow = dir.path().join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            format!("tree:\n  max_live_branches_global: {cap}\n"),
+        )
+        .unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        sqlx::query("INSERT INTO autopilot_state (project_id, mode, project_root) VALUES ('alpha', 'active', ?)")
+            .bind(&root)
+            .execute(pool)
+            .await
+            .unwrap();
+        for id in ["busy-1", "busy-2"] {
+            let mut manifest = Manifest::new(id, "feat/x", "g", &root, &[]);
+            let mut leaf = Branch::new("leaf", &["core/x.rs".to_owned()], "core", None);
+            leaf.state = "building".to_owned();
+            manifest.branches.insert(leaf.name.clone(), leaf);
+            let job = TreeJob {
+                id: id.to_owned(),
+                root_node_id: format!("{id}-root"),
+                project_id: Some("alpha".to_owned()),
+                feature_branch: Some("feat/x".to_owned()),
+                goal: "g".to_owned(),
+                state: "open".to_owned(),
+                manifest,
+                contract: None,
+                created_at: "t".to_owned(),
+                updated_at: "t".to_owned(),
+            };
+            save(pool, &job).await.unwrap();
+        }
+        dir
+    }
+
+    #[tokio::test]
+    async fn at_the_global_cap_a_due_ticket_defers_and_keeps_its_attempts() {
+        let pool = crate::testdb::fresh_pool().await;
+        let _dir = busy_project(&pool, 2).await;
+        let id = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        let launcher = FakeLauncher::default();
+
+        tick(&pool, &launcher, t0()).await.unwrap();
+        tick(&pool, &launcher, t0() + mins(1)).await.unwrap();
+
+        assert!(launcher.calls().is_empty());
+        let row = task(&pool, id).await;
+        assert_eq!(row.launch_attempts, 0, "a deferral costs no attempt");
+        assert_eq!(row.last_launch_at, None);
+        assert!(events(&pool, id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn below_the_global_cap_a_due_ticket_launches() {
+        let pool = crate::testdb::fresh_pool().await;
+        let _dir = busy_project(&pool, 3).await;
+        let id = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        let launcher = FakeLauncher::default();
+
+        tick(&pool, &launcher, t0()).await.unwrap();
+
+        assert_eq!(launcher.calls(), [(id, LaunchKind::Leaf, 1)]);
+    }
+
+    /// Registers `root` as the root of project `alpha` and stores two open trees of it holding two
+    /// building leaves each: the project's global limit of four live leaves is full.
+    async fn fill_the_global_leaf_limit(pool: &SqlitePool, root: &str) {
+        sqlx::query("INSERT INTO autopilot_state (project_id, mode, project_root) VALUES ('alpha', 'off', ?)")
+            .bind(root)
+            .execute(pool)
+            .await
+            .unwrap();
+        for tree_id in ["full-1", "full-2"] {
+            let mut manifest =
+                crate::tree_job::model::Manifest::new(tree_id, "feat/x", "g", root, &[]);
+            for index in 0..2 {
+                let name = format!("leaf-{index}");
+                let mut branch = crate::tree_job::model::Branch::new(&name, &[], "backend", None);
+                branch.state = "building".to_owned();
+                manifest.branches.insert(name, branch);
+            }
+            let job = crate::tree_job::store::TreeJob {
+                id: tree_id.to_owned(),
+                root_node_id: format!("root-{tree_id}"),
+                project_id: None,
+                feature_branch: Some("feat/x".to_owned()),
+                goal: "g".to_owned(),
+                state: "open".to_owned(),
+                manifest,
+                contract: None,
+                created_at: "t".to_owned(),
+                updated_at: "t".to_owned(),
+            };
+            crate::tree_job::store::save(pool, &job).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_due_ticket_waits_while_the_global_leaf_limit_is_full() {
+        let pool = crate::testdb::fresh_pool().await;
+        fill_the_global_leaf_limit(&pool, "C:/Projects/global-leaf-limit-launch").await;
+        let id = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        let launcher = FakeLauncher::default();
+
+        tick(&pool, &launcher, t0()).await.unwrap();
+
+        assert!(launcher.calls().is_empty());
+        assert_eq!(task(&pool, id).await.launch_attempts, 0);
+    }
+
+    async fn insert_tree(pool: &SqlitePool, id: &str, state: &str) {
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, goal, state, manifest, created_at, updated_at)
+             VALUES (?, ?, 'g', ?, '{}', 't', 't')",
+        )
+        .bind(id)
+        .bind(format!("root-{id}"))
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_open_ticket_whose_tree_is_still_running_is_not_launched_again() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        insert_tree(&pool, &format!("ticket-{id}-1"), "running").await;
+        // A tree of another ticket whose id shares the prefix digits does not count.
+        insert_tree(&pool, &format!("ticket-{id}9-1"), "running").await;
+        let launcher = FakeLauncher::default();
+        tick(&pool, &launcher, t0()).await.unwrap();
+        assert!(launcher.calls().is_empty());
+        assert_eq!(task(&pool, id).await.launch_attempts, 0);
+        // Once the tree finished without landing, the ticket launches again.
+        sqlx::query("UPDATE tree_jobs SET state = 'finished' WHERE id = ?")
+            .bind(format!("ticket-{id}-1"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &launcher, t0() + mins(1)).await.unwrap();
+        assert_eq!(launcher.calls(), [(id, LaunchKind::Leaf, 1)]);
+    }
+
     #[tokio::test]
     async fn two_ticks_in_the_same_second_launch_once() {
         let pool = crate::testdb::fresh_pool().await;
@@ -739,6 +1052,60 @@ mod tests {
         assert!(launcher.calls().is_empty());
         assert_eq!(task(&pool, id).await.launch_attempts, 0);
         assert!(events(&pool, id).await.is_empty());
+    }
+
+    fn git(repo: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    #[tokio::test]
+    async fn a_ticket_whose_file_is_gone_is_closed_instead_of_launched() {
+        use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
+        let pool = crate::testdb::fresh_pool().await;
+        let container = space_free_tempdir("nucleos-launch-vanished-");
+        let repo = container.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        initialize_repo(&repo);
+        git(&repo, &["branch", "-M", "master"]);
+        std::fs::create_dir_all(repo.join("core")).unwrap();
+        for name in ["core/a.rs", "core/b.rs"] {
+            std::fs::write(repo.join(name), name).unwrap();
+            git(&repo, &["add", "--", name]);
+        }
+        git(&repo, &["commit", "-q", "-m", "add"]);
+        git(&repo, &["rm", "-q", "core/a.rs"]);
+        git(&repo, &["commit", "-q", "-m", "drop"]);
+        sqlx::query(
+            "INSERT INTO autopilot_state (project_id, mode, project_root, integration_branch)
+             VALUES ('alpha', 'active', ?, 'master')",
+        )
+        .bind(repo.to_string_lossy().into_owned())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let gone = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        let live = open_ticket(&pool, "file:core/b.rs", t0() - mins(11)).await;
+        let launcher = FakeLauncher::default();
+
+        tick(&pool, &launcher, t0()).await.unwrap();
+
+        assert_eq!(launcher.calls(), [(live, LaunchKind::Leaf, 1)]);
+        let closed = task(&pool, gone).await;
+        assert_eq!(closed.status, Status::Done);
+        assert_eq!(closed.launch_attempts, 0, "closing costs no attempt");
+        let note = closed.close_note.unwrap_or_default();
+        assert!(
+            note.contains("vanished: core/a.rs no longer exists on master"),
+            "note was {note:?}"
+        );
+        assert!(events(&pool, gone).await.iter().all(|e| e.0 != "launched"));
     }
 
     #[tokio::test]
@@ -888,6 +1255,48 @@ mod tests {
         assert_eq!(back_row.parked_at, Some(stamp(t0())));
         assert_eq!(back_row.launch_attempts, 0, "no third launch");
         assert_eq!(task(&pool, fresh).await.parked_at, None);
+    }
+
+    #[tokio::test]
+    async fn a_ticket_with_an_unfinished_tree_is_neither_launched_nor_parked() {
+        let pool = crate::testdb::fresh_pool().await;
+        let due = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        // The same, with the launch cap spent: the next decision would be parking.
+        let capped = open_ticket(&pool, "file:core/c.rs", t0() - mins(60)).await;
+        sqlx::query("UPDATE task_claims SET launch_attempts = 2, last_launch_at = ? WHERE id = ?")
+            .bind(stamp(t0() - mins(30)))
+            .bind(capped)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for id in [due, capped] {
+            sqlx::query(
+                "INSERT INTO tree_jobs
+                     (id, root_node_id, project_id, goal, state, manifest, created_at, updated_at)
+                 VALUES (?, ?, 'alpha', 'g', 'running', '{}', 't', 't')",
+            )
+            .bind(format!("ticket-{id}-1"))
+            .bind(format!("root-{id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let launcher = FakeLauncher::default();
+        tick(&pool, &launcher, t0()).await.unwrap();
+        assert!(launcher.calls().is_empty());
+        assert_eq!(task(&pool, due).await.launch_attempts, 0);
+        assert_eq!(task(&pool, capped).await.parked_at, None);
+        assert!(events(&pool, due).await.is_empty());
+        assert!(events(&pool, capped).await.is_empty());
+
+        sqlx::query("UPDATE tree_jobs SET state = 'finished'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &launcher, t0()).await.unwrap();
+        assert_eq!(launcher.calls(), [(due, LaunchKind::Leaf, 1)]);
+        assert_eq!(task(&pool, capped).await.parked_at, Some(stamp(t0())));
     }
 
     #[tokio::test]

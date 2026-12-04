@@ -40,6 +40,7 @@ func testServer(t *testing.T, driver browser.Driver) *httptest.Server {
 	mux.HandleFunc("/snapshot", authorized(token, snapshotHandler(driver)))
 	mux.HandleFunc("/act", authorized(token, actHandler(driver)))
 	mux.HandleFunc("/screenshot", authorized(token, screenshotHandler(driver)))
+	mux.HandleFunc("/look", authorized(token, lookHandler(driver)))
 	mux.HandleFunc("/handoff", authorized(token, handoffHandler(driver)))
 	mux.HandleFunc("/close", authorized(token, closeHandler(driver)))
 	wheelhouse, _ := driver.(browser.Wheelhouse)
@@ -71,6 +72,44 @@ func post(t *testing.T, server *httptest.Server, path string, body any, auth boo
 	return response
 }
 
+// TestLookCrossesTheWireAsBase64WithItsMime: /look answers JSON with the base64 JPEG, its mime, the
+// labels drawn and the picture's size, and refuses an unknown or missing session.
+func TestLookCrossesTheWireAsBase64WithItsMime(t *testing.T) {
+	driver := &browser.Fake{
+		FenceAttached: true,
+		Looked: browser.LookResult{
+			Image: "AAEC", MIME: "image/jpeg", Labels: []string{"e1", "e7"}, Width: 1024, Height: 768,
+		},
+	}
+	server := testServer(t, driver)
+
+	var session browser.Session
+	response := post(t, server, "/open", opening("https://example.org/"), true)
+	if err := json.NewDecoder(response.Body).Decode(&session); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+
+	response = post(t, server, "/look", SessionRequest{SessionID: string(session.ID)}, true)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("look: got %d", response.StatusCode)
+	}
+	var got browser.LookResult
+	if err := json.NewDecoder(response.Body).Decode(&got); err != nil {
+		t.Fatalf("decode look: %v", err)
+	}
+	if got.Image != "AAEC" || got.MIME != "image/jpeg" || !slices.Equal(got.Labels, []string{"e1", "e7"}) ||
+		got.Width != 1024 || got.Height != 768 {
+		t.Fatalf("look = %+v, want what the driver returned", got)
+	}
+
+	if r := post(t, server, "/look", SessionRequest{}, true); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("look without a session: got %d, want 400", r.StatusCode)
+	}
+	if r := post(t, server, "/look", SessionRequest{SessionID: "nope"}, true); r.StatusCode != http.StatusNotFound {
+		t.Fatalf("look of an unknown session: got %d, want 404", r.StatusCode)
+	}
+}
+
 // TestEveryRouteNeedsTheToken. This process drives browsers holding the owner's logged-in sessions;
 // a route that forgot the check would hand them to any local process.
 func TestEveryRouteNeedsTheToken(t *testing.T) {
@@ -85,7 +124,7 @@ func TestEveryRouteNeedsTheToken(t *testing.T) {
 	}
 }
 
-// TestFenceNotAttachedIs503 pins the wire half of spec §6.2a. It must not be a 500: a crash invites
+// TestFenceNotAttachedIs503 pins the wire half of the fence rule. It must not be a 500: a crash invites
 // a retry loop, and the thing being retried would be browsing without a fence.
 func TestFenceNotAttachedIs503(t *testing.T) {
 	server := testServer(t, &browser.Fake{}) // zero value: no fence
@@ -224,7 +263,7 @@ func TestTheCeilingSaysItIsTheCeiling(t *testing.T) {
 	}
 }
 
-// TestUnknownActionKindIsRefusedAtTheDoor. The vocabulary is closed (spec §6.2, consequence-free in
+// TestUnknownActionKindIsRefusedAtTheDoor. The vocabulary is closed (consequence-free in
 // v1); an unknown verb must not reach a driver that might interpret it generously.
 func TestUnknownActionKindIsRefusedAtTheDoor(t *testing.T) {
 	driver := &browser.Fake{FenceAttached: true}
@@ -257,7 +296,7 @@ func TestUnknownSessionIs404(t *testing.T) {
 
 // TestOpenWithoutAPlacementIsRefusedAtTheDoor. There is no answer to give a request that does not
 // say which profile it belongs to: one guess loses the person's logins, the other hands them to a
-// stranger's page (spec §5.1). So it is a 400, and the driver never sees it — the same treatment an
+// stranger's page. So it is a 400, and the driver never sees it — the same treatment an
 // unknown action kind gets, for the same reason.
 func TestOpenWithoutAPlacementIsRefusedAtTheDoor(t *testing.T) {
 	driver := &browser.Fake{FenceAttached: true}
@@ -406,7 +445,7 @@ func (halfADriver) Close(context.Context, browser.SessionID) error { return brow
 // TestTheWheelRoutesRefuseADriverThatCannotSwapProcesses.
 //
 // 501 and not 500: nothing failed. Handing the wheel over means closing one browser and starting
-// another over the same profile (spec §4.2), and a driver that is one browser cannot do it. Saying
+// another over the same profile, and a driver that is one browser cannot do it. Saying
 // so is better than a handover that appears to work and leaves the person looking at nothing.
 func TestTheWheelRoutesRefuseADriverThatCannotSwapProcesses(t *testing.T) {
 	server := testServer(t, halfADriver{})
@@ -466,7 +505,7 @@ func TestTheWheelCrossesTheWireWithThePlacementAndReturnsTheChain(t *testing.T) 
 	}
 }
 
-// Spec §4.5, refused at the door. A handover into a throwaway asks a person to log in somewhere that
+// Refused at the door. A handover into a throwaway asks a person to log in somewhere that
 // is deleted with the run.
 func TestAHandoverIntoAThrowawayIsRefusedAtTheDoor(t *testing.T) {
 	server := testServer(t, &browser.Fake{FenceAttached: true})

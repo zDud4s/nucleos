@@ -183,12 +183,11 @@ pub async fn are_linked(pool: &SqlitePool, a: &str, b: &str) -> sqlx::Result<boo
     .map(|n| n > 0)
 }
 
-/// What archiving `chat_id` does to the links it is an end of. The two ends are not symmetric
-/// (spec §5):
+/// What archiving `chat_id` does to the links it is an end of. The two ends are not symmetric:
 ///
 /// - As CHILD, its own active link is closed: an archived browser agent answers to nobody.
 /// - As PARENT, each child that answered to it is relinked to the panel only (`parent_chat_id`
-///   NULL, still active): the child "continua só com o painel" rather than vanishing from the
+///   NULL, still active): the child "carries on with the panel only" rather than vanishing from the
 ///   panel's list along with its mother. Relinked the way `open` relinks — the active row closed,
 ///   a new one opened, one transaction — so the history still says who the child answered to.
 ///   `kind` and `created_by_run` travel to the new row: the child is the same agent, made by the
@@ -409,7 +408,7 @@ mod tests {
             .expect("no active path from c back to a any more");
     }
 
-    /// Spec §5: archiving the mother leaves her child with the panel only (an active link, no
+    /// Archiving the mother leaves her child with the panel only (an active link, no
     /// parent, the old row kept as history); archiving the child closes its own link.
     #[tokio::test]
     async fn archiving_the_mother_leaves_the_child_on_the_panel_and_archiving_the_child_closes_it()

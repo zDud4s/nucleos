@@ -70,7 +70,7 @@ async function ask(spec: string, brain: "cloud" | "local") {
 describe("choosing what gets read, and by whom", () => {
   /**
    * By name and never by typing one. The owner is not expected to remember
-   * `2026-08-24-mapa-do-projeto-design`, and a text box would make a typo indistinguishable from a
+   * a spec's slug, and a text box would make a typo indistinguishable from a
    * document that is not there.
    */
   it("offers this project's specs by name, and offers both brains", async () => {
@@ -150,7 +150,7 @@ describe("choosing what gets read, and by whom", () => {
     openExtractor({ hold: true });
     await ask(MAP, "cloud");
 
-    expect(await screen.findByText(/can take a minute/)).toBeTruthy();
+    expect(await screen.findByText(/Reading .* with the cloud brain/)).toBeTruthy();
     // And it cannot be started twice while the first one is still out.
     await waitFor(() =>
       expect(screen.getByRole("button", { name: new RegExp(`read ${MAP}`) })).toHaveProperty(
@@ -161,22 +161,19 @@ describe("choosing what gets read, and by whom", () => {
   });
 
   /**
-   * §11: a project with no specs is not broken, and an empty picker with no sentence under it is
+   * A project with no specs is not broken, and an empty picker with no sentence under it is
    * indistinguishable from one that failed to load.
    */
   it("says a project keeps no specs rather than showing an empty picker", async () => {
     openExtractor({ specs: [] });
 
-    expect(await screen.findByText(/keeps no specs/)).toBeTruthy();
+    expect(await screen.findByText(/No specs/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^read/ })).toBeNull();
   });
 
   /**
-   * The single most important property of this feature, said in words.
-   *
    * The núcleo refuses `local` on a machine with no local model rather than going to the cloud, and
-   * a generic "something went wrong" here would hide exactly that — leaving the owner to conclude
-   * the feature is broken when what happened is that a promise was kept.
+   * a generic "something went wrong" here would hide exactly that.
    */
   it("says this machine has no local model, rather than failing generically", async () => {
     openExtractor({ refusal: { status: 503, code: "unavailable", detail: "Service Unavailable" } });
@@ -184,8 +181,7 @@ describe("choosing what gets read, and by whom", () => {
     fireEvent.click(screen.getByRole("button", { name: "local" }));
 
     // Nothing on the surface says this yet. Asserted before the press so that what follows can only
-    // have come from the refusal — an earlier version of this test passed against a generic 503,
-    // because the sentence describing the local brain happened to use the same words.
+    // have come from the refusal, not from the sentence describing the local brain.
     expect(screen.queryByText(/no local model configured/)).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: new RegExp(`read ${MAP}`) }));

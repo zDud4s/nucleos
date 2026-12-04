@@ -4,7 +4,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { rowMotion } from "../lib/motion";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { Activity, ChevronDown, ChevronRight, ClipboardCheck, Mail } from "lucide-react";
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { isApiRefusal } from "../data/client";
 import { keys } from "../data/keys";
@@ -33,6 +33,7 @@ import {
   type FeedSeen,
 } from "../data/feed";
 import { buildSequences, type FeedSequence } from "../lib/sequences";
+import { feedGravityCounts } from "../ui/lanes";
 import { clockText } from "../lib/when";
 import {
   QUIET_GAP,
@@ -56,14 +57,15 @@ import {
   FilterBar,
   FEED_LANES,
   PageHeader,
-  Quiet,
   RefusalNote,
   Segmented,
   Skeleton,
   StaleNote,
   Select,
   StateBadge,
-  Teach,
+  StateView,
+  Tip,
+  useDelayedLoading,
   feedGravityOf,
   feedGravityTone,
   type FeedGravity,
@@ -76,7 +78,7 @@ import "./feed.css";
  * The feed: everything the núcleo did, drawn on the time it did it, with every line one gesture
  * away.
  *
- * Design §6.19 — *a feed entry **is** a notification*. There is no second channel and no toast:
+ * *A feed entry **is** a notification*. There is no second channel and no toast:
  * this page and the drawer beside it are where a line goes. So the page answers the question a
  * person opens it with — *is everything fine since I looked?* — before it offers the record.
  *
@@ -93,10 +95,10 @@ import "./feed.css";
  * front of you — marks through the newest line the page actually showed. A search is a question
  * about the past and moves nothing.
  *
- * The filters still live in the **route**, like the run index's, and a search still freezes the
+ * The filters live in the **route**, like the run index's, and a search freezes the
  * page: with any of `q` / `kind` / `since` / `until` / `limit` set the núcleo is answering about
  * the past, the poll stops, and the page says so. `project` narrows the live view
- * without freezing it, as it always did.
+ * without freezing it.
  */
 
 /** The seven filters, as the route spells them. */
@@ -397,7 +399,7 @@ export function Feed() {
 
   const now = useFeedNow(searching ? found.data : timeline.data);
   const lookedAt = lookedAtOf(snapshot);
-  const counts = gravityCounts(entries);
+  const counts = feedGravityCounts(entries);
 
   const headline = searching
     ? searchHeadline(found.data, filters)
@@ -612,11 +614,9 @@ function searchHeadline(rows: FeedEntry[] | undefined, filters: FeedFilters): st
  * They open by themselves when the route already carries one, so a shared link never hides the
  * filter that shaped it.
  *
- * Every field commits together, on Enter or on "Apply", and nothing commits on change. This was
- * a split (typed fields on submit, chosen ones on change) and the split was the defect: a
- * `datetime-local` fires `onChange` as soon as any segment completes, so the page froze and
- * navigated half-way through typing a date, while the button beside it ignored those same
- * fields. One model: the form is read whole.
+ * Every field commits together, on Enter or on "Apply", and nothing commits on change:
+ * a `datetime-local` fires `onChange` as soon as any segment completes, so the page
+ * would navigate half-way through typing a date. The form is read whole.
  *
  * The form is `display: contents`, so the field sits in the toolbar's row and the panel opens
  * across the whole width under it — while every control is still one form, submitted together.
@@ -802,6 +802,7 @@ function SearchResults({
   onBack: () => void;
 }) {
   const rows = query.data;
+  const showSkeleton = useDelayedLoading(rows === undefined && !query.isError);
   const days = useMemo(
     () =>
       buildFeedDays(rows ?? [], {
@@ -818,8 +819,11 @@ function SearchResults({
     <>
       <p className="feed-frozen">
         <span className="feed-frozen-text">
-          This is a search, so the {DAEMON_NAME} is answering about the past and the page has stopped
-          refreshing.
+          Search · the page has stopped refreshing
+          <Tip
+            name="Why the page stopped refreshing"
+            tip={`A search is a question about the past: the ${DAEMON_NAME} answers it once, so the page stops polling. Back to live resumes it.`}
+          />
         </span>
         <Button intent="go" onClick={onBack}>
           Back to live
@@ -830,20 +834,24 @@ function SearchResults({
       {query.isError && rows === undefined && (
         <FeedError error={query.error} onRetry={() => void query.refetch()} />
       )}
-      {rows === undefined && !query.isError && <Skeleton label="Searching the feed…" lines={3} />}
+      {rows === undefined && !query.isError && showSkeleton && (
+        <Skeleton label="Searching the feed…" variant="row" count={4} />
+      )}
       {rows !== undefined && rows.length === 0 && (
-        <Quiet says={`Nothing matches this search. The ${DAEMON_NAME} has lines, but none of them match. Clear a filter to widen it.`} />
+        <StateView kind="empty" title="Nothing matches this search" action={<Button onClick={onBack}>Clear search</Button>} />
       )}
       {rows !== undefined && rows.length > 0 && (
         <>
           <FeedDays days={days} now={now} onFilter={onFilter} label="Search results" level={2} />
-          <p className="feed-end">
-            {rows.length === 1 ? "That is the one line" : `That is all ${rows.length} lines`} this search
-            returned
-            {filters.limit === undefined && rows.length >= FEED_LIST_LIMIT
-              ? ` (a search stops at ${FEED_LIST_LIMIT} unless it is given a limit, up to ${FEED_LIMIT_MAX})`
-              : ""}
-            .
+          <p
+            className="feed-end"
+            title={
+              filters.limit === undefined && rows.length >= FEED_LIST_LIMIT
+                ? `A search stops at ${FEED_LIST_LIMIT} unless it is given a limit, up to ${FEED_LIMIT_MAX}`
+                : undefined
+            }
+          >
+            {rows.length === 1 ? "That is the one line" : `That is all ${rows.length} lines`} this search returned.
           </p>
         </>
       )}
@@ -883,6 +891,7 @@ function LiveView(props: LiveViewProps) {
     the window is empty and nothing narrows it, which is the only time the answer changes a word.
   */
   const history = useFeed({}, { enabled: empty && !ownerFiltered });
+  const showSkeleton = useDelayedLoading(!(timeline.isError && data === undefined) && (range === null || data === undefined));
   const days = useMemo(
     () =>
       buildFeedDays(entries, {
@@ -897,12 +906,16 @@ function LiveView(props: LiveViewProps) {
   if (timeline.isError && data === undefined) {
     return <FeedError error={timeline.error} onRetry={() => void timeline.refetch()} />;
   }
-  if (range === null || data === undefined) return <Skeleton label="Reading the feed…" lines={4} />;
+  if (range === null || data === undefined) {
+    return showSkeleton ? <Skeleton label="Reading the feed…" variant="row" count={6} /> : null;
+  }
 
   if (empty && !ownerFiltered && history.data !== undefined && history.data.length === 0) {
     return (
-      <Teach
+      <StateView
+        kind="empty"
         title="Nothing has happened yet"
+        detail={`Everything the ${DAEMON_NAME} does on its own writes a line here`}
         action={
           <span className="feed-teach-actions">
             <Link to="/runs" className="feed-link">
@@ -913,13 +926,7 @@ function LiveView(props: LiveViewProps) {
             </Link>
           </span>
         }
-      >
-        <p>
-          Every autonomous thing the {DAEMON_NAME} does writes a line here: a job starting, a gate failing, a
-          worktree released, an urgent e-mail. A feed line <em>is</em> the notification (nothing pops
-          up anywhere else), and this page replays them on the time they happened.
-        </p>
-      </Teach>
+      />
     );
   }
 
@@ -933,9 +940,11 @@ function LiveView(props: LiveViewProps) {
       {timeline.isError && <StaleNote dataUpdatedAt={timeline.dataUpdatedAt} />}
       {data.truncated && (
         <p className="feed-truncated" role="status">
-          This window holds more than {FEED_TIMELINE_CAP.toLocaleString(UI_LOCALE)} lines, so only the
-          newest {FEED_TIMELINE_CAP.toLocaleString(UI_LOCALE)} are drawn. A narrower window shows the rest:
-          24 h, or a search between two dates.
+          This window holds more than {FEED_TIMELINE_CAP.toLocaleString(UI_LOCALE)} lines
+          <Tip
+            name="About the line cap"
+            tip={`Only the newest ${FEED_TIMELINE_CAP.toLocaleString(UI_LOCALE)} are drawn. A narrower window shows the rest: 24 h, or a search between two dates.`}
+          />
         </p>
       )}
 
@@ -952,24 +961,20 @@ function LiveView(props: LiveViewProps) {
       )}
 
       {empty ? (
-        <Quiet
-          says={
+        <StateView
+          kind="empty"
+          title={
             ownerFiltered
-              ? `Nothing from ${owner ?? "this owner"} in this window.`
-              : `The machine was quiet in this window: nothing wrote a line.${
-                  newestElsewhere !== undefined
-                    ? ` The last line was written ${stamp(Date.parse(newestElsewhere.created_at), now)}.`
-                    : ""
-                }`
+              ? `Nothing from ${owner ?? "this owner"} in this window`
+              : "The machine was quiet in this window"
           }
-          action={props.onWiden === null ? undefined : <Button variant="quiet" onClick={props.onWiden}>Widen to 7 days</Button>}
-        >
-          <p>
-            A job, a run or a council would appear here as a row of its own, drawn from its first line to
-            its last; a failure, held work or something that asks for you as a solid mark on it and a
-            full row in the list below.
-          </p>
-        </Quiet>
+          detail={
+            !ownerFiltered && newestElsewhere !== undefined
+              ? `The last line was written ${stamp(Date.parse(newestElsewhere.created_at), now)}`
+              : undefined
+          }
+          action={props.onWiden === null ? undefined : <Button onClick={props.onWiden}>Widen to 7 days</Button>}
+        />
       ) : (
         <>
           <FeedTrace
@@ -1257,7 +1262,7 @@ const FeedLine = memo(function FeedLine({
         {clockText(Date.parse(entry.created_at))}
       </time>
       <div className="feed-line-kind">
-        <KindBadge kind={entry.kind} />
+        <KindBadge kind={entry.kind} short />
         {/* One kind, five situations — and budget and slot contention ask for
             opposite answers. The reading comes from the one non-collapsing map
             rather than from this page. */}
@@ -1269,17 +1274,19 @@ const FeedLine = memo(function FeedLine({
         )}
       </div>
       <div className="feed-line-body">
-        <p className="feed-line-summary">{entry.summary}</p>
-        <p className="feed-line-meta">
-          <Owner entry={entry} onFilter={onFilter} />
-          <LineLink entry={entry} />
+        <p className="feed-line-summary" title={entry.summary}>
+          {entry.summary}
         </p>
         {efficiency !== null && (
-          <p className="feed-line-observation">
+          <p className="feed-line-observation" title={`${efficiency.signal} ${efficiency.cause}`}>
             <span className="feed-line-signal">{efficiency.signal}</span>
             <span className="feed-line-cause">{efficiency.cause}</span>
           </p>
         )}
+        <p className="feed-line-meta">
+          <Owner entry={entry} onFilter={onFilter} />
+          <LineLink entry={entry} />
+        </p>
       </div>
     </motion.li>
   );
@@ -1295,26 +1302,48 @@ const FeedLine = memo(function FeedLine({
 function LineLink({ entry }: { entry: FeedEntry }) {
   if (entry.kind === "promotion_ready") {
     return (
-      <Link to="/autopilot" className="feed-link feed-link-action">
-        Review in Autopilot
+      <Link to="/autopilot" className="feed-link feed-link-action" aria-label="Review in Autopilot" title="Review in Autopilot">
+        <ClipboardCheck aria-hidden="true" size={16} strokeWidth={2} />
       </Link>
     );
   }
   if (entry.kind === "email_urgent") {
     return (
-      <Link to="/mail" className="feed-link feed-link-action">
-        Open Mail
+      <Link to="/mail" className="feed-link feed-link-action" aria-label="Open Mail" title="Open Mail">
+        <Mail aria-hidden="true" size={16} strokeWidth={2} />
       </Link>
     );
   }
   if (entry.run_id !== null) {
     return (
-      <Link to={`/runs/${entry.run_id}`} className="feed-link feed-link-run">
-        run {entry.run_id}
+      <Link
+        to={`/runs/${entry.run_id}`}
+        className="feed-link feed-link-action feed-link-run"
+        aria-label={`run ${String(entry.run_id)}`}
+        title={`run ${String(entry.run_id)}`}
+      >
+        <Activity aria-hidden="true" size={16} strokeWidth={2} />
       </Link>
     );
   }
   return null;
+}
+
+const FAMILY_WORD: Record<string, string> = { vcs: "git", email: "mail", worktree: "tree" };
+const OUTCOME_WORD: Record<string, string> = {
+  finished: "done",
+  settled: "done",
+  completed: "done",
+  final: "failed",
+};
+
+/** Two short words, family and outcome ("job done", "git done"), for the narrow embedded pill. */
+function shortKindLabel(kind: string): string {
+  const parts = kind.split(/[_.]/);
+  const family = parts[0] ?? kind;
+  const last = parts[parts.length - 1] ?? kind;
+  if (parts.length < 2) return family;
+  return `${FAMILY_WORD[family] ?? family} ${OUTCOME_WORD[last] ?? last}`;
 }
 
 /**
@@ -1330,17 +1359,22 @@ function LineLink({ entry }: { entry: FeedEntry }) {
  * about feed kinds specifically — so it stays with the slice that owns them
  * rather than moving into `ui/`.
  *
- * **A badge does not restate its row.** It survived the 2026-09-09 critique, which saw twelve
- * pills over twelve sentences saying the same thing, and the reason is that the restatement was
- * the FIXTURE's: its summaries had been written from these labels, while the núcleo writes ids,
- * paths and branches (`worktree.rs:1327`, `vcs.rs:2475`, `job.rs:4522`). With the fixture in the
- * núcleo's shapes the pill carries the one thing the sentence does not — the class, which is also
- * this page's filter facet (`FEED_KIND_NAMES` feeds the `kind` datalist) and the only carrier of
- * the tone that separates "went wrong" from "happened". `preview/fixtures.test.ts` holds the rule
- * as a property: no fixture row's summary may equal its badge's label.
+ * **A badge does not restate its row.** The núcleo writes ids, paths and branches
+ * in summaries, so the pill carries the one thing the sentence does not — the class,
+ * which is also this page's filter facet (`FEED_KIND_NAMES` feeds the `kind`
+ * datalist) and the only carrier of the tone that separates "went wrong" from
+ * "happened". `preview/fixtures.test.ts` holds the rule as a property: no fixture
+ * row's summary may equal its badge's label.
  */
-export function KindBadge({ kind }: { kind: string }) {
+export function KindBadge({ kind, short }: { kind: string; short?: boolean }) {
   const reading = readFeedKind(kind);
+  if (reading !== null && short === true) {
+    return (
+      <Badge tone={reading.tone} title={reading.label}>
+        {shortKindLabel(kind)}
+      </Badge>
+    );
+  }
   if (reading !== null) {
     return (
       <Badge tone={reading.tone} title={kind}>
@@ -1418,12 +1452,6 @@ function spokenSpan(ms: number): string {
 function ownsLine(entry: FeedEntry, project: string | undefined): boolean {
   if (project !== undefined) return entry.project_id === project;
   return true;
-}
-
-function gravityCounts(entries: FeedEntry[]): Record<FeedGravity, number> {
-  const counts: Record<FeedGravity, number> = { wrong: 0, held: 0, asks: 0, routine: 0 };
-  for (const entry of entries) counts[feedGravityOf(entry.kind)] += 1;
-  return counts;
 }
 
 /**

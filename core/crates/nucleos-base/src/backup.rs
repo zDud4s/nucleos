@@ -11,8 +11,8 @@ use std::time::Duration;
 
 pub const DEFAULT_RETENTION: usize = 10;
 
-/// Automatic copies kept. Two weekly snapshots of a database that is hundreds of megabytes is the
-/// ceiling the owner chose (2026-10-19); the manual copies are never counted against it.
+/// Automatic copies kept: two weekly snapshots of a database that is hundreds of megabytes. Manual
+/// copies are never counted against it.
 pub const AUTO_RETENTION: usize = 2;
 
 /// How long the newest automatic copy stays good before the maintenance loop takes another.
@@ -292,11 +292,9 @@ pub struct Compacted {
 }
 
 /// How many times the database (plus its WAL) must fit in the free space before a compaction is
-/// tried. The database is in WAL mode, so `VACUUM` writes the rebuilt database through the `-wal`
-/// file (up to about one more database) and builds it in a temp database in SQLite's temp
-/// directory. The factor covers, on the database's own volume, the database itself, the
-/// `pre-compact` copy and that WAL. The owner's 440 MB database wants ~1.3 GB free, which is what
-/// keeps a full disk from being the thing a "reclaim space" button causes.
+/// tried. `VACUUM` writes the rebuilt database through the `-wal` file and builds it in a temp
+/// database in SQLite's temp directory; the factor covers, on the database's own volume, the
+/// database, the `pre-compact` copy and that WAL, so a "reclaim space" button cannot fill the disk.
 const COMPACTION_ROOM_FACTOR: u64 = 3;
 
 /// Safety copies taken by [`apply_pending_compaction`]. The name deliberately does not parse as a

@@ -11,22 +11,15 @@ export const KILL_ENGAGE_EVENT = "kill://engage";
 /**
  * The stop.
  *
- * Asymmetric on purpose, and the asymmetry is the design: **engaging is one
- * click** and **releasing takes two**. Panic is fast — someone reaching for
- * this has just watched an agent do something they did not expect, and an
- * interlock in front of *stopping* would be a UI arguing with a person in a
- * hurry. Releasing is the direction that puts the machine back in motion, so it
+ * Asymmetric on purpose: **engaging is one click** and **releasing takes two**. Someone reaching
+ * for this has just watched an agent do something unexpected, and an interlock in front of
+ * *stopping* would argue with a person in a hurry. Releasing puts the machine back in motion, so it
  * gets the arm-then-confirm interlock.
  *
- * It is also never hidden. Not while the state is unread, not while a write is
- * in flight, not while the daemon is having a bad minute. A control that
- * disappears exactly when things look wrong is worse than no control, because
- * the person who reached for it has now lost the seconds it took to find out it
- * was gone.
+ * It is never hidden: not while the state is unread, a write is in flight, or the daemon is having
+ * a bad minute. A control that disappears exactly when things look wrong costs seconds.
  *
- * Feedback is inline, under the button that caused it. There are no toasts in
- * this app: a message that appears in a corner is a message about nothing in
- * particular, and it leaves before anyone looks up.
+ * Feedback is inline, under the button that caused it. There are no toasts in this app.
  *
  * It can also be reached without the window: Ctrl+Alt+K (Cmd+Alt+K on macOS) and the tray item
  * both engage, and neither ever releases.

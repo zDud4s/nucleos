@@ -1,15 +1,18 @@
 //! `verify` / `verify_status`: the daemon verifies a worktree on a caller's behalf.
 //!
-//! Spec `2026-10-05-selecao-de-testes-design.md`, F2a-2. A caller names a kind (`check`/`test`)
-//! and a scope (`own`/`scope`/`full`); this module resolves which worktree and base that means,
-//! asks the pure planner (`verify_plan`) which units to run, answers what it can from the green
-//! cache (`verify_store`), queues the rest on the executor (`verify_exec`), and hands back a
-//! ticket. The ticket's live state is always derived from `verify_runs`, never stored, so a
-//! status read can never disagree with what the executor actually did.
+//! A caller names a kind (`check`/`test`) and a scope (`own`/`scope`/`full`); this module resolves
+//! which worktree and base that means, asks the pure planner (`verify_plan`) which units to run,
+//! answers what it can from the green cache (`verify_store`), queues the rest on the executor
+//! (`verify_exec`), and hands back a ticket. The ticket's live state is always derived from
+//! `verify_runs`, never stored, so a status read can never disagree with what the executor
+//! actually did.
 
 pub mod batch;
 pub mod bisect;
+pub mod broker;
+pub mod cancel;
 pub mod exec;
+pub mod exit_status;
 pub mod failures;
 pub mod fingerprint;
 pub mod flake;
@@ -23,14 +26,25 @@ pub mod postgate;
 pub mod postgate_worker;
 pub mod probe;
 pub mod provision;
+pub mod queue_api;
 pub mod render;
 pub mod runs;
+pub mod skip_clippy;
 pub mod store;
+pub mod supersede;
 
 mod caller;
+mod ended_run;
+mod evidence;
+mod finish_retry;
+mod handlers;
 mod live;
+mod read_access;
 mod resolve;
 mod scope_gate;
+
+use evidence::annotate_red_target;
+pub use evidence::{Evidence, covering_request};
 pub(crate) mod wake;
 
 use std::collections::{BTreeSet, HashMap};
@@ -39,18 +53,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use axum::Json;
-use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
-use crate::auth::Scope;
 use crate::config;
 use crate::execution::git_exec::{self, CommandResult, OPERATION_TIMEOUT};
 use crate::execution::land;
 use crate::inspect;
-use crate::state::AppState;
 use crate::test_select;
 use crate::tests_map::{self, Group, MapState};
 use crate::verify::exec::Executor;
@@ -60,9 +70,11 @@ use crate::verify::postgate as verify_postgate;
 use crate::verify::postgate_worker as verify_postgate_worker;
 use crate::verify::runs::{self as verify_runs, ORIGIN_VERIFY};
 use crate::verify::store::{self as verify_store, CacheKey, NewRequest, PlannedUnit};
+use crate::verify::supersede as verify_supersede;
 use crate::workflow_records;
 
 pub use self::caller::*;
+pub use self::handlers::{post_verify, post_verify_status};
 pub use self::resolve::*;
 pub use self::scope_gate::*;
 
@@ -80,12 +92,8 @@ const WAIT_POLL: Duration = Duration::from_millis(250);
 /// How long `POST /verify` and `POST /verify/status` hold a caller that asked to wait.
 ///
 /// Short on purpose: the verdict of a ticket is pushed when it is done (see `wake.rs`), so a
-/// caller no longer needs a long hold to avoid polling. `vcs::DEFAULT_WAIT` keeps bounding vcs
-/// ticket waits only.
+/// caller needs no long hold to avoid polling. `vcs::DEFAULT_WAIT` bounds vcs ticket waits only.
 pub const HOLD: Duration = Duration::from_secs(5);
-
-/// The longest a `wait_secs` request on `POST /verify/status` is held.
-const MAX_STATUS_WAIT: Duration = Duration::from_secs(60);
 
 fn yes() -> bool {
     true
@@ -106,7 +114,7 @@ pub struct VerifyArgs {
     pub base: Option<String>,
     #[serde(default = "yes")]
     pub wait: bool,
-    /// F3-13: the daemon picks the base itself, from the post-merge gate's state for the project's
+    /// The daemon picks the base itself, from the post-merge gate's state for the project's
     /// land target (`cover_base`), so a green run over it can stand as evidence for the tip it
     /// measured. Only a `test`/`scope` request with no `base` and no `files`, over a clean
     /// worktree whose map is the root's, may ask for it; anything else is refused before a row or
@@ -122,6 +130,10 @@ pub struct VerifyArgs {
     /// selecting them from a diff. Anyone else naming it is refused before a row exists.
     #[serde(default)]
     pub groups: Option<Vec<String>>,
+    /// Run every unit even when this worktree already ended it at the same fingerprint (a pass,
+    /// a failure or a timeout), and open a ticket even when an equal empty one was just answered.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// The body of `POST /verify/status`.
@@ -243,7 +255,7 @@ pub async fn submit(
 /// narrow it, as they narrow a session's own run, so a branch touching one filtered module runs
 /// that module's tests instead of its whole group. The tree's own land still measures every group
 /// whole, so the narrowed run only has to tell the branch's own break early. A narrowed run is no
-/// evidence that a tree is green: it records no measured tree (F3-12). Anything else is refused
+/// evidence that a tree is green: it records no measured tree. Anything else is refused
 /// before a row exists.
 pub async fn submit_narrowed(
     executor: &Arc<Executor>,
@@ -340,7 +352,7 @@ async fn submit_with(
     let (root, project_id) =
         resolve_worktree(pool, caller, args.worktree.as_deref(), deadline).await?;
 
-    // F3-13: `cover` only narrows what F3-12's evidence rules accept; it never widens them.
+    // `cover` only narrows what the evidence rules accept; it never widens them.
     if args.cover
         && (args.kind != Kind::Test
             || args.scope != ScopeArg::Scope
@@ -352,7 +364,7 @@ async fn submit_with(
         ));
     }
 
-    // F3-12: read before anything else is, so the tree is the one the plan below is made from. An
+    // Read before anything else is, so the tree is the one the plan below is made from. An
     // error is no tree; it never fails the request.
     let submitted_tree = if args.kind == Kind::Test && args.scope == ScopeArg::Scope {
         match clean_tree(&root, deadline).await {
@@ -380,12 +392,12 @@ async fn submit_with(
             .map_err(internal)?
     };
 
-    // F3-12: the map the plan is built from must be the root's at this moment, not only when the
+    // The map the plan is built from must be the root's at this moment, not only when the
     // ticket ends. Untrusted here means no tree is held, so `confirm_measured_tree` never runs.
     let map_trusted = submitted_tree.is_some()
         && matches!(map, MapState::Valid(_))
         && map_trusted_now(pool, &project_id, &root).await;
-    // F3-13: a cover request is worth nothing without a tree to record, so it is refused here,
+    // A cover request is worth nothing without a tree to record, so it is refused here,
     // before any row exists, rather than run and then not count.
     if args.cover && submitted_tree.is_none() {
         return Err(VerifyError::Unprocessable(
@@ -456,6 +468,24 @@ async fn submit_with(
             .map_err(internal)?
     };
 
+    // Only the post-land gate runs the composed, targets-only command; every other caller keeps
+    // the whole `gate_command`.
+    let gate_cmd = if caller == Caller::Postgate {
+        rules.postgate_command()
+    } else {
+        rules.gate_command.clone()
+    };
+
+    // Persist the local targets this very command was composed from, from the same `rules` read,
+    // so the green that follows covers exactly them (`None` = the command runs whole). Stored
+    // before the request exists: a request never runs without its targets on record.
+    if caller == Caller::Postgate {
+        let composed = rules.gate_targets.is_some().then(|| rules.local_targets());
+        verify_postgate::set_running_targets(pool, &project_id, composed.as_deref())
+            .await
+            .map_err(internal)?;
+    }
+
     // `true` until a project can declare that it gates after landing (there is no
     // `gate_after_land` yet); the planner already knows how to refuse `full` once there is.
     let planned = match (caller, args.groups.as_deref(), terms.recheck.as_deref()) {
@@ -467,7 +497,7 @@ async fn submit_with(
             args.scope,
             &changed,
             &fillable,
-            rules.gate_command.as_deref(),
+            gate_cmd.as_deref(),
             true,
             // Filters narrow only a session's own iteration run and a tree branch's gate
             // (`submit_narrowed`). A scope run (the daemon's item and merge gates, the evidence a
@@ -492,10 +522,38 @@ async fn submit_with(
     })?;
 
     let worktree = root.to_string_lossy().into_owned();
+    if !plan.unclaimed.is_empty() {
+        tracing::warn!(
+            base = base.as_deref().unwrap_or(""),
+            worktree = %worktree,
+            caller = %caller.label(),
+            count = plan.unclaimed.len(),
+            paths = ?plan.unclaimed.iter().take(20).collect::<Vec<_>>(),
+            "verify: unclaimed paths make every group run"
+        );
+    }
     let scope = args.scope.as_str();
     let kind = args.kind.as_str();
     let priority = terms.priority(caller);
     let label = caller.label();
+    // An empty "nothing changed" ticket this caller was just answered with, over the same base and
+    // tree, is answered again instead of opening one more row per poll.
+    let place = verify_store::Place {
+        project_id: &project_id,
+        worktree: &worktree,
+        kind,
+        scope,
+        label: &label,
+    };
+    if !args.force
+        && plan.units.is_empty()
+        && plan.note.as_deref() == Some(verify_plan::NOTHING_CHANGED_NOTE)
+        && let Some(existing) =
+            verify_store::recent_empty(pool, &place, base.as_deref(), submitted_tree.as_deref())
+                .await
+    {
+        return Ok((existing, map_trusted));
+    }
     let id = verify_store::insert_request(
         pool,
         &NewRequest {
@@ -566,13 +624,7 @@ async fn submit_with(
             }
         };
         let fingerprint = content.and_then(|content| {
-            unit_fingerprint(
-                &unit,
-                group,
-                map_version,
-                rules.gate_command.as_deref(),
-                &content,
-            )
+            unit_fingerprint(&unit, group, map_version, gate_cmd.as_deref(), &content)
         });
         match fingerprint {
             Ok(fingerprint) => unit.fingerprint = Some(fingerprint),
@@ -634,23 +686,51 @@ async fn submit_with(
             }
         }
 
+        // This worktree already ended this very unit at this very fingerprint: a pass is reused, a
+        // red or a timeout is not run again until an input changes or the request is forced. The
+        // post-gate, a probe and a recheck of failed tests exist to run again.
+        if !args.force
+            && caller != Caller::Probe
+            && priority != verify_runs::PRIORITY_POSTGATE
+            && terms.recheck.is_none()
+        {
+            match verify_store::skip_if_prior(pool, &place, id, &mut unit).await {
+                Ok(true) => {
+                    units.push(unit);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    failure = Some(internal(error));
+                    units.push(unit);
+                    break;
+                }
+            }
+        }
+
+        let since = terms
+            .queued_since_ms
+            .filter(|_| matches!(caller, Caller::Job(_)));
         let submitted = executor
-            .submit(verify_runs::Request {
-                project_id: Some(project_id.clone()),
-                worktree: worktree.clone(),
-                scope: scope.to_owned(),
-                origin: ORIGIN_VERIFY.to_owned(),
-                origin_id: Some(id),
-                requested_by: caller.requested_by(scope),
-                group_name: unit.group.clone(),
-                kind: Some(kind.to_owned()),
-                argv: unit.argv.clone(),
-                fingerprint: unit.fingerprint.clone(),
-                priority,
-                // Zero lets the executor derive both from the argv and its own config.
-                weight: 0,
-                timeout_ms: terms.unit_timeout_ms(caller),
-            })
+            .submit_since(
+                verify_runs::Request {
+                    project_id: Some(project_id.clone()),
+                    worktree: worktree.clone(),
+                    scope: scope.to_owned(),
+                    origin: ORIGIN_VERIFY.to_owned(),
+                    origin_id: Some(id),
+                    requested_by: caller.requested_by(scope),
+                    group_name: unit.group.clone(),
+                    kind: Some(kind.to_owned()),
+                    argv: unit.argv.clone(),
+                    fingerprint: unit.fingerprint.clone(),
+                    priority,
+                    // Zero lets the executor derive both from the argv and its own config.
+                    weight: 0,
+                    timeout_ms: terms.unit_timeout_ms(caller),
+                },
+                since,
+            )
             .await;
         let submitted = match submitted {
             Ok(submitted) => submitted,
@@ -681,6 +761,14 @@ async fn submit_with(
     verify_store::set_plan(pool, id, &units)
         .await
         .map_err(internal)?;
+    // Queued units of this caller's older requests at another fingerprint are now pointless.
+    match verify_supersede::supersede_older(pool, id, &project_id, &worktree, kind, &label, &units)
+        .await
+    {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(request = id, count, "verify: superseded older queued units"),
+        Err(error) => tracing::warn!(%error, request = id, "verify: cannot supersede older units"),
+    }
     if let Some(task_id) = args
         .task_id
         .as_deref()
@@ -721,9 +809,8 @@ async fn submit_with(
 }
 
 /// Records, once request `id`'s ticket is done, the tree its `test`/`scope` run measured, and only
-/// when the daemon can vouch that it measured that tree (F3-12, decision 2): the worktree was
-/// clean when the request was submitted (`submitted`), is clean now with the very same tree, and
-/// its test map is the one the project's root holds (`job::map_is_trusted`) — so what the groups
+/// when the daemon can vouch that it measured that tree: the worktree was clean when the request
+/// was submitted (`submitted`), is clean now with the very same tree, and its test map is the one the project's root holds (`job::map_is_trusted`) — so what the groups
 /// ran is what the root's map says they run, not something the worktree wrote for itself.
 ///
 /// Writes only on success; any failure or doubt leaves `measured_tree` NULL, and a NULL never
@@ -899,91 +986,20 @@ pub async fn read_ticket_with(
     let Some(request) = verify_store::get_request(pool, id).await? else {
         return Ok(None);
     };
-    let mut live = HashMap::new();
-    for unit in &request.plan {
-        // A skipped or cached unit's report comes from the plan alone.
-        if unit.skipped.is_some() || unit.cached_from.is_some() {
-            continue;
-        }
-        if let Some(run_id) = unit.run_id
-            && let Some(state) = verify_runs::get(pool, run_id).await?
-        {
-            live.insert(run_id, state);
-        }
-    }
+    // One query for every unit; a skipped or cached unit's report comes from the plan alone.
+    let run_ids: Vec<i64> = request
+        .plan
+        .iter()
+        .filter(|unit| unit.skipped.is_none() && unit.cached_from.is_none())
+        .filter_map(|unit| unit.run_id)
+        .collect();
+    let live = verify_runs::get_many(pool, &run_ids).await?;
     let mut ticket = verify_plan::assemble(&request, &live);
     annotate_red_target(pool, &mut ticket).await;
     if classify {
         inherit::apply(pool, executor, &request, &mut ticket, chrono::Utc::now()).await;
     }
     Ok(Some((ticket, request.caller)))
-}
-
-/// The proof that a tree was verified: the `verify` ticket that passed, and the base it diffed from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Evidence {
-    pub ticket: i64,
-    pub base: String,
-}
-
-/// The newest `verify` request that covers `tree` from one of `bases`, if any (F3-12, decisions 4
-/// and 9).
-///
-/// Covers means: the daemon recorded `tree` as that request's `measured_tree` (so it was a `test`
-/// kind, `scope` scope, clean-worktree, trusted-map request — see `confirm_measured_tree`), its
-/// base is one of `bases`, and its ticket is done with the verdict `passed`. `passed` already
-/// means at least one unit passed or was reused from the cache and none failed or errored, so
-/// `nothing_ran`, `failed`, `errored` and an unfinished ticket cover nothing. A base outside
-/// `bases` covers nothing either: the diff it measured is not the one the caller can trust.
-pub async fn covering_request(
-    pool: &SqlitePool,
-    project_id: &str,
-    tree: &str,
-    bases: &[&str],
-) -> sqlx::Result<Option<Evidence>> {
-    for (id, base) in verify_store::requests_measuring(pool, project_id, tree).await? {
-        if !bases.contains(&base.as_str()) {
-            continue;
-        }
-        let Some((ticket, _)) = read_ticket_with(pool, None, id, false).await? else {
-            continue;
-        };
-        if ticket.done && ticket.verdict.as_deref() == Some("passed") {
-            return Ok(Some(Evidence { ticket: id, base }));
-        }
-    }
-    Ok(None)
-}
-
-/// Marks each failed unit whose group (or the gate command) is already red on the project's
-/// target branch. Only the unit's note changes: its status and the ticket's verdict stay as
-/// they are. A failed read of the post-merge state never fails the ticket.
-async fn annotate_red_target(pool: &SqlitePool, ticket: &mut Ticket) {
-    if !ticket
-        .units
-        .iter()
-        .any(|unit| unit.status == verify_runs::STATUS_FAILED)
-    {
-        return;
-    }
-    let state = match verify_postgate::load(pool, &ticket.project_id).await {
-        Ok(Some(state)) => state,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::warn!(%error, "verify: cannot read the post-merge state");
-            return;
-        }
-    };
-    for unit in &mut ticket.units {
-        if unit.status != verify_runs::STATUS_FAILED {
-            continue;
-        }
-        let key = unit
-            .group
-            .as_deref()
-            .unwrap_or(verify_postgate_worker::GATE_UNIT);
-        unit.already_failing = state.already_failing(key);
-    }
 }
 
 /// Re-reads the ticket until it is done or `deadline` has passed, whichever comes first.
@@ -1015,133 +1031,6 @@ pub async fn wait_ticket_with(
     }
 }
 
-fn refused(error: &VerifyError) -> (StatusCode, String) {
-    (error.status(), error.message().to_owned())
-}
-
-fn database_error(error: sqlx::Error) -> (StatusCode, String) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!("could not read the ticket: {error}"),
-    )
-}
-
-/// How long a `wait` request is held for the status the caller asked for: `wait_secs` capped at
-/// `MAX_STATUS_WAIT` when given, `HOLD` otherwise, nothing when `wait` is false.
-fn status_hold(wait: bool, wait_secs: Option<u64>) -> Duration {
-    if !wait {
-        return Duration::ZERO;
-    }
-    wait_secs.map_or(HOLD, |secs| Duration::from_secs(secs).min(MAX_STATUS_WAIT))
-}
-
-/// The run to push `ticket`'s verdict to once it is done, if any: only a run that asked for it and
-/// was not handed the verdict by the hold. The owner and the daemon's own callers read theirs.
-fn watcher_for(caller: Caller, ticket: &Ticket) -> Option<i64> {
-    match caller {
-        Caller::Run(run_id) if !ticket.done => Some(run_id),
-        _ => None,
-    }
-}
-
-/// `POST /verify`: plans and queues, then waits up to `HOLD` for the verdict.
-pub async fn post_verify(
-    State(state): State<AppState>,
-    Extension(scope): Extension<Scope>,
-    Json(args): Json<VerifyArgs>,
-) -> Result<Json<Ticket>, (StatusCode, String)> {
-    let caller = Caller::from_scope(&scope).ok_or_else(|| {
-        refused(&VerifyError::Forbidden(
-            "this key cannot ask for verification".to_owned(),
-        ))
-    })?;
-    let executor = installed().ok_or_else(|| {
-        refused(&VerifyError::Unavailable(
-            "the verify executor is not running".to_owned(),
-        ))
-    })?;
-    let wait = if args.wait { HOLD } else { Duration::ZERO };
-    // Its own task: a dropped connection cancels this handler's future, and a request cut off
-    // between queuing units and recording its plan would leave work nobody can see.
-    let id = tokio::spawn(async move { submit(&executor, caller, &args).await })
-        .await
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("the verify request did not finish: {error}"),
-            )
-        })?
-        .map_err(|error| refused(&error))?;
-    match wait_ticket(&state.pool, id, wait).await {
-        Ok(Some((ticket, _))) => {
-            mark_seen(&state.pool, caller, &ticket).await;
-            // The verdict of a ticket the hold left unfinished is pushed once it is done, not
-            // polled for. One that finished within the hold is in this response already.
-            if let Some(run_id) = watcher_for(caller, &ticket) {
-                wake::spawn_watch(state.clone(), id, run_id);
-            }
-            Ok(Json(ticket))
-        }
-        Ok(None) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("ticket {id} vanished after it was created"),
-        )),
-        Err(error) => Err(database_error(error)),
-    }
-}
-
-/// `POST /verify/status`: one ticket, waited on like `post_verify` unless `wait` is false.
-pub async fn post_verify_status(
-    State(state): State<AppState>,
-    Extension(scope): Extension<Scope>,
-    Json(args): Json<StatusArgs>,
-) -> Result<Json<Ticket>, (StatusCode, String)> {
-    let caller = Caller::from_scope(&scope).ok_or_else(|| {
-        (
-            StatusCode::FORBIDDEN,
-            "this key cannot read verification".to_owned(),
-        )
-    })?;
-    // 404 rather than 403 for another run's ticket, so a run cannot learn which ids exist.
-    let not_found = || (StatusCode::NOT_FOUND, format!("no ticket {}", args.ticket));
-    // Access is checked before waiting, so a refused caller is not held for the whole wait first.
-    match read_ticket_with(&state.pool, None, args.ticket, false)
-        .await
-        .map_err(database_error)?
-    {
-        Some((_, owner)) if may_read(caller, &owner) => {}
-        _ => return Err(not_found()),
-    }
-    let wait = status_hold(args.wait, args.wait_secs);
-    match wait_ticket(&state.pool, args.ticket, wait)
-        .await
-        .map_err(database_error)?
-    {
-        Some((ticket, _)) => {
-            mark_seen(&state.pool, caller, &ticket).await;
-            Ok(Json(ticket))
-        }
-        None => Err(not_found()),
-    }
-}
-
-/// A finished ticket handed back to the run that asked for it is a verdict that run has seen, so
-/// the daemon does not wake it for that ticket (`seen_at`, read by `verify_wake::deliver`).
-async fn mark_seen(pool: &SqlitePool, caller: Caller, ticket: &Ticket) {
-    if !ticket.done || !matches!(caller, Caller::Run(_)) {
-        return;
-    }
-    if let Err(error) =
-        sqlx::query("UPDATE verify_requests SET seen_at = ? WHERE id = ? AND seen_at IS NULL")
-            .bind(chrono::Utc::now().to_rfc3339())
-            .bind(ticket.ticket)
-            .execute(pool)
-            .await
-    {
-        tracing::warn!(%error, ticket = ticket.ticket, "could not record that a verdict was read");
-    }
-}
-
 /// Starts this pool's `task_claims` ids at a block no other fixture in the process uses. The
 /// in-process proof single flight (`probe::ACTIVE`) is process-wide and keyed by task id alone,
 /// which is right for the one database a daemon has; parallel tests each have a fresh database, and
@@ -1165,13 +1054,17 @@ pub(crate) async fn unique_task_ids(pool: &SqlitePool) {
 
 #[cfg(test)]
 mod tests {
+    use super::handlers::{MAX_STATUS_WAIT, status_hold, watcher_for};
     use super::*;
-    use crate::auth::ApiTokenLevel;
+    use crate::auth::{ApiTokenLevel, Scope};
     use crate::config::VerifyConfig;
     use crate::execution::vcs;
+    use crate::state::AppState;
     use crate::verify::exec as verify_exec;
     use crate::verify::plan::NO_MAP_OWN_NOTE;
     use crate::verify::runs::{PRIORITY_AUTONOMOUS, PRIORITY_FIX_REGATE, PRIORITY_INTERACTIVE};
+    use axum::Json;
+    use axum::extract::{Extension, State};
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     /// Long enough for a `git --version` unit, or a master proof (a fresh probe worktree plus its
@@ -1334,6 +1227,7 @@ tests:
             cover: false,
             task_id: None,
             groups: None,
+            force: false,
         }
     }
 
@@ -1414,6 +1308,7 @@ tests:
             fix: false,
             unit_timeout_secs: 3600,
             recheck: None,
+            queued_since_ms: None,
         };
         assert_eq!(scoped.unit_timeout_ms(job), 3_600_000);
     }
@@ -1981,6 +1876,51 @@ tests:
         assert_eq!(ticket.units[0].why, "gate_command");
     }
 
+    /// `(argv, fingerprint)` of the gate unit a `full` request from `caller` queued under `rules`.
+    /// Nothing runs: the fixture has no worker, the queued row is what the plan decided.
+    async fn queued_gate_unit(rules: &str, caller: Caller) -> (String, Option<String>) {
+        let f = fixture(None, None, false).await;
+        crate::project::rules::testing::publish_rules("alpha", rules);
+        let request = args(Kind::Test, ScopeArg::Full, f.repo.path(), None, None);
+        let id = submit(&f.ex, caller, &request).await.unwrap();
+        sqlx::query_as(
+            "SELECT argv, fingerprint FROM verify_runs WHERE origin = 'verify' AND origin_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    }
+
+    const TARGETED: &str = "gate_command: \"git --version\"\ngate_targets: {core: local}\n";
+
+    #[tokio::test]
+    async fn a_postgate_full_unit_runs_the_composed_command() {
+        let (argv, _) = queued_gate_unit(TARGETED, Caller::Postgate).await;
+        assert!(argv.contains("gate-diff.sh"), "{argv}");
+        assert!(argv.contains("core"), "{argv}");
+        assert!(!argv.contains("--version"), "{argv}");
+    }
+
+    #[tokio::test]
+    async fn a_non_postgate_full_unit_keeps_gate_command() {
+        let (argv, _) = queued_gate_unit(TARGETED, Caller::Owner).await;
+        assert!(argv.contains("--version"), "{argv}");
+        assert!(!argv.contains("gate-diff.sh"), "{argv}");
+    }
+
+    #[tokio::test]
+    async fn the_fingerprint_follows_the_composed_command() {
+        let (_, core_only) = queued_gate_unit(TARGETED, Caller::Postgate).await;
+        let (_, with_hooks) = queued_gate_unit(
+            "gate_command: \"git --version\"\ngate_targets: {core: local, hooks: local}\n",
+            Caller::Postgate,
+        )
+        .await;
+        assert!(core_only.is_some() && with_hooks.is_some());
+        assert_ne!(core_only, with_hooks);
+    }
+
     #[tokio::test]
     async fn scope_on_a_project_without_a_map_runs_the_gate_command() {
         let f = fixture(None, Some("git --version"), true).await;
@@ -2400,6 +2340,170 @@ tests:
         const RUN: i64 = 987_001;
         let f = fixture(Some(&plain_map()), None, true).await;
         let id = submit(&f.ex, Caller::Owner, &own_core(&f)).await.unwrap();
+        let state = test_state(f.pool.clone());
+        wake::spawn_watch(state, id, RUN);
+        finished(&f.pool, id).await;
+
+        let delivered = || {
+            DELIVERED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|entry| **entry == (RUN, id))
+                .count()
+        };
+        let started = Instant::now();
+        while delivered() == 0 {
+            assert!(started.elapsed() < WAIT, "the verdict was never delivered");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Long enough for a second delivery, were the watcher to loop past a done ticket.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(delivered(), 1);
+    }
+
+    fn test_state(pool: SqlitePool) -> AppState {
+        AppState {
+            startup_config: Default::default(),
+            token: crate::auth::Token("test-token".into()),
+            pool,
+            channels: Default::default(),
+            runner: Arc::new(crate::execution::runner::FakeCommandRunner::default()),
+            triage_runner: None,
+            local_triage_disabled: None,
+            utility_model: None,
+            assistants: Arc::new(crate::assistants::NoAssistants),
+            run_handles: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            run_messages: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            files_root: None,
+            files_trash: None,
+            workflow_library: None,
+            machine_config_root: None,
+            secrets: Arc::new(crate::secrets::InMemorySecrets::default()),
+            email: Arc::new(crate::state::EmailRuntime::default()),
+            voice: Arc::new(crate::integrations::voice::VoiceRuntime::default()),
+            browser: Arc::new(crate::browser::BrowserRuntime::disabled()),
+            github: Arc::new(crate::integrations::github::GithubRuntime::default()),
+            web: Arc::new(crate::integrations::web::WebRuntime::disabled()),
+            quota: Arc::new(crate::quota::QuotaRuntime::disabled()),
+            judge: Arc::new(crate::judge::JudgeRuntime::disabled()),
+            calendar: Arc::new(crate::integrations::calendar::CalendarRuntime::default()),
+            council: Arc::new(crate::council::CouncilRuntime::default()),
+            run_tails: Default::default(),
+            fleet: Default::default(),
+            turns: Default::default(),
+            progress_timeout: crate::state::DEFAULT_PROGRESS_TIMEOUT,
+            run_timeout: crate::state::DEFAULT_RUN_TIMEOUT,
+        }
+    }
+
+    async fn link_node(pool: &SqlitePool, node: &str, run: i64, tree: &str) {
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, run_id, \
+             tree_job_id, created_at, updated_at) \
+             VALUES (?, ?, 1, 'leaf', 't', 'g', 'running', ?, ?, '2026-11-14T00:00:00Z', \
+             '2026-11-14T00:00:00Z')",
+        )
+        .bind(node)
+        .bind(tree)
+        .bind(run.to_string())
+        .bind(tree)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn status_as(state: &AppState, run: i64, ticket: i64) -> Result<(), StatusCode> {
+        post_verify_status(
+            State(state.clone()),
+            Extension(Scope::Run(run)),
+            Json(StatusArgs {
+                ticket,
+                wait: false,
+                wait_secs: None,
+            }),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|(status, _)| status)
+    }
+
+    #[tokio::test]
+    async fn a_run_reads_the_gate_ticket_of_its_own_tree_only() {
+        let f = fixture(Some(&plain_map()), None, true).await;
+        let tree = "tree-37-a";
+        let label = Caller::Job(crate::tree_job::landing::scope_caller_id(tree));
+        let id = submit(&f.ex, label, &own_core(&f)).await.unwrap();
+        finished(&f.pool, id).await;
+        link_node(&f.pool, "node-own", 501, tree).await;
+        link_node(&f.pool, "node-other", 502, "tree-37-b").await;
+        let state = test_state(f.pool.clone());
+
+        assert_eq!(status_as(&state, 501, id).await, Ok(()));
+        assert_eq!(status_as(&state, 502, id).await, Err(StatusCode::NOT_FOUND));
+        // A run with no work node is no tree's run.
+        assert_eq!(status_as(&state, 503, id).await, Err(StatusCode::NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn the_status_answer_marks_a_tree_gate_ticket_and_no_other() {
+        let f = fixture(Some(&plain_map()), None, true).await;
+        let tree = "tree-541";
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, goal, state, manifest, created_at, \
+             updated_at) VALUES (?, 'root-541', 'g', 'running', '{}', 'x', 'x')",
+        )
+        .bind(tree)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        let state = test_state(f.pool.clone());
+        let scoped = crate::tree_job::landing::scope_caller_id;
+        // The last two: a scope label that names no tree job, and an ordinary job.
+        for (caller, marked) in [
+            (Caller::Job(scoped(tree)), true),
+            (Caller::Job(scoped("spec-541")), false),
+            (Caller::Job(7), false),
+        ] {
+            let id = submit(&f.ex, caller, &own_core(&f)).await.unwrap();
+            let args = StatusArgs {
+                ticket: id,
+                wait: false,
+                wait_secs: None,
+            };
+            let Json(body) =
+                post_verify_status(State(state.clone()), Extension(Scope::Control), Json(args))
+                    .await
+                    .unwrap();
+            assert_eq!(body["tree_gate"] == true, marked, "{caller:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tree_nodes_run_reads_its_own_trees_gate_ticket_and_no_other() {
+        let f = fixture(Some(&plain_map()), None, true).await;
+        let tree = "tree-gate-a";
+        let id = submit(
+            &f.ex,
+            Caller::Job(crate::tree_job::landing::scope_caller_id(tree)),
+            &own_core(&f),
+        )
+        .await
+        .unwrap();
+        for (node, run, job) in [("n-a", 501, tree), ("n-b", 502, "tree-gate-b")] {
+            sqlx::query(
+                "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, run_id, \
+                 tree_job_id, created_at, updated_at) \
+                 VALUES (?, ?, 2, 'leaf', 't', 'g', 'running', ?, ?, 'x', 'x')",
+            )
+            .bind(node)
+            .bind(node)
+            .bind(run.to_string())
+            .bind(job)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        }
         let state = AppState {
             startup_config: Default::default(),
             token: crate::auth::Token("test-token".into()),
@@ -2432,25 +2536,21 @@ tests:
             progress_timeout: crate::state::DEFAULT_PROGRESS_TIMEOUT,
             run_timeout: crate::state::DEFAULT_RUN_TIMEOUT,
         };
-        wake::spawn_watch(state, id, RUN);
-        finished(&f.pool, id).await;
-
-        let delivered = || {
-            DELIVERED
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|entry| **entry == (RUN, id))
-                .count()
+        let status = |run: i64| {
+            let state = state.clone();
+            async move {
+                let args: StatusArgs =
+                    serde_json::from_str(&format!(r#"{{"ticket": {id}, "wait": false}}"#)).unwrap();
+                post_verify_status(State(state), Extension(Scope::Run(run)), Json(args)).await
+            }
         };
-        let started = Instant::now();
-        while delivered() == 0 {
-            assert!(started.elapsed() < WAIT, "the verdict was never delivered");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        // Long enough for a second delivery, were the watcher to loop past a done ticket.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert_eq!(delivered(), 1);
+        assert!(status(501).await.is_ok(), "the tree's own node reads it");
+        let refused = status(502)
+            .await
+            .expect_err("another tree's node is refused");
+        assert_eq!(refused.0, StatusCode::NOT_FOUND);
+        let unlinked = status(503).await.expect_err("a run in no tree is refused");
+        assert_eq!(unlinked.0, StatusCode::NOT_FOUND);
     }
 
     async fn insert_run(pool: &SqlitePool, project: &str, cwd: Option<&str>) -> i64 {
@@ -2632,7 +2732,7 @@ tests:
         assert_eq!(priority, PRIORITY_AUTONOMOUS);
     }
 
-    // F3-12 (decision 2): `verify_requests.measured_tree` is the daemon's record of the exact tree
+    // `verify_requests.measured_tree` is the daemon's record of the exact tree
     // a `test`/`scope` request measured, written only from a clean worktree whose tree and map did
     // not move while the ticket ran.
 
@@ -2805,7 +2905,7 @@ tests:
         assert_nothing_recorded(&f.pool, id).await;
     }
 
-    // F3-13: `cover` asks the daemon to choose the base itself, from the post-merge gate's state,
+    // `cover` asks the daemon to choose the base itself, from the post-merge gate's state,
     // so a green run over it can be taken as evidence for the tip it was measured against.
 
     /// Marks `sha` as the post-merge gate's last full green on `main`.
@@ -3041,7 +3141,7 @@ tests:
         );
     }
 
-    // F3-12 (decisions 4 and 9): a passed `test`/`scope` request covers the tree it recorded, but
+    // A passed `test`/`scope` request covers the tree it recorded, but
     // only from a base the caller lists, and only when it ran something and nothing failed.
 
     #[tokio::test]
@@ -3155,7 +3255,7 @@ tests:
         assert!(evidence.is_none(), "{evidence:?}");
     }
 
-    // ---- task claims: a red that belongs to the master incident (chunk 4 Task 4) ----------------
+    // ---- task claims: a red that belongs to the master incident ----------------
 
     use crate::task_claims::TaskKey;
 
@@ -3651,6 +3751,32 @@ tests:
     }
 
     #[tokio::test]
+    async fn a_narrowed_green_is_not_replayed_for_the_whole_group() {
+        let f = fixture(Some(&filtered_core_map()), None, true).await;
+        let request = args(
+            Kind::Test,
+            ScopeArg::Scope,
+            f.repo.path(),
+            None,
+            Some(&f.c1),
+        );
+        let narrow = submit_narrowed(&f.ex, Caller::Job(1), &request)
+            .await
+            .unwrap();
+        let (narrow, _) = finished(&f.pool, narrow).await;
+        assert_eq!(narrow.verdict.as_deref(), Some("passed"), "{narrow:?}");
+
+        // The final gate over the same tree and fingerprint: the narrow green is another argv, so
+        // the whole group runs on its own and is neither cached nor skipped as already ended.
+        let whole = submit(&f.ex, Caller::Job(1), &request).await.unwrap();
+        let (whole, _) = finished(&f.pool, whole).await;
+        assert_eq!(whole.units[0].argv, ["git", "--version"]);
+        assert_eq!(whole.units[0].cached_from, None, "{whole:?}");
+        assert_eq!(whole.units[0].status, "passed", "{whole:?}");
+        assert_eq!(whole.units[0].skipped_reason, None, "{whole:?}");
+    }
+
+    #[tokio::test]
     async fn only_a_job_s_scope_test_may_be_narrowed() {
         let f = fixture(Some(&filtered_core_map()), None, false).await;
         let scope = args(
@@ -3693,7 +3819,48 @@ tests:
         }
     }
 
-    // ---- task claims: case 2, suspect groups and the single proof (chunk 4 Task 5) -----------------
+    #[test]
+    fn scope_outcome_reads_an_infra_unit_as_unmeasured_with_the_infrastructure_reason() {
+        use crate::gate::GateOutcome;
+        let infra = ticket(
+            true,
+            Some("errored"),
+            vec![
+                unit(Some("core"), "passed", Some(0), None),
+                unit(
+                    Some("py"),
+                    verify_runs::STATUS_INFRA,
+                    Some(75),
+                    Some("infrastructure failure: the heavy broker ended the unit with exit 75"),
+                ),
+            ],
+        );
+        match scope_outcome(&infra) {
+            ScopeVerdict::Measured(GateOutcome::Errored { reason }) => {
+                assert!(
+                    reason.starts_with(verify_runs::INFRA_MARKER),
+                    "the driver reads this as load: {reason}"
+                );
+                assert!(reason.contains("py"), "{reason}");
+            }
+            other => panic!("expected Errored, got {other:?}"),
+        }
+        // Anti-goal: a real red beside an infra unit stays a red.
+        let mixed = ticket(
+            true,
+            Some("failed"),
+            vec![
+                unit(Some("core"), "failed", Some(101), Some("test x FAILED")),
+                unit(Some("py"), verify_runs::STATUS_INFRA, Some(75), None),
+            ],
+        );
+        assert!(matches!(
+            scope_outcome(&mixed),
+            ScopeVerdict::Measured(GateOutcome::Failed { exit_code: 101, .. })
+        ));
+    }
+
+    // ---- task claims: case 2, suspect groups and the single proof -----------------
 
     use crate::task_claims::Status as ClaimStatus;
     use crate::task_claims::store as claims;
@@ -3773,7 +3940,7 @@ tests:
         assert_eq!(requested_by, verify_runs::REQUESTED_BY_PROBE);
     }
 
-    // ---- case 2 end to end (spec section 5: "Verify") ------------------------------------------------
+    // ---- case 2 end to end ------------------------------------------------
 
     /// Probe worktrees go under a space-free temp root, as the postgate worktree tests do. The root
     /// is a keyed override for this fixture's own project root, so no test blocks another. Field

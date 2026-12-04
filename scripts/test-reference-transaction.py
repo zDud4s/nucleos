@@ -376,11 +376,15 @@ def test_escape_logs_both_branches_in_one_transaction():
             ["git", "update-ref", "--stdin"],
             cwd=repo,
             env=env_with(NUCLEOS_ALLOW_DIRECT_GIT="1"),
-            input=script,
+            # Bytes, not text: in text mode Windows writes CRLF and git reads "start" plus a CR.
+            input=script.encode(),
             capture_output=True,
-            text=True,
         )
-        check("two-ref escape: transaction passes", done.returncode == 0, done.stderr)
+        check(
+            "two-ref escape: transaction passes",
+            done.returncode == 0,
+            done.stderr.decode(errors="replace"),
+        )
         lines = log_lines(repo)
         check("two-ref escape: two lines logged", len(lines) == 2, repr(lines))
         refs = sorted(line.split()[-1] for line in lines)
@@ -402,6 +406,69 @@ def test_no_release_key_leaves_master_open_as_before():
         check("no release key: nothing logged", log_lines(repo) == [], repr(log_lines(repo)))
         born = git(repo, "update-ref", "refs/heads/integration", rev(repo, "other"))
         check("no release key: integration still guarded", born.returncode != 0, born.stderr)
+
+
+def test_same_value_update_passes_and_a_real_advance_does_not():
+    with tempfile.TemporaryDirectory() as raw:
+        repo = make_repo(Path(raw))
+        before = rev(repo, "master")
+        for label, old in (("without old", []), ("with old", [before])):
+            done = git(repo, "update-ref", "refs/heads/master", before, *old)
+            check(f"same value {label}: passes", done.returncode == 0, done.stderr)
+        moved = git(repo, "update-ref", "refs/heads/master", rev(repo, "other"), before)
+        check("same value: real advance refused", moved.returncode != 0, moved.stderr)
+        check("same value: ref intact", rev(repo, "master") == before, rev(repo, "master"))
+        check("same value: nothing logged", log_lines(repo) == [], repr(log_lines(repo)))
+
+
+def test_one_real_move_blocks_a_transaction_with_a_same_value_ref():
+    with tempfile.TemporaryDirectory() as raw:
+        repo = release_repo(Path(raw))
+        master = rev(repo, "master")
+        integration = rev(repo, "integration")
+        script = (
+            f"start\nupdate refs/heads/integration {integration} {integration}\n"
+            f"update refs/heads/master {rev(repo, 'other')} {master}\nprepare\ncommit\n"
+        )
+        done = subprocess.run(
+            ["git", "update-ref", "--stdin"], cwd=repo, env=env_with(), input=script.encode(), capture_output=True
+        )
+        check("mixed transaction: refused", done.returncode != 0, done.stderr.decode(errors="replace"))
+        check("mixed transaction: master intact", rev(repo, "master") == master, rev(repo, "master"))
+
+
+def test_pack_refs_passes_and_delete_stays_refused():
+    with tempfile.TemporaryDirectory() as raw:
+        repo = make_repo(Path(raw))
+        git_dir = repo / ".git"
+        loose = git_dir / "refs" / "heads" / "master"
+
+        def pack(label):
+            before = rev(repo, "master")
+            done = git(repo, "pack-refs", "--all")
+            check(f"{label}: passes", done.returncode == 0, done.stderr)
+            check(f"{label}: nothing refused", "blocked" not in done.stderr, repr(done.stderr))
+            check(f"{label}: value unchanged", rev(repo, "master") == before, rev(repo, "master"))
+            check(f"{label}: loose ref pruned", not loose.exists(), str(loose))
+            check(f"{label}: no stale file", not (git_dir / "packed-refs.new").exists(), "packed-refs.new")
+
+        def refused_deletes(label):
+            before = rev(repo, "master")
+            for args in (["branch", "-D", "master"], ["update-ref", "-d", "refs/heads/master"],
+                         ["update-ref", "-d", "refs/heads/master", before]):
+                done = git(repo, *args)
+                check(f"{label} {args}: refused", done.returncode != 0, done.stderr)
+                check(f"{label} {args}: ref intact", rev(repo, "master") == before, rev(repo, "master") or "<deleted>")
+
+        pack("pack-refs")
+        git(repo, "checkout", "-q", "other")
+        refused_deletes("delete packed")
+        # Loose and packed agreeing is what pack-refs sees while pruning; a delete there is still a delete.
+        loose.parent.mkdir(parents=True, exist_ok=True)
+        loose.write_text(rev(repo, "master") + "\n", newline="\n")
+        refused_deletes("delete loose over equal packed")
+        pack("pack-refs over an existing entry")
+        check("pack-refs: nothing logged", log_lines(repo) == [], repr(log_lines(repo)))
 
 
 if __name__ == "__main__":

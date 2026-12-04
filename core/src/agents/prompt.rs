@@ -1,5 +1,5 @@
 //! The prompt of a catalogue agent, assembled from the most stable layer to the most volatile so the
-//! provider's prompt cache keeps the longest prefix (spec 2026-10-20 section 6):
+//! provider's prompt cache keeps the longest prefix:
 //!
 //! 1. the body of `agent.md`;
 //! 2. `knowledge.inject`, whole;

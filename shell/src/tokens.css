@@ -8,7 +8,7 @@
  * resolves, and it means the theme that gets the most care is the one that is
  * spelled out in full.
  *
- * Only colour and shadow are redefined under `prefers-color-scheme: light`.
+ * Only colour and shadow are redefined under `:root[data-theme="light"]`.
  * Everything else here — type, spacing, radii, motion, stacking, opacity and
  * measure — is a fact about the layout rather than about the light in the room,
  * and duplicating any of it into the light block is how the two themes start to
@@ -27,7 +27,7 @@
   /* Dark is the base and light the override (see above); declaring both lets the user agent draw
      its own chrome — scrollbars, form controls, the canvas behind an unstyled page — in the same
      scheme as the palette instead of a white scrollbar in a dark window. */
-  color-scheme: dark light;
+  color-scheme: dark;
 
   /* ---------------------------------------------------------------- type -- */
   /* The three families declared in fonts.css, each with a job. */
@@ -78,24 +78,29 @@
   /* -------------------------------------------------------------- radii -- */
   --radius-sm: 3px;
   --radius-md: 6px;
-  --radius-lg: 10px;
+  --radius-lg: 8px; /* B2: the card radius. */
   --radius-xl: 0.75rem;
   --radius-pill: 999px;
 
   /* ---------------------------------------------------- surfaces & text -- */
-  --bg: #0c0e12;
-  --surface: #14171d;
-  --surface-raised: #1c2029;
-  --surface-sunken: #08090c;
+  /* B2 "Instrument, with air": near-black ground, one step lighter cards, hairline edges. */
+  --bg: #0a0c0f;
+  --surface: #0f1217;
+  --surface-raised: #161a21;
+  --surface-sunken: #07090c;
+  /* The rail and the notch stand one step off the ground so the page reads as the lit area. */
+  --surface-rail: #0d0f13;
 
-  --border: #262b35;
-  --border-strong: #39404d;
+  --border: #232933;
+  --border-strong: #2a313d;
+  /* The faintest rule: between rows inside a card. */
+  --border-row: #1b2028;
   /* The edge of a form control: 3.9:1 on --surface, the 3:1 non-text floor (WCAG 1.4.11) that
      --border-strong does not reach. */
   --border-field: #6b7586;
 
-  --text: #e7eaf0;
-  --text-muted: #98a1b2;
+  --text: #e6e9ef;
+  --text-muted: #9aa3b3;
   /* 4.67:1 on --surface-raised, the darkest ground it lands on; 5.14 on --surface, 5.54 on
      --bg. #6a7484 before it measured 3.45, 3.80 and 4.09 — below AA on every ground, and it
      carries column headers, crumbs and refusal lines, not decoration. */
@@ -111,6 +116,19 @@
   /* Contrast-carried interaction: a solid button is near-white on dark. */
   --solid: #e7eaf0;
   --solid-ink: #0c0e12;
+
+  /* ------------------------------------------------------ provider hues -- */
+  /* A faint corner wash on a card, by engine. Never cyan (reserved), never a state tone. */
+  /* The ink is the brand-coloured logo; each wash is the same hue at low alpha. */
+  --provider-claude-ink: #d97757;
+  --provider-codex-ink: #ececec;
+  --provider-gemini-ink: #7f8df2;
+  /* The local engine is NucleOS itself, so it wears the logo's cyan (owner, 2026-11-24). */
+  --provider-local-ink: #4fd1e0;
+  --provider-claude-wash: rgba(217, 119, 87, 0.1);
+  --provider-codex-wash: rgba(236, 236, 236, 0.06);
+  --provider-gemini-wash: rgba(127, 141, 242, 0.1);
+  --provider-local-wash: rgba(79, 209, 224, 0.08);
 
   /* ------------------------------------------------------- state tones -- */
   /* active — it is really acting. */
@@ -205,6 +223,8 @@
 
   /* ------------------------------------------------------------ shadow -- */
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.5);
+  /* B2 hover lift: a card rising under the pointer. */
+  --shadow-lift: 0 12px 24px rgba(0, 0, 0, 0.45);
   --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.45);
   --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.55);
   /* What a modal lays over the page: dark enough that the page reads as paused, light enough that
@@ -237,6 +257,31 @@
   --dur-quick: 140ms; /* feedback: hover, a colour, a chevron turning. */
   --dur-settle: 220ms; /* something arriving and taking its place. */
   --dur-slide: 240ms; /* the largest gesture the app makes. */
+
+  /**
+   * T3 "Springy", the B2 motion set (owner decision). Used by the B2 surfaces (Home, the route
+   * transition, skeleton-to-content, the state views); the three tokens above stay for screens
+   * not yet migrated, and they converge on these as each screen is redesigned.
+   *
+   * `--ease-spring` overshoots by design: use it for arrivals, hover lift and press, never for a
+   * size that carries layout (a panel width, a scroll position) where overshoot would read as a bug.
+   */
+  --t3-fast: 260ms; /* hover, press, lift, a colour. */
+  --t3-base: 520ms; /* a page, a panel, a card arriving. */
+  --t3-ease: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --t3-ease-out: cubic-bezier(0.22, 1, 0.36, 1); /* no overshoot: exits, toasts, page slides. */
+  --t3-stagger: 60ms; /* delay per item of a list entering. */
+  --t3-lift: -6px; /* a hovered card rises this far. */
+  --t3-press: 0.94; /* a pressed control scales to this. */
+  --t3-slide: 24px; /* how far a page enters from. */
+  --t3-shimmer: 1400ms;
+
+  /* ------------------------------------------------------------- layout -- */
+  /* B2 air: the page and a card breathe more than the dense layout they replace. */
+  --page-pad: 1.5rem 1.75rem 1.125rem;
+  --section-gap: 1.125rem;
+  --card-pad: 1.125rem 1.25rem;
+  --gutter-notch: 46px; /* the quota notch's rail, reserved on the right of every page. */
 
   /* ----------------------------------------------------------- z-index -- */
   /**
@@ -289,108 +334,121 @@
   --hairline: 1px;
 }
 
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f5f6f9;
-    --surface: #ffffff;
-    --surface-raised: #ffffff;
-    --surface-sunken: #eceef3;
-    /* Skeleton bars are an alpha wash of the text colour, so they read on the page, on a white
-       card and on a sunken card alike (~1.6:1, ~1.5:1, ~1.4:1); a fill mixed into one surface
-       was 1.2:1 on white and nearly invisible on sunken. */
-    --skeleton-fill: color-mix(in oklab, var(--text) 16%, transparent);
-    --skeleton-card-fill: color-mix(in oklab, var(--text) 9%, transparent);
 
-    --border: #dcdfe6;
-    --border-strong: #b4bbc7;
-    /* 3.3:1 on --surface, and >=3:1 on --surface-sunken (#eceef3), where a field sits. */
-    --border-field: #7a8391;
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f6f9;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --surface-sunken: #eceef3;
+  --surface-rail: #eef0f5;
+  --border-row: #e8eaf0;
+  --shadow-lift: 0 12px 24px rgba(18, 21, 27, 0.14);
+  /* Skeleton bars are an alpha wash of the text colour, so they read on the page, on a white
+     card and on a sunken card alike (~1.6:1, ~1.5:1, ~1.4:1); a fill mixed into one surface
+     was 1.2:1 on white and nearly invisible on sunken. */
+  --skeleton-fill: color-mix(in oklab, var(--text) 16%, transparent);
+  --skeleton-card-fill: color-mix(in oklab, var(--text) 9%, transparent);
 
-    --text: #12151b;
-    --text-muted: #545d6c;
-    /* 4.56:1 on --surface-sunken, 4.90 on --bg, 5.29 on --surface. #79828f before it
-       measured 3.35, 3.60 and 3.89. */
-    --text-faint: #646c7a;
+  --border: #dcdfe6;
+  --border-strong: #b4bbc7;
+  /* 3.3:1 on --surface, and >=3:1 on --surface-sunken (#eceef3), where a field sits. */
+  --border-field: #7a8391;
 
-    /* Link text on every light ground: 5.26:1 on --surface, 4.87:1 on --bg and 4.53:1 on
-       --surface-sunken. #0b8493 before it measured 4.43, 4.10 and 3.82, so a link in the page
-       headline — which sits on the page ground — and a card's link were both under the AA
-       floor. The hue is held (186.8° against 186.6°); only the lightness moved, and only as far
-       as the sunken ground, the tightest of the three, needed. */
-    --accent: #0a7785;
-    --accent-quiet: rgba(10, 119, 133, 0.12);
-    --accent-ink: #ffffff;
-    /* A non-text indicator, opaque so it clears 3:1 on every light ground. The accent's own
-       value, so the one brand colour stays one colour. */
-    --focus-ring: #0a7785;
+  --text: #12151b;
+  --text-muted: #545d6c;
+  /* 4.56:1 on --surface-sunken, 4.90 on --bg, 5.29 on --surface. #79828f before it
+     measured 3.35, 3.60 and 3.89. */
+  --text-faint: #646c7a;
 
-    /* The contrast flips with the ground: near-black fill, light ink. */
-    --solid: #12151b;
-    --solid-ink: #ffffff;
+  /* Link text on every light ground: 5.26:1 on --surface, 4.87:1 on --bg and 4.53:1 on
+     --surface-sunken. #0b8493 before it measured 4.43, 4.10 and 3.82, so a link in the page
+     headline — which sits on the page ground — and a card's link were both under the AA
+     floor. The hue is held (186.8° against 186.6°); only the lightness moved, and only as far
+     as the sunken ground, the tightest of the three, needed. */
+  --accent: #0a7785;
+  --accent-quiet: rgba(10, 119, 133, 0.12);
+  --accent-ink: #ffffff;
+  /* A non-text indicator, opaque so it clears 3:1 on every light ground. The accent's own
+     value, so the one brand colour stays one colour. */
+  --focus-ring: #0a7785;
 
-    /* Foregrounds darken for the light ground; the fills stay the same idea
-       at a slightly higher alpha, because a 12% tint disappears on white. */
-    /* Text on its own 10% fill, also read over the sunken ground: 4.5:1 there too. */
-    --tone-active-fg: #0a6b4f;
-    --tone-active-bg: rgba(13, 125, 92, 0.1);
-    --tone-active-border: rgba(13, 125, 92, 0.28);
+  /* The contrast flips with the ground: near-black fill, light ink. */
+  --solid: #12151b;
+  --solid-ink: #ffffff;
 
-    --tone-shadow-fg: #5b4a9c;
-    --tone-shadow-bg: rgba(91, 74, 156, 0.1);
-    --tone-shadow-border: rgba(91, 74, 156, 0.26);
+  --provider-claude-ink: #c15f3c;
+  --provider-codex-ink: #111111;
+  --provider-gemini-ink: #4a5bd0;
+  --provider-local-ink: #0a7785;
+  --provider-claude-wash: rgba(193, 95, 60, 0.08);
+  --provider-codex-wash: rgba(17, 17, 17, 0.05);
+  --provider-gemini-wash: rgba(74, 91, 208, 0.07);
+  --provider-local-wash: rgba(10, 119, 133, 0.07);
 
-    --tone-off-fg: #57606e;
-    --tone-off-bg: rgba(87, 96, 110, 0.1);
-    --tone-off-border: rgba(87, 96, 110, 0.24);
+  /* Foregrounds darken for the light ground; the fills stay the same idea
+     at a slightly higher alpha, because a 12% tint disappears on white. */
+  /* Text on its own 10% fill, also read over the sunken ground: 4.5:1 there too. */
+  --tone-active-fg: #0a6b4f;
+  --tone-active-bg: rgba(13, 125, 92, 0.1);
+  --tone-active-border: rgba(13, 125, 92, 0.28);
 
-    --tone-pending-fg: #8a5c00;
-    --tone-pending-bg: rgba(138, 92, 0, 0.1);
-    --tone-pending-border: rgba(138, 92, 0, 0.28);
+  --tone-shadow-fg: #5b4a9c;
+  --tone-shadow-bg: rgba(91, 74, 156, 0.1);
+  --tone-shadow-border: rgba(91, 74, 156, 0.26);
 
-    /* On its own 10% fill: 5.22:1 over --surface, 4.85:1 over --bg, 4.53:1 over
-       --surface-sunken. #a94e22 measured 4.80, 4.46 and 4.17, so a Held Ember badge off the card
-       was under the floor. Only the foreground moved — hue 19.7° against 19.6° — and the fill and
-       edge keep the tone's original rgb, as --tone-active's do. */
-    --tone-paused-fg: #a04a20;
-    --tone-paused-bg: rgba(169, 78, 34, 0.1);
-    --tone-paused-border: rgba(169, 78, 34, 0.28);
+  --tone-off-fg: #57606e;
+  --tone-off-bg: rgba(87, 96, 110, 0.1);
+  --tone-off-border: rgba(87, 96, 110, 0.24);
 
-    /* awaiting: the pending amber, one step darker — pending's #8a5c00 reads 4.39:1 on the
-       sunken ground, and a count of decisions waiting on the owner may not be the quiet one. */
-    --tone-awaiting-fg: #7a5200;
-    --tone-awaiting-bg: rgba(138, 92, 0, 0.1);
-    --tone-awaiting-border: rgba(138, 92, 0, 0.28);
+  --tone-pending-fg: #8a5c00;
+  --tone-pending-bg: rgba(138, 92, 0, 0.1);
+  --tone-pending-border: rgba(138, 92, 0, 0.28);
 
-    --tone-danger-fg: #bd2b33;
-    --tone-danger-bg: rgba(189, 43, 51, 0.09);
-    --tone-danger-border: rgba(189, 43, 51, 0.28);
+  /* On its own 10% fill: 5.22:1 over --surface, 4.85:1 over --bg, 4.53:1 over
+     --surface-sunken. #a94e22 measured 4.80, 4.46 and 4.17, so a Held Ember badge off the card
+     was under the floor. Only the foreground moved — hue 19.7° against 19.6° — and the fill and
+     edge keep the tone's original rgb, as --tone-active's do. */
+  --tone-paused-fg: #a04a20;
+  --tone-paused-bg: rgba(169, 78, 34, 0.1);
+  --tone-paused-border: rgba(169, 78, 34, 0.28);
 
-    --tone-info-fg: #175f9e;
-    --tone-info-bg: rgba(23, 95, 158, 0.09);
-    --tone-info-border: rgba(23, 95, 158, 0.26);
+  /* awaiting: the pending amber, one step darker — pending's #8a5c00 reads 4.39:1 on the
+     sunken ground, and a count of decisions waiting on the owner may not be the quiet one. */
+  --tone-awaiting-fg: #7a5200;
+  --tone-awaiting-bg: rgba(138, 92, 0, 0.1);
+  --tone-awaiting-border: rgba(138, 92, 0, 0.28);
 
-    --chart-1: #2f6fd6;
-    --chart-2: #c4661f;
-    --chart-3: #3d8f33;
-    --chart-4: #7a4fd1;
-    --chart-5: #c2386b;
-    --chart-6: #1f8f74;
-    --chart-7: #6f7f2e;
-    --chart-8: #9a5a3c;
-    --chart-judge: #a07800;
-    --chart-other: #8b94a3;
-    --chart-estimated: #57606e;
-    --chart-cost: #a37a00;
-    --chart-runs: #1f8a68;
-    --chart-delivered: #2f6fd6;
-    --chart-tokens: #6a4fc1;
+  --tone-danger-fg: #bd2b33;
+  --tone-danger-bg: rgba(189, 43, 51, 0.09);
+  --tone-danger-border: rgba(189, 43, 51, 0.28);
 
-    --shadow-sm: 0 1px 2px rgba(18, 21, 27, 0.08);
-    --shadow-md: 0 4px 14px rgba(18, 21, 27, 0.1);
-    --shadow-lg: 0 18px 48px rgba(18, 21, 27, 0.16);
-    --scrim: rgba(18, 21, 27, 0.38);
-  }
+  --tone-info-fg: #175f9e;
+  --tone-info-bg: rgba(23, 95, 158, 0.09);
+  --tone-info-border: rgba(23, 95, 158, 0.26);
+
+  --chart-1: #2f6fd6;
+  --chart-2: #c4661f;
+  --chart-3: #3d8f33;
+  --chart-4: #7a4fd1;
+  --chart-5: #c2386b;
+  --chart-6: #1f8f74;
+  --chart-7: #6f7f2e;
+  --chart-8: #9a5a3c;
+  --chart-judge: #a07800;
+  --chart-other: #8b94a3;
+  --chart-estimated: #57606e;
+  --chart-cost: #a37a00;
+  --chart-runs: #1f8a68;
+  --chart-delivered: #2f6fd6;
+  --chart-tokens: #6a4fc1;
+
+  --shadow-sm: 0 1px 2px rgba(18, 21, 27, 0.08);
+  --shadow-md: 0 4px 14px rgba(18, 21, 27, 0.1);
+  --shadow-lg: 0 18px 48px rgba(18, 21, 27, 0.16);
+  --scrim: rgba(18, 21, 27, 0.38);
 }
+
 
 /* ------------------------------------------------- horizontal scroll fade -- */
 

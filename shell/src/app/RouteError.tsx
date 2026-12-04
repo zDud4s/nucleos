@@ -5,21 +5,16 @@ export interface RouteErrorProps {
   /**
    * Whatever the page threw.
    *
-   * `unknown` and not `Error`, because a `throw` is not obliged to hand over an
-   * `Error` — a rejected promise carries whatever it was rejected with, and a
-   * library that throws a string would otherwise crash the thing drawn to
-   * survive a crash. Typed structurally rather than imported from the router so
-   * this component can be rendered on its own, which is what its test does.
+   * `unknown` and not `Error`: a `throw` or rejection may carry anything, and a thrown string must
+   * not crash the crash screen. Typed structurally so the component renders on its own in its test.
    */
   error: unknown;
   /**
    * The router's offer to re-render the boundary's subtree.
    *
-   * Declared because the router passes it and the type should say so, and
-   * deliberately not used. Re-rendering the same page against the same daemon
-   * answer throws the same error, so a "Try again" here would be a control that
-   * does nothing visible — which is worse than no control. The two ways out are
-   * the ones below: leave, or take the report to somebody who can fix it.
+   * Declared because the router passes it, deliberately not used: re-rendering the same page
+   * against the same daemon answer throws the same error, so a "Try again" would do nothing
+   * visible. The two ways out are the ones below: leave, or take the report to somebody.
    */
   reset?: () => void;
 }
@@ -27,27 +22,20 @@ export interface RouteErrorProps {
 /**
  * A route that threw, drawn inside the shell rather than instead of it.
  *
- * The shape this replaces is a blank white rectangle: React unmounts the whole
- * tree under an uncaught throw, so before this existed a page that failed took
- * the rail, the connection line and the kill switch with it, and the window
- * became a thing with no way out and nothing to say. That is the worst possible
- * moment to remove the kill switch from somebody's reach.
+ * React unmounts the whole tree under an uncaught throw, which would take the rail, the connection
+ * line and the kill switch with it: the worst moment to remove the kill switch from reach.
  *
- * It is mounted per-route rather than on the root, so the boundary sits inside
- * `AppShell`'s `<Outlet />` and everything around the outlet survives. The root
- * is deliberately left without one — see `router.tsx`.
+ * Mounted per-route rather than on the root, so the boundary sits inside `AppShell`'s `<Outlet />`
+ * and everything around the outlet survives. The root is deliberately left without one — see
+ * `router.tsx`.
  *
- * The stack is expanded, never behind a press. This is not a production surface
- * with a support desk behind it: the person reading it is the person who will
- * fix it, or the person who will paste it to whoever does, and a disclosure
- * triangle between them and the only useful text on the screen buys nothing.
+ * The stack is expanded, never behind a press: the reader is the person who will fix it or paste it
+ * to whoever does, and a disclosure triangle buys nothing.
  */
 export function RouteError({ error }: RouteErrorProps) {
   const message = error instanceof Error ? error.message : String(error);
-  // Only a real `Error` carries one, and V8 already prefixes the stack with the
-  // message — the report below repeats it anyway, because the message is what
-  // the person read and the stack is what the machine wrote, and joining them
-  // is cheaper than reasoning about which engine formatted which.
+  // Only a real `Error` carries one. V8 already prefixes the stack with the message; the report
+  // repeats it anyway rather than reasoning about which engine formatted which.
   const stack =
     error instanceof Error && typeof error.stack === "string" ? error.stack : "";
   const report = stack === "" ? message : `${message}\n${stack}`;

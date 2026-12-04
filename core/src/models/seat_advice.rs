@@ -2,7 +2,7 @@
 //! seat, a council seat, and a director's recruit.
 //!
 //! `route_advice::resolve` is the runs surface; these three are the other places the daemon already
-//! picks an agent's model (plan decision 4), and each has its own switch in `router.yaml`
+//! picks an agent's model, and each has its own switch in `router.yaml`
 //! (`team`, `council`, `recruit`). The rules are the same: the daemon decides and the router
 //! suggests, `off` is today's launch byte for byte with no call made, and any failure — router down,
 //! slow, 400, 422, an answer outside what was sent — launches exactly what would have launched.
@@ -45,8 +45,8 @@ fn seat_query(prompt: &str) -> RouteQuery {
     }
 }
 
-/// A team seat's request: the seat's runner (the primary — a seat never changes CLI in this phase,
-/// plan decision 7) and that runner's allowed globs.
+/// A team seat's request: the seat's runner (the primary — a seat never changes CLI)
+/// and that runner's allowed globs.
 pub fn team_request(router: &Router, prompt: &str) -> RouteRequest {
     router.build_request(&seat_query(prompt), &[router.primary.kind])
 }
@@ -215,7 +215,7 @@ pub async fn route_agent_seat(
     if mode == Mode::Off {
         return Ok((router.primary.kind, None));
     }
-    // Design §8, judged on every seat as `resolve` judges every run: an engine whose provider pool
+    // Judged on every seat as `resolve` judges every run: an engine whose provider pool
     // has no account out of risk is not offered to the router. With none left nothing is asked, and
     // the fallback below holds the default engine against the agent's own `runners`, as `resolve`
     // launches the configured runner when it does not route.
@@ -351,7 +351,7 @@ pub async fn suggest(
     if runners.is_empty() {
         return Err("the model adviser has no engine that can take a recruit here".to_owned());
     }
-    // Design §8, judged now: an engine with no account out of risk is not suggested.
+    // Judged now: an engine with no account out of risk is not suggested.
     let runners = without_headroom(&runners);
     if runners.is_empty() {
         return Err("no engine the model adviser knows has account headroom now".to_owned());
@@ -556,6 +556,7 @@ mod tests {
             agents: Vec::new(),
             append_system_prompt: None,
             denied_tools: Vec::new(),
+            schema_diet: Vec::new(),
             session_name: None,
             context_window: None,
             messages: None,
@@ -599,7 +600,7 @@ mod tests {
         .unwrap()
     }
 
-    /// AC1: the team surface off — even with every other surface on — is today's launch, with no
+    /// The team surface off — even with every other surface on — is today's launch, with no
     /// call made and nothing written.
     #[tokio::test]
     async fn a_team_seat_with_its_surface_off_is_launched_untouched_and_nothing_is_asked() {
@@ -626,7 +627,7 @@ mod tests {
         assert_eq!(launch.model.as_deref(), Some("claude-sonnet-5"));
     }
 
-    /// AC4 for a seat: shadow launches the configured model and records the advice beside it. The
+    /// For a seat: shadow launches the configured model and records the advice beside it. The
     /// request carries only the seat's runner and its globs.
     #[tokio::test]
     async fn a_team_seat_in_shadow_launches_as_configured_and_records_the_advice() {
@@ -659,7 +660,7 @@ mod tests {
         );
     }
 
-    /// AC5 for a seat: apply launches the advice, its effort held under the run's speed ceiling.
+    /// For a seat: apply launches the advice, its effort held under the run's speed ceiling.
     #[tokio::test]
     async fn a_team_seat_in_apply_launches_the_advice_under_the_speed_ceiling() {
         let pool = pool().await;
@@ -678,7 +679,7 @@ mod tests {
         assert_eq!(row.6.as_deref(), Some("max"), "the advice as it came");
     }
 
-    /// AC2: down, slow, 422, or an answer outside the set — the seat launches as configured.
+    /// Down, slow, 422, or an answer outside the set — the seat launches as configured.
     #[tokio::test]
     async fn a_team_seat_launches_as_configured_whatever_goes_wrong_with_the_router() {
         // The router is slower than the whole elapsed bound below, so only its 200ms timeout

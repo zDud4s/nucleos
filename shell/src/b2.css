@@ -1,0 +1,573 @@
+/**
+ * B2 "Instrument, with air": the shell chrome and Home, drawn over the token layer.
+ *
+ * Loaded after `app.css` so these rules refine it without editing the rules every other screen
+ * still shares. A screen joins B2 by dropping its own overrides and using the tokens and the
+ * `ui-` primitives; nothing here is Home-only except the `app-home-*` block. Spec: `shell/DESIGN.md`.
+ */
+
+/* ------------------------------------------------------------- the page -- */
+
+.app-page {
+  padding: var(--page-pad);
+  padding-bottom: var(--space-8);
+}
+
+.ui-page-title {
+  letter-spacing: -0.01em;
+}
+
+/* Cards: hairline edge, no resting shadow. Depth is for what rises, not for what sits. */
+.ui-panel {
+  box-shadow: none;
+}
+
+.ui-panel-head {
+  padding: var(--space-3) var(--space-5);
+  border-bottom-color: var(--border-row);
+}
+
+.ui-panel-title {
+  font-size: var(--text-base);
+}
+
+/* A title with its info mark right after it, on one line. */
+.ui-panel-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ui-panel-body {
+  padding-block: var(--space-1);
+}
+
+/* ------------------------------------------------------------ the rail -- */
+
+/*
+  The B2 sidebar (DESIGN.md section 9): 248px, the rail ground, one brand row (logo, wordmark in the
+  accent, collapse), a boxed project switcher, uppercase group labels, 28px rows, an accent edge and
+  icon on the page you are on, and a footer of boxed controls. Collapse behaviour (`--nav-shut`,
+  `--nav-axis`) is untouched: only the open drawing changed.
+*/
+
+.nav {
+  width: 15.5rem;
+  background: var(--surface-rail);
+}
+
+.nav-narrow {
+  width: var(--nav-shut);
+}
+
+.nav-brand {
+  padding: 18px var(--space-3) var(--space-2);
+}
+
+.nav-collapse {
+  padding: var(--space-1);
+  transition: color var(--t3-fast) var(--t3-ease-out);
+}
+
+/* Rows: 28px, the label 13px, icons 17px at 1.7 stroke. */
+.nav-scroll {
+  padding-top: var(--space-1);
+}
+
+.nav-group + .nav-group {
+  margin-top: var(--space-3);
+}
+
+.nav-group-label {
+  padding: 8px var(--space-3) 6px;
+  font-size: 11px;
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.nav-list {
+  gap: 1px;
+}
+
+.nav-item {
+  min-height: 1.75rem;
+  padding-block: 4px;
+  gap: 11px;
+  transition:
+    background-color var(--t3-fast) var(--t3-ease-out),
+    color var(--t3-fast) var(--t3-ease-out);
+}
+
+.nav-icon {
+  width: 17px;
+  height: 17px;
+}
+
+.nav-item-active {
+  background: var(--surface-raised);
+}
+
+.nav-item-active .nav-icon {
+  color: var(--accent);
+}
+
+.nav-item-active::before {
+  background: var(--accent);
+}
+
+/* A count that summons wears the accent, solid, as the board's pill. */
+.nav-badge {
+  min-width: 1.125rem;
+  height: 1.125rem;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: var(--weight-semibold);
+}
+
+.nav-footer {
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-3) var(--space-3);
+  border-top-color: var(--border-row);
+  background: var(--surface-rail);
+}
+
+/* System and the drawer are boxed marks, the board's 46x34 tiles. */
+.nav-footer-pair > .nav-item,
+.nav-footer-pair > .app-notify {
+  min-height: 2.125rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.nav-footer-pair > .nav-item:hover,
+.nav-footer-pair > .app-notify:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-raised);
+}
+
+.nav-footer-pair > .nav-item-active::before {
+  display: none;
+}
+
+.nav-rule {
+  display: none;
+}
+
+.nav-switch-mark {
+  object-fit: contain;
+}
+
+/*
+  The brand band (the owner's choice M2, 2026-11-22): the switcher is a faint cyan-tinted band
+  with a hairline under it. The halo and the tint are literal rgba at about half the strength of
+  the first draft, so only the wordmark spends `--accent`.
+*/
+.nav-switch-button {
+  gap: var(--space-3);
+  padding: 8px 8px 8px calc(var(--nav-mark-inset) - 1px);
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(90deg, rgba(79, 209, 224, 0.045), transparent 85%);
+}
+
+.nav-switch-button:hover,
+.nav-switch-button[aria-expanded="true"] {
+  background:
+    linear-gradient(90deg, rgba(79, 209, 224, 0.045), transparent 85%), var(--surface-raised);
+}
+
+.nav-switch-lead {
+  width: 34px;
+  height: 34px;
+  border-color: rgba(79, 209, 224, 0.18);
+  box-shadow: 0 0 0 3px rgba(79, 209, 224, 0.05);
+}
+
+.nav-switch-corner {
+  box-shadow: 0 0 0 2px var(--surface-rail);
+}
+
+.nav-switch-corner[data-mode="off"] {
+  background: var(--surface-rail);
+  box-shadow:
+    inset 0 0 0 1.5px var(--tone-off-fg),
+    0 0 0 2px var(--surface-rail);
+}
+
+.nav-switch-wordmark {
+  color: var(--text);
+  font-weight: var(--weight-bold);
+}
+
+.nav-switch-wordmark-os {
+  color: var(--accent);
+}
+
+.nav-switch-cbox {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.nav-collapsed .nav-switch-cbox {
+  display: none;
+}
+
+/* ------------------------------------------------------------ the notch -- */
+
+/*
+  The board's geometry: a 46px rail with a hairline and a rounded inner side, no flares. The two
+  flare squares stay in the DOM (the floating host measures the same tree) and draw nothing.
+  The rail is `--gutter-notch` wide, the width `.app-main-notched` reserves.
+*/
+.quota-notch {
+  --quota-notch-ground: var(--surface-sunken);
+  --quota-notch-line: var(--border-strong);
+  --quota-notch-card: var(--surface);
+}
+
+.quota-notch-flare {
+  display: none;
+}
+
+.quota-notch-rail {
+  filter: none;
+}
+
+.quota-notch-body {
+  box-sizing: border-box;
+  width: var(--gutter-notch);
+  padding: 9px 0;
+  gap: 8px;
+  border: 1px solid var(--quota-notch-line);
+  border-right: 0;
+  border-radius: 12px 0 0 12px;
+  box-shadow: -10px 0 24px -14px rgba(0, 0, 0, 0.7);
+}
+
+.quota-notch[data-edge="left"] .quota-notch-body {
+  border: 1px solid var(--quota-notch-line);
+  border-left: 0;
+  border-radius: 0 12px 12px 0;
+  box-shadow: 10px 0 24px -14px rgba(0, 0, 0, 0.7);
+}
+
+.quota-notch[data-edge="top"] .quota-notch-body,
+.quota-notch[data-edge="bottom"] .quota-notch-body {
+  width: auto;
+  flex-direction: row;
+  padding: 0 9px;
+}
+
+.quota-notch[data-edge="top"] .quota-notch-body {
+  border: 1px solid var(--quota-notch-line);
+  border-top: 0;
+  border-radius: 0 0 12px 12px;
+}
+
+.quota-notch[data-edge="bottom"] .quota-notch-body {
+  border: 1px solid var(--quota-notch-line);
+  border-bottom: 0;
+  border-radius: 12px 12px 0 0;
+}
+
+.quota-notch-slot {
+  position: relative;
+  width: 100%;
+  gap: 5px;
+  padding: 3px 0 4px;
+}
+
+.quota-notch[data-edge="top"] .quota-notch-slot,
+.quota-notch[data-edge="bottom"] .quota-notch-slot {
+  width: auto;
+  padding: 0 3px;
+}
+
+.quota-notch-slot:hover,
+.quota-notch-slot:focus-within {
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--text) 4%, transparent));
+}
+
+/* A hairline between two providers, the board's `qn-sep`. */
+.quota-notch-slot + .quota-notch-slot::before {
+  content: "";
+  position: absolute;
+  top: -5px;
+  left: 50%;
+  width: 22px;
+  height: 1px;
+  transform: translateX(-50%);
+  background: var(--border-row);
+}
+
+.quota-notch[data-edge="top"] .quota-notch-slot + .quota-notch-slot::before,
+.quota-notch[data-edge="bottom"] .quota-notch-slot + .quota-notch-slot::before {
+  display: none;
+}
+
+.quota-notch-headline {
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+}
+
+.quota-notch-headline-percent {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: -0.02em;
+}
+
+.quota-notch-headline-window {
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+}
+
+/* The bubble: the board's card, 262px, 10px corners, a 9px tail on the ring. */
+.quota-notch-pop {
+  min-width: 262px;
+  box-sizing: border-box;
+  padding: 13px 15px 11px;
+  background: var(--quota-notch-card);
+  border-color: var(--quota-notch-line);
+  border-radius: 10px;
+  box-shadow: 0 18px 40px -12px rgba(0, 0, 0, 0.75);
+  animation-duration: var(--t3-fast);
+  animation-timing-function: var(--t3-ease-out);
+}
+
+.quota-notch-pop::after {
+  top: calc(var(--quota-notch-tail-at, 26px) - 4.5px);
+  right: -5px;
+  width: 9px;
+  height: 9px;
+  background: var(--quota-notch-card);
+  border-color: var(--quota-notch-line);
+}
+
+.quota-notch[data-folding="true"] .quota-notch-pop {
+  animation-duration: var(--t3-fast);
+  animation-timing-function: var(--t3-ease-out);
+}
+
+.quota-notch-detail {
+  gap: 13px;
+}
+
+.quota-notch-name {
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+}
+
+.quota-notch-percent {
+  font-family: var(--font-mono);
+}
+
+.quota-notch-bar {
+  position: relative;
+  height: 5px;
+  border-radius: 2px;
+  background: var(--border-row);
+}
+
+.quota-notch-bar-absent {
+  background: none;
+  border-radius: 2px;
+}
+
+.quota-notch-bar-fill {
+  border-radius: 2px 0 0 2px;
+}
+
+/* Quarter marks over the fill, as the board draws them. */
+.quota-notch-bar:not(.quota-notch-bar-absent)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(var(--quota-notch-ground), var(--quota-notch-ground)) 25% 0 / 1px 100% no-repeat,
+    linear-gradient(var(--quota-notch-ground), var(--quota-notch-ground)) 50% 0 / 1px 100% no-repeat,
+    linear-gradient(var(--quota-notch-ground), var(--quota-notch-ground)) 75% 0 / 1px 100% no-repeat;
+  opacity: 0.7;
+}
+
+.quota-notch-foot {
+  margin-top: 0;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-row);
+}
+
+/* ----------------------------------------------------------------- home -- */
+
+/* One row of four readings: label over figure over one line, the figure in mono. */
+.app-home-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: var(--section-gap);
+  margin-bottom: var(--section-gap);
+}
+
+.app-home-lead,
+.app-home-quiet {
+  display: contents;
+}
+
+.app-home-stats .ui-stat {
+  height: 100%;
+  padding: var(--card-pad);
+  gap: var(--space-2);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-top: 2px solid var(--border-strong);
+  box-shadow: none;
+}
+
+.app-home-stats .ui-stat-label {
+  order: -1;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.app-home-stats .ui-stat-value {
+  font-family: var(--font-mono);
+  font-size: 2.25rem;
+  font-weight: var(--weight-medium);
+  letter-spacing: -0.02em;
+}
+
+.app-home-stats .ui-stat-detail {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.app-home-cell-wrong .ui-stat {
+  border-top-color: var(--tone-danger-fg);
+}
+
+.app-home-stats .ui-skeleton {
+  min-height: 7.5rem;
+}
+
+.app-home-stats .ui-stat-link .ui-stat {
+  transition:
+    transform var(--t3-fast) var(--t3-ease),
+    box-shadow var(--t3-fast) var(--t3-ease),
+    border-color var(--t3-fast) var(--t3-ease);
+}
+
+.app-home-stats .ui-stat-link:hover .ui-stat {
+  transform: translateY(var(--t3-lift));
+  box-shadow: var(--shadow-lift);
+}
+
+.app-home-stats .ui-stat-link:active .ui-stat {
+  transform: scale(var(--t3-press));
+}
+
+/* Feed on the left, the standing readings on the right; one column when the window is narrow. */
+.app-home-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.8fr) minmax(16rem, 1fr);
+  gap: var(--section-gap);
+  align-items: start;
+}
+
+@media (max-width: 62rem) {
+  .app-home-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.app-home-side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--section-gap);
+  min-width: 0;
+}
+
+.app-home-spend {
+  padding: var(--card-pad);
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+}
+
+.app-home-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.app-home-li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-5);
+  font-size: var(--text-sm);
+  border-bottom: 1px solid var(--border-row);
+}
+
+.app-home-li:last-child {
+  border-bottom: 0;
+}
+
+.app-home-li-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.app-home-li-val {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.app-home-li-val[data-status="down"] {
+  color: var(--tone-danger-fg);
+}
+
+.app-home-li-val[data-status="degraded"] {
+  color: var(--tone-pending-fg);
+}
+
+.app-home-dot {
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: var(--radius-pill);
+  background: var(--tone-off-fg);
+}
+
+.app-home-dot[data-status="ok"],
+.app-home-dot[data-mode="active"] {
+  background: var(--tone-active-fg);
+}
+
+.app-home-dot[data-status="degraded"] {
+  background: var(--tone-pending-fg);
+}
+
+.app-home-dot[data-status="down"] {
+  background: var(--tone-danger-fg);
+}
+
+.app-home-dot[data-mode="shadow"] {
+  background: var(--tone-info-fg);
+}

@@ -128,9 +128,6 @@ pub async fn start_with(
             })?;
         members.push(agent);
     }
-    // `state.local_assistant.is_none()` before the migration to the assistant factory: the field
-    // this read no longer exists, so this call site is the one line that migration is allowed to
-    // touch beyond the `AppState` literal.
     if state.assistants.serves(crate::chats::Brain::Local).is_err()
         && let Some(local) = members
             .iter()
@@ -320,7 +317,7 @@ pub async fn reconcile_orphaned_team_runs(state: &AppState) -> Result<(), sqlx::
     }
 
     // The completed-but-uningested nodes go through the very same function the tick uses. One
-    // ingestion path and not two: the assertion `job.rs` bought with migration 0051 is that
+    // ingestion path and not two: the invariant is that
     // ingesting the same node twice must not advance the round, and it only holds if there is one
     // place that can advance it.
     let live: Vec<TeamRun> = sqlx::query_as(

@@ -39,6 +39,8 @@ export type DossierProps =
       config: CouncilConfig | null;
       /** Why the config blocks convening (`configured: false` and the like). */
       refusal: ReactNode;
+      /** An info affordance that sits right after the case title. */
+      help?: ReactNode;
       onDraft: (draft: CourtDraft) => void;
       onClear: () => void;
     }
@@ -102,6 +104,7 @@ function SetupDossier({
   court,
   config,
   refusal,
+  help,
   onDraft,
   onClear,
 }: Extract<DossierProps, { mode: "setup" }>) {
@@ -138,9 +141,12 @@ function SetupDossier({
   } else {
     body = (
       <section className="council-dossier-section" aria-labelledby="council-dossier-title">
-        <h2 id="council-dossier-title" className="council-dossier-title">The case</h2>
+        <div className="council-dossier-head">
+          <h2 id="council-dossier-title" className="council-dossier-title">The case</h2>
+          {help}
+        </div>
         {question.trim() === "" ? (
-          <p className="council-dossier-hint">Write the question on the lectern.</p>
+          <p className="council-dossier-hint">No question</p>
         ) : (
           <p className="council-dossier-question">{question}</p>
         )}
@@ -336,7 +342,7 @@ function SessionDossier({
       <section className="council-dossier-section" aria-labelledby="council-dossier-title">
         <h2 id="council-dossier-title" className="council-dossier-title">The case</h2>
         <p className="council-dossier-question">{view.question}</p>
-        <p className="council-dossier-hint">Choose a seat to read what it said.</p>
+        <p className="council-dossier-hint">Choose a seat</p>
       </section>
     );
   }

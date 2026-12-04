@@ -1,152 +1,15 @@
 //! §spec mapa-do-projeto
 //!
 //! Which document a file's bare `§` numbers name: the question put to a model about one file, the
-//! parse of what it answers, and the two facts the arithmetic can honestly add to it.
+//! parse of what it answers, and the two facts the arithmetic can add to it.
 //!
-//! **Pure, for the reason `map/intent.rs` is pure.** The prompt and the parse are where the design
-//! of this slice actually lives, and a function that needs a model running to be exercised is a
-//! function nobody exercises. Nothing here knows what SQL is, what HTTP is, or which model
-//! answered. The one thing it touches beyond a `&str` is the filesystem, exactly as
-//! [`crate::map::intent::specs_in`] does and for the same reason: where a project keeps its
-//! documents is a convention to be probed, not a setting to be filled in.
-//!
-//! **The model proposes, and it is the only judgement in the loop.** Matching a file's cited
-//! `§N` against each document's headings is the obvious mechanical design and it is dead. Over this
-//! repository's citing files, plain overlap gives 48 "unique" answers and the uniques are wrong —
-//! `map/join.rs` under `pilar-de-browser`, `http.rs` under `email-pillar`. Weighting rare section
-//! numbers by IDF makes it worse rather than better: `map.rs` comes out under
-//! `pilar-de-browser-design` at score 1.00 with a margin of 0.26, which passes any confidence
-//! filter anybody would think to write, and is still wrong. The cause is structural rather than a
-//! matter of tuning — `§1`, `§2` and `§7` exist in nearly every document here, so a scorer ranks by
-//! *how many headings a document has* and not by which one the file means. **So nothing in this
-//! module scores anything**, and the prompt deliberately does not show the model each document's
-//! headings, because that is the measured-wrong scorer handed over with a rationale attached.
-//!
-//! ## The veto this module used to have, why it was withdrawn, and why it must not come back
-//!
-//! **The obvious replacement for a scorer is a veto** — *a document that does not contain a section
-//! the file cites is certainly not that file's document* — and this module shipped one, under the
-//! claim that a veto has no false positives. **That claim is false, and it was measured.** Of 30
-//! hand-verified true file/document pairs, **nine are refused by it** — counted while this slice's
-//! ground truth was being built, and recorded there — and `map/join.rs`, the file carrying §8's own
-//! worked example, is one of them. Files legitimately cite numbers their own document lacks:
-//! cross-references (`§6.4 workspace-de-projeto`), fixture numbers invented by tests, and other
-//! documents quoted in prose.
-//!
-//! **`map/join.rs` measured by this module's own rules**, which is the figure to reproduce from:
-//! it cites **32** distinct sections, **16** of them absent from the map document, and **13 of
-//! those 16 exist in some other document** — so the obvious refinement, *ignore numbers no
-//! document anywhere has*, rescues three of sixteen and no whole file at all. (A hand count that
-//! skips the single-letter and fixture forms — `6c`, `7a`, `4.4a`, `6.44` — gives 27/11/10 instead;
-//! the shape is the same either way and nothing in the finding turns on which is used.)
-//!
-//! **And the deeper error, which is the half worth carrying forward: a missing section is the
-//! HARMLESS case.** Walk one through the pipeline. A bare `§6.4` in a file declaring
-//! `mapa-do-projeto-design` becomes `Citation { section: "6.4", named: Some(the map document) }`;
-//! [`crate::map::join::join`] then looks for an approved decision at §6.4 **of that document**;
-//! there is none, because that is what *missing* means; so the citation anchors nothing and no
-//! count moves. The harmful case is the exact reverse — a bare citation that belongs to document B
-//! inherits document A, and **A has that section too**, which manufactures an
-//! [`crate::map::join::Anchor::Declared`]: the one state the map may present as confirmed, wrong.
-//!
-//! So the veto filtered on precisely the citations that cannot hurt and was silent about the ones
-//! that can. Coverage does not discriminate either, in either direction: the IDF spike put
-//! `map.rs` under `pilar-de-browser-design` at **100% coverage** and it is wrong, while the
-//! true `map/recency.rs` pair sits at **53%**.
-//! `a_section_the_declared_document_lacks_anchors_nothing_and_a_section_it_has_is_the_danger` pins
-//! both halves of that walk-through against the real join, so the argument is executable rather
-//! than remembered.
-//!
-//! **No arithmetic discriminates here, and none may be reintroduced.** What survives is one
-//! mechanical check that genuinely has no false positives — **the proposed slug must name a
-//! document this project has** — and that is the only thing here that can reject.
-//!
-//! ## What the arithmetic is for now
-//!
-//! The unaccounted sections stop being a gate and become the module's product. [`Verdict`] carries
-//! [`Verdict::unaccounted`] — the sections a file's header would govern that the named document has
-//! no heading for — and [`Verdict::needs_override`], the subset some *other* document does have,
-//! which is the subset a person can act on by writing `§N other-slug` on those citations. That
-//! matters because of what a declaration costs: once a file declares document A it stops being
-//! evidence for any decision of document B, which is what narrows a decision's anchor set and makes
-//! §10's ordering work — and a module genuinely implementing two documents moves decisions from
-//! `Ambiguous` to `Silent` unless its exceptional citations carry overrides. Under-reporting is the
-//! safe direction and it still LOOKS like the map forgot something, so the list is named per file.
-//!
-//! ## A file's neighbours are evidence, and they are still not a decider
-//!
-//! **Every one of the four distinct wrong slugs the gate has produced is a vocabulary collision.**
-//! `map/store.rs`, `StampsPanel.tsx` and `TriagePanel.tsx` all landed under
-//! `2026-07-28-retrospective-attribution-design`, because *carimbos, triador, silenciado* is that
-//! document's vocabulary as much as it is the map's. Reading harder does not fix that: the words
-//! genuinely belong to both. The two shell files were named `Carimbos.tsx` and `Triagem.tsx` when
-//! this was measured, which is half of why they collided; the English names they carry now remove
-//! the filename from the collision and leave the vocabulary inside them, which is the harder half.
-//!
-//! What does not belong to both is the import graph. **Three of the four wrong answers are
-//! neighbours of a file the model placed correctly in every run** — `TriagePanel.tsx`, `StampsPanel.tsx`
-//! and `shell/src/canvas/map-model.ts` are all one edge from `ModeMap.tsx` — and the fourth,
-//! `map/store.rs`, sits among the six other `map_*` modules. A right answer was one edge away each
-//! time. [`Neighbour`], [`to_reask`] and [`reask`] are that edge, put into the prompt.
-//!
-//! **Import edges only, and never directory proximity.** `map-model.ts`'s miss was argued in the
-//! model's own words from its *folder*, and `shell/src/canvas/` holds `map-model.ts` beside
-//! `workflow-model.ts`, which belongs to a different document. A signal folding in folder proximity
-//! would have confirmed the wrong answer rather than corrected it. The folder is the thing that
-//! already fooled it once.
-//!
-//! **And it proposes nothing.** The graph chooses which files are worth a second question and what
-//! they are shown; the model answers both times. There is no majority, no propagation, no
-//! neighbour's slug written into anybody's verdict. This module has crossed that line twice — a
-//! scorer and then a veto — and a third crossing wearing a graph would be the same mistake with
-//! better clothes.
-//!
-//! ### What it measured, and the half of the measurement that is not about the graph
-//!
-//! Three runs of the gate over the same 28 pairs, 2026-08-27. First pass alone — the byte-identical
-//! prompt the baseline used — **24, 25, 25**, agreeing on 21. Settled, with the second pass:
-//! **27, 27, 28**, agreeing on **26**. The rule is 28/28 across three runs, so this is a **NO-GO**:
-//! nothing was swept and no file was annotated. Both misses were **abstentions and never wrong
-//! slugs** — a since-removed module, which had not one neighbour inside the 28 to hear from, and `map/join.rs`
-//! once, declining to place itself through both passes.
-//!
-//! Within a run, where the sampling is held still, the signal did what it was built to do:
-//! **14 second questions, 8 answers changed, all 8 to the right document, zero regressions.** The
-//! three files that had never been right in any run — `map-model.ts`, `map/anchor.rs`,
-//! `project-map.ts` — were right in all three. It cost 98 model calls against the baseline's 84.
-//!
-//! **And the half that is not about the graph, which is the more important one.** Wrong slugs went
-//! from a recorded 7 in 84 to **0 in 84** — but the unchanged first pass alone already gave **1 in
-//! 84**. That fall is not attributable to anything in this module: it happened through the old
-//! prompt. The honest reading is that **the baseline's 8.3% does not reproduce**, and that 84
-//! answers from a sampled model are too few to carry a rate like it. What is attributable here is
-//! the within-run delta and the one wrong slug the neighbourhood actually corrected —
-//! `map-model.ts` proposed under `2026-08-09-canvas-da-frota-design`, which is its **folder**
-//! arguing again, put right by the two files that import it.
-//!
-//! ## Where the safety actually lives
-//!
-//! **Not here.** With the veto withdrawn there is no mechanical check on whether a proposal is
-//! right, and pretending otherwise would be the false confidence this feature exists to cure. The
-//! safety of this slice is, in its entirety, a **ground truth fixed before any model ran**: 28
-//! askable file/document pairs the run is scored against before a single header is written. A
-//! wrong answer there is worth roughly seven wrong files across the 211 that cite anything, so
-//! **28/28 applies and anything less stops and reports**. Whoever changes this module without
-//! changing that arrangement has removed the only thing standing between it and §1's failure.
-//!
-//! (Corrected 2026-08-27: this said *21 verified pairs* and *21/21 applies*, which had been the
-//! table's length before two unaskable pairs were removed from it and the other nine — the ones the
-//! withdrawn veto had refused — were counted into the denominator where they always belonged. The
-//! rule the harness enforces reads [`tests::GROUND_TRUTH`]'s own length precisely so that a number
-//! written into prose can never again be the one somebody quotes.)
-//!
-//! ## The four ways a file ends up unannotated, counted apart and never summed
-//!
-//! *The model did not know* ([`Outcome::Abstained`]), *it named a document that does not exist*
-//! ([`Outcome::NoSuchDocument`]) and *nobody could read the answer* ([`Outcome::Unreadable`]) are
-//! three different facts about a run, fixed in three different places — the model, the prompt, the
-//! runner. The fourth is that a file was never asked about at all ([`Skipped`]). A single
-//! *not annotated* total would be a number nobody could act on.
+//! Pure, like `map/intent.rs`: the only thing touched beyond a `&str` is the filesystem, to read the
+//! documents. The model is the only judgement in the loop; nothing here scores or ranks documents
+//! (section-number overlap ranks by how many headings a document has, not by what the file means),
+//! and the prompt never shows the model each document's headings. The one mechanical rejection is
+//! that the proposed slug must name a document the project has; the unaccounted sections are
+//! reported per file and never gate a proposal. A file's import neighbours are evidence in a second
+//! question, never directory proximity, and never a slug written into anybody's verdict.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -154,36 +17,22 @@ use std::path::Path;
 
 /// One document of the project, reduced to what deciding a file's anchor needs.
 ///
-/// **The title is carried and it is not decoration.** A slug is a filename —
-/// `2026-08-15-pilar-de-browser-design` — and a list of forty of them is a list of dates. The title
-/// is the line the document opens with, and it is what makes one recognisable to a model that has
-/// been shown neither. Handing over slugs alone would be asking which document a file belongs to
-/// while withholding what the documents are about.
+/// The title is carried because a slug is a filename and a list of them is a list of dates; the
+/// title is what makes a document recognisable to the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spec {
     pub slug: String,
     pub title: String,
-    /// Every numbered heading, normalized the way [`crate::map::join::section_number`] normalizes
-    /// one. **What [`Verdict::unaccounted`] is measured against**, and never shown to the model:
-    /// see the module comment for why handing a model the headings is handing it the scorer that
-    /// was measured wrong.
+    /// Every numbered heading, normalized by [`crate::map::join::section_number`]. What
+    /// [`Verdict::unaccounted`] is measured against; never shown to the model.
     pub sections: BTreeSet<String>,
 }
 
 /// One document's card, read off its text.
 ///
-/// **Fenced blocks are skipped, and today that changes nothing.** Measured across all 43 documents
-/// this project has: a fence-blind reader invents exactly **zero** sections. The rule is here for
-/// the direction of the error rather than for its size — a `# 4.1 …` inside a ```` ``` ```` block
-/// would put a section in a document that does not have one, and this list is what says whether a
-/// citation is accounted for — a phantom heading silently accounts for a citation nothing accounts
-/// for. Every other approximation in this feature errs towards under-reporting; this is the one
-/// place where the cheap reading errs the other way, so it is not taken.
-///
-/// A document with no numbered headings gets an empty set, and that is a real answer rather than a
-/// missing one: four of this project's documents are in that state, and a `§7` can refer to none of
-/// them. Every section of a file proposed under one comes back unaccounted for, which reads
-/// correctly: a `§7` cannot mean a document that has no §7.
+/// Fenced blocks are skipped: a `# 4.1 …` inside a code fence would add a phantom section that
+/// silently accounts for a citation nothing accounts for. A document with no numbered headings
+/// gets an empty set, which is a real answer: every section proposed under it is unaccounted.
 pub fn spec_card(slug: &str, source: &str) -> Spec {
     let mut title = String::new();
     let mut sections = BTreeSet::new();
@@ -213,8 +62,7 @@ pub fn spec_card(slug: &str, source: &str) -> Spec {
 
     Spec {
         slug: slug.to_owned(),
-        // A document with no `# ` line is named by its file, which is what the owner reads
-        // everywhere else in this feature anyway.
+        // A document with no `# ` line is named by its file.
         title: if title.is_empty() {
             slug.to_owned()
         } else {
@@ -240,15 +88,10 @@ fn read_capped(path: &Path) -> Option<String> {
 
 /// Every document of a project, read once.
 ///
-/// Reads through [`crate::map::intent::specs_in`] rather than walking folders of its own, because
-/// *where a project keeps its specs* is a question with one answer in this crate and a second
-/// spelling of it would drift. Note that it finds **43** documents in this repository and not the
-/// 40 the design says, because it also reads `docs/specs/` and `docs/superpowers/specs/`.
-///
-/// A document that cannot be read is dropped rather than failing the batch, exactly as
-/// `parse_extraction` drops a line rather than the answer: the cost is one document missing from a
-/// list the model is offered, and a proposal naming it is then rejected as a document this project
-/// does not have — an under-report, in the direction this module errs on purpose.
+/// Reads through [`crate::map::intent::specs_in`] rather than walking folders of its own, so where
+/// a project keeps its specs has one answer in this crate. A document that cannot be read is
+/// dropped rather than failing the batch: a proposal naming it is then rejected as a document the
+/// project does not have, an under-report in the direction this module errs on purpose.
 pub fn catalogue(root: &Path) -> Vec<Spec> {
     crate::map::intent::specs_in(root)
         .into_iter()
@@ -264,96 +107,48 @@ pub fn catalogue(root: &Path) -> Vec<Spec> {
 
 /// How much of the text around a citation travels with it, in bytes on each side.
 ///
-/// **Measured over this repository rather than guessed, which is what the plan asked for.** The
-/// unit of evidence is *the sentence the citation sits in* — a `§7` alone says nothing about which
-/// document it means, and the sentence around it usually says everything. Those sentences run to a
-/// median of 168 bytes, p90 323, p95 394, p99 652, and the mark sits near their middle (median 72
-/// bytes of sentence before it, 83 after), so a symmetric window is the right shape: at 400 bytes
-/// total, splitting it 200/200 holds the whole sentence 74.8% of the time and the best asymmetric
-/// split of the same budget, 160/240, holds it 74.7%. There is nothing to buy by biasing it.
-///
-/// The radius is then chosen off the curve rather than off a round number. A symmetric radius holds
-/// the citation's whole sentence for 59.9% of citations at 160 bytes, 74.8% at 200, 87.1% at 250,
-/// **92.3% at 300**, 95.6% at 350 and 97.0% at 400. Three hundred is where the return falls off:
-/// 250 → 300 buys 5.2 points, 300 → 350 buys 3.3 for the same hundred bytes, and every one of those
-/// bytes is paid [`MAX_CITED_SECTIONS`] times over in the worst case.
-///
-/// **What it costs at the ceiling, because that is the number that has to fit.** Twenty windows at
-/// 600 bytes is 12 KB, plus at most [`MAX_DOC_BYTES`] of module comment, plus about 3.5 KB of
-/// document list — roughly 22 KB for the largest file in this repository and about 6 KB for the
-/// median one, which is inside `triage::LOCAL_NUM_CTX` with room to spare. Not the whole file, and
-/// this is the number that says why: `http.rs` is some 20 000 lines.
+/// The unit of evidence is the sentence the citation sits in, and the mark sits near its middle, so
+/// the window is symmetric. 300 holds the whole sentence for about 92% of citations; beyond that
+/// each extra byte is paid [`MAX_CITED_SECTIONS`] times over and buys little.
 pub const CITATION_RADIUS: usize = 300;
 
 /// How many distinct sections of one file are shown to the model.
 ///
-/// **A cap on distinct sections and not on citations, which is what makes it affordable.** This
-/// repository's citing files carry a median of 3 citations and a maximum of 183 (`http.rs`), but
-/// they name a median of **2** distinct sections and a maximum of 33. One window per distinct
-/// section is therefore both cheaper and better evidence: the second copy of `§9.1` adds bytes and
-/// no information about which document `§9.1` came from.
-///
-/// Twenty binds on exactly **two** of this repository's 209 citing files — `http.rs` at 33 and
-/// `map/join.rs` at 28 — against a p90 of 9. Sixteen would bind on three and twelve on eleven,
-/// which starts costing evidence on ordinary files to save bytes nothing needed.
-///
-/// **What is left out is said out loud**, the way `map_triage::listed` says it. A model shown 20 of
-/// 33 sections and not told so is a model reasoning about a file it thinks it has seen.
+/// A cap on distinct sections and not on citations: a second copy of `§9.1` adds bytes and no
+/// information. What the cap leaves out is said out loud in the prompt, so the model never reasons
+/// about a file it thinks it has fully seen.
 pub const MAX_CITED_SECTIONS: usize = 20;
 
 /// How much of a file's opening comment is sent.
 ///
-/// The single most identifying thing in a file, so it is cut last and cut generously: this
-/// repository's module comments run to a p90 of 1 533 bytes and a p99 of 4 323, with the largest at
-/// 8 367. Six thousand keeps all but the very largest whole. The median is **0** — most files have
-/// no opening comment at all, which is why the citation windows carry the weight and the comment is
-/// a bonus rather than the evidence.
+/// The single most identifying thing in a file, so it is cut last and generously; most files have
+/// no opening comment at all, which is why the citation windows carry the weight.
 pub const MAX_DOC_BYTES: usize = 6_000;
 
 /// How much of the model's one-line reason is kept.
 ///
-/// **Not the thousand bytes `map_triage::MAX_REASON_BYTES` allows, and the difference is what the
-/// sentence is for.** There a reason is §13's only mitigation for a silence nobody else checks, and
-/// it is stored. Here it is a note beside a proposal that arithmetic checks and a human reads as a
-/// diff, so it needs to be long enough to say *the module comment names the browser pillar* and no
-/// longer.
+/// Shorter than `map_triage::MAX_REASON_BYTES`: here the reason is only a note beside a proposal
+/// that a human reads as a diff, long enough to say why and no longer.
 pub const MAX_WHY_BYTES: usize = 500;
 
 /// How much of an unreadable answer is quoted back into the log.
 ///
-/// `map_triage::MAX_QUOTED_VERDICT`'s number and its argument: one slug was asked for, so this is
-/// generous for the thing it quotes and mean enough for the thing it defends against — a model that
-/// puts a paragraph of reasoning where the document goes.
+/// Same as `map_triage::MAX_QUOTED_VERDICT`: one slug was asked for, so this is generous for it and
+/// mean enough for a model that puts a paragraph of reasoning where the document goes.
 const MAX_QUOTED: usize = 120;
 
 /// How many of a file's import neighbours are shown to it when it is asked a second time.
 ///
-/// **A cap on evidence and never a filter on the answer**, so what it leaves out is said out loud,
-/// exactly as [`MAX_CITED_SECTIONS`]'s is. Measured over this repository rather than guessed: 251
-/// modules joined by 979 undirected edges, a median degree of **5**, p90 of 19, and one file —
-/// `http.rs`, which routes everything — at 75. Twelve sits above the median neighbourhood and far
-/// below the router's, which is the shape wanted: an ordinary file's neighbourhood arrives whole
-/// and a hub's arrives truncated and says so.
-///
-/// **Ordered by the neighbour's own degree, lowest first, and the ordering is what the cap is
-/// for.** A file with four edges, one of which is this one, is saying something about this one; a
-/// file with seventy is saying that it is a router. Truncating a path-sorted list instead would
-/// drop neighbours by the first letter of their folder, which is the alphabet choosing the
-/// evidence.
+/// A cap on evidence and never a filter on the answer, so what it leaves out is said out loud, as
+/// [`MAX_CITED_SECTIONS`]'s is. Neighbours are ordered by their own degree, lowest first: a file
+/// with four edges is saying something about this one, a router with seventy is not, and a
+/// path-sorted truncation would let the alphabet choose the evidence.
 pub const MAX_NEIGHBOURS: usize = 12;
 
 /// How much of a neighbour's own sentence travels with its answer.
 ///
-/// **Far less than [`MAX_WHY_BYTES`], because it is a sentence about a different file.** What it
-/// buys is the one thing a bare slug cannot say: whether the neighbour is a sibling or a router.
-/// *"the module comment names the map mode"* earns its bytes beside `ModeMap.tsx`; the remaining
-/// four hundred of a full reason do not, twelve times over.
-///
-/// It is carried at all rather than dropped, and the trade is worth stating out loud: a
-/// neighbour's reason can carry the very vocabulary collision that produced a wrong answer next
-/// door — *carimbos, triador, silenciado* belongs to two documents here, which is how three files
-/// came to be placed under the wrong one. It arrives attached to the slug it produced, which is
-/// what lets a reader weigh it. A bare slug arrives with nothing to weigh at all.
+/// Far less than [`MAX_WHY_BYTES`], because it is a sentence about a different file. It stays
+/// attached to its slug so a reader can weigh a vocabulary collision a bare slug would hide.
 const MAX_NEIGHBOUR_WHY: usize = 160;
 
 /// One section this file cites, with the text around it.
@@ -376,29 +171,13 @@ pub struct Question {
     /// One window per distinct inheriting section, in the order the file writes them, capped at
     /// [`MAX_CITED_SECTIONS`].
     pub cited: Vec<Cited>,
-    /// **The sections a file-level declaration would govern**, and therefore what
-    /// [`Verdict::unaccounted`] is computed over. Sorted, so a report of it is stable.
-    ///
-    /// **All of them, and not the ones shown in [`Self::cited`].** The model answers on at most
-    /// [`MAX_CITED_SECTIONS`] windows; the arithmetic reads every section the header would touch.
-    /// The asymmetry is deliberate: a section nobody showed the model is still a section the
-    /// header claims, so leaving it out would let the cap quietly shorten the override list for
-    /// exactly the two files — `http.rs` and `map/join.rs` — whose overrides matter most.
+    /// Every section a file-level declaration would govern, sorted; what [`Verdict::unaccounted`]
+    /// is computed over. All of them, not just those in [`Self::cited`]: the cap must not quietly
+    /// shorten the override list for the files whose overrides matter most.
     pub inheriting: Vec<String>,
-    /// Sections every one of whose citations already names a document of this project — §8's
-    /// per-citation override, already written.
-    ///
-    /// **Excluded from [`Self::inheriting`], and the exclusion is what keeps the override list
-    /// honest.** A citation carrying its own slug never inherits the file's declaration (see
-    /// [`crate::map::join::citations`], where the header is the default and the line is the
-    /// override), so counting one as unaccounted for would put a section somebody has to go and
-    /// fix onto a list of things to fix, when it is already fixed. Whether it also happens to be
-    /// in [`Self::inheriting`] is what decides: a file writing `§6.4 workspace-de-projeto` in one
-    /// place and a bare `§6.4` in another still has a bare one for the header to govern.
-    ///
-    /// This mattered more when it was a gate — without it `map/join.rs` refused itself over the
-    /// very citation §8 tells people to write. That gate is gone; the exclusion is not, because a
-    /// list naming work already done is a list nobody finishes reading.
+    /// Sections whose every citation already names a document of this project (a per-citation
+    /// override already written). Excluded from [`Self::inheriting`] unless the file also cites the
+    /// section bare somewhere, so the override list never names work already done.
     pub overridden: Vec<String>,
 }
 
@@ -412,54 +191,32 @@ impl Question {
 /// One file that shares an import edge with the file being asked about, and what a first pass
 /// proposed for it.
 ///
-/// **An import edge and never a folder, and the distinction is the whole reason this type is
-/// careful about its own name.** The miss it exists to correct — `shell/src/canvas/map-model.ts`
-/// put under the wrong document in every run — was justified in the model's own sentence by *the
-/// file lives in `shell/src/canvas/`*, and that folder genuinely holds `map-model.ts` and
-/// `workflow-model.ts`, which belong to **two different documents**. A signal that folded in folder
-/// proximity would have confirmed that answer rather than corrected it. What separates the two
-/// files is that one is imported by `ModeMap.tsx` and the other by `WorkflowCanvas.tsx`; nothing
-/// about where they sit on disk separates them at all.
-///
-/// Edges are read undirected. *A imports B* and *B imports A* are the same fact about whether the
-/// two are near each other in the thing being built, and [`crate::map::Structure::imports`]
-/// records only the first — so a file would otherwise see the modules it uses and never the mode
-/// screen that mounts it, which is exactly the edge that carries the answer for three of the four
-/// files this signal was built for.
+/// An import edge, never a folder: folder proximity would confirm a wrong answer rather than
+/// correct it. Edges are read undirected, since [`crate::map::Structure::imports`] records only one
+/// direction and a file would otherwise never see the screen that mounts it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Neighbour {
     pub path: String,
-    /// The document proposed for it, or `None` when it abstained.
-    ///
-    /// **Never a slug this project does not have.** [`to_reask`] leaves an unusable answer out of
-    /// the neighbourhood entirely rather than printing a name the model might copy, which would
-    /// spread one [`Outcome::NoSuchDocument`] along an edge.
+    /// The document proposed for it, or `None` when it abstained. Never a slug the project does
+    /// not have: [`to_reask`] leaves an unusable answer out entirely, so one
+    /// [`Outcome::NoSuchDocument`] cannot spread along an edge.
     pub proposed: Option<String>,
     /// Its own one sentence, clipped to [`MAX_NEIGHBOUR_WHY`].
     pub why: String,
-    /// How many files it shares an edge with across the whole graph.
-    ///
-    /// **Shown to the model, because it is the one number that separates a sibling from a
-    /// router.** `JunctionPanel.tsx` has two edges and one of them is `ModeMap.tsx`; `http.rs` has 75 and
-    /// belongs with none of them.
+    /// How many files it shares an edge with across the whole graph. Shown to the model because it
+    /// separates a sibling (few edges) from a router (many).
     pub degree: usize,
 }
 
 /// Everything a file is told about its neighbours, and how much of it was left out.
 ///
-/// **A type rather than a slice, for [`Question::elided`]'s reason and not for tidiness.** The cap
-/// and the count of what it dropped have to travel together: a model shown 12 of a hub's 75
-/// neighbours and not told so is reasoning about a neighbourhood it believes it has seen whole,
-/// which is the identical mistake [`MAX_CITED_SECTIONS`] spends a paragraph refusing about
-/// sections. Held apart, the number is computed by whoever builds the prompt from a list that has
-/// already been truncated — which is to say, not at all.
-///
-/// [`Default`] is *nothing was heard*, and it is what every first pass hands over.
+/// The cap and the count of what it dropped travel together, so a model shown 12 of a hub's 75
+/// neighbours is told so. [`Default`] means nothing was heard, which is what every first pass hands
+/// over.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct Neighbourhood {
-    /// Exactly what the model is shown, in the order it is shown — lowest degree first, capped at
-    /// [`MAX_NEIGHBOURS`]. The report carries this list rather than the untruncated one, because a
-    /// record of a question has to be a record of the question that was asked.
+    /// Exactly what the model is shown, lowest degree first, capped at [`MAX_NEIGHBOURS`]; the
+    /// report carries this list so it records the question that was asked.
     pub heard: Vec<Neighbour>,
     /// How many neighbours with a readable answer the cap left out.
     pub elided: usize,
@@ -468,10 +225,8 @@ pub struct Neighbourhood {
 impl Neighbourhood {
     /// The block the prompt carries, or nothing at all.
     ///
-    /// **Empty in, empty out, and that is load-bearing.** With no neighbours this returns the empty
-    /// string and [`anchor_prompt`] emits the string the 20/22/19 baseline was measured through,
-    /// byte for byte. See that function's heading for why a first pass that drifted by one word
-    /// would have cost the comparison this whole slice turns on.
+    /// With no neighbours this returns the empty string, so a first pass emits the prompt
+    /// byte-for-byte unchanged; that is load-bearing for comparing runs across passes.
     fn block(&self) -> String {
         if self.heard.is_empty() {
             return String::new();
@@ -529,10 +284,8 @@ impl Neighbourhood {
 
 /// Why a file is never put to a model at all.
 ///
-/// **Both of these are cheaper than an answer and neither is a refusal**, which is why they are not
-/// [`Outcome`] variants: no proposal was made, so there is nothing to read. A run's report
-/// counts them apart from the files that were asked about, because *we did not ask* and *we asked
-/// and got nothing usable* are different facts about the same run.
+/// Neither is a refusal, so neither is an [`Outcome`] variant: no proposal was made. A run's report
+/// counts them apart from the files that were asked about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Skipped {
     /// Nothing in the file would inherit a declaration — either it cites no numbered section at
@@ -541,19 +294,15 @@ pub enum Skipped {
     NothingWouldInherit,
     /// The file already declares a document. Carries the slug that won.
     ///
-    /// **Asked about nothing, and never re-proposed.** [`crate::map::join::Declaration::Repeated`]
-    /// says the applier for these headers is the caller it exists for and that *this file already
-    /// declares something* is precisely what must not be overwritten. This is that rule, one step
-    /// earlier: a file that has been decided is not a question.
+    /// Never re-proposed: a file that already declares something must not be overwritten, as
+    /// [`crate::map::join::Declaration::Repeated`] also says.
     AlreadyDeclares(String),
 }
 
 /// Everything about one file that a model is shown, and nothing else about it.
 ///
 /// Reads the file's citations through [`crate::map::join::citations`] rather than scanning for `§`
-/// itself. A second definition of *what a citation is* would be a second answer to the question
-/// this whole feature turns on, and the one that drifted would be found by whichever half of the
-/// map stopped working.
+/// itself, so there is one definition of what a citation is.
 pub fn question(path: &str, source: &str, specs: &[Spec]) -> Result<Question, Skipped> {
     if let Some(slug) = already_declared(source) {
         return Err(Skipped::AlreadyDeclares(slug));
@@ -612,9 +361,8 @@ pub fn question(path: &str, source: &str, specs: &[Spec]) -> Result<Question, Sk
 
 /// The document this file already declared, if it declared one.
 ///
-/// First occurrence wins, which is [`crate::map::join::Declaration`]'s own rule and not a second
-/// one: a declaration is a header, a header sits at the top, and everything after it is text the
-/// file happens to contain.
+/// First occurrence wins, which is [`crate::map::join::Declaration`]'s own rule: a declaration is a
+/// header at the top, and everything after it is text the file happens to contain.
 fn already_declared(source: &str) -> Option<String> {
     match crate::map::join::declaration(source) {
         crate::map::join::Declaration::Absent => None,
@@ -625,12 +373,9 @@ fn already_declared(source: &str) -> Option<String> {
 
 /// Every `§`-number in the source, in the order the file writes them, with where it wrote them.
 ///
-/// **Locates; it does not define.** Which citations a file has is
-/// [`crate::map::join::citations`]'s answer and this does not second-guess it — this only says where
-/// on the page each one was written, so the window can be cut around it and the prompt can present
-/// the sections in the order a reader would meet them. It borrows
-/// [`crate::map::join::leading_number`] for exactly that reason: `§6.4` and `§6.44` are different
-/// citations, and a looser search here would quote the wrong sentence under the right number.
+/// Locates; it does not define: which citations a file has is [`crate::map::join::citations`]'s
+/// answer. It uses [`crate::map::join::leading_number`] because `§6.4` and `§6.44` are different
+/// citations and a looser search would quote the wrong sentence.
 fn marks(source: &str) -> Vec<(String, usize)> {
     let mut found = Vec::new();
     for (index, _) in source.match_indices('§') {
@@ -644,12 +389,8 @@ fn marks(source: &str) -> Vec<(String, usize)> {
 
 /// [`CITATION_RADIUS`] bytes each side of a mark, snapped outward to character boundaries.
 ///
-/// Snapped rather than sliced, and that is a correctness rule rather than politeness: these
-/// comments are Portuguese, so byte 300 lands inside a `ç`, an `ã` or a `§` often enough, and
-/// `&source[start..end]` panics there rather than truncating. `map_intent::bounded` learned this
-/// over a whole document and `map_triage::clipped` over an answer; this is the third place, and a
-/// daemon that died because a comment happened to be the wrong length would be invisible until the
-/// one file that triggered it.
+/// Snapped rather than sliced: byte 300 can land inside a multi-byte character (`ç`, `ã`, `§`), and
+/// `&source[start..end]` would panic there instead of truncating.
 fn window(source: &str, at: usize) -> &str {
     let mut start = at.saturating_sub(CITATION_RADIUS);
     while start > 0 && !source.is_char_boundary(start) {
@@ -664,11 +405,8 @@ fn window(source: &str, at: usize) -> &str {
 
 /// A run of source as one line, with the marks that make it a comment taken off the front.
 ///
-/// **Not a parser, and it does not need to be.** It strips whatever leads each line — `//!`, `///`,
-/// `//`, `--`, `#`, `*` — because the prompt is showing prose to a reader and `//! ` repeated forty
-/// times is forty tokens spent on punctuation. A line of real code that loses a `#` off a
-/// `#[derive]` is shown slightly wrong, which costs a model nothing it was going to use: what it is
-/// being asked is which document the sentence is about.
+/// Not a parser: it strips whatever leads each line (`//!`, `///`, `//`, `--`, `#`, `*`) because the
+/// prompt shows prose; a `#[derive]` losing its `#` costs the model nothing it would use.
 fn flattened(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
@@ -694,11 +432,8 @@ fn flattened(text: &str) -> String {
 ///
 /// The leading run of comment lines, stopping at the first line that is neither a comment nor
 /// blank, and at the first blank line once something has been collected. That takes a Rust `//!`
-/// block, a TypeScript banner, a Go file's comment above `package` and a SQL migration's header,
-/// with no reader per language — which is the posture `map_join::citations` keeps and the reason
-/// this feature can read four languages at all.
-///
-/// A shebang is skipped rather than collected: `#!/usr/bin/env bash` is not what the file is about.
+/// block, a TypeScript banner, a Go comment above `package` or a SQL header with no reader per
+/// language.
 fn opening_comment(source: &str) -> String {
     let mut collected: Vec<&str> = Vec::new();
     for line in source.lines() {
@@ -721,91 +456,31 @@ fn opening_comment(source: &str) -> String {
     collected.join("\n")
 }
 
-/// Which question this module is asking, for the record rather than for the file.
+/// Which first-pass question this module is asking, for the run's record rather than the file.
 ///
-/// **Not written into the header, and that was ruled rather than overlooked.** The obvious move is
-/// `§spec <slug> v1`, mirroring `map_triage::TRIAGE_PROMPT_VERSION`, so a header carries the question
-/// that produced it. It is wrong here for a reason that does not apply next door: that version sits
-/// in a DIGEST which decides whether a stored judgement is still current, and it is read by code.
-/// This one would sit in 209 source comments, read by people, as provenance for something no code
-/// ever re-derives — noise in the product to record a fact about a run.
-///
-/// **So it goes in the run's record instead**: this constant, the proposal report Task 3 writes,
-/// and the body of the commit that applies the sweep. A header found to be wrong six months from
-/// now is then traced by `git log` to the commit, the commit to the run, and the run to the exact
-/// question that produced it — which is everything the version in the file would have bought, in
-/// the place that already keeps history.
-///
-/// Version 1 — the first question this module has asked. Bump it when the question materially
-/// changed, not when a line was rewrapped, and say in the commit what moved: a constant that moves
-/// without anybody narrating what moved is a constant nobody can read back.
-///
-/// **Still 1 after the import signal landed, and that is the fact worth recording.** The second
-/// question is a second constant below rather than a bump of this one, because the first pass's
-/// question did not move by a byte — which is the only reason a run can say what the neighbourhood
-/// was worth.
-pub const ANCHOR_PROMPT_VERSION: u32 = 1;
+/// Deliberately not written into the header: it would sit in source comments as provenance no code
+/// re-derives. It goes in the run's report and the commit body instead. Bump it when the question
+/// materially changed, not when a line was rewrapped.
+pub const ANCHOR_PROMPT_VERSION: u32 = 2;
 
-/// Which SECOND question this module asks, of the files a first pass left worth asking again.
+/// Which second question this module asks, of the files a first pass left worth asking again.
 ///
-/// **A constant of its own rather than a bump of [`ANCHOR_PROMPT_VERSION`], and the separation is
-/// the measurement.** The two passes ask different questions of different files and they fail
-/// differently; a single version covering both would make *the first pass was reworded* and *the
-/// neighbourhood block was reworded* the same event in the record, which is precisely the confusion
-/// that made this slice's earlier before-and-afters unreadable. A report carries both, so a header
-/// found to be wrong six months from now says which of the two questions produced it.
-///
-/// Version 1 — the first neighbourhood question. Same rule for bumping it.
+/// Separate from [`ANCHOR_PROMPT_VERSION`] so that rewording the first pass and rewording the
+/// neighbourhood block are different events in the record.
 pub const NEIGHBOUR_PROMPT_VERSION: u32 = 1;
 
 /// What to ask a model about one file.
 ///
-/// **One question per file, and the whole design of this module is in this string.** What each rule
-/// buys:
+/// One question per file. `none` is offered as an equal answer and priced out loud, since a list of
+/// documents otherwise tells the model one of them is right; the slug must be copied exactly
+/// ([`adjudicate`] compares by equality, so an abbreviation is rejected, not resolved); documents
+/// come with titles; their sections are deliberately absent; and what was left out is said.
 ///
-/// - **`none` is offered as an equal and said to be one.** This is the rule the module exists
-///   around. A prompt that lists forty documents and asks which one it is has already told the
-///   model that one of them is the answer, and a model that cannot tell will pick the most
-///   plausible — which is precisely the failure the IDF scorer produced, with a sentence of
-///   reasoning attached to make it harder to catch. So abstention is named first, given its own
-///   paragraph, and priced out loud: it costs this project nothing and a guess costs it a false
-///   confirmation.
-/// - **The slug is to be copied exactly.** [`adjudicate`] compares it to the catalogue by equality
-///   — the one rejection left in this module — so an
-///   abbreviation — `mapa-do-projeto` for `2026-08-24-mapa-do-projeto-design` — is refused as a
-///   document this project does not have. Resolving an abbreviation would mean deciding which
-///   document it abbreviates, and deciding that from a substring is the scorer coming back in
-///   through a side door.
-/// - **The documents come with titles.** A list of forty slugs is a list of dates.
-/// - **The sections each document has are deliberately absent.** See the module comment: they are
-///   what [`Verdict::unaccounted`] is measured against afterwards, and showing them invites
-///   exactly the scoring that was measured wrong.
-/// - **What was left out is said.** A model shown 20 of a file's 33 sections and not told so is
-///   reasoning about a file it believes it has seen whole.
-///
-/// Says nothing about the language of the reason, for `map_intent`'s reason: these comments are
-/// half Portuguese and a translated observation is a paraphrase.
-///
-/// ## The neighbourhood block, and why an empty list has to produce the old string exactly
-///
-/// `around` is empty on every first pass, and **the prompt is then byte-for-byte the one the
-/// baseline was measured with**. That is not tidiness: three runs of the gate scored 20, 22 and 19
-/// of 28 through this string, and the only way to say whether the import signal moved that number
-/// is for the pass that does not use it to be the same question. A version of this function that
-/// reworded the first pass "while it was in here" would have spent three paid runs producing a
-/// number nothing could be compared against.
-/// [`the_first_pass_prompt_is_the_one_the_baseline_was_measured_with`] is what holds it.
-///
-/// With a neighbourhood, one block is added between the file and the document list, and what it
-/// says is chosen against a specific failure. **It must not read as a vote.** Three of the four
-/// wrong slugs sat one edge from a file the model placed correctly every time, so the pull to write
-/// *most of your neighbours said X* is strong and it is wrong — an edge is real evidence about some
-/// pairs (`ModeMap.tsx` mounts `TriagePanel.tsx`) and no evidence at all about others (`git_exec.rs`
-/// runs git for the map slice and belongs to the document about git). So the block states the
-/// edges, states each neighbour's degree, and names both readings — corroboration when the
-/// neighbours agree with each other, and **`none`** when they do not. It never names a rule for
-/// picking the most common slug, because a rule like that is the mechanical decider this module
-/// withdrew once already, wearing a graph instead of arithmetic.
+/// With an empty neighbourhood (every first pass) the prompt must stay byte-for-byte the same, so
+/// passes remain comparable;
+/// [`the_first_pass_prompt_is_the_one_the_baseline_was_measured_with`] holds that. The neighbour
+/// block states the edges and each degree and names both readings, corroboration or `none`, but
+/// never a vote rule: picking the most common slug would be a mechanical decider.
 pub fn anchor_prompt(question: &Question, specs: &[Spec], around: &Neighbourhood) -> String {
     let path = &question.path;
     let doc = if question.doc.is_empty() {
@@ -842,14 +517,12 @@ pub fn anchor_prompt(question: &Question, specs: &[Spec], around: &Neighbourhood
          - The slug of one document from the list below, copied EXACTLY as it is written there.\n\
          - \"none\".\n\
          \n\
-         Answer \"none\" whenever you cannot tell, whenever two documents fit as well as each \
-         other, or whenever the file's section numbers plainly come from more than one document. \
-         \"none\" is a complete answer and it is not a failure: the file stays exactly as it is \
-         today, which is where every file in this project already is, and somebody decides it later \
-         with more in front of them than you have. A guess is the one answer that cannot be used — \
-         a file put under the wrong document is then presented to its owner as CONFIRMED, and this \
-         map exists because a plan once looked right and was not. If you are not sure, the answer \
-         is \"none\".\n\
+         Pick the document whose topic matches what the file is about and what the text around \
+         its `§` marks talks about. Answer \"none\" only when the file's topic matches NO \
+         document, when two documents fit equally well, or when its section numbers plainly come \
+         from more than one document. A file that merely mentions a number such as `§2` with no \
+         topical link to any document is \"none\". A wrong slug is worse than \"none\", but a \
+         clear topical match is not a guess.\n\
          \n\
          ----- BEGIN FILE -----\n\
          Path: {path}\n\
@@ -876,24 +549,11 @@ pub fn anchor_prompt(question: &Question, specs: &[Spec], around: &Neighbourhood
 
 /// The shape a local model is sampled into.
 ///
-/// **`spec` is a bare string and NOT an enum of the project's slugs plus `none`**, and that
-/// omission is the whole of this function. `map_intent::extraction_format` and
-/// `map_triage::triage_format` both argue the identical case and it holds here with the most at
-/// stake: a grammar with nowhere to put *I do not know* does not stop the model not knowing, it
-/// makes the model spell not-knowing as one of the forty slugs — the guess this module is built to
-/// refuse, arriving well-formed and indistinguishable from a real proposal. A grammar admitting a
-/// third kind of value which [`parse_proposal`] then refuses is what keeps the failure visible.
-///
-/// **`minLength` on `spec`, and deliberately none on `why`.** An empty document is not a third
-/// kind of answer — it is *I do not know* spelled as absence, and [`parse_proposal`] reads it as
-/// the abstention it is. The floor here is the other half of that same correction: the local arm is
-/// stopped from emitting the shape at all, the parse is stopped from misreading it, and the two
-/// halves cannot drift into disagreeing about what an empty string meant. It is **not** a way of
-/// forcing a slug out of a model that has none — `none` is a four-character answer that satisfies
-/// this floor, and the prompt spends a paragraph saying so.
-///
-/// `why` keeps no floor for the opposite reason: forcing a sentence out of a model that had nothing
-/// to say produces a filled field and an empty thought.
+/// `spec` is a bare string and not an enum of slugs plus `none`: a grammar with nowhere to put
+/// *I do not know* makes the model spell it as one of the slugs, a guess indistinguishable from a
+/// real proposal. `minLength` on `spec` is the other half of reading an empty document as
+/// abstention in [`parse_proposal`]; `none` satisfies it. `why` has no floor, since forcing a
+/// sentence yields a filled field and an empty thought.
 fn anchor_format() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -907,64 +567,20 @@ fn anchor_format() -> serde_json::Value {
 
 /// The standing instruction the cloud arm carries, because it is the only grammar that arm has.
 ///
-/// **Not a second copy of the prompt's last paragraph, and where each one lands is the
-/// difference.** The prompt is one turn's text; this is `--append-system-prompt`, which the CLI
-/// repeats on every turn of the run, and it is the nearest thing the Claude Code CLI offers to the
-/// JSON schema [`anchor_format`] hands the local arm. See [`ask`] for the measurement that put it
-/// here: over ninety questions put to the cloud arm without it, **six answers carried no readable
-/// proposal at all** — three with no JSON object anywhere in them, three with the document left
-/// empty — while the local arm's grammar makes the first shape impossible to emit and now refuses
-/// the second.
-///
-/// **It restates `none` as well as the shape, and that is not padding.** An instruction demanding
-/// only a well-formed field makes a model that wanted to abstain reach for the nearest slug in
-/// order to fill it — the guess this entire module is arranged to refuse, arriving because the
-/// thing meant to make answers readable made the readable answer a slug.
+/// Passed as `--append-system-prompt`, which the CLI repeats every turn. It restates `none` as well
+/// as the shape: demanding only a well-formed field would push a model that wanted to abstain
+/// towards the nearest slug.
 const ANCHOR_OUTPUT_CONTRACT: &str = "Answer with exactly one JSON object and nothing else: no      preamble, no code fence, no explanation around it. It has exactly two string fields, `spec`      and `why`. `spec` is either a document slug copied EXACTLY from the list you were given, or      the word `none` — never an empty string, never a sentence, never a slug you abbreviated.      `none` is a complete and equal answer, and if you cannot tell then `none` is the answer.";
 
 /// Ask one brain about one file, and hand back exactly what it said.
 ///
-/// The raw text and not a [`Proposal`], for `map_triage::ask`'s reason: *nobody answered* and
-/// *somebody answered something that is not a proposal* are two different facts, they send whoever
-/// is debugging to two different places — the machine and the prompt — and a function that parsed
-/// here could only report one of them.
+/// The raw text and not a [`Proposal`], because *nobody answered* and *the answer is not a proposal*
+/// are different facts a parse here could not both report. An empty `around` means nobody has been
+/// heard from yet; a first pass hands over [`Neighbourhood::default`].
 ///
-/// **One entrance, and `around` empty is *nobody has been heard from yet*.** A second `ask_with_…`
-/// taking a default is the growth [`crate::map::join::citations`] refuses next door for the same
-/// reason: two entrances to one question drift, and the half that drifted is found by whichever
-/// pass stopped working. A first pass hands over [`Neighbourhood::default`] and gets the prompt it
-/// has always got.
-///
-/// Which brain is the parameter and there is no fallback, and the type is `map_intent`'s own rather
-/// than a third copy of it. Its two arms exist for a behavioural reason that holds here unchanged:
-/// `OllamaRunner` wears the `CommandRunner` trait while imposing the mail-triage grammar on every
-/// prompt it is handed, so a proposal sent through it comes back a triage array and parses to
-/// nothing.
-///
-/// The local window is `triage::LOCAL_NUM_CTX`, which the startup probe establishes, and the
-/// ceiling on this prompt is inside it by construction — see [`CITATION_RADIUS`] for the
-/// arithmetic. Unlike the extraction next door, this does not ask for four times the probed size,
-/// because unlike a 60 000-byte document it does not need it.
-///
-/// ## The two arms do not get the same guarantees, and this comment used to imply they did
-///
-/// **Corrected 2026-08-27, and the correction is the kind of thing this whole feature exists to
-/// find.** The local arm asks for `temperature: 0` and hands over [`anchor_format`] as a grammar.
-/// The Claude Code CLI has a flag for neither, so **the cloud arm samples and is constrained by
-/// words alone.** The sentence that sat on that zero — *"a sampled one would make two runs over an
-/// unchanged repository disagree about which files were safe to annotate"* — read as though it
-/// covered both arms, and it turned out to be an exact prediction of what happens on the arm it did
-/// not cover: three runs of the ground-truth gate against one unchanged checkout scored **22, 26
-/// and 21 out of 30**, agreed on only sixteen files, and twice put `TriagePanel.tsx` under a document
-/// that is not its own. **The product's default brain is the cloud one** (`claude-sonnet-5`), so
-/// that is the arm the property was most needed on and least true of.
-///
-/// What the cloud arm gets instead is [`ANCHOR_OUTPUT_CONTRACT`] — a standing instruction, not a
-/// grammar. It can address the shape of an answer and cannot address the sampling behind it, so
-/// **a run through this arm is a sample and not a measurement**: a hit rate taken from it has to
-/// say how many runs it took, and anything applying its proposals has to accept that a second run
-/// would propose a different set. Nothing here pretends otherwise, and no wording of this string
-/// will change it.
+/// The local arm asks for `temperature: 0` with [`anchor_format`] as a grammar. The cloud arm has
+/// neither flag and is constrained by [`ANCHOR_OUTPUT_CONTRACT`] alone, so a run through it is a
+/// sample and not a measurement: two runs over an unchanged repository can propose different sets.
 pub async fn ask(
     asked: crate::map::intent::Extractor<'_>,
     question: &Question,
@@ -987,13 +603,10 @@ pub async fn ask(
                 base_url,
                 model,
                 &prompt,
-                // Zero, because the question has one right answer about one file, and a sampled
-                // one makes two runs over an unchanged repository disagree about which files were
-                // safe to annotate. **This governs THIS arm only** — see the heading in this
-                // function's doc for what the other arm does instead, and for the three runs that
-                // measured the difference rather than assuming it away.
+                // Zero: the question has one right answer, and sampling would make two runs
+                // disagree about which files are safe to annotate. This governs the local arm only.
                 serde_json::json!({
-                    "num_ctx": crate::governance::triage::LOCAL_NUM_CTX,
+                    "num_ctx": crate::models::local_ctx::local_num_ctx(),
                     "temperature": 0
                 }),
                 Some(anchor_format()),
@@ -1007,59 +620,26 @@ pub async fn ask(
 /// What a model answered about one file, read but not yet checked against anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proposal {
-    /// The document it named, or `None` when it answered `none`.
-    ///
-    /// **`None` is an answer and never the absence of one.** It means a model read the file and
-    /// declined to place it, which is a fact worth recording and acting on — the file stays bare,
-    /// exactly as it is today. Nothing in this module ever produces `None` as a fallback; a failure
-    /// to read the answer is an [`Unreadable`] and leaves this type unbuilt.
+    /// The document it named, or `None` when it answered `none`. `None` is an answer, never the
+    /// absence of one: a model read the file and declined to place it. A failure to read the answer
+    /// is an [`Unreadable`], never a `None`.
     pub spec: Option<String>,
-    /// One sentence, for whoever reads the proposal. May be empty.
-    ///
-    /// **Empty is tolerated here and is a parse failure in `map_triage`, and the difference is what
-    /// checks the answer.** There the reason is the only mitigation §13 names for a silence nobody
-    /// else examines, so a blank one is a filled column and an empty thought. Here the proposal is
-    /// scored against a ground truth fixed before the run, and read as a diff by a person — so
-    /// refusing a well-formed slug because its note was blank would cost a real answer to gain
-    /// nothing.
+    /// One sentence, for whoever reads the proposal. May be empty: unlike in `map_triage`, a blank
+    /// note does not make a well-formed slug worth refusing.
     pub why: String,
 }
 
 /// Why a model's answer produced no proposal at all.
 ///
-/// **Two named failures rather than one, and the names are for the log rather than for the code.**
-/// Nothing branches on which happened; both end with the file bare and nobody having decided
-/// anything. What differs is where they send somebody debugging: *it emitted no JSON at all* is the
-/// runner or the grammar, and *it put a sentence where the slug goes* is the prompt.
-///
-/// **A slug this project does not have is deliberately NOT one of these.** That answer is perfectly
-/// readable — it is a well-formed document name, and the model may even have been shown it and
-/// mistyped it. What is wrong with it is a fact about the project rather than about the answer, so
-/// it belongs to [`adjudicate`], where it lands as [`Outcome::NoSuchDocument`] and is counted as
-/// the rejection it is.
+/// Nothing branches on which one; the names are for the log. A slug the project does not have is
+/// not one of these: it is readable, and [`adjudicate`] reports it as [`Outcome::NoSuchDocument`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unreadable {
     /// Nothing shaped like an answer came back — prose, an apology, an empty string.
     NotAnAnswer,
-    /// The `spec` field held something that is neither a slug nor `none`, quoted so the log can say
-    /// what it actually was.
-    ///
-    /// **A field HOLDING an empty string is no longer one of these**, and that correction is
-    /// measured: over ninety questions put to the cloud arm, two of the six answers nobody could
-    /// read were a model spelling *I do not know* as `""`. Filed here they read as *the runner is
-    /// broken* and sent somebody to debug a runner that had worked perfectly — so
-    /// [`parse_proposal`] reads an empty document as the abstention it is.
-    ///
-    /// **A field that is ABSENT still is one**, carrying an empty string, and that is not the same
-    /// state wearing the same shape. `RawProposal::spec` is an `Option` precisely so *the key was
-    /// not there* survives as its own fact; an answer that never mentioned the document is an
-    /// answer to some other question, and reading it as *the model declined* would credit a
-    /// judgement nobody made.
-    ///
-    /// Bounded when it is built rather than when it is printed, `map_triage::Unreadable`'s rule: a
-    /// model can put a page in a field that was asked for one word, and clipping in `Display` alone
-    /// leaves the whole page reachable through `Debug`, which is the formatter a `warn!` reaches for
-    /// first.
+    /// The `spec` field was absent or `null` (carrying an empty string), or held something that is
+    /// neither a slug nor `none` (quoted). A field holding `""` is an abstention, not this.
+    /// Bounded when built, not when printed, so `Debug` cannot reach a whole page.
     NotASlug(String),
 }
 
@@ -1067,9 +647,6 @@ impl std::fmt::Display for Unreadable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotAnAnswer => write!(formatter, "the answer carried no JSON object at all"),
-            // Now built for ONE reason only: the `spec` key was absent or `null`, so nothing was
-            // answered. A key present and holding `""` no longer arrives here at all — that is a
-            // model saying it cannot tell, and [`parse_proposal`] reads it as the abstention it is.
             Self::NotASlug(said) if said.is_empty() => write!(
                 formatter,
                 "the answer carried no document field at all, so nothing was proposed"
@@ -1084,11 +661,8 @@ impl std::fmt::Display for Unreadable {
 
 #[derive(Deserialize)]
 struct RawProposal {
-    /// `Option<String>` and not `String`, for the reason `map_intent::RawDecision` gives at length:
-    /// `#[serde(default)]` fills in for an ABSENT key and does nothing at all for a key present as
-    /// `null`, and a model constrained to emit JSON answers with an explicit `null` at least as
-    /// readily as by omitting the field. Typed as `String`, that one null would arrive as
-    /// [`Unreadable::NotAnAnswer`] — *it emitted no JSON* — about an answer that emitted plenty.
+    /// `Option` because `#[serde(default)]` covers an absent key but not an explicit `null`, which
+    /// as a `String` would be misreported as [`Unreadable::NotAnAnswer`].
     #[serde(default)]
     spec: Option<String>,
     #[serde(default)]
@@ -1097,25 +671,10 @@ struct RawProposal {
 
 /// The proposal in a model's answer, or the reason there is none.
 ///
-/// **`Result` and never a fallback, and the two tempting defaults are both worse than the error.**
-/// Defaulting to `none` would turn every unreadable answer into an abstention, which reads on a
-/// report as *the model looked and declined* about a model that was never understood — the same
-/// collapse `map_triage::parse_answer` refuses in the other direction. Defaulting to the first slug
-/// in the list, which is the shape a `.unwrap_or(&specs[0])` takes and is written by accident more
-/// often than on purpose, would put a file under whichever document sorts earliest and present it as
-/// confirmed. There is no third default worth having: the honest outcome is that nobody read
-/// anything, and the file stays exactly as bare as it was.
-///
-/// **The catalogue is deliberately not consulted here.** This answers *is this an answer* and
-/// [`adjudicate`] answers *is this a document of this project*, the division `map_join` already
-/// keeps between reading a candidate off a citation and checking it against the project's real
-/// slugs. Keeping them apart is also what lets the two failures be counted apart — see
-/// [`Unreadable`].
-///
-/// Case is normalised on `none` and that is not leniency: `None` and `NONE` are capitalisations,
-/// not third answers. Prose around the JSON is tolerated through the same `json_object` both of the
-/// model's other entrances use, because models wrap answers in fences and apologies and refusing
-/// that would spend a call on a habit.
+/// `Result` and never a fallback: defaulting to `none` would pass an unreadable answer off as an
+/// abstention, and defaulting to the first slug would confirm a file under whichever document sorts
+/// first. The catalogue is deliberately not consulted; [`adjudicate`] does that, so the two
+/// failures are counted apart. `none` is case-insensitive, and prose around the JSON is tolerated.
 pub fn parse_proposal(answer: &str) -> Result<Proposal, Unreadable> {
     let Some(raw) = crate::map::intent::json_object(answer)
         .and_then(|slice| serde_json::from_str::<RawProposal>(slice).ok())
@@ -1126,22 +685,13 @@ pub fn parse_proposal(answer: &str) -> Result<Proposal, Unreadable> {
     let why = raw.why.unwrap_or_default();
     let why = crate::map::triage::clipped(why.trim(), MAX_WHY_BYTES);
 
-    // **A field that is not there is not a field holding nothing**, and the two lines below are
-    // where that distinction is made. An absent or `null` `spec` means the answer did not contain
-    // the one thing it was asked for — a fact about the prompt or the runner — and it keeps the
-    // rejection it always had.
+    // An absent or `null` `spec` is not an empty one: the answer lacked the one thing asked for.
     let Some(said) = raw.spec else {
         return Err(Unreadable::NotASlug(String::new()));
     };
     let said = said.trim();
-    // **A field holding an empty string IS an abstention**, and which half of the system somebody
-    // is then sent to debug is the whole of why. `""` is *I do not know* spelled as absence: the
-    // model answered, the answer parsed, and what it said was that it could not tell. Counted as
-    // [`Unreadable`] it reads as *nobody could read this*, which points at the runner — and
-    // measured over ninety questions to the cloud arm, two of six unreadables were exactly this, so
-    // a third of that pile pointed at a runner that had worked perfectly. `none` and `""` are one
-    // answer in two spellings, and the paragraph the prompt spends making abstention easy to say
-    // buys nothing if the parse then refuses one of the ways of saying it.
+    // An empty string is an abstention (*I do not know* spelled as absence), not unreadable, which
+    // would point whoever debugs at the runner.
     if said.is_empty() || said.eq_ignore_ascii_case("none") {
         return Ok(Proposal { spec: None, why });
     }
@@ -1158,14 +708,9 @@ pub fn parse_proposal(answer: &str) -> Result<Proposal, Unreadable> {
 
 /// Whether a string is shaped like a document slug at all.
 ///
-/// The SHAPE half of the two conditions `map_join::names_document` applies, and only that half:
-/// lowercase, digits and hyphens, in at least two non-empty hyphen-joined segments. The other half
-/// — *and this project actually has that document* — is [`adjudicate`]'s, because it needs the
-/// catalogue and because a well-formed name for a document that does not exist is a rejection
-/// with a reason rather than an answer nobody could read.
-///
-/// Two segments and not one for `names_document`'s measured reason: a one-word answer is an English
-/// word until proven otherwise, and 34 of this project's 40 slugs carry a `design` segment.
+/// The shape half of `map_join::names_document`'s conditions: lowercase, digits and hyphens in at
+/// least two non-empty segments. Whether the document exists is [`adjudicate`]'s half, because a
+/// well-formed name for a missing document is a rejection with a reason, not an unreadable answer.
 fn slug_shaped(said: &str) -> bool {
     let segments: Vec<&str> = said.split('-').collect();
     segments.len() >= 2
@@ -1179,111 +724,58 @@ fn slug_shaped(said: &str) -> bool {
 
 /// What became of one file's proposal.
 ///
-/// **Five states, and two of them annotate.** [`Self::Declares`] and [`Self::DeclaresWithGaps`]
-/// both produce a header; the difference between them is a fact about the file, not permission to
-/// write one. The other three are the three ways an asked-about file ends up bare, and **no two of
-/// them may be added together into *not annotated***, because each is fixed somewhere else:
-/// [`Self::Abstained`] by a better prompt or a better model, [`Self::NoSuchDocument`] by a prompt
-/// that makes copying a slug exactly harder to get wrong, [`Self::Unreadable`] by the runner. A
-/// count that merged them would be a number nobody could act on.
-///
-/// **There is deliberately no *refused by arithmetic* state.** There was one, and it refused nine
-/// of 30 hand-verified true pairs — see the module comment for the measurement and for why the
-/// case it caught is the harmless one. Adding the variant back is the obvious change and it is the
-/// wrong one.
+/// Two states annotate ([`Self::Declares`], [`Self::DeclaresWithGaps`]); the other three are ways an
+/// asked-about file ends up bare, each fixed somewhere else (prompt, model, runner), so they must
+/// never be summed into *not annotated*. There is deliberately no state for refusal by arithmetic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// The proposal stands, and the named document has a heading for every section the header
-    /// would govern.
-    ///
-    /// **Not a proof, and the distance matters.** Nothing here checked that the proposal is right;
-    /// what was checked is that the document exists. This variant means the arithmetic found
-    /// nothing further to say, which is a far smaller claim than the name looks like. What says a
-    /// proposal is right is the ground truth the run is scored against before anything is applied,
-    /// and a person reading the diff.
+    /// would govern. Not a proof the proposal is right, only that the document exists.
     Declares,
-    /// The proposal stands, and some sections the header would govern are headings the named
-    /// document does not have — [`Verdict::unaccounted`], of which [`Verdict::needs_override`] is
-    /// the actionable part.
-    ///
-    /// **Annotated all the same, and that is the whole correction this variant carries.** A missing
-    /// section is the harmless case: the citation inherits a document that has no such heading, the
-    /// join finds no approved decision there, and it anchors nothing. Refusing the file over it
-    /// would cost a true pair to prevent nothing — measured at nine true pairs out of 30, including
-    /// the file carrying §8's own worked example.
+    /// The proposal stands, but some sections the header would govern have no heading in the named
+    /// document ([`Verdict::unaccounted`]). Annotated all the same: such a citation anchors nothing.
     DeclaresWithGaps,
     /// The model answered `none`. Nothing was refused, because nothing was proposed.
     Abstained,
     /// A well-formed slug naming no document this project has.
     ///
-    /// **The one mechanical rejection that survives**, and the only check here that genuinely has
-    /// no false positives: a document either is in the catalogue or is not.
-    /// [`Verdict::unaccounted`] stays empty, because there is no heading list to compare against
-    /// and reporting *every section this file cites is missing* would be a sentence about a
-    /// document that does not exist — an override list nobody could act on, in the one field that
-    /// exists to be acted on.
+    /// The one mechanical rejection: a document either is in the catalogue or is not.
+    /// [`Verdict::unaccounted`] stays empty, since there is no heading list to compare against.
     NoSuchDocument,
     /// Nobody could read the answer. The file is exactly as bare as before anybody asked.
     Unreadable,
 }
 
-/// One file's proposal, and the two things the arithmetic can honestly add to it.
+/// One file's proposal, and the two things the arithmetic can add to it.
 ///
-/// **The two section lists are this module's product and no longer a gate.** Once a file declares
-/// document A it stops being evidence for any decision of document B — that is what narrows a
-/// decision's anchor set and makes §10's ordering work — so a module genuinely implementing two
-/// documents moves decisions from `Ambiguous` to `Silent` unless its exceptional citations carry
-/// `§N slug` overrides. Under-reporting is the safe direction and it still LOOKS like the map forgot
-/// something, so the sections that would need an override are named per file rather than left to be
-/// rediscovered.
+/// The two section lists are reported, never a gate. Once a file declares document A it stops being
+/// evidence for any decision of document B, so a module spanning two documents needs `§N slug`
+/// overrides on its exceptional citations; naming them per file keeps that visible.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Verdict {
     pub file: String,
-    /// The slug the model named, **kept even when the document does not exist**. A report that
-    /// dropped it would make a mistyped proposal indistinguishable from an abstention on the one
-    /// axis that says whether the prompt or the model is the problem.
+    /// The slug the model named, kept even when the document does not exist, so a mistyped
+    /// proposal stays distinguishable from an abstention.
     pub proposed: Option<String>,
     pub outcome: Outcome,
     /// Sections the header would govern that the named document has no heading for. Non-empty
     /// exactly when [`Outcome::DeclaresWithGaps`].
-    ///
-    /// **Named for what it is and not for what it used to do.** This field was `vetoed_by` and it
-    /// rejected the file. It no longer claims a refusal, because the claim was false: the same list
-    /// over the same real files refused nine of 30 verified true pairs, and the citations it names
-    /// are the ones that anchor nothing anyway.
     pub unaccounted: Vec<String>,
-    /// The subset of [`Self::unaccounted`] that **some other document of this project does have** —
-    /// the sections a person can actually act on, by writing `§N other-slug` on those citations and
-    /// letting the header take the rest.
-    ///
-    /// **The difference from `unaccounted` is actionability, and it is not cosmetic.** A section no
-    /// document anywhere has cannot be overridden onto anything: it is a stale citation, a heading
-    /// renumbered away, or a number in prose that was never a citation at all — `map/join.rs`'s
-    /// fixtures invent `§42` and `§6.44` precisely so something tests a shape no document has.
-    /// Telling the applier to write an override for one would be telling it to name a document that
-    /// does not exist, which is the failure this whole module is arranged around.
-    ///
-    /// **It rescues less than its name suggests, and the number is worth carrying.** Of the 16
-    /// sections `map/join.rs` cites that the map document lacks, **13 exist in some other
-    /// document** — so this list is long for exactly the files that span two documents, which is
-    /// the honest answer rather than a comfortable one.
+    /// The subset of [`Self::unaccounted`] that some other document of this project does have: the
+    /// sections a person can act on by writing `§N other-slug`. A section no document has is a
+    /// stale citation and cannot be overridden onto anything.
     pub needs_override: Vec<String>,
-    /// The model's one sentence, or — for [`Outcome::Unreadable`] — this daemon's, marked with
-    /// `map_triage::DAEMON_MARK` so that a line written by a parser is never read as a model's
-    /// opinion.
+    /// The model's one sentence, or for [`Outcome::Unreadable`] the daemon's, marked with
+    /// `map_triage::DAEMON_MARK` so a parser's line is never read as a model's opinion.
     pub why: String,
 }
 
 /// Read one file's answer against the project's documents.
 ///
-/// Takes the parse's `Result` rather than a `Proposal`, so that **every file asked about produces
-/// exactly one verdict**. A file that vanished from the report because nobody could read its answer
-/// is the under-report that looks like the map forgot things — which is the specific way this slice
-/// is expected to be misread, and the reason the override list exists at all.
-///
-/// **Rejects on one thing only.** The document has to be in the catalogue. Everything else it
-/// computes it reports, and nothing else it computes decides.
+/// Takes the parse's `Result` rather than a `Proposal`, so every file asked about produces exactly
+/// one verdict; a file vanishing from the report would look like the map forgot it. Rejects on one
+/// thing only: the document must be in the catalogue. Everything else is reported, never decisive.
 pub fn adjudicate(
     question: &Question,
     answer: Result<Proposal, Unreadable>,
@@ -1321,12 +813,8 @@ pub fn adjudicate(
     };
     verdict.proposed = Some(said.clone());
 
-    // Equality and not `names_document`'s contiguous-run rule, which is the looser test a citation's
-    // candidate gets. The looseness is right there — somebody wrote `mapa-do-projeto` in prose and
-    // meant the document — and wrong here, because the model was handed the list and asked to copy
-    // from it. Accepting an abbreviation would mean deciding which of the documents containing that
-    // run it abbreviates, and deciding that from a substring is the measured-wrong scorer coming
-    // back in through a side door.
+    // Equality, not `names_document`'s looser contiguous-run rule: the model was asked to copy a
+    // slug, and resolving an abbreviation from a substring would be a scorer by another name.
     let Some(spec) = specs.iter().find(|spec| spec.slug == said) else {
         verdict.outcome = Outcome::NoSuchDocument;
         return verdict;
@@ -1353,19 +841,17 @@ pub fn adjudicate(
         .cloned()
         .collect();
     verdict.unaccounted = unaccounted;
-    // Reported, and NOT refused. See the module comment: refusing here cost nine of 30 verified
-    // true pairs and prevented nothing, because a citation inheriting a document that has no such
-    // heading anchors nothing when the join goes looking for it.
+    // Reported, not refused: a citation inheriting a document with no such heading anchors nothing
+    // when the join looks for it.
     verdict.outcome = Outcome::DeclaresWithGaps;
     verdict
 }
 
 /// What a whole run came to, with the ways of ending up bare kept apart.
 ///
-/// **Two annotating counts and deliberately no total of them.** `declares + declares_with_gaps` is
-/// the number of headers a sweep would write, and a field holding it would be the field everyone
-/// quotes — at which point the gaps stop being read, which is the one thing this struct exists to
-/// keep visible. A caller wanting the total adds two numbers it has just been shown.
+/// There is deliberately no total of the two annotating counts: a field holding
+/// `declares + declares_with_gaps` would be the one everyone quotes, and the gaps would stop being
+/// read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub struct AnchorCounts {
     pub files: usize,
@@ -1374,10 +860,8 @@ pub struct AnchorCounts {
     pub abstained: usize,
     pub no_such_document: usize,
     pub unreadable: usize,
-    /// Files carrying at least one unaccounted section that some other document does have — the
-    /// files somebody has to look at by hand. §8's own example is one of these, and so is
-    /// `map/join.rs`: it writes `§6.4 workspace-de-projeto` eight times and a **bare** `§6.4` twelve
-    /// times, so it needs overrides written into it by hand whatever any sweep does.
+    /// Files carrying at least one unaccounted section that some other document does have: the
+    /// files that need overrides written by hand whatever any sweep does.
     pub needing_overrides: usize,
 }
 
@@ -1405,10 +889,8 @@ pub fn tally(verdicts: &[Verdict]) -> AnchorCounts {
 /// What one pass over a project's citing files came to, with the three ways a file leaves it
 /// kept apart.
 ///
-/// **Every file handed in comes back in exactly one of these three lists**, which is
-/// [`adjudicate`]'s own rule one level up: a file that vanished from a report because its run
-/// died is the under-report that looks like the map forgot something, and this whole slice is
-/// arranged around not doing that.
+/// Every file handed in comes back in exactly one of the three lists, so a file whose run died
+/// never vanishes from the report.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Sweep {
     /// One per file that was actually asked about — including the ones nobody could read an
@@ -1416,32 +898,18 @@ pub struct Sweep {
     pub verdicts: Vec<Verdict>,
     /// The files that were never a question, with which of [`Skipped`]'s two reasons applied.
     pub skipped: Vec<(String, Skipped)>,
-    /// The files whose model run never finished, with what the runner said about it.
-    ///
-    /// **Not an [`Outcome::Unreadable`], and the line between them is the one [`ask`] already
-    /// draws.** That variant means somebody answered and nobody could read it, which sends a
-    /// reader to the prompt or the model. This is a fact about the machine — a CLI that exited
-    /// non-zero, a rate limit, a network that was not there — and folding it into a verdict would
-    /// report a model as having failed to answer a question it was never asked, which is the
-    /// same collapse `map_intent::extract` refuses between an empty list and an error. Counted
-    /// and named apart, so a report short by nine files says which nine and why, and so that
-    /// re-running just those nine is a thing the report tells you how to do.
+    /// The files whose model run never finished (a failed CLI, a rate limit, no network), with
+    /// what the runner said. Not an [`Outcome::Unreadable`], which means somebody answered and
+    /// nobody could read it; folding the two would blame a model for a question never asked.
     pub failed: Vec<(String, String)>,
 }
 
 /// Ask one brain about every file in a list, and keep what each answer came to.
 ///
-/// **Sequential on purpose, and the concurrency is the caller's.** How many model calls may be in
-/// flight at once is a spending decision about a particular machine and a particular brain — a
-/// local model wants one, a cloud CLI wants eight — and a number chosen in here would be that
-/// decision made once, for everybody, by the layer with the least idea of it. A caller that wants
-/// lanes shards the list and calls this once per shard, which is what the sweep harness below
-/// does; a route serving one button would call it once and be right to.
-///
-/// **A file that cannot be read is read as empty**, exactly as [`crate::map::structure`]
-/// reads one, and an empty file inherits nothing — so it comes back as
-/// [`Skipped::NothingWouldInherit`] rather than as a failure. That is the honest answer: nothing
-/// went wrong with any model, and a file this walk could not open names no section it could see.
+/// Sequential on purpose: how many model calls run at once is the caller's spending decision, so a
+/// caller wanting lanes shards the list and calls this once per shard. A file that cannot be read
+/// is read as empty, inherits nothing, and comes back as [`Skipped::NothingWouldInherit`] rather
+/// than as a failure.
 pub async fn sweep(
     asked: crate::map::intent::Extractor<'_>,
     root: &Path,
@@ -1465,10 +933,8 @@ pub async fn sweep(
 
 /// Put one file's question, and file what came back in whichever of the three lists it belongs to.
 ///
-/// Shared by [`sweep`] and [`reask`] so that *what happens to one file* has one answer. The two
-/// passes differ in which files they walk and what they show each one; nothing about reading a
-/// file, refusing to ask, or filing an answer differs at all, and a second copy of this would be
-/// the place the two passes quietly stopped agreeing about what an unreadable file means.
+/// Shared by [`sweep`] and [`reask`] so that reading, skipping and filing a file has one answer;
+/// the passes differ only in which files they walk and what they show each.
 async fn put(
     asked: crate::map::intent::Extractor<'_>,
     root: &Path,
@@ -1496,11 +962,9 @@ async fn put(
 
 /// Why a file is worth a second question.
 ///
-/// **Two facts about a first pass, and neither of them is a judgement about the answer.** Which one
-/// applied is in the record because they fail differently: a pile of [`Self::Silent`] says the
-/// prompt or the model could not read the files at all, and a pile of [`Self::Alone`] says the
-/// neighbourhoods of this project do not agree with themselves — which would be the finding that
-/// this signal is not a signal here.
+/// Two facts about a first pass, neither a judgement about the answer. They are recorded apart
+/// because they fail differently: many [`Self::Silent`] means the prompt or model cannot read the
+/// files, many [`Self::Alone`] means neighbourhoods do not agree with themselves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReaskReason {
@@ -1521,54 +985,20 @@ pub struct Reask {
 
 /// Which files a first pass leaves worth asking again, and what each of them is shown.
 ///
-/// **Pure, and that is where this design is actually checkable.** Everything about the import
-/// signal that can be got wrong without a model running is in here: which edges count, which
-/// neighbours are evidence, which files are worth a second call. A version of this living inside
-/// the async sweep would be a rule nobody could exercise without spending money, which is how the
-/// two rules this module has already withdrawn came to be believed for as long as they were.
+/// Pure, so the import signal is checkable without a model. A file is asked again only when it has
+/// at least one neighbour that named a document, and either it named nothing usable
+/// ([`ReaskReason::Silent`]) or no such neighbour named the same document
+/// ([`ReaskReason::Alone`]). A neighbourhood that says nothing never triggers one, otherwise this
+/// becomes a best-of-two; one agreeing neighbour is enough to leave a file alone.
 ///
-/// ## The rule, and the two ways it could have been wider
-///
-/// A file is asked again when **it has at least one neighbour that named a document**, and either
-/// it named nothing usable itself ([`ReaskReason::Silent`]) or **no neighbour that named a document
-/// named the one it named** ([`ReaskReason::Alone`]).
-///
-/// **A file whose neighbourhood says nothing is never re-asked**, and that is the rule that keeps
-/// this from becoming a best-of-two. A second call with no new evidence in it is a second sample of
-/// the same question, and a gate that took the better of two samples would be measuring how many
-/// times it rolled rather than what the signal is worth. `shell/src/canvas/workflow-model.ts` is
-/// the file this costs: inside the 28-pair gate not one of its three neighbours is asked about, so
-/// it is never re-asked however it answered. Under the full sweep they all are. The gate therefore
-/// under-uses the signal relative to the run it authorises, which is the safe direction and worth
-/// knowing when reading the number.
-///
-/// **Every file that disagreed with anybody is NOT re-asked**, which was the first shape of this
-/// rule and is a worse one. Cross-document edges are ordinary here — `git_exec.rs` runs git for the
-/// map slice, `http.rs` routes the whole crate — so *any neighbour disagrees* fires on nearly
-/// everything, costs a second full pass, and puts every right answer in front of a prompt that
-/// invites it to reconsider. Corroboration by **one** neighbour is enough to leave a file alone,
-/// because that is what the evidence actually is: somebody else read the same document out of a
-/// file joined to this one.
-///
-/// **What it deliberately does not do is decide.** No majority is computed, nothing is overridden,
-/// and no file's answer is changed here. The output is a list of questions. The model still
-/// answers, which is the line this module crossed twice — once with a scorer, once with a veto —
-/// and must not cross a third time wearing a graph.
-///
-/// ## One round, over a frozen first pass
-///
-/// The neighbourhood every file sees is the **first** pass's answers, including for neighbours that
-/// are themselves being re-asked in the same round. Feeding second answers back in and going round
-/// again is label propagation, and it is exactly the thing that must not be built here: it lets one
-/// wrong slug walk the graph, it converges on whatever the densest cluster said, and it turns a
-/// model that proposes into a model that seeds an algorithm that decides. Two passes is the whole
-/// of it.
+/// One round over a frozen first pass: neighbours are shown their first-pass answers, never second
+/// ones, since feeding answers back would be label propagation. This only builds questions; the
+/// model still answers and nothing here changes a verdict.
 pub fn to_reask(swept: &Sweep, imports: &[crate::map::Import]) -> Vec<Reask> {
     let mut edges: std::collections::BTreeMap<&str, BTreeSet<&str>> =
         std::collections::BTreeMap::new();
     for import in imports {
-        // A self-edge is what a module that names itself in its own doc comment produces, and a
-        // file corroborating itself is the one form of agreement worth nothing at all.
+        // A self-edge is a file corroborating itself, which is worth nothing.
         if import.from == import.to {
             continue;
         }
@@ -1599,16 +1029,10 @@ pub fn to_reask(swept: &Sweep, imports: &[crate::map::Import]) -> Vec<Reask> {
                 let neighbour = answered.get(*path)?;
                 let proposed = match neighbour.outcome {
                     Outcome::Declares | Outcome::DeclaresWithGaps => neighbour.proposed.clone(),
-                    // An abstention is shown, and it is not nothing: a neighbour that read the file
-                    // beside this one and declined to place it is a fact about how legible this
-                    // corner of the project is. It just is not agreement, and the trigger below
-                    // counts it as none.
+                    // An abstention is shown but is not agreement; the trigger below counts it as none.
                     Outcome::Abstained => None,
-                    // A neighbour that named no document of this project, or whose answer nobody
-                    // could read, is left out entirely. Printing it would put a slug the catalogue
-                    // rejects in front of a model that was asked to copy a slug, which is one
-                    // `NoSuchDocument` spreading along an edge — and quoting an unreadable answer
-                    // would be quoting the runner's bad day as though it were somebody's reading.
+                    // A neighbour with a rejected slug or an unreadable answer is left out entirely,
+                    // so a slug the catalogue rejects is not copied along an edge.
                     Outcome::NoSuchDocument | Outcome::Unreadable => return None,
                 };
                 Some(Neighbour {
@@ -1620,8 +1044,7 @@ pub fn to_reask(swept: &Sweep, imports: &[crate::map::Import]) -> Vec<Reask> {
             })
             .collect();
 
-        // Nothing was heard, so there is nothing to show and a second call would be a second roll
-        // of the same dice. See this function's heading.
+        // Nothing was heard, so a second call would only be a second sample of the same question.
         if !heard.iter().any(|neighbour| neighbour.proposed.is_some()) {
             continue;
         }
@@ -1642,8 +1065,7 @@ pub fn to_reask(swept: &Sweep, imports: &[crate::map::Import]) -> Vec<Reask> {
             }
         };
 
-        // Lowest degree first — see [`MAX_NEIGHBOURS`] — so that a cap drops routers rather than
-        // whichever folder sorts last.
+        // Lowest degree first (see [`MAX_NEIGHBOURS`]) so the cap drops routers, not the last folder.
         heard.sort_by(|left, right| (left.degree, &left.path).cmp(&(right.degree, &right.path)));
         let elided = heard.len().saturating_sub(MAX_NEIGHBOURS);
         heard.truncate(MAX_NEIGHBOURS);
@@ -1658,13 +1080,9 @@ pub fn to_reask(swept: &Sweep, imports: &[crate::map::Import]) -> Vec<Reask> {
 
 /// Ask the second round, and keep what each answer came to.
 ///
-/// [`sweep`]'s twin and sequential for [`sweep`]'s reason: how many calls are in flight is the
-/// caller's spending decision, and the harness shards this across lanes exactly as it shards the
-/// first pass.
-///
-/// A file whose question has stopped being a question between the passes — because the tree changed
-/// under the run — comes back in [`Sweep::skipped`], where [`settle`] leaves its first answer
-/// standing.
+/// [`sweep`]'s twin, sequential for the same reason: concurrency is the caller's spending decision.
+/// A file whose question stopped being one between the passes comes back in [`Sweep::skipped`],
+/// where [`settle`] leaves its first answer standing.
 pub async fn reask(
     asked: crate::map::intent::Extractor<'_>,
     root: &Path,
@@ -1680,15 +1098,9 @@ pub async fn reask(
 
 /// The first pass with the second pass's answers in place of the ones it replaced.
 ///
-/// **A second answer replaces a first, and a second pass that did not happen changes nothing.** The
-/// asymmetry is the safety rule of the whole arrangement: a re-ask that failed, or that could not
-/// be asked at all, must never leave a file **worse off** than if nobody had re-asked it. So this
-/// takes the second pass's verdicts and nothing else — its [`Sweep::failed`] and [`Sweep::skipped`]
-/// are the record of a call that did not land, reported by the caller from the second sweep itself,
-/// and folding them in here would delete a perfectly good first answer over a network error.
-///
-/// It also means the three lists still partition the files the first pass was handed, which is the
-/// invariant the harness asserts and the one thing that says a report is not quietly short.
+/// A second answer replaces a first; a second pass that did not happen changes nothing. Only the
+/// second pass's verdicts are taken, never its [`Sweep::failed`] or [`Sweep::skipped`], so a failed
+/// re-ask cannot delete a good first answer and the three lists still partition the files handed in.
 pub fn settle(first: Sweep, second: Sweep) -> Sweep {
     let mut settled = first;
     for verdict in second.verdicts {
@@ -1698,10 +1110,7 @@ pub fn settle(first: Sweep, second: Sweep) -> Sweep {
             .find(|standing| standing.file == verdict.file)
         {
             Some(standing) => *standing = verdict,
-            // A second answer about a file the first pass never produced a verdict for. It cannot
-            // happen through `to_reask`, which only ever names files that have one — but a caller
-            // assembling its own list can, and dropping the answer would be losing a paid call in
-            // silence.
+            // A caller-built list can answer a file the first pass has no verdict for; keep it.
             None => settled.verdicts.push(verdict),
         }
     }
@@ -1715,13 +1124,7 @@ mod tests {
     use crate::map::store::AnchorRecord;
     use std::collections::BTreeMap;
 
-    /// A project where nobody has written down which files any decision's code is.
-    ///
-    /// Every test in this module predates `map_anchors` and every one of them is about what the
-    /// COMMENTS say, which is the half of the junction that never had a memory. Naming the empty
-    /// map instead of inlining it is what keeps that readable: the argument each of these tests
-    /// makes is *given no record*, and a bare `&BTreeMap::new()` in twenty-seven call sites says
-    /// that to nobody.
+    /// A project with no recorded anchors, so a test is about what the comments say alone.
     fn unrecorded() -> BTreeMap<i64, AnchorRecord> {
         BTreeMap::new()
     }
@@ -1747,26 +1150,14 @@ mod tests {
         }
     }
 
-    /// Two real documents of this repository, because the one rejection left in this module is a
-    /// check against documents that actually exist.
+    /// Two real documents of this repository, since the one rejection is a check against documents
+    /// that exist.
     const MAP: &str = "2026-08-24-mapa-do-projeto-design";
     const WORKSPACE: &str = "2026-08-22-workspace-de-projeto-design";
 
-    /// The slug the `§spec` fixtures below name, and **not a document this repository has.**
-    ///
-    /// `map_join::declaration` is deliberately not a parser, so a complete declaration written out
-    /// as a plain string literal in this file would be read as a declaration OF this file the
-    /// moment the map walks this repository — and this file carries a good many bare citations of
-    /// its own. A real slug would hand every one of them that document and move the junction's
-    /// counts on a commit whose whole safety argument is that they cannot move.
-    ///
-    /// **So every fixture below interpolates rather than spelling the marker out**, which keeps the
-    /// whole declaration out of this file's text, and the slug is fictional as well. Two defences
-    /// on purpose, exactly as `map_join`'s tests keep them: the first is easy to lose — the next
-    /// fixture somebody writes as a plain literal quietly declares this module — and the second
-    /// holds whatever happens to the first, because nothing checking a slug against this project's
-    /// documents will ever find this one. `this_module_declares_nothing_about_itself` is what says
-    /// both are still in force.
+    /// The slug the `§spec` fixtures below name; not a document this repository has. The map walks
+    /// this file, and `map_join::declaration` is not a parser, so a complete declaration written
+    /// as a literal here would be read as a declaration of this file and move the junction's counts.
     const FIXTURE: &str = "documento-de-fixture";
 
     fn spec(slug: &str, title: &str, sections: &[&str]) -> Spec {
@@ -1777,8 +1168,7 @@ mod tests {
         }
     }
 
-    /// A stand-in catalogue: the two documents this repository's map slice is about, with the
-    /// sections each really has.
+    /// A stand-in catalogue of the two documents the map concerns, with the sections each has.
     fn specs() -> Vec<Spec> {
         vec![
             spec(
@@ -1804,15 +1194,9 @@ mod tests {
 
     #[test]
     fn a_section_the_proposed_document_lacks_is_reported_and_is_never_a_refusal() {
-        // **This test asserted the opposite when it landed, and the measurement is why it turned
-        // round.** The map document has no §6.4, so a strict reading says a file citing §6.4 is
-        // certainly not under it. That reading refused nine of 30 hand-verified true pairs,
-        // `map/join.rs` among them, and the file it refuses here IS `map/join.rs`. A file
-        // legitimately names sections its own document lacks: cross-references, fixture numbers,
-        // other documents quoted in prose.
-        //
-        // So it is reported and never refused, and the next test walks through why refusing bought
-        // nothing: a citation inheriting a document with no such heading anchors nothing.
+        // A file legitimately cites sections its own document lacks (cross-references, fixture
+        // numbers, other documents quoted in prose), so a missing heading is reported, never a
+        // refusal; a citation inheriting a document with no such heading anchors nothing.
         let file = asked(
             "core/src/map/join.rs",
             "//! The junction. §8 asks a citation to name its document, and §6.4 of the workspace              document is the example it uses.
@@ -1845,9 +1229,8 @@ mod tests {
 
     #[test]
     fn a_section_the_declared_document_lacks_anchors_nothing_and_a_section_it_has_is_the_danger() {
-        // **The walk-through that withdrew the veto, run against the real join rather than
-        // remembered.** Both halves matter and the second is the one nothing in this module can
-        // see.
+        // Run against the real join: a missing section is harmless, a section the declared document
+        // does have is the danger, and nothing in this module can see the second.
         use crate::map::join::{Anchor, citations, join};
         use crate::map::store::Decision;
         use crate::map::{Module, Reader};
@@ -1873,11 +1256,9 @@ mod tests {
             tested: false,
         };
 
-        // HALF ONE, the harmless case the veto was built to catch. The file declares the map
-        // document and writes a bare §6.4. The map document has no §6.4 at all, so no decision of
-        // it can sit there; the only §6.4 anybody approved belongs to the workspace document, and
-        // the join goes looking for §6.4 OF THE MAP DOCUMENT and finds nothing. **Nothing is
-        // confirmed, before or after.**
+        // Harmless case: the file declares the map document and writes a bare §6.4, which the map
+        // document lacks. The join looks for §6.4 of the map document and finds nothing, so
+        // nothing is confirmed before or after.
         let elsewhere = [decided(1, WORKSPACE, "### 6.4 Quatro tipos")];
         let declaring = [reading(
             "core/src/map/join.rs",
@@ -1901,19 +1282,15 @@ mod tests {
             "no false confirmation is possible"
         );
         assert_eq!(before.counts.declared, 0);
-        // What it DOES cost is the guess it used to make: the decision was `Ambiguous` on the
-        // strength of a bare number and is now `Silent`, because the file said out loud that it
-        // meant another document. That is the wave the slice predicts, and it is a correction
-        // rather than damage — the honest half of a junction that admits what it does not know.
+        // The decision moves from `Ambiguous` to `Silent`, because the file said out loud that it
+        // meant another document: a correction, not damage.
         assert_eq!(before.counts.ambiguous, 1);
         assert_eq!(after.counts.silent, 1);
         assert_eq!(after.counts.ambiguous, 0);
 
-        // HALF TWO, the case that can hurt, and no arithmetic in this module sees it. The file
-        // declares the map document and writes a bare §1 it really meant of the workspace
-        // document. The map document HAS a §1, with an approved decision at it — so the header
-        // manufactures an `Anchor::Declared`: the one state the map may present as confirmed,
-        // wrong.
+        // Dangerous case: the file declares the map document and writes a bare §1 meant for another
+        // document. The map document has a §1 with an approved decision, so the header manufactures
+        // a wrong `Anchor::Declared`, the one state the map presents as confirmed.
         let shared = [decided(2, MAP, "## 1. O problema")];
         let danger = [reading(
             "core/src/x.rs",
@@ -1946,9 +1323,8 @@ mod tests {
             Anchor::Ambiguous
         );
 
-        // And this is the sentence the whole rework turns on: on that very file, the arithmetic
-        // returns a clean bill. It cannot tell a right header from a wrong one, so it is not
-        // allowed to decide.
+        // On that very file the arithmetic returns a clean bill: it cannot tell a right header from
+        // a wrong one, so it must not decide.
         let asked_about = asked(
             "core/src/x.rs",
             "/// and §1, bare.
@@ -1964,9 +1340,8 @@ mod tests {
 
     #[test]
     fn a_proposal_the_model_declined_to_make_is_an_abstention_and_not_a_rejection() {
-        // *The model did not know* and *the model was wrong* are different facts about a run, they
-        // are fixed in different places, and a report that added them together would say which of
-        // the two nobody could act on.
+        // *The model did not know* and *the model was wrong* are different facts, fixed in
+        // different places, so they are never added together.
         let file = asked("core/src/gate.rs", "// the gate, and §7 governs it.\n");
 
         let verdict = answered(
@@ -1985,8 +1360,7 @@ mod tests {
             "two documents fit this file as well as each other"
         );
 
-        // `None` and `NONE` are capitalisations and not third answers, exactly as `map_triage`
-        // normalises its two verdicts and for the same reason.
+        // `None` and `NONE` are capitalisations of `none`, not third answers.
         assert_eq!(
             parse_proposal("{\"spec\":\"NONE\",\"why\":\"\"}")
                 .expect("a capitalisation is still an abstention")
@@ -1997,10 +1371,8 @@ mod tests {
 
     #[test]
     fn a_proposal_naming_a_spec_this_project_does_not_have_is_vetoed_without_asking_anything() {
-        // Both sections this file cites are real sections of the workspace document, so an
-        // implementation that ran the arithmetic anyway would report every one of them as missing
-        // and hand the applier an override list naming a document that does not exist. There is
-        // nothing to compare against, and saying so in an empty list is the honest answer.
+        // With no such document there is nothing to compare against, so the lists stay empty
+        // rather than reporting every cited section as missing.
         let file = asked(
             "core/src/workflows/graph.rs",
             "// four kinds, decided by whoever runs the node — §6.4, and §7 beside it.\n",
@@ -2025,16 +1397,8 @@ mod tests {
 
     #[test]
     fn an_answer_that_is_neither_a_known_slug_nor_none_is_a_parse_failure() {
-        // Never a silent fallback in either direction. Defaulting to `none` would report a model
-        // nobody understood as one that looked and declined; defaulting to the first slug — the
-        // shape a `.unwrap_or(&specs[0])` takes, which is written by accident more often than on
-        // purpose — would put a file under whichever document sorts earliest and then present it as
-        // confirmed.
-        // `{"spec":""}` used to be on this list and is deliberately gone: a key present and
-        // holding nothing is a model saying it cannot tell, which
-        // `an_empty_document_is_the_abstention_it_is_and_not_an_answer_nobody_could_read` now pins
-        // as an abstention. The key being ABSENT stays here, because those are two states and only
-        // one of them is a judgement.
+        // Never a silent fallback: neither `none` (an unread answer passed off as a decline) nor the
+        // first slug (a file confirmed under whichever document sorts first).
         for said in [
             "{\"spec\":\"I think it is the map document\",\"why\":\"\"}",
             "{\"spec\":\"mapa\",\"why\":\"a single word is an English word until proven otherwise\"}",
@@ -2066,8 +1430,7 @@ mod tests {
             "a sentence a parser wrote must never be read as a model's opinion"
         );
 
-        // The two failures are named apart because they send somebody debugging to two different
-        // places: the runner, and the prompt.
+        // The two failures are named apart: one points at the runner, the other at the prompt.
         assert_eq!(parse_proposal("nothing here"), Err(Unreadable::NotAnAnswer));
         assert_eq!(
             parse_proposal("{\"spec\":\"mapa\",\"why\":\"\"}"),
@@ -2077,16 +1440,9 @@ mod tests {
 
     #[test]
     fn a_large_document_is_neither_preferred_nor_penalised_for_its_size() {
-        // Fifty-nine sections is the largest document this repository has, and a scorer handed a
-        // file citing `§7` ranks it first for exactly that reason — *how many headings a document
-        // has* rather than which one the file means. Nothing here ranks, and this test is what says
-        // so from both sides: the small document, which is the right answer, comes back with
-        // nothing unaccounted for; the large one, which any scorer would prefer, is **still
-        // annotated** and simply carries the one section it cannot account for.
-        //
-        // The second half is the load-bearing one now. It used to assert a refusal, and a test that
-        // let the arithmetic pick between two documents is exactly how the arithmetic became the
-        // decider in the first place.
+        // Nothing here ranks: the small document (the right answer) comes back with nothing
+        // unaccounted for, and the 59-section document a scorer would prefer is still annotated and
+        // carries the one section it cannot account for.
         let numbers: Vec<String> = (1..=59).map(|n| n.to_string()).collect();
         let every: Vec<&str> = numbers.iter().map(String::as_str).collect();
         let catalogue = vec![
@@ -2131,13 +1487,9 @@ mod tests {
 
     #[test]
     fn the_sections_a_proposal_cannot_account_for_come_back_as_the_override_list() {
-        // Two sections the proposed document does not have, and they are not the same problem.
-        // `§6.4` belongs to another document of this project, so writing `§6.4 <slug>` on that one
-        // citation lets the header in for everything else. `§42` belongs to nothing anywhere — a
-        // heading renumbered away, a stale reference, or a number in prose that was never a
-        // citation — and no override can name a document for it. Both go unaccounted for; only one
-        // is actionable, and telling the applier otherwise would be telling it to invent a
-        // document.
+        // Two sections the proposed document lacks, and they differ: `§6.4` exists in another
+        // document, so an override can name it; `§42` exists nowhere (stale or never a citation),
+        // so no override can. Both go unaccounted for and only one is actionable.
         let file = asked(
             "core/src/map/join.rs",
             "//! §8, and the §6.4 example, and §42 which nothing has.\n",
@@ -2156,15 +1508,9 @@ mod tests {
 
     #[test]
     fn a_citation_that_already_names_its_own_document_stays_off_the_override_list() {
-        // This repository's own flagship case. `map/join.rs` belongs to the map document and its
-        // fixtures write `§6.4 workspace-de-projeto`, which is §8's per-citation override already in
-        // place. `citations` makes the header the default and the line the override, so a citation
-        // that already carries a document is one the header will never govern — and putting it on
-        // the list of things somebody has to go and fix means naming work that is already done.
-        //
-        // **This used to be a gate, and losing the gate is not a reason to lose this.** Without the
-        // exclusion, `map/join.rs` was refused over the very citation §8 tells people to write. The
-        // refusal is gone; a list nobody finishes reading is still a list nobody reads.
+        // `map/join.rs` writes `§6.4 workspace-de-projeto`, a per-citation override already in
+        // place. `citations` makes the header the default and the line the override, so that
+        // citation is never governed by the header and must not be listed as work to do.
         let file = asked(
             "core/src/map/join.rs",
             &format!(
@@ -2183,8 +1529,8 @@ mod tests {
         assert!(verdict.needs_override.is_empty());
 
         // And a file that ALSO writes the section bare has one for the header to govern, so it
-        // belongs on the list. Whether the exclusion applies is a question about every citation of
-        // that section and not about the luckiest one.
+        // A section also written bare has a citation for the header to govern, so it belongs on the
+        // list: the exclusion depends on every citation of the section, not the luckiest one.
         let mixed = asked(
             "core/src/map/join.rs",
             &format!(
@@ -2235,12 +1581,17 @@ mod tests {
         // Abstention offered first, priced out loud, and repeated where the doubt actually arises.
         // A prompt that lists forty documents and asks which one it is has already told the model
         // that one of them is the answer.
-        assert!(prompt.contains("\"none\" is a complete answer and it is not a failure"));
-        assert!(prompt.contains("If you are not sure, the answer is \"none\""));
+        assert!(
+            prompt.contains("There are two kinds of answer and they are worth exactly the same")
+        );
+        assert!(prompt.contains("Answer \"none\" only when the file's topic matches NO document"));
+        assert!(prompt.contains("a clear topical match is not a guess"));
+        // An "abstain whenever you are not sure" paragraph makes a model abstain on answerable files.
+        assert!(!prompt.contains("If you are not sure"));
+        assert!(!prompt.contains("whenever you cannot tell"));
 
-        // §4.1 is a section of the map document that this file does not cite. If the prompt ever
-        // starts listing what each document contains, this is the assertion that says so — and that
-        // listing is the measured-wrong scorer handed to the model with a rationale attached.
+        // §4.1 is a section of the map document this file does not cite; the prompt must never list
+        // what each document contains, since that would hand the model a scorer.
         assert!(
             !prompt.contains("4.1"),
             "the documents' heading lists are read after the answer and are never shown"
@@ -2249,7 +1600,6 @@ mod tests {
 
     // -----------------------------------------------------------------------------------------
     // The import signal: which edges are evidence, who is asked again, and what they are shown.
-    // -----------------------------------------------------------------------------------------
 
     /// A neighbour that placed a file, spelled the way a real verdict is.
     fn placed(file: &str, slug: &str) -> Verdict {
@@ -2295,13 +1645,8 @@ mod tests {
 
     #[test]
     fn the_first_pass_prompt_is_the_one_the_baseline_was_measured_with() {
-        // Three runs of the gate scored 20, 22 and 19 of 28 through the string this builds with an
-        // empty neighbourhood, and the only claim the import signal can honestly make is a
-        // comparison against those numbers. A first pass reworded in passing — a clearer sentence,
-        // a list reordered while somebody was in here anyway — would have made the rewording and
-        // the second pass indistinguishable, at a cost of three paid runs. So nothing about a
-        // neighbourhood may reach a prompt that has none, and adding one may not disturb a byte of
-        // what came before it.
+        // With an empty neighbourhood the prompt must not drift by a word, or a first pass could
+        // not be compared with a second.
         let file = asked("core/src/map/join.rs", "//! The junction. §8 governs it.\n");
 
         let bare = anchor_prompt(&file, &specs(), &Neighbourhood::default());
@@ -2336,11 +1681,10 @@ mod tests {
             "the block is added after the file's own evidence and never woven through it"
         );
         assert!(told.contains("This file does not sit alone"));
-        // And everything the first pass said is still said, abstention included: a prompt that
-        // added evidence and quietly dropped the paragraph pricing `none` would be the trade this
-        // slice already made once by accident — unreadable answers fell and wrong slugs doubled.
-        assert!(told.contains("If you are not sure, the answer is \"none\""));
-        assert!(told.contains("\"none\" is a complete answer and it is not a failure"));
+        // Everything the first pass said is still said, abstention included: adding evidence must
+        // not drop the paragraph that prices `none`.
+        assert!(told.contains("Answer \"none\" only when the file's topic matches NO document"));
+        assert!(told.contains("a clear topical match is not a guess"));
     }
 
     #[test]
@@ -2369,9 +1713,8 @@ mod tests {
 
         let prompt = anchor_prompt(&file, &specs(), &around);
 
-        // What it shows: the path, the answer, the sentence behind the answer, and the degree —
-        // which is the one number separating the mode screen that mounts this file from a router
-        // that imports half the project.
+        // It shows the path, the answer, the sentence behind it, and the degree, which separates a
+        // screen that mounts this file from a router that imports half the project.
         assert!(prompt.contains("shell/src/project/ModeMap.tsx (8 edges)"));
         assert!(prompt.contains("the module comment names the map mode"));
         assert!(prompt.contains("shell/src/data/project-map.ts (10 edges) — none"));
@@ -2381,10 +1724,8 @@ mod tests {
              neighbourhood it believes it has seen whole"
         );
 
-        // What it must never turn into. Three of the four wrong slugs sat one edge from a file the
-        // model placed correctly every time, so the pull to write *most of your neighbours said X*
-        // is strong and it is the mechanical decider this module has already withdrawn twice,
-        // wearing a graph. The prompt offers corroboration and abstention, and no counting rule.
+        // The prompt offers corroboration and abstention and no counting rule: a vote over
+        // neighbours would be a mechanical decider.
         for tally in ["majority", "most of", "the most common", "vote"] {
             assert!(
                 !prompt.contains(tally),
@@ -2404,12 +1745,8 @@ mod tests {
 
     #[test]
     fn an_import_edge_is_read_in_both_directions() {
-        // `Structure::imports` records `ModeMap.tsx -> TriagePanel.tsx` and nothing the other way,
-        // because that is the direction the `import` statement is written in. Read one-way, a file
-        // sees the modules it uses and never the mode screen that mounts it — and that is precisely
-        // the edge carrying the answer for three of the four files this signal was built for. The
-        // question being asked is whether the two are near each other in the thing being built,
-        // and that question has no direction.
+        // `Structure::imports` records only `ModeMap.tsx -> TriagePanel.tsx`; read one-way, a file
+        // would see the modules it uses and never the screen that mounts it, so edges are undirected.
         let first = swept(vec![
             placed("shell/src/project/TriagePanel.tsx", WORKSPACE),
             placed("shell/src/project/ModeMap.tsx", MAP),
@@ -2429,19 +1766,15 @@ mod tests {
             triage_panel.around.heard[0].path,
             "shell/src/project/ModeMap.tsx"
         );
-        // And symmetrically: both ends of a disagreement are asked again, because deciding which
-        // end is the suspect one would be deciding the answer.
+        // Both ends of a disagreement are asked again; picking the suspect one would decide the answer.
         assert!(asked_again(&again, "shell/src/project/ModeMap.tsx").is_some());
     }
 
     #[test]
     fn one_neighbour_agreeing_is_enough_to_leave_a_file_alone() {
-        // The first shape of this rule was *any neighbour disagrees*, and it is a worse one.
-        // Cross-document edges are ordinary here — `git_exec.rs` runs git for the map slice and
-        // belongs to the document about git — so that rule fires on nearly everything, costs a
-        // second full pass, and puts every right answer in front of a prompt inviting it to
-        // reconsider. Corroboration by one neighbour is what the evidence actually is: somebody
-        // else read the same document out of a file joined to this one.
+        // One agreeing neighbour is enough to leave a file alone. *Any neighbour disagrees* would
+        // fire on nearly everything, since cross-document edges are ordinary, and invite right
+        // answers to be reconsidered.
         let first = swept(vec![
             placed("core/src/git_exec.rs", WORKSPACE),
             placed("core/src/vcs.rs", WORKSPACE),
@@ -2461,19 +1794,14 @@ mod tests {
             "two of its three neighbours read a different document and one read the same one; the \
              one is the corroboration"
         );
-        // The two map modules disagree with git_exec and agree with nobody else here, so they are
-        // asked again — which is the rule stated symmetrically rather than an opinion about which
-        // of them is wrong.
+        // The two map modules disagree with git_exec and nobody else, so both are asked again.
         assert!(asked_again(&again, "core/src/map/recency.rs").is_some());
     }
 
     #[test]
     fn a_file_with_nothing_new_to_hear_is_never_asked_a_second_time() {
-        // The rule that keeps this from becoming a best-of-two. A second call with no new evidence
-        // in it is a second sample of the same question, and a gate that took the better of two
-        // samples would be measuring how many times it rolled rather than what the signal is worth
-        // — which is the exact failure `ask`'s own heading records about the cloud arm, arriving
-        // through the harness instead of through the sampler.
+        // A neighbourhood that says nothing never triggers a re-ask: a second call with no new
+        // evidence is just a second sample, which would make this a best-of-two.
         let alone = swept(vec![declined("shell/src/canvas/workflow-model.ts")]);
         assert!(
             to_reask(&alone, &[]).is_empty(),
@@ -2494,22 +1822,16 @@ mod tests {
              else"
         );
 
-        // A neighbour that was never asked about is not a neighbour with an answer, which is what
-        // makes the 28-pair gate a CONSERVATIVE measurement of this signal: inside it,
-        // `workflow-model.ts` has three neighbours and none of them is asked, so it is never
-        // re-asked however it answered. Under the full sweep all three are.
+        // A neighbour that was never asked about has no answer, so a file whose neighbours were all
+        // unasked is never re-asked however it answered.
         let unasked = swept(vec![declined("shell/src/canvas/workflow-model.ts")]);
         assert!(to_reask(&unasked, &edges).is_empty());
     }
 
     #[test]
     fn a_neighbour_whose_answer_was_unusable_never_enters_a_neighbourhood() {
-        // Two different unusable answers, left out for two different reasons. A slug this project
-        // does not have would be printed in front of a model that was asked to copy a slug, which
-        // is one `NoSuchDocument` spreading along an edge; an answer nobody could read is the
-        // runner's bad day, and quoting it would dress a parse failure up as somebody's reading.
-        // An abstention IS shown, because a neighbour that looked and declined is a fact about how
-        // legible this corner of the project is — it simply is not agreement.
+        // Two unusable answers are left out of the neighbourhood: a rejected slug would spread along
+        // an edge, and an unreadable answer is a parse failure, not somebody's reading.
         let first = swept(vec![
             placed("core/src/map/join.rs", WORKSPACE),
             Verdict {
@@ -2555,10 +1877,7 @@ mod tests {
 
     #[test]
     fn a_file_that_named_nothing_usable_is_asked_again_for_a_different_reason() {
-        // Which of the two rules fired is in the record because they fail differently. A pile of
-        // `Silent` says the prompt or the model could not read these files at all; a pile of
-        // `Alone` says the neighbourhoods of this project do not agree with themselves, which
-        // would be the finding that this signal is not a signal here.
+        // Which rule fired is recorded, since `Silent` and `Alone` fail differently.
         let first = swept(vec![
             declined("shell/src/canvas/map-model.ts"),
             placed("shell/src/project/ModeMap.tsx", MAP),
@@ -2581,10 +1900,8 @@ mod tests {
 
     #[test]
     fn the_cap_drops_routers_rather_than_whichever_folder_sorts_last() {
-        // Path order would drop neighbours by the first letter of their folder, which is the
-        // alphabet choosing the evidence. Degree order drops the file with seventy edges and keeps
-        // the one with four, because a file with four edges of which this is one is saying
-        // something about this one.
+        // Degree order drops the file with seventy edges and keeps the one with four; path order
+        // would let the alphabet choose the evidence.
         let subject = "core/src/subject.rs";
         let mut verdicts = vec![placed(subject, WORKSPACE)];
         let mut edges = Vec::new();
@@ -2592,8 +1909,7 @@ mod tests {
             let neighbour = format!("core/src/n{index:02}.rs");
             verdicts.push(placed(&neighbour, MAP));
             edges.push(edge(subject, &neighbour));
-            // Padding, so the neighbours' degrees differ: `n00` ends with one edge and the last
-            // with thirteen. The padding files are never asked about, so they are never shown.
+            // Padding gives the neighbours different degrees; padding files are never asked about.
             for pad in 0..index {
                 edges.push(edge(
                     &neighbour,
@@ -2621,11 +1937,9 @@ mod tests {
 
     #[test]
     fn a_second_answer_replaces_a_first_and_a_second_pass_that_never_landed_replaces_nothing() {
-        // The safety rule of the whole arrangement: a re-ask that failed must never leave a file
-        // WORSE off than if nobody had re-asked it. Folding the second pass's failures into the
-        // settled sweep would delete a perfectly good first answer over a network error, and it
-        // would break the one invariant that says a report is not quietly short — that the three
-        // lists still partition the files the first pass was handed.
+        // A failed re-ask must never leave a file worse off than no re-ask: folding the second
+        // pass's failures in would delete a good first answer, and the three lists must still
+        // partition the files the first pass was handed.
         let first = swept(vec![
             placed("shell/src/project/TriagePanel.tsx", WORKSPACE),
             placed("shell/src/project/StampsPanel.tsx", WORKSPACE),
@@ -2661,19 +1975,9 @@ mod tests {
 
     #[test]
     fn this_module_declares_the_map_spec_and_no_fixture_has_added_a_second() {
-        // `map_join::declaration` is deliberately not a parser, so a complete `§spec` line written
-        // out as a plain literal anywhere in this file — in a fixture, in a comment explaining the
-        // convention — would put THIS module under that document, and every bare citation in the
-        // prose above with it. The fixtures interpolate for exactly that reason, and this is what
-        // says they still do.
-        //
-        // **Rewritten 2026-08-28, when this file gained a header of its own.** Until then nothing
-        // in this repository declared anything, so `Absent` was the whole guard: any declaration
-        // at all was a leak. The header is now a real declaration and the guard has to get sharper
-        // rather than disappear — `Named` is what exactly one produces, so a fixture spelling a
-        // second one out makes this `Repeated` and the assertion still fails. What is no longer
-        // checked, and cannot be from inside this file, is that the header names the right
-        // document; `map_join::names_document` is where that question belongs.
+        // A second complete declaration written as a plain literal anywhere in this file would put
+        // this module under that document. The fixtures interpolate for that reason, and this
+        // asserts they still do.
         let me = include_str!("anchor.rs");
 
         assert_eq!(
@@ -2682,9 +1986,8 @@ mod tests {
             "a fixture in this file has spelled a declaration out, so this module declares twice              and only the first of the two is a header"
         );
 
-        // The second defence, independent of the first: the slug the fixtures name is not a
-        // document this project has, so a declaration that escaped the first would still be refused
-        // rather than believed.
+        // Independent second defence: the fixture slug is not a document this project has, so a
+        // declaration that escaped the first would still be refused.
         assert!(
             specs()
                 .iter()
@@ -2694,11 +1997,8 @@ mod tests {
 
     #[test]
     fn a_file_that_already_declares_is_never_asked_anything() {
-        // `Declaration::Repeated` names the applier for these headers as the caller it exists for,
-        // and says that *this file already declares something* is precisely what must not be
-        // overwritten. This is that rule one step earlier: a file that has been decided is not a
-        // question, and spending a model call on it invites a second header contradicting the
-        // first.
+        // A file that already declares a document is not a question: asking would invite a second
+        // header contradicting the first.
         let source = format!("//! §spec {FIXTURE}\n/// and §6.4 below it.\n");
 
         assert_eq!(
@@ -2709,10 +2009,8 @@ mod tests {
 
     #[test]
     fn a_file_with_nothing_to_inherit_a_declaration_is_not_worth_a_question() {
-        // Two ways to have nothing to gain: cite no section at all, or already carry a document on
-        // every citation. In both the header would move no count, so asking would spend a model
-        // call to learn nothing — and every call spent on those is a call not spent on the files
-        // where the answer changes something.
+        // Two ways to have nothing to gain: cite no section, or carry a document on every citation.
+        // The header would move no count, so asking would spend a model call to learn nothing.
         assert_eq!(
             question(
                 "core/src/workflows/graph.rs",
@@ -2733,10 +2031,8 @@ mod tests {
 
     #[test]
     fn the_window_around_a_citation_is_bounded_and_never_splits_a_character() {
-        // Not the whole file — `http.rs` is some 20 000 lines — and the sentence around the mark is
-        // what says which document it means. The boundary rule is a correctness rule and not
-        // politeness: these comments are Portuguese, and slicing at byte 300 inside an `ã` panics
-        // rather than truncating.
+        // The window is the sentence around the mark, not the whole file. Slicing at byte 300
+        // inside an `ã` would panic rather than truncate, so it snaps to a char boundary.
         let padding = "ã".repeat(2_000);
         let source = format!("//! {padding} — §7 — {padding}\n");
 
@@ -2757,10 +2053,8 @@ mod tests {
 
     #[test]
     fn a_file_naming_more_sections_than_the_prompt_shows_says_how_many_it_left_out() {
-        // Twenty binds on exactly two files here — `http.rs` at 33 distinct sections and
-        // `map/join.rs` at 28 — and a model shown 20 of 33 without being told is reasoning about a
-        // file it believes it has seen whole. `map_triage::listed` says the same thing about a path
-        // list for the same reason.
+        // A model shown 20 of 33 sections without being told is reasoning about a file it believes
+        // it has seen whole, so the cap is announced.
         let mut source = String::from("//! a file that names a great many sections.\n");
         for number in 1..=25 {
             source.push_str(&format!("// section §{number} is named here.\n"));
@@ -2779,12 +2073,8 @@ mod tests {
 
     #[test]
     fn a_document_s_card_reads_its_title_its_numbers_and_not_a_heading_inside_a_fence() {
-        // A `#` inside a fenced block would put a section in a document that does not have one,
-        // and this list is what decides whether a citation is accounted for — a phantom heading
-        // silently accounts for a citation nothing accounts for, which shortens the override list
-        // by exactly the entries somebody needed to see. Measured across all 43 documents here, a
-        // fence-blind reader invents zero sections today; the rule is kept for the direction of
-        // the error, not its size.
+        // A `#` inside a fenced block would add a phantom section that silently accounts for a
+        // citation nothing accounts for, shortening the override list by entries somebody needed.
         let source = "# NucleOS — Mapa do projeto (design)\n\n\
                       ## 0. Decisões fixadas\n\n\
                       ### 4.1 Três tipos\n\n\
@@ -2804,8 +2094,7 @@ mod tests {
         );
         assert!(!card.sections.contains("9.9"));
 
-        // A document with no top-level heading is named by its file, which is what the owner reads
-        // everywhere else in this feature.
+        // A document with no top-level heading is named by its file.
         assert_eq!(spec_card(MAP, "## 1. Alfa\n").title, MAP);
     }
 
@@ -2831,13 +2120,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_loopback_anchor_question_carries_the_shared_num_ctx() {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+        let recorder = std::sync::Arc::clone(&seen);
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let recorder = std::sync::Arc::clone(&recorder);
+                async move {
+                    recorder.lock().unwrap().push(body);
+                    axum::Json(serde_json::json!({
+                        "message": {"role": "assistant", "content": "{}"},
+                        "done": true
+                    }))
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base_url = format!("http://{address}");
+        let client = reqwest::Client::new();
+        let file = asked("core/src/gate.rs", "// the gate, and §7 governs it.\n");
+
+        ask(
+            crate::map::intent::Extractor::Loopback {
+                client: &client,
+                base_url: &base_url,
+                model: "qwen2",
+            },
+            &file,
+            &specs(),
+            &Neighbourhood::default(),
+        )
+        .await
+        .expect("the fake answered");
+
+        let body = seen
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("a chat request was posted");
+        assert_eq!(
+            body["options"]["num_ctx"].as_u64(),
+            Some(crate::models::local_ctx::local_num_ctx() as u64)
+        );
+        assert_eq!(body["options"]["num_ctx"].as_u64(), Some(8192));
+    }
+
+    #[tokio::test]
     async fn a_run_that_nobody_finished_is_an_error_and_never_a_file_the_model_declined() {
-        // The collapse this whole module is arranged to refuse, arriving through the runner instead
-        // of through the parse. `map_intent::ask_once` reports most CLI failures as `Ok` with a
-        // non-zero code, and letting one fall through to a parse produces no JSON, which becomes
-        // `Unreadable` — recoverable, and honest. What must never happen is that it becomes an
-        // abstention, because a report saying *the model looked at 40 files and declined* about 40
-        // files nobody ever read is the false confidence with better pixels.
+        // `map_intent::ask_once` reports most CLI failures as `Ok` with a non-zero code; falling
+        // through to a parse yields `Unreadable`, which is honest. What must never happen is that a
+        // failed run becomes an abstention.
         let file = asked("core/src/gate.rs", "// the gate, and §7 governs it.\n");
         let failing = crate::execution::runner::FakeCommandRunner {
             fail_times: std::sync::Mutex::new(1),
@@ -2855,8 +2192,8 @@ mod tests {
             .is_err()
         );
 
-        // And the ordinary path: the prompt reaches the runner, and a reader that could edit the
-        // repository is not reading it.
+        // Ordinary path: the prompt reaches the runner, and a reader that could edit the repository
+        // is not used.
         let runner = fake_answering(&format!("{{\"spec\":\"{MAP}\",\"why\":\"the junction\"}}"));
         let said = ask(
             crate::map::intent::Extractor::Cli(&runner),
@@ -2887,12 +2224,8 @@ mod tests {
 
     #[test]
     fn the_grammar_leaves_the_model_somewhere_to_put_not_knowing() {
-        // The temptation is `enum: [<every slug>, "none"]`, which looks like it makes
-        // `Unreadable::NotASlug` unreachable. `map_intent::extraction_format` and
-        // `map_triage::triage_format` both argue the opposite and it holds here with the most at
-        // stake: a grammar with nowhere to put *I do not know* does not stop the model not knowing,
-        // it makes the model spell it as one of the forty slugs — arriving well-formed and
-        // indistinguishable from a real proposal, which is the one output this module cannot use.
+        // Not `enum: [<every slug>, "none"]`: a grammar with nowhere to put *I do not know* makes
+        // the model spell it as a slug, so `Unreadable::NotASlug` must stay reachable.
         let format = anchor_format();
 
         assert_eq!(format["properties"]["spec"]["type"], "string");
@@ -2905,19 +2238,15 @@ mod tests {
             "a sentence forced out of a model that had nothing to say is a filled field and an \
              empty thought"
         );
-        // And `spec` DOES carry a floor, which is the other half of that same argument rather than
-        // a contradiction of it: `none` satisfies it in four characters, so nothing here forces a
-        // slug out of a model that has none. What it stops is the empty string, which is not a
-        // third answer but an abstention nobody could read as one.
+        // `minLength` is no contradiction of that: `none` satisfies it, so no slug is forced out of
+        // a model that has none. It stops only the empty string, an abstention nobody could read.
         assert_eq!(format["properties"]["spec"]["minLength"], 1);
     }
 
     #[test]
     fn an_empty_document_is_the_abstention_it_is_and_not_an_answer_nobody_could_read() {
-        // Measured over ninety cloud questions: two of the six answers nobody could read were a
-        // model spelling *I do not know* as `""`. Counted as `Unreadable` they read as *the runner
-        // is broken*, and send somebody to debug a runner that had worked perfectly — a third of
-        // that pile pointing at the wrong half of the system.
+        // `""` is *I do not know* spelled as absence: counted as `Unreadable` it would point
+        // whoever debugs at a runner that worked, so it parses as an abstention.
         assert_eq!(
             parse_proposal("{\"spec\":\"\",\"why\":\"two documents fit equally\"}"),
             Ok(Proposal {
@@ -2939,10 +2268,8 @@ mod tests {
             "the model said this, so it must not be marked as a sentence a parser wrote"
         );
 
-        // And the boundary, which is the half that keeps this from becoming a silent fallback: a
-        // key that is NOT THERE is not a key holding nothing. `RawProposal::spec` is an `Option` so
-        // that *the answer never mentioned the document* survives as its own fact, and reading that
-        // as an abstention would credit a judgement nobody made.
+        // Boundary: an absent or `null` document stays unreadable, since reading it as an
+        // abstention would credit a judgement nobody made.
         assert_eq!(
             parse_proposal("{\"why\":\"no document field at all\"}"),
             Err(Unreadable::NotASlug(String::new()))
@@ -2951,11 +2278,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_cloud_arm_carries_the_only_grammar_that_runner_has() {
-        // The correction `ask` now argues at length. The local arm gets `anchor_format()` and
-        // `temperature: 0`; the Claude Code CLI has a flag for neither, so the one lever left on
-        // that arm is a standing instruction — and it was not being pulled, while the comment
-        // beside it claimed the property for both arms. Asserted on what the runner was HANDED,
-        // which is the only place it can be observed from in here.
+        // The local arm gets `anchor_format()` and `temperature: 0`; the CLI has a flag for
+        // neither, so its one lever is the standing instruction. Asserted on what the runner was
+        // handed.
         let runner = fake_answering("{\"spec\":\"none\",\"why\":\"cannot tell\"}");
         let file = asked("core/src/x.rs", "// §1 alone.\n");
 
@@ -2975,18 +2300,15 @@ mod tests {
             .clone()
             .expect("a run was made");
         assert_eq!(standing.as_deref(), Some(ANCHOR_OUTPUT_CONTRACT));
-        // It has to keep saying that abstention is free. An instruction demanding only a
-        // well-formed field makes a model that wanted to abstain reach for the nearest slug in
-        // order to fill it — the guess this module refuses, arriving because the thing meant to
-        // make answers readable made the readable answer a slug.
+        // It must keep saying abstention is free, or a model that wanted to abstain reaches for the
+        // nearest slug to fill the field.
         assert!(ANCHOR_OUTPUT_CONTRACT.contains("`none` is a complete and equal answer"));
     }
 
     #[test]
     fn the_catalogue_is_read_from_where_this_project_keeps_its_documents() {
-        // Through `specs_in` and never a walk of its own, so that *where a project keeps its specs*
-        // has one answer in this crate. It is also why this repository yields 43 documents and not
-        // the 40 the design counts: `docs/specs/` and `docs/superpowers/specs/` are read too.
+        // Through `specs_in`, never a walk of its own, so where a project keeps its specs has one
+        // answer in this crate.
         let root = std::env::temp_dir().join(format!("nucleos-anchor-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("docs/specs")).expect("scratch");
@@ -3007,11 +2329,8 @@ mod tests {
 
     #[test]
     fn the_five_outcomes_are_counted_apart_and_never_summed() {
-        // Two of the five annotate and three do not, and the three that do not are fixed in three
-        // different places — the model, the prompt, the runner. A single *not annotated* total would
-        // be a number nobody could act on, and a total of the two that DO annotate would become the
-        // number everyone quotes, at which point the gaps stop being read. Neither total exists,
-        // and this is the assertion that keeps it that way.
+        // Two of the five outcomes annotate and three do not, each fixed in a different place.
+        // Neither a *not annotated* total nor an annotated total exists, so the gaps stay read.
         let mixed = asked(
             "core/src/map/join.rs",
             "//! §8 and §6.4 together.
@@ -3048,23 +2367,11 @@ mod tests {
 
     #[test]
     fn exposes_current_anchor_prompt_version() {
-        // Pinned the way `map_triage::exposes_current_triage_prompt_version` pins its own, and for
-        // the reason that test gives: a constant that moves without anybody narrating what moved is
-        // a constant nobody can read back. This is version 1, the first question this module has
-        // asked, so there is nothing yet to narrate.
-        //
-        // **What it costs to bump is different from next door, and cheaper.** A triage bump goes
-        // stale on every judgement in every project at once. This one invalidates nothing, because
-        // nothing stores it: it is provenance, carried in the run's report and the sweep's commit
-        // message rather than in the 209 headers themselves. See [`ANCHOR_PROMPT_VERSION`] for why
-        // that is the right place for it.
+        // Pinned like `map_triage`'s prompt version: bumping it must be a deliberate, narrated act.
 
-        assert_eq!(ANCHOR_PROMPT_VERSION, 1);
+        assert_eq!(ANCHOR_PROMPT_VERSION, 2);
 
-        // And it is STILL 1 with the import signal in the tree, which is the assertion the
-        // measurement rests on: the second question is versioned separately because the first one
-        // did not move. A change that reworded the first pass and bumped only the second constant
-        // would leave a run unable to say which of the two moved its number.
+        // The second question is versioned separately so a run can say which of the two moved.
         assert_eq!(NEIGHBOUR_PROMPT_VERSION, 1);
     }
     /// A scratch tree, keyed by process the way `project_map`'s own fixtures are keyed.
@@ -3084,11 +2391,8 @@ mod tests {
 
     /// A scratch project holding exactly one document, named by [`FIXTURE`].
     ///
-    /// The fictional slug and not a real one, for the reason `FIXTURE` gives: this file's own text
-    /// is walked by the map, and a fixture naming a document this project has would hand these
-    /// paragraphs' citations to it. The sections the fixtures below cite are ones this file already
-    /// cites, for the other half of the same reason — a new number here would put this module into
-    /// the anchor set of every document that has one.
+    /// The slug is fictional, for the reason `FIXTURE` gives: this file's own text is walked by
+    /// the map, and a fixture naming a real document would be counted as a citation of it.
     fn one_document_project(name: &str) -> std::path::PathBuf {
         let root = scratch(name);
         write(
@@ -3101,10 +2405,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_sweep_puts_every_file_it_was_handed_into_exactly_one_of_its_three_lists() {
-        // The under-report this slice is expected to be misread as. A file that fell out of the
-        // report because it was never a question, and a file that fell out because its run died,
-        // are indistinguishable from a file the model declined — three different facts, fixed in
-        // three different places.
+        // A file that was never a question, one whose run died and one the model declined are
+        // three different facts, so each lands in exactly one list.
         let root = one_document_project("three-lists");
         write(&root, "core/src/asked.rs", "//! what §7 asks for\n");
         // Nothing would inherit: the one citation already names its own document.
@@ -3157,11 +2459,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_run_that_never_happened_is_kept_apart_from_an_answer_nobody_could_read() {
-        // `map_intent::extract` refuses to collapse an empty list into an error, and this is that
-        // refusal one level up: *the CLI exited non-zero* sends a reader to the machine, and *the
-        // model put a paragraph where the slug goes* sends them to the prompt. A sweep reporting
-        // both as `Outcome::Unreadable` would say a model failed to answer a question nobody asked
-        // it.
+        // *The CLI exited non-zero* points at the machine and *the model put a paragraph where the
+        // slug goes* points at the prompt; reporting both as `Outcome::Unreadable` would blame a
+        // model for a question nobody asked.
         let root = one_document_project("failed-run");
         write(&root, "core/src/asked.rs", "//! what §7 asks for\n");
         let files = ["core/src/asked.rs".to_owned()];
@@ -3193,39 +2493,12 @@ mod tests {
 
     // -----------------------------------------------------------------------------------------
     // The harness: this module's caller, and the ground truth it is judged against.
-    // -----------------------------------------------------------------------------------------
 
-    /// The file/document pairs whose right answer was written down **before any model ran**.
+    /// File/document pairs whose right answer was written down before any model ran.
     ///
-    /// **This table is the whole safety argument of the slice, and its value comes entirely from
-    /// when it was written.** With the veto withdrawn there is no mechanical check on whether a
-    /// proposal is right, so a hit rate computed from memory at the moment somebody wants it to
-    /// pass is exactly the measurement this feature exists to distrust. The answers were fixed in
-    /// advance — proposed from each module's subject, then **refuted** where possible against the
-    /// candidate document's headings — and anything that stayed ambiguous was dropped rather than
-    /// guessed: `voice.rs` has two candidate voice documents and `team.rs` has two team documents,
-    /// so neither is here.
-    ///
-    /// **All of them are the denominator, and not the nineteen that pass the withdrawn veto.** The
-    /// last nine — from `map/join.rs` down — are the pairs arithmetic refused, and they are the
-    /// more interesting half: a file a veto refused is still a file whose right answer is known,
-    /// and it is precisely where the gate cost real answers.
-    ///
-    /// **28/28 applies and anything less stops**, because a wrong answer here is worth roughly
-    /// seven wrong files across the two hundred that cite anything, and a wrong slug manufactures a
-    /// false [`crate::map::join::Anchor::Declared`] — the one state this map may present as
-    /// confirmed. Whoever loosens that has removed the only thing standing between this module and
-    /// §1's failure.
-    ///
-    /// **Twenty-eight and not the thirty this table shipped with, corrected 2026-08-27.** Two of
-    /// the thirty — `contacts.rs` and `council.rs` — contain **no `§` at all**, so [`question`]
-    /// refuses them, no header on them would govern anything, and no run could ever have scored
-    /// them. An acceptance rule of *30/30* was therefore unsatisfiable as written, and three runs
-    /// spent money discovering it. The table's own method claimed each pair had been checked
-    /// "against every `§N` the file cites", which cannot have happened for a file that cites none —
-    /// so what went wrong was a described check that was not performed, and
-    /// [`the_ground_truth_names_only_pairs_this_project_can_be_asked_about`] is that check, made
-    /// executable, for free, before any money is spent.
+    /// With no mechanical veto on a proposed document, this table is the only check on whether a
+    /// proposal is right, and it is worth something only because it predates every run. Never
+    /// edit a pair to match a model's answer.
     const GROUND_TRUTH: &[(&str, &str)] = &[
         (
             "core/src/integrations/email.rs",
@@ -3321,49 +2594,14 @@ mod tests {
 
     #[test]
     fn the_ground_truth_names_only_pairs_this_project_can_be_asked_about() {
-        // Runs in the ordinary suite, unlike the three harness runs below, because it is the half of
-        // the ground truth that costs nothing to check — and every part of it has already been
-        // wrong once.
-        //
-        // Four properties now, and the fourth arrived with the headers. A pair naming a document
-        // this project does not have would score every run against a slug no model could answer. A
-        // pair naming a file this checkout does not have would do the same. And a pair naming a
-        // file with nothing to inherit is a pair NO run can ever score: `question` refuses it before
-        // any model is asked, so it reads on the report as *the model got this wrong* about a file
-        // the model was never shown. Two such pairs shipped in this table, and three paid runs of
-        // the gate above are what found them. This costs nothing and finds them at the next
-        // `cargo test`.
-        //
-        // The fourth is the reverse direction, and it did not exist while nothing declared: a file
-        // whose header was written BY HAND has to name the document this table already said it
-        // does. That is the only independent check such a header ever gets, and this table is
-        // older than every one of them.
+        // Runs in the ordinary suite, unlike the harness runs below: it costs nothing to check.
         assert_eq!(GROUND_TRUTH.len(), 27);
 
         let root = repository_root();
         let specs = catalogue(&root);
 
-        // No corpus at all, which is a fact about the checkout and not about this table.
-        //
-        // A git worktree or a fresh clone may not carry the corpus (this repository kept it in a
-        // gitignored folder), and since the map stopped reading AI-workflow folders
-        // (`map::intent::SPEC_FOLDERS`) a corpus outside `docs/specs/` or `docs/superpowers/specs/`
-        // is not read at all -- and then every pair below fails on a slug the checkout cannot
-        // possibly hold. The first one reported wins, so the suite says "the
-        // ground truth scores core/src/integrations/email.rs against 2026-07-28-email-pillar-design, which this
-        // project does not have", which reads as a regression in a table nobody touched. It stopped
-        // a `gates.sh all` in a worktree on 2026-08-31 and cost a bisection of 3,229 tests to
-        // recognise. This repository keeps worktrees for autonomous jobs, so it will happen again.
-        //
-        // Skipped and not relaxed: nothing below is weakened. The moment the corpus is here, every
-        // assertion runs at full strength, and a real corpus missing one spec still fails -- which
-        // is the case this test was written for.
-        //
-        // The condition is NONE of the table's slugs, not an empty folder. A worktree where
-        // somebody wrote one spec of their own holds a corpus of exactly one, which is not empty
-        // and answers nothing -- the first draft of this guard checked `is_empty()` and would have
-        // failed in the very checkout that prompted it. Some present and some missing is the real
-        // finding and still fails.
+        // A worktree or fresh clone may not carry the spec corpus; that is a fact about the
+        // checkout, not about this table, so the check is skipped.
         let slugs: BTreeSet<&str> = specs.iter().map(|spec| spec.slug.as_str()).collect();
         if !GROUND_TRUTH.iter().any(|(_, slug)| slugs.contains(slug)) {
             eprintln!(
@@ -3384,16 +2622,8 @@ mod tests {
                 .unwrap_or_else(|_| panic!("the ground truth names {file}, not in this checkout"));
             match question(file, &source, &specs) {
                 Ok(_) => {}
-                // **A file the owner decided by hand is not a defect in this table, and from
-                // 2026-08-28 several of these are.** `question` refuses a file that already
-                // declares, so such a pair can never be scored by a run — but the reason is that
-                // the answer is settled, not that the pair was written wrong. Dropping it from the
-                // table would be the one move §8 forbids: shrinking the reference to whatever
-                // currently passes is the hit rate computed at the moment somebody wants it to pass.
-                //
-                // So it stays, and it is checked HARDER than a scorable pair. The header has to
-                // agree with a slug written down before any of this ran, which is the only
-                // independent check a hand-written header ever gets.
+                // A file already decided by hand is not a defect in this table: `question` refuses
+                // it, so no run scores it, but the pair must still agree with the declaration.
                 Err(Skipped::AlreadyDeclares(declared)) => assert!(
                     crate::map::join::names_document(&declared, slug),
                     "{file} declares {declared}, and the ground truth written before any run says \
@@ -3409,9 +2639,9 @@ mod tests {
 
     /// The repository this measurement is about.
     ///
-    /// Derived from the crate rather than from the working directory, because `cargo test` runs
-    /// with the crate as its cwd — and a harness answering about `core/` would sweep a third of the
-    /// files and report a whole number.
+    /// Derived from the crate, not the working directory: `cargo test` runs with the crate as its
+    /// cwd, and a harness answering about `core/` alone would sweep only part of the repository.
+    /// `NUCLEOS_ANCHOR_ROOT` overrides it.
     fn repository_root() -> std::path::PathBuf {
         std::env::var("NUCLEOS_ANCHOR_ROOT")
             .map(std::path::PathBuf::from)
@@ -3441,9 +2671,8 @@ mod tests {
 
     /// How many model calls a run keeps in flight.
     ///
-    /// **A spending decision, and therefore not [`sweep`]'s.** Eight is what a cloud CLI on this
-    /// machine takes without the five-hour window complaining; a local brain would want one. The
-    /// env var is what makes it somebody's choice rather than this file's.
+    /// A spending decision, and therefore not [`sweep`]'s. Eight suits a cloud CLI; a local brain
+    /// would want one. `NUCLEOS_ANCHOR_LANES` overrides it.
     fn lanes() -> usize {
         std::env::var("NUCLEOS_ANCHOR_LANES")
             .ok()
@@ -3454,12 +2683,8 @@ mod tests {
 
     /// Shard the list across lanes, sweep each lane, and put the answers back into one order.
     ///
-    /// **Strided rather than chunked**, so the lane that draws `http.rs` is not also the lane that
-    /// draws every other large file beside it: the list is sorted by path, and a contiguous chunk
-    /// of it is a contiguous folder.
-    ///
-    /// Sorted by file at the end, because the report is read as a diff and an order the scheduler
-    /// chose changes between two runs over an unchanged repository.
+    /// Strided rather than chunked: the list is sorted by path, so a contiguous chunk is a
+    /// contiguous folder and one lane would draw every large file beside another.
     async fn sweep_in_lanes(root: &std::path::Path, files: &[String], specs: &[Spec]) -> Sweep {
         let lanes = lanes();
         let mut running = tokio::task::JoinSet::new();
@@ -3484,9 +2709,7 @@ mod tests {
 
     /// The second round, sharded the same way and put back into the same order.
     ///
-    /// Strided over [`to_reask`]'s output, which is already in the first pass's file order, for
-    /// [`sweep_in_lanes`]'s reason: a contiguous chunk of a path-sorted list is a contiguous folder,
-    /// and a folder's files are the ones that are large together.
+    /// Strided over [`to_reask`]'s output, for [`sweep_in_lanes`]'s reason.
     async fn reask_in_lanes(root: &std::path::Path, again: &[Reask], specs: &[Spec]) -> Sweep {
         let lanes = lanes();
         let mut running = tokio::task::JoinSet::new();
@@ -3553,10 +2776,6 @@ mod tests {
 
     /// The header every report carries, so a header found to be wrong in six months is traceable to
     /// the question that produced it.
-    ///
-    /// [`ANCHOR_PROMPT_VERSION`]'s own doc comment is the argument: the version is deliberately not
-    /// written into the two hundred source files, so the run's record is the only place it exists
-    /// at all. A report without it is a list of slugs nobody can attribute to a question.
     fn provenance(swept: &Sweep, files: usize) -> serde_json::Value {
         let counts = tally(&swept.verdicts);
         let sections: usize = swept
@@ -3601,34 +2820,8 @@ mod tests {
 
     /// Score the pairs whose answer was known before any model ran.
     ///
-    /// **This is the gate, and it is a separate run from the sweep rather than a step inside it.**
-    /// `#[ignore]` for `runner`'s reason — it needs the Claude Code CLI installed, an authenticated
-    /// session, and about a dollar of somebody's money — and it is a measurement rather than a
-    /// property, so it asserts the one thing the slice turns on: every pair right, or nobody
-    /// applies anything. [`GROUND_TRUTH`] is the denominator and this reads its length rather than
-    /// naming a number, because a table that shrinks while an acceptance rule does not is exactly
-    /// how *30/30* came to be unsatisfiable.
-    ///
-    /// It prints every miss with the model's own sentence before it asserts, because **which file
-    /// it got wrong matters far more than how many**: a miss on `browser_policy.rs` is a model
-    /// confusing two documents about one pillar, and a miss on `map.rs` is the IDF spike's
-    /// failure arriving through a different door.
-    ///
-    /// ## Both passes are scored, and the first one is the baseline re-measured in the same run
-    ///
-    /// The first pass asks the string [`ANCHOR_PROMPT_VERSION`] has always named, of every pair,
-    /// with no neighbourhood — so its hit rate is directly comparable to the 20, 22 and 19 of 28
-    /// this gate scored before the import signal existed. The settled hit rate is the same run with
-    /// the second pass's answers in place of the ones they replaced. **Every run therefore reports
-    /// its own before and after**, taken through one sample of a sampling model rather than across
-    /// two runs of it, which is the only arrangement that can separate what the graph did from what
-    /// the sampler did.
-    ///
-    /// It also prints [`wrong_slugs`], counted apart from the hit rate on purpose. A wrong slug
-    /// manufactures a false [`crate::map::join::Anchor::Declared`] and an abstention manufactures
-    /// nothing, so a change that turned four wrong slugs into four abstentions would leave the hit
-    /// rate flat and would still be the more important half of the result. The baseline to beat is
-    /// **7 wrong slugs in 84 answers**.
+    /// A separate run from the sweep, not a step inside it: the sweep is only worth running once
+    /// this passes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "spawns the real Claude CLI once per file and spends money; run with --include-ignored"]
     async fn the_ground_truth_is_scored_before_any_sweep_is_run() {
@@ -3738,12 +2931,6 @@ mod tests {
 
     /// A sweep against [`GROUND_TRUTH`]: how many it got right, how many wrong slugs it produced,
     /// and the row-per-pair the report carries.
-    ///
-    /// **Hits and wrong slugs are two numbers and never one.** A file that abstained is not a file
-    /// placed under the wrong document: the first leaves the file exactly as bare as it is today
-    /// and the second manufactures the one state this map may present as confirmed. A single
-    /// *misses* total would hide a change that halved the harm while moving the hit rate not at
-    /// all — which is the shape of result this signal was most likely to produce.
     fn scored(swept: &Sweep) -> (usize, usize, Vec<serde_json::Value>) {
         let mut hits = 0usize;
         let mut wrong = 0usize;
@@ -3769,23 +2956,7 @@ mod tests {
 
     /// Every `#`-headed line of every document this project has, as a decision nobody approved.
     ///
-    /// **A stand-in, named as one, and deliberately the same one Task 1 of this slice measured
-    /// against.** The product's `map_decisions` table is EMPTY — §4 reserves approval to the owner,
-    /// line by line, and that is the whole point of the layer — so [`crate::map::join::join`]
-    /// against the real intention layer answers all zeros and discriminates nothing. A number
-    /// reported without naming the intention layer it was measured against is reporting nothing, so
-    /// the layer is built here in code rather than described in a report: two runs a month apart
-    /// are then comparable, which is exactly what a before-and-after is for.
-    ///
-    /// It is **not** what the product will hold, and the difference is worth stating: a real
-    /// extraction proposes a handful of decisions per document, and this proposes every heading,
-    /// which is roughly ten times as many and includes headings no owner would ever approve. What
-    /// it buys is that it is derived from the repository alone — reproducible by anybody, on any
-    /// checkout, without a database.
-    ///
-    /// `kind`, `brain` and `approved_at` are filled with the same value for every row because
-    /// [`crate::map::join::join`] reads none of them; inventing variety there would be detail the
-    /// stand-in does not have, dressed up as detail it does.
+    /// A stand-in, named as one: it measures the join without an approved intention layer.
     fn pseudo_decisions(root: &Path) -> Vec<crate::map::store::Decision> {
         let mut decisions = Vec::new();
         for relative in crate::map::intent::specs_in(root) {
@@ -3793,12 +2964,8 @@ mod tests {
                 continue;
             };
             let slug = crate::map::intent::spec_slug(&relative);
-            // `starts_with` on the untrimmed line, and the two lines of difference are themselves
-            // a measurement. Trimming first finds two more `#` lines across these 43 documents —
-            // 1244 rather than 1242 — and both are indented, which in Markdown puts them inside a
-            // code block and makes them not headings at all. It would also quietly stop this being
-            // the SAME stand-in Task 1 took the baseline with, which is the one property a
-            // before-and-after has to have.
+            // `starts_with` on the untrimmed line: an indented `#` is inside a code block in
+            // Markdown, so it is not a heading.
             for line in source.lines().filter(|line| line.starts_with('#')) {
                 decisions.push(crate::map::store::Decision {
                     id: decisions.len() as i64 + 1,
@@ -3819,24 +2986,9 @@ mod tests {
         decisions
     }
 
-    /// The numbers this slice is judged by, measured through the stand-in above.
+    /// Print the join's scoreboard, measured through the stand-in above.
     ///
-    /// **Here rather than in `map_join`'s tests, and the reason is what it is.** `join`'s tests
-    /// assert properties of `join`; this asserts nothing at all. It is the run's record — the
-    /// before-and-after the plan asks for, taken through the shipped `structure` + `join` +
-    /// `map_recency::order` rather than through a script that would be a second answer to the same
-    /// question and would drift from the product on the first change to either.
-    ///
-    /// `#[ignore]` because it reads the whole of a particular repository and shells out to git, so
-    /// its answer is a fact about a checkout rather than about this code. It spends no money, which
-    /// is the one way it differs from the two harness runs above.
-    ///
-    /// **`StampCounts::guessed` — the plan's first scoreboard number — is not here, and cannot
-    /// be.** It counts *stamps*, `map_stamps` is as empty as `map_decisions`, and
-    /// `map_stamp::standing` answers `Never` for a decision nobody has stamped — so the honest
-    /// value today is zero, and the plan's *"every anchored stamp"* describes a state this machine
-    /// has never been in. What stands in for it under this layer is the `ambiguous` count: a
-    /// stamped `Ambiguous` decision is precisely what `Watch::Guessed` marks.
+    /// It lives here, not in `join`'s tests, because it asserts nothing: it is a run's record.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "reads a whole real repository and shells out to git; run with --include-ignored"]
     async fn the_scoreboard_is_measured_through_the_stand_in_intention_layer() {
@@ -3893,50 +3045,8 @@ mod tests {
     }
     /// Ask about every file this map reads a `§` out of, and write the proposal down.
     ///
-    /// **Only ever run once the gate above has passed.** Nothing here enforces that and nothing
-    /// could: the two are separate runs against a repository that changes between them, so a check
-    /// in here would be a check on a stale answer. What enforces it is that the gate is a test, and
-    /// a test that fails is a run somebody has to look at.
-    ///
-    /// The list is [`crate::map::citing_files`]'s and **not** `structure().modules` — see
-    /// that function for the two groups a sweep over the modules alone loses in silence.
-    ///
-    /// **The sweep gets more out of the import signal than the gate does, and knowing which way
-    /// that cuts matters.** [`to_reask`] shows a file only the neighbours somebody actually asked
-    /// about; inside the 28-pair gate most of a file's neighbours are not in the list at all, while
-    /// here every module that cites anything is. So the gate measures this signal with a thinner
-    /// neighbourhood than the run it authorises — an under-estimate, which is the safe direction,
-    /// and not a promise that the sweep will do better.
-    ///
-    /// A test sibling and a Go file are in this list and in no import graph: nothing here reads what
-    /// a `.test.tsx` or a `.go` imports, so they are asked once, hear from nobody and are never
-    /// asked again. That is the honest answer rather than a gap — the signal is absent for them,
-    /// and absent evidence must not become a second sample. Measured on the first sweep: **not one**
-    /// of the 76 Go files, 12 SQL migrations, two stylesheets or 17 test siblings was asked twice.
-    ///
-    /// ## What the first sweep showed that a 28-pair gate could not
-    ///
-    /// Run 2026-08-27 over 211 citing files — 209 asked, one skipped as
-    /// [`Skipped::NothingWouldInherit`], one whose CLI run never finished. **160 would be annotated
-    /// and 51 left bare**; 48 files were asked a second time and the neighbourhood changed 24 of
-    /// them. Three of those things cannot happen inside 28 files, and all three are facts about the
-    /// mechanism rather than about this checkout:
-    ///
-    /// - **[`MAX_NEIGHBOURS`] bound for the first time**, on 11 files, and on exactly the ones it
-    ///   was written for: `http.rs` at 12 of 40, `runs.rs` 12 of 24, then `hooks.rs`, `job.rs` and
-    ///   `github.rs` at 12 of 19. Every file it bound on is a router. No file with a small
-    ///   neighbourhood lost a neighbour to it, which is what the degree ordering was for.
-    /// - **Eight files retreated from a slug to `none`**, each saying in its own sentence that the
-    ///   neighbours disagreed or that two documents fit equally. That direction never fired once in
-    ///   the gate's 14 second questions. It is this design's third constraint — *a file whose
-    ///   neighbours disagree should find abstention EASIER, not harder* — working, and it is only
-    ///   visible at this scale.
-    /// - **`TriagePanel.tsx` was the wrong slug, and the neighbourhood corrected it.** The first pass
-    ///   put it under `2026-07-28-retrospective-attribution-design`, which is the precise vocabulary
-    ///   collision this signal exists for, and the second pass moved it while naming all three of
-    ///   its import neighbours. Across the gate's three runs the first pass never once got that file
-    ///   wrong — so **the case the whole design was built to fix is one the gate never presented**,
-    ///   and only the sweep has ever shown the signal doing it.
+    /// Only run this once the ground-truth run above has passed. Nothing enforces that: the two
+    /// are separate runs against a repository that changes between them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "spawns the real Claude CLI once per file and spends money; run with --include-ignored"]
     async fn the_repository_is_swept_and_the_proposal_is_written_down() {
@@ -3994,13 +3104,8 @@ mod tests {
 
     /// One file as the proposal carries it: the answer, and which question produced it.
     ///
-    /// **Which pass settled a file is in every row, because the two groups do not deserve the same
-    /// confidence.** A file the first pass placed and nobody asked again was answered by a question
-    /// with three runs of a 28-pair gate behind it. A file the neighbourhood changed was answered
-    /// by a question measured on fourteen events in one afternoon. Both are proposals and neither
-    /// is proof, but a reader deciding what to look at first should be able to sort them, and a
-    /// report that folded the two together would have hidden exactly the rows worth reading
-    /// closely.
+    /// Every row says which pass settled it, because the two groups do not deserve the same
+    /// confidence: a file asked again has a first answer that was doubted.
     fn proposal_row(verdict: &Verdict, first: &Sweep, again: &[Reask]) -> serde_json::Value {
         let mut carried = row(verdict);
         let was = again
@@ -4038,11 +3143,6 @@ mod tests {
 
     /// The files that end up bare with one particular outcome, by name and with the sentence that
     /// left them there.
-    ///
-    /// **By name and never only as a count.** A file that abstained stays exactly as it is today,
-    /// which is the status quo rather than a failure — but *which* files those are is this run's
-    /// own answer to how much of the repository the slice would leave untouched, and a number
-    /// cannot be argued with.
     fn bare(swept: &Sweep, outcome: Outcome) -> Vec<serde_json::Value> {
         swept
             .verdicts
@@ -4060,11 +3160,8 @@ mod tests {
 
     /// The sections somebody has to write a `§N slug` on by hand, per file, worst first.
     ///
-    /// [`Verdict::needs_override`] and not [`Verdict::unaccounted`], for the reason that field
-    /// argues: a section no document anywhere has cannot be overridden onto anything, and telling
-    /// the applier to write one would be telling it to name a document that does not exist. The
-    /// wider list travels beside it, because the difference between the two is the difference
-    /// between work and a stale citation.
+    /// Built from [`Verdict::needs_override`], not [`Verdict::unaccounted`]: a section no document
+    /// has cannot be overridden onto anything, so listing it would send somebody on a dead errand.
     fn backlog(swept: &Sweep) -> Vec<serde_json::Value> {
         let mut rows: Vec<&Verdict> = swept
             .verdicts
@@ -4092,11 +3189,7 @@ mod tests {
 
     /// Every file where [`MAX_NEIGHBOURS`] actually bound, with what it showed and what it dropped.
     ///
-    /// **The cap's first real exercise, and that is why it is a list rather than a number.** It
-    /// never bound once across three runs of the 28-pair gate — the largest neighbourhood there was
-    /// seven — so its degree ordering has been argued from the graph's shape and held by a unit
-    /// test, and until this sweep nothing had run it against a hub. Which files it binds on is what
-    /// says whether it binds where it was meant to.
+    /// A list rather than a number, so each file the cap cut can be inspected by name.
     fn capped(again: &[Reask]) -> Vec<serde_json::Value> {
         again
             .iter()
@@ -4114,12 +3207,8 @@ mod tests {
 
     /// The block a reader can decide from without opening the per-file data.
     ///
-    /// **Two annotating counts and one total of them, which [`AnchorCounts`] refuses and this does
-    /// not.** That type keeps `declares` and `declares_with_gaps` apart precisely so the gaps stay
-    /// visible, and that is right for a type everything reads. This is the one place a total
-    /// belongs, because the question it answers — *how many files would applying this touch* — is
-    /// the question somebody deciding is actually asking, and making them add two numbers would not
-    /// make them read the second one.
+    /// Unlike [`AnchorCounts`], this also totals the two annotating counts, but it keeps them
+    /// apart too so the gaps stay visible.
     fn summary(
         swept: &Sweep,
         first: &Sweep,
@@ -4174,11 +3263,8 @@ mod tests {
 
     /// What this proposal is not, written into the proposal itself.
     ///
-    /// **Here rather than in a commit message or a chat, because this is the file somebody opens
-    /// six months from now.** Every one of these is a live doubt about the evidence beside it, and
-    /// two hundred confident-looking slugs with the doubts kept somewhere else is precisely the
-    /// artefact this feature exists to prevent — §1's failure, produced by the thing built to cure
-    /// it.
+    /// Written into the report because it is the file somebody opens months later; each entry is
+    /// a live doubt about the evidence beside it.
     fn caveats() -> serde_json::Value {
         serde_json::json!({
             "this_is_one_sample_and_not_the_answer":

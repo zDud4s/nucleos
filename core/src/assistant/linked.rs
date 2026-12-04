@@ -6,6 +6,9 @@
 //! turn; it becomes a `browser_reply` notice the parent's next turn sees once, and every delivery
 //! that was attempted leaves a `chat_link_deliveries` row for the panel.
 
+/// How every delivered reply opens: `[agente de browser · <name>] <reply>`.
+const REPLY_PREFIX: &str = "[agente de browser · ";
+
 /// What became of a linked child's reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryOutcome {
@@ -30,7 +33,6 @@ pub async fn deliver_reply(
 ) -> DeliveryOutcome {
     use crate::assistant::Origin;
     use crate::assistant::{Sent, send_relayed_or_queue};
-    use crate::chats::notices;
 
     if reply.trim().is_empty() {
         return DeliveryOutcome::Empty;
@@ -60,8 +62,8 @@ pub async fn deliver_reply(
         .as_deref()
         .map(str::trim)
         .filter(|title| !title.is_empty())
-        .unwrap_or("browser agent");
-    let text = format!("[browser agent · {title}] {reply}");
+        .unwrap_or("Browser");
+    let text = format!("{REPLY_PREFIX}{title}] {reply}");
 
     // The same exact matching `http::chat_turns::sending_turn_of` does: an unreadable origin is
     // refused, never read as local.
@@ -146,18 +148,7 @@ pub async fn deliver_reply(
     };
 
     if let DeliveryOutcome::Refused { reason } = &result {
-        let body = format!("Not delivered ({reason}): {reply}");
-        if let Err(error) = notices::post_system(
-            pool,
-            &parent,
-            notices::KIND_BROWSER_REPLY,
-            child_run_id,
-            &body,
-        )
-        .await
-        {
-            tracing::warn!(%error, %parent, "could not file the undelivered browser reply");
-        }
+        file_undelivered(pool, &parent, child_run_id, reason, reply).await;
     }
     if let Err(error) = sqlx::query(
         "INSERT INTO chat_link_deliveries (link_id, run_id, relay_id, outcome, reason, created_at)
@@ -175,6 +166,139 @@ pub async fn deliver_reply(
         tracing::warn!(%error, "could not record the link delivery");
     }
     result
+}
+
+/// The notice an undelivered reply leaves in the parent: it opens no turn, and the parent's next
+/// turn sees it once.
+async fn file_undelivered(
+    pool: &sqlx::SqlitePool,
+    parent: &str,
+    child_run_id: i64,
+    reason: &str,
+    reply: &str,
+) {
+    use crate::chats::notices;
+    let body = format!("Not delivered ({reason}): {reply}");
+    if let Err(error) = notices::post_system(
+        pool,
+        parent,
+        notices::KIND_BROWSER_REPLY,
+        child_run_id,
+        &body,
+    )
+    .await
+    {
+        tracing::warn!(%error, parent, "could not file the undelivered browser reply");
+    }
+}
+
+/// A reply that waited in the parent's queue and that the drain then dropped: it leaves the same
+/// notice, and its delivery row turns `refused`, as if it had been refused at once. Any other relay
+/// (including whatever a child sends with `send_to_chat`) is left alone.
+///
+/// The link is matched open or closed: archiving the parent closes it before the drain runs.
+pub(super) async fn refused_after_queue(pool: &sqlx::SqlitePool, relay_id: i64, reason: &str) {
+    let row: sqlx::Result<Option<(i64, String, String)>> = sqlx::query_as(
+        "SELECT c.sending_run_id, c.to_chat_id, c.body
+           FROM chat_relays c
+           JOIN chat_links l ON l.child_chat_id = c.from_chat_id
+                            AND l.parent_chat_id = c.to_chat_id
+          WHERE c.id = ? AND c.body LIKE ?
+          LIMIT 1",
+    )
+    .bind(relay_id)
+    .bind(format!("{REPLY_PREFIX}%"))
+    .fetch_optional(pool)
+    .await;
+    let (child_run_id, parent, body) = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(%error, relay_id, "could not tell whether a dropped relay was a browser reply");
+            return;
+        }
+    };
+    file_undelivered(pool, &parent, child_run_id, reason, &body).await;
+    if let Err(error) = sqlx::query(
+        "UPDATE chat_link_deliveries SET outcome = 'refused', reason = ? WHERE relay_id = ?",
+    )
+    .bind(reason)
+    .bind(relay_id)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(%error, relay_id, "could not record the dropped link delivery");
+    }
+}
+
+/// The drain's second look at a relayed message that had to queue: `false` means it was dropped,
+/// already logged and, for a linked child's reply, noticed.
+///
+/// `relay::admit` certified this hop when asked, but a queued message is sent LATER by a drain, after
+/// the owner may have left or the destination been archived, so the time-sensitive brakes are asked
+/// again right before the turn is spent.
+///
+/// A message a person typed is never re-checked: the presence brake gates autonomy, and a relay was
+/// admitted on ANOTHER conversation's say-so.
+///
+/// The house budget is left uncounted, as in `relay::admit` (`budget.rs` counts relay-born runs).
+/// The chain's OWN ceiling is asked again, since its turns may have spent while this waited.
+///
+/// A brake that catches something drops the message: `take_queued` already deleted its row.
+pub(super) async fn queued_relay_still_goes(
+    state: &crate::state::AppState,
+    chat_id: &str,
+    relay_id: i64,
+) -> bool {
+    let now = chrono::Utc::now();
+    if !crate::attention::owner_is_present(&state.pool, now).await {
+        tracing::warn!(
+            chat_id,
+            relay_id,
+            "a relayed message that had been waiting was dropped: the owner is no longer present"
+        );
+        refused_after_queue(&state.pool, relay_id, "owner_away").await;
+        return false;
+    }
+    let room = match crate::relay::root_of_relay(&state.pool, relay_id).await {
+        Ok(root) => crate::relay::chain_has_room(&state.pool, root, now).await,
+        Err(error) => Err(crate::relay::Refusal::Unreadable {
+            step: "chain walk",
+            error: error.to_string(),
+        }),
+    };
+    if let Err(refusal) = room {
+        tracing::warn!(
+            chat_id,
+            relay_id,
+            ?refusal,
+            "a relayed message that had been waiting was dropped: its chain has no room left"
+        );
+        refused_after_queue(&state.pool, relay_id, refusal.slug()).await;
+        return false;
+    }
+    let reason = match crate::chats::brain_of(&state.pool, chat_id).await {
+        Ok(Some(_)) => return true,
+        Ok(None) => {
+            tracing::warn!(
+                chat_id,
+                relay_id,
+                "a relayed message that had been waiting was dropped: its destination is gone or archived"
+            );
+            "no_such_destination"
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                chat_id,
+                relay_id,
+                "a relayed message that had been waiting was dropped: its destination could not be read"
+            );
+            "internal"
+        }
+    };
+    refused_after_queue(&state.pool, relay_id, reason).await;
+    false
 }
 
 #[cfg(test)]
@@ -370,7 +494,7 @@ mod tests {
             sending_run_id, child_run,
             "the relay is sent by the child's turn"
         );
-        assert_eq!(body, "[browser agent · Hotels] Found three hotels.");
+        assert_eq!(body, "[agente de browser · Hotels] Found three hotels.");
         let (chat_id, from_relay_id, prompt): (String, Option<i64>, String) =
             sqlx::query_as("SELECT chat_id, from_relay_id, prompt FROM runs WHERE id = ?")
                 .bind(turn_id)
@@ -383,7 +507,7 @@ mod tests {
             Some(relay_id),
             "the mother's turn records its relay"
         );
-        assert_eq!(prompt, "[browser agent · Hotels] Found three hotels.");
+        assert_eq!(prompt, "[agente de browser · Hotels] Found three hotels.");
         assert_eq!(
             deliveries(&state.pool, link_id).await,
             vec![("delivered".to_string(), None, child_run)]
@@ -409,7 +533,7 @@ mod tests {
                 .fetch_one(&state.pool)
                 .await
                 .expect("the reply waits in the mother's queue");
-        assert_eq!(text, "[browser agent · browser agent] Booked.");
+        assert_eq!(text, "[agente de browser · Browser] Booked.");
         let relay_id = relay_id.expect("the queued reply carries its relay");
         assert_eq!(
             deliveries(&state.pool, link_id).await,
@@ -426,7 +550,7 @@ mod tests {
                 .fetch_one(&state.pool)
                 .await
                 .expect("the drain sent the waiting reply");
-        assert_eq!(prompt, "[browser agent · browser agent] Booked.");
+        assert_eq!(prompt, "[agente de browser · Browser] Booked.");
         settled(&state.pool, turn_id).await;
     }
 
@@ -467,7 +591,7 @@ mod tests {
         );
     }
 
-    /// Spec 4.4's ceiling, walked in full: the task `[M, F]`, the first reply `[M, F, M]`, the
+    /// The depth ceiling, walked in full: the task `[M, F]`, the first reply `[M, F, M]`, the
     /// mother's follow-up `[M, F, M, F]`, and the second reply is one hop too deep.
     #[tokio::test]
     async fn the_second_reply_of_a_linked_pair_is_too_deep_and_falls_to_a_notice() {
@@ -495,6 +619,11 @@ mod tests {
         .await
         .expect("a linked mother may write back to her child");
         let second_child_run = relayed_turn(&state.pool, &child, follow_up).await;
+        assert_eq!(
+            crate::relay::handover_of(&state.pool, Some(follow_up)).await,
+            crate::relay::Handover::Withheld,
+            "a woken mother's request leaves the child without the shell"
+        );
 
         let second = deliver_reply(&state, &child, second_child_run, "Return booked.").await;
 
@@ -526,6 +655,139 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// The depth ceiling belongs to one chain: a message a person types roots a new one, and the
+    /// child's answer to what it asks is admitted again.
+    #[tokio::test]
+    async fn a_person_message_resets_the_linked_chain() {
+        let state = test_state().await;
+        owner_present(&state.pool).await;
+        let (mother, child, _link_id, child_run) = a_linked_pair(&state.pool, None).await;
+        // `[M, F, M, F]`: the child's answer to this one is `TooDeep`.
+        let mut deep_run = child_run;
+        for (from, to) in [(&child, &mother), (&mother, &child)] {
+            let relay_id: i64 = sqlx::query_scalar(
+                "INSERT INTO chat_relays (from_chat_id, to_chat_id, sending_run_id, body, depth, created_at)
+                 VALUES (?, ?, ?, 'onward', 1, ?) RETURNING id",
+            )
+            .bind(from)
+            .bind(to)
+            .bind(deep_run)
+            .bind(chrono::Utc::now().to_rfc3339())
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+            deep_run = relayed_turn(&state.pool, to, relay_id).await;
+        }
+        assert_eq!(
+            deliver_reply(&state, &child, deep_run, "Too far.").await,
+            DeliveryOutcome::Refused {
+                reason: "relay_too_deep".to_string()
+            }
+        );
+
+        let typed = typed_turn(&state.pool, &mother).await;
+        let relay_id = crate::relay::admit(
+            &state.pool,
+            &mother,
+            &child,
+            typed,
+            Origin::Shell,
+            "try again",
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("a typed turn roots a new chain");
+        let fresh_run = relayed_turn(&state.pool, &child, relay_id).await;
+
+        let outcome = deliver_reply(&state, &child, fresh_run, "Found.").await;
+
+        match outcome {
+            DeliveryOutcome::Delivered { turn_id } => settled(&state.pool, turn_id).await,
+            DeliveryOutcome::Queued => {}
+            other => panic!("the new chain should be admitted: {other:?}"),
+        }
+    }
+
+    /// A reply queued behind a busy mother, with the slot then freed so the drain can look again.
+    async fn a_queued_reply(state: &AppState) -> (String, String, i64, i64) {
+        owner_present(&state.pool).await;
+        let (mother, child, link_id, child_run) = a_linked_pair(&state.pool, None).await;
+        let held = crate::assistant::take_the_slot_for_testing(&mother);
+        assert_eq!(
+            deliver_reply(state, &child, child_run, "Booked.").await,
+            DeliveryOutcome::Queued
+        );
+        drop(held);
+        (mother, child, link_id, child_run)
+    }
+
+    /// The drain's refusal reads like one made at once: notice, `refused` delivery, no turn.
+    async fn assert_dropped_with_notice(
+        state: &AppState,
+        mother: &str,
+        link_id: i64,
+        child_run: i64,
+        reason: &str,
+    ) {
+        crate::assistant::send::drain_queued(state, mother).await;
+
+        assert_eq!(runs_in(&state.pool, mother).await, 1, "only the typed turn");
+        let notices = browser_reply_notices(&state.pool, mother).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with(&format!("Not delivered ({reason})")),
+            "{notices:?}"
+        );
+        assert!(notices[0].contains("Booked."), "{notices:?}");
+        assert_eq!(
+            deliveries(&state.pool, link_id).await,
+            vec![("refused".to_string(), Some(reason.to_string()), child_run)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_reply_dropped_because_the_owner_left_becomes_a_notice() {
+        let state = test_state().await;
+        let (mother, _child, link_id, child_run) = a_queued_reply(&state).await;
+        sqlx::query("DELETE FROM attention_heartbeats")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        assert_dropped_with_notice(&state, &mother, link_id, child_run, "owner_away").await;
+    }
+
+    #[tokio::test]
+    async fn a_queued_reply_dropped_because_the_chain_spent_its_ceiling_becomes_a_notice() {
+        let state = test_state().await;
+        let (mother, _child, link_id, child_run) = a_queued_reply(&state).await;
+        sqlx::query("UPDATE runs SET cost_usd = 100.0 WHERE id = ?")
+            .bind(child_run)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        assert_dropped_with_notice(
+            &state,
+            &mother,
+            link_id,
+            child_run,
+            "relay_chain_over_budget",
+        )
+        .await;
+    }
+
+    /// Archiving the mother closes the link before the drain runs; the notice is still filed.
+    #[tokio::test]
+    async fn a_queued_reply_dropped_because_the_parent_was_archived_becomes_a_notice() {
+        let state = test_state().await;
+        let (mother, _child, link_id, child_run) = a_queued_reply(&state).await;
+        crate::chats::archive(&state.pool, &mother).await.unwrap();
+
+        assert_dropped_with_notice(&state, &mother, link_id, child_run, "no_such_destination")
+            .await;
     }
 
     /// The reply was written by a relayed turn, so the mother it wakes keeps `McpOnly` even with

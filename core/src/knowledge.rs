@@ -1,19 +1,12 @@
 //! What the agent knows, and what a run is told because of it.
 //!
-//! The gap this closes was named from outside this repository: 87 migrations and no table for
-//! anything the agent learned, so every run started from the same prompt with the same blind spots
-//! for ever. `0088_refinements.sql` carried the first half of the design and
-//! `0143_knowledge.sql` carries this one: ONE store, read in four layers, where the layer is the
-//! nature of the knowledge rather than four tables behind a facade.
+//! ONE store (`0143_knowledge.sql`), read in four layers, where the layer is the nature of the
+//! knowledge rather than four tables behind a facade.
 //!
 //! **Split the way `classifier.rs` is split from `hooks.rs`.** [`render`] is pure and holds the
 //! only interesting question — what does a node see, in what order, and how much of it — so it is
-//! table tests with no database. The storage below is deliberately dumb.
-//!
-//! This is the phase that moves the store; it deliberately changes no behaviour. The block a node
-//! reads after this file lands is the block it read before, over the table's new name and under the
-//! old rules. Selection, the five signals and the budget arrive next, and the pool-facing half of
-//! them lands in `brief.rs` rather than here.
+//! table tests with no database. The storage below is deliberately dumb. The pool-facing half of
+//! selection lives in `brief.rs` rather than here.
 
 #[cfg(test)]
 use self::history::fetch;
@@ -32,6 +25,7 @@ mod decide;
 mod history;
 mod observe;
 mod propose;
+mod rework;
 mod select;
 mod signature;
 mod store;
@@ -41,6 +35,7 @@ pub use self::decide::*;
 pub use self::history::*;
 pub use self::observe::*;
 pub use self::propose::*;
+pub use self::rework::*;
 pub use self::select::*;
 pub use self::signature::*;
 pub use self::store::*;
@@ -55,11 +50,9 @@ pub const RENDER_CHARS: usize = 4_000;
 /// One item's share of the room when it got in on its score.
 pub const PER_ITEM_CHARS: usize = 600;
 
-/// And one FLOOR item's share, which is half of it, because five floors at 600 would eat 3,000 of the
-/// ~3,400 useful characters and leave less than one whole item behind. The five signals would then
-/// decide WHICH row fills each floor and nothing else, which is the blindness this module exists to
-/// end. At 300 the floors cost ~1,500, three whole items fit in what is left, and the scoring layer
-/// decides something again.
+/// And one FLOOR item's share, which is half of it: five floors at 600 would eat 3,000 of the
+/// ~3,400 useful characters, leaving the five signals to decide only WHICH row fills each floor.
+/// At 300 the floors cost ~1,500 and three whole scored items still fit.
 pub const FLOOR_ITEM_CHARS: usize = 300;
 
 const PREAMBLE: &str = "\n\nEarlier work left the notes below under the two named admission rules. \
@@ -160,6 +153,8 @@ impl Kind {
 pub enum Scope {
     /// The house. `scope_id` is NULL, and only here.
     Machine,
+    /// A craft area (`coding`, `review`, ...). Read by an agent assigned to it, and by nobody else.
+    Area(String),
     Project(String),
     /// A team of agents. Read by an agent that belongs to it, and by nobody else.
     Team(String),
@@ -177,6 +172,7 @@ impl Scope {
     fn parse(kind: &str, id: Option<&str>) -> Option<Self> {
         match (kind, id) {
             ("machine", None) => Some(Scope::Machine),
+            ("area", Some(id)) => Some(Scope::Area(id.to_owned())),
             ("project", Some(id)) => Some(Scope::Project(id.to_owned())),
             ("team", Some(id)) => Some(Scope::Team(id.to_owned())),
             ("agent", Some(id)) => Some(Scope::Agent(id.to_owned())),
@@ -190,12 +186,13 @@ impl Scope {
 
     /// The scopes a reader in this one is entitled to, most general first.
     ///
-    /// `machine` → `project` → `job` inherits downwards, and the most specific wins where they
+    /// `machine` → `area` → `project` → `team` → `agent` → `job` inherits downwards, and the most specific wins where they
     /// contradict.
     pub fn chain(&self) -> Vec<(&'static str, Option<String>)> {
         let mut chain = vec![("machine", None)];
         match self {
             Scope::Machine => {}
+            Scope::Area(id) => chain.push(("area", Some(id.clone()))),
             Scope::Project(id) => chain.push(("project", Some(id.clone()))),
             Scope::Team(id) => chain.push(("team", Some(id.clone()))),
             Scope::Agent(id) => chain.push(("agent", Some(id.clone()))),
@@ -210,9 +207,10 @@ impl Scope {
     }
 
     /// The two columns as they are written.
-    fn columns(&self) -> (&'static str, Option<String>) {
+    pub(crate) fn columns(&self) -> (&'static str, Option<String>) {
         match self {
             Scope::Machine => ("machine", None),
+            Scope::Area(id) => ("area", Some(id.clone())),
             Scope::Project(id) => ("project", Some(id.clone())),
             Scope::Team(id) => ("team", Some(id.clone())),
             Scope::Agent(id) => ("agent", Some(id.clone())),
@@ -220,15 +218,16 @@ impl Scope {
         }
     }
 
-    /// Where the scope sits in the full chain `machine` -> `project` -> `team` -> `agent` -> `job`:
+    /// Where the scope sits in the full chain `machine` -> `area` -> `project` -> `team` -> `agent` -> `job`:
     /// the more specific the scope, the higher the rank.
     fn rank(&self) -> u8 {
         match self {
             Scope::Machine => 0,
-            Scope::Project(_) => 1,
-            Scope::Team(_) => 2,
-            Scope::Agent(_) => 3,
-            Scope::Job { .. } => 4,
+            Scope::Area(_) => 1,
+            Scope::Project(_) => 2,
+            Scope::Team(_) => 3,
+            Scope::Agent(_) => 4,
+            Scope::Job { .. } => 5,
         }
     }
 
@@ -303,7 +302,7 @@ pub enum NodeKind {
 /// What the work is, as far as the selection is allowed to know it.
 #[derive(Clone)]
 pub struct Context {
-    /// The scope and its chain (machine -> project -> job).
+    /// The scope and its chain (machine -> area -> project -> job).
     pub chain: Vec<Scope>,
     /// The files the worktree touched, or the ones the item declares.
     pub files: Vec<String>,
@@ -313,17 +312,19 @@ pub struct Context {
     pub node: Option<NodeKind>,
     /// The normalised signature of the red gate, when there is one.
     pub gate: Option<String>,
-    /// Whether this briefing has a query vector (spec 5.2): absence is per briefing, not per row.
+    /// Whether this briefing has a query vector: absence is per briefing, not per row.
     /// Set only by `brief`.
     pub query_embedded: bool,
     /// The agent doing the work, when there is one: its own memory joins the chain.
     pub agent: Option<String>,
     /// The team that agent belongs to, when there is one: the team's memory joins the chain.
     pub team: Option<String>,
+    /// The craft area of that agent, when it has one: the area's memory joins the chain.
+    pub area: Option<String>,
 }
 
 impl Context {
-    /// Every context outside a job inherits only this chain (spec sections 3.4 and 6).
+    /// Every context outside a job inherits only this chain.
     pub fn for_project(project_id: Option<&str>) -> Self {
         let mut chain = vec![Scope::Machine];
         if let Some(project_id) = project_id {
@@ -338,18 +339,22 @@ impl Context {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         }
     }
 
     /// Every scope this context is entitled to read, most general first:
-    /// `machine` -> `project` -> `team` -> `agent` -> `job`.
+    /// `machine` -> `area` -> `project` -> `team` -> `agent` -> `job`.
     ///
-    /// [`Context::chain`] carries the machine, project and job links; the team and the agent join
-    /// it here, ahead of the job and behind the project, and an absent link is simply skipped. The
+    /// [`Context::chain`] carries the machine, project and job links; the area, the team and the
+    /// agent join it here (the area behind the machine, the others ahead of the job), and an absent link is simply skipped. The
     /// result is ordered by [`Scope::rank`], so the more specific a scope the higher its
     /// `s_scope`, and a row of any scope outside this list is never selected.
     pub fn scopes(&self) -> Vec<Scope> {
         let mut scopes = self.chain.clone();
+        if let Some(area) = &self.area {
+            scopes.push(Scope::Area(area.clone()));
+        }
         if let Some(team) = &self.team {
             scopes.push(Scope::Team(team.clone()));
         }
@@ -482,6 +487,36 @@ mod tests {
         .expect("a failure has a signature");
 
         assert_eq!(first.fingerprint, second.fingerprint);
+    }
+
+    /// Colour and cursor escapes are terminal noise, never part of a failure's text.
+    #[test]
+    fn strip_ansi_removes_colour_and_cursor_sequences_and_keeps_the_text() {
+        assert_eq!(strip_ansi("\x1b[31merror\x1b[0m: boom"), "error: boom");
+        assert_eq!(strip_ansi("\x1b[1;31;4mred\x1b[m"), "red");
+        assert_eq!(strip_ansi("\x1b[2K\x1b[1Gdone"), "done");
+        assert_eq!(strip_ansi("\x1b[?25lhidden\x1b[?25h"), "hidden");
+        assert_eq!(strip_ansi("\x1b]0;window title\x07text"), "text");
+        assert_eq!(strip_ansi("\x1b]8;;http://example.test\x1b\\link"), "link");
+        assert_eq!(strip_ansi("end\x1b"), "end");
+        assert_eq!(strip_ansi("ação — ok"), "ação — ok");
+        assert_eq!(strip_ansi(""), "");
+        assert!(!strip_ansi("\x1b[31mx\x1b[0m\x1b[2K").contains('\x1b'));
+    }
+
+    /// Guards that a terminal that painted the same failure in colour does not split its identity.
+    #[test]
+    fn a_failure_that_differs_only_in_ansi_colour_is_the_same_failure() {
+        let plain = failure_signature("error: build failed because the linker refused output.exe")
+            .expect("a failure has a signature");
+        let coloured = failure_signature(
+            "\x1b[1m\x1b[31merror\x1b[0m: build failed because the linker refused \x1b[33moutput.exe\x1b[0m",
+        )
+        .expect("a failure has a signature");
+
+        assert_eq!(plain.fingerprint, coloured.fingerprint);
+        assert!(!coloured.headline.contains('\x1b'));
+        assert_eq!(plain.headline, coloured.headline);
     }
 
     /// Guards that silence has no identity while non-empty unclassified output keeps a fallback.
@@ -845,7 +880,7 @@ mod tests {
         );
     }
 
-    /// Unknown vocabulary is an invisible row, never a counted one (D10). Written by direct SQL,
+    /// Unknown vocabulary is an invisible row, never a counted one. Written by direct SQL,
     /// which is the only writer that skips the Rust constants.
     #[tokio::test]
     async fn a_row_written_by_direct_sql_with_an_unknown_layer_reaches_no_brief() {
@@ -877,8 +912,8 @@ mod tests {
 
         // The row exists, is `active`, is in scope, and still reaches nothing. That is the whole of
         // what "no CHECK constraints" costs and the whole of what the Rust constants buy.
-        // Rendering now groups by the reading context; the assertion remains about the unknown
-        // layer, so it supplies the project context without changing what it proves.
+        // Rendering groups by the reading context, so the project context is supplied here; the
+        // assertion is about the unknown layer.
         let block =
             render(&read, &project_context_for("mine")).expect("the known layer still renders");
         assert!(
@@ -891,9 +926,8 @@ mod tests {
         );
     }
 
-    /// The mirror carries the corpus that predates it. The assertion the spec did not ask for:
-    /// without the backfill the first of the five signals is dead on every row that existed before
-    /// today.
+    /// The mirror carries the corpus that predates it: without the backfill the first of the five
+    /// signals is dead on every row that existed before.
     #[tokio::test]
     async fn a_row_that_existed_before_the_mirror_is_still_findable_by_its_words() {
         let pool = crate::testdb::pool_migrated_through(BEFORE).await;
@@ -1162,8 +1196,8 @@ mod tests {
         assert!(recalled.is_empty(), "recall answered a live row");
     }
 
-    /// Recall used to search only the oldest `MAX_READ` rows of a scope, so a row past them was
-    /// never found however well it matched.
+    /// Recall must not search only the oldest `MAX_READ` rows of a scope: a row past them would
+    /// never be found however well it matched.
     #[tokio::test]
     async fn recall_finds_a_row_newer_than_the_first_max_read() {
         let pool = test_pool().await;
@@ -1452,7 +1486,7 @@ mod tests {
         assert_eq!(row.points_at.as_deref(), Some("core/src/main.rs"));
         assert!(row.last_confirmed_at.is_some());
         assert!(row.activated_at.is_some());
-        assert_eq!(row.observations, None);
+        assert_eq!(row.observations, Some(1));
         assert_eq!(row.generator, None);
         assert_eq!(row.proposal_id, None);
         assert_eq!(row.origin_run_id, None);
@@ -1732,6 +1766,71 @@ mod tests {
         );
     }
 
+    /// A workflow record and a verify run are things a finding can point at, and the vocabulary
+    /// still refuses a tag nobody declared.
+    #[test]
+    fn record_and_verify_run_are_evidence() {
+        assert!(EVIDENCE_TAGS.contains(&"record"));
+        assert!(EVIDENCE_TAGS.contains(&"verify_run"));
+        assert!(known_element(&serde_json::json!({"t": "record", "id": 7})));
+        assert!(known_element(
+            &serde_json::json!({"t": "verify_run", "id": 7})
+        ));
+        assert!(!known_element(&serde_json::json!({"t": "nope", "id": 7})));
+        assert_eq!(
+            tagged_evidence(&serde_json::json!([
+                {"t": "record", "id": 7},
+                {"t": "nope", "id": 7}
+            ]))
+            .as_deref(),
+            Some(r#"[{"t":"record","id":7}]"#)
+        );
+    }
+
+    /// The distiller points tree lessons at a `tree` and chat lessons at a `chat`; reconfirming
+    /// must keep both rather than drop them as unknown tags.
+    #[tokio::test]
+    async fn reconfirming_keeps_tree_and_chat_evidence() {
+        let pool = test_pool().await;
+        let mut tx = pool.begin().await.unwrap();
+        let episode = record_distilled(
+            &mut tx,
+            &distilled("Tagged twice", "An episode.", Kind::Memory),
+            &Provenance {
+                distill_cause: Some("job_landed"),
+                evidence: Some(r#"[{"t":"job","id":7}]"#),
+                fingerprint: Some("title:tagged twice"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        reconfirm_in(
+            &mut tx,
+            "p",
+            "title:tagged twice",
+            r#"[{"t":"tree","id":"t-1"},{"t":"chat","id":"alpha:chat:5"}]"#,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let row = fetch(&pool, episode).await.unwrap().unwrap();
+        let merged: serde_json::Value =
+            serde_json::from_str(row.evidence.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            merged,
+            serde_json::json!([
+                {"t":"job","id":7},
+                {"t":"tree","id":"t-1"},
+                {"t":"chat","id":"alpha:chat:5"},
+            ])
+        );
+    }
+
     async fn plant_observation(pool: &SqlitePool, status: &str) -> i64 {
         sqlx::query(
             "INSERT INTO knowledge
@@ -1824,7 +1923,7 @@ mod tests {
         assert_eq!(observations(&pool, 0).await.unwrap().len(), 0);
     }
 
-    /// Spec 4.6, in the four cases that matter: what the distiller wrote reaches a node exactly
+    /// In the four cases that matter: what the distiller wrote reaches a node exactly
     /// when it is `active` -- an episode on trial, or a rule a person approved -- and never while a
     /// rule is `proposed` or once an episode has expired.
     #[test]
@@ -1904,8 +2003,8 @@ mod tests {
         for row in &mut after {
             row.s_fts = 1.0;
         }
-        // Rendering now needs the scope chain that the store read represented; approval remains
-        // the assertion under test rather than the new grouping.
+        // Rendering needs the scope chain the store read represented; approval is the assertion
+        // under test, not the grouping.
         assert!(
             render(&after, &project_context_for("mine")).is_some(),
             "an active lesson renders nothing"
@@ -2015,6 +2114,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         }
     }
 
@@ -2035,6 +2135,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         }
     }
 
@@ -2072,6 +2173,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         };
 
         let left = render(&known, &context("core/src/left.rs")).expect("left node is briefed");
@@ -2106,6 +2208,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         };
 
         let block = render(&[semantic, episodic], &context).expect("both items render");
@@ -2183,7 +2286,7 @@ mod tests {
         );
     }
 
-    /// D6 is this test and nothing else. Without the `id` tail, two rows of the same scope with the same
+    /// Without the `id` tail, two rows of the same scope with the same
     /// files and rank 0 tie, two distributions become indistinguishable, and "deterministic" is a word.
     /// `render`'s `sort_by_key` carries the reason in the house's own words: "what a node reads first
     /// is a property of the store, never of the order rows happened to come back from SQLite."
@@ -2193,7 +2296,7 @@ mod tests {
         higher_score.layer = Layer::Working.as_str().into();
         higher_score.s_fts = 1.0;
 
-        // `one()` rows now count as matched (s_fts 1.0); the losers are put back to an unmatched 0.0
+        // `one()` rows count as matched (s_fts 1.0); the losers are put back to an unmatched 0.0
         // so the ordering this test pins stays the original one.
         let mut tied_second = one(20, "memory", "tied-second", "m2");
         tied_second.s_fts = 0.0;
@@ -2223,6 +2326,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         };
         let ids = |rows: &[Known]| {
             ordered_candidates(rows, &context)
@@ -2243,7 +2347,7 @@ mod tests {
         let mut highest_score = one(50, "subagent", "highest score", "working");
         highest_score.layer = Layer::Working.as_str().into();
         highest_score.s_fts = 0.5;
-        // `one()` rows now count as matched (s_fts 1.0); all but the winner are put back to 0.0.
+        // `one()` rows count as matched (s_fts 1.0); all but the winner are put back to 0.0.
         let mut memory = one(40, "memory", "memory", "semantic");
         memory.s_fts = 0.0;
         let mut prompt = one(30, "prompt", "prompt", "procedural");
@@ -2283,6 +2387,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         };
         let mut r1 = one(1, "memory", "best", "job");
         r1.scope_kind = "job".into();
@@ -2347,7 +2452,7 @@ mod tests {
         assert_eq!(traced, expected);
     }
 
-    /// Spec 5.2: the six weights (with similarity) and today's five (without) are two tables, and each
+    /// The six weights (with similarity) and today's five (without) are two tables, and each
     /// must sum to 1.0 so a score stays on the unit scale. Without similarity the FTS weight absorbs
     /// the similarity share, so every score a briefing without a query vector produced stays as it was.
     #[test]
@@ -2420,7 +2525,7 @@ mod tests {
         );
     }
 
-    /// Absence is per briefing, not per row (spec 5.2): without a query vector the similarity column
+    /// Absence is per briefing, not per row: without a query vector the similarity column
     /// weighs nothing, so rows that differ only in it score alike.
     #[test]
     fn without_a_query_vector_similarity_weighs_nothing() {
@@ -2450,7 +2555,7 @@ mod tests {
 
     /// A new row does not compete from the bottom as if it had failed: the selection treats absence as
     /// absence, and what that is worth as a NUMBER is decided here and tested in a table. Without this,
-    /// whoever implements it picks a value by taste and D6's table tests that taste.
+    /// whoever implements it picks a value by taste and the table tests that taste.
     ///
     /// The utility component of a row with no outcome is the MEDIAN of the candidates that have one,
     /// floored at the neutral constant, and the neutral constant when none of them does.
@@ -2465,6 +2570,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         };
         let cases = [
             ("odd", vec![(1, 5), (3, 5), (5, 5)], 0.6),
@@ -2507,6 +2613,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         };
         let mut recent_failure = one(1, "memory", "recent failure", "bad");
         recent_failure.shown_count = 4;
@@ -2554,6 +2661,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         };
         let not_measured = one(1, "memory", "not measured", "new");
         let mut failed = one(2, "memory", "failed", "bad");
@@ -2625,6 +2733,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         };
         let budget = Budget {
             render_chars: RENDER_CHARS,
@@ -2661,6 +2770,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         };
         let budget = Budget {
             render_chars: 1_100,
@@ -2686,7 +2796,7 @@ mod tests {
     /// by scope interleaves layers, so a per-layer heading has nowhere to sit.
     #[test]
     fn the_headings_and_the_notices_come_off_the_top_before_any_floor_is_reserved() {
-        // The preamble no longer claims every item was approved because §4.5 names two exceptions;
+        // The preamble does not claim every item was approved, because there are two exceptions;
         // the structural reservation still measures those exact bytes before choosing any item.
         let preamble = PREAMBLE;
         assert!(preamble.contains("two named admission rules"));
@@ -2712,6 +2822,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         };
         let budget = Budget {
             render_chars: structural_chars,
@@ -2751,6 +2862,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         };
         let budget = Budget {
             render_chars: RENDER_CHARS,
@@ -3283,9 +3395,8 @@ mod tests {
 
     /// Saying no, kept as a refusal rather than as an absence.
     ///
-    /// Written after finding the layer shipped able to approve and unable to refuse — a queue with
-    /// one button is a queue where everything is eventually approved, and what is being approved
-    /// here is what every later run is told.
+    /// A queue able to approve but not to refuse is one where everything is eventually approved,
+    /// and what is approved here is what every later run is told.
     #[tokio::test]
     async fn a_refused_lesson_is_kept_as_a_refusal_rather_than_deleted() {
         let pool = test_pool().await;
@@ -3405,6 +3516,59 @@ mod tests {
     /// a narrower scope than the one it was declared in.
     mod loadout {
         use super::*;
+
+        #[test]
+        fn an_agent_with_an_area_reads_its_area_rows_and_one_without_reads_none() {
+            let known = [
+                scoped_row(1, "area", Some("coding"), "area-coding-fact"),
+                scoped_row(2, "area", Some("review"), "area-review-fact"),
+            ];
+            let mut with = linked(Some("a"), None);
+            with.area = Some("coding".into());
+            let brief = select(&known, &with, &Budget::default());
+            assert!(shown(&brief, 1));
+            // An out-of-chain row stays in the trace (admitted, `s_scope` 0) but is never shown.
+            assert!(!shown(&brief, 2), "another area's row is never a candidate");
+            assert_eq!(scope_signal(&brief, 2), 0.0);
+            let none = select(&known, &linked(Some("a"), None), &Budget::default());
+            assert!(none.trace.is_empty() || none.trace.iter().all(|s| !s.shown));
+        }
+
+        #[test]
+        fn the_chain_runs_machine_area_project_team_agent_job() {
+            let mut context = Context::for_project(Some("p"));
+            context.agent = Some("a".into());
+            context.team = Some("x".into());
+            context.area = Some("coding".into());
+            context.chain.push(Scope::Job {
+                id: 7,
+                project: Some("p".into()),
+            });
+            let kinds: Vec<&str> = columns_of(&context.scopes())
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            assert_eq!(
+                kinds,
+                ["machine", "area", "project", "team", "agent", "job"]
+            );
+        }
+
+        #[test]
+        fn the_area_text_form_round_trips() {
+            assert_eq!(
+                Scope::parse("area", Some("coding")),
+                Some(Scope::Area("coding".into()))
+            );
+            assert_eq!(
+                Scope::Area("coding".into()).columns(),
+                ("area", Some("coding".into()))
+            );
+            assert_eq!(
+                Scope::Area("coding".into()).chain(),
+                vec![("machine", None), ("area", Some("coding".into()))]
+            );
+        }
 
         /// A row of memory kind in the given scope; `one()` already counts it as matched.
         fn scoped_row(id: i64, scope_kind: &str, scope_id: Option<&str>, title: &str) -> Known {
@@ -3950,6 +4114,166 @@ mod tests {
                 before,
                 "a refused move wrote events"
             );
+        }
+    }
+
+    /// Lessons on trial : active and admissible, kept or withdrawn by the
+    /// owner.
+    mod trial {
+        use sqlx::SqlitePool;
+
+        use crate::knowledge::{approved, confirm_trial, retire_trial};
+
+        async fn pool() -> SqlitePool {
+            crate::testdb::fresh_pool().await
+        }
+
+        /// A distiller row; `on_trial` sets `trial = 1` with a start, expiry stays NULL unless set.
+        async fn seed(pool: &SqlitePool, status: &str, layer: &str, on_trial: bool) -> i64 {
+            sqlx::query(
+                "INSERT INTO knowledge
+                   (layer, scope_kind, scope_id, source, kind, title, body, status, trial,
+                    trial_started_at, expires_after_runs, created_at, activated_at)
+                 VALUES (?, 'project', 'p', 'distiller', 'prompt', 'a lesson', 'its body', ?, ?,
+                         ?, 50, '2026-09-01T00:00:00+00:00', '2026-09-01T00:00:00+00:00')",
+            )
+            .bind(layer)
+            .bind(status)
+            .bind(i64::from(on_trial))
+            .bind(on_trial.then_some("2026-09-01T00:00:00+00:00"))
+            .execute(pool)
+            .await
+            .unwrap()
+            .last_insert_rowid()
+        }
+
+        /// `(status, trial, trial_started_at, expires_after_runs)`.
+        async fn state(pool: &SqlitePool, id: i64) -> (String, i64, Option<String>, Option<i64>) {
+            sqlx::query_as(
+                "SELECT status, trial, trial_started_at, expires_after_runs
+                   FROM knowledge WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        }
+
+        async fn events(pool: &SqlitePool, id: i64) -> Vec<(String, String, Option<String>)> {
+            sqlx::query_as(
+                "SELECT from_status, to_status, note FROM knowledge_events
+                  WHERE knowledge_id = ? ORDER BY id",
+            )
+            .bind(id)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn an_active_trial_row_is_approved_and_selectable() {
+            let pool = pool().await;
+            let id = seed(&pool, "active", "procedural", true).await;
+
+            let row = crate::knowledge::history::fetch(&pool, id)
+                .await
+                .unwrap()
+                .expect("the row exists");
+
+            assert_eq!(row.status, "active");
+            assert_eq!(row.source, "distiller");
+            assert_eq!(row.layer, "procedural");
+            assert!(approved(&row), "a lesson on trial is admissible");
+        }
+
+        #[tokio::test]
+        async fn confirm_trial_makes_the_row_permanent_and_is_idempotent() {
+            let pool = pool().await;
+            let id = seed(&pool, "active", "semantic", true).await;
+
+            assert!(confirm_trial(&pool, id).await.unwrap());
+
+            assert_eq!(state(&pool, id).await, ("active".to_owned(), 0, None, None));
+            let first = events(&pool, id).await;
+            assert_eq!(
+                first,
+                vec![(
+                    "active".to_owned(),
+                    "active".to_owned(),
+                    Some("approved by the owner".to_owned())
+                )]
+            );
+
+            assert!(
+                !confirm_trial(&pool, id).await.unwrap(),
+                "a second confirmation has nothing to do"
+            );
+            assert_eq!(events(&pool, id).await, first, "no new event");
+
+            // A permanent row is out of the trial sweep for good.
+            let sweep = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM knowledge WHERE status = 'active' AND trial = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(sweep, 0);
+        }
+
+        #[tokio::test]
+        async fn confirm_trial_refuses_a_permanent_or_proposed_row() {
+            let pool = pool().await;
+            let permanent = seed(&pool, "active", "semantic", false).await;
+            let proposed = seed(&pool, "proposed", "semantic", false).await;
+            let permanent_before = state(&pool, permanent).await;
+            let proposed_before = state(&pool, proposed).await;
+
+            assert!(!confirm_trial(&pool, permanent).await.unwrap());
+            assert!(!confirm_trial(&pool, proposed).await.unwrap());
+
+            assert_eq!(state(&pool, permanent).await, permanent_before);
+            assert_eq!(state(&pool, proposed).await, proposed_before);
+            assert!(events(&pool, permanent).await.is_empty());
+            assert!(events(&pool, proposed).await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn retire_trial_reverts_with_the_rejected_during_trial_note() {
+            let pool = pool().await;
+            let id = seed(&pool, "active", "procedural", true).await;
+
+            assert!(retire_trial(&pool, id).await.unwrap());
+
+            assert_eq!(state(&pool, id).await.0, "reverted");
+            let ended: Option<String> =
+                sqlx::query_scalar("SELECT ended_at FROM knowledge WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert!(ended.is_some());
+            assert_eq!(
+                events(&pool, id).await,
+                vec![(
+                    "active".to_owned(),
+                    "reverted".to_owned(),
+                    Some("rejected during trial".to_owned())
+                )]
+            );
+        }
+
+        #[tokio::test]
+        async fn retire_trial_refuses_a_row_that_is_not_on_trial() {
+            let pool = pool().await;
+            let permanent = seed(&pool, "active", "semantic", false).await;
+            let proposed = seed(&pool, "proposed", "semantic", false).await;
+
+            assert!(!retire_trial(&pool, permanent).await.unwrap());
+            assert!(!retire_trial(&pool, proposed).await.unwrap());
+
+            assert_eq!(state(&pool, permanent).await.0, "active");
+            assert_eq!(state(&pool, proposed).await.0, "proposed");
+            assert!(events(&pool, permanent).await.is_empty());
         }
     }
 }

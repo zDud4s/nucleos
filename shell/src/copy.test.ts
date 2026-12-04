@@ -40,8 +40,8 @@ function offenders(): string[] {
 }
 
 /**
- * Files that still print one of the forbidden words. This list only shrinks: W3 empties it
- * page by page, and a file that is not here may not start using either word.
+ * Files that still print one of the forbidden words. This list only shrinks; a file that is not
+ * here may not start using either word.
  */
 const STILL_TO_MIGRATE: readonly string[] = [];
 

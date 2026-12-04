@@ -41,10 +41,8 @@ function seat(overrides: Partial<SeatView> = {}): SeatView {
 
 describe("ceilingCalls", () => {
   it("counts answers, critiques, revisions between rounds, and two chairman calls", () => {
-    // N answers, R*N critiques, (R-1)*N revisions — the last round's critique is
-    // not followed by a revision — plus the chairman's two calls. The form shows
-    // this as the most a question can cost, so an off-by-one here is a promise
-    // the page breaks on every council it convenes.
+    // N answers, R*N critiques, (R-1)*N revisions (the last round's critique has no revision) plus
+    // the chairman's two calls. The form shows this as the most a question can cost.
     expect(ceilingCalls(3, 1)).toBe(3 + 3 + 0 + 2);
     expect(ceilingCalls(3, 2)).toBe(3 + 6 + 3 + 2);
     expect(ceilingCalls(5, 3)).toBe(5 + 15 + 10 + 2);

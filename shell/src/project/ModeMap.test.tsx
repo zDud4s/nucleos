@@ -200,9 +200,9 @@ describe("the architecture", () => {
     }
 
     fireEvent.click(screen.getByRole("button", { name: /^Specs/ }));
-    expect(screen.getByText(/Nothing decided yet/)).toBeTruthy();
+    expect(screen.getByText(/Nothing decided/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /^Architecture/ }));
-    expect(screen.queryByText(/Nothing decided yet/)).toBeNull();
+    expect(screen.queryByText(/Nothing decided/)).toBeNull();
   });
 });
 
@@ -254,7 +254,7 @@ describe("the number on a door", () => {
     await screen.findByText("2 files in 2 sides.");
     expect(screen.getByRole("button", { name: /^Junction/ }).textContent).toContain("12");
     // Two different questions and two different numbers: what is on your desk, and what a model
-    // asked for your eyes on. One chip carrying both would be the flattening §5 refuses.
+    // asked for your eyes on. One chip carrying both would be the flattening the design refuses.
     expect(screen.getByRole("button", { name: /^Stamps/ }).textContent).toContain("5");
     expect(screen.getByRole("button", { name: /^Triage/ }).textContent).toContain("3");
   });
@@ -269,8 +269,8 @@ describe("the number on a door", () => {
 });
 
 /**
- * Principle 1: every screen answers "is everything fine?" before anything else. The map used to
- * lead with its size — `245` at display size — and bury the exceptions in three paragraphs.
+ * Principle 1: every screen answers "is everything fine?" before anything else; the map leads with
+ * its exceptions, not its size.
  */
 describe("the answer before the detail", () => {
   it("leads with the size of the ground, and says when it was read", async () => {
@@ -285,7 +285,7 @@ describe("the answer before the detail", () => {
     const before = daemon.apiFetch.mock.calls.filter(([path]) =>
       String(path).endsWith("/map"),
     ).length;
-    fireEvent.click(screen.getByRole("button", { name: "read again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Read again" }));
     await waitFor(() =>
       expect(
         daemon.apiFetch.mock.calls.filter(([path]) => String(path).endsWith("/map")).length,
@@ -296,7 +296,7 @@ describe("the answer before the detail", () => {
   it("offers to read a map again when it could not be read", async () => {
     open(new Error("no such folder"));
     expect(await screen.findByText(/could not read this project/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "read it again" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Read it again" })).toBeTruthy();
   });
 });
 
@@ -311,7 +311,6 @@ describe("a map that could not be read", () => {
     expect(await screen.findByText(/could not read this project/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /^Specs/ }));
-    // (The failure was a toast; it stays until it times out, wherever the person goes next.)
     expect(await screen.findByRole("region", { name: "Read a spec" })).toBeTruthy();
   });
 });

@@ -138,11 +138,21 @@ pub async fn install_from(
                 .collect(),
             package_ref: reference.to_string(),
         };
-        if let Err(e) = upsert_package_agent(pool, &row).await {
-            report.errors.push(InstallError {
+        match upsert_package_agent(pool, &row).await {
+            Ok(agent) => {
+                if let Err(e) =
+                    crate::area::set_package_area(pool, &agent.id, &reference.name).await
+                {
+                    report.errors.push(InstallError {
+                        reference: reference.to_string(),
+                        message: format!("could not set the agent's area: {e}"),
+                    });
+                }
+            }
+            Err(e) => report.errors.push(InstallError {
                 reference: reference.to_string(),
                 message: format!("could not register the agent: {e}"),
-            });
+            }),
         }
     }
 
@@ -266,6 +276,45 @@ mod tests {
         assert_eq!(
             row_ref(&pool, "alpha").await.as_deref(),
             Some("alpha@1.0.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_known_package_gets_its_area_and_an_owner_edit_survives_an_upgrade() {
+        let pool = test_pool().await;
+        let home = tempfile::tempdir().unwrap();
+        let v1 = agent_md("coder", "1.0.0", "");
+        let files: &[(&str, &[u8])] = &[
+            ("coder/1.0.0/agent.md", &v1),
+            ("coder/1.0.0/output.md", OUTPUT_MD),
+        ];
+        install_from(&pool, home.path(), files).await;
+        let area = || {
+            sqlx::query_scalar::<_, Option<String>>("SELECT area FROM agents WHERE name = 'coder'")
+        };
+        assert_eq!(
+            area().fetch_one(&pool).await.unwrap().as_deref(),
+            Some("coding")
+        );
+
+        sqlx::query("UPDATE agents SET area = 'review' WHERE name = 'coder'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let v2 = agent_md("coder", "1.1.0", "");
+        let files: &[(&str, &[u8])] = &[
+            ("coder/1.1.0/agent.md", &v2),
+            ("coder/1.1.0/output.md", OUTPUT_MD),
+        ];
+        let report = install_from(&pool, home.path(), files).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            row_ref(&pool, "coder").await.as_deref(),
+            Some("coder@1.1.0")
+        );
+        assert_eq!(
+            area().fetch_one(&pool).await.unwrap().as_deref(),
+            Some("review")
         );
     }
 

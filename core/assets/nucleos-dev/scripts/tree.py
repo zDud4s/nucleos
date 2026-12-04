@@ -371,13 +371,14 @@ def status_map() -> str:
     return "; ".join(f"{' and '.join(outcomes)} -> {status}" for status, outcomes in groups.items())
 
 
-def report_block(sections, kind: str, max_lines: int, handoff: str) -> list[str]:
-    """The packet's `## Report format`: `### all` plus `### file` (a node that writes) or `### message`."""
+def report_block(sections, kind: str, max_lines: int, handoff: str, node_id: str, tree_id: str) -> list[str]:
+    """The packet's `## Report format`: `### all`, `### file` (a node that writes) or `### message`, then `### template`."""
     where = "message" if kind == "review" else "file"
-    subs = subsections(sections, "Report format", ("all", where))
-    values = {"{max_lines}": str(max_lines), "{role}": kind, "{status_map}": status_map(), "{handoff}": handoff}
+    subs = subsections(sections, "Report format", ("all", where, "template"))
+    values = {"{max_lines}": str(max_lines), "{role}": kind, "{status_map}": status_map(), "{handoff}": handoff,
+              "<your node id>": node_id, "<the root id>": tree_id}
     out = []
-    for line in subs["all"] + subs[where]:
+    for line in subs["all"] + subs[where] + subs["template"]:
         for key, value in values.items():
             line = line.replace(key, value)
         out.append(line)
@@ -441,6 +442,20 @@ def posix(path) -> str:
     return str(path).replace("\\", "/")
 
 
+_POINTER_RANGE = re.compile(r":\d+(?:-\d+)?$")
+
+
+def pointer_paths(pointers) -> list[str]:
+    """The paths of `<path>:<start>-<end> - why` pointers, in order and without repeats: what the
+    daemon stores on the node (`work_nodes.pointers`). Blank entries and the word `none` are skipped."""
+    paths: list[str] = []
+    for pointer in pointers or []:
+        path = _POINTER_RANGE.sub("", pointer.split(" - ", 1)[0].strip()).replace("\\", "/")
+        if path and path != "none" and path not in paths:
+            paths.append(path)
+    return paths
+
+
 def run_prompt(args) -> dict:
     tree_id, manifest = open_manifest(args)
     branch = ts.get_branch(manifest, args.branch)
@@ -482,7 +497,7 @@ def run_prompt(args) -> dict:
         elif title == "Pointers":
             body = [*(args.pointers or ["none"]), ""]
         lines += [f"## {title}", *body]
-    report = report_block(sections, kind, cfg["report_max_lines"], handoff)
+    report = report_block(sections, kind, cfg["report_max_lines"], handoff, node_id, tree_id)
     lines += [
         "", "## Tree", f"Tree: {tree_id}", f"Branch: {args.branch}", f"Role: {kind}",
         f"Worktree: {branch['worktree'] or 'not opened yet'}",
@@ -494,8 +509,13 @@ def run_prompt(args) -> dict:
     target = ts.tree_dir(tree_id) / "prompts" / f"{node_id}.md"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8")
+    pointers = pointer_paths(args.pointers)
+    # The node exists already (the controller opened it before asking for the prompt), so the pointers
+    # reach its record through the `node_update` the controller makes from this payload.
+    mcp = [{"tool": "node_update", "args": {"id": node_id, "pointers": pointers}}] if pointers else []
     return {"verb": "prompt", "tree_id": tree_id, "node_id": node_id, "branch": args.branch, "kind": kind,
-            "prompt_file": str(target), "handoff_file": handoff, "prompt": text}
+            "prompt_file": str(target), "handoff_file": handoff, "prompt": text,
+            "pointers": pointers, "mcp": mcp}
 
 
 # --- partition --------------------------------------------------------------------------------

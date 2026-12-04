@@ -45,10 +45,8 @@ const n = (value: number | undefined, fallback: number) => Math.max(1, Math.floo
  * A placeholder that holds the height the content will take.
  *
  * `role="status"` + `aria-busy`: a polite announcement that something is on its
- * way. The reserved height (`--skeleton-lines`) is what stops the layout from
- * jumping when the data lands; a bare italic "loading…" reserves nothing. The
- * shimmer is a CSS animation that `prefers-reduced-motion` clamps to nothing, so
- * under reduced motion the shapes are simply still. Shaped variants draw
+ * way. The reserved height (`--skeleton-lines`) stops the layout from jumping when the data
+ * lands. The shimmer is clamped by `prefers-reduced-motion`. Shaped variants draw
  * `aria-hidden` bars under a visually hidden label; only `lines` shows the label.
  */
 export function Skeleton({
