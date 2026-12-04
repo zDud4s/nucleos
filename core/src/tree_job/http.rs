@@ -1697,6 +1697,124 @@ mod tests {
         assert_eq!(live, 2);
     }
 
+    /// A run row with `status`, attached to node `node` as its current run.
+    async fn give_node_a_run(pool: &SqlitePool, node: &str, status: &str) {
+        let run = sqlx::query("INSERT INTO runs (prompt, status, created_at) VALUES ('p', ?, ?)")
+            .bind(status)
+            .bind(CREATED)
+            .execute(pool)
+            .await
+            .unwrap()
+            .last_insert_rowid();
+        sqlx::query("UPDATE work_nodes SET run_id = ? WHERE id = ?")
+            .bind(run.to_string())
+            .bind(node)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// A verify ticket with one unit still queued; answers the ticket id.
+    async fn in_flight_ticket(pool: &SqlitePool) -> i64 {
+        use crate::verify::{runs, store as verify_store};
+        let run = runs::enqueue(
+            pool,
+            &runs::Request {
+                project_id: None,
+                worktree: "wt".to_owned(),
+                scope: "scope".to_owned(),
+                origin: "test".to_owned(),
+                origin_id: None,
+                requested_by: "test".to_owned(),
+                group_name: Some("core".to_owned()),
+                kind: Some("test".to_owned()),
+                argv: vec!["true".to_owned()],
+                fingerprint: None,
+                priority: 1,
+                weight: 1,
+                timeout_ms: 1000,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        let ticket = verify_store::insert_request(
+            pool,
+            &verify_store::NewRequest {
+                project_id: "p",
+                worktree: "wt",
+                kind: "test",
+                scope: "scope",
+                base: None,
+                priority: 1,
+                caller: "test",
+                note: None,
+                unclaimed: &[],
+            },
+        )
+        .await
+        .unwrap();
+        verify_store::set_plan(
+            pool,
+            ticket,
+            &[verify_store::PlannedUnit {
+                group: Some("core".to_owned()),
+                argv: vec!["true".to_owned()],
+                why: "test".to_owned(),
+                fingerprint: None,
+                cacheable: false,
+                run_id: Some(run.id),
+                cached_from: None,
+                skipped: None,
+            }],
+        )
+        .await
+        .unwrap();
+        ticket
+    }
+
+    #[tokio::test]
+    async fn a_fixing_branch_with_no_live_run_and_no_ticket_holds_no_global_slot() {
+        let state = test_state().await;
+        let fixing = with_node(branch(BRANCH, "fixing", CORE, &[CODE_PATH], None), NODE);
+        seed_job(&state.pool, JOB, "open", vec![fixing], &[]).await;
+        // Its run ended: the node still names it, but the run is no longer live.
+        give_node_a_run(&state.pool, NODE, "completed").await;
+
+        let live = project_live_branches(&state.pool, &project_root()).await;
+
+        assert_eq!(live, 0);
+    }
+
+    #[tokio::test]
+    async fn a_building_branch_with_a_live_run_holds_a_global_slot() {
+        let state = test_state().await;
+        let building = with_node(branch(BRANCH, "building", CORE, &[CODE_PATH], None), NODE);
+        seed_job(&state.pool, JOB, "open", vec![building], &[]).await;
+        give_node_a_run(&state.pool, NODE, "running").await;
+
+        let live = project_live_branches(&state.pool, &project_root()).await;
+
+        assert_eq!(live, 1);
+    }
+
+    #[tokio::test]
+    async fn a_gating_branch_with_a_ticket_in_flight_holds_a_global_slot() {
+        let state = test_state().await;
+        let ticket = in_flight_ticket(&state.pool).await;
+        let mut gating = with_node(branch(BRANCH, "gating", CORE, &[CODE_PATH], None), NODE);
+        gating
+            .extra
+            .insert("gate_ticket".to_owned(), json!({ "ticket": ticket, "head": "h" }));
+        seed_job(&state.pool, JOB, "open", vec![gating], &[]).await;
+        // Its run ended, the gate is what still consumes capacity.
+        give_node_a_run(&state.pool, NODE, "completed").await;
+
+        let live = project_live_branches(&state.pool, &project_root()).await;
+
+        assert_eq!(live, 1);
+    }
+
     #[test]
     fn the_global_cap_knob_defaults_to_four_and_parses() {
         assert_eq!(global_cap_from_yaml(""), 4);
