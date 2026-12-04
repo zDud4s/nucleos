@@ -20,7 +20,7 @@ fn digest_text(rows: &[&Proposal]) -> String {
     }
     let mut tools: Vec<(&str, usize)> = counts.into_iter().collect();
     // Stable, so equal counts keep the map's name order.
-    tools.sort_by(|a, b| b.1.cmp(&a.1));
+    tools.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
     let tools: Vec<String> = tools
         .iter()
         .map(|(tool, count)| format!("{tool} \u{d7}{count}"))
