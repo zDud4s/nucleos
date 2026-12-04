@@ -159,7 +159,12 @@ mod tests {
     }
 
     async fn refuse(state: &AppState, tool: &str) {
-        crate::proposals::create_refused_action(&state.pool, 1, None, tool, "no", None, None)
+        // A run holds at most one pending refusal (migration 0075), so each gets its own.
+        let run_id: i64 = sqlx::query_scalar("SELECT COUNT(*) + 1 FROM proposals")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        crate::proposals::create_refused_action(&state.pool, run_id, None, tool, "no", None, None)
             .await
             .unwrap();
     }
