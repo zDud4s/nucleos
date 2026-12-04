@@ -23,6 +23,9 @@ run as daemon runs, not in your session, so closing the laptop or dropping a tun
 stop them. If those tools are not offered in your session, fall back to `Agent` + `orchestrate`
 and say so.
 
+`tree_launch` needs a `title` and a `purpose` in plain language: what the work is and what it is
+for, for someone who has not read the spec.
+
 For "finish everything", call `spec_finish` with `project_root` set to the session's project root; the daemon refuses a call that names no spec and no project.
 
 ## The mandate stands
