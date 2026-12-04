@@ -27,7 +27,6 @@ import {
   ErrorNote,
   PageHeader,
   Panel,
-  Quiet,
   RefusalNote,
   RelativeTime,
   Row,
@@ -35,7 +34,9 @@ import {
   Section,
   Segmented,
   Skeleton,
+  StateView,
   StaleNote,
+  useDelayedLoading,
   usePaletteGroup,
   type PaletteGroup,
   Tip,
@@ -46,29 +47,21 @@ import "./calendar.css";
  * Calendar — a month or a week, the day you have selected, and the
  * notifications the calendar held back while you looked busy.
  *
- * **The grid selects and the sheet acts.** These were two disconnected halves:
- * a grid with no click on it, and below it a flat list of every occurrence in
- * the six-week window with four controls each. Now a cell selects a day, a
- * week slot selects a day and an hour, and the click opens `DaySheet` over the
- * grid as the one place anything is done — including drafting, which design
- * §6.14 asks for "inline no slot clicado".
+ * **The grid selects and the sheet acts.** A month cell selects a day, a week slot a day and an
+ * hour, and the click opens `DaySheet` over the grid as the one place anything is done, drafting
+ * included.
  *
- * **Both views, because the month cannot answer the questions the week can.**
- * Overlap lanes, the working-hours wash and a rule at the current minute all
- * need a vertical time axis; §6.14 asks for all three, and
- * `lib/calendar-grid.ts` had the arithmetic for every one of them written and
- * table-tested with no caller. `WeekGrid` is that caller.
+ * **Both views, because the month cannot answer what the week can:** overlap lanes, the
+ * working-hours wash and a rule at the current minute need a vertical time axis (`WeekGrid`, on
+ * the arithmetic in `lib/calendar-grid.ts`).
  *
- * **The DST badge is computed here, not asked for.** `GET /calendar/config`
- * carries no such field (`data/calendar.ts`'s header), so `dayHours` reads it
- * off the day itself via `lib/calendar-grid.ts`'s `dayBounds`/`hoursInSpan` —
- * a local calendar day whose real span is 23 or 25 hours, not 24.
+ * **The DST badge is computed here, not asked for.** `GET /calendar/config` carries no such field,
+ * so `dayHours` reads it off the day via `dayBounds`/`hoursInSpan`: a local day whose real span is
+ * 23 or 25 hours.
  *
- * **Dragging moves an occurrence**, which design §6.14's Notes deferred to v2
- * and the owner has since called in. It is an addition and never a
- * replacement: the `datetime-local` in `DaySheet` is still how an exact time
- * is named, and is the only way for anyone not using a mouse. What a drop
- * means lives in `calendar/drag.ts`, away from either grid.
+ * **Dragging moves an occurrence.** It never replaces the `datetime-local` in `DaySheet`, which is
+ * how an exact time is named and the only way without a mouse. What a drop means lives in
+ * `calendar/drag.ts`.
  */
 
 type View = "month" | "week";
@@ -76,16 +69,9 @@ type View = "month" | "week";
 /**
  * The two things about this page that are part of the location.
  *
- * Which view, and which day it is looking at. Everything else — the draft in
- * progress, whether the recurrence toggle is open — is genuinely transient and
- * has no business in a URL.
- *
- * It earns its place twice over. A calendar you can link to is worth having on
- * its own, and it is the only way the four surfaces worth photographing are
- * reachable at all: the screenshot harness navigates, and the week of a
- * transition is otherwise four clicks deep in state no `?path=` can express.
- * The inspector reached the same conclusion for the same reason — its own
- * shots became a reload rather than a click the harness had to fake.
+ * Which view, and which day. Everything else (the draft, the recurrence toggle) is transient and
+ * stays out of the URL. The screenshot harness navigates, so a linkable view is also the only way
+ * to reach, say, the week of a DST transition.
  */
 export interface CalendarSearch {
   view?: View;
@@ -113,18 +99,9 @@ function dayFromSearch(on: string | undefined): Date {
 }
 
 /**
- * A clock of its own, at design §6.14's 60 s.
- *
- * The page had none: `now` was a bare `new Date()` evaluated during render, so
- * the "now" reading advanced only when something *else* re-rendered the page
- * — in practice the busy poll, which ran at 3 s and was therefore quietly
- * acting as the clock. Two things were wrong with that. The reading was
- * hostage to an unrelated query's cadence, and the cadence itself was ten
- * times what the design asked for. With this here, `useBusy` could be slowed
- * to the 30 s §6.14 pairs it with.
- *
- * A minute is the resolution the reading actually has: the month draws a
- * progress track and the week a rule, and neither can show a second.
+ * A clock of its own, at 60 s, so the "now" reading does not depend on an unrelated query's
+ * re-renders (such as the busy poll). A minute is the resolution it has: the month draws a
+ * progress track and the week a rule.
  */
 export function useMinuteClock(period = 60_000): Date {
   const [now, setNow] = useState(() => new Date());
@@ -158,11 +135,8 @@ export function visibleWindow(anchor: Date, view: View): { from: string; to: str
 /**
  * What the page says it is showing, and how much of it.
  *
- * Counted over the period the label NAMES, which it was not: the query covers
- * the six weeks the grid draws, and the headline counted all of them while
- * saying "this month" — up to twelve days of other months folded into the
- * number. A month grid that overstates its own month is a small lie told on
- * every page load.
+ * Counted over the period the label NAMES: the query covers the six weeks the grid draws, which
+ * would fold up to twelve days of other months into "this month".
  */
 export function headline(
   rows: EventOccurrence[],
@@ -176,7 +150,12 @@ export function headline(
       ? rows
       : rows.filter((row) => placementOf(row).day.getMonth() === anchor.getMonth());
   const period = view === "week" ? "this week" : "this month";
-  return `${plural(inPeriod.length, "occurrence")} ${period} · working hours ${config.working_hours_start}–${config.working_hours_end}, ${config.default_tz}`;
+  return `${plural(inPeriod.length, "occurrence")} ${period}`;
+}
+
+/** The working-hours reading the headline's info icon carries, so the line itself stays a count. */
+export function workingHours(config: CalendarConfigView): string {
+  return `Working hours ${config.working_hours_start}–${config.working_hours_end}, ${config.default_tz}`;
 }
 
 export function Calendar() {
@@ -221,12 +200,8 @@ export function Calendar() {
   /**
    * Select a day — and say so in the location.
    *
-   * Paging published and selecting did not, which left `?on=` naming a day the
-   * page had stopped showing the moment anybody clicked a cell. A URL that is
-   * right until you touch the page is worse than one that was never there:
-   * copying the link would hand somebody a different day from the one on
-   * screen. The hour deliberately stays out of it — it seeds a draft and is
-   * gone the moment the draft is submitted.
+   * Otherwise `?on=` would name a day the page no longer shows. The hour deliberately stays out:
+   * it seeds a draft and is gone once the draft is submitted.
    */
   function select(slot: Slot) {
     setSelected(slot);
@@ -240,17 +215,11 @@ export function Calendar() {
   /**
    * The occurrence currently under the hand, and what a drop does with it.
    *
-   * Held here rather than in either grid because the grids are peers and the
-   * mutation is the page's: `DaySheet` owns the same write for its
-   * `datetime-local`, and two components asking for `useMoveOccurrence`
-   * separately would be two caches to invalidate.
+   * Held here, not in either grid, because the grids are peers and the mutation is the page's
+   * (two `useMoveOccurrence` callers would be two caches to invalidate).
    *
-   * React state and not only `dataTransfer`, because the payload has to be
-   * readable during `dragover` — which is where a drop target decides whether
-   * to light up — and every browser deliberately blanks `dataTransfer` on
-   * that event so a page cannot read what it is not yet holding. The transfer
-   * still carries the key, so the drag is a real drag to the operating system
-   * rather than a mousedown this page is pretending about.
+   * React state and not only `dataTransfer`: the payload must be readable during `dragover`, where
+   * browsers blank `dataTransfer`. The transfer still carries the key, so it is a real OS drag.
    */
   const [dragging, setDragging] = useState<EventOccurrence | null>(null);
   const move = useMoveOccurrence();
@@ -281,16 +250,14 @@ export function Calendar() {
   const busy = useBusy();
   const config = useCalendarConfig();
   const rows = events.data ?? [];
+  const showSkeleton = useDelayedLoading(events.data === undefined && !events.isError);
   const byDay = groupByLocalDay(rows);
 
   /**
    * Move the grid, and take the selection with it.
    *
-   * A selection left behind is the defect this avoids: page to December and
-   * the sheet would still be showing a day in August, with a heading that
-   * disagrees with everything on screen. The first of the period is the
-   * honest landing place — except when that period contains today, which is
-   * the day somebody paging back to *now* means.
+   * A selection left behind would show a day from another period. The first of the period is the
+   * landing place, except when the period contains today.
    */
   function goTo(next: Date, nextView: View = view) {
     setAnchor(next);
@@ -376,10 +343,6 @@ export function Calendar() {
 
   return (
     <>
-      {/* The page's kind, not a link: this IS the calendar, and a crumb that points at
-          the page you are on is a door to the room you are standing in. It is here so
-          that the heading can be spent on the period, which is the thing that changes. */}
-      <p className="mb-2 text-xs text-text-faint">Calendar</p>
       <PageHeader
         /*
           "August 2026" and not "Calendar". Paging is the gesture this page is used
@@ -388,11 +351,24 @@ export function Calendar() {
           is what the press changed, so the period takes the rank.
         */
         title={label}
-        headline={headline(rows, anchor, view, config.data)}
+        headline={
+          config.data === undefined ? undefined : (
+            <>
+              {headline(rows, anchor, view, config.data)}
+              <Tip name="Working hours" tip={workingHours(config.data)} />
+            </>
+          )
+        }
         reserveHeadline={config.data === undefined && !config.isError}
         actions={
           <div className="calendar-nav">
             <BusyIndicator busy={busy.data?.busy} />
+            {busy.data?.busy !== undefined && (
+              <Tip
+                name="About busy"
+                tip="If the calendar cannot be read, you count as free, so a notification is never held back by mistake."
+              />
+            )}
             <Segmented
               label="Calendar view"
               value={view}
@@ -430,7 +406,7 @@ export function Calendar() {
         )}
         {/* Last good data stays up when a refetch fails, but now says how old it is. */}
         {events.isError && rows.length > 0 && <StaleNote dataUpdatedAt={events.dataUpdatedAt} />}
-        {events.data === undefined && !events.isError && (
+        {showSkeleton && (
           // The grid's own geometry: the week's heads plus its 48rem body, or the month's
           // weekday strip over six rows of 7 day cells at the cell height.
           view === "week" ? (
@@ -538,20 +514,21 @@ function weekLabel(days: Date[]): string {
 function EventsError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote onRetry={onRetry}>
-      Could not reach the {DAEMON_NAME}: nothing is known about this period
-    </ErrorNote>
+    <StateView
+      kind="error"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about this period"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
   );
 }
 
 /**
  * A refusal on a drag, said next to the grid it happened on.
  *
- * Reported here and not inside the block that was dragged, because after a
- * failed move the block is back where it started and there is nothing left on
- * screen pointing at it — a message attached to it would appear in whichever
- * cell the person was no longer looking at. The `DaySheet` reports the same
- * write beside its own control, where there IS something to attach it to.
+ * Reported here and not inside the dragged block: after a failed move the block is back where it
+ * started, so a message attached to it would show in a cell nobody is looking at. `DaySheet`
+ * reports the same write beside its own control.
  */
 function MoveError({ error, onDismiss }: { error: unknown; onDismiss: () => void }) {
   return (
@@ -592,16 +569,18 @@ export function BusyIndicator({ busy }: { busy: boolean | undefined }) {
  */
 export function HeldNotifications() {
   const pending = usePendingNotifications();
+  const showPending = useDelayedLoading(pending.data === undefined && !pending.isError);
   const rows = pending.data ?? [];
   const held = rows.filter(isHeld);
   const released = rows.filter((row) => !isHeld(row));
 
   return (
     <Panel title="Held notifications" variant="dim">
-      <Tip name="About the calendar" tip="If the calendar cannot be read, you count as free, so a notification is never held back by mistake." />
       {pending.isError && rows.length === 0 && <NotificationsError error={pending.error} />}
-      {pending.data !== undefined && rows.length === 0 && <Quiet says="nothing has been held." />}
-      {pending.data === undefined && !pending.isError && <NotificationsSkeleton />}
+      {pending.data !== undefined && rows.length === 0 && (
+        <StateView kind="empty" size="inline" title="Nothing has been held" />
+      )}
+      {showPending && <NotificationsSkeleton />}
       {/*
         `level={3}`, because the `Panel` above already titles this region with
         an `h2`. A section heading announced as a sibling of the panel that
@@ -671,14 +650,23 @@ function NotificationsSkeleton() {
 
 function NotificationsError({ error }: { error: unknown }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
-  return <ErrorNote>Could not reach the {DAEMON_NAME}: nothing is known about held notifications</ErrorNote>;
+  return (
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about held notifications"
+    />
+  );
 }
 
 function NotificationRow({ row }: { row: PendingNotification }) {
   return (
     <Row className="calendar-notification">
       <span className="calendar-notification-kind">{row.kind}</span>
-      <p className="calendar-notification-summary">{row.summary}</p>
+      <p className="calendar-notification-summary" title={row.summary}>
+        {row.summary}
+      </p>
       <RelativeTime at={row.queued_at} />
     </Row>
   );

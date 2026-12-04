@@ -234,11 +234,7 @@ describe("RunDetail — what it was told", () => {
 
     await renderApp({ initialPath: "/runs/5" });
 
-    expect(
-      await screen.findByText(
-        "This kind of run is briefed without a trace.",
-      ),
-    ).toBeDefined();
+    expect(await screen.findByTitle("This kind of run is briefed without a trace.")).toBeDefined();
     expect(screen.queryByRole("heading", { name: "Shown to the run" })).toBeNull();
   });
 
@@ -256,9 +252,7 @@ describe("RunDetail — what it was told", () => {
     await renderApp({ initialPath: "/runs/5" });
 
     expect(
-      await screen.findByText(
-        "The briefing trace is past its retention window and was deleted.",
-      ),
+      await screen.findByTitle("The briefing trace is past its retention window and was deleted."),
     ).toBeDefined();
   });
 
@@ -276,9 +270,7 @@ describe("RunDetail — what it was told", () => {
     await renderApp({ initialPath: "/runs/5" });
 
     expect(
-      await screen.findByText(
-        "Nothing was on offer: no approved knowledge in scope.",
-      ),
+      await screen.findByTitle("Nothing was on offer: no approved knowledge in scope."),
     ).toBeDefined();
   });
 
@@ -333,7 +325,7 @@ describe("RunDetail — the gate", () => {
     expect(await screen.findByText("claude · sonnet · high")).toBeDefined();
     expect(screen.getByText("claude · haiku · low", { exact: false })).toBeDefined();
     expect(screen.getByText("shadow")).toBeDefined();
-    expect(screen.getByText("differs from what ran")).toBeDefined();
+    expect(screen.getByTitle("Differs from what ran")).toBeDefined();
   });
 
   it("says a shadow advice matched when it did", async () => {
@@ -348,7 +340,7 @@ describe("RunDetail — the gate", () => {
       ),
     );
     await renderApp({ initialPath: "/runs/5" });
-    expect(await screen.findByText("matched what ran")).toBeDefined();
+    expect(await screen.findByTitle("Matches what ran")).toBeDefined();
   });
 
   it("says when the router gave no usable advice, and lists what had already failed", async () => {
@@ -360,8 +352,8 @@ describe("RunDetail — the gate", () => {
       ),
     );
     const first = await renderApp({ initialPath: "/runs/5" });
-    expect(await screen.findByText("No usable advice; ran as configured.")).toBeDefined();
-    expect(screen.getByText("Already failed on this item: sonnet@low, opus")).toBeDefined();
+    expect(await screen.findByTitle("No usable advice; ran as configured")).toBeDefined();
+    expect(screen.getByText("Failed before: sonnet@low, opus")).toBeDefined();
     expect(screen.queryByText("Router advised")).toBeNull();
     first.unmount?.();
   });
@@ -369,7 +361,7 @@ describe("RunDetail — the gate", () => {
   it("renders no router section when every field is null", async () => {
     daemon.apiFetch.mockImplementation(detailFetch(detail(), NO_TAIL, []));
     await renderApp({ initialPath: "/runs/5" });
-    await screen.findByText("This run");
+    await screen.findByText("Details");
     expect(screen.queryByText("Ran with")).toBeNull();
     expect(screen.queryByText("Router advised")).toBeNull();
   });
@@ -397,7 +389,7 @@ describe("RunDetail — the gate", () => {
     expect(screen.queryByText(/gate failed/i)).toBeNull();
     // And it does not borrow the passing tone either: nothing measured this.
     expect(screen.queryByText(/gate passed/i)).toBeNull();
-    expect(screen.getByText(/Nothing measured: no gate configured/)).toBeDefined();
+    expect(screen.getByTitle("Nothing measured: no gate configured")).toBeDefined();
   });
 
   it("draws the chain of a run that was continued and opens a leg on click", async () => {
@@ -453,7 +445,7 @@ describe("RunDetail — the gate", () => {
     daemon.apiFetch.mockImplementation(detailFetch(detail({ part_of: null }), NO_TAIL, []));
 
     await renderApp({ initialPath: "/runs/5" });
-    await screen.findByText("This run");
+    await screen.findByText("Details");
 
     expect(screen.queryByText(/^Part of /)).toBeNull();
   });
@@ -475,7 +467,7 @@ describe("RunDetail — the gate", () => {
 
 describe("RunDetail — why it stopped", () => {
   /**
-   * §9's first requirement, and the one the whole block exists to satisfy: this
+   * The first requirement, and the one the whole block exists to satisfy: this
    * panel and the gate panel above it must not read as the same thing.
    *
    * "Gate" above is a test suite's exit code — a verdict about the CODE. Here,
@@ -528,12 +520,12 @@ describe("RunDetail — why it stopped", () => {
     // `RunDetail.tsx` lifts block 3 (the tail) to the top of a live run; the judge's block,
     // appended last, must not have shifted which block that is.
     const tail = (await screen.findByText("Live output")).closest("section") as HTMLElement;
-    const facts = screen.getByText("This run").closest("section") as HTMLElement;
+    const facts = screen.getByText("Details").closest("section") as HTMLElement;
     expect(tail.compareDocumentPosition(facts) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   /**
-   * §9: nothing is rendered for a live run except that it is still going.
+   * Nothing is rendered for a live run except that it is still going.
    *
    * The two kind-specific blocks are asserted ABSENT rather than left unchecked,
    * because a timeout verdict on a run still going would be a statement about a
@@ -559,7 +551,7 @@ describe("RunDetail — why it stopped", () => {
     // Scoped to this panel and not to the page. "Exit code" is also a label in
     // the facts panel above, so a bare `queryByText` here asserts something
     // about a block this test is not about — and fails for a reason that has
-    // nothing to do with §9. Found by writing it the loose way first.
+    // nothing to do with this block.
     const panel = screen.getByText("Why it stopped").closest("section");
     expect(panel).not.toBeNull();
     expect(within(panel as HTMLElement).queryByText(/silence ceiling/)).toBeNull();
@@ -567,7 +559,7 @@ describe("RunDetail — why it stopped", () => {
   });
 
   /**
-   * §5.3, and it is the difference between an absence and a silence. An empty
+   * It is the difference between an absence and a silence. An empty
    * list is the same shape whether the mode records nothing or the run simply
    * asked for nothing, and only one of those is worth a person's attention.
    */
@@ -583,11 +575,11 @@ describe("RunDetail — why it stopped", () => {
 
     await renderApp({ initialPath: "/runs/5" });
 
-    expect(await screen.findByText(/no tool gate decisions recorded/)).toBeDefined();
+    expect(await screen.findByTitle(/no tool gate decisions recorded/)).toBeDefined();
   });
 
   /**
-   * §6. The verdict a person can act on is which ceiling fired, and `silence`
+   * The verdict a person can act on is which ceiling fired, and `silence`
    * is only claimable because the wall clock was nowhere near — which is what
    * the sentence has to convey, in minutes, without ever naming a `wall`
    * verdict the daemon cannot support.
@@ -616,9 +608,9 @@ describe("RunDetail — why it stopped", () => {
 
     await renderApp({ initialPath: "/runs/5" });
 
-    expect(await screen.findByText(/32 minutes against a 30 minutes silence ceiling/)).toBeDefined();
-    expect(screen.getByText(/120 minutes wall clock/)).toBeDefined();
-    expect(screen.getByText(/It went quiet/)).toBeDefined();
+    expect(await screen.findByText(/32 minutes, silence ceiling 30 minutes/)).toBeDefined();
+    expect(screen.getByText(/wall clock 120 minutes/)).toBeDefined();
+    expect(screen.getByText(/went quiet/)).toBeDefined();
   });
 
   /**
@@ -696,7 +688,7 @@ describe("RunDetail — the live tail", () => {
 
     await renderApp({ initialPath: "/runs/5" });
 
-    expect(await screen.findByText(/recorded/)).toBeDefined();
+    expect(await screen.findByText(/Recorded/)).toBeDefined();
     // The output is not missing — it is in `runs.stdout`. A retry would achieve
     // nothing, so nothing on screen offers one.
     expect(screen.queryByText(/unreachable/)).toBeNull();
@@ -889,7 +881,7 @@ describe("RunDetail — the prompt budget", () => {
 
     await renderApp({ initialPath: "/runs/5" });
 
-    expect(await screen.findByText("This run did not record what went into its prompt.")).toBeDefined();
+    expect(await screen.findByTitle("This run did not record what went into its prompt")).toBeDefined();
     expect(screen.queryByText(/estimate: what we wrote/)).toBeNull();
   });
 });
@@ -910,7 +902,7 @@ describe("RunDetail - a chat turn", () => {
 
     await renderApp({ initialPath: "/runs/5" });
 
-    await screen.findByText("This run");
+    await screen.findByText("Details");
     expect(screen.queryByRole("link", { name: "See the conversation" })).toBeNull();
   });
 });

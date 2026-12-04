@@ -19,12 +19,25 @@ import {
   type ResolveOutcome,
 } from "../data/autopilot";
 import type { ProjectSummary } from "../data/system";
-import { Badge, Button, ConfirmButton, Count, ErrorNote, Inset, Panel, Quiet, RefusalNote, RelativeTime, Tip } from "../ui";
+import {
+  Badge,
+  Button,
+  ConfirmButton,
+  Count,
+  ErrorNote,
+  Inset,
+  Panel,
+  RefusalNote,
+  RelativeTime,
+  Skeleton,
+  StateView,
+  Tip,
+  useDelayedLoading,
+} from "../ui";
 import { DecisionDialog } from "./AutopilotJudge";
 
 /**
- * Spec B (`<state_dir>/specs/2026-09-27-autopilot-juiz-resolve-bloqueios-design.md`, D11), one project:
- * whether the resolver observes or decides, how far it is from its bar, and the queue that gets
+ * One project: whether the resolver observes or decides, how far it is from its bar, and the queue that gets
  * it there. The data warning comes first and is not folded away; the enforce risk (section 5) is
  * on screen whenever enforce could be chosen, and the button names it.
  */
@@ -42,10 +55,11 @@ export function ResolvePanel({
   const setOutcome = useSetResolutionOutcome(projectId);
   /** Whether the dialog for turning observing on is open: it sends data off this computer. */
   const [asking, setAsking] = useState(false);
+  const showSkeleton = useDelayedLoading(projectId !== null && status.data === undefined && !status.isError);
   if (projectId === null) {
     return (
       <Panel title="Resolving blocks">
-        <Quiet says="Choose a project above." />
+        <p className="ap-note">Choose a project above.</p>
       </Panel>
     );
   }
@@ -55,13 +69,22 @@ export function ResolvePanel({
   const enforceShut = project?.mode !== "active" || readiness?.ready !== true;
   const rows = queue.data ?? [];
   return (
-    <Panel title="Resolving blocks" aside={<span className="ap-project-name">{projectId}</span>}>
+    <Panel
+      title="Resolving blocks"
+      aside={<span className="ap-project-name">{projectId}</span>}
+      tip={<Tip persist name="About resolving blocks" tip={<span id="resolve-data-warning">{RESOLVE_DATA_WARNING}</span>} />}
+    >
+      {status.isError && status.data === undefined && (
+        <StateView
+          kind="error"
+          size="inline"
+          title={`Could not reach the ${DAEMON_NAME}`}
+          detail="Nothing is known about the resolver"
+        />
+      )}
+      {showSkeleton && <Skeleton label="Reading the resolver" variant="block" height="2.75rem" />}
       {readiness !== undefined && <p className="ap-note">{readReadiness(readiness)}</p>}
       <div className="ap-actions">
-        <Tip persist name="About resolving blocks" tip={<span id="resolve-data-warning">{RESOLVE_DATA_WARNING}</span>} />
-        {mode !== "off" && (
-          <Tip persist name="Risk of letting the resolver decide" tip={<span id="resolve-enforce-risk">{RESOLVE_ENFORCE_RISK}</span>} />
-        )}
         {mode === "off" ? (
           // Turning it on sends data off the machine, so it asks in a dialog, like the judge's watching.
           <Button
@@ -91,11 +114,14 @@ export function ResolvePanel({
             onConfirm={() => setMode.mutate({ project_id: projectId, judge_resolve: "enforce" })}
           />
         )}
+        {mode !== "off" && (
+          <Tip persist name="Risk of letting the resolver decide" tip={<span id="resolve-enforce-risk">{RESOLVE_ENFORCE_RISK}</span>} />
+        )}
       </div>
       {setMode.isError && <ResolveRefusal error={setMode.error} />}
-      {/* An empty queue is one quiet line; the heading and its count appear with the first block. */}
+      {/* An empty queue is one inline state; the heading and its count appear with the first block. */}
       {queue.data !== undefined && rows.length === 0 && (
-        <Quiet says="Nothing waiting" />
+        <p className="ap-note">Nothing waiting</p>
       )}
       {rows.length > 0 && (
         <>

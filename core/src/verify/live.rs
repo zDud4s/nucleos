@@ -13,6 +13,7 @@ pub(crate) type Source = Arc<dyn Fn() -> Option<VerifyConfig> + Send + Sync>;
 #[derive(Clone, Copy)]
 struct Good {
     capacity: u32,
+    max_concurrent_units: u32,
     unit_timeout_seconds: u64,
 }
 
@@ -26,6 +27,7 @@ impl Limits {
         Self {
             good: Mutex::new(Good {
                 capacity: initial.capacity,
+                max_concurrent_units: initial.max_concurrent_units,
                 unit_timeout_seconds: initial.unit_timeout_seconds,
             }),
             source,
@@ -44,6 +46,7 @@ impl Limits {
             match config.check() {
                 Ok(()) => {
                     good.capacity = config.capacity;
+                    good.max_concurrent_units = config.max_concurrent_units;
                     good.unit_timeout_seconds = config.unit_timeout_seconds;
                 }
                 Err(error) => {
@@ -57,6 +60,13 @@ impl Limits {
     /// The machine-wide weight capacity, never below 1.
     pub(crate) fn capacity(&self) -> i64 {
         i64::from(self.refresh().capacity).max(1)
+    }
+
+    /// The global cap on units running at once, never below 1.
+    pub(crate) fn max_concurrent_units(&self) -> usize {
+        usize::try_from(self.refresh().max_concurrent_units)
+            .unwrap_or(usize::MAX)
+            .max(1)
     }
 
     /// The default per-unit timeout, in seconds.
@@ -118,6 +128,24 @@ mod tests {
         *cell.lock().unwrap() = None;
         assert_eq!(limits.capacity(), 8);
         assert_eq!(limits.unit_timeout_seconds(), 600);
+    }
+
+    #[test]
+    fn max_concurrent_units_follows_the_source_and_never_drops_below_one() {
+        let (cell, source) = shared(None);
+        let limits = Limits::new(&VerifyConfig::default(), source);
+        assert_eq!(limits.max_concurrent_units(), 3);
+        *cell.lock().unwrap() = Some(VerifyConfig {
+            max_concurrent_units: 5,
+            ..VerifyConfig::default()
+        });
+        assert_eq!(limits.max_concurrent_units(), 5);
+        // Zero fails `check`: the 5 stays.
+        *cell.lock().unwrap() = Some(VerifyConfig {
+            max_concurrent_units: 0,
+            ..VerifyConfig::default()
+        });
+        assert_eq!(limits.max_concurrent_units(), 5);
     }
 
     #[test]

@@ -26,7 +26,9 @@ import {
   type RunSearchResult,
 } from "../data/runs";
 import { MachinePicker, useNewWorkMachine } from "../chats/MachinePicker";
+import { useCentralProjects } from "../data/central";
 import { useMachines } from "../data/machines";
+import { useLaunchTarget } from "./LaunchTarget";
 import { useAccounts } from "../data/accounts";
 import {
   useCreatePreset,
@@ -67,8 +69,10 @@ import {
   StaleNote,
   Select,
   StateBadge,
+  StateView,
   Switch,
   Radio,
+  useDelayedLoading,
 } from "../ui";
 import "./runs.css";
 
@@ -89,18 +93,11 @@ registerPrefetcher("/runs", (qc) =>
 /**
  * The run index: what has run, what is running, and the two ways to start one.
  *
- * The filters live in the **route**, not in component state, and that is the
- * one structural decision on this page. A filtered list whose filters are local
- * state cannot be linked to, cannot be returned to after opening a run, and
- * loses itself on every remount — and the shell's whole posture is that where
- * you are is a fact about the app rather than about a component that happens to
- * still be mounted. The query key is built from the same object the route
- * validated, so the URL and the cache entry cannot disagree.
+ * The filters live in the **route**, not in component state, so a filtered list
+ * can be linked to and survives a remount. The query key is built from the same
+ * object the route validated, so the URL and the cache entry cannot disagree.
  *
- * The list is the page. Starting a run is a gesture made now and then, so it
- * lives behind the header's **New run** rather than in a column that sat beside
- * the list permanently and weighed more than it — an empty form was the heaviest
- * thing on a screen whose job is to say what has happened.
+ * Starting a run lives behind the header's **New run**, not in a permanent column.
  */
 
 /** The four filters, as the route spells them, and whether chat turns are shown. */
@@ -110,9 +107,9 @@ export interface RunSearch {
   mode?: string;
   q?: string;
   /**
-   * `show` puts conversation turns back in the list. Absent hides them — the
-   * owner's decision of 2026-10-11: a turn per message would drown the work
-   * that runs on its own, while the runs a chat starts stay, tagged with it.
+   * `show` puts conversation turns back in the list. Absent hides them: a turn per
+   * message would drown the work that runs on its own, while the runs a chat
+   * starts stay, tagged with it.
    */
   chats?: "show";
 }
@@ -120,9 +117,7 @@ export interface RunSearch {
 /**
  * What `/runs` accepts in its search params.
  *
- * Nothing is trusted: this runs on whatever is in the location, which on a
- * desktop shell is whatever the last navigation wrote and, one day, whatever a
- * deep link carries. A non-string is dropped rather than coerced, and a blank
+ * Nothing is trusted: this runs on whatever is in the location. A non-string is dropped rather than coerced, and a blank
  * is dropped too — `?status=` would ask the daemon for runs whose status is the
  * empty string and get back a list that reads on screen as *there are no runs*.
  */
@@ -189,12 +184,10 @@ export function Runs() {
     });
   }
 
-  // Focus goes back to the control that opened the dialog, which is the standard
-  // the project switcher set: a dialog that closes and drops focus on `<body>`
-  // leaves a keyboard user at the top of the document. Done here, after the
-  // close, because Radix hands focus back only to a `Dialog.Trigger` and this
-  // dialog is controlled by the page (and a click does not focus a button in
-  // every browser).
+  // Focus goes back to the control that opened the dialog: a dialog that closes and
+  // drops focus on `<body>` strands a keyboard user. Done here, after the close,
+  // because Radix hands focus back only to a `Dialog.Trigger` and this dialog is
+  // controlled by the page (and a click does not focus a button in every browser).
   const wasComposing = useRef(false);
   useEffect(() => {
     if (wasComposing.current && !composing) document.getElementById(openerId)?.focus();
@@ -205,7 +198,7 @@ export function Runs() {
     setComposing(false);
   }
 
-  // #3/#4: the palette offers the page's two verbs, and the keys it prints are bound here.
+  // The palette offers the page's two verbs, and the keys it prints are bound here.
   const openComposer = () => setComposing(true);
   usePaletteGroup({
     id: "runs-actions",
@@ -273,6 +266,7 @@ export function Runs() {
           filtered={isFiltered(filters)}
           filters={filters}
           onCompose={composing ? undefined : () => setComposing(true)}
+          onClear={() => applyFilters({ project: undefined, status: undefined, mode: undefined, q: undefined })}
         />
       )}
     </>
@@ -303,14 +297,11 @@ const SEARCH_DEBOUNCE_MS = 350;
 /**
  * What each status segment holds, as the text beside its label.
  *
- * Read off the rows already loaded and not asked of the daemon: `GET /runs` has
- * no count route, and a second query per segment for a figure beside a label is
- * not worth a poll. So it is a reading of *this list* — it follows the search
- * and the project, it is the loaded page's, and a `+` says an older page may
- * hold more. Zero is left unsaid: an empty segment is just its label, and while
- * another status is pressed the other segments are empty by construction, not
- * because nothing ran. A conversation counts as running when any turn of it is
- * (the same reading its state cell gives), so the number matches the rows.
+ * Read off the rows already loaded: `GET /runs` has no count route. So it is a
+ * reading of *this list* (follows the search and project; a `+` says an older page
+ * may hold more). Zero is left unsaid: while another status is pressed the other
+ * segments are empty by construction, not because nothing ran. A conversation
+ * counts as running when any turn of it is, so the number matches the rows.
  */
 function scopeCounts(rows: RunSearchResult[], more: boolean): Record<string, string> {
   const counts: Record<string, string> = {};
@@ -324,17 +315,12 @@ function scopeCounts(rows: RunSearchResult[], more: boolean): Record<string, str
 /**
  * The filters, bound to the route, on one line.
  *
- * The search box (a `ListFilter`, which owns `/` and Escape), then the status
- * scope as one joined control, then **More filters** pinned to the far end. The
- * scope is `ModeSwitch`'s own track and segment (`.ui-switch`), with
- * `aria-pressed` as a chip has: none pressed is "all". Pressing a segment and
- * the selects commit on change; the text commits once typing rests, since a
- * navigation per keystroke would put a history entry behind every letter.
- * Project, mode, the other statuses and the chat turns sit behind one
- * `Disclosure`, open on arrival when any of them is in force.
- *
- * Below 60rem the groups wrap whole — the search takes a line, the scope and the
- * disclosure share the next — and never mid-group (`runs.css`).
+ * The scope is `ModeSwitch`'s own track and segment (`.ui-switch`), with
+ * `aria-pressed` as a chip has: none pressed is "all". Segments and selects
+ * commit on change; the text commits once typing rests, since a navigation per
+ * keystroke would put a history entry behind every letter. Project, mode, the
+ * other statuses and the chat turns sit behind one `Disclosure`, open on arrival
+ * when any of them is in force. Below 60rem the groups wrap whole (`runs.css`).
  */
 function RunFilterBar({
   filters,
@@ -397,8 +383,6 @@ function RunFilterBar({
 
   // Every filter in force besides the text, so the search's Clear says how many
   // it will turn off: it is `clearAll`, which also drops a project and a mode.
-  // (One Clear, here; the old second "Clear filters" for a project or a mode on
-  // its own is no longer needed.)
   const inForce = [filters.status, filters.project, filters.mode].filter(
     (value): value is string => value !== undefined,
   );
@@ -553,6 +537,7 @@ function RunList({
   filtered,
   filters,
   onCompose,
+  onClear,
 }: {
   rows: RunSearchResult[] | undefined;
   older: OlderPages;
@@ -560,50 +545,46 @@ function RunList({
   filters: RunFilters;
   /** Opens the New run panel; absent while it is already open. */
   onCompose: (() => void) | undefined;
+  /** Drops every filter; offered by the filtered-empty state. */
+  onClear: (() => void) | undefined;
 }) {
-  if (rows === undefined) return <Skeleton label="Loading runs" variant="row" count={6} />;
+  const showSkeleton = useDelayedLoading(rows === undefined);
+  if (rows === undefined) return showSkeleton ? <Skeleton label="Loading runs" variant="row" count={6} /> : null;
 
   if (rows.length === 0) {
-    return (
-      <Quiet
-        says={filtered ? "Nothing matches those filters" : "No runs yet"}
+    return filtered ? (
+      <StateView
+        kind="empty"
+        title="Nothing matches those filters"
+        detail="The index has runs, none of them these"
         action={
-          !filtered && onCompose !== undefined ? (
+          onClear !== undefined ? (
+            <Button onClick={onClear}>Clear filters</Button>
+          ) : undefined
+        }
+      />
+    ) : (
+      <StateView
+        kind="empty"
+        title="No runs yet"
+        detail="Jobs and the autopilot start runs too"
+        action={
+          onCompose !== undefined ? (
             <Button intent="go" onClick={onCompose}>
               New run
             </Button>
           ) : undefined
         }
-      >
-        {filtered ? (
-          <p>
-            The {DAEMON_NAME} has runs, but none of them match. Clear the filters
-            above to see the whole index: an empty filtered list is not an empty
-            machine.
-          </p>
-        ) : (
-          <p>
-            A run is one task handed to the AI tool. Start one with New run, or
-            save a request as a preset and start it from there. Jobs and the
-            autopilot create runs too, and they appear here alongside the ones
-            you ask for.
-          </p>
-        )}
-      </Quiet>
+      />
     );
   }
 
-  // Attention first, then history. A run that waits on a person and a run that
-  // is still moving are the two things on this page that can change under the
-  // reader's eyes or need them, so they lift out of the pile into rows of their
-  // own, and the table under them is what has already happened, by day.
+  // Attention first, then history: runs awaiting approval and runs still moving lift
+  // out into rows of their own; the table under them is what has already happened.
   //
-  // Only on the unfiltered index. A filter is an answer to one question, and
-  // splitting its answer into "Needs you / Moving / the rest" would answer a
-  // different one: pressing Failed wants the failures in one table, and a search
-  // wants its matches in one. So a filtered list is the history table alone —
-  // still by day, since the day is still the thing that dates a row — and every
-  // run, whatever its state, is a row of it. Nothing is ever drawn in both.
+  // Only on the unfiltered index: a filtered list is one answer, so it is the
+  // history table alone (still by day) and every run is a row of it. Nothing is
+  // ever drawn in both.
   const split = filtered ? { waiting: [], moving: [], rest: rows } : partition(rows);
   const attention = split.waiting.length + split.moving.length > 0;
   const now = Date.now();
@@ -752,11 +733,8 @@ function groupByDay(rows: RunSearchResult[], now: number): DayGroup[] {
 /**
  * The history: one column header, then a box of rows per day.
  *
- * The header and every row share one grid (`--runs-cols`), which is the point of
- * the redesign: the old rows were two-line blocks whose title spanned the
- * columns above it, so the header named columns the rows did not have. Now
- * each row's cells sit in the header's columns, and the run id is the second
- * line of the title cell, where it is a handle for the run named above it.
+ * The header and every row share one grid (`--runs-cols`), so each row's cells sit
+ * in the header's columns; the run id is the second line of the title cell.
  *
  * `level` is the day heading's rank: under the "History" section when there is an
  * attention region above it, directly under the page's title when there is not.
@@ -850,9 +828,8 @@ function RunCells({
 /** One run as a row: also what a conversation's turns are drawn with (`kind="turn"`). */
 function RunRow({ row, kind }: { row: RunSearchResult; kind: RowKind }) {
   // A turn nested in a conversation is not part of the polled index and stays still.
-  // What ran is a cell of the facts, not a line of its own: it is a fact every
-  // routed row has, and a third line under every row made the whole list a
-  // third taller to say it.
+  // What ran is a cell of the facts, not a line of its own: a third line under every
+  // row made the whole list a third taller.
   const ran = routeTriple([row.model, row.effort]);
   const cost = costOf(row);
   return (
@@ -917,7 +894,7 @@ function When({ at, since }: { at: string; since: boolean }) {
 }
 
 /**
- * One row per conversation, its turns one click away (owner's open question 5).
+ * One row per conversation, its turns one click away.
  * The row is the folded `GET /runs?group=chat` row; the turns are not fetched
  * until it is opened.
  */
@@ -1021,15 +998,11 @@ function ConversationTurns({
  * Where a shadow router disagreed with what ran.
  *
  * What ran is already a column of the row (`RunRow`), so this is only the extra
- * line under the title, and only when the advice differs: a matching one is the
- * normal case and would be a line on every row. The "→" prefix and the italic
- * (see `.runs-row-route-advice`) are what set it apart from the facts beside it
- * now that it is no longer a quieter *colour* — faint text failed the contrast
- * floor.
+ * line under the title, and only when the advice differs. The "→" prefix and the
+ * italic (see `.runs-row-route-advice`) set it apart, not a quieter colour: faint
+ * text failed the contrast floor.
  *
- * The router's report across all runs lives on System → Health, not here: it
- * ignores this page's filters and serves a config decision (shadow to apply, per
- * surface, in `router.yaml`) rather than reading the list.
+ * The router's report across all runs lives on System → Health, not here.
  */
 function RouteAdvice({ row }: { row: RunSearchResult }) {
   const differs =
@@ -1052,12 +1025,10 @@ function RouteAdvice({ row }: { row: RunSearchResult }) {
 /**
  * A row's state, and the one state that gets no badge.
  *
- * Exceptions dominate and the normal recedes (PRODUCT.md, principle 2). A run
- * that completed is what nearly every row is, and a column of blue pills made
- * the failure among them one more pill. So `completed` is the map's own word in
- * quiet text, and the badge column is coloured only where something is
- * happening or went wrong. The map itself is untouched — other surfaces show a
- * single run, where its outcome is the point.
+ * Exceptions dominate and the normal recedes: `completed` is the map's own word in
+ * quiet text, and the badge column is coloured only where something is happening
+ * or went wrong. The map itself is untouched — other surfaces show a single run,
+ * where its outcome is the point.
  */
 function RunState({ status }: { status: string }) {
   if (status === "completed") {
@@ -1073,10 +1044,9 @@ function RunState({ status }: { status: string }) {
 /**
  * What the cost cell says.
  *
- * Absent is not zero: a run the ledger never priced has no cost recorded, which
- * is a different fact from one that was free. But a run that has not finished
- * has not been priced *yet*, and "cost not recorded" on it read as a gap in the
- * ledger — so an unsettled run's cell is empty until there is something to say.
+ * Absent is not zero: a run the ledger never priced is a different fact from one
+ * that was free. But an unfinished run has not been priced *yet*, so its cell is
+ * empty until there is something to say.
  */
 function costOf(row: RunSearchResult): string {
   if (runIsAlive(row.status) || row.completed_at === null) return "";
@@ -1128,13 +1098,11 @@ interface RunDraft {
  * `shadow` by default: the least consequential mode the núcleo accepts from
  * this form as it opens.
  *
- * Verified in `core/src/runs.rs` rather than assumed. With no project and no
- * cwd, `create_run` asks a project's autopilot mode only when there IS a
- * project (`runs_unattended(&req.mode) && let Some(project)`), and
- * `create_run_with` rejects only `worktree` for a missing project or cwd — so
- * a shadow run from the empty form is accepted, and it cannot act. `real` was
- * the old default, which made the one mode with nothing between the run and a
- * checkout the one a person got by not choosing.
+ * With no project and no cwd, `create_run` asks a project's autopilot mode only
+ * when there IS a project, and `create_run_with` rejects only `worktree` for a
+ * missing project or cwd — so a shadow run from the empty form is accepted, and
+ * it cannot act. The default must not be `real`, the mode with nothing between
+ * the run and a checkout.
  */
 const EMPTY_DRAFT: RunDraft = {
   prompt: "",
@@ -1149,7 +1117,6 @@ const EMPTY_DRAFT: RunDraft = {
 /**
  * The New run dialog, opened from the header.
  *
- * A modal: the owner's call (2026-10-21), reversing the earlier inline panel.
  * The dialog's content unmounts on close, so the half-written request lives
  * here, in the panel, which stays mounted on the page: closing and reopening
  * finds the draft as it was, and a started run clears it.
@@ -1202,8 +1169,7 @@ function NewRunPanel({
  * One draft, two destinations: start it now, or save it under a name.
  *
  * The same body goes to `POST /runs` and to `POST /presets` — a preset *is* the
- * run request with a name attached — so a second form for saving one would be
- * the same fields twice, drifting apart the first time a field is added.
+ * run request with a name attached.
  */
 function NewRunForm({
   projects,
@@ -1268,35 +1234,53 @@ function NewRunForm({
   // `off` (`core/src/runs.rs`, 422). Said before the press, from the project's
   // own reading, so the default mode is never a refusal waiting to happen.
   const chosen = projects?.find((candidate) => candidate.project_id === project);
+  // A project of the central registry is launched through its holder: the picker below takes it
+  // over first when another node is chosen. Anything else keeps the plain machine picker.
+  const registry = useCentralProjects().data?.projects;
+  const launch = useLaunchTarget(
+    chosen !== undefined && Array.isArray(registry)
+      ? registry.find((entry) => entry.slug === chosen.project_id)
+      : undefined,
+  );
   const unwatched =
     chosen !== undefined && chosen.mode === "off" && draft.mode !== "real";
 
   const isReal = draft.mode === "real";
+  const launchBlocked = launch.active && launch.blocked !== null;
 
-  // #19: one press is one intent. A second press while the POST is in flight returns the same
+  // One press is one intent. A second press while the POST is in flight returns the same
   // promise instead of starting a second run, and the intent's key rides as `Idempotency-Key` so a
   // retried request cannot create a twin either.
-  const guard = useGuardedAction((intent) =>
-    create
+  const guard = useGuardedAction(async (intent) => {
+    let where = machine;
+    if (launch.active) {
+      try {
+        // The take comes first: a refused one (stale holder, unreachable node) starts no run.
+        where = await launch.prepare();
+      } catch {
+        return;
+      }
+    }
+    await create
       .mutateAsync({
         ...body,
         steerable: draft.steerable,
-        machine,
+        machine: where,
         ...(draft.account === "auto" ? {} : { account_choice: draft.account }),
         idempotencyKey: intent.key,
       })
       .then((answer) => {
         setDraft(EMPTY_DRAFT);
         // The run's page reads this machine; a run created elsewhere is not on it.
-        if (machine === "here") onStarted(answer.id);
-        else setStartedOn(machines.find((entry) => entry.id === machine)?.name ?? "another machine");
+        if (where === "here") onStarted(answer.id);
+        else setStartedOn(machines.find((entry) => entry.id === where)?.name ?? "another machine");
       })
       // The refusal is drawn from `create.error` below; nothing more to do with it here.
-      .catch(() => undefined),
-  );
+      .catch(() => undefined);
+  });
 
   function start() {
-    if (blank || create.isPending || guard.pending) return;
+    if (blank || create.isPending || guard.pending || (launch.active && launch.blocked !== null)) return;
     setStartedOn(null);
     void guard.run();
   }
@@ -1334,11 +1318,15 @@ function NewRunForm({
           />
         </Field>
 
-        <MachinePicker
-          value={machine}
-          onChange={setMachine}
-          project={{ machine: "here", remote: chosen?.remote ?? null }}
-        />
+        {launch.active ? (
+          launch.view
+        ) : (
+          <MachinePicker
+            value={machine}
+            onChange={setMachine}
+            project={{ machine: "here", remote: chosen?.remote ?? null }}
+          />
+        )}
 
         <div className="runs-new-where">
           <Field label="Project for this run">
@@ -1426,7 +1414,7 @@ function NewRunForm({
               sayAs="starts a real run, acting on the files in the working directory as they are"
               variant="approve"
               intent="go"
-              disabled={blank || create.isPending || guard.pending}
+              disabled={blank || create.isPending || guard.pending || launchBlocked}
               describedBy={[describedBy, realId].filter(Boolean).join(" ")}
               onConfirm={start}
             />
@@ -1435,7 +1423,8 @@ function NewRunForm({
               type="submit"
               variant="primary"
               intent="go"
-              disabled={blank || create.isPending || guard.pending}
+              disabled={blank || create.isPending || guard.pending || launchBlocked}
+              title={launchBlocked ? (launch.blocked ?? undefined) : undefined}
               aria-describedby={describedBy}
             >
               Start run
@@ -1486,9 +1475,8 @@ function NewRunForm({
 /**
  * The mode, as three visible choices with their consequences.
  *
- * A select hid the one decision on this form that changes what a run may touch
- * behind a word nobody had explained. Native radios, so the arrow keys, the
- * group's name and the global focus ring all come from the platform.
+ * Native radios, so the arrow keys, the group's name and the global focus ring
+ * all come from the platform.
  */
 function ModePicker({
   name,
@@ -1556,7 +1544,7 @@ function PresetsList({ onStarted }: { onStarted: (id: number) => void }) {
   const run = useRunPreset();
   const remove = useDeletePreset();
   const undoable = useUndoable();
-  // #5: deleting a preset destroys a name, not work, so it is a delayed commit with Undo rather than
+  // Deleting a preset destroys a name, not work, so it is a delayed commit with Undo rather than
   // an interlock: the row leaves at once, and the DELETE goes out when the window closes unanswered.
   const [hidden, setHidden] = useState<ReadonlySet<number>>(new Set());
   const setHiding = (id: number, hide: boolean) =>
@@ -1624,12 +1612,9 @@ function PresetsList({ onStarted }: { onStarted: (id: number) => void }) {
 /**
  * One saved request, with everything it will do before it does it.
  *
- * A `real` preset asks twice. It acts on a directory with nothing isolating
- * it, and one click on a name was the only thing between a person and that —
- * while deleting the saved string beside it took two. Now the order of cost is
- * the order of care: a real run is interlocked, a shadow or worktree run starts
- * at once, and deleting a preset is a quiet interlock because it destroys a
- * name, not work.
+ * The order of cost is the order of care: a `real` preset acts on a directory with
+ * nothing isolating it, so it is interlocked; a shadow or worktree run starts at
+ * once; deleting a preset is a quiet interlock because it destroys a name, not work.
  */
 function PresetRow({
   preset,
@@ -1688,26 +1673,20 @@ function PresetRow({
  * Why the núcleo would not start this — in its own words, when it sent any.
  *
  * `POST /runs` writes a sentence for every refusal it makes (`create_run` in
- * `core/src/runs.rs`, and `create_run_reason` in `core/src/http.rs`), and on
- * this route the sentence says more than a code can: the two 409s — the kill
- * switch engaged, a worktree run's project with no free slot — share a status
- * and arrive as different prose. So the daemon's prose wins, and the sentences
- * below are the floor for a body that came back empty.
+ * `core/src/runs.rs`, and `create_run_reason` in `core/src/http.rs`), and the two
+ * 409s — the kill switch engaged, a worktree run's project with no free slot —
+ * share a status and arrive as different prose. So the daemon's prose wins, and
+ * the sentences below are the floor for a body that came back empty.
  *
- * **The codes here were read out of `core/src/runs.rs`, not out of the old
- * shell's comment, which named 503 for the kill switch and 429 for the budget
- * and was wrong on both counts.** 409 is the switch engaged, or a worktree
- * project full. 503 is something `create_run` reads before every start that
- * could not be read: the kill switch, or — for a shadow or worktree run in a
- * project — that project's autopilot mode. It fails closed on both, which is
- * why an unreadable switch or mode stops a run rather than starting one. 422
- * is the project's own autopilot being `off` for a shadow or worktree run.
+ * Codes: 409 is the switch engaged, or a worktree project full. 503 is something
+ * `create_run` reads before every start that could not be read: the kill switch,
+ * or — for a shadow or worktree run in a project — that project's autopilot mode.
+ * It fails closed on both. 422 is the project's own autopilot being `off` for a
+ * shadow or worktree run.
  *
  * There is deliberately **no 429 branch**. The daemon does not brake a
  * person-requested run on the budget: the ceilings pace proactive autonomy, and
- * somebody sitting at the window asking for a run is not that. A sentence about
- * a budget here would send people to raise a ceiling that is not holding
- * anything.
+ * a budget sentence here would send people to raise a ceiling that holds nothing.
  */
 const START_SENTENCES: Record<string, string> = {
   conflict:
@@ -1761,9 +1740,12 @@ function ListError({ error, onRetry }: { error: unknown; onRetry?: () => void })
   if (isApiRefusal(error))
     return <RefusalNote refusal={error} sentences={daemonProse(error)} />;
   return (
-    <ErrorNote onRetry={onRetry}>
-      Could not reach the {DAEMON_NAME}: nothing is known about the index.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about the index"
+      action={onRetry !== undefined ? <Button onClick={onRetry}>Retry</Button> : undefined}
+    />
   );
 }
 

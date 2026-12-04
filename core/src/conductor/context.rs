@@ -161,12 +161,14 @@ pub async fn verdict_for_run(
     }))
 }
 
+/// The directory holding every handoff file of one tree root; the parent of `handoff_path`.
+pub fn handoff_dir(state_dir: &Path, root_id: &str) -> PathBuf {
+    state_dir.join("nodes").join(root_id)
+}
+
 /// The only file a node at its context limit may write.
 pub fn handoff_path(state_dir: &Path, root_id: &str, node_id: &str) -> PathBuf {
-    state_dir
-        .join("nodes")
-        .join(root_id)
-        .join(format!("{node_id}.md"))
+    handoff_dir(state_dir, root_id).join(format!("{node_id}.md"))
 }
 
 /// Enforces the narrow tool set allowed while a node wraps its context.
@@ -207,6 +209,19 @@ mod tests {
     use super::*;
 
     const KINDS: [&str; 2] = ["leaf", "orchestrator"];
+
+    #[test]
+    fn handoff_dir_is_the_parent_of_handoff_path() {
+        let state = Path::new("state");
+        assert_eq!(
+            handoff_path(state, "root-1", "node-2").parent(),
+            Some(handoff_dir(state, "root-1").as_path())
+        );
+        assert_eq!(
+            handoff_dir(state, "root-1"),
+            state.join("nodes").join("root-1")
+        );
+    }
 
     #[test]
     fn leaf_warns_at_80_percent_of_its_budget() {

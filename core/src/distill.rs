@@ -1,9 +1,6 @@
 //! The distiller: a durable queue of closed jobs and runs whose text is worth reading once, and
 //! the worker that turns each one into project-scoped learnings.
 //!
-//! Design source of truth: `<state_dir>/specs/2026-10-05-destilador-design.md` (§3 is the queue
-//! schema, §4 the causes and the worker). Phase A, packet P1 covers the queue, the cause vocabulary
-//! and the in-transaction enqueue helpers; nothing here reads a job's text yet.
 
 pub mod chats;
 pub mod model;
@@ -21,7 +18,14 @@ pub use tree_dossier::*;
 
 mod extract;
 mod generalise;
+pub mod team;
 pub use extract::*;
+mod write;
+pub(crate) use write::tombstoned_in_scope_with;
+// Only the exam's test reaches this one outside the module, as before the move (`dead_code` allow).
+#[allow(unused_imports)]
+pub(crate) use write::tombstoned_in_scope;
+use write::{Subject, Written, close_row, write_items, write_one_item, write_one_item_at};
 
 use sqlx::SqliteConnection;
 
@@ -35,7 +39,7 @@ pub enum Cause {
     GateRecovered,
     ReviewBlocking,
     RunExhausted,
-    /// One ISO week of the owner's calendar; queued by `tick`, never by a job (Phase 7).
+    /// One ISO week of the owner's calendar; queued by `tick`, never by a job.
     CalendarWeek,
     /// A batch of exchanges of one chat; the row names its chat in `chat_id`.
     ChatExchanges,
@@ -50,9 +54,11 @@ pub enum Cause {
     BranchRecovered,
     /// A merge into a protected branch that is neither a job's nor a tree's own.
     BranchLanded,
+    /// A team run ended; read per area of the agents that ran, never per job.
+    TeamRunEnded,
 }
 
-pub const CAUSES: [Cause; 13] = [
+pub const CAUSES: [Cause; 14] = [
     Cause::JobLanded,
     Cause::JobFailed,
     Cause::GateRecovered,
@@ -66,6 +72,7 @@ pub const CAUSES: [Cause; 13] = [
     Cause::TreeParked,
     Cause::BranchRecovered,
     Cause::BranchLanded,
+    Cause::TeamRunEnded,
 ];
 
 impl Cause {
@@ -84,6 +91,7 @@ impl Cause {
             Cause::TreeParked => "tree_parked",
             Cause::BranchRecovered => "branch_recovered",
             Cause::BranchLanded => "branch_landed",
+            Cause::TeamRunEnded => "team_run_ended",
         }
     }
 
@@ -282,6 +290,7 @@ pub struct QueueRow {
     pub node_id: Option<String>,
     pub request_id: Option<i64>,
     pub decision_id: Option<String>,
+    pub team_run_id: Option<String>,
 }
 
 /// Put every row a dead daemon left `running` back in line. Returns the rows changed.
@@ -295,10 +304,30 @@ pub async fn recover_running(pool: &SqlitePool) -> sqlx::Result<u64> {
 }
 
 /// Take the oldest due row, marking it `running` in the same statement. A row whose cause this
-/// build does not know is failed on the spot and the next one is tried.
+/// build does not know is failed on the spot and the next one is tried. Team-run rows are left
+/// alone: the pool-only worker has no `AppState` for the admission judge, so [`claim_team_end`]
+/// takes them.
 pub async fn claim_next(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Option<QueueRow>> {
+    claim_where(pool, now, false).await
+}
+
+/// Like [`claim_next`], but ONLY `team_run_ended` rows (same daily model-call cap, same
+/// IMMEDIATE claim).
+pub(crate) async fn claim_team_end(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Option<QueueRow>> {
+    claim_where(pool, now, true).await
+}
+
+/// The shared claim: `team_only` picks the `team_run_ended` rows (true) or every other row (false).
+async fn claim_where(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    team_only: bool,
+) -> sqlx::Result<Option<QueueRow>> {
     // The daily cap on model calls: the rows wait for the next UTC day.
-    if tree::model_calls_today(pool, now).await? >= DISTILL_MODEL_CALLS_PER_DAY {
+    if model_calls_today(pool, now).await? >= DISTILL_MODEL_CALLS_PER_DAY {
         return Ok(None);
     }
     loop {
@@ -309,13 +338,16 @@ pub async fn claim_next(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<O
             "UPDATE distill_queue SET status = ?
               WHERE id = (SELECT q.id FROM distill_queue q
                            WHERE q.status = ? AND (q.not_before IS NULL OR q.not_before <= ?)
+                             AND (q.cause = ?) = ?
                            ORDER BY q.id LIMIT 1)
              RETURNING id, cause, project_id, job_id, item_id, run_id, chat_id, attempts,
-                       tree_id, node_id, request_id, decision_id",
+                       tree_id, node_id, request_id, decision_id, team_run_id",
         )
         .bind(STATUS_RUNNING)
         .bind(STATUS_PENDING)
         .bind(now.to_rfc3339())
+        .bind(Cause::TeamRunEnded.as_str())
+        .bind(team_only)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
@@ -519,6 +551,36 @@ pub(crate) async fn ask(
     }
 }
 
+/// Put a claimed row back to `pending` untouched (attempts and backoff unchanged), for a run that
+/// was preempted by an interactive local-model call and so says nothing about the row.
+async fn release(pool: &SqlitePool, row: &QueueRow) {
+    crate::storage::settle_write("distill queue row", row.id, || {
+        sqlx::query("UPDATE distill_queue SET status = ? WHERE id = ? AND status = ?")
+            .bind(STATUS_PENDING)
+            .bind(row.id)
+            .bind(STATUS_RUNNING)
+            .execute(pool)
+    })
+    .await;
+}
+
+/// Longest stretch of an error's own text a `model` failure keeps.
+pub(crate) const MODEL_ERROR_MAX_CHARS: usize = 200;
+
+/// What a failed model call stores: the `io::ErrorKind`, then the first
+/// [`MODEL_ERROR_MAX_CHARS`] characters of the error's text (control characters become spaces).
+/// The text comes from the runner or the CLI (`exit code N: <stderr>`); no prompt or dossier text
+/// is ever interpolated here.
+pub(crate) fn model_error_message(error: &std::io::Error) -> String {
+    let text: String = error
+        .to_string()
+        .chars()
+        .take(MODEL_ERROR_MAX_CHARS)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("{:?}: {text}", error.kind())
+}
+
 /// Record a failed attempt: back to `pending` with a backoff, or `failed` once the attempts are
 /// spent. `message` is a category word or an error kind, never dossier or answer text.
 async fn fail(
@@ -566,295 +628,6 @@ async fn fail(
             row.id
         );
     }
-}
-
-/// Write the extracted items and close the row, all in one transaction. `vectors` is parallel to
-/// `items`; an item without one takes the fingerprint path alone. Returns how many items were
-/// inserted or proposed, i.e. not skipped as a reconfirmation of a learning already held.
-#[allow(clippy::too_many_arguments)]
-async fn write_items(
-    pool: &SqlitePool,
-    row: &QueueRow,
-    cause: Cause,
-    job_id: i64,
-    runs: &[i64],
-    items: &[Item],
-    owner_context: &[String],
-    vectors: &[Option<Vec<f32>>],
-    model: Option<&str>,
-    now: DateTime<Utc>,
-) -> Result<usize, sqlx::Error> {
-    let sources: Vec<&str> = owner_context.iter().map(String::as_str).collect();
-    let mut evidence_list = vec![serde_json::json!({"t": "job", "id": job_id})];
-    evidence_list.extend(
-        runs.iter()
-            .map(|r| serde_json::json!({"t": "run", "id": r})),
-    );
-    let evidence = serde_json::Value::Array(evidence_list).to_string();
-    let reasoning = format!("distilled from job #{job_id} ({})", cause.as_str());
-
-    let subject = Subject {
-        cause,
-        project_id: &row.project_id,
-        evidence: &evidence,
-        reasoning: &reasoning,
-        sources: &sources,
-        model,
-    };
-    let mut tx = pool.begin().await?;
-    let mut proposed_any = false;
-    let mut kept = 0usize;
-    for (index, item) in items.iter().enumerate() {
-        let vector = vectors.get(index).and_then(|v| v.as_deref());
-        match write_one_item_at(&mut tx, &subject, item, vector, now).await? {
-            Written::Skipped => {}
-            Written::Recorded => kept += 1,
-            Written::Proposed => {
-                proposed_any = true;
-                kept += 1;
-            }
-        }
-    }
-    close_row(&mut tx, row.id, now, None).await?;
-    tx.commit().await?;
-    // Only after the commit: a waker must never see a proposal the database does not hold yet.
-    if proposed_any {
-        nucleos_base::wake::bump(nucleos_base::wake::Topic::Proposals);
-    }
-    Ok(kept)
-}
-
-/// What every item of one queue row shares.
-struct Subject<'a> {
-    cause: Cause,
-    project_id: &'a str,
-    evidence: &'a str,
-    reasoning: &'a str,
-    sources: &'a [&'a str],
-    model: Option<&'a str>,
-}
-
-/// What [`write_one_item`] did with one item.
-enum Written {
-    /// No fingerprint, or a reconfirmation of a learning already held.
-    Skipped,
-    Recorded,
-    Proposed,
-}
-
-/// Write one extracted item inside the caller's transaction: dedup against what is held, pick the
-/// door, store the vector. `vector` is the item's own embedding, `None` takes the fingerprint path
-/// alone.
-async fn write_one_item(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    subject: &Subject<'_>,
-    item: &Item,
-    vector: Option<&[f32]>,
-) -> sqlx::Result<Written> {
-    write_one_item_at(tx, subject, item, vector, Utc::now()).await
-}
-
-/// Whether a retired lesson blocks a new one: a `reverted`, `rejected` or `superseded` row with
-/// the same fingerprint or a neighbour by embedding (>= the model's `sim_same`), or an `expired` one that
-/// ended less than `TRIAL_COOLOFF_DAYS` before `now`. On a hit a `skipped: tombstone` event lands
-/// on the matched row. Matching on the F2 `cause_key` waits for the rework writer; no distiller
-/// row carries one yet.
-async fn tombstoned_in(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    project_id: &str,
-    fingerprint: &str,
-    embedded: Option<(&[f32], &str)>,
-    now: DateTime<Utc>,
-) -> sqlx::Result<bool> {
-    let cutoff = (now - chrono::Duration::days(crate::knowledge::TRIAL_COOLOFF_DAYS)).to_rfc3339();
-    let by_fingerprint: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM knowledge
-          WHERE scope_kind = 'project' AND scope_id = ? AND fingerprint = ?
-            AND (status IN ('reverted', 'rejected', 'superseded')
-                 OR (status = 'expired' AND ended_at > ?))
-          ORDER BY id DESC LIMIT 1",
-    )
-    .bind(project_id)
-    .bind(fingerprint)
-    .bind(&cutoff)
-    .fetch_optional(&mut **tx)
-    .await?;
-    let mut hit = by_fingerprint;
-    if hit.is_none()
-        && let Some((vector, model)) = embedded
-    {
-        let sim_same = crate::embed::Thresholds::for_model(model).sim_same;
-        let dead = crate::embed::nearest_in_scope(
-            tx,
-            "project",
-            Some(project_id),
-            &["reverted", "rejected", "superseded"],
-            model,
-            vector,
-            &[],
-        )
-        .await?;
-        if let Some((id, similarity)) = dead
-            && similarity >= sim_same
-        {
-            hit = Some(id);
-        } else {
-            // Expired rows past the cool-off must not compete: an older neighbour would hide a
-            // newer one if only the single nearest expired row were checked.
-            let stale: Vec<i64> = sqlx::query_scalar(
-                "SELECT id FROM knowledge
-                  WHERE scope_kind = 'project' AND scope_id = ? AND status = 'expired'
-                    AND (ended_at IS NULL OR ended_at <= ?)",
-            )
-            .bind(project_id)
-            .bind(&cutoff)
-            .fetch_all(&mut **tx)
-            .await?;
-            if let Some((id, similarity)) = crate::embed::nearest_in_scope(
-                tx,
-                "project",
-                Some(project_id),
-                &["expired"],
-                model,
-                vector,
-                &stale,
-            )
-            .await?
-                && similarity >= sim_same
-            {
-                hit = Some(id);
-            }
-        }
-    }
-    let Some(id) = hit else {
-        return Ok(false);
-    };
-    crate::knowledge::note_tombstone_skip_in(tx, id).await?;
-    Ok(true)
-}
-
-/// `write_one_item` with the clock the tombstone cool-off reads supplied by the caller.
-async fn write_one_item_at(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    subject: &Subject<'_>,
-    item: &Item,
-    vector: Option<&[f32]>,
-    now: DateTime<Utc>,
-) -> sqlx::Result<Written> {
-    let Some(fingerprint) = crate::knowledge::title_fingerprint(&item.title) else {
-        return Ok(Written::Skipped);
-    };
-    if crate::knowledge::reconfirm_in(tx, subject.project_id, &fingerprint, subject.evidence)
-        .await?
-        .is_some()
-    {
-        return Ok(Written::Skipped);
-    }
-    let embedded = match (vector, subject.model) {
-        (Some(vector), Some(model)) => Some((vector, model)),
-        _ => None,
-    };
-    let mut near: Option<i64> = None;
-    if let Some((vector, model)) = embedded {
-        let best = crate::embed::nearest_in(tx, subject.project_id, model, vector).await?;
-        match dedup_verdict(best, &crate::embed::Thresholds::for_model(model)) {
-            Dedup::Same(id) => {
-                if crate::knowledge::reconfirm_id_in(tx, id, subject.evidence).await? {
-                    return Ok(Written::Skipped);
-                }
-            }
-            Dedup::Near(id) => near = Some(id),
-            Dedup::New => {}
-        }
-    }
-    if tombstoned_in(tx, subject.project_id, &fingerprint, embedded, now).await? {
-        return Ok(Written::Skipped);
-    }
-    let points_at = if item.files.is_empty() {
-        None
-    } else {
-        Some(serde_json::json!(item.files).to_string())
-    };
-    // A learning that quotes the owner's text reaches no prompt without the owner's yes
-    // (spec `2026-10-07-fronteira-prompts-design.md` §4): an episode is proposed, not recorded.
-    let (kind, by_layer) = door(item.layer);
-    let quoted = crate::governance::quote_guard::quotes(
-        &format!("{}\n{}", item.title, item.body),
-        subject.sources,
-    );
-    let demoted = quoted && by_layer == Door::Record;
-    let how = if quoted { Door::Propose } else { by_layer };
-    let declaration = crate::knowledge::Declaration {
-        project_id: Some(subject.project_id),
-        origin_run_id: None,
-        kind,
-        title: &item.title,
-        body: &item.body,
-        reasoning: subject.reasoning,
-        supersedes: None,
-    };
-    let provenance = crate::knowledge::Provenance {
-        source: Some("distiller"),
-        distill_cause: Some(subject.cause.as_str()),
-        evidence: Some(subject.evidence),
-        points_at: points_at.as_deref(),
-        fingerprint: Some(&fingerprint),
-        layer: Some(item.layer),
-        ..Default::default()
-    };
-    let new_id = match how {
-        Door::Record => crate::knowledge::record_distilled(tx, &declaration, &provenance).await?,
-        Door::Trial => {
-            crate::knowledge::record_distilled_trial(tx, &declaration, &provenance).await?
-        }
-        Door::Propose => {
-            crate::knowledge::propose_in_with(tx, declaration, &provenance)
-                .await
-                .map_err(|e| match e {
-                    crate::knowledge::ProposeError::Db(db) => db,
-                    _ => sqlx::Error::Protocol("a distilled learning was refused".into()),
-                })?
-                .0
-        }
-    };
-    if demoted {
-        crate::knowledge::arm_trial_in(tx, new_id).await?;
-    }
-    if quoted {
-        crate::knowledge::note_quoted_owner_text_in(tx, new_id).await?;
-    }
-    if let Some((vector, model)) = embedded {
-        crate::embed::store_in(tx, new_id, model, vector).await?;
-        if let Some(of_id) = near {
-            crate::knowledge::note_near_duplicate_in(tx, new_id, of_id).await?;
-        }
-    }
-    Ok(if matches!(how, Door::Propose) {
-        Written::Proposed
-    } else {
-        Written::Recorded
-    })
-}
-
-/// Close a queue row: `done`, with `error` as the note it keeps (`None` clears it).
-async fn close_row(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    row_id: i64,
-    now: DateTime<Utc>,
-    error: Option<&str>,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE distill_queue SET status = ?, finished_at = ?, error = ?
-          WHERE id = ? AND status = ?",
-    )
-    .bind(STATUS_DONE)
-    .bind(now.to_rfc3339())
-    .bind(error)
-    .bind(row_id)
-    .bind(STATUS_RUNNING)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }
 
 /// How many elements the model's answer holds as a JSON array, before `parse_items` drops the bad
@@ -922,6 +695,19 @@ pub async fn process_one_with(
         week::process(pool, asked, row, now).await;
         return;
     }
+    // A team-run row is claimed by `claim_team_end`, never here; put a stray one back untouched
+    // rather than read a job it does not have.
+    if cause == Cause::TeamRunEnded {
+        crate::storage::settle_write("distill queue row", row.id, || {
+            sqlx::query("UPDATE distill_queue SET status = ? WHERE id = ? AND status = ?")
+                .bind(STATUS_PENDING)
+                .bind(row.id)
+                .bind(STATUS_RUNNING)
+                .execute(pool)
+        })
+        .await;
+        return;
+    }
     // A chat batch reads no job: its own path, which never takes the `gone` branch below.
     if cause == Cause::ChatExchanges {
         chats::process(pool, asked, embedder, &row, now).await;
@@ -966,7 +752,12 @@ pub async fn process_one_with(
     {
         Ok(answer) => answer,
         Err(error) => {
-            fail(pool, &row, "model", &format!("{:?}", error.kind()), now).await;
+            if crate::models::local_gate::is_preempted(&error) {
+                // An interactive call took the model: not a failure, so no attempt is spent.
+                release(pool, &row).await;
+                return;
+            }
+            fail(pool, &row, "model", &model_error_message(&error), now).await;
             return;
         }
     };
@@ -1055,8 +846,35 @@ pub(crate) async fn step(state: &crate::state::AppState) {
         Ok(route) => route,
         Err(_) => return,
     };
+    // The team drain can wait on a judge run for up to 1800s, so it runs in the background and
+    // never holds the tick. At most one drain is in flight; a tick that finds one running skips it.
+    if !TEAM_DRAIN_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let background = state.clone();
+        tokio::spawn(async move {
+            let _release = TeamDrainGuard;
+            // `Route` is not `Clone`, so the task reads its own (it is a cheap per-tick read).
+            let Ok(drain_route) = crate::distill::model::route_for(&background).await else {
+                return;
+            };
+            let asked = drain_route.extractor(background.runner.as_ref(), &background.web.http);
+            team::drain(&background, asked).await;
+        });
+    }
     let asked = route.extractor(state.runner.as_ref(), &state.web.http);
     tick(&state.pool, asked, crate::embed::installed().as_deref()).await;
+}
+
+/// Set while a background `team::drain` runs.
+static TEAM_DRAIN_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Clears `TEAM_DRAIN_IN_FLIGHT` when the drain task ends, including by panic or cancellation.
+struct TeamDrainGuard;
+
+impl Drop for TeamDrainGuard {
+    fn drop(&mut self) {
+        TEAM_DRAIN_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// One pass of the worker: drain the queue, and only when it ended empty spend the idle time
@@ -1127,6 +945,35 @@ mod tests {
         assert_eq!(raw_item_count("```json\n[1, 2]\n```"), 2);
         assert_eq!(raw_item_count("```\n[1]\n```"), 1);
         assert_eq!(raw_item_count("not an array"), 0);
+    }
+
+    #[test]
+    fn model_error_message_keeps_the_kind_and_a_bounded_clip_of_the_text() {
+        use super::{MODEL_ERROR_MAX_CHARS, model_error_message};
+        let long = format!("provider said no: {}", "x".repeat(5_000));
+        let error = std::io::Error::new(std::io::ErrorKind::TimedOut, long.clone());
+        let got = model_error_message(&error);
+        assert!(got.starts_with("TimedOut: provider said no: "), "{got}");
+        assert!(got.contains(&long[..MODEL_ERROR_MAX_CHARS]), "{got}");
+        assert!(!got.contains(&long[..MODEL_ERROR_MAX_CHARS + 1]), "{got}");
+        assert_eq!(
+            got.chars().count(),
+            "TimedOut: ".chars().count() + MODEL_ERROR_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn model_error_message_clips_on_a_char_boundary_and_drops_control_characters() {
+        use super::{MODEL_ERROR_MAX_CHARS, model_error_message};
+        let text = format!("line one\nline two {}", "é".repeat(MODEL_ERROR_MAX_CHARS));
+        let error = std::io::Error::other(text);
+        let got = model_error_message(&error);
+        assert!(!got.contains('\n'), "{got}");
+        assert!(got.starts_with("Other: line one line two "), "{got}");
+        assert_eq!(
+            got.chars().count(),
+            "Other: ".chars().count() + MODEL_ERROR_MAX_CHARS
+        );
     }
 
     /// One `distill_queue` row as the tests read it back:
@@ -1523,8 +1370,8 @@ mod tests {
 
         let spellings: std::collections::HashSet<&str> =
             CAUSES.iter().map(|c| c.as_str()).collect();
-        assert_eq!(CAUSES.len(), 13);
-        assert_eq!(spellings.len(), 13, "two causes share a spelling");
+        assert_eq!(CAUSES.len(), 14);
+        assert_eq!(spellings.len(), 14, "two causes share a spelling");
         for expected in [
             "job_landed",
             "job_failed",
@@ -1539,9 +1386,46 @@ mod tests {
             "tree_parked",
             "branch_recovered",
             "branch_landed",
+            "team_run_ended",
         ] {
             assert!(spellings.contains(expected), "{expected} is not a cause");
         }
+    }
+
+    #[test]
+    fn team_run_ended_is_a_cause_with_a_stable_wire_name() {
+        assert_eq!(Cause::TeamRunEnded.as_str(), "team_run_ended");
+        assert_eq!(Cause::parse("team_run_ended"), Some(Cause::TeamRunEnded));
+        assert_eq!(CAUSES.len(), 14);
+        assert!(!super::TREE_CAUSES.contains(&Cause::TeamRunEnded));
+        assert!(!crate::capture::ASKING_CAUSES.contains(&Cause::TeamRunEnded));
+    }
+
+    #[tokio::test]
+    async fn two_team_run_rows_both_survive_the_unique_index_and_claim_next_skips_them() {
+        use super::claim_team_end;
+        use chrono::Utc;
+        let pool = crate::testdb::fresh_pool().await;
+        for run in ["tr-a", "tr-b"] {
+            let n = sqlx::query(
+                "INSERT OR IGNORE INTO distill_queue (cause, project_id, team_run_id, status, attempts, created_at)
+                 VALUES ('team_run_ended', '', ?, 'pending', 0, ?)",
+            )
+            .bind(run)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected();
+            assert_eq!(n, 1, "{run} was swallowed by distill_queue_once");
+        }
+        assert!(
+            claim_next(&pool, Utc::now()).await.unwrap().is_none(),
+            "the pool-only worker must not take team rows"
+        );
+        let a = claim_team_end(&pool, Utc::now()).await.unwrap().unwrap();
+        assert_eq!(a.team_run_id.as_deref(), Some("tr-a"));
+        assert_eq!(a.cause, "team_run_ended");
     }
 
     /// `gate_attempts` counts RED gates: a pass after one red is a recovery, and an item is
@@ -1746,7 +1630,7 @@ mod tests {
             .unwrap_or_else(|| panic!("`{needle}` is missing from the dossier:\n{text}"))
     }
 
-    /// Spec §4.3: blocks 1..6 in a fixed order, and a ceiling cuts whole blocks from the END, never
+    /// Blocks 1..6 in a fixed order, and a ceiling cuts whole blocks from the END, never
     /// mid-block, saying so in the text; the run ids of a dropped block leave `runs`.
     #[test]
     fn the_dossier_keeps_its_order_and_cuts_whole_blocks_from_the_end() {
@@ -2333,6 +2217,38 @@ mod tests {
         .await
         .unwrap()
         .last_insert_rowid()
+    }
+
+    #[tokio::test]
+    async fn a_reverted_area_row_blocks_only_its_own_area() {
+        use crate::knowledge::Scope;
+        let pool = test_pool().await;
+        sqlx::query(
+            "INSERT INTO knowledge
+               (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
+                created_at, ended_at)
+             VALUES ('procedural', 'area', 'coding', 'study', 'memory', 'Use LF endings', 'b', ?,
+                     'reverted', '2026-01-01T00:00:00+00:00', '2026-01-02T00:00:00+00:00')",
+        )
+        .bind(crate::knowledge::title_fingerprint("Use LF endings").unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let coding = Scope::Area("coding".to_owned());
+        let review = Scope::Area("review".to_owned());
+        assert!(
+            super::tombstoned_in_scope(&pool, &coding, "use lf endings.")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            super::tombstoned_in_scope(&pool, &review, "Use LF endings")
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     const SCRIPTS_RULE: &str =
@@ -3446,7 +3362,56 @@ mod tests {
         assert!(sealed.is_none());
     }
 
-    // ---- chat batches (spec 2026-10-22, B8/B10/B14) ----
+    #[tokio::test]
+    async fn tick_in_distill_leaves_the_study_to_the_study_loop() {
+        let pool = test_pool().await;
+        for i in 0..6 {
+            let title = format!("coding principle {i}");
+            sqlx::query(
+                "INSERT INTO knowledge
+                   (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
+                    trial, created_at, activated_at)
+                 VALUES ('procedural', 'area', 'coding', 'study', 'memory', ?, 'body', ?,
+                         'active', 0, ?, ?)",
+            )
+            .bind(&title)
+            .bind(crate::knowledge::title_fingerprint(&title))
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // An area is studied only when it can be examined: give it a subject.
+        sqlx::query(
+            "INSERT INTO agents
+               (id, name, speciality, prompt, engine, capabilities, source, package_ref, area, created_at, updated_at)
+             VALUES ('subject-coding', 'subject-coding', 's', 'p', NULL, '[]', 'user', NULL, 'coding', 't', 't')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let runner = fake_failing();
+        tick(&pool, Extractor::Cli(&runner), None).await;
+        let queued: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM area_study_queue WHERE area = 'coding'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, 0, "queueing studies is the study loop's job now");
+        // The study loop's own tick queues it, with no distill model involved.
+        crate::area::study_trigger::tick(&pool, chrono::Utc::now())
+            .await
+            .unwrap();
+        let queued: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM area_study_queue WHERE area = 'coding'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, 1);
+    }
+
+    // ---- chat batches ----
 
     use super::chats::fixtures;
 

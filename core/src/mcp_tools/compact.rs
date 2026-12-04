@@ -227,8 +227,24 @@ fn branch_entry(name: &str, branch: &Value, nodes: &[Value], deep: bool) -> Valu
             entry.insert(key.to_owned(), value.clone());
         }
     }
+    let waiting = branch
+        .get("gate_progress")
+        .and_then(Value::as_array)
+        .filter(|views| {
+            views
+                .iter()
+                .any(|view| view.get("waiting_on_verify") == Some(&json!(true)))
+        });
     if let Some(reason) = reason_of(branch) {
         entry.insert("reason".to_owned(), json!(reason));
+    } else if waiting.is_some() {
+        entry.insert("reason".to_owned(), json!("waiting_on_verify"));
+    }
+    if let Some(views) = branch.get("gate_progress").filter(|v| !v.is_null()) {
+        entry.insert(
+            "gate_progress".to_owned(),
+            compact_value(views.clone(), 400, 6, 3000, FULL_HINT),
+        );
     }
     entry.insert("last_gate".to_owned(), last_of(branch, "gates"));
     entry.insert("last_review".to_owned(), last_of(branch, "reviews"));
@@ -354,6 +370,22 @@ pub fn summarize_tree(status: Value, node_id: Option<&str>) -> Value {
         })
         .unwrap_or_default();
     out.insert("open_decisions".to_owned(), Value::Array(decisions));
+    if let Some(pending) = status.get("pending_starts").and_then(Value::as_array)
+        && !pending.is_empty()
+    {
+        // `get_tree` already orders them by `queued_at`; the reason is clipped like a question.
+        let rows: Vec<Value> = pending
+            .iter()
+            .map(|p| {
+                json!({
+                    "name": p.get("name"),
+                    "since": p.get("since"),
+                    "reason": text_of(p.get("reason"), 300),
+                })
+            })
+            .collect();
+        out.insert("pending_starts".to_owned(), Value::Array(rows));
+    }
     if let Some(refusals) = status.get("start_refusals").and_then(Value::as_array) {
         let recent: Vec<Value> = refusals
             .iter()
@@ -546,6 +578,19 @@ mod tests {
         assert!(Detail::parse(Some("everything")).is_err());
     }
 
+    #[test]
+    fn a_branch_waiting_on_a_gate_ticket_says_so_and_shows_its_units() {
+        let status = json!({"manifest": {"branches": {"api": {
+            "state": "green",
+            "gate_progress": [{"ticket": 9, "waiting_on_verify": true,
+                "units": [{"status": "queued"}], "last_failing_output_tail": "Diff in a.rs"}],
+        }}}, "nodes": []});
+        let out = summarize_tree(status, None);
+        let text = out.to_string();
+        assert!(text.contains("waiting_on_verify"), "{text}");
+        assert!(text.contains("Diff in a.rs"), "{text}");
+    }
+
     fn big_tree() -> Value {
         let mut branches = Map::new();
         for i in 0..60 {
@@ -601,6 +646,30 @@ mod tests {
     }
 
     #[test]
+    fn tree_summary_carries_pending_starts_clipped_and_omits_them_when_empty() {
+        assert!(
+            summarize_tree(big_tree(), None)
+                .get("pending_starts")
+                .is_none()
+        );
+
+        let mut tree = big_tree();
+        tree["pending_starts"] = json!([
+            {"name": "api", "since": "2026-11-21T09:00:00Z", "reason": "r".repeat(2000)},
+            {"name": "ui", "since": null, "reason": null},
+        ]);
+        let out = summarize_tree(tree, None);
+
+        let pending = out["pending_starts"].as_array().unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0]["name"], json!("api"));
+        assert_eq!(pending[0]["since"], json!("2026-11-21T09:00:00Z"));
+        assert!(pending[0]["reason"].as_str().unwrap().len() < 600);
+        assert_eq!(pending[1]["since"], Value::Null);
+        assert_eq!(pending[1]["reason"], Value::Null);
+    }
+
+    #[test]
     fn spent_usd_is_added_when_the_cost_answers_and_skipped_otherwise() {
         let base = summarize_tree(big_tree(), None);
         let with = with_spent_usd(base.clone(), Some(&json!({"spent_usd": 1.5, "budget": {}})));
@@ -624,6 +693,34 @@ mod tests {
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0]["branch"], json!("done-3"));
         assert!(out.get("finished_collapsed").is_none());
+    }
+
+    #[test]
+    fn tree_summary_shows_each_branchs_depth_and_why_it_descended() {
+        let reason = "piece api-x estimated 180000 tokens > leaf_budget 120000";
+        let status = json!({
+            "id": "tree-1", "state": "running", "goal": "g",
+            "manifest": {"branches": {
+                "api": {"state": "running", "node_id": "n1"},
+                "api-x": {"state": "running", "node_id": "n2", "parent": "api"},
+            }},
+            "nodes": [
+                {"branch": "api", "kind": "leaf", "depth": 1, "descent": null},
+                {"branch": "api-x", "kind": "orchestrator", "depth": 2,
+                 "descent": {"kind": "orchestrator", "depth": 2, "reason": reason}},
+            ],
+            "open_decisions": [],
+        });
+
+        let out = summarize_tree(status, None);
+
+        let branches = out["branches"].as_array().unwrap();
+        let find = |name: &str| branches.iter().find(|b| b["branch"] == name).unwrap();
+        assert_eq!(find("api")["depth"], json!(1));
+        assert!(find("api").get("descent_reason").is_none(), "a plain leaf");
+        assert_eq!(find("api-x")["depth"], json!(2));
+        assert_eq!(find("api-x")["kind"], json!("orchestrator"));
+        assert_eq!(find("api-x")["descent_reason"], json!(reason));
     }
 
     fn big_node_tree() -> Value {

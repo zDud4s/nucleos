@@ -3,17 +3,12 @@
 use super::*;
 
 /// The `VcsExecutor` the daemon actually runs.
-///
-/// A deadline: everything else it needs comes from the claimed request, which is the only thing
-/// that knows which repository and which operation, and from the settings snapshot, which is where
-/// a project's rules are stored.
 pub struct GitExecutor {
     pub timeout: Duration,
-    /// Where a gated merge records its measurement (`verify_runs`). `None` - what `Default`
-    /// gives - measures exactly as before and records nothing, which is every test that never
-    /// asked for a database.
+    /// Where a gated merge records its measurement (`verify_runs`). `None` (the `Default`) records
+    /// nothing.
     pub pool: Option<sqlx::SqlitePool>,
-    /// The verification executor a merge's `scope` gate is submitted to (spec 2026-10-05 §6.1).
+    /// The verification executor a merge's `scope` gate is submitted to.
     /// `None` - what `Default` gives - means every merge takes the full gate, which is how a test
     /// that never installed one behaves.
     pub verify: Option<std::sync::Arc<crate::verify::exec::Executor>>,
@@ -75,39 +70,17 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
         let project_root = Path::new(&request.project_root);
         // The budget starts here, once. Every git command inside the operation spends from it.
         let deadline = std::time::Instant::now() + self.timeout;
-        // Also the only production reader of `ClaimedRequest::project_id` — see Task 7 Step 4, which
-        // is where its absence would otherwise surface as a dead-code error. It earns its place
-        // regardless: a merge in the daemon log without the repository it ran against is unreadable
-        // the moment two projects are busy.
+        // Logged with the project so a merge in the daemon log names the repository it ran against.
         tracing::info!(
             vcs_request_id = request.id,
             project_id = %request.project_id,
             op = request.op.kind(),
             "vcs: executing"
         );
-        // **The third `.git` guard, on the one directory this module neither creates nor reads out
-        // of git.** `prepare_integration_worktree` guards the directory it makes and
-        // `publish_by_fast_forward` guards the one `worktree list` named; `project_root` arrives on
-        // the queue row, and `worktree add`, `worktree list` and `update-ref` all run with `-C`
-        // pointed at it. `git -C <dir>` walks UP, so a root that exists and is not a repository does
-        // not fail — the whole operation runs against whatever repository ENCLOSES it. Measured: the
-        // merge computed, the enclosing repository's `master` moved, and the row came back
-        // `Succeeded` naming a sha from a repository nobody named.
-        //
-        // **A backstop now, and no longer the first line of defence.** `vcs::resolve_repo` puts the
-        // root through `repo_key` before a row can be inserted at all, and that check is strictly
-        // stronger than this one: it requires the root to BE the repository's top level, where this
-        // only requires it to contain a `.git`. What is left for this guard is the window between
-        // the two — a root that stopped being a repository between submitting and running, which a
-        // request queued behind two slow merges has plenty of time to do — and any future caller
-        // that reaches `execute` without having gone through `resolve_repo`. Both are real, and
-        // naming them is the point: a guard nobody can say what it still catches is a guard somebody
-        // eventually deletes.
-        //
-        // **Existence, not `is_file()`** — a project root is a main checkout, whose `.git` is a
-        // DIRECTORY. `publish_by_fast_forward`'s guard states that distinction at length and this is
-        // the same case for the same reason; it is not repeated here so there is one place to fix if
-        // it is ever wrong.
+        // A backstop behind `vcs::resolve_repo` (which uses `repo_key`): `git -C <dir>` walks UP, so a
+        // root that stopped being a repository since submission would run the whole operation against
+        // an enclosing one. Existence, not `is_file()`: a project root is a main checkout, whose
+        // `.git` is a directory.
         if tokio::fs::metadata(project_root.join(".git"))
             .await
             .is_err()
@@ -162,12 +135,26 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                 };
                 match merged {
                     Ok(mut computed) => {
-                        // Integration steps (plan 2026-11-09): only a merge INTO the integration
+                        // Integration steps: only a merge INTO the integration
                         // branch runs them, and only when it moved the target. A project with no
                         // active step passes through here untouched.
                         let steps = match integration_steps_of(&request.project_id) {
                             Ok(steps) => steps,
                             Err(outcome) => return outcome,
+                        };
+                        // A tree's own feature branch renumbers a colliding migration here (one
+                        // predicate, shared with `migration_gate`); no pool leaves the steps as is.
+                        let steps = match self.pool.as_ref() {
+                            Some(pool) => {
+                                crate::execution::land::steps_for(
+                                    pool,
+                                    &request.project_id,
+                                    source.as_str(),
+                                    steps,
+                                )
+                                .await
+                            }
+                            None => steps,
                         };
                         let mut step_reports: Vec<StepReport> = Vec::new();
                         let mut deadline = deadline;
@@ -240,12 +227,10 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                             // commands that follow get a fresh one, as they do after the gate.
                             deadline = std::time::Instant::now() + self.timeout;
                         }
-                        // Spec 2026-10-05 §3.4, defence 1: a merge that changes the test map
-                        // waits for the owner, before the gate, which is the very thing the map
-                        // configures. Passes only when the owner approved exactly this content.
-                        // Only a merge INTO the integration branch asks: master merged into an
-                        // agent's branch carries a map the owner already approved. Judged on the
-                        // tip AFTER the steps, so a step that edits the map asks too.
+                        // A merge that changes the test map waits for the owner, before the gate (the
+                        // map configures it). Only a merge INTO the integration branch asks, judged
+                        // on the tip AFTER the steps; it passes only when the owner approved exactly
+                        // this content.
                         match map_change(project_root, &computed, deadline).await {
                             Err(outcome) => return outcome,
                             Ok(Some(blob))
@@ -267,15 +252,9 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                         }
                         // Measured on the commit `compute_merge` left at the integration worktree's
                         // HEAD — the tree `target` is about to become — and BEFORE `publish` moves
-                        // anything.
-                        //
-                        // `integration_worktree` and not `prepare_integration_worktree`: the first
-                        // is a pure path function, and the second would `merge --abort`, `reset
-                        // --hard` and `clean` the very checkout being measured.
-                        //
-                        // Only a merge INTO the integration branch the request names can take the
-                        // combined rule: elsewhere there is no post-merge gate to compensate for a
-                        // lighter measurement.
+                        // anything. `integration_worktree`, not `prepare_integration_worktree`, which
+                        // would reset the checkout being measured. Only a merge INTO the integration
+                        // branch can take the combined rule.
                         let land_target = request
                             .integration_branch
                             .as_ref()
@@ -299,16 +278,9 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                             Ok(measured) => measured,
                             Err(outcome) => return outcome,
                         };
-                        // A gate that RAN buys the publish a fresh git budget, and one that did not
-                        // changes nothing. The arithmetic is the reason rather than the taste:
-                        // `deadline` was fixed at `now + OPERATION_TIMEOUT` (300s) when this
-                        // operation started, and a gate may legitimately outlast it
-                        // (`DEFAULT_GATE_TIMEOUT` is 2700s). Letting a measurement — which spawns no
-                        // git at all — spend the git budget would make every gated merge die at
-                        // `update-ref` saying the budget was spent, which reads as a broken queue
-                        // rather than as a slow suite. An UNGATED merge keeps the one deadline it
-                        // always had, so nothing about this loosens the budget for anybody who did
-                        // not ask to be measured.
+                        // A gate that RAN buys the publish a fresh git budget (a gate may outlast the
+                        // 300s `deadline` and spawns no git, so it must not spend it); an ungated
+                        // merge keeps the one deadline it had.
                         let publishing = if measured.measured() {
                             std::time::Instant::now() + self.timeout
                         } else {
@@ -402,8 +374,8 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                 // The project's permissions are read only when the requester named a worktree, so
                 // a rebase that cannot use the grant never depends on it. `git_ops` fails closed
                 // (unreadable = nothing declared), and no database means no grant: the grant widens
-                // what the queue does, so it never opens on a guess. Who the declaration covers
-                // (roles, depth) was judged by the hook, which withdrew the stamp otherwise.
+                // what the queue does, so it never opens on a guess. Who the declaration covers was
+                // judged by the hook.
                 let granted = match (worktree.as_ref(), self.pool.as_ref()) {
                     (Some(_), Some(pool)) => {
                         crate::project::policy::git_ops(pool, &request.project_id)
@@ -476,6 +448,18 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                 )
                 .await
             }
+            // Saves the branch and/or worktree under `refs/nucleos/discarded/`, then removes them.
+            crate::execution::vcs::Op::Discard { branch, worktree } => {
+                discard::discard(
+                    self.pool.as_ref(),
+                    request,
+                    project_root,
+                    branch.as_ref(),
+                    worktree.as_deref(),
+                    deadline,
+                )
+                .await
+            }
         }
     }
 }
@@ -484,14 +468,10 @@ impl GitExecutor {
     /// Executes an automation's `push-sha`: the rule that queued it is read again here, and the push
     /// only happens while that rule still exists, still pushes and is still switched on.
     ///
-    /// **Fails closed.** A row with no `automation_rule`, no database, an unreadable `automations`
-    /// document, or a rule that is gone or switched off since it queued: the request fails without
-    /// touching the network and the firing settles as `skipped`. Switching a rule off must stop the
-    /// pushes it already queued, not only the next ones.
-    ///
-    /// Otherwise [`push_sha_ff`] (never forced) and the firing settles as `pushed`, `rejected`,
-    /// `diverged` or `failed`, with one feed line. A divergence opens `remote-diverged:<branch>`; a
-    /// push that lands closes it.
+    /// Fails closed: a missing rule, database or unreadable `automations` document fails the request
+    /// without touching the network and settles the firing as `skipped`. Otherwise [`push_sha_ff`]
+    /// (never forced) settles it as `pushed`, `rejected`, `diverged` or `failed`; a divergence opens
+    /// `remote-diverged:<branch>` and a push that lands closes it.
     async fn push_sha_by_automation(
         &self,
         request: &crate::execution::vcs::ClaimedRequest,
@@ -619,10 +599,9 @@ impl GitExecutor {
     /// Moves the release branch (`to`) to the last sha the post-merge gate proved green on `from`.
     ///
     /// `to` must be the project's published `release_branch`. No green sha parks the request
-    /// (`AwaitingGate`, carrying the tip of `from`); the release branch already at the green sha is a
-    /// no-op success; a release branch that is not an ancestor of the green sha is never touched: the
-    /// request fails and the `release-diverged` incident opens. Otherwise it is a fast-forward through
-    /// the ordinary publish path, followed by a best-effort push of the release branch only.
+    /// (`AwaitingGate`); a release branch that is not an ancestor of the green sha is never touched:
+    /// the request fails and the `release-diverged` incident opens. Otherwise it fast-forwards through
+    /// the ordinary publish path, then makes a best-effort push of the release branch only.
     async fn promote(
         &self,
         request: &crate::execution::vcs::ClaimedRequest,
@@ -763,10 +742,8 @@ impl GitExecutor {
     /// otherwise parks (`Outcome::AwaitingGate`) until the gate turns green - the gate's green writes
     /// requeue the row (`vcs::release_awaiting_gate`) and the push then re-resolves and re-decides.
     ///
-    /// Any other push, a project without `gate_after_land`, and an executor without a database behave
-    /// exactly as before. Stored rules that cannot be read refuse the push (nothing leaves), and a
-    /// post-land gate state that cannot be read parks it. The sha is resolved once and decided on, and
-    /// that same sha is what is pushed.
+    /// Stored rules that cannot be read refuse the push (nothing leaves); a post-land gate state that
+    /// cannot be read parks it. The sha is resolved once, and that same sha is what is pushed.
     async fn push_when_gated_green(
         &self,
         request: &crate::execution::vcs::ClaimedRequest,
@@ -841,55 +818,19 @@ impl GitExecutor {
 
 /// Measures the computed merge before it is published, when the project asked to be.
 ///
-/// **This is the answer to how a target branch catches somebody else's red.** The queue merged and
-/// nothing measured the result: a branch green on its own, merged into a target green on its own,
-/// produces a tree neither of them ever built — and the first thing to notice was the next person's
-/// build. `gate_before_publish` is a project saying it would rather wait.
+/// The commit measured is HEAD of the integration worktree, detached there by `compute_merge`, and
+/// `target` has not moved, so a red gate costs a refusal and no revert. Returns which measurement
+/// happened (`MergeGate`), since a publish after a long gate is owed its own git budget.
 ///
-/// **Where it runs is the whole design.** The commit under measurement is HEAD of the integration
-/// worktree, left detached there by `compute_merge`, and `target` has not moved. So a red gate costs
-/// a refusal and nothing else — no revert, no reset of a branch other people have already pulled, no
-/// history rewritten. The two obvious alternatives are both worse: gating the SOURCE before merging
-/// measures something other than what breaks, and merging first and undoing afterwards is a
-/// destructive act on shared history that this queue will not take on its own.
+/// Refuses (never publishes unmeasured) when stored rules exist but cannot be read, when
+/// `gate_before_publish` names no `gate_command`, and when the gate `Errored` ("could not measure"
+/// is not "passed"). A red gate is `Failed`, never `Escalated`: the branch's author owns it.
 ///
-/// Returns which measurement happened (`MergeGate`), because the caller owes a publish that ran
-/// after a long gate its own git budget and owes one that did not exactly the budget it already had.
-///
-/// **With `gate_after_land` on and a merge into the land target (`land_target`), spec §6.1 applies:**
-/// a test map that `job::map_is_trusted` accepts against the project root (valid, byte-equal to the
-/// root's, and running no script that differs from the root's) means a cached `verify scope` stands
-/// in for the full gate, because the post-merge worker runs the full gate on the published sha
-/// anyway. No trusted map, no executor, a `scope` that cannot be submitted, or one that reaches no
-/// verdict in time (`scope_wait`) falls back to the full `gate_command`, and that result is
-/// `FullCovering`: the caller marks the published sha as covered. The fallback after a verdict that
-/// never came also cancels the scope units still queued, so they do not run beside the full gate.
-/// With the switch off nothing here changes.
-///
-/// **Three refusals rather than one, and each is a different sentence to its reader.**
-/// - The stored rules exist and cannot be read: we cannot tell whether this repository wanted its
-///   merges measured, and publishing unmeasured is the failure itself. A project with NO stored
-///   rules is untouched — `project::rules::autopilot` answers the default for an absent document —
-///   so this only refuses a repository whose rules were stored and then broke, which is a
-///   repository whose scheduler, triggers and run gate are already all dead for the same reason.
-/// - `gate_before_publish` with no `gate_command`: the configuration asks for a measurement and
-///   names none. Publishing anyway would make the key decorative, which is the exact failure it was
-///   added to end.
-/// - The gate could not run (`Errored`): "we could not measure" is not "it passed". `gate.rs` keeps
-///   those two apart precisely so that callers do not collapse them, and this is a caller.
-///
-/// **A consequence worth finding by reading rather than by surprise: while this key is on, a branch
-/// that CHANGES the gate script cannot land.** `run_gate` compares every script the command names
-/// against the project root's copy and refuses to measure when they differ — which is exactly right
-/// where it was written (an agent's worktree, where a run could green itself) and reads oddly here,
-/// because a branch improving `scripts/gates.sh` is not tampering with anything. It arrives as an
-/// `Errored`, so nothing is published and the reason names the file. The remedy is to land that one
-/// change with the key off; the alternative — measuring with a script the merge itself supplied —
-/// is the door that check exists to hold shut, and it is not worth opening for the convenience.
-///
-/// `Failed` and never `Escalated` for a red gate. `Escalated` means a person now owns something the
-/// queue cannot resolve; a red suite is owned by whoever wrote the branch, and it is fixed where
-/// every other red suite is fixed — in their own worktree, on their own branch.
+/// With `gate_after_land` on and a merge into the land target, a trusted test map
+/// (`job::map_is_trusted`) lets a cached `verify scope` stand in for the full gate; otherwise the
+/// full gate runs and the result is `FullCovering`. While `gate_before_publish` is on, a branch that
+/// changes the gate script cannot land: `run_gate` refuses to measure with a script the merge supplied.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn gate_the_merge(
     pool: Option<&sqlx::SqlitePool>,

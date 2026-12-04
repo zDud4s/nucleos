@@ -37,7 +37,7 @@ impl Default for Automations {
     }
 }
 
-/// The two rules the spec describes, shipped switched off so the owner only has to flip a switch.
+/// The two preset rules, shipped switched off so the owner only has to flip a switch.
 pub fn preset_rules() -> Vec<AutomationRule> {
     vec![
         AutomationRule {

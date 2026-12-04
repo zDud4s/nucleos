@@ -1,5 +1,4 @@
-//! Incremental, tolerant reading of the append-only files the adapters follow (spec §4,
-//! "Leitura incremental"): complete lines only, a restart after truncation, a jump to the tail on
+//! Incremental, tolerant reading of the append-only files the adapters follow: complete lines only, a restart after truncation, a jump to the tail on
 //! first sight, and backwards paging for the full transcript.
 
 use std::fs::File;
@@ -256,7 +255,7 @@ mod tests {
 
     #[test]
     fn the_tail_of_a_file_within_the_window_starts_at_byte_zero_and_skips_nothing() {
-        // Contract amendment 8: the skip to the next line only happens when the read started
+        // The skip to the next line only happens when the read started
         // mid-file, so a short file's first line is not lost.
         let dir = tempfile::tempdir().unwrap();
         let path = file_with(&dir, b"a\nb\n");

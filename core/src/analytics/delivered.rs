@@ -1,5 +1,5 @@
 //! The delivered block: merges the queue completed, per day, and the median time from a run's
-//! start to its merge (spec §4.7).
+//! start to its merge.
 
 use std::collections::BTreeMap;
 
@@ -139,7 +139,7 @@ mod tests {
         .unwrap();
     }
 
-    /// Spec test 6: a merge with no run is landed but not timed, a negative span is dropped, and a
+    /// A merge with no run is landed but not timed, a negative span is dropped, and a
     /// median over nothing is nothing.
     #[tokio::test]
     async fn deliveries_count_every_merge_and_time_only_the_honest_ones() {

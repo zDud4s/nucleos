@@ -1,4 +1,4 @@
-//! SQL, the compare-and-swap and `is_live` (spec task-claims section 1).
+//! SQL, the compare-and-swap and `is_live`.
 //!
 //! Every function that decides who owns a task runs in `BEGIN IMMEDIATE`: the write lock is taken up
 //! front, so two claimers cannot both read "free" and both write. Inside a transaction only `&mut tx`
@@ -8,6 +8,10 @@
 //! consumer (the claim, `task_list`, the verify, the land gate, the postgate, the hooks) asks, so an
 //! expired claim counts as free everywhere.
 
+// `task_claims.rs` is owned by another node this round, so the module is declared here; once it
+// gains `pub mod assignment;` this line becomes `use super::assignment;`.
+#[path = "assignment.rs"]
+pub mod assignment;
 use super::{
     ClaimOutcome, Closer, Holder, HolderKind, NewTask, SESSION_LEASE_SECONDS, Status, TaskKey,
     TaskKind, TaskRow,
@@ -296,7 +300,7 @@ pub async fn live_by_key(
 }
 
 /// The claims that gate a land: `claimed`, with a live holder, whose `guard_paths` cover some `changed`
-/// file. `open` and `probing` rows never gate (spec section 1).
+/// file. `open` and `probing` rows never gate.
 pub async fn guarding(
     pool: &SqlitePool,
     project_id: &str,
@@ -369,8 +373,8 @@ pub(super) async fn insert_event_on(
     Ok(id)
 }
 
-/// Public, pool-level twin of `record_event_on`: opens its own `BEGIN IMMEDIATE` transaction. Chunk 3
-/// writes the `override_land` event through it (there is no separate `record_override_land`).
+/// Public, pool-level twin of `record_event_on`: opens its own `BEGIN IMMEDIATE` transaction. The
+/// `override_land` event is written through it (there is no separate `record_override_land`).
 pub async fn record_event(
     pool: &SqlitePool,
     task_id: i64,
@@ -497,6 +501,9 @@ pub async fn claim(
             // No ticket (or only a proof in flight): the refusal; the dropped `tx` rolls back.
             return Err(machine_refusal());
         };
+        if let Some(refusal) = assignment::check(&mut tx, &incident, holder, now).await? {
+            return Ok(refusal.into_outcome(incident));
+        }
         let outcome = cas(&mut tx, incident.id, holder, now).await?;
         tx.commit().await?;
         return Ok(outcome);
@@ -504,6 +511,10 @@ pub async fn claim(
     let task_id = match unresolved_by_key(&mut tx, project_id, &new.key).await? {
         None => insert_open(&mut tx, project_id, &new, now).await?,
         Some(row) => {
+            // Binding assignment: a refused claimer never reaches the adoption below.
+            if let Some(refusal) = assignment::check(&mut tx, &row, holder, now).await? {
+                return Ok(refusal.into_outcome(row));
+            }
             if row.status == Status::Probing && !is_live_on(&mut tx, &row, now).await? {
                 delete_task(&mut tx, row.id).await?;
                 insert_open(&mut tx, project_id, &new, now).await?
@@ -553,6 +564,9 @@ pub async fn claim_by_id(
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
     refuse_declared_machine(row.kind, &row.key)?;
+    if let Some(refusal) = assignment::check(&mut tx, &row, holder, now).await? {
+        return Ok(refusal.into_outcome(row));
+    }
     let outcome = cas(&mut tx, task_id, holder, now).await?;
     tx.commit().await?;
     Ok(outcome)
@@ -1807,7 +1821,19 @@ mod tests {
         .await
         .unwrap();
         assert!(!reported.created);
-        let won = claim(&pool, "p", task(key), &session("s1"), t0() + secs(2))
+        // Claiming it takes an assignment: unoffered, the claim is refused `not_assigned`.
+        let refused = claim(&pool, "p", task(key), &session("s1"), t0() + secs(2))
+            .await
+            .unwrap();
+        assert!(matches!(refused, ClaimOutcome::Lost { .. }));
+        sqlx::query("UPDATE task_claims SET offered_to = ?, offered_at = ? WHERE task_key = ?")
+            .bind(encode_holder(&session("s1")))
+            .bind(stamp(t0()))
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let won = claim(&pool, "p", task(key), &session("s1"), t0() + secs(3))
             .await
             .unwrap();
         assert!(matches!(won, ClaimOutcome::Won { .. }));

@@ -50,7 +50,7 @@ describe("Autopilot - exclusions", () => {
     await renderWithRouter(<ExclusionsPanel />);
     const list = await screen.findByRole("list", { name: "Exclusions in force" });
     expect(within(list).getByText("job 41 · job 55")).toBeDefined();
-    expect(within(list).getByText(/job 55 waits/)).toBeDefined();
+    expect(within(list).getByTitle(/job 55 waits/)).toBeDefined();
   });
 
   it("says so when no two jobs are kept apart", async () => {

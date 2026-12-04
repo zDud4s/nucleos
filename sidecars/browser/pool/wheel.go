@@ -10,7 +10,7 @@ import (
 	"nucleosbrowser/profile"
 )
 
-// The handover, which is a process swap and not a mode change (spec §4.2).
+// The handover, which is a process swap and not a mode change.
 //
 // Chrome does not go from headless to headful while it runs. So the wheel changes hands by closing
 // one browser — gracefully, because a kill loses the profile's last writes — and starting another
@@ -25,7 +25,7 @@ func (p *Pool) TakeWheel(ctx context.Context, req browser.WheelRequest) (browser
 	if err := req.Placement.Profile.Validate(); err != nil {
 		return browser.Wheel{}, err
 	}
-	// Spec §4.5. A handover into a throwaway would ask for a login that is deleted with the run, and
+	// A handover into a throwaway would ask for a login that is deleted with the run, and
 	// the proposal that outlives the run would point at a profile that no longer exists. The núcleo
 	// re-places the request onto the project's profile before it gets here; this refuses rather than
 	// trusts, because the cost of being wrong is a person's time spent on nothing.
@@ -56,7 +56,7 @@ func (p *Pool) TakeWheel(ctx context.Context, req browser.WheelRequest) (browser
 	p.startHuman(ctx, holder)
 	<-holder.ready
 	if holder.err != nil {
-		// Spec §4.4a: the wheel does not go back to the agent because our launch failed. The núcleo
+		// The wheel does not go back to the agent because our launch failed. The núcleo
 		// records the session as a failed delivery and leaves the proposal for the person to retry or
 		// abandon; nothing here decides that, and nothing here silently reopens headless.
 		return browser.Wheel{}, holder.err
@@ -109,13 +109,13 @@ func (p *Pool) ReturnWheel(ctx context.Context, id browser.SessionID) (browser.R
 
 	_ = session.holder.driver.Close(ctx, session.inner)
 	// release takes the browser down gracefully because this was its only session — which is the step
-	// that flushes the login to disk (spec §4.2). The profile itself stays: Store.Discard refuses to
+	// that flushes the login to disk. The profile itself stays: Store.Discard refuses to
 	// delete a project profile, which is the whole reason the handover targets one.
 	p.release(ctx, session.holder, id)
 	return browser.Returned{Chain: chain}, nil
 }
 
-// Forget deletes a profile and everything in it — spec §10's "Esquecer".
+// Forget deletes a profile and everything in it.
 //
 // The browser goes first and the directory second, and on Windows that order is not a preference: a
 // running Chrome holds files under its --user-data-dir open, and RemoveAll over them fails halfway,
@@ -152,7 +152,7 @@ func (p *Pool) Forget(ctx context.Context, ref profile.Ref) ([]browser.SessionID
 
 // beginHuman publishes the person's entry and evicts whatever held the profile, in one step.
 //
-// One step because spec §4.1 allows one browser per profile and no gap: if the eviction and the
+// One step because only one browser may hold a profile, with no gap: if the eviction and the
 // publication were two critical sections, a concurrent Open would find the profile free and start a
 // headless browser over the directory the headful one is about to claim — and the second of the two
 // silently inherits the first (launch.ErrInheritedInstance).

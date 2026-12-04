@@ -1,12 +1,13 @@
-//! Engine-specific code, one directory per engine, and the open registry that lists them (spec
-//! `2026-11-18-motor-por-contrato-design.md` §6.5): one entry per adapter, so adding a CLI is an
+//! Engine-specific code, one directory per engine, and the open registry that lists them: one entry per adapter, so adding a CLI is an
 //! adapter plus one registration. Callers ask a capability, not a name.
 
 pub mod capabilities;
 pub mod claude;
 pub mod codex;
+pub mod engine_facts;
 
 use crate::accounts::provider::ProviderAdapter;
+use crate::engines::events::EngineEvent;
 use crate::engines::{EngineDescription, EngineId, TABLE};
 
 pub use capabilities::{EngineCapabilities, HookWiring, Support, WireRefusal};
@@ -20,6 +21,11 @@ pub trait ExecutionAdapter: Sync {
     fn wire_posttool(&self, command: &str) -> Result<HookWiring, WireRefusal>;
     /// The name of the directory, under a unit's config root, that holds this CLI's config.
     fn unit_config_dir_name(&self) -> &'static str;
+    /// Whether the pretool hook can be relied on right now. An engine whose hook depends on the
+    /// installed CLI refuses here (with the reason) when it cannot be relied on; the default trusts it.
+    fn pretool_ready(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// One registered engine.
@@ -78,6 +84,15 @@ pub fn capabilities_of(engine: &str) -> Option<EngineCapabilities> {
 /// The execution adapter of the engine.
 pub fn execution_of(engine: &str) -> Option<&'static dyn ExecutionAdapter> {
     entry_of(engine).map(|entry| entry.execution)
+}
+
+/// One line of `engine`'s run stream as normalised events; `None` for an engine without a parser.
+pub fn parse_line(engine: &str, line: &str) -> Option<Vec<EngineEvent>> {
+    match engine {
+        "claude" => Some(claude::parse(line)),
+        "codex" => Some(codex::parse(line)),
+        _ => None,
+    }
 }
 
 /// The ids of every registered engine, in registry order.
@@ -196,5 +211,16 @@ mod tests {
             adapter.unit_config_dir_name(),
             execution_of("claude").unwrap().unit_config_dir_name()
         );
+    }
+
+    #[test]
+    fn parse_is_reachable_by_engine() {
+        let line = r#"{"type":"turn.started"}"#;
+        assert_eq!(
+            parse_line("codex", line),
+            Some(vec![EngineEvent::TurnStarted])
+        );
+        assert!(parse_line("claude", line).is_some());
+        assert_eq!(parse_line("local", line), None);
     }
 }

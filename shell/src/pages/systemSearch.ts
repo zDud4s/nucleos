@@ -1,6 +1,6 @@
 // Kept apart from System.tsx so the router can validate without importing the lazy page.
 
-/** A channel id, the grammar of §4: a lowercase letter, then up to 31 of `[a-z0-9-]`. */
+/** A channel id, the grammar: a lowercase letter, then up to 31 of `[a-z0-9-]`. */
 const CHANNEL_ID = /^[a-z][a-z0-9-]{0,31}$/;
 
 /**

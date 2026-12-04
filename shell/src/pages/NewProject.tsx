@@ -50,31 +50,21 @@ import {
 /**
  * Adding a project: point at a folder, see what is already in it, choose how much it may do.
  *
- * §9's three steps, and the middle one is what decides whether this app is hostile to what exists.
- * A project worth adding has been developed for a while — it has a history, commands its people
- * type, and often a written-down way of working. **This repository has one, in `.ai/`, and it built
- * NucleOS.** An app that asked for all of that to be described again in its own forms before it
- * would admit the project exists would be asking for a day's work to write down a thing that is
- * sitting right there.
+ * The middle step adopts what the folder already has (history, commands, a written way of working)
+ * instead of asking for it to be described again. The núcleo reads and this **proposes**: nothing
+ * is stored that nobody ticked.
  *
- * So the núcleo reads and this **proposes**. Nothing is stored that nobody ticked, which is the same
- * rule the command registry settled: a list that changed by itself when a `package.json` was edited
- * would be noise, and there would be nowhere in it to mark which one is the gate.
+ * **It finishes in shadow, always.** A project that acted on its own the moment it was added would
+ * be one nobody had decided to trust; promotion is earned against evidence.
  *
- * **It finishes in shadow, always.** §9 says so and the reason is the whole of the design's
- * restraint: a project that started acting on its own the moment it was added would be a project
- * nobody had yet decided to trust. Promotion is earned against evidence, with the same switch on
- * the project's own page and on the Autopilot page.
+ * `?path=` prefills the folder and reads it at once (reading writes nothing). The route declares no
+ * validator for it, so it is read unvalidated here and anything that is not a non-empty string is
+ * the same as not asking.
  *
- * `?path=` prefills the folder and reads it at once. Reading writes nothing, and a page that sent
- * somebody here with a folder already in mind (the roster, offering to add one back) should not
- * make them type it again. The route declares no validator for it, so it is read unvalidated here
- * and anything that is not a non-empty string is the same as not asking.
- *
- * **A dialog over the roster, not a page of its own** (owner's call, 2026-10-09). The route stays —
- * links, `?path=` and the sidebar all still point at `/projects/new` — but what it draws is the
- * roster with this wizard lifted over it on the shared `Modal`'s blurred scrim. Closing it, by
- * Escape, the scrim or the X, goes back to `/projects`, and the wizard's progress goes with it.
+ * **A dialog over the roster, not a page of its own.** The route stays (links, `?path=` and the
+ * sidebar point at `/projects/new`), but it draws the roster with this wizard on the shared
+ * `Modal`. Closing it by Escape, the scrim or the X goes back to `/projects`, and the wizard's
+ * progress goes with it.
  */
 
 /** What `Found` tells the dialog around it, so closing can be refused or confirmed. */
@@ -156,7 +146,7 @@ export function NewProject() {
         description={
           count === undefined
             ? undefined
-            : `${count === 0 ? "No project" : plural(count, "project")} on the roster: a new one always starts in shadow.`
+            : `${count === 0 ? "No project" : plural(count, "project")} on the roster`
         }
         size="lg"
       >
@@ -172,7 +162,22 @@ export function NewProject() {
               </div>
             </div>
           ) : null}
-          <Step n={1} label="The folder">
+          <Step
+            n={1}
+            label="The folder"
+            aside={
+              <Tip
+                name="About the folder"
+                tip={
+                  <span id={helpId}>
+                    An absolute path on this machine. Nothing is written until the last step. A new
+                    project always starts in shadow.
+                  </span>
+                }
+                persist
+              />
+            }
+          >
             {/* The field and its two answers on one line: Browse beside the path it fills, and Look —
                 the step's one action — last and solid. The step heading already says "The folder",
                 so the field's own label is for a screen reader only. */}
@@ -208,15 +213,6 @@ export function NewProject() {
               {/* Ghost: reading a folder is a look, not a decision. The one solid button on this
                   dialog is "Add it, in shadow", the write. */}
             </form>
-            <Tip
-              name="About the folder"
-              tip={
-                <span id={helpId}>
-                  An absolute path on this machine. Nothing is written until the last step.
-                </span>
-              }
-              persist
-            />
             {browseNote !== null && <ErrorNote>{browseNote}</ErrorNote>}
             {found.isError ? <WhyNot error={found.error} /> : null}
           </Step>
@@ -265,10 +261,8 @@ function pathFrom(search: Record<string, unknown>): string | null {
 }
 
 /**
- * The daemon's three answers about a folder, in the page's own words.
- *
- * `RefusalNote` for the three, because each is the daemon answering — a path that is not there is a
- * fact about the path, not a fault — and `ErrorNote` for the one case where nothing answered.
+ * The daemon's three answers about a folder, in the page's own words. `RefusalNote` for the three
+ * (each is the daemon answering), `ErrorNote` where nothing answered.
  */
 const FOLDER_SENTENCES: Record<string, string> = {
   no_such_folder: "there is nothing at that path.",
@@ -291,10 +285,13 @@ function Step({
   n,
   label,
   headingRef,
+  aside,
   children,
 }: {
   n: number;
   label: string;
+  /** Something that belongs on the heading's line, after its text (an ⓘ). */
+  aside?: ReactNode;
   /** Where focus goes when the step appears — see `Found`. */
   headingRef?: RefObject<HTMLHeadingElement | null>;
   children: ReactNode;
@@ -304,22 +301,25 @@ function Step({
       aria-label={label}
       className={`flex flex-col gap-3 ${n === 1 ? "" : "border-t border-border pt-5"}`}
     >
-      <h2
-        ref={headingRef}
-        tabIndex={headingRef === undefined ? undefined : -1}
-        className="np-step-title flex items-center gap-2 font-display text-sm font-semibold text-text"
-      >
-        <span
-          aria-hidden="true"
-          className="grid size-5 shrink-0 place-items-center rounded-full border border-border-strong font-mono text-xs text-text-muted"
+      <div className="flex items-center gap-1">
+        <h2
+          ref={headingRef}
+          tabIndex={headingRef === undefined ? undefined : -1}
+          className="np-step-title flex items-center gap-2 font-display text-sm font-semibold text-text"
         >
-          {n}
-        </span>
-        <span className="sr-only">
-          {n} of {STEPS}.{" "}
-        </span>
-        {label}
-      </h2>
+          <span
+            aria-hidden="true"
+            className="grid size-5 shrink-0 place-items-center rounded-full border border-border-strong font-mono text-xs text-text-muted"
+          >
+            {n}
+          </span>
+          <span className="sr-only">
+            {n} of {STEPS}.{" "}
+          </span>
+          {label}
+        </h2>
+        {aside}
+      </div>
       {children}
     </section>
   );
@@ -350,12 +350,9 @@ interface Ran {
 }
 
 /**
- * A project id in the shape `suggestedId` produces, and the test is that function itself: an id is
- * in shape exactly when suggesting from it changes nothing. One rule and not a second regex beside
- * it, which is how the suggestion and the check would come to disagree.
- *
- * It goes into every URL this project has, which is why spaces, capitals and slashes are refused
- * here rather than by a daemon answer at the bottom of the page.
+ * A project id in the shape `suggestedId` produces: an id is in shape exactly when suggesting from
+ * it changes nothing. One rule, not a second regex that could disagree. It goes into every URL, so
+ * spaces, capitals and slashes are refused here rather than by the daemon.
  */
 function idInShape(id: string): boolean {
   return id !== "" && suggestedId(id) === id;
@@ -461,15 +458,10 @@ function Found({
     !registered && (projects.data?.some((row) => row.project_id === projectId) ?? false);
   const workflowChosen = adopting !== null || installing !== null;
   /**
-   * The emergency stop pre-emptively refuses a workflow write and nothing else of the four —
-   * registering, the commands and the ceiling are database rows that start nothing. So the stop is
-   * not a reason to refuse the project, only the workflow, and it is said here, before the first
-   * write, rather than found out after the project row already exists.
-   *
-   * Onboarding, inside the register step, is the exception that proves this: it now consults the
-   * same switch, because it is a governance write like the settings writes it already guards. It is
-   * not blocked here, because its refusal does not need to be — `finish`'s register step catches it
-   * and skips onboarding rather than the whole step, so the stop still never refuses the project.
+   * The emergency stop refuses a workflow write and nothing else of the four (registering, the
+   * commands and the ceiling are rows that start nothing), so it is said here, before the first
+   * write, rather than found out after the project row exists. Onboarding also consults the switch
+   * but is not blocked here: `finish`'s register step catches its refusal and skips onboarding.
    */
   const stopHolds = kill.data?.engaged === true && workflowChosen;
 
@@ -487,17 +479,11 @@ function Found({
             : null;
 
   /**
-   * Everything, in one order, and the order is the design.
+   * Everything, in one order: the project row first (the rest is addressed by its id and folder),
+   * then the workflow, the commands, the ceiling.
    *
-   * The project row first, because everything after it is addressed by the id and by the folder the
-   * row records. Then the workflow, then the commands, then the ceiling. Each step is a route that
-   * already existed and already refuses for its own reasons.
-   *
-   * The list is built before anything is sent and then frozen into `ran`, for two reasons. It is
-   * what the page shows before the button — a receipt of the writes, read before signing it — and
-   * it is what a failure is reported against: the writes that landed, the one that stopped, and the
-   * ones never tried, so a project half-configured is never half-configured with nothing saying
-   * which half.
+   * The list is built before anything is sent and frozen into `ran`: it is what the page shows
+   * before the button, and what a failure is reported against (landed, stopped, never tried).
    */
   const plan: Planned[] = [
     {
@@ -518,16 +504,13 @@ function Found({
         </>
       ),
       doing: "registering the project",
-      // Onboarding first, in the same step: the mode door refuses a project nobody onboarded, and
-      // the two together are what "registering" means. Onboarding is idempotent, so a retry after a
-      // refused registration repeats nothing that matters. **Shadow, always.** §9. A project that
-      // started acting on its own the moment it was added would be one nobody had decided to trust.
+      // Onboarding first, in the same step: the mode door refuses a project nobody onboarded.
+      // Onboarding is idempotent, so a retry after a refused registration repeats nothing that
+      // matters. **Shadow, always.**
       //
-      // A `kill_switch` refusal from onboarding is not this step's failure: registering a project
-      // has never been something the stop refuses (see `stopHolds` above, for the workflow write),
-      // and onboarding is a governance write like the ones the stop already guards, so it now
-      // consults the same switch. Skip it rather than fail the whole step — the project still gets
-      // registered, in shadow, and onboarding can be finished from its Settings once released.
+      // A `kill_switch` refusal from onboarding is not this step's failure (see `stopHolds` above):
+      // skip it rather than fail the step. The project is still registered, in shadow, and
+      // onboarding can be finished from its Settings once released.
       run: async () => {
         try {
           await onboard.mutateAsync({ projectId, projectRoot: found.root, gateCommand: gate });
@@ -976,12 +959,9 @@ function Found({
 }
 
 /**
- * The writes, as a list, before and after.
- *
- * Before the button, it is what pressing it will do — read before signing. After a press, each line
- * says what became of it, in words rather than glyphs: `done`, the one in flight, the one that
- * `stopped here`, and `not tried`. The list does not change shape between the two, so a failure
- * points at a line the reader has already read.
+ * The writes, as a list, before and after. Before the button it is what pressing it will do; after,
+ * each line says in words (`done`, in flight, `stopped here`, `not tried`) what became of it. The
+ * list keeps its shape so a failure points at a line already read.
  */
 function Receipt({ plan, ran, busy }: { plan: Planned[]; ran: Ran | null; busy: boolean }) {
   function status(index: number): string | null {
@@ -1040,10 +1020,9 @@ function WriteRefused({ stage, error }: { stage: Planned | undefined; error: unk
 /**
  * The receipt of a finish that stopped after the project existed.
  *
- * What a bug report needs, because the reader of this is the one who fixes the bug: the id it is
- * registered under, the write that stopped, and why. The button is gone rather than left inviting a
- * second press — that would repeat the registration and the writes that already landed — and the
- * way forward is the project's own page, where each of the remaining settings has its control.
+ * Shows the id it is registered under, the write that stopped, and why. The button is gone: a
+ * second press would repeat the registration and the writes that landed. The way forward is the
+ * project's own page.
  */
 function Stopped({ ran }: { ran: Ran }) {
   const stage = ran.plan[ran.reached];
@@ -1068,10 +1047,8 @@ function Stopped({ ran }: { ran: Ran }) {
 /**
  * The receipt of a finish that landed in full, with onboarding held back by the stop.
  *
- * Not a failure — nothing here `stopped here`, and there is no retry to invite — so it does not
- * reuse {@link Stopped}. It exists so the wizard says this once, in its own words, rather than
- * navigating straight to the project's page and leaving that page's `Onboard` panel as the only
- * place it is ever said.
+ * Not a failure and no retry to invite, so it does not reuse {@link Stopped}. The wizard says this
+ * once instead of navigating straight to the project's page, where only its `Onboard` panel would.
  */
 function OnboardWaiting({ projectId }: { projectId: string }) {
   return (
@@ -1104,10 +1081,9 @@ function Row({ label, value, mono = false }: { label: string; value: string; mon
 /**
  * The way of working this project already has.
  *
- * **Adopting copies nothing and writes nothing into the folder.** That is the whole of §9's second
- * step: the app recognises what is there rather than asking for it to be recreated. What it cannot
- * do is receive updates — there is no library this came from — and the sentence says so, because a
- * pin that quietly never updates is the silence §6.1 spends a section on.
+ * **Adopting copies nothing and writes nothing into the folder.** It cannot receive updates (there
+ * is no library it came from) and the sentence says so, because a pin that quietly never updates
+ * would be silent.
  */
 function Harnesses({
   group,

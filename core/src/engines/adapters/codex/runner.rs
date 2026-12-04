@@ -3,6 +3,7 @@
 //! `usage` here is the session's running total, good for costs and analytics but NOT for context
 //! occupancy; that comes from the rollout file (see `rollout`).
 
+use crate::engines::adapters::ExecutionAdapter as _;
 use crate::execution::runner::claude::{RunTokenFile, split_daemon_token};
 use crate::execution::runner::request::start_cli;
 use crate::execution::runner::stream::KEPT_ALIVE;
@@ -210,8 +211,12 @@ pub fn codex_cli_args(
         }
         args.push("-c".to_string());
         args.push(r#"web_search="disabled""#.to_string());
-        args.push("-c".to_string());
-        args.push(codex_deny_hook_override(DAEMON_MCP_TOOL_PREFIX));
+        // A governed run's gate hook carries the restriction (`codex_gate_decision`); a second
+        // `hooks.PreToolUse` would silently replace it. Only an ungoverned run gets the deny hook.
+        if !request.classifier_governs_tools {
+            args.push("-c".to_string());
+            args.push(codex_deny_hook_override(DAEMON_MCP_TOOL_PREFIX));
+        }
     } else if let Some(mode) = staged.web_search {
         // An agent that declares `web` asks for it; `McpOnly` above stays the stricter word.
         args.push("-c".to_string());
@@ -235,27 +240,42 @@ pub fn codex_cli_args(
             args.push("--add-dir".to_string());
             args.push(dir.to_string_lossy().into_owned());
         }
-    } else if !request.add_dirs.is_empty() {
-        let roots: Vec<String> = request
-            .add_dirs
+    }
+    /// The `-c` value that makes every extra directory writable under `workspace-write`. `--add-dir`
+    /// alone only widens what a fresh run can read; the Windows sandbox does not honour it for writes.
+    fn writable_roots_override(dirs: &[PathBuf]) -> Option<String> {
+        if dirs.is_empty() {
+            return None;
+        }
+        let roots: Vec<String> = dirs
             .iter()
             .map(|dir| dir.to_string_lossy().into_owned())
             .collect();
-        args.extend([
-            "-c".to_string(),
-            format!(
-                "sandbox_workspace_write.writable_roots={}",
-                serde_json::to_string(&roots).expect("serializing paths cannot fail")
-            ),
-        ]);
+        Some(format!(
+            "sandbox_workspace_write.writable_roots={}",
+            serde_json::to_string(&roots).expect("serializing paths cannot fail")
+        ))
+    }
+    // On native Windows, Codex writes nothing under `workspace-write` unless `windows.sandbox` names
+    // a Windows sandbox; with it unset the turn ran read-only and every apply_patch was rejected.
+    fn windows_sandbox_override(mode: &str, windows_host: bool) -> Option<String> {
+        (windows_host && mode == "workspace-write")
+            .then(|| "windows.sandbox=\"unelevated\"".to_string())
     }
     // Use `-c`, not `-s`, because `codex exec resume` has no `-s` flag.
     // It beats `sandbox_mode` in the user's `~/.codex/config.toml`, which exec's default does not.
     // An `McpOnly` turn pins read-only itself when the runner pins nothing, so a no-project chat
     // never inherits the user's sandbox config.
+    // A tree-node / worktree run (a daemon MCP config plus a project cwd, or a resume of one) must
+    // write its report file, so with nothing pinned it gets `workspace-write` instead of falling
+    // back to the user's config or exec's read-only default.
     let sandbox_mode = staged
         .sandbox_mode
-        .or((request.tool_policy == ToolPolicy::McpOnly).then_some("read-only"));
+        .or((request.tool_policy == ToolPolicy::McpOnly).then_some("read-only"))
+        .or((request.tool_policy != ToolPolicy::McpOnly
+            && request.mcp_config.is_some()
+            && (request.cwd.is_some() || request.resume_session_id.is_some()))
+        .then_some("workspace-write"));
     if let Some(mode) = sandbox_mode {
         args.extend([
             "-c".to_string(),
@@ -264,6 +284,15 @@ pub fn codex_cli_args(
                 serde_json::to_string(mode).expect("serializing a string cannot fail")
             ),
         ]);
+        if let Some(value) = windows_sandbox_override(mode, cfg!(windows)) {
+            args.extend(["-c".to_string(), value]);
+        }
+    }
+    // A resume always names the roots (it has no `--add-dir`); a fresh run only when it can write.
+    if (request.resume_session_id.is_some() || sandbox_mode == Some("workspace-write"))
+        && let Some(value) = writable_roots_override(&request.add_dirs)
+    {
+        args.extend(["-c".to_string(), value]);
     }
     if let Some(effort) = &request.effort {
         args.extend([
@@ -285,6 +314,89 @@ pub fn codex_cli_args(
     // prompt from stdin: the text itself never rides on the command line, where Windows caps the
     // whole line at 32767 characters (`os error 206`). The caller writes `prompt_with_filter_rule`.
     args.push("-".to_string());
+    Ok(args)
+}
+
+/// PURE: what the gate means for this launch, given whether the installed CLI can carry its hook
+/// (`ready` is the adapter's `pretool_ready`, passed in so tests need no global probe state).
+///
+/// `Ok(args)` are the flags to add: empty for an ungoverned run (it gets NO gate hook), the hook
+/// trust flag plus the gate override for a governed one. `Err` is the refusal, named.
+///
+/// `classifier_governs_tools` here means "the gate governs this run". `Bypass` only stands down the
+/// CLI's own barrier (`codex exec` runs with approval `never` regardless), which is sound exactly
+/// when the gate is wired and ready; `Plan` and `AcceptEdits` have no counterpart and stay refused.
+pub fn codex_gate_decision(
+    request: &RunRequest,
+    ready: &Result<(), String>,
+) -> Result<Vec<String>, String> {
+    let governed = request.classifier_governs_tools;
+    match request.permission {
+        Permission::Default => {}
+        Permission::Bypass if governed => {}
+        other => {
+            return Err(format!(
+                "codex exec cannot honour Permission::{other:?}: it has no permission mode that says this"
+            ));
+        }
+    }
+    if !governed {
+        return Ok(Vec::new());
+    }
+    if let Err(reason) = ready {
+        return Err(format!(
+            "codex exec cannot honour classifier_governs_tools: the gate hook is not ready ({reason})"
+        ));
+    }
+    // Codex keeps exactly one `hooks.PreToolUse` per launch, so an `McpOnly` governed run carries
+    // its restriction INSIDE the gate hook (`mcp_only` in the posted body) instead of a second hook.
+    Ok(super::engine::gate_cli_args(
+        request.tool_policy == ToolPolicy::McpOnly,
+    ))
+}
+
+/// Errors when `args` carries more than one `-c hooks.PreToolUse=` (or `hooks.PostToolUse=`) value:
+/// Codex keeps only the last one, so a second hook would silently replace the first barrier.
+pub fn assert_single_hook_key(args: &[String]) -> Result<(), String> {
+    for key in ["hooks.PreToolUse=", "hooks.PostToolUse="] {
+        let count = args.iter().filter(|arg| arg.starts_with(key)).count();
+        if count > 1 {
+            return Err(format!(
+                "codex launch refused: {count} `-c {key}...` overrides, Codex keeps only one per launch"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The vector with the gate flags added right after `--skip-git-repo-check`, so they stay among
+/// the options and never land after the session id or the trailing `-` positional. A flag the
+/// vector already carries (the hook trust flag of an `McpOnly` run) is not added a second time.
+fn with_gate_args(mut args: Vec<String>, gate: Vec<String>) -> Vec<String> {
+    let gate: Vec<String> = gate
+        .into_iter()
+        .filter(|arg| !(arg.starts_with("--") && args.contains(arg)))
+        .collect();
+    if !gate.is_empty() {
+        let at = args
+            .iter()
+            .position(|arg| arg == "--skip-git-repo-check")
+            .map_or(args.len().saturating_sub(1), |index| index + 1);
+        args.splice(at..at, gate);
+    }
+    args
+}
+
+/// PURE: `codex_gate_decision` and `codex_cli_args` joined, the vector a launch spawns.
+pub fn codex_launch_args(
+    request: &RunRequest,
+    model: &str,
+    staged: &CodexStaged,
+    ready: &Result<(), String>,
+) -> Result<Vec<String>, String> {
+    let gate = codex_gate_decision(request, ready)?;
+    let args = with_gate_args(codex_cli_args(request, model, staged)?, gate);
+    assert_single_hook_key(&args)?;
     Ok(args)
 }
 
@@ -361,17 +473,63 @@ pub fn codex_extract_usage(stdout: &str) -> RunUsage {
     usage
 }
 
+/// A Codex run's cost: its tokens priced against the model's table entry. Codex's `input_tokens`
+/// includes the cached ones, which `price_outcome` is told. Unknown model: `None`, never free.
+fn codex_cost(models: &crate::config::ModelsConfig, model: &str, usage: &RunUsage) -> Option<f64> {
+    crate::config::price_outcome(models, Some(model), true, usage)
+}
+
 /// The Codex child's run environment: the daemon key is removed from whatever the child would
 /// inherit, the stale key-file path too, then the request's entries (already without the key, see
 /// `split_daemon_token`) are set and, when a key file was written, its path alone.
 fn apply_run_env(cmd: &mut Command, child_env: Vec<&(String, String)>, token_file: Option<&Path>) {
     cmd.env_remove("NUCLEOS_DAEMON_TOKEN");
     cmd.env_remove(crate::daemon_client::TOKEN_FILE_VAR);
-    for (k, v) in child_env {
+    for (k, v) in &child_env {
         cmd.env(k, v);
     }
     if let Some(path) = token_file {
         cmd.env(crate::daemon_client::TOKEN_FILE_VAR, path);
+    }
+    #[cfg(windows)]
+    apply_path_without_windowsapps(cmd, &child_env, std::env::var("PATH").ok());
+}
+
+/// `path` without the Microsoft Store App Execution Alias directory (`...\Microsoft\WindowsApps`).
+/// Codex resolves `pwsh` through it, and the restricted sandbox token cannot launch an alias
+/// (`CreateProcessAsUserW failed: 5`). The MSIX package dirs under it
+/// (`...\WindowsApps\Microsoft.PowerShell_<id>`) hold the alias too, so they are dropped as well.
+/// Order is kept and empty entries are dropped.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn without_windowsapps(path: &str) -> String {
+    path.split(';')
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| {
+            let normal = entry.to_lowercase().replace('/', "\\");
+            !(normal
+                .trim_end_matches('\\')
+                .ends_with("\\microsoft\\windowsapps")
+                || normal.contains("\\microsoft\\windowsapps\\"))
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Sets the child's `PATH` to the request's own `PATH` entry (matched case-insensitively), else
+/// `process_path`, minus the Store alias directory. Nothing is set when neither exists.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn apply_path_without_windowsapps(
+    cmd: &mut Command,
+    child_env: &[&(String, String)],
+    process_path: Option<String>,
+) {
+    let base = child_env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.clone())
+        .or(process_path);
+    if let Some(base) = base {
+        cmd.env("PATH", without_windowsapps(&base));
     }
 }
 
@@ -404,7 +562,7 @@ fn schema_diet_note(request: &RunRequest) -> Option<String> {
 
 impl CodexCliRunner {
     /// Builds the runner used for a chat turn answered by Codex (`Assistants::cli_runner`).
-    /// The owner's 2026-09-14 decision pins chat turns read-only; an `McpOnly` turn is pinned
+    /// Chat turns are pinned read-only by owner decision; an `McpOnly` turn is pinned
     /// read-only by `codex_cli_args` too, whichever runner it goes through.
     /// KNOWN LIMITATION: a daemon whose primary runner is Codex uses its run runner through
     /// `assistant::runner_for_turn`, so it keeps the user's Codex config as before this branch.
@@ -429,6 +587,22 @@ impl CommandRunner for CodexCliRunner {
         session_tx: UnboundedSender<String>,
         transcript: std::sync::Arc<std::sync::Mutex<String>>,
     ) -> std::io::Result<RunOutcome> {
+        self.run_prompt_with_context_fill(
+            request,
+            session_tx,
+            transcript,
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+        )
+        .await
+    }
+
+    async fn run_prompt_with_context_fill(
+        &self,
+        request: RunRequest,
+        session_tx: UnboundedSender<String>,
+        transcript: std::sync::Arc<std::sync::Mutex<String>>,
+        context_fill: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
+    ) -> std::io::Result<RunOutcome> {
         // `McpOnly` is applied by the flags and the deny hook `codex_cli_args` adds. `None` is
         // refused before anything is sent, exactly as `OllamaRunner` refuses a policy it cannot
         // apply: `codex exec` has no way to express "no tools at all" and no init event advertising
@@ -446,52 +620,43 @@ impl CommandRunner for CodexCliRunner {
         // Each was accepted and dropped, which is the one outcome a control must never have: the
         // caller is told the run it asked for started, and the record says so too.
         //
-        // `Permission` is the reason this is a refusal rather than a log line, and every rung above
-        // `Default` is refused. `Plan` is how a run is made unable to act — a catch-up run,
-        // recovering a schedule the machine slept through, is forced into it precisely because
-        // nobody chose for it to run NOW — so a runner that ignores it turns a deliberately
-        // restrained run into an unrestrained one, in the one case where the operator was not
-        // watching. `Bypass` fails the opposite way and worse: it is the CLI's permission barrier
-        // standing down on the strength of a `PreToolUse` hook, which `codex exec` has no notion of,
-        // so honouring it means running unbarriered where the daemon believes a second barrier took
-        // over. `AcceptEdits` is a per-conversation control a person set in the window, and dropping
-        // it silently leaves the row claiming something the run never had.
+        // `Plan` and `AcceptEdits` are refused always: `Plan` is how a run is made unable to act, and
+        // a runner that ignores it turns a restrained run into an unrestrained one; `AcceptEdits` is
+        // a per-conversation control that would be dropped silently. `Bypass` only stands down the
+        // CLI's own permission barrier, and that is sound exactly when the daemon's gate hook is
+        // wired into this launch and ready (`codex exec` itself runs with approval `never`); it is
+        // refused otherwise. `Default` passes by writing nothing.
         //
-        // `Default` alone passes, and passes by writing nothing: it is the rung that asks the launch
-        // surface for no elevation at all, which is what `codex exec` already does.
-        if request.permission != Permission::Default {
-            return Err(std::io::Error::other(format!(
-                "codex exec cannot honour Permission::{:?}: it has no permission mode that says this",
-                request.permission
-            )));
+        // `classifier_governs_tools` means "the gate governs this run". A governed run gets the
+        // gate hook (`codex_gate_decision`); one whose CLI cannot carry it is refused with the probe's
+        // reason, so the daemon never believes in a governor that never ran. An ungoverned run gets
+        // no hook. The probe is refreshed here (async, may spawn `codex --version`) only for a
+        // governed run; readiness itself is a sync read of the cache.
+        if request.classifier_governs_tools {
+            super::probe::refresh_if_stale().await;
         }
+        let gate_args = codex_gate_decision(&request, &super::engine::CodexEngine.pretool_ready())
+            .map_err(std::io::Error::other)?;
         // MCP config is honoured through `codex_mcp_overrides`, which translates it into
         // `-c mcp_servers.<name>...` overrides.
         // The daemon's own servers are pre-approved (`default_tools_approval_mode = "approve"`).
         // Under `McpOnly` the user's servers no longer load (`--ignore-user-config`). Under
         // `Unrestricted`, servers in the user's `~/.codex/config.toml` still load with that file's
         // approval because `codex exec` has no counterpart to the Claude CLI's `--strict-mcp-config`.
-        //
-        // The barrier this used to stand down is `Permission::Bypass`'s to stand down now, and the
-        // guard above refuses that. What is left here is a BELIEF and it is still worth refusing:
-        // this flag says the daemon has decided a `PreToolUse` classifier governs what this run may
-        // call — and `codex exec` knows nothing of that mechanism, so no classifier will run.
-        // Dropped silently it would not weaken THIS launch, but it would leave the daemon believing
-        // a run is governed by something that never ran, which is the state every guard in this
-        // block exists to refuse.
-        if request.classifier_governs_tools {
-            return Err(std::io::Error::other(
-                "codex exec cannot honour classifier_governs_tools: the daemon wires no classifier hook into codex, so nothing would do the governing the daemon believes is happening",
-            ));
-        }
         // Every per-conversation control this launch surface has no counterpart for, refused in
         // one place and named individually so the message says which one.
         //
-        // These arrived with 0110–0113 and each was accepted and dropped here — the outcome the
-        // block above exists to prevent. They are not one kind of thing, and refusing them together
-        // is still right, because they fail the same way: the chat row says a conversation is
-        // pinned to a model, capped at a dollar a turn, barred from `Bash` and carrying standing
-        // instructions, the window draws all four, and none of them reached the process.
+        // They are not one kind of thing, but they fail the same way: the chat row says a
+        // conversation is pinned to a model, capped at a dollar a turn, barred from `Bash` and
+        // carrying standing instructions, the window draws all four, and none of them would reach
+        // the process.
+        //
+        // A tree node reaches the runner through `spawn_run`
+        // (`runs/spawn.rs`, the request build), which sets every control below to its empty value for
+        // each background run: `fallback_model: Vec::new()`, `max_budget_usd: None`,
+        // `agents: Vec::new()`, `append_system_prompt: None`, `denied_tools: Vec::new()`. The node
+        // launch (`tree_job/node_run.rs`) never sets any of them. So none of the five is set by a
+        // tree node, and these refusals do not trip for one; they guard chat turns.
         //
         // `denied_tools` is the sharpest of them. It passes the `ToolPolicy` guard above — a
         // conversation can be `Unrestricted` and still have barred a tool for itself — so without
@@ -605,8 +770,11 @@ impl CommandRunner for CodexCliRunner {
             sandbox_mode: self.sandbox_mode,
             web_search: self.web_search,
         };
-        let args = codex_cli_args(&request, codex_model(&request, &self.model), &staged)
-            .map_err(std::io::Error::other)?;
+        let args = with_gate_args(
+            codex_cli_args(&request, codex_model(&request, &self.model), &staged)
+                .map_err(std::io::Error::other)?,
+            gate_args,
+        );
 
         // The Codex CLI binary, resolved by `codex_program`: `NUCLEOS_CODEX_BIN` when set, else the
         // `codex` on PATH. On Windows the npm-installed `codex` is a `.cmd` shim that Rust's `Command`
@@ -638,6 +806,7 @@ impl CommandRunner for CodexCliRunner {
         // Through the sandbox door, which sets kill-on-drop and the own process group.
         let crate::sandbox::Contained { killer, child } = start_cli(cmd, &request)?;
         let mut child = child;
+        use crate::sandbox::ChildStdio as _;
 
         // Declared after the child so it drops FIRST, which is what keeps the pid it names ours —
         // see `TreeKiller`. `codex` supervises its own tools, so terminating just the parent orphans
@@ -651,15 +820,15 @@ impl CommandRunner for CodexCliRunner {
 
         // The prompt, then EOF, from its own task so a large one cannot block the stdout loop. The
         // writer drops at the end of the task, which is the EOF `codex exec` waits for.
-        if let Some(mut stdin) = child.stdin.take() {
+        if let Some(mut stdin) = child.take_stdin() {
             let prompt = prompt_with_filter_rule(&request);
             tokio::spawn(async move {
                 let _ = stdin.write_all(prompt.as_bytes()).await;
             });
         }
 
-        let stdout = child.stdout.take().expect("stdout piped above");
-        let stderr = child.stderr.take().expect("stderr piped above");
+        let stdout = child.take_stdout().expect("stdout piped above");
+        let stderr = child.take_stderr().expect("stderr piped above");
 
         // A schema diet is a hint this runner cannot apply: say so on the run instead of refusing
         // it (the way `denied_tools` is) or dropping it without a word.
@@ -687,17 +856,30 @@ impl CommandRunner for CodexCliRunner {
         let mut turns = TurnCounter::default();
         let mut turns_exceeded: Option<i64> = None;
         let mut thread_id = None;
+        // Feeds `runs.context_fill` from the rollout while the run works; dropped (aborted) with
+        // the body on every way out.
+        let mut _fill_mirror: Option<RolloutFillMirror> = None;
+        // The same open-tool exemption and terminal-event rule as the Claude body, read from the
+        // normalised events, so a long `cargo test` is not mistaken for a hang and a stream that
+        // stops before `turn.completed` is not a success.
+        let mut open_tools = std::collections::HashSet::<String>::new();
+        let mut turn_ended = false;
+        let account = crate::accounts::account_of(&request.env).map(str::to_owned);
 
         loop {
-            let next_line = match request.progress_timeout {
-                Some(deadline) => match tokio::time::timeout(deadline, lines.next_line()).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        progress_timeout_elapsed = Some(deadline);
-                        break;
-                    }
-                },
-                None => lines.next_line().await,
+            let next_line = match crate::execution::runner::claude::unless_silent(
+                lines.next_line(),
+                request.progress_timeout,
+                &open_tools,
+                crate::execution::runner::claude::OPEN_TOOL_SILENCE,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(deadline) => {
+                    progress_timeout_elapsed = Some(deadline);
+                    break;
+                }
             };
             let line = match next_line {
                 Ok(Some(line)) => line,
@@ -719,12 +901,45 @@ impl CommandRunner for CodexCliRunner {
                 thread_id = codex_thread_id(&line);
                 if let Some(id) = &thread_id {
                     let _ = session_tx.send(id.clone());
+                    // The child's own CODEX_HOME (per-account) wins over the daemon's.
+                    let env_of = |key: &str| {
+                        request
+                            .env
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k == key)
+                            .map(|(_, v)| v.clone())
+                            .or_else(|| std::env::var(key).ok())
+                    };
+                    if let Some(home) = codex_home_dir(
+                        env_of("CODEX_HOME"),
+                        env_of("USERPROFILE").or_else(|| env_of("HOME")),
+                    ) {
+                        _fill_mirror = Some(mirror_rollout_fill(
+                            home,
+                            id.clone(),
+                            std::sync::Arc::clone(&context_fill),
+                            Duration::from_millis(500),
+                        ));
+                    }
                 }
             }
             // The same brake as the Claude body above, counting `turn.completed` instead of
             // `assistant` — `TurnCounter` knows both, so this path cannot drift out of step
             // with the other by being edited on its own.
             turns.line(&line);
+            let events = crate::execution::runner::fold::events_of(&line).1;
+            crate::execution::runner::fold::fold_open_tools(&events, &mut open_tools);
+            if crate::execution::runner::fold::ends_the_turn(&events) {
+                // A turn that ended has no tool call left running, whatever it opened.
+                open_tools.clear();
+                turn_ended = true;
+            }
+            crate::execution::runner::auth_watch::report_stream(
+                crate::engines::CODEX,
+                account.as_deref(),
+                &events,
+            );
             if over_turn_ceiling(turns.count(), request.max_turns) {
                 turns_exceeded = Some(turns.count());
                 break;
@@ -784,24 +999,39 @@ impl CommandRunner for CodexCliRunner {
                 stderr_str.push_str(&format!("\nnucleos: stream failed after launch: {error}\n"));
                 -1
             }
-            (None, None, None) => status.and_then(|status| status.code()).unwrap_or(-1),
+            (None, None, None) => {
+                let code = status.and_then(|status| status.code());
+                if crate::execution::runner::fold::exits_zero_without_a_result(
+                    code,
+                    turn_ended,
+                    request.steerable,
+                ) {
+                    stderr_str.push_str(crate::execution::runner::fold::NO_RESULT_NOTE);
+                    -1
+                } else {
+                    code.unwrap_or(-1)
+                }
+            }
         };
 
         let usage = codex_extract_usage(&stdout_acc);
+        let cost_usd = codex_cost(
+            &crate::config::models_config_now(),
+            codex_model(&request, &self.model),
+            &usage,
+        );
         Ok(RunOutcome {
             exit_code,
             stdout: stdout_acc,
             stderr: stderr_str,
-            // The thread id from `thread.started` when the stream carried one, else the caller's id.
-            session_id: thread_id.or_else(|| {
-                request
-                    .session_id
-                    .clone()
-                    .or_else(|| request.resume_session_id.clone())
-            }),
-            // This tool reports no price. Unknown, not free — `budget.rs` bills against this field,
+            // The thread id from `thread.started` when the stream carried one, else the resumed
+            // thread. Never `request.session_id`: that is the run row's pre-generated uuid, which
+            // Codex does not know and `codex exec resume` would reject.
+            session_id: thread_id.or_else(|| request.resume_session_id.clone()),
+            // This tool reports no price, so it is tokens x the model's table entry. A model the
+            // table does not know stays unknown, not free — `budget.rs` bills against this field,
             // and a `Some(0.0)` would make every run on this path look like it spent nothing.
-            cost_usd: None,
+            cost_usd,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cache_read_tokens: usage.cache_read_tokens,
@@ -816,6 +1046,29 @@ impl CommandRunner for CodexCliRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The outcome's cost is the stream's tokens priced against the model's entry, with Codex's
+    /// cached tokens inside `input_tokens`. `models_config_now` is global, so the pure part is tested.
+    #[test]
+    fn codex_runner_outcome_carries_cost() {
+        let usage = codex_extract_usage(
+            r#"{"type":"turn.completed","usage":{"input_tokens":1000000,"cached_input_tokens":500000,"output_tokens":100000}}"#,
+        );
+        let mut models = crate::config::ModelsConfig::default();
+        models.model_prices.insert(
+            "gpt-test".to_owned(),
+            crate::config::ModelPrice {
+                input: Some(2.0),
+                output: Some(10.0),
+                cache_read: Some(0.5),
+                ..Default::default()
+            },
+        );
+        // 500k fresh x $2 + 500k cached x $0.5 + 100k out x $10, per million.
+        let cost = codex_cost(&models, "gpt-test", &usage).unwrap();
+        assert!((cost - 2.25).abs() < 1e-9, "{cost}");
+        assert_eq!(codex_cost(&models, "gpt-unknown", &usage), None);
+    }
 
     /// The runner starts its CLI through the sandbox door (`start_cli`), exactly once.
     #[test]
@@ -986,6 +1239,233 @@ mod tests {
         }
     }
 
+    /// The id the runner sends on `session_tx` is the one `thread.started` carries.
+    #[test]
+    fn the_thread_id_is_stored_when_it_arrives() {
+        assert_eq!(
+            codex_thread_id(r#"{"type":"thread.started","thread_id":"T1"}"#).as_deref(),
+            Some("T1")
+        );
+        assert_eq!(
+            codex_thread_id(r#"{"type":"turn.started","thread_id":"T1"}"#),
+            None
+        );
+        assert_eq!(codex_thread_id("not json"), None);
+    }
+
+    /// A node resuming a stored Codex thread runs `codex exec resume ... <thread>`.
+    #[test]
+    fn a_codex_node_resume_uses_the_stored_thread() {
+        let mut request = request_with(ToolPolicy::Unrestricted, Vec::new());
+        request.resume_session_id = Some("T1".to_string());
+        let args = codex_cli_args(&request, "gpt-5.6-terra", &CodexStaged::default()).unwrap();
+        let exec = args.iter().position(|a| a == "exec").expect("exec");
+        assert_eq!(
+            args.get(exec + 1).map(String::as_str),
+            Some("resume"),
+            "{args:?}"
+        );
+        assert!(args.iter().any(|a| a == "T1"), "{args:?}");
+    }
+
+    #[test]
+    fn an_unpinned_tree_node_run_gets_workspace_write_fresh_and_resumed() {
+        let pinned = |args: &[String]| {
+            args.iter()
+                .any(|a| a == r#"sandbox_mode="workspace-write""#)
+        };
+        let mut request = request_with(ToolPolicy::Unrestricted, Vec::new());
+        request.cwd = Some(PathBuf::from("work"));
+        request.mcp_config = Some(PathBuf::from("mcp.json"));
+        let fresh = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(pinned(&fresh), "{fresh:?}");
+        request.resume_session_id = Some("T1".to_string());
+        let resumed = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(pinned(&resumed), "{resumed:?}");
+        // No MCP box: nothing is pinned. A pinned sandbox and a chat turn keep their own word.
+        request.mcp_config = None;
+        let bare = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(
+            !bare.iter().any(|a| a.starts_with("sandbox_mode=")),
+            "{bare:?}"
+        );
+        request.mcp_config = Some(PathBuf::from("mcp.json"));
+        let staged = CodexStaged {
+            sandbox_mode: Some("read-only"),
+            ..CodexStaged::default()
+        };
+        let own = codex_cli_args(&request, "m", &staged).unwrap();
+        assert!(
+            own.iter().any(|a| a == r#"sandbox_mode="read-only""#),
+            "{own:?}"
+        );
+        assert!(!pinned(&own), "{own:?}");
+        request.tool_policy = ToolPolicy::McpOnly;
+        let chat = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(
+            chat.iter().any(|a| a == r#"sandbox_mode="read-only""#),
+            "{chat:?}"
+        );
+    }
+
+    const HANDOFF_ROOTS: &str = r#"sandbox_workspace_write.writable_roots=["C:/x/nodes/r"]"#;
+
+    fn has_override_pair(args: &[String], value: &str) -> bool {
+        args.windows(2).any(|w| w[0] == "-c" && w[1] == value)
+    }
+
+    #[test]
+    fn a_fresh_workspace_write_codex_run_names_its_add_dirs_as_writable_roots() {
+        let mut request = request_with(ToolPolicy::Unrestricted, Vec::new());
+        request.cwd = Some(PathBuf::from("work"));
+        request.mcp_config = Some(PathBuf::from("mcp.json"));
+        request.add_dirs = vec![PathBuf::from("C:/x/nodes/r")];
+        let args = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(
+            args.iter()
+                .any(|a| a == r#"sandbox_mode="workspace-write""#),
+            "{args:?}"
+        );
+        assert!(has_override_pair(&args, HANDOFF_ROOTS), "{args:?}");
+        // The directory stays readable through `--add-dir` on a fresh run.
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--add-dir" && w[1] == "C:/x/nodes/r"),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn a_read_only_codex_run_gets_no_writable_roots() {
+        let mut request = request_with(ToolPolicy::McpOnly, Vec::new());
+        request.cwd = Some(PathBuf::from("work"));
+        request.mcp_config = Some(PathBuf::from("mcp.json"));
+        request.add_dirs = vec![PathBuf::from("C:/x/nodes/r")];
+        let args = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(
+            args.iter().any(|a| a == r#"sandbox_mode="read-only""#),
+            "{args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains("writable_roots")),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn a_resumed_codex_run_keeps_its_writable_roots() {
+        let mut request = request_with(ToolPolicy::Unrestricted, Vec::new());
+        request.cwd = Some(PathBuf::from("work"));
+        request.mcp_config = Some(PathBuf::from("mcp.json"));
+        request.resume_session_id = Some("T1".to_string());
+        request.add_dirs = vec![PathBuf::from("C:/x/nodes/r")];
+        let args = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(has_override_pair(&args, HANDOFF_ROOTS), "{args:?}");
+    }
+
+    #[test]
+    fn without_windowsapps_drops_only_the_store_alias_dir() {
+        assert_eq!(
+            without_windowsapps(r"C:\a;C:\Users\U\AppData\Local\Microsoft\WindowsApps;C:\b"),
+            r"C:\a;C:\b"
+        );
+        // Case-insensitive, either separator, a trailing slash, empty entries dropped.
+        assert_eq!(
+            without_windowsapps(r"C:\a;;C:/Users/U/AppData/Local/MICROSOFT/windowsapps/;C:\b\"),
+            r"C:\a;C:\b\"
+        );
+        assert_eq!(
+            without_windowsapps(r"C:\Users\U\AppData\Local\Microsoft\WindowsApps\"),
+            ""
+        );
+    }
+
+    #[test]
+    fn without_windowsapps_leaves_other_microsoft_dirs() {
+        let path =
+            r"C:\Program Files\Microsoft\WindowsApps2;C:\Windows\System32\WindowsPowerShell\v1.0";
+        assert_eq!(without_windowsapps(path), path);
+    }
+
+    #[test]
+    fn without_windowsapps_drops_the_msix_package_dir() {
+        let msix =
+            r"C:\Users\U\AppData\Local\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe";
+        assert_eq!(
+            without_windowsapps(&format!(r"C:\a;{msix};C:\b")),
+            r"C:\a;C:\b"
+        );
+        assert_eq!(
+            without_windowsapps(
+                r"C:\a;C:\USERS\U\APPDATA\LOCAL\MICROSOFT\WINDOWSAPPS\Microsoft.PowerShell_8wekyb3d8bbwe;C:\b"
+            ),
+            r"C:\a;C:\b"
+        );
+        assert_eq!(
+            without_windowsapps(
+                r"C:\a;C:/Users/U/AppData/Local/Microsoft/WindowsApps/Microsoft.PowerShell_8wekyb3d8bbwe/;C:\b"
+            ),
+            r"C:\a;C:\b"
+        );
+    }
+
+    #[test]
+    fn without_windowsapps_keeps_windowsapps_lookalikes() {
+        let path = r"C:\x\Microsoft\WindowsApps2;C:\Windows\System32\WindowsPowerShell\v1.0\";
+        assert_eq!(without_windowsapps(path), path);
+    }
+
+    #[test]
+    fn without_windowsapps_of_a_clean_path_is_identity() {
+        let path = r"C:\Windows\System32;C:\Windows;C:\Projects\cargo\bin";
+        assert_eq!(without_windowsapps(path), path);
+        assert_eq!(without_windowsapps(""), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_codex_child_env_carries_a_path_without_the_alias() {
+        let alias = r"C:\Users\U\AppData\Local\Microsoft\WindowsApps";
+        let mut cmd = Command::new("codex");
+        apply_path_without_windowsapps(&mut cmd, &[], Some(format!(r"C:\a;{alias};C:\b")));
+        let path = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(path.as_deref(), Some(r"C:\a;C:\b"));
+
+        // The request's own PATH wins over the process one.
+        let own = ("PATH".to_string(), format!(r"C:\c;{alias}"));
+        let mut cmd = Command::new("codex");
+        apply_path_without_windowsapps(&mut cmd, &[&own], Some(r"C:\ignored".to_string()));
+        let path = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(path.as_deref(), Some(r"C:\c"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_codex_child_path_keeps_system32_powershell_after_the_strip() {
+        let msix =
+            r"C:\Users\U\AppData\Local\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe";
+        let ps = r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\";
+        let alias = r"C:\Users\U\AppData\Local\Microsoft\WindowsApps";
+        let mut cmd = Command::new("codex");
+        apply_path_without_windowsapps(&mut cmd, &[], Some(format!("{msix};{ps};{alias}")));
+        let path = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+            .expect("a PATH is set");
+        assert!(path.contains(r"WindowsPowerShell\v1.0"), "{path}");
+        assert!(!path.to_lowercase().contains("windowsapps"), "{path}");
+    }
+
     #[test]
     fn a_codex_request_with_a_schema_diet_builds_args_and_records_the_skipped_hint() {
         let mut request = request_with(ToolPolicy::Unrestricted, Vec::new());
@@ -1011,6 +1491,167 @@ mod tests {
             .await
             .expect_err("denied_tools has no counterpart on codex exec");
         assert!(error.to_string().contains("denied_tools"), "{error}");
+    }
+
+    fn governed(permission: Permission) -> RunRequest {
+        let mut request = request_with(ToolPolicy::Unrestricted, Vec::new());
+        request.classifier_governs_tools = true;
+        request.permission = permission;
+        request
+    }
+
+    fn launch(request: &RunRequest, ready: &Result<(), String>) -> Result<Vec<String>, String> {
+        codex_launch_args(request, "gpt-5.6-terra", &CodexStaged::default(), ready)
+    }
+
+    fn gate_overrides(args: &[String]) -> usize {
+        args.iter()
+            .filter(|arg| arg.starts_with("hooks.PreToolUse="))
+            .count()
+    }
+
+    #[test]
+    fn a_governed_codex_run_gets_the_gate_hook_and_trust_flag() {
+        let args = launch(&governed(Permission::Default), &Ok(())).unwrap();
+        assert_eq!(gate_overrides(&args), 1, "{args:?}");
+        assert!(
+            args.iter().any(|a| a == "--dangerously-bypass-hook-trust"),
+            "{args:?}"
+        );
+        let hook = args
+            .iter()
+            .position(|a| a.starts_with("hooks.PreToolUse="))
+            .unwrap();
+        assert_eq!(args[hook - 1], "-c", "{args:?}");
+        // The flags stay among the options: the prompt marker is still last.
+        assert_eq!(args.last().map(String::as_str), Some("-"), "{args:?}");
+        assert!(hook < args.len() - 1, "{args:?}");
+    }
+
+    #[test]
+    fn a_governed_codex_run_is_refused_when_the_probe_fails() {
+        let not_ready = Err("Codex 0.165.2 is installed".to_string());
+        let error = launch(&governed(Permission::Default), &not_ready).unwrap_err();
+        assert!(error.contains("classifier_governs_tools"), "{error}");
+        assert!(error.contains("0.165.2"), "{error}");
+    }
+
+    #[test]
+    fn an_mcp_only_run_has_exactly_one_pretooluse_override() {
+        for governed_run in [true, false] {
+            let mut request = governed(Permission::Default);
+            request.tool_policy = ToolPolicy::McpOnly;
+            request.classifier_governs_tools = governed_run;
+            let args = launch(&request, &Ok(())).unwrap();
+            assert_eq!(
+                gate_overrides(&args),
+                1,
+                "governed={governed_run}: {args:?}"
+            );
+            let hook = args
+                .iter()
+                .find(|a| a.starts_with("hooks.PreToolUse="))
+                .unwrap();
+            // Only the governed run's hook is the gate wrapper, and it carries the restriction.
+            assert_eq!(
+                hook.contains("node-gate"),
+                governed_run,
+                "governed={governed_run}"
+            );
+            if governed_run {
+                assert!(hook.contains("mcp_only"), "{hook}");
+            }
+            assert!(args.iter().any(|a| a == "--ignore-user-config"), "{args:?}");
+            assert!(
+                args.iter().any(|a| a == "--dangerously-bypass-hook-trust"),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_codex_args_contain_two_hooks_pretooluse_keys() {
+        for policy in [
+            ToolPolicy::Unrestricted,
+            ToolPolicy::McpOnly,
+            ToolPolicy::None,
+        ] {
+            for governed_run in [true, false] {
+                let mut request = governed(Permission::Default);
+                request.tool_policy = policy;
+                request.classifier_governs_tools = governed_run;
+                let Ok(args) = launch(&request, &Ok(())) else {
+                    continue;
+                };
+                assert!(
+                    gate_overrides(&args) <= 1,
+                    "{policy:?}/{governed_run}: {args:?}"
+                );
+                let trust = args
+                    .iter()
+                    .filter(|a| *a == "--dangerously-bypass-hook-trust")
+                    .count();
+                assert!(trust <= 1, "{policy:?}/{governed_run}: {args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn assert_single_hook_key_refuses_a_duplicate() {
+        let hook = |key: &str| format!("{key}=[]");
+        let one = vec!["-c".to_string(), hook("hooks.PreToolUse")];
+        assert!(assert_single_hook_key(&one).is_ok());
+        let two = vec![
+            "-c".to_string(),
+            hook("hooks.PreToolUse"),
+            "-c".to_string(),
+            hook("hooks.PreToolUse"),
+        ];
+        assert!(
+            assert_single_hook_key(&two)
+                .unwrap_err()
+                .contains("hooks.PreToolUse")
+        );
+        let post_two = vec![hook("hooks.PostToolUse"), hook("hooks.PostToolUse")];
+        assert!(assert_single_hook_key(&post_two).is_err());
+        let mixed = vec![hook("hooks.PreToolUse"), hook("hooks.PostToolUse")];
+        assert!(assert_single_hook_key(&mixed).is_ok());
+    }
+
+    #[test]
+    fn bypass_is_accepted_only_with_the_gate_ready() {
+        let args = launch(&governed(Permission::Bypass), &Ok(())).unwrap();
+        assert_eq!(gate_overrides(&args), 1, "{args:?}");
+        let not_ready = Err("never probed".to_string());
+        assert!(launch(&governed(Permission::Bypass), &not_ready).is_err());
+        // Ungoverned Bypass stays refused, ready or not.
+        let mut ungoverned = governed(Permission::Bypass);
+        ungoverned.classifier_governs_tools = false;
+        let error = launch(&ungoverned, &Ok(())).unwrap_err();
+        assert!(error.contains("Permission::Bypass"), "{error}");
+    }
+
+    #[test]
+    fn plan_and_accept_edits_stay_refused() {
+        for permission in [Permission::Plan, Permission::AcceptEdits] {
+            for governed_run in [true, false] {
+                let mut request = governed(permission);
+                request.classifier_governs_tools = governed_run;
+                let error = launch(&request, &Ok(())).unwrap_err();
+                assert!(error.contains("Permission::"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_ungoverned_run_gets_no_gate_hook() {
+        let request = request_with(ToolPolicy::Unrestricted, Vec::new());
+        let args = launch(&request, &Ok(())).unwrap();
+        assert_eq!(gate_overrides(&args), 0, "{args:?}");
+        assert!(
+            !args.iter().any(|a| a == "--dangerously-bypass-hook-trust"),
+            "{args:?}"
+        );
     }
 
     #[test]

@@ -271,14 +271,14 @@ def test_manifest_validation() -> None:
         unfilled = tmp / "unfilled"
         for directory, text in (
                 (controller_only, packet_text(("python -m pytest tests/test_a.py",
-                                               "python select_tests.py --gate --run"))),
+                                               "cargo run -p nucleos-base --bin test_select -- --gate"))),
                 (suite, packet_text(("bash scripts/gates.sh all",))),
                 (unfilled, packet_text().replace("- `python -c \"print('unit ok')\"`",
                                                   "<!-- exact commands -->"))):
             directory.mkdir()
             for unit in base_units:
                 (directory / f"{unit['packet_id']}.md").write_text(text, encoding="utf-8")
-        # Mutation M9: drop `select_tests.py` from CONTROLLER_ONLY_COMMANDS.
+        # Mutation M9: drop `test_select` from CONTROLLER_ONLY_COMMANDS.
         refused("refuses_a_unit_that_runs_the_catalog_gate", lambda manifest: None,
                 "only the controller", packets_dir=controller_only)
         # Mutation M9b: drop `gates.sh` from CONTROLLER_ONLY_COMMANDS.
@@ -1186,7 +1186,7 @@ def test_cli() -> None:
 @case
 def test_invariants() -> None:
     source = (SCRIPTS / "wave_engine.py").read_text(encoding="utf-8")
-    gate_lines = [line for line in source.splitlines() if "gates.sh" in line or "select_tests" in line]
+    gate_lines = [line for line in source.splitlines() if "gates.sh" in line or "test_select" in line]
     check("the_engine_never_runs_the_catalog_gate_or_the_full_suite",
           len(gate_lines) == 1 and gate_lines[0].startswith("CONTROLLER_ONLY_COMMANDS"), repr(gate_lines))
     # Mutation M43: add "--no-verify" to the `git commit` in commit_unit.

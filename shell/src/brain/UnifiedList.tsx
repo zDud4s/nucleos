@@ -276,7 +276,7 @@ function firstLine(text: string): string {
 function scopeOptions(rows: Known[]) {
   const options = new Map<string, { value: string; label: string }>();
   for (const row of rows) {
-    options.set(scopeKey(row), { value: scopeKey(row), label: row.scope_id ?? "this machine" });
+    options.set(scopeKey(row), { value: scopeKey(row), label: row.scope_kind === "area" ? `Area ${row.scope_id}` : (row.scope_id ?? "this machine") });
   }
   return [...options.values()].sort((a, b) => a.label.localeCompare(b.label));
 }

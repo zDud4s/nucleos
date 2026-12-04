@@ -61,7 +61,7 @@ class ModuleMap(unittest.TestCase):
             path = core / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("fn a() {}\n")
-        body = "".join(f"| `{row}` | does something |\n" for row in rows)
+        body = "".join(f"| `{row}` | does something |\n" for row in sorted(rows))
         (core / "MODULE_MAP.md").write_text(f"## Module map\n\n| File | R |\n|---|---|\n{body}")
         return core
 
@@ -84,6 +84,26 @@ class ModuleMap(unittest.TestCase):
         with open(core / "MODULE_MAP.md", "a") as f:
             f.write("\n## Elsewhere\n\n| `other.rs` | not the map |\n")
         self.assertEqual(len(ci.module_map_problems(core)), 1)
+
+
+class ModuleMapShape(unittest.TestCase):
+    def text(self, body):
+        return f"intro\n\n## Module map\n\n| File | R |\n|---|---|\n{body}\n## Elsewhere\n\n| `z.rs` | x |\n"
+
+    def test_sorted_single_line_unique_rows_are_clean(self):
+        self.assertEqual(ci.map_shape_problems(self.text("| `a.rs` | x |\n| `b.rs` | y |\n")), [])
+
+    def test_unsorted_duplicate_and_broken_rows_are_flagged_with_the_fix(self):
+        found = ci.map_shape_problems(self.text("| `b.rs` | x |\n| `a.rs` | y |\n| `a.rs` | z |\ncontinued |\n"))
+        self.assertEqual(len(found), 3, found)
+        self.assertTrue(all("fix_module_map.py" in line for line in found))
+
+    def test_normalize_joins_dedupes_sorts_and_leaves_the_rest(self):
+        text = self.text("| `b.rs` | x |\n| `a.rs` | y |\n\n| `a.rs` | longer\nrow |\n")
+        fixed = ci.normalize_map(text)
+        self.assertEqual(fixed, self.text("| `a.rs` | longer row |\n| `b.rs` | x |\n"))
+        self.assertEqual(ci.map_shape_problems(fixed), [])
+        self.assertEqual(ci.normalize_map(fixed), fixed)
 
 
 class RealRepo(unittest.TestCase):

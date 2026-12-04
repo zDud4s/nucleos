@@ -69,7 +69,7 @@ PENDING_TTL_SECONDS = 30 * 60
 PENDING_RECHECK_SECONDS = 15
 SESSION_ID_SHAPE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
-# Task claims (spec 2026-10-22). An interactive session tells the daemon it is alive so that the
+# Task claims. An interactive session tells the daemon it is alive so that the
 # claims it holds stay alive, and hears back what happened to them. A run never does this: it is a
 # holder by its own id, which the daemon reads off its key.
 CLAIMS_DIR_ENV = "NUCLEOS_CLAIMS_DIR"
@@ -797,18 +797,44 @@ NODE_OPEN_TOOL = "mcp__nucleos__node_open"
 # would bind every child a session opens; a root opened with its own `session_id` is recorded anyway.
 LAUNCH_TOOLS = ("mcp__nucleos__create_run", "mcp__nucleos__tree_launch")
 TASK_TOOLS = tuple(f"mcp__nucleos__task_{name}" for name in ("list", "claim", "release", "done", "report", "decline"))
-INCIDENTS_HEADER = (
-    "Live incidents in this project. Before fixing anything outside your own task, claim it with "
-    "mcp__nucleos__task_claim, and if you do not win, leave it:\n"
-)
+# Tickets are pushed by assignment: the daemon
+# sends only this session's own tickets (held, offered with a live offer) plus the one `master-red`
+# line, each already under its header (`http/tasks_session.rs::header`). These are the same texts,
+# used for an entry that arrives without one, so the session is never shown a bare incident.
+TICKET_HEADERS = {
+    "assigned": (
+        "Ticket is assigned to you. Work it, or call `task_decline` with a reason. "
+        "Do not mention it to other sessions."
+    ),
+    "offered": (
+        "Ticket is offered to you: claim it or decline it with `task_decline` and a reason. "
+        "Do not mention it to other sessions."
+    ),
+    "hold": (
+        "Ticket is assigned to you (you hold it). Work it, or call `task_decline` with a reason. "
+        "Do not mention it to other sessions."
+    ),
+    "master-red": "Master is red; claim it only if your task hit it.",
+}
+TICKET_ENTRY_PREFIX = "Ticket #"
+
+
+def ticket_entry(line):
+    """One daemon entry as the text to show: it already has its header, else the assigned one."""
+    if line.startswith(TICKET_ENTRY_PREFIX):
+        return line
+    if "master-red" in line.split("\n", 1)[0]:
+        return TICKET_HEADERS["master-red"] + "\n" + line
+    return TICKET_HEADERS["assigned"] + "\n" + line
 
 
 def claims_context(payload, want_incidents=False, force=False, always_list=False):
     """The text this session should read before its next step, or "". Silent on every error.
 
-    Notices (a claim lost, an incident closed) come from the daemon already worded. Incidents are
-    listed only when asked, and only when the list changed since this session last saw it (or
-    `always_list`, after a compaction dropped it from the context).
+    Notices (a claim lost, an incident closed) come from the daemon already worded. Tickets are
+    listed only when asked, and only when this session's own tickets changed since it last saw them
+    (or `always_list`, after a compaction dropped them from the context). The daemon sends nothing
+    but those (D9: another session's claim cannot change the digest); with none, nothing is emitted.
     """
     try:
         answer = claims_exchange(payload, want_incidents=want_incidents, force=force)
@@ -823,7 +849,7 @@ def claims_context(payload, want_incidents=False, force=False, always_list=False
             path = claims_state_path(payload.get("session_id"))
             state = _claims_state(path) if path else {}
             if incidents and (always_list or digest != state.get("incidents")):
-                parts.append(INCIDENTS_HEADER + "\n".join(f"- {line}" for line in incidents))
+                parts.append("\n\n".join(ticket_entry(line) for line in incidents))
             if path and state.get("incidents") != digest:
                 # Also stored when the list went empty, so that the same list coming back is news.
                 state["incidents"] = digest
@@ -892,15 +918,18 @@ def report_outcome(payload: dict) -> None:
         body = json.dumps(
             {
                 "run_id": run_id,
+                "engine": "claude",
                 "tool_name": payload.get("tool_name", ""),
                 "tool_input": payload.get("tool_input", {}),
                 "tool_response": payload.get("tool_response", {}),
                 "event": payload.get("hook_event_name", ""),
                 "tool_use_id": payload.get("tool_use_id"),
+                "cwd": payload.get("cwd"),
+                "session_id": payload.get("session_id"),
             }
         ).encode()
         request = urllib.request.Request(
-            f"{daemon_url}/hooks/posttooluse",
+            f"{daemon_url}/hooks/node-gate-post",
             data=body,
             headers={
                 "Authorization": f"Bearer {token}",
@@ -1065,7 +1094,7 @@ def verify_hint(payload: dict, now=None) -> str:
         return ""
 
 
-# The conductor policy (spec 2026-10-30, 2.2-2.3). A top-level session launches agents and trees and
+# The conductor policy. A top-level session launches agents and trees and
 # does not work source by hand. Local and fail-open: it must not cost latency, must not depend on the
 # daemon, and a broken guard must not take a person's session down.
 #
@@ -2444,6 +2473,43 @@ def agent_model_decision(payload: dict):
     return None
 
 
+GENERATED_CONTEXT_FILES = ("memory.md", "decisions.md", "memory-archive.md")
+
+# The same sentence as `hooks/pretool/generated_context.rs`, which refuses a governed run's edit.
+GENERATED_CONTEXT_REFUSAL = (
+    "memory.md, decisions.md and memory-archive.md are generated from the project's context "
+    "entries and take no direct edits. Add a fact with the `memory_append` tool and a decision "
+    "with the `decision_append` tool; a correction is an append with `supersedes` (find the ids "
+    "with `context_list`)."
+)
+
+
+def generated_context_refusal(payload):
+    """The refusal sentence when a file-writing tool names one of the three generated files directly
+    under the project's state dir, else None. Every failure (no pointer, odd input) is no refusal."""
+    try:
+        if payload.get("tool_name") not in SCOPE_FENCED_TOOLS:
+            return None
+        tool_input = payload.get("tool_input")
+        cwd = payload.get("cwd")
+        if not isinstance(tool_input, dict) or not isinstance(cwd, str):
+            return None
+        state_dir = _workflow_state_dir(cwd)
+        if not state_dir:
+            return None
+        want = os.path.normcase(os.path.abspath(state_dir))
+        for key in ("file_path", "notebook_path"):
+            path = tool_input.get(key)
+            if not isinstance(path, str) or not path:
+                continue
+            full = os.path.normcase(os.path.abspath(os.path.join(cwd, path)))
+            if os.path.dirname(full) == want and os.path.basename(full) in GENERATED_CONTEXT_FILES:
+                return GENERATED_CONTEXT_REFUSAL
+    except Exception:
+        return None
+    return None
+
+
 def interactive_session(payload: dict) -> None:
     """A session a person opened. Answers to the conductor policy first (`conductor_gate`), then
     refuses queue operations; may add context. The one thing it ever approves is a call to one of the
@@ -2455,6 +2521,9 @@ def interactive_session(payload: dict) -> None:
     tool = payload.get("tool_name")
     session_id = payload.get("session_id")
     tool_input = payload.get("tool_input")
+    generated = generated_context_refusal(payload)
+    if generated:
+        deny(generated)
     # The node fence: an edit outside the paths of the work node this session drives is refused
     # with the daemon's sentence. Only the file-writing tools ask, and every failure lets it through.
     if tool in SCOPE_FENCED_TOOLS:
@@ -2809,13 +2878,16 @@ def main() -> None:
     body = json.dumps(
         {
             "run_id": run_id,
+            "engine": "claude",
             "tool_name": payload.get("tool_name", ""),
             "tool_input": payload.get("tool_input", {}),
+            "cwd": payload.get("cwd"),
+            "session_id": payload.get("session_id"),
             **agent_fields(payload),
         }
     ).encode()
     request = urllib.request.Request(
-        f"{daemon_url}/hooks/pretooluse-decision",
+        f"{daemon_url}/hooks/node-gate",
         data=body,
         headers={
             "Authorization": f"Bearer {token}",

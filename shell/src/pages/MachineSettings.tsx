@@ -4,6 +4,7 @@ import { useForgetSecret, useMachineSecrets, useStoreSecret, type MachineSecret 
 import { useSettingsIndex, type SettingIndexRow } from "../data/settings";
 import { SettingsForm } from "../settings/SettingsForm";
 import { Button, ConfirmButton, ErrorNote, Panel, RefusalNote, Rows, Skeleton, StateBadge, Tip } from "../ui";
+import { AreaPrinciples } from "./AreaPrinciples";
 import { EngineOptIn } from "./EngineOptIn";
 import { DistillerModel } from "./DistillerModel";
 import { CaptureWait } from "./CaptureWait";
@@ -44,8 +45,9 @@ export function MachineSettings({ lead, trail }: { lead?: ReactNode; trail?: Rea
   }, []);
 
   // agy's own panel below shows the daemon's warning before anything is turned on; the generic form would enable it
-  // without that. The daemon's acknowledgement check stays as the guard for scripted writes.
-  const rows = index.data === undefined ? [] : index.data.filter((row) => row.scope === "machine" && row.name !== "agy");
+  // without that. The daemon's acknowledgement check stays as the guard for scripted writes. `area` has its own
+  // panel too: its Exam switch depends on Study, which the generic form cannot express.
+  const rows = index.data === undefined ? [] : index.data.filter((row) => row.scope === "machine" && row.name !== "agy" && row.name !== "area");
   const area = chosen ?? rows[0]?.name ?? null;
   const choose = (name: string) => {
     setOpened((previous) => {
@@ -74,6 +76,11 @@ export function MachineSettings({ lead, trail }: { lead?: ReactNode; trail?: Rea
           <Panel title="Engines">
             <Rows label="Engines">
               <EngineOptIn engine="agy" label="Antigravity CLI (agy)" />
+            </Rows>
+          </Panel>
+          <Panel title="Area principles">
+            <Rows label="Area principles">
+              <AreaPrinciples />
             </Rows>
           </Panel>
           {trail}
@@ -139,6 +146,8 @@ export function MachineSettings({ lead, trail }: { lead?: ReactNode; trail?: Rea
         </ul>
         {/* The marks are aria-hidden words-in-waiting; the legend says them to the eye. */}
         <div className="sy-settings-legend-row">
+          <span className="sy-meta">Documents</span>
+          <Tip name="About machine settings" tip="These settings belong to the daemon rather than to any project. Each is checked before anything is written: a change that would not read is refused with the daemon's own words, and what is stored is left alone." />
           <p className="sy-meta sy-settings-legend" aria-hidden="true">
             <span className="sy-settings-legend-item">
               <span className="sy-mark sy-mark-on" /> written
@@ -147,7 +156,6 @@ export function MachineSettings({ lead, trail }: { lead?: ReactNode; trail?: Rea
               <span className="sy-mark sy-mark-key sy-mark-on" /> credential set
             </span>
           </p>
-          <Tip name="About machine settings" tip="These settings belong to the daemon rather than to any project. Each is checked before anything is written: a change that would not read is refused with the daemon's own words, and what is stored is left alone." />
         </div>
         </div>
 

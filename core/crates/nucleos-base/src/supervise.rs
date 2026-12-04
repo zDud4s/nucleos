@@ -15,8 +15,7 @@ use std::time::Duration;
 pub const SUPERVISE_FLAG: &str = "--supervise";
 
 /// The exit code of a daemon whose port is already taken, i.e. another daemon is up. Distinct from
-/// the panic code (101) that an unchecked `bind().unwrap()` produced, so a second instance is not
-/// mistaken for a crash.
+/// the panic code (101), so a second instance is not mistaken for a crash.
 pub const EXIT_PORT_BUSY: i32 = 20;
 
 /// The exit code of a daemon that cannot use the system credential store (for instance, the vault
@@ -26,10 +25,7 @@ pub const EXIT_CREDENTIAL_STORE: i32 = 78;
 
 /// The exit code of a daemon that was asked to restart (`POST /system/restart`) and has settled.
 /// The supervisor relaunches at once, after swapping in a staged executable, and the restart does
-/// not count against the failure budget. An older supervisor would read 21 as a failure and
-/// restart, but it sets no supervised marker, so its daemon takes the relauncher path and exits 0.
-/// In that narrow case (a supervisor that predates this and outlives an exe replacement) the job
-/// kills the relauncher and the daemon stays down until the next logon or a manual start.
+/// not count against the failure budget.
 pub const EXIT_RESTART_REQUESTED: i32 = 21;
 
 /// `STATUS_CONTROL_C_EXIT` (0xC000013A) as the signed code `ExitStatus::code` reports.

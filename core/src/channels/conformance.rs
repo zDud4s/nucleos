@@ -570,7 +570,7 @@ mod tests {
         );
     }
 
-    // ---- the capability scenarios of the shared fixtures (Anexo C, C.10) -------------------
+    // ---- the capability scenarios of the shared fixtures -------------------
 
     /// Every `capabilities/*.json`, by file name.
     fn scenarios() -> Vec<(String, Value)> {
@@ -599,7 +599,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// `actual` satisfies `expected` (C.10.1): a key without `$` is equal (objects are matched key
+    /// `actual` satisfies `expected`: a key without `$` is equal (objects are matched key
     /// by key, so extra keys of `actual` are fine), arrays have the same length and are matched
     /// position by position, `$present` / `$absent` name keys, and `$contains`, `$not_contains`
     /// and `$prefix` look at the `text` of the object.

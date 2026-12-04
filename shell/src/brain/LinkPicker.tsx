@@ -33,12 +33,11 @@ import "./LinkPicker.css";
  * | `file`      | none: free text            | a path relative to the files root |
  *
  * `file` stays free text: its only search is a recursive walk of the whole tree on the daemon,
- * too heavy to fire at every keystroke for a field whose value is a path the owner already knows.
+ * too heavy per keystroke.
  *
- * `job` stays free text too, and is NOT a run: a job is a row of the `jobs` table, a sequence of
- * runs that point back at it through `runs.job_id`, and the daemon checks `target_ref` against
- * `jobs.id`. The only job listing the shell has (`useLiveJobs`) holds the jobs in flight, so a
- * finished job could not be linked from it; the owner types the id they already see on the job.
+ * `job` stays free text too, and is NOT a run: the daemon checks `target_ref` against `jobs.id`.
+ * The only job listing the shell has (`useLiveJobs`) holds jobs in flight, so a finished job
+ * could not be linked from it; the owner types the id.
  *
  * Only the active kind's hook is mounted: each source is its own component, rendered under a
  * `key` of the kind, so the other kinds never fetch.

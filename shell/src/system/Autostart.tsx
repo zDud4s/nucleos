@@ -89,6 +89,7 @@ export function Autostart() {
       tipName="About starting with Windows"
       tip={`At boot starts the ${DAEMON_NAME} when the PC powers on, before anyone signs in. At login starts it when you sign in.`}
       note={note}
+      controlClassName="sy-prefrow-pair"
     >
       {view === undefined ? (
         autostart.isError ? null : (

@@ -396,13 +396,12 @@ class WarmTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: (p := self.d / "no-run.pclass").exists() and p.read_text().strip() != ""))
         pclass = int((self.d / "no-run.pclass").read_text())
         self.assertIn(pclass, (BELOW_NORMAL, IDLE), f"priority class {pclass:#x}")
-        # A normal request is NOT lowered: it runs at whatever class this test runs at. Compared
-        # with our own class rather than "not below normal", because a CI runner may start the
-        # whole job below normal already, and every child of it inherits that.
+        # A normal request is below normal too (the pressure guard starts every brokered child
+        # there, 2026-11-29), but never lower than a warm: not idle.
         real = self.broker("real", self.repo_b, prio=1)
         self.assert_started("real")
         self.assertTrue(wait_for(lambda: (p := self.d / "real.pclass").exists() and p.read_text().strip() != ""))
-        self.assertEqual(int((self.d / "real.pclass").read_text()), own_priority_class())
+        self.assertEqual(int((self.d / "real.pclass").read_text()), BELOW_NORMAL)
         self.stop("real")
         self.assertEqual(real.wait(timeout=20), 0)
 
@@ -470,7 +469,8 @@ class WarmTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("already warm", out)
         self.assertNotIn("already warming", out)
-        self.assertLess(elapsed, 4.0)
+        # Load-proof backstop only; the order, queue and log checks below prove nothing ran.
+        self.assertLess(elapsed, 30.0)
         time.sleep(1.5)
         self.assertEqual(self.order(), ["no-run"], "a warm worktree must not run the build again")
         self.assertEqual(self.queue_names(), [])
@@ -527,7 +527,8 @@ class WarmTests(unittest.TestCase):
         rc, out, elapsed = self.warm(self.repo_a, NUCLEOS_HEAVY="0")
         self.assertEqual(rc, 0, out)
         self.assertNotIn("already", out)
-        self.assertLess(elapsed, 4.0)
+        # Load-proof backstop only; the order, queue and log checks below prove nothing ran.
+        self.assertLess(elapsed, 30.0)
         time.sleep(1.5)
         self.assertEqual(self.order(), [], "NUCLEOS_HEAVY=0 must not build anything")
         self.assertEqual(self.queue_names(), [])

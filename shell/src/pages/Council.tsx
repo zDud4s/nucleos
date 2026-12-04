@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { newIdempotencyKey } from "../lib/idempotency";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { canTakeASeat, useAgents } from "../data/agents";
@@ -44,9 +44,9 @@ import {
   Count,
   Crumb,
   ErrorNote,
+  Modal,
   PageHeader,
   Panel,
-  Quiet,
   RefusalNote,
   RelativeTime,
   Row,
@@ -54,12 +54,14 @@ import {
   Skeleton,
   StaleNote,
   StateBadge,
+  StateView,
   Tip,
+  useDelayedLoading,
   usePaletteGroup,
 } from "../ui";
 import "./council.css";
 
-// Hovering the rail link warms the list, so the page paints from the cache on arrival (#7).
+// Hovering the rail link warms the list, so the page paints from the cache on arrival.
 registerPrefetcher("/council", (qc) =>
   qc.prefetchQuery({ queryKey: [...keys.council.all, "list"], queryFn: () => apiFetch<CouncilSummary[]>("/council"), staleTime: 10_000 }),
 );
@@ -70,16 +72,13 @@ registerPrefetcher("/council", (qc) =>
  * council replaces both, with a crumb back to the list above its header, so the
  * detail is read on its own.
  *
- * The detail is the same room, now in session: the chairs show who is thinking,
- * who is speaking and who has spoken, the dossier beside it opens whatever is
- * pointed at (and follows whoever speaks until a click pins it), and the line
- * of phases under it goes back to how the room stood at each one. The
- * deliberation's columns stay available, shut, under "Case record".
+ * The detail is the same room in session: the chairs show who is thinking, speaking and has spoken,
+ * the dossier follows whoever speaks until a click pins it, and the line of phases goes back to
+ * how the room stood at each one. The deliberation's columns stay shut under "Case record".
  *
- * Progress is told as a round and a phase — "round 1 · critique" — because a
- * council runs as many critique rounds as it was asked for, and a fixed
- * "phase N of M" counter has no meaning over rounds. How many rounds there are
- * is the council's own fact (`rounds`), never this page's assumption.
+ * Progress is told as a round and a phase ("round 1 · critique"), because a fixed "phase N of M"
+ * counter has no meaning over rounds. The round count is the council's own fact (`rounds`), never
+ * this page's assumption.
  */
 export function Council() {
   const params = useParams({ strict: false }) as { councilId?: string };
@@ -90,7 +89,7 @@ export function Council() {
   const stale = councils.isError && councils.data !== undefined;
   const navigate = useNavigate();
 
-  // Palette actions (#3/#4): start a new council, and jump to one that is still deliberating.
+  // Palette actions: start a new council, and jump to one that is still deliberating.
   const paletteGroup = useMemo(
     () => ({ id: "council", heading: "Council", items: [
       {
@@ -117,7 +116,7 @@ export function Council() {
   return (
     <>
       {councilId !== null && <Crumb to="/council">Councils</Crumb>}
-      <PageHeader title="Council" headline={headlineFor(rows, councils.data !== undefined)} />
+      <PageHeader title="Council" headline={councilId === null ? headlineFor(rows, councils.data !== undefined) : undefined} />
 
       {councilId === null ? (
         <div className="council-index" data-running={rows.some((row) => councilIsAlive(row.status)) || undefined}>
@@ -137,12 +136,19 @@ export function Council() {
           </div>
 
           {councils.data !== undefined && rows.length === 0 && (
-            <Quiet says="No council has met yet">
-              <p>
-                Ask a question above. Each seat answers on its own, and the chair writes one answer. It pays off when
-                a question has no single right answer, such as which of two designs to build.
-              </p>
-            </Quiet>
+            <StateView
+              kind="empty"
+              size="inline"
+              title="No council has met yet"
+              detail="Ask a question above"
+              action={
+                <Button
+                  onClick={() => document.querySelector<HTMLTextAreaElement>(".council-court-page textarea")?.focus()}
+                >
+                  Ask a question
+                </Button>
+              }
+            />
           )}
         </div>
       ) : (
@@ -166,7 +172,13 @@ function headlineFor(rows: CouncilSummary[], answered: boolean): string | undefi
 function ListError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote onRetry={onRetry}>Could not reach the {DAEMON_NAME}: nothing is known about the councils</ErrorNote>
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about the councils"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
   );
 }
 
@@ -200,8 +212,7 @@ function CourtSetup() {
   // `null` = untouched: the room is derived from the config on every render, so a
   // config that answers after mount still seats its roster. The first edit
   // materialises it. An untouched room asks the daemon for `{ question }` and
-  // nothing else — the request this page made for its entire life before the
-  // room existed — and asks for neither catalogue: they are read only once a
+  // nothing else, and asks for neither catalogue: they are read only once a
   // chair or the bench is chosen.
   const [edited, setEdited] = useState<CourtDraft | null>(() => {
     const offered = peekDraft();
@@ -234,7 +245,7 @@ function CourtSetup() {
   // The button and ctrl+enter share this path, so the keyboard can never send
   // what the disabled button would have refused.
   // One key per Convene intent: a retry after a failure reuses it so the daemon can join the first
-  // attempt instead of opening a twin; success mints a fresh one next time (#19).
+  // attempt instead of opening a twin; success mints a fresh one next time.
   const intentKey = useRef<string | null>(null);
   const submit = () => {
     if (disabled) return;
@@ -267,13 +278,8 @@ function CourtSetup() {
           question={question}
           court={court}
           config={config}
-          refusal={
-            reason !== null && reason !== undefined ? (
-              <p className="council-dossier-hint">{reason}</p>
-            ) : (
-              <Tip persist name="How a council runs" tip={COMPOSER_HELPER} />
-            )
-          }
+          refusal={reason !== null && reason !== undefined ? <p className="council-dossier-hint">{reason}</p> : null}
+          help={<Tip persist name="How a council runs" tip={COMPOSER_HELPER} />}
           onDraft={setEdited}
           onClear={() => setSelection(null)}
         />
@@ -330,26 +336,43 @@ function ConveneRefusal({ error }: { error: unknown }) {
 
 /* ------------------------------------------------------------------- list -- */
 
+const LIST_CAP = 5;
+
 function CouncilList({ rows, answered }: { rows: CouncilSummary[]; answered: boolean }) {
+  // No skeleton for a read that lands inside the delay.
+  const showSkeleton = useDelayedLoading(!answered);
+  const [all, setAll] = useState(false);
   if (answered && rows.length === 0) return null;
 
+  // Deliberating councils lead (stable sort keeps the daemon's order within each group).
+  const sorted = [...rows].sort((a, b) => Number(councilIsAlive(b.status)) - Number(councilIsAlive(a.status)));
+  const shown = sorted.slice(0, LIST_CAP);
+
   return (
-    <Panel title="Councils" aside={<Count n={answered ? rows.length : undefined} />}>
-      {/* A wait and an absence, and they must not read the same. The loading
-          line is faint prose about to be replaced by the list; `Quiet` is the
-          answer that there is no list, which is the panel's content and is set
-          at the rung content is set at. */}
-      {!answered && <Skeleton label="Reading the councils" variant="row" count={3} />}
+    <Panel
+      title="Councils"
+      aside={
+        <>
+          {rows.length > LIST_CAP && <Button onClick={() => setAll(true)}>View all</Button>}
+          <Count n={answered ? rows.length : undefined} />
+        </>
+      }
+    >
+      {!answered && showSkeleton && <Skeleton label="Reading the councils" variant="row" count={3} />}
       {rows.length > 0 && (
         <Rows label="Councils">
-          {/* Deliberating councils lead (stable sort keeps the daemon's order within each group). */}
-          {[...rows]
-            .sort((a, b) => Number(councilIsAlive(b.status)) - Number(councilIsAlive(a.status)))
-            .map((row, index) => (
-              <CouncilRow key={row.id} row={row} readOutcome={index < OUTCOME_ROWS} />
-            ))}
+          {shown.map((row, index) => (
+            <CouncilRow key={row.id} row={row} readOutcome={index < OUTCOME_ROWS} />
+          ))}
         </Rows>
       )}
+      <Modal open={all} onOpenChange={setAll} title="All councils" size="lg">
+        <Rows label="All councils">
+          {sorted.map((row, index) => (
+            <CouncilRow key={row.id} row={row} readOutcome={index < OUTCOME_ROWS} />
+          ))}
+        </Rows>
+      </Modal>
     </Panel>
   );
 }
@@ -385,10 +408,10 @@ function CouncilRow({ row, readOutcome }: { row: CouncilSummary; readOutcome: bo
   return (
     <Row>
       <Link className="council-row-link" to={`/council/${row.id}`}>
-        <span className="council-row-question">{row.question}</span>
-        <StateBadge domain="council" state={row.status} />
+        <span className="council-row-question" title={row.question}>{row.question}</span>
+        <span className="council-row-outcome" title={second ?? undefined}>{second}</span>
+        <span className="council-row-state"><StateBadge domain="council" state={row.status} /></span>
         <RelativeTime at={row.created_at} />
-        {second !== null && <span className="council-row-outcome">{second}</span>}
       </Link>
     </Row>
   );
@@ -399,15 +422,16 @@ function CouncilRow({ row, readOutcome }: { row: CouncilSummary; readOutcome: bo
 function CouncilDetail({ id }: { id: string }) {
   const council = useCouncil(id);
   const detail = council.data;
+  const showSkeleton = useDelayedLoading(detail === undefined && !council.isError);
 
   if (detail === undefined) {
     return (
       <Panel title="Council">
         {council.isError ? (
-          <DetailError error={council.error} />
-        ) : (
+          <DetailError error={council.error} onRetry={() => void council.refetch()} />
+        ) : showSkeleton ? (
           <Skeleton label="Reading the council" lines={6} />
-        )}
+        ) : null}
       </Panel>
     );
   }
@@ -468,16 +492,20 @@ function CouncilSession({ id, detail }: { id: string; detail: CouncilView }) {
 
   return (
     <>
-      <div className="council-facts">
-        <StateBadge domain="council" state={detail.status} />
-        <span className="council-phase">{progressOf(detail)}</span>
-        <span className="council-phase">
+      <dl className="council-facts">
+        <CouncilFact label="State">
+          <StateBadge domain="council" state={detail.status} />
+        </CouncilFact>
+        <CouncilFact label="Now">{progressOf(detail)}</CouncilFact>
+        <CouncilFact label="Rounds">
           {detail.rounds_run} of {plural(detail.rounds, "round")} run
-        </span>
-        {detail.stopped_early && <span className="council-early">stopped early</span>}
-        <span className="council-chairman">{chairmanLine(detail)}</span>
-        <RelativeTime at={detail.created_at} />
-      </div>
+          {detail.stopped_early && <span className="council-early">stopped early</span>}
+        </CouncilFact>
+        <CouncilFact label="Chair">{chairmanLine(detail)}</CouncilFact>
+        <CouncilFact label="Convened">
+          <RelativeTime at={detail.created_at} />
+        </CouncilFact>
+      </dl>
 
       <section className="council-court-page" aria-label="Court">
         <Courtroom
@@ -529,7 +557,17 @@ function CouncilSession({ id, detail }: { id: string; detail: CouncilView }) {
   );
 }
 
-function DetailError({ error }: { error: unknown }) {
+/** One label over its value, the council's facts strip (the `Fact` grammar of the run page, laid across). */
+function CouncilFact({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="council-fact">
+      <dt>{label}</dt>
+      <dd>{children}</dd>
+    </div>
+  );
+}
+
+function DetailError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) {
     return (
       <RefusalNote
@@ -538,7 +576,15 @@ function DetailError({ error }: { error: unknown }) {
       />
     );
   }
-  return <ErrorNote>Could not reach the {DAEMON_NAME}: nothing is known about this council</ErrorNote>;
+  return (
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about this council"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
+  );
 }
 
 function CancelRefusal({ error }: { error: unknown }) {

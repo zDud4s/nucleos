@@ -32,16 +32,9 @@ func mouseEvents(fake *cdptest.Browser) []map[string]any {
 	return sent
 }
 
-// TestAClickMovesThePointerBeforeItPresses.
-//
-// The click used to be `this.click()`: one synthetic event on the element, isTrusted false, and no
-// mousemove, mouseover, pointerdown, mousedown or mouseup anywhere. The keyboard had gone through
-// the browser's own input pipeline for as long as `press` has existed; the mouse never had.
-//
-// It is not a purity argument. A great many components — menus, dropdowns, popovers — open on
-// pointerdown or mousedown rather than on click, so under the old verb they did not open, the act
-// reported DONE, and the reading afterwards correctly showed them closed. The move is what fires
-// mouseover, which is also the whole of why hover menus work now without a verb of their own.
+// TestAClickMovesThePointerBeforeItPresses. Menus, dropdowns and popovers open on pointerdown or
+// mousedown rather than on click, so the click must go through the browser's input pipeline: a move
+// (which fires mouseover, hence hover menus), then a press and a release.
 func TestAClickMovesThePointerBeforeItPresses(t *testing.T) {
 	fake, driver := connected(t)
 	id := withRef(t, fake, driver)
@@ -67,15 +60,9 @@ func TestAClickMovesThePointerBeforeItPresses(t *testing.T) {
 	}
 }
 
-// TestSomethingOnTopOfAnElementIsSaidRatherThanClickedThrough.
-//
-// The refusal this verb could not previously make. `this.click()` fired on the element whatever was
-// drawn over it, so a button under a consent banner was clicked, reported done, and did nothing —
-// and the agent, reading a page where nothing changed, clicked it again.
-//
-// A real mouse event lands at a POINT, so what is at that point becomes a question with an answer,
-// and the answer is worth more than the click was: an agent told a banner is in the way can dismiss
-// the banner.
+// TestSomethingOnTopOfAnElementIsSaidRatherThanClickedThrough. A real mouse event lands at a POINT,
+// so what is drawn over the element (a consent banner) is named in the refusal, and the agent can
+// dismiss it instead of re-clicking a button that did nothing.
 func TestSomethingOnTopOfAnElementIsSaidRatherThanClickedThrough(t *testing.T) {
 	fake, driver := connected(t)
 	id := withRef(t, fake, driver)
@@ -96,10 +83,8 @@ func TestSomethingOnTopOfAnElementIsSaidRatherThanClickedThrough(t *testing.T) {
 	}
 }
 
-// TestAnElementWithNoSizeIsNotClicked. The other thing `this.click()` did happily: fire on something
-// with no box at all — collapsed, display:none, a menu item that has not been opened yet. There is
-// nowhere to click it, and saying so points at the real next move, which is opening whatever holds
-// it.
+// TestAnElementWithNoSizeIsNotClicked. A collapsed or display:none element has nowhere to click;
+// saying so points at the real next move, opening whatever holds it.
 func TestAnElementWithNoSizeIsNotClicked(t *testing.T) {
 	fake, driver := connected(t)
 	id := withRef(t, fake, driver)

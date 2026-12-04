@@ -1,18 +1,26 @@
 //! Spec backlog: a registry of spec files, their criteria, dependencies and owner questions.
 
+mod accept;
 pub mod audit;
+mod backoff;
+mod cancel;
 pub mod criteria;
 mod daemon;
 pub mod deps;
 pub mod estado;
 pub mod extract;
 pub mod finish;
+mod gate;
 pub mod http;
 pub mod model;
 pub mod prompts;
 mod review;
 pub mod scan;
 pub mod store;
+mod stuck_audit;
+pub mod triage;
+pub mod triage_job;
+pub mod triage_rules;
 pub mod verdict;
 
 use sqlx::SqlitePool;

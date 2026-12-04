@@ -21,6 +21,9 @@ exec </dev/null
 
 failures=""
 skipped=""
+# Steps the broker never admitted (heavy.py exit 75: the queue wait ran out and the command did not
+# run). Not failures: with no real red the gate exits 75 so the daemon requeues the unit.
+unadmitted=""
 
 # Every step's output is streamed exactly as it always was AND kept, so that a red step's own last
 # lines can be repeated under its name in the closing summary. The daemon hands the node that must
@@ -66,13 +69,58 @@ save_log() {
   return 0
 }
 
+vitest_only_start_timeouts() {
+  # vitest_only_start_timeouts <capture>: true only when a red vitest run's output shows nothing
+  # wrong but workers that did not start or answer in time: no failed test or file, and every
+  # unhandled error is one of the pool's own timeouts. It matches vitest 4's report with the colour
+  # codes removed, and anything it does not recognise (or a report cut short) answers false.
+  # It never decides a verdict: `run` only uses it to run the suite a second time.
+  LC_ALL=C awk '
+    function close_block() {
+      if (open && (head == "" || (wrapper && !cause))) bad = 1
+      open = 0
+    }
+    BEGIN { timeout = "(\\[vitest-pool\\]: Timeout starting [A-Za-z]+ runner\\.|\\[vitest-pool-runner\\]: Timeout waiting for worker to respond)$" }
+    { gsub(/\r/, ""); gsub(/\033\[[0-9;]*m/, "") }
+    /⎯/ {
+      title = $0
+      gsub(/⎯/, "", title); gsub(/^ +| +$/, "", title)
+      if (title ~ /^(Failed Suites|Failed Tests|Unhandled Rejection|Source Errors|Startup Error)/) bad = 1
+      if (title == "Unhandled Errors") { section = 1 }
+      else if (section) {
+        close_block()
+        if (title == "") section = 0
+        else if (title == "Unhandled Error") { open = 1; head = ""; wrapper = 0; cause = 0; blocks++ }
+        else bad = 1
+      }
+      next
+    }
+    /^ +Test Files  / { files++; if ($0 ~ /failed/) bad = 1 }
+    /^ +Tests  / { tests++; if ($0 ~ /failed/) bad = 1 }
+    /^ +Errors  +[0-9]+ errors?/ { counted = $2 + 0 }
+    /^Vitest caught [0-9]+ unhandled errors? / { caught = $3 + 0 }
+    open && head == "" && $0 !~ /^[[:space:]]*$/ {
+      head = $0
+      if ($0 ~ /^Error: \[vitest-pool\]: Failed to start [A-Za-z]+ worker for test files .*\.$/) wrapper = 1
+      else if ($0 !~ ("^Error: " timeout)) bad = 1
+      next
+    }
+    open && /^Caused by: / { if ($0 ~ ("^Caused by: Error: " timeout)) cause = 1; else bad = 1 }
+    END {
+      close_block()
+      exit !(!bad && files && tests && caught > 0 && counted == caught && blocks == caught)
+    }' "$1" 2>/dev/null
+}
+
 run() {
   # run <label> <dir> <command...>
-  local label="$1" dir="$2" capture=/dev/null status started
+  local label="$1" dir="$2" capture=/dev/null status started retried="" workers
   shift 2
   [ -n "$captures" ] && capture="$captures/step"
   printf '\n=== %s ===\n' "$label"
-  if [ -n "$failures" ] && [ "${NUCLEOS_GATE_KEEP_GOING:-0}" != 1 ]; then
+  # A step the broker never admitted stops the gate even under KEEP_GOING: the machine is saturated,
+  # so every later heavy step would wait out its own queue timeout too. Exit 75 early instead.
+  if [ -n "$unadmitted" ] || { [ -n "$failures" ] && [ "${NUCLEOS_GATE_KEEP_GOING:-0}" != 1 ]; }; then
     printf 'skip %s\n' "$label"
     skipped="$skipped  $label"$'\n'
     return 0
@@ -100,6 +148,20 @@ run() {
   started="$SECONDS"
   ( cd "$dir" && "$@" ) 2>&1 | tee "$capture"
   status="${PIPESTATUS[0]}"
+  # A loaded machine can leave `shell: test` red with every test passing, because a fork did not
+  # start within vitest's own time limit. Then, and only then, the whole suite runs once more with
+  # fewer workers and that second status is the verdict. NUCLEOS_HEAVY_FULL=1 keeps the broker from
+  # narrowing the second run to a subset.
+  if [ "$label" = "shell: test" ] && [ "$status" -ne 0 ] && [ "$status" -ne 75 ] \
+      && vitest_only_start_timeouts "$capture"; then
+    workers=2
+    [ "${VITEST_MAX_WORKERS:-}" = 1 ] && workers=1
+    retried="the first run exited $status on vitest worker start/response timeouts only"
+    save_log "$label first try" "$capture" "$status"
+    printf '\nretry %s: %s; running the suite once more with VITEST_MAX_WORKERS=%s\n' "$label" "$retried" "$workers"
+    ( cd "$dir" && export VITEST_MAX_WORKERS="$workers" NUCLEOS_HEAVY_FULL=1 && "$@" ) 2>&1 | tee "$capture"
+    status="${PIPESTATUS[0]}"
+  fi
   save_log "$label" "$capture" "$status"
   if [ "$status" -eq 0 ]; then
     printf 'ok   %s\n' "$label"
@@ -108,10 +170,15 @@ run() {
     if grep -q 'heavy: PARTIAL pass' "$capture" 2>/dev/null; then
       printf 'note %s: PARTIAL pass, only the previously failing tests re-ran (NUCLEOS_HEAVY_FULL=1 forces a full run)\n' "$label"
     fi
+  elif [ "$status" -eq 75 ]; then
+    printf 'NOT RUN %s (broker queue timeout)\n' "$label"
+    unadmitted="$unadmitted  $label"$'\n'
   else
     printf 'FAIL %s\n' "$label"
     failures="$failures  $label"$'\n'"$(kept_lines "$capture")"$'\n'
   fi
+  # Repeated under the verdict: the retry line itself is a whole suite's output further up.
+  [ -n "$retried" ] && printf 'note %s: this verdict is from a retry; %s\n' "$label" "$retried"
   # Measurement hook: how long each step took, so a slow gate can be pinned on a step.
   printf 'elapsed %s: %ss\n' "$label" "$((SECONDS - started))"
 }
@@ -124,6 +191,8 @@ run() {
 #                               worktrees (see scripts/heavy.py `with_target_dir`).
 #   NUCLEOS_GATE_JOBS           cargo `-j` (build parallelism).
 #   NUCLEOS_GATE_TEST_THREADS   `--test-threads` for nextest / the libtest binaries.
+#   NUCLEOS_GATE_NO_FAIL_FAST   `1` runs `core: test` (nextest) with `--no-fail-fast` instead of the
+#                               default `--max-fail=1`, so every failure is reported.
 #   NUCLEOS_GATE_SKIP_CLIPPY    `1` skips the `core: clippy` step. Only the verify executor sets it,
 #                               on a test unit whose check unit passed for the same tree
 #                               (core/src/verify/skip_clippy.rs); every other caller keeps clippy.
@@ -185,8 +254,15 @@ print_summary() {
   if [ -n "$failures" ]; then
     printf '\ngates FAILED:\n%s' "$failures" >&2
     # After the evidence, so it stays inside the daemon's 4096-byte tail with it.
+    [ -n "$unadmitted" ] && printf '\nnot run (broker queue timeout):\n%s' "$unadmitted" >&2
     [ -n "$skipped" ] && printf '\nnot run, after the first red step:\n%s' "$skipped" >&2
     return 1
+  fi
+  if [ -n "$unadmitted" ]; then
+    # No real red, but part of the gate never ran: 75 tells the verify executor to requeue the unit.
+    printf '\ngates NOT RUN (broker queue timeout, exit 75):\n%s' "$unadmitted" >&2
+    [ -n "$skipped" ] && printf '\nnot run, after the queue timeout:\n%s' "$skipped" >&2
+    return 75
   fi
   printf '\nall gates green.\n'
 }
@@ -398,7 +474,7 @@ slot_run() {
 # sidecars waited ~25 min behind core on an idle machine.
 gate_holds_worktree() {
   case "$1" in
-    core|tauri|all) return 0 ;;
+    core|tauri|sandbox|all) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -427,8 +503,8 @@ fi
 
 target="${1:-all}"
 case "$target" in
-  core|sidecars|shell|tauri|hooks|security|broker|all) ;;
-  *) echo "usage: $0 [core|sidecars|shell|tauri|hooks|security|broker|all]" >&2; exit 2 ;;
+  core|sidecars|shell|tauri|hooks|security|broker|sandbox|all) ;;
+  *) echo "usage: $0 [core|sidecars|shell|tauri|hooks|security|broker|sandbox|all]" >&2; exit 2 ;;
 esac
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -530,13 +606,37 @@ if [ "$target" = core ] || [ "$target" = all ]; then
   # cargo-nextest when it is installed: one process per test, scheduled across every core. Measured
   # 2026-10-07 on master, both under the same load: `cargo test` ran the suite in ~37 min (median
   # of the broker log), nextest in 15.5 min — libtest's binaries run one after another and each
-  # waits for its slowest test. `--no-fail-fast` keeps `cargo test`'s report of every failure.
-  # Without nextest (CI, a fresh machine) the gate is what it was.
+  # waits for its slowest test.
+  #
+  # Fail fast: `--max-fail=1` stops the run at the first test that fails for good. nextest counts a
+  # failure only after the `retries` of .config/nextest.toml are spent, so a flake that passes on
+  # its retry does not stop the run. NUCLEOS_GATE_NO_FAIL_FAST=1 restores `--no-fail-fast` (every
+  # failure reported) for a full diagnosis.
+  #
+  # Invariants first: the static guards (file_size, module_map, no_legacy_telegram,
+  # routes_still_used, engine_names, migration_numbers, context_files_are_generated) are compiled
+  # into nucleos-daemon's unit tests by core/src/test_wiring.rs, as `test_wiring::*`. They read
+  # sources, run in seconds, and a red ceiling would otherwise wait out the whole suite. The
+  # filter names the module, so a new guard wired there is picked up with no edit here, and an
+  # empty match makes nextest exit non-zero ("no tests to run"): the pre-step cannot pass vacuously.
+  # Without nextest (CI, a fresh machine) the gate is what it was, plus the same pre-step.
+  #
+  # Windows: test processes use <dev home>\scratch\test-tmp (Defender-excluded), not %TEMP%. TMPDIR is
+  # for Git's MSYS tools. Same dir as `space_free_tempdir` (core/src/execution/git_exec.rs).
+  case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*)
+    test_tmp="${NUCLEOS_DEV_HOME:-C:/nucleos-dev}/scratch/test-tmp"
+    if mkdir -p "$test_tmp" 2>/dev/null && test_tmp="$(cd "$test_tmp" && pwd -W 2>/dev/null)" && [ -n "$test_tmp" ]; then
+      export TEMP="$test_tmp" TMP="$test_tmp" TMPDIR="$test_tmp" NUCLEOS_TEST_TMP_SET=1
+    fi ;;
+  esac
   if cargo nextest --version >/dev/null 2>&1; then
     gate_threads nextest
-    run "core: test"   . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} --no-fail-fast ${gate_tt[@]+"${gate_tt[@]}"}
+    if [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" = 1 ]; then gate_ff=--no-fail-fast; else gate_ff=--max-fail=1; fi
+    run "core: invariants" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon "$gate_ff" -E 'test(/^test_wiring::/)' ${gate_tt[@]+"${gate_tt[@]}"}
+    run "core: test"   . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} "$gate_ff" ${gate_tt[@]+"${gate_tt[@]}"}
   else
     gate_threads libtest
+    run "core: invariants" . cargo test ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon test_wiring:: ${gate_tt[@]+"${gate_tt[@]}"}
     run "core: test"   . cargo test ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} ${gate_tt[@]+"${gate_tt[@]}"}
   fi
 fi
@@ -578,7 +678,8 @@ if [ "$target" = shell ] || [ "$target" = all ]; then
     # chunk, not a config option), which surfaces as "[vitest-pool]: Failed to start forks worker"
     # although every test passes. A quarter of the cores, clamped to 2..8, avoids that.
     # VITEST_MAX_WORKERS is vitest's own override; an exported value wins. Local `npm test` keeps
-    # the default.
+    # the default. On a loaded enough machine the cap is not enough, so `run` retries `shell: test`
+    # once with two workers when those timeouts are the only errors (`vitest_only_start_timeouts`).
     if [ -z "${VITEST_MAX_WORKERS:-}" ]; then
       cores="$(nproc 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")"
       w=$((cores / 4)); [ "$w" -lt 2 ] && w=2; [ "$w" -gt 8 ] && w=8
@@ -594,6 +695,23 @@ if [ "$target" = shell ] || [ "$target" = all ]; then
       run "shell: test"      "$shell_main/shell" npx vitest run --root "$(cd shell && pwd -P)" ${NUCLEOS_GATE_VITEST_ARGS:-}
     else
       run "shell: test"      shell npm test
+    fi
+    # The docs site (site/) is built and tested here, so a broken site is red. It stays inside
+    # `shell`: a tree that never touches the shell and has no site/node_modules is unaffected.
+    run "shell: stage docs" shell node --test scripts/stage-docs.test.mjs
+    # A run worktree gets shell/node_modules through a junction but nothing provides site's, so
+    # install them here when missing; only a failed install is red.
+    site_deps_ok=1
+    if [ ! -d site/node_modules ]; then
+      echo "site/node_modules missing — running npm ci in site/" >&2
+      if ! (cd site && npm ci --prefer-offline --no-audit --no-fund) >&2; then
+        site_deps_ok=0
+        failures="$failures  site: deps not installed"$'\n'
+      fi
+    fi
+    if [ "$site_deps_ok" = 1 ]; then
+      run "site: build"      site npm run build
+      run "site: test"       site npm test
     fi
     # The one property no test runner can check, because a Content-Security-Policy is enforced by
     # the engine and jsdom does not enforce one. It matters here more than it would elsewhere:
@@ -622,6 +740,11 @@ if [ "$target" = tauri ] || [ "$target" = all ]; then
     if [ ! -d shell/node_modules ]; then
       run "shell/src-tauri: npm ci" shell npm ci
     fi
+    # Fail-open: without site/node_modules the docs are simply not bundled (`npm run build` stages
+    # them when site/dist exists).
+    if [ -d site/node_modules ]; then
+      run "site: build (for tauri)" site npm run build
+    fi
     run "shell/src-tauri: frontend build" shell npm run build
     if [ ! -d shell/dist ] && [ -z "$failures" ]; then
       failures="$failures  shell/src-tauri: frontend build failed"$'\n'
@@ -631,6 +754,17 @@ if [ "$target" = tauri ] || [ "$target" = all ]; then
     run "shell/src-tauri: fmt"    shell/src-tauri cargo fmt --all -- --check
     run "shell/src-tauri: clippy" shell/src-tauri cargo clippy --all-targets -- -D warnings
     run "shell/src-tauri: test"   shell/src-tauri cargo test
+  fi
+  # The voice pillar's Rust side (voice.rs, voice_capture.rs, dictation.rs): its decisions are pure
+  # and tested, so this one has to run wherever the crate can compile -- including a checkout with
+  # no shell/node_modules and so no shell/dist. `generate_context!()` only needs `frontendDist` to
+  # be a directory, so without a built frontend it is pointed at the tracked icons folder for this
+  # run alone (tauri-build reads TAURI_CONFIG as a merge patch); a built one is used as it is.
+  if [ -d shell/dist ]; then
+    run "shell/src-tauri: voice test" . cargo test --manifest-path shell/src-tauri/Cargo.toml
+  else
+    TAURI_CONFIG='{"build":{"frontendDist":"icons"}}' \
+      run "shell/src-tauri: voice test" . cargo test --manifest-path shell/src-tauri/Cargo.toml
   fi
 fi
 
@@ -666,10 +800,16 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     run "hooks: filter"   . "$py" scripts/test-hook-filter.py
     run "hooks: conductor" . "$py" scripts/test-conductor-hook.py
     run "hooks: agent model" . "$py" scripts/test-agent-model-hook.py
+    run "hooks: generated context" . "$py" scripts/test-generated-context-hook.py
     run "gates: summary"  . "$py" scripts/test-gates-summary.py
     run "gates: own target" . "$py" scripts/test-own-cargo-target.py
+    run "docs: refs tests"  . "$py" scripts/test-docs-refs.py
+    run "docs: refs"        . "$py" scripts/docs_refs.py
+    run "comments: history tests" . "$py" scripts/test-comment-history.py
+    run "comments: history" . "$py" scripts/comment_history.py
     run "gates: warm seed" . "$py" scripts/test-gate-seed.py
     run "gates: build slot" . "$py" scripts/test-build-slot.py
+    run "gates: sandbox group" . "$py" scripts/tests/test_gates_sandbox_group.py
     run "daemon: from copy" . "$py" scripts/test-run-daemon.py
     # Hermetic like its neighbours: the network is behind one seam the test swaps out, so this
     # runs green on a machine with no route to OpenRouter at all.
@@ -683,12 +823,27 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     run "release: manifest" . "$py" scripts/test-release-manifest.py
     run "release: install"  . "$py" scripts/test-install-scripts.py
     run "repo: invariants"  . "$py" scripts/test-check-invariants.py
+    # The checkout itself, not just the checker's unit tests: a duplicate, unsorted or dangling
+    # module map row fails here before it reaches master.
+    run "repo: invariants (checkout)" . "$py" scripts/check_invariants.py
+    run "repo: module map fix" . "$py" scripts/test-fix-module-map.py
+    # The published pages carry no spec reference; core/MODULE_MAP.md is one of them and a change
+    # to it selects this group. Needs only node and git (the manifest has no dependencies), so it
+    # runs without site/node_modules; a machine without node skips it, the shell group still runs it.
+    if command -v node >/dev/null 2>&1; then
+      run "site: spec refs" . node --test site/tests/spec-refs.test.mjs
+    else
+      echo "node missing — skipping site: spec refs (the shell group runs it)" >&2
+    fi
+    run "repo: begin guard" . "$py" scripts/test_begin_invariants.py
     # The scripts of the bundled `nucleos-dev` workflow, which the daemon packages and every
     # project's controller runs from its library copy. Their tests used to run only from the
     # gitignored `.ai/` catalog, which a fresh clone does not have.
     for bundle_test in core/assets/nucleos-dev/scripts/test_*.py; do
       run "workflow: $(basename "$bundle_test" .py)" . "$py" "$bundle_test"
     done
+    # The route index freshness gate: self-test plus the real http.rs vs. index comparison.
+    run "workflow: route index" . "$py" scripts/test-route-index-gate.py
   fi
 fi
 
@@ -771,4 +926,43 @@ if [ "$target" = broker ]; then
   fi
 fi
 
-print_summary || exit 1
+# The sandbox group, opt-in (`bash scripts/gates.sh sandbox`): the daemon's `--sandbox-probe`, then
+# the `#[ignore]` tests that need the installed Windows sandbox account (and, for the install test,
+# an elevated shell). Not in `all`: both log on as a real OS account. A machine without the install
+# FAILS at the probe ("sandbox: not installed"): never a silent skip and never a pass. The account
+# tests run only after a green probe, even under NUCLEOS_GATE_KEEP_GOING=1, and the probe is never
+# retried: a bad logon is attempted once per run, or the account locks. The tests run
+# ignored-only. The selector
+# is by module, so win::install::tests::install_then_uninstall_leaves_no_account_group_or_filter
+# is picked up when it lands. Serial, fail-fast and `--retries 0` on the command line (the profile's
+# default of one retry would repeat a failed logon, which counts against the account's lockout).
+if [ "$target" = sandbox ]; then
+  case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *)
+      echo "sandbox: the Windows sandbox tests need Windows: not run" >&2
+      failures="$failures  sandbox: not Windows, nothing ran"$'\n'
+      print_summary
+      exit "$?" ;;
+  esac
+  gate_build_args
+  run "sandbox: probe" . cargo run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon --bin nucleos-core -- --sandbox-probe
+  if [ -n "$failures" ] || [ -n "$unadmitted" ]; then
+    # Not left to `run`: its keep-going mode would still start them.
+    printf 'skip sandbox: test (the probe did not pass)\n'
+    skipped="$skipped  sandbox: test"$'\n'
+  else
+    if [ -z "${NUCLEOS_SANDBOX_TEST_USER:-}" ] || [ -z "${NUCLEOS_SANDBOX_TEST_PASSWORD:-}" ] || [ -z "${NUCLEOS_SANDBOX_TEST_SID:-}" ]; then
+      echo "sandbox: account not installed (NUCLEOS_SANDBOX_TEST_USER / _PASSWORD / _SID unset): the account tests will fail" >&2
+    fi
+    sandbox_filter='test(/^sandbox::win::launch::tests::/) | test(/^sandbox::win::install::tests::/)'
+    if cargo nextest --version >/dev/null 2>&1; then
+      run "sandbox: test" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-core --run-ignored ignored-only --max-fail=1 --test-threads 1 --retries 0 -E "$sandbox_filter"
+    else
+      run "sandbox: test" . cargo test ${gate_args[@]+"${gate_args[@]}"} -p nucleos-core --lib sandbox::win:: -- --ignored --test-threads 1
+    fi
+  fi
+fi
+
+print_summary
+exit "$?"

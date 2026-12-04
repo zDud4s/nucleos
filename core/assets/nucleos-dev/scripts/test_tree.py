@@ -78,12 +78,12 @@ def git(cwd, *args):
 
 class Registry(CliCase):
     def test_both_register_styles_reach_the_parser(self):
-        def resources(verbs):  # chunk 5 style: an argparse-like add_parser plus set_defaults(func=)
+        def resources(verbs):  # an argparse-like add_parser plus set_defaults(func=)
             p = verbs.add_parser("budget", help="x")
             p.add_argument("--tree", default=None)
             p.set_defaults(func=lambda args: {"verb": "budget", "tree": args.tree})
 
-        def record(verbs):  # chunk 6 style: a dict entry (add_arguments, run)
+        def record(verbs):  # a dict entry (add_arguments, run)
             verbs["record"] = (lambda p: p.add_argument("node_id"),
                                lambda args: {"verb": "record", "node": args.node_id})
 
@@ -261,7 +261,7 @@ class PromptGoalFile(CliCase):
 
 
 class Prompt(CliCase):
-    NO_CARGO = "never `cargo check`, `test`, `build`, `clippy` or `--workspace`"
+    NO_CARGO = "Never `cargo check`, `test`, `build`, `clippy` or `--workspace`"
     FMT_EXCEPTION = "runs only `cargo fmt -p <crate>`"
 
     def setUp(self):
@@ -334,6 +334,9 @@ class Prompt(CliCase):
         self.assertIn(str(ts.contract_path("root-1")).replace("\\", "/"), text)
         self.assertIn(str(ts.handoff_file("root-1", "n-5")).replace("\\", "/"), text)
         self.assertIn("Write it to", text)
+        self.assertIn("Contract used: none", text)
+        self.assertNotIn("<your node id>", text)
+        self.assertNotIn("<the root id>", text)
         self.assertEqual(Path(out["prompt_file"]).read_text(encoding="utf-8"), text)
         self.assertEqual(Path(out["prompt_file"]).parent, ts.tree_dir("root-1") / "prompts")
 

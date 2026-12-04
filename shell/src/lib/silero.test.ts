@@ -144,12 +144,8 @@ describe("the Silero probe", () => {
 });
 
 /**
- * What happens when the runtime does not load, which on this machine was every time.
- *
- * The session of 2026-09-18 shipped a VAD that never ran: the app said "listening by loudness" and
- * the reason was a `catch {}` with nothing in it. The policy refused to compile WebAssembly — a
- * legible error, thrown, caught, and dropped — and the next session spent its first hour finding out
- * what was already known inside this function.
+ * What happens when the runtime does not load (e.g. the policy refuses to compile WebAssembly).
+ * The reason must be surfaced, never dropped by an empty `catch {}`.
  */
 describe("loading the runtime", () => {
   /** The real module's type, so the fakes below are the only place that casts. */

@@ -96,6 +96,8 @@ function busy(scope: "global" | "project" = "global"): DaemonState {
       top_runs: [
         {
           run_id: 412,
+          machine_id: "m-here",
+          local: true,
           project_id: "nucleos",
           mode: "worktree",
           completed_at: "2026-08-23T10:00:00Z",
@@ -105,6 +107,8 @@ function busy(scope: "global" | "project" = "global"): DaemonState {
         // A run with no project (`project_id: null`, the daemon's `__none__`).
         {
           run_id: 398,
+          machine_id: "m-here",
+          local: true,
           project_id: null,
           mode: "worktree",
           completed_at: "2026-08-22T10:00:00Z",
@@ -164,7 +168,7 @@ describe("one section at a time", () => {
     expect(head).toBeTruthy();
     expect(within(head).getByRole("group", { name: "Section" })).toBeTruthy();
     expect(within(head).getByRole("group", { name: "Window" })).toBeTruthy();
-    expect(within(head).getByText(/days in UTC/)).toBeTruthy();
+    expect(within(head).getByTitle(/Days in UTC/)).toBeTruthy();
     expect(container.querySelector(".ui-section-nav")).toBeNull();
   });
 
@@ -221,13 +225,13 @@ describe("AnalyticsView, global", () => {
     expect(screen.getByRole("button", { name: "30 days" }).getAttribute("aria-pressed")).toBe("true");
   });
 
-  it("keeps the coverage note behind a disclosure beside the range", async () => {
+  it("keeps the coverage note behind an info tip beside the range", async () => {
     await mount(busy());
-    const note = await screen.findByText(/Every run counts here, in every mode/);
-    const about = note.closest("details");
-    expect(about).not.toBeNull();
-    expect(within(about as HTMLElement).getByText("About these numbers").tagName).toBe("SUMMARY");
-    expect(screen.getByText(/days in UTC/)).toBeTruthy();
+    const about = await screen.findByRole("button", { name: "About these numbers" });
+    expect(screen.queryByText(/Every run counts here, in every mode/)).toBeNull();
+    fireEvent.click(about);
+    expect(await screen.findByText(/Every run counts here, in every mode/)).toBeTruthy();
+    expect(screen.getByTitle(/Days in UTC/)).toBeTruthy();
   });
 
   it("draws four cards, each a button for the one detail panel, with spend open by default", async () => {
@@ -273,6 +277,7 @@ describe("AnalyticsView, global", () => {
     await mount(busy());
     await screen.findByRole("region", { name: "Spend per day" });
 
+    expect(within(card("Delivered")).getByText("Delivered").getAttribute("title")).toBe("This machine only");
     fireEvent.click(card("Delivered"));
     const panel = screen.getByRole("region", { name: "Delivered, running total" });
     expect(within(panel).getByText("3 landed")).toBeTruthy();
@@ -299,6 +304,7 @@ describe("AnalyticsView, global", () => {
       since: "2026-08-20T07:12:00Z",
       series: [
         {
+          machine_id: "",
           provider: "anthropic",
           window: "5h",
           fidelity: "official",
@@ -308,6 +314,7 @@ describe("AnalyticsView, global", () => {
           ],
         },
         {
+          machine_id: "",
           provider: "anthropic",
           window: "7d",
           fidelity: "official",
@@ -336,6 +343,8 @@ describe("AnalyticsView, global", () => {
       ...state.analytics,
       top_runs: Array.from({ length: 7 }, (_, index) => ({
         run_id: 500 + index,
+        machine_id: "m-here",
+        local: true,
         project_id: "nucleos",
         mode: "worktree",
         completed_at: `2026-08-${String(10 + index).padStart(2, "0")}T10:00:00Z`,
@@ -361,6 +370,21 @@ describe("AnalyticsView, global", () => {
     expect(fewer.getAttribute("aria-expanded")).toBe("true");
     fireEvent.click(fewer);
     expect(within(top).getAllByRole("link")).toHaveLength(5);
+  });
+
+  it("links_a_top_run_only_when_it_ran_on_this_machine", async () => {
+    const state = busy();
+    state.analytics = {
+      ...state.analytics,
+      top_runs: [
+        { run_id: 7, machine_id: "m-here", local: true, project_id: "nucleos", mode: "worktree", completed_at: "2026-08-23T10:00:00Z", cost_usd: 2, cost_is_estimated: false },
+        { run_id: 7, machine_id: "m-tower", local: false, project_id: "alpha", mode: "worktree", completed_at: "2026-08-22T10:00:00Z", cost_usd: 1, cost_is_estimated: false },
+      ],
+    };
+    await mount(state);
+    const top = await screen.findByRole("region", { name: "Most expensive sessions" });
+    expect(within(top).getAllByRole("link")).toHaveLength(1);
+    expect(within(top).getAllByRole("listitem")).toHaveLength(2);
   });
 
   it("writes no inline style, whichever chart is open", async () => {
@@ -492,7 +516,8 @@ describe("refused and stale", () => {
   it("reserves the page's height while reading, instead of one card that jumps", async () => {
     daemon.apiFetch.mockImplementation(() => new Promise(() => {}));
     await renderWithRouter(<AnalyticsView />);
-    expect(screen.getAllByText(/Loading analytics/).length).toBeGreaterThan(0);
+    // Drawn only once the read has taken a moment.
+    expect((await screen.findAllByText(/Loading analytics/)).length).toBeGreaterThan(0);
   });
 
   it("offers the four sections as one choice and gives the summary a heading of its own", async () => {
@@ -545,7 +570,7 @@ describe("development time", () => {
     await screen.findByText("Could not read analytics: the background service may be stopped.");
     await choose("Development time");
     expect(await screen.findByRole("region", { name: "Development time" })).toBeTruthy();
-    // Spec 3.3: the Summary is unmounted, so its failure note is not drawn under another section.
+    // The Summary is unmounted, so its failure note is not drawn under another section.
     // (Its error toast is a notification, not part of the section, and may still be on screen.)
     expect(screen.queryByRole("region", { name: "Summary" })).toBeNull();
     expect(asked().some((path) => path.startsWith("/analytics/devtime?days=30"))).toBe(true);

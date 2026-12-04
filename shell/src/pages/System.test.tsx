@@ -126,6 +126,8 @@ interface SystemWorld {
   voiceConfig: VoiceConfig;
   calendarConfig: CalendarConfig;
   settings: SettingsDouble;
+  /** The `account_pool` document, apart from `settings` so it adds no row to the Machine list. */
+  pool: SettingsDouble;
   secrets: MachineSecret[];
   /** What `/route/report` answers; `undefined` is an older daemon's 404. */
   routeReport?: RouteReport;
@@ -190,6 +192,15 @@ function systemWorld(overrides: Partial<SystemWorld> = {}): SystemWorld {
     voiceConfig: DEFAULT_VOICE_CONFIG,
     calendarConfig: DEFAULT_CALENDAR_CONFIG,
     settings: settingsDouble(machineSeeds()),
+    pool: settingsDouble([
+      {
+        scope: "machine",
+        name: "account_pool",
+        schema: { type: "object" },
+        version: 3,
+        body: { lean_claude_runs: true, max_claude_runs_per_hour: 400, max_claude_runs_per_day: 0 },
+      },
+    ]),
     secrets: [
       { key: "github-token", area: "github", what: "the token gh is handed", present: false },
       { key: "web-search-api-key", area: "web", what: "the search provider's key", present: true },
@@ -220,6 +231,7 @@ function systemFetch(
 ): (path: string, init?: RequestInit) => Promise<unknown> {
   const shared = daemonFetch(daemonState({ projects: world.projects }));
   return async (path, init) => {
+    if (path === "/settings/machine/account_pool") return world.pool.handle(path, init);
     if (isSettingsPath(path)) return world.settings.handle(path, init);
     if (init?.method === "POST") {
       if (path === "/autopilot/kill/scoped" && typeof init.body === "string") {
@@ -466,20 +478,6 @@ describe("System - health readout", () => {
     expect((await screen.findByText("1 down, 1 degraded")).className).toContain("ui-wrong");
   });
 
-  it("shows the sandbox state as a badge in the Subsystems panel", async () => {
-    const base = systemFetch(systemWorld());
-    daemon.apiFetch.mockImplementation((path: string, init?: RequestInit) =>
-      path === "/sandbox/status"
-        ? Promise.resolve({ state: "no_backend", banner: "sandbox por implementar" })
-        : base(path, init),
-    );
-
-    await renderSystem();
-
-    expect(await screen.findByText("Not implemented")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "About the sandbox" })).toBeTruthy();
-  });
-
   it("leaves a healthy headline untoned", async () => {
     daemon.apiFetch.mockImplementation(systemFetch(systemWorld()));
 
@@ -576,11 +574,9 @@ describe("System - health readout", () => {
     await renderSystem();
 
     // Found by its own opening words, and then checked to BE a live region.
-    //
-    // It used to be `findByRole("status")`, on the argument that the page headline also says
-    // "timed out" and a bare `findByText` would throw on two matches. Both halves still hold;
-    // what changed is that `ConfirmButton` now renders a polite region of its own — empty at
-    // rest — so "the only status on the page" is no longer a way to name anything.
+    // Not `findByRole("status")`: `ConfirmButton` renders a polite region of its own, empty at
+    // rest, so "the only status on the page" names nothing. The headline also says "timed out",
+    // so a bare `findByText` would match twice.
     const notice = await screen.findByText(/^The readout timed out\.$/);
     expect(notice.closest("[role=status]")).not.toBeNull();
     expect(notice.textContent).toMatch(/timed out/i);
@@ -942,6 +938,69 @@ describe("System - project brakes", () => {
     await waitFor(() => {
       expect(within(alphaRow).queryByRole("button", { name: "Hold alpha" })).not.toBeNull();
     });
+  });
+});
+
+/* ---------------------------------------------------------------- run caps -- */
+
+describe("System - Claude run caps", () => {
+  it("shows both caps, 0 as Off, and saves a changed hourly value over the document as read", async () => {
+    const world = systemWorld();
+    daemon.apiFetch.mockImplementation(systemFetch(world));
+
+    await renderSystemAt("/system/limits");
+
+    const hourly = (await screen.findByLabelText("Claude runs per hour")) as HTMLInputElement;
+    const daily = screen.getByLabelText("Claude runs per day") as HTMLInputElement;
+    expect(hourly.value).toBe("400");
+    expect(daily.value).toBe("0");
+    const panel = hourly.closest("section") as HTMLElement;
+    expect(within(panel).getByText("Off")).toBeDefined();
+
+    fireEvent.change(hourly, { target: { value: "1.5" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save run caps" }));
+    // The note is a toast, outside the panel.
+    expect(await screen.findByText(/each must be a whole number/)).toBeDefined();
+    expect(world.pool.writes).toHaveLength(0);
+
+    fireEvent.change(hourly, { target: { value: "50" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save run caps" }));
+
+    await waitFor(() => {
+      expect(world.pool.writes).toEqual([
+        {
+          scope: "machine",
+          name: "account_pool",
+          version: 3,
+          body: { lean_claude_runs: true, max_claude_runs_per_hour: 50, max_claude_runs_per_day: 0 },
+        },
+      ]);
+    });
+    expect(daemon.apiFetch).toHaveBeenCalledWith(
+      "/settings/machine/account_pool",
+      expect.objectContaining({ method: "PUT" }),
+    );
+  });
+
+  it("keeps a draft across a refetch and says so when the save is stale", async () => {
+    const world = systemWorld();
+    daemon.apiFetch.mockImplementation(systemFetch(world));
+
+    const { queryClient } = await renderSystemAt("/system/limits");
+
+    const hourly = (await screen.findByLabelText("Claude runs per hour")) as HTMLInputElement;
+    fireEvent.change(hourly, { target: { value: "50" } });
+    world.pool.external("machine", "account_pool", { max_claude_runs_per_hour: 7, max_claude_runs_per_day: 9 });
+    await queryClient.refetchQueries();
+    expect(hourly.value).toBe("50");
+
+    fireEvent.click(screen.getByRole("button", { name: "Save run caps" }));
+
+    expect(await screen.findByText(/your edit was not saved/)).toBeDefined();
+    await waitFor(() => {
+      expect(hourly.value).toBe("7");
+    });
+    expect(world.pool.writes).toHaveLength(0);
   });
 });
 

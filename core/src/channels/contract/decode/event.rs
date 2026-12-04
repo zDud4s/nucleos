@@ -1,4 +1,4 @@
-//! The `event` and `event_response` shapes (D2) and the valid event -> `InboundEvent` conversion.
+//! The `event` and `event_response` shapes and the valid event -> `InboundEvent` conversion.
 
 use chrono::Utc;
 
@@ -9,7 +9,7 @@ use crate::channels::contract::{
 };
 
 /// The raw event: the union of `message` and `action` is flattened into optional fields and
-/// `validate` demands the right ones. `at` stays the string the adapter sent (T5), so the
+/// `validate` demands the right ones. `at` stays the string the adapter sent, so the
 /// encode is exact; [`EventWire::into_inbound`] parses it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -244,7 +244,7 @@ impl Shape for EventShape {
 }
 
 impl EventWire {
-    /// The typed event `ingest` consumes (D.3). Meant for a value that came out of
+    /// The typed event `ingest` consumes. Meant for a value that came out of
     /// [`decode`]`::<EventShape>`: the fields `validate` guarantees are read without checking
     /// again, so a hand-built wire value yields empty strings, not an error. `at` becomes UTC
     /// here; the wire value keeps the adapter's spelling.
@@ -308,7 +308,7 @@ impl PartWire {
             PartKind::Text => InPart::Text {
                 text: self.text.unwrap_or_default(),
             },
-            // D.3 keeps `mime` required on an audio part although the wire makes it optional;
+            // `mime` is required on an audio part here although the wire makes it optional;
             // the stored media row is the authority on the type, so the fallback is neutral.
             PartKind::Audio => InPart::Audio {
                 media,
@@ -340,7 +340,7 @@ pub fn decode_event(bytes: &[u8]) -> Result<InboundEvent, ContractError> {
 
 // ---- event_response -----------------------------------------------------------------------
 
-/// The three answers of §5.3 as the adapter reads them: exactly one flag, and it is `true`.
+/// The three answers to an event as the adapter reads them: exactly one flag, and it is `true`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventAnswer {
@@ -386,7 +386,7 @@ impl Shape for EventResponseShape {
     }
 }
 
-/// D2: `event` and `event_response`. Every invalid fixture of Anexo C.7 is one test with its
+/// `event` and `event_response`. Every invalid fixture is one test with its
 /// JSON inline (the fixture harness re-runs them over the files).
 #[cfg(test)]
 mod tests {
@@ -454,7 +454,7 @@ mod tests {
         // The typed event carries the instant, in UTC.
         let event = valid.into_inbound();
         assert_eq!(event.at.unwrap().to_rfc3339(), "2026-10-19T09:31:00+00:00");
-        // Absent stays absent (T5): no invented time on the wire value.
+        // Absent stays absent: no invented time on the wire value.
         let private = decode::<EventShape>(PRIVATE_TEXT.as_bytes()).unwrap();
         assert_eq!(private.at, None);
         assert!(private.into_inbound().at.is_none());
@@ -581,7 +581,7 @@ mod tests {
         decode::<EventShape>(wrap(&"a".repeat(256)).as_bytes()).unwrap();
     }
 
-    // ---- the invalid fixtures of C.7, one test each ------------------------------------
+    // ---- the invalid fixtures, one test each ------------------------------------
 
     #[test]
     fn thread_without_parent() {

@@ -8,21 +8,15 @@ import { readState, statesOf, type StateReading } from "../ui/state-map";
 /**
  * The feed, and the notifications the calendar is holding back.
  *
- * The núcleo's `GET /feed` is two routes wearing one name, and every decision
- * in this file follows from that. With none of `q` / `kind` / `since` / `until`
- * / `limit` it **lists**: the newest fifty of one scope. With any one of them it
- * **searches** (`get_feed`, `core/src/http.rs`). A page that polled a search
- * would be re-running a question about the past every three seconds, so the
- * cadence is decided by which of the two the filters have asked for — see
- * {@link feedIsSearching}.
+ * The núcleo's `GET /feed` is two routes wearing one name. With none of `q` / `kind` / `since` /
+ * `until` / `limit` it **lists**: the newest fifty of one scope. With any one of them it
+ * **searches** (`get_feed`, `core/src/http.rs`). A search is not polled, so the cadence follows
+ * which of the two the filters asked for — see {@link feedIsSearching}.
  *
- * The scope is the other half. `list_feed(None)` and `FeedScope::Global` both
- * mean *the machine's own lines* — `project_id IS NULL` —
- * and not "everything". A feed page that sent no scope would therefore show a
- * fraction of the feed and look broken, so `scope=all` is sent whenever nothing
- * narrower was asked for. It is **not** sent alongside a project:
- * `all` short-circuits the scope chain, and sending both would silently
- * ignore the narrower one.
+ * The scope is the other half. `list_feed(None)` and `FeedScope::Global` both mean *the machine's
+ * own lines* (`project_id IS NULL`), not "everything", so `scope=all` is sent whenever nothing
+ * narrower was asked for. It is **not** sent alongside a project: `all` short-circuits the scope
+ * chain and would silently ignore the narrower one.
  */
 
 /**
@@ -68,10 +62,8 @@ export interface PendingNotification {
 /**
  * The filters the page accepts, named as a person reads them.
  *
- * `project` becomes `project_id` in the query
- * string; the translation happens once, below, rather than at each caller.
- * Everything is a string because these come out of the location, where there
- * are no numbers.
+ * `project` becomes `project_id` in the query string (translated once, below).
+ * Everything is a string because these come out of the location.
  */
 export interface FeedFilters {
   /** Free text. FTS5 over summaries in the núcleo. */
@@ -90,16 +82,14 @@ export const FEED_LIST_LIMIT = 50;
 /** `SEARCH_LIMIT_MAX` in `core/src/http.rs`. Asking for more silently gets this. */
 export const FEED_LIMIT_MAX = 200;
 
-/** How many lines the drawer shows. Design §3.2: the last twenty. */
+/** How many lines the drawer shows. The last twenty. */
 export const DRAWER_FEED_LIMIT = 20;
 
 /**
  * An empty filter is not a filter for the empty string.
  *
  * `?kind=` is not the same request as leaving `kind` out — it asks for rows
- * whose kind is `""`, gets none, **and** flips the route from listing to
- * searching on the way. Both halves of that are wrong, and both are prevented
- * here rather than at each of the seven call sites.
+ * whose kind is `""`, gets none, **and** flips the route from listing to searching.
  */
 function blankToUndefined(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
@@ -200,14 +190,11 @@ export function clampFeedLimit(value: string): string | undefined {
 /**
  * The feed, listing or searching.
  *
- * `keepPreviousData` because this is a list whose filters are in the URL: a
- * keystroke changes the key, and a list that blanks between two keys makes
- * filtering feel like the app breaking.
+ * `keepPreviousData` because the filters are in the URL: a keystroke changes the key, and a list
+ * that blanks between two keys makes filtering feel broken.
  *
- * The poll is off while a search is active, and that is the page's whole freeze.
- * A search is a question about the past — re-asking it every three seconds
- * costs a request per tick and changes nothing on screen — while a listing is
- * the machine right now and is exactly what `POLL.fast` is for.
+ * The poll is off while a search is active: a search is a question about the past, while a
+ * listing is the machine right now and is what `POLL.fast` is for.
  */
 export function useFeed(filters: FeedFilters, options: { enabled?: boolean } = {}) {
   const fields = feedFilterFields(filters);
@@ -223,16 +210,11 @@ export function useFeed(filters: FeedFilters, options: { enabled?: boolean } = {
 /**
  * The last {@link DRAWER_FEED_LIMIT} lines from every scope, for the drawer.
  *
- * Its own hook rather than `useFeed({ limit })`, because the freeze above would
- * catch it: `limit` is one of the daemon's search fields, so the drawer would
- * open on a snapshot and quietly stop refreshing while it stayed open. This
- * window is a fixed listing nobody typed, not somebody's question about the
- * past, so it keeps a cadence — the slow one, since a drawer is read at a
- * glance and not watched.
+ * Its own hook rather than `useFeed({ limit })`: `limit` is a search field, so the freeze above
+ * would stop the drawer refreshing. This window is a fixed listing, so it keeps the slow cadence.
  *
- * `enabled` is the other half of the cost: the drawer is mounted on every page
- * in the app, and a hook that fetched while shut would poll the feed for the
- * whole session on behalf of a panel nobody has opened.
+ * `enabled` matters because the drawer is mounted on every page; fetching while shut would poll
+ * the feed all session for a panel nobody opened.
  */
 export function useRecentFeed(options: { enabled?: boolean } = {}) {
   const filters: FeedFilters = { limit: String(DRAWER_FEED_LIMIT) };
@@ -249,9 +231,8 @@ export function useRecentFeed(options: { enabled?: boolean } = {}) {
 /**
  * `GET /feed/timeline` — every scope, inside a time window, oldest first.
  *
- * The listing above answers "the newest fifty", which is the wrong question for a time axis: a
- * busy night fills fifty lines in an hour, and an axis drawn from them shows eleven hours of
- * silence that never happened. This route answers "everything between these two instants",
+ * The listing above answers "the newest fifty", the wrong question for a time axis (a busy night
+ * fills fifty lines in an hour). This route answers "everything between these two instants",
  * ordered `created_at` then `id`, capped at the newest {@link FEED_TIMELINE_CAP} with `truncated`
  * saying so out loud.
  */
@@ -279,9 +260,8 @@ export interface FeedWindow {
  *
  * `through` is the newest line id somebody has been shown; `through_created_at` is when that
  * line was written, and `seen_at` is when it was marked. All three are `null` on a machine where
- * nothing has ever been marked. The marker lives in the daemon rather than in `localStorage`
- * because the Feed is not the only reader it will ever have, and because a second window would
- * otherwise keep its own idea of what you have seen.
+ * nothing has ever been marked. The marker lives in the daemon rather than in `localStorage` so a
+ * second window shares it.
  */
 export interface FeedSeen {
   through: number | null;
@@ -338,13 +318,10 @@ export function mergeFeedTimeline(previous: FeedTimeline | undefined, next: Feed
  * One window of the time axis, kept current.
  *
  * The first read is the whole window; every poll after it asks only for lines past the newest id
- * already held (`after_id`) and merges them in, so a seven-day window of four thousand lines costs
- * one large request per visit rather than one every three seconds. A different window is a
- * different key and so a full read — which is the "full refetch when the window changes" the page
- * wants, for free.
+ * already held (`after_id`) and merges them in. A different window is a different key and so a
+ * full read.
  *
- * `null` holds the query: the page does not know its window until the seen marker has answered,
- * and asking for a guessed window first would draw one axis and then redraw another.
+ * `null` holds the query: the page does not know its window until the seen marker has answered.
  *
  * A window with an `until` is a question about the past and does not poll — the same rule
  * {@link useFeed} follows for a search.
@@ -427,11 +404,7 @@ export function isHeld(notification: PendingNotification): boolean {
 /**
  * A feed kind's reading, which is the map's reading — the same shape it always was.
  *
- * The table this alias replaces lived here, in a `.ts` file, with 46 `tone:` literals in it,
- * and `ui/badge-authorship.test.ts` walked only `.tsx` and only `<Badge` tags. So the app's
- * largest tone table was invisible to the one test that exists to find exactly that, and it
- * stayed invisible long enough for five rows to drift into Acting Green. It is in
- * `ui/state-map.ts` now, and the ratchet walks `.ts` too.
+ * The table lives in `ui/state-map.ts`, where the `ui/badge-authorship.test.ts` ratchet walks it.
  */
 export type FeedReading = StateReading;
 
@@ -459,10 +432,8 @@ export const FEED_KIND_NAMES: string[] = statesOf("feed").sort();
  * and send somebody looking for capacity that is already there.
  *
  * The disk detail is *"the disk is too full for another checkout: only … MiB
- * free …"*, and it is asked before the slot for the same kind of reason: it
- * names this project's worktrees, and until 2026-09-14 the daemon reported it
- * as slot contention outright, which sent a reader after a run that was not
- * there.
+ * free …"*, and it is asked before the slot for the same reason: it names this
+ * project's worktrees.
  *
  * The returned string is a `wait_reason` literal, so the badge comes from the
  * one non-collapsing map (`ui/state-map.ts`) rather than from this page.
@@ -488,16 +459,12 @@ export interface EfficiencyReading {
 /**
  * A `token_efficiency` line, read as the deferred observation it is.
  *
- * This is the one kind in the núcleo that travels through the waiting room by
- * design — `token_efficiency.rs` sends it via `deliver_or_defer` precisely
- * because it is *not* governance and can wait for the calendar. Rendering it
- * like a failure would invert that decision on screen: nothing is wrong, four
- * runs in a row simply looked the same way.
+ * This kind travels through the waiting room by design — `token_efficiency.rs` sends it via
+ * `deliver_or_defer` because it is *not* governance and can wait for the calendar. Rendering it
+ * like a failure would invert that decision: nothing is wrong.
  *
- * The measure is the summary itself, which carries the numbers ("cache is cold"
- * without them is a claim nobody can check — `summarise`'s own comment). What
- * is added here is the signal's name and where to look. An unrecognised
- * phrasing returns `null` and the line keeps its summary and no invented cause.
+ * The measure is the summary itself, which carries the numbers. What is added here is the signal's
+ * name and where to look. An unrecognised phrasing returns `null`: no invented cause.
  */
 export function readEfficiencySignal(summary: string): EfficiencyReading | null {
   const text = summary.toLowerCase();
@@ -595,10 +562,8 @@ export function ruleSource(
 /**
  * The three states a kind can be in.
  *
- * `inherit` is the ABSENCE of a kind rule — and it is called that rather than
- * `family` because a loose kind uses it too, and a loose kind has no family to
- * inherit from. Naming it after the family would make the one case the word
- * does not cover the case somebody has to special-case.
+ * `inherit` is the ABSENCE of a kind rule — called that rather than `family`
+ * because a loose kind uses it too and has no family to inherit from.
  */
 export type KindVerdict = "inherit" | "always" | "never";
 
@@ -631,10 +596,9 @@ export interface FamilyRow {
  * prefix match, so this list cannot fall behind the núcleo the way a table of
  * kinds can — the worst it can do is leave a new family without a pretty name.
  *
- * One family is exactly one prefix. Two prefixes under one label would make a
- * single switch write two rules, make a state where the two disagree reachable,
- * and force the UI to draw "half on" — which is why `email_` and `web.`
- * are two families and not one "mail and web".
+ * One family is exactly one prefix: two prefixes under one label would make a
+ * single switch write two rules and force a "half on" state — which is why
+ * `email_` and `web.` are two families and not one "mail and web".
  */
 export const NOTIFY_FAMILIES: { selector: string; label: string }[] = [
   { selector: "job_", label: "jobs" },
@@ -681,20 +645,14 @@ export function policyAllows(policy: NotifyPolicy, kind: string): boolean {
  * Takes the policy as well as the observed kinds because three of the four
  * things it produces cannot be derived from the kinds alone: families that
  * exist only as a stored rule (`label: null`), kinds that exist only as a
- * stored rule (`recentlySeen: false` — the union of §4.2, done here rather than
- * in the núcleo so that route stays a pure observation), and each switch's
- * state.
+ * stored rule (`recentlySeen: false` — a union done here rather than in the
+ * núcleo so that route stays a pure observation), and each switch's state.
  *
- * The component does NOT read the policy again. A second read would be a second
- * resolution of the same rules, written somewhere else and free to disagree
- * with this one.
+ * The component does NOT read the policy again: a second resolution could disagree with this one.
  *
- * Nothing here derives from the state map's `feed` domain. That table is held to
- * the núcleo by `state-map-completeness.test.ts`, but only for kinds this
- * checkout's source writes; the observed kinds come from the database, which
- * also holds kinds an older or newer daemon wrote. The map is used for one thing
- * only, in the component: making a kind's label prettier, where `readFeedKind`
- * already falls back to the literal.
+ * Nothing here derives from the state map's `feed` domain: observed kinds come from the database,
+ * which also holds kinds an older or newer daemon wrote. The map is used only in the component,
+ * for prettier labels (`readFeedKind` falls back to the literal).
  */
 export function groupKinds(
   observed: string[],
@@ -709,7 +667,7 @@ export function groupKinds(
     if (rule.selector) familyRules.set(rule.selector, rule.enabled);
   }
 
-  // The union of §4.2: what the machine wrote in the last ninety days, plus
+  // The union: what the machine wrote in the last ninety days, plus
   // whatever a stored rule names. Without the second half a rule written a year
   // ago keeps silencing with no row on screen to undo it.
   const seen = new Set(observed.filter((kind) => kind));

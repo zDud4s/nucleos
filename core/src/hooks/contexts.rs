@@ -7,7 +7,7 @@ pub(super) async fn assistant_decision(
     payload: &PreToolUsePayload,
 ) -> Json<Decision> {
     // Whole segment, not a prefix. MCP tool names are `mcp__<server>__<tool>`, so a server called
-    // `nucleos__x` produced `mcp__nucleos__x__...`, which passed a prefix test and inherited the
+    // `nucleos__x` yields `mcp__nucleos__x__...`, which would pass a prefix test and inherit the
     // orchestrator's unconditional allow — in the one mode that skips the classifier, the proposals
     // and the termination entirely.
     let Some(tool) = payload
@@ -21,9 +21,8 @@ pub(super) async fn assistant_decision(
         });
     };
 
-    // The `get_run`-names-a-triage-run rule lives in `mcp_tools::effect_of_call` rather than here,
-    // because a second dispatcher needed the same answer and got a different one from the bare
-    // table. One implementation is the only way two callers cannot disagree.
+    // The `get_run`-names-a-triage-run rule lives in `mcp_tools::effect_of_call` so that every
+    // dispatcher gets the same answer; the bare table gives a different one.
     let effect = crate::mcp_tools::effect_of_call(&state.pool, tool, &payload.tool_input).await;
 
     match effect {
@@ -206,11 +205,9 @@ pub(super) async fn record_refused_action(
 
 /// What a council seat may call: the named list, and nothing else.
 ///
-/// An ALLOW-list, written out, rather than "deny the `Acts` ones". The two are the same today and
-/// stop being the same the moment somebody adds a tool to the MCP server: a deny-list hands a
-/// council every future tool by default, and this hands it none of them until somebody decides. The
-/// direction matters more here than for the orchestrator, because a council is up to eight agents
-/// launched by one sentence rather than one turn a person is watching.
+/// An ALLOW-list, written out, rather than "deny the `Acts` ones": a deny-list would hand a council
+/// every tool added to the MCP server later, this hands it none until somebody decides. That matters
+/// more than for the orchestrator, because a council is up to eight agents launched by one sentence.
 ///
 /// Almost pure. The list is a membership test that cannot fail; the one stateful question is which
 /// run a `get_run` names, and that one fails closed.
@@ -219,7 +216,7 @@ pub(super) async fn council_decision(
     payload: &PreToolUsePayload,
 ) -> Json<Decision> {
     // Whole segment, not a prefix, for the reason `assistant_decision` records: an MCP server named
-    // `nucleos__x` produces `mcp__nucleos__x__…`, which passes a prefix test.
+    // `nucleos__x` produces `mcp__nucleos__x__…`, which would pass a prefix test.
     let tool = payload
         .tool_name
         .strip_prefix("mcp__nucleos__")
@@ -228,13 +225,12 @@ pub(super) async fn council_decision(
 
     if let Some(tool) = tool {
         // `get_run` reads any run by id, and run ids are sequential integers — so a seat could
-        // read the row next to its own and find a sibling's answer before writing its own. Phase 1
-        // is supposed to be N independent answers, and one seat that waited would be answering
-        // with the others' work in front of it.
+        // read the row next to its own and find a sibling's answer before writing its own. The first
+        // phase must be N independent answers.
         //
-        // The same shape as the orchestrator's `get_run` check above, and for a related reason:
-        // that one asks whether the named run holds a stranger's words, this one whether it holds
-        // a peer's. Both fail closed, because "I could not tell" is not "no".
+        // Same shape as the orchestrator's `get_run` check: that one asks whether the named run
+        // holds a stranger's words, this one a peer's. Both fail closed, because "I could not tell"
+        // is not "no".
         if tool == "get_run" && get_run_names_a_council_run(state, &payload.tool_input).await {
             tracing::debug!(
                 run_id = payload.run_id,
@@ -268,33 +264,22 @@ pub(super) async fn council_decision(
 /// What a team agent may call: the named list, and — once it has read a stranger's words — the
 /// reads alone.
 ///
-/// **Two questions, and this branch used to answer only the first.** Which tools a department may
-/// reach is `TEAM_BASE` (now also holding `request_tool`, a `WritesOwn` that lands in the
-/// `ReadsOwn | WritesOwn` arm) plus whatever `TEAM_EXTRAS` the run's loadout lists, and
-/// `auth::TEAM_ROUTES` refuses the rest without anybody's cooperation.
-/// Whether it may still ACT, having read, was answered nowhere on the cloud path: this function
-/// allowed every name on the list unconditionally, and the doc that stood here said `TEAM_TOOLS`
-/// carried no `Acts` — true when it was written, false since the alçada landed.
+/// Which tools a department may reach is `TEAM_BASE` (including `request_tool`, a `WritesOwn` that
+/// lands in the `ReadsOwn | WritesOwn` arm) plus whatever `TEAM_EXTRAS` the run's loadout lists;
+/// `auth::TEAM_ROUTES` refuses the rest. Whether it may still ACT, having read, is decided here.
 ///
-/// **`TEAM_TOOLS` is six untrusted reads and two asks**, which is what makes the shape below so
-/// small. `get_email`, `get_email_queue`, `list_files`, `read_team_file`, `web_read` and
-/// `web_search` all carry somebody else's words into the turn; `propose_action` and
-/// `propose_teammate` are the alçada. A department's whole day is: read the world, then ask — and
-/// the rule is that the asking comes first or not at all.
+/// `TEAM_TOOLS` is six untrusted reads (`get_email`, `get_email_queue`, `list_files`,
+/// `read_team_file`, `web_read`, `web_search`) and two asks (`propose_action`, `propose_teammate`,
+/// the alçada). A department reads the world, then asks; the asking comes first or not at all.
 ///
-/// **The marking is this function's too, and that half was missing as well.** A refusal that
-/// consults a flag nothing ever sets is a refusal that never fires, and `runs.read_untrusted` was
-/// written for a cloud team node by nothing at all: the orchestrator's marking arm lives past the
-/// `mode` branch that dispatches here, so a department returns before ever reaching it, and
-/// `team.rs` marks on the LOCAL path only, off `local_agent`'s taint atomic. Adding the refusal
-/// without the marking would have looked exactly like a fix and behaved exactly like none.
+/// **The marking is this function's too.** The orchestrator's marking arm lives past the `mode`
+/// branch that dispatches here, and `team.rs` marks on the LOCAL path only (off `local_agent`'s
+/// taint atomic), so without marking here `runs.read_untrusted` is never set for a cloud team node
+/// and the refusal below would never fire.
 ///
-/// `effect_of_call` rather than the bare `tool_effect`, even though the two are identical for every
-/// name on today's list — that function short-circuits anything which is not `ReadsOwn`, and no
-/// team tool is. It is asked anyway so that the day somebody puts `get_run` on a department's list,
-/// this branch gets the argument-aware answer the orchestrator gets rather than the bare table's.
-/// One implementation is the only way two callers cannot disagree, which is a lesson this file
-/// records having already paid for once.
+/// `effect_of_call` rather than the bare `tool_effect`: the two agree for every name on today's
+/// list, but this way a `get_run` added to a department's list gets the argument-aware answer the
+/// orchestrator gets. One implementation is the only way two callers cannot disagree.
 ///
 /// Whole segment and not a prefix, for the reason `assistant_decision` records: an MCP server named
 /// `nucleos__x` produces `mcp__nucleos__x__…`, which passes a prefix test and is not this server.
@@ -444,7 +429,7 @@ pub(super) async fn team_decision(state: &AppState, payload: &PreToolUsePayload)
 ///
 /// Fails closed on every shape it cannot read, exactly as its triage sibling does, and for a reason
 /// that is weaker but points the same way: what is lost by refusing is one lookup, and what is lost
-/// by allowing wrongly is the independence phase 1 exists to have. A run that does not exist is the
+/// by allowing wrongly is the independence of the council's first phase. A run that does not exist is the
 /// one honest `false` — the tool returns an error and nothing is read.
 pub(super) async fn get_run_names_a_council_run(state: &AppState, tool_input: &Value) -> bool {
     let Some(id) = tool_input.get("id").and_then(Value::as_i64) else {

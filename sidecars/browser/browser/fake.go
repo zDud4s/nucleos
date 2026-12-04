@@ -12,16 +12,14 @@ import (
 )
 
 // Fake is the driver the tests drive. Like search.Fake in the web sidecar it ships in the binary
-// rather than hiding behind a build tag, because `serve` is tested against a real HTTP server and a
-// browser sidecar that needs Chrome to be tested is a browser sidecar that is not tested.
+// rather than hiding behind a build tag, because `serve` is tested against a real HTTP server and
+// must not need Chrome.
 //
 // # Why the zero value refuses to open anything
 //
 // FenceAttached defaults to false, so a Fake nobody configured fails every Open with
-// ErrFenceNotAttached. That is inconvenient on purpose. Spec §6.2a says the fence failing to attach
-// must stop navigation, and a Fake whose zero value pretended the fence was up would model the
-// exact opposite of the invariant — every test would pass with the fence missing, which is the one
-// outcome the invariant exists to prevent.
+// ErrFenceNotAttached, on purpose: a Fake that pretended the fence was up would let every test pass
+// with the fence missing.
 type Fake struct {
 	mu sync.Mutex
 
@@ -31,7 +29,7 @@ type Fake struct {
 	// OpenErr, if set, is what Open returns instead of a session.
 	OpenErr error
 	// FinalURL, if set, is reported as the session's landing url — for exercising the
-	// requested-vs-final conjunction of spec §5.3.
+	// requested-vs-final conjunction.
 	FinalURL string
 	// Snap is what Snapshot returns.
 	Snap Snapshot
@@ -44,7 +42,7 @@ type Fake struct {
 	// Looked is what Look returns.
 	Looked LookResult
 
-	// Chain is what ReturnWheel reports as the navigation a person's window recorded (spec §5.3a).
+	// Chain is what ReturnWheel reports as the navigation a person's window recorded.
 	Chain []string
 
 	// Recorded calls, so a test can assert what the driver actually received rather than what the
@@ -52,10 +50,9 @@ type Fake struct {
 	Opened    []OpenRequest
 	Actions   []Action
 	Snapshots []SessionID
-	// Asked is the SnapshotRequest each of those carried, and it is recorded because the ONE thing
-	// a wire shape can get wrong silently is dropping a field: the caller sends it, the JSON decoder
-	// finds no home for it, and the answer is a correct reading of a request nobody made. That is
-	// how `controls_from` was accepted, ignored, and answered with page one for two days.
+	// Asked is the SnapshotRequest each of those carried. Recorded because a wire shape can silently
+	// drop a field: the JSON decoder finds no home for it and the answer is a correct reading of a
+	// request nobody made.
 	Asked     []SnapshotRequest
 	Closed    []SessionID
 	Wheels    []WheelRequest
@@ -155,9 +152,9 @@ func (f *Fake) Act(_ context.Context, id SessionID, action Action) (ActResult, e
 	if !ok {
 		return ActResult{}, ErrNoSuchSession
 	}
-	// Spec §4.4 rule 1, modelled here so everything above the driver meets it in tests: once the
-	// wheel has been ASKED for, the agent's actions are refused and not queued. A queued click lands
-	// on a page the person has already navigated away from.
+	// Once the wheel has been ASKED for, the agent's actions are refused and not queued (modelled so
+	// everything above the driver meets it in tests). A queued click lands on a page the person has
+	// already navigated away from.
 	if session.Mode != ModeAgent {
 		return Refused(ConsequenceWheelRequested, "the wheel has been asked for"), nil
 	}
@@ -221,9 +218,8 @@ func (f *Fake) Close(_ context.Context, id SessionID) error {
 // Unavailable stands in when no driver could be built — Chromium not downloaded, the driver process
 // not running, an unknown driver name.
 //
-// It is a Driver rather than a nil check at every call site for the reason search.Unavailable gives
-// in the web sidecar: a nil interface travelling through `serve` is a panic waiting for the one path
-// nobody tested. This one answers honestly, every time, and it answers CLOSED.
+// It is a Driver rather than a nil check at every call site: a nil interface travelling through
+// `serve` is a panic waiting for the one path nobody tested. It answers CLOSED.
 type Unavailable struct {
 	Reason error
 }
@@ -258,8 +254,8 @@ func (u Unavailable) Handoff(context.Context, SessionID, string) (HandoffTicket,
 func (u Unavailable) Close(context.Context, SessionID) error { return u.err() }
 
 // Unavailable implements Wheelhouse too, so a handover into a sidecar with no browser reports WHY
-// there is none — Chromium not downloaded, the driver unknown — instead of the 501 an unimplemented
-// interface would produce, which says the wrong thing: the wheel is supported, the browser is missing.
+// there is none — Chromium not downloaded, the driver unknown — instead of a 501, which would
+// wrongly say the wheel is unsupported.
 func (u Unavailable) TakeWheel(context.Context, WheelRequest) (Wheel, error) {
 	return Wheel{}, u.err()
 }

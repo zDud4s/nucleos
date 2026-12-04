@@ -2,7 +2,7 @@ import { useCallback, useRef, useState } from "react";
 import { newIntent, type Intent } from "./idempotency";
 
 /**
- * Guard an async action against double clicks (#19).
+ * Guard an async action against double clicks.
  *
  *   const { run, pending } = useGuardedAction((intent) => post(body, { key: intent.key }));
  *   <Button disabled={pending} onClick={() => void run()}>Save</Button>

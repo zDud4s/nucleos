@@ -5,19 +5,12 @@ import { DAEMON_NAME } from "../copy";
  * The rules about a project's three settings, shared by every surface that shows them.
  *
  * Two pages offer the same choice — the Autopilot page, which governs the whole roster, and a
- * project's own workspace, where the setting is the biggest lever on the page. This header used to
- * argue that what was shared were the rules and not the pixels, and that a component configurable
- * enough to be both would be worse than two renderings of one rule. **That has been reversed: the
- * pixels are shared too, through `ui/ModeSwitch`.** Two renderings had become two vocabularies —
- * `off / shadow / active` on one page against `Turn off / Watch in shadow / Let it act` on the
- * other — and a reader had to learn that they were the same decision.
+ * project's own workspace. The pixels are shared through `ui/ModeSwitch`, so both use one
+ * vocabulary; the map says `active`, the daemon literal.
  *
- * What this module still owns is what the words MEAN and when the third setting is offered, and
- * that is why it is still a module rather than three constants inside the control: something that
- * judged proof on different arithmetic from the one the daemon uses would warn (or not warn) on
- * the wrong projects, and two copies of a sentence about restraint would eventually say two different
- * things about it.
- * The third vocabulary is gone too: the map says `active`, the daemon literal, and that word wins.
+ * This module owns what the words MEAN and when the third setting is offered: judging proof on
+ * different arithmetic from the daemon's would warn on the wrong projects, and two copies of a
+ * sentence about restraint would drift apart.
  */
 
 /**
@@ -57,25 +50,19 @@ export function promotionBlocker(project: ProjectSummary, withheld: number): str
 /**
  * What letting a project act on its own actually means, said before it is done.
  *
- * The armed half of the interlock used to say "It may act on its own", which is the same sentence
- * as the button it replaces and names neither the project nor the ceiling that will govern it. A
- * confirmation whose two states say the same thing is a second click, not a second thought.
+ * A confirmation must not repeat the offer it replaces: it names the project and the ceiling that
+ * will govern it.
  *
  * The arithmetic is the roster row's and is never recomputed here — `open_review_items` and
  * `wip_limit` come from the daemon. A null `wip_limit` is the ABSENCE of a ceiling and is never
- * written as a zero: "0 proposal slots" would read as a project that may do nothing, which is the
- * opposite of what no ceiling means. Same rule the spend line already follows on Home.
+ * written as a zero: "0 proposal slots" would read as a project that may do nothing.
  *
- * The count is spelled "already in use" because of where the sentence is read. In a sentence about
- * what is ABOUT to happen, "3 of 4 proposal slots" reads as an allowance being granted — as though
- * pressing this were what hands the project three of its four slots. It is the opposite: three are
- * spent before the decision is taken, and one is what is left. The clause has to say which of the
- * two it is, because the tense around it cannot.
+ * The count is spelled "already in use" because "3 of 4 proposal slots" in a sentence about what
+ * is about to happen reads as an allowance being granted; it is the opposite.
  *
- * Where this sentence GOES is the caller's problem and deliberately so: it is 52 characters, and
- * inside a switch segment it wraps and grows the row under a pointer that has four seconds left to
- * press the same button. `promotionConfirmLabel` is what the segment says; this is what the caller
- * prints under the control.
+ * Where this sentence GOES is the caller's problem: at 52 characters it wraps and grows the row
+ * inside a switch segment. `promotionConfirmLabel` is what the segment says; this is printed under
+ * the control.
  */
 export function promotionConsequence(project: ProjectSummary): string {
   const ceiling =
@@ -88,17 +75,13 @@ export function promotionConsequence(project: ProjectSummary): string {
 /**
  * What the armed segment says: short, one line, and it names the project.
  *
- * The armed half of an interlock has two jobs and they pull against each other — it must not
- * repeat the offer it replaced ("It may act on its own" was the same sentence as the button that
- * had just been pressed), and it must fit where it is drawn. `promotionConsequence` does the first
- * and fails the second: rendered as the label it wrapped inside `.ap-project-row`'s last track and
- * grew the row from 90.6 to 125.0 pixels, moving the button out from under the finger about to
- * confirm it.
+ * It must not repeat the offer it replaced, and it must fit where it is drawn.
+ * `promotionConsequence` does the first and fails the second: as the label it wrapped inside
+ * `.ap-project-row`'s last track and moved the button out from under the pointer.
  *
- * So the label names the project and nothing else, and the consequence is printed under the
- * control where it has a full-width line to live on. "Let alpha act" is still not the words of the
- * button it replaced — "Let it act" — and the difference is the one word that matters when four
- * rows offer the same button.
+ * So the label names the project and nothing else; the consequence is printed under the control.
+ * "Let alpha act" differs from "Let it act" by the one word that matters when four rows offer the
+ * same button.
  */
 export function promotionConfirmLabel(project: ProjectSummary): string {
   return `Let ${project.project_id} act`;
@@ -130,12 +113,10 @@ export interface PrerequisiteList {
 /**
  * What the mode door says when it says no.
  *
- * The bare 422 is the one worth writing copy for, and the copy is deliberately a *list* rather than
- * a diagnosis: the route answers it with an empty body for three different prerequisites, so the
- * honest answer names all of them and admits which one is unknown. The fourth, a project nobody
- * onboarded, comes back NAMED — `not_onboarded` — because it is the one a page can resolve in
- * place, by running onboarding; it is still listed here, since a surface that cannot tell the two
- * apart must not drop it.
+ * The bare 422 is a *list* rather than a diagnosis: the route answers it with an empty body for
+ * three different prerequisites, so the honest answer names all of them. The fourth, a project
+ * nobody onboarded, comes back NAMED (`not_onboarded`) because a page can resolve it in place; it
+ * is still listed, since a surface that cannot tell the two apart must not drop it.
  *
  * **The list is data, and each surface renders it the way it can** — as a list where there is room,
  * each path drawn as a path, or as the prose sentence `MODE_REFUSAL_PROSE` joins from it, inside a

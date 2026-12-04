@@ -26,18 +26,20 @@ import {
   Meter,
   Modal,
   PageHeader,
-  Quiet,
+  readState,
   RefusalNote,
   RelativeTime,
   Skeleton,
   Sparkline,
   StaleNote,
   StateBadge,
+  StateView,
   Table,
   Td,
   Th,
   Tip,
   usd,
+  useDelayedLoading,
   usePaletteGroup,
 } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
@@ -57,32 +59,18 @@ const CREATE_WHY = "new-team-why";
  * (`team/Bench.tsx`) and is a whole page rather than a panel added below this
  * one.
  *
- * The page this replaced served both routes at once in the `Council` pattern
- * and stacked six panels, three forms and two copies of the same eleven-field
- * editor — the editor opened before you could see which departments existed.
- * The split is the whole design: this altitude answers *what is there and how
- * is it doing*, and the bench answers *what do I do about this one*.
+ * This altitude answers *what is there and how is it doing*, and the bench
+ * answers *what do I do about this one*.
  *
- * **A strip and a table, and not a gallery of cards.** The first shape this
- * took was one card per department, and it failed for a reason only visible on
- * screen: a card carried a `work in flight` block only when that department had
- * work in flight, so every section below it — occupancy, ceilings, pulse — sat
- * at a different height in every card. Six cards side by side became six
- * documents to read one at a time rather than one thing to scan across, which
- * is the opposite of what a console is for. A table cannot have that defect:
- * the columns line up because they are columns.
+ * **A strip and a table, and not a gallery of cards**: per-card sections sat at
+ * different heights, so the departments could not be scanned across. A table's
+ * columns line up. The live work is lifted into a strip above the table, because
+ * "what is running right now" is a question about the whole organisation; it
+ * appears only when something is running.
  *
- * So the live work, which is what made the heights unequal, is lifted out into
- * a strip above the table — where it also belongs, because "what is running
- * right now" is a question about the whole organisation and never about one
- * department at a time. It appears only when something is running.
- *
- * **One shape per class of thing.** The cards drew a specialist's name, a
- * per-task ceiling, a granted power, a department's state and an armed routine
- * as five near-identical bordered pills, so no pill could be told from another
- * without reading it. Now: a filled `Badge` is a state and nothing else; a pill
- * outline is a person (`ui-who`, on the bench); a ceiling is plain tabular text
- * (`ui-limit`); a power is a mark plus a word; a routine is a diamond.
+ * **One shape per class of thing.** A filled `Badge` is a state and nothing else;
+ * a pill outline is a person (`ui-who`, on the bench); a ceiling is plain tabular
+ * text (`ui-limit`); a power is a mark plus a word; a routine is a diamond.
  *
  * Three readings this page deliberately does not draw, each because the daemon
  * does not answer it:
@@ -110,6 +98,7 @@ export function Teams() {
   const actions = useOpenTeamActions();
   const [creating, setCreating] = useState(false);
   const [formState, setFormState] = useState({ canSubmit: false, busy: false });
+  const showSkeleton = useDelayedLoading(teams.data === undefined && !teams.isError);
 
   const rows = teams.data ?? [];
   const allRuns = runs.data ?? [];
@@ -122,7 +111,7 @@ export function Teams() {
   const actionsKnown = actions.data !== undefined;
   const readFailed = runs.isError || triggers.isError || actions.isError;
 
-  // #3/#4: the palette's "New team" and the key it prints.
+  // The palette's "New team" and the key it prints.
   const openCreate = () => setCreating(true);
   usePaletteGroup({
     id: "teams-actions",
@@ -209,15 +198,18 @@ export function Teams() {
       {teams.data === undefined ? (
         // Still reading, or the read failed (the error is drawn above): never "No team yet",
         // which would say the teams are gone about a read that has not finished.
-        teams.isError ? null : <Skeleton label="Loading the teams" variant="row" count={4} />
+        teams.isError || !showSkeleton ? null : <Skeleton label="Loading the teams" variant="row" count={4} />
       ) : rows.length === 0 ? (
-        <Quiet says="No team yet">
-          <p>
-            A team is a permanent unit (Finance, Marketing, Security), not a task. It has a
-            director, a roster of specialists, what it may do on its own, and the ceilings every
-            task of its runs under. Tasks and routines belong to it and are set up inside it.
-          </p>
-        </Quiet>
+        <StateView
+          kind="empty"
+          title="No team yet"
+          detail="A team is a standing unit with a director and a roster"
+          action={
+            <Button intent="create" onClick={openCreate}>
+              New team
+            </Button>
+          }
+        />
       ) : (
         // One column with one gap, so the strip, the table and the matrix never butt against
         // each other and no block carries its own margin to make room.
@@ -231,12 +223,11 @@ export function Teams() {
             runsKnown={runsKnown}
             actionsKnown={actionsKnown}
           />
-          {/* The staffing matrix repeats the table's Staff column in more detail; closed by
-              default so it does not push the live work and the table down the page. */}
-          <details className="teams-matrix-details">
-            <summary>Who works where</summary>
+          {/* The staffing matrix repeats the table's Staff column in more detail; always shown. */}
+          <section className="teams-matrix-details">
+            <h2 className="teams-matrix-heading">Who works where</h2>
             <RosterMatrix teams={rows} />
-          </details>
+          </section>
         </div>
       )}
     </>
@@ -304,16 +295,10 @@ function ListError({ error, onRetry }: { error: unknown; onRetry: () => void }) 
 /**
  * Everything running right now, across every department.
  *
- * Above the table and not inside it, for two reasons. The shallow one is
- * alignment: a live task is the one block a department either has or has not,
- * and while it lived in a card it made every card a different height. The real
- * one is that this is a different question — "what is my organisation doing"
- * does not decompose per department, and you want the running tasks together
- * rather than found by reading six rows.
+ * Above the table and not inside it: "what is my organisation doing" does not
+ * decompose per department, and the running tasks want to be together.
  *
- * Nothing renders when nothing runs. The headline already says "none at work",
- * so an empty strip would be a second way of saying it and a permanent hole in
- * the page.
+ * Nothing renders when nothing runs; the headline already says "none at work".
  */
 function InFlight({ teams, runs }: { teams: TeamView[]; runs: TeamRun[] }) {
   const live = runs.filter((run) => teamRunIsAlive(run.state));
@@ -340,8 +325,7 @@ function InFlight({ teams, runs }: { teams: TeamView[]; runs: TeamRun[] }) {
  * Its own component so it owns its own `useTeamRun(id)` — the row-scoped hook
  * pattern. This is the one N+1 on the page and it is bounded by
  * `max_live_runs`, which the daemon caps at 4, and only for tasks that are
- * still alive. `cost_usd` exists nowhere else: the run LIST does not carry it,
- * which is why the old page had no cost column and was right not to invent one.
+ * still alive. `cost_usd` exists nowhere else: the run LIST does not carry it.
  *
  * `team` can be null. The run list is the newest hundred across every
  * department, so it can carry a run whose department is not in `GET /teams` —
@@ -352,40 +336,45 @@ function InFlight({ teams, runs }: { teams: TeamView[]; runs: TeamRun[] }) {
 function LiveTask({ run, team }: { run: TeamRun; team: TeamView | null }) {
   const detail = useTeamRun(run.id);
 
+  const spent = detail.data?.cost_usd;
+  const ceiling = team?.budget_usd ?? null;
   return (
-    <article className="teams-task">
-      <div className="teams-task-head">
-        {team === null ? (
-          <span className="teams-task-dept teams-task-orphan">no team</span>
-        ) : (
-          <Link className="teams-task-dept" to={`/teams/${team.id}`}>
-            {team.name}
-          </Link>
-        )}
-        <Link className="teams-task-what" to={`/team-runs/${run.id}`}>
-          {run.request}
+    <article className="teams-flt">
+      {team === null ? (
+        <span className="teams-flt-dept teams-flt-orphan">no team</span>
+      ) : (
+        <Link className="teams-flt-dept" to={`/teams/${team.id}`}>
+          {team.name}
         </Link>
-        {/* The department's own word, "at work", as in the table and the headline; the
-            task's phase (planning, delivering) moves to the line below as plain text. */}
-        <StateBadge domain="department" state="working" />
-      </div>
-      <p className="teams-task-when">
-        {run.state === "working" ? "" : `${run.state} · `}round {run.round} · started{" "}
-        <RelativeTime at={run.created_at} />
-      </p>
-      {detail.data === undefined ? (
-        <Quiet says="Reading what it has spent…" />
+      )}
+      <Link className="teams-flt-what" to={`/team-runs/${run.id}`} title={run.request}>
+        {run.request}
+      </Link>
+      <span className="teams-flt-when">
+        {run.state === "working" ? "" : `${run.state} · `}round {run.round} · <RelativeTime at={run.created_at} />
+      </span>
+      {spent === undefined ? (
+        <span className="teams-flt-spend teams-flt-reading">…</span>
       ) : (
         // The money meter lives here and only here: this is the one place in the pillar where a
         // spend and its ceiling both exist. Money taken is a fact, not work in flight.
-        <Meter
-          label="spent on this task"
-          value={detail.data.cost_usd}
-          ceiling={team?.budget_usd ?? null}
-          format={usd}
-          tone="quantity"
-        />
+        <div className="teams-flt-spend">
+          <span className="teams-flt-figure">
+            {usd(spent)}
+            {ceiling !== null && <span className="teams-figure-of"> / {usd(ceiling)}</span>}
+          </span>
+          <Meter
+            label="spent on this task"
+            value={spent}
+            ceiling={ceiling}
+            format={usd}
+            tone="quantity"
+            head={false}
+          />
+        </div>
       )}
+      {/* The department's own word, "at work", as in the table and the headline. */}
+      <StateBadge domain="department" state="working" />
     </article>
   );
 }
@@ -566,17 +555,16 @@ function DepartmentRow({
       <th scope="row" className="teams-row-name">
         {/* The link's `::after` is stretched over the whole row (`tr` is the positioned
             ancestor), so the row is the target; the link stays the keyboard stop. */}
-        <Link to={`/teams/${team.id}`}>{team.name}</Link>
-        {/* Drawn whether or not there is one: a remit that appeared on some rows
-            and not others would start the next line at two different heights,
-            which is the defect the cards had. The clamp cuts it to a line, so the full
-            text is in the title. */}
-        <span
-          className={team.mission === "" ? "teams-row-remit teams-row-unwritten" : "teams-row-remit"}
-          title={team.mission === "" ? undefined : team.mission}
-        >
-          {team.mission === "" ? "No description yet" : team.mission}
-        </span>
+        <div className="teams-row-line">
+          <Link to={`/teams/${team.id}`}>{team.name}</Link>
+          {/* One line: the clamp is an ellipsis, and the full text is in the title. */}
+          <span
+            className={team.mission === "" ? "teams-row-remit teams-row-unwritten" : "teams-row-remit"}
+            title={team.mission === "" ? undefined : team.mission}
+          >
+            {team.mission === "" ? "No description yet" : team.mission}
+          </span>
+        </div>
       </th>
       <Td>
         <RowState live={runsKnown ? live.length : null} waiting={waiting} />
@@ -625,9 +613,14 @@ function DepartmentRow({
  */
 function RowState({ live, waiting }: { live: number | null; waiting: number | null }) {
   // "idle" would be a claim about a read that has not answered.
-  if (live === null || waiting === null) return <StateBadge domain="department" state="unknown" />;
-  const state = live > 0 ? "working" : waiting > 0 ? "waiting" : "idle";
-  return <StateBadge domain="department" state={state} />;
+  const state =
+    live === null || waiting === null ? "unknown" : live > 0 ? "working" : waiting > 0 ? "waiting" : "idle";
+  // One equal-width track: every state pill is the same length, the text ellipsises.
+  return (
+    <span className="teams-row-state" title={readState("department", state)?.label}>
+      <StateBadge domain="department" state={state} />
+    </span>
+  );
 }
 
 /**
@@ -652,9 +645,7 @@ function Headcount({ team }: { team: TeamView }) {
 /**
  * A reading against its ceiling, as a figure and not a bar.
  *
- * The cards drew these as meters, two per card, twelve on a screen. In a column
- * the comparison the bar was making is already made — the figures sit under each
- * other, tabular, and the eye does it. What a bar adds at that point is ink.
+ * In a column the figures sit under each other, tabular, so a bar would only add ink.
  *
  * At the ceiling it is marked, because `1 / 1` and `0 / 1` are one glyph apart
  * and mean entirely different things.
@@ -703,12 +694,10 @@ function OnItsOwn({ grants, triggers }: { grants: TeamGrant[]; triggers: TeamTri
           <li
             className={`teams-alone-item teams-alone-${mode}`}
             key={kind}
+            title={`${name}: ${MODE_SHORT[mode]}`}
           >
             <Mark mode={mode} />
             <span aria-hidden="true">{name}</span>
-            <span aria-hidden="true" className="teams-alone-said">
-              {MODE_SHORT[mode]}
-            </span>
             <span className="sr-only">
               {name}: {said}
             </span>
@@ -725,9 +714,8 @@ function OnItsOwn({ grants, triggers }: { grants: TeamGrant[]; triggers: TeamTri
  *
  * `TeamGrant.mode` is a bare `string` on the wire, so a mode this shell has
  * never heard of is possible and is its own answer — the same treatment
- * `StateBadge` gives an unmapped state. It used to fall through to "asks you",
- * which reads as a decision the daemon made rather than as a shell that is
- * behind its daemon.
+ * `StateBadge` gives an unmapped state. It must not fall through to "asks you",
+ * which would read as a decision the daemon made.
  */
 type Mode = "allow" | "propose" | "none" | "unmapped";
 

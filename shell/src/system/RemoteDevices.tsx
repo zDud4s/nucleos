@@ -13,6 +13,7 @@ import {
   type RemoteSetup,
 } from "../data/remote";
 import { QrCode } from "./QrCode";
+import { levelWord } from "./levelLabel";
 import { TokenRowsSkeleton } from "./SkeletonLists";
 import type { ApiTokenLevel } from "../data/system";
 import { DAEMON_NAME } from "../copy";
@@ -84,9 +85,10 @@ export function RemoteDevices() {
   return (
     <Panel
       title="Remote devices"
-      aside={
+      tip={
         <Tip
           name="About pairing a device"
+          docs="use/remote-access/"
           tip={`Pair a browser on another device. Create a code here, then enter it on that device. The ${level === "owner" ? "Owner" : level} level ${LEVEL_HINT[level]}`}
         />
       }
@@ -207,18 +209,19 @@ function SetupWizard({ setup }: { setup: RemoteSetup }) {
   if (setup.enabled) {
     return (
       <div className="sy-note">
-        <p>
-          Remote access is on at <strong>{setup.public_origin}</strong>.
-          {setup.serving ? " Tailscale is publishing it." : ""}
-        </p>
+        <div className="sy-remote-on">
+          <p title={setup.serving ? "Tailscale is publishing it." : undefined}>
+            Remote access is on at <strong>{setup.public_origin}</strong>
+          </p>
+          <Button
+            variant="ghost"
+            disabled={disable.isPending}
+            onClick={() => disable.mutate()}
+          >
+            Turn off remote access
+          </Button>
+        </div>
         {exposed}
-        <Button
-          variant="ghost"
-          disabled={disable.isPending}
-          onClick={() => disable.mutate()}
-        >
-          Turn off remote access
-        </Button>
         {disable.isError && <ErrorNote>remote access was not turned off</ErrorNote>}
       </div>
     );
@@ -374,7 +377,13 @@ function DeviceRow({ device }: { device: RemoteDevice }) {
         {device.name}
       </span>
       <span>
-        <Badge tone="info">{device.owner ? "Owner" : device.access_level}</Badge>
+        <Badge
+          tone="info"
+          className="sy-level-badge"
+          title={device.owner ? "Owner" : device.access_level}
+        >
+          {levelWord(device.owner ? "owner" : device.access_level)}
+        </Badge>
       </span>
       <span className="sy-token-meta">
         {device.revoked_at !== null ? (

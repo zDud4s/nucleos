@@ -33,7 +33,7 @@ import { AgentControlBar, useHumanDriving } from "./AgentControlBar";
 import { OwnerAgentBar } from "./OwnerAgentBar";
 import { TabBindingPicker } from "./TabBindingPicker";
 import { isBound, isDriving, useOwnerTabs } from "../data/browser-owner-agent";
-import { Button, ErrorNote, IconButton, Select } from "../ui";
+import { Button, ErrorNote, IconButton, Select, StateView, toastManager } from "../ui";
 import { useOverlayOpen } from "../ui/overlay";
 import { resolveOmnibox } from "./browser-omnibox";
 import { isEditableTarget } from "../lib/useHistoryNavigation";
@@ -61,6 +61,17 @@ export function BrowserPage({ actions }: { actions?: ReactNode } = {}) {
   const project = picked ?? projects[0]?.project_id ?? NO_PROJECT;
 
   const { tabMap, created, focusIntent, agentNotice, runtimeMissing } = useBrowserStore();
+  // The agent browser being down is a passing fact, not page content: it surfaces as a toast, once per
+  // project and reason, and the owner's own tabs carry on.
+  const agentUnavailable = agentNotice[project];
+  useEffect(() => {
+    if (agentUnavailable === undefined) return;
+    toastManager.add({
+      title: "Agent browser unavailable",
+      description: `${agentUnavailable}. Your own tabs still work.`,
+      dedupeKey: `agent-browser:${project}:${agentUnavailable}`,
+    });
+  }, [project, agentUnavailable]);
   const [highlightControl, setHighlightControl] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -393,11 +404,6 @@ export function BrowserPage({ actions }: { actions?: ReactNode } = {}) {
       {activeRow !== undefined && isBound(activeRow) && activeRow.state !== "idle" ? (
         <OwnerAgentBar key={activeRow.tab} row={activeRow} />
       ) : null}
-      {agentNotice[project] !== undefined ? (
-        <p className="browser-agent-notice">
-          Agent browser unavailable: {agentNotice[project]}. Your own tabs still work.
-        </p>
-      ) : null}
 
       <div className="browser-content" data-driving={ownerDriven ? "true" : undefined}>
         {runtimeMissing ? (
@@ -413,12 +419,15 @@ export function BrowserPage({ actions }: { actions?: ReactNode } = {}) {
             <div ref={placeholder} className="browser-placeholder" data-testid="browser-placeholder" />
             {active === null ? (
               <div className="browser-empty">
-                <p>
-                  {project === NO_PROJECT ? "No tabs open outside a project." : "No tabs open in this project."}
-                </p>
-                <Button type="button" onClick={() => openTab(project, "about:blank")}>
-                  New tab
-                </Button>
+                <StateView
+                  kind="empty"
+                  title={project === NO_PROJECT ? "No tabs open outside a project." : "No tabs open in this project."}
+                  action={
+                    <Button type="button" onClick={() => openTab(project, "about:blank")}>
+                      New tab
+                    </Button>
+                  }
+                />
               </div>
             ) : null}
           </>

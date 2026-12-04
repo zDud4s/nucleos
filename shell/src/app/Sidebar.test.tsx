@@ -53,7 +53,7 @@ describe("Sidebar", () => {
     );
     expect(labels.slice(0, 3)).toEqual(["Home", "Fleet", "Projects"]);
     expect(screen.getByRole("link", { name: "Projects" }).getAttribute("href")).toBe("/projects");
-    // No group of its own any more, and no disclosure beside it.
+    // No group of its own, and no disclosure beside it.
     expect(container.querySelector("#nav-group-projects")).toBeNull();
     expect(screen.queryByRole("button", { name: /project list/ })).toBeNull();
   });
@@ -114,8 +114,7 @@ describe("Sidebar", () => {
 
   it("shows a count only when there is something to count", async () => {
     const { unmount } = await renderWithRouter(<Sidebar badges={{ proposals: 0 }} />);
-    // Zero summons nobody, and a badge is a summons. The accessible name is the
-    // label alone.
+    // Zero draws no badge; the accessible name is the label alone.
     expect(screen.getByRole("link", { name: "Waiting" })).toBeDefined();
     unmount();
 
@@ -129,9 +128,7 @@ describe("Sidebar", () => {
     await renderWithRouter(<Sidebar badges={{ chats: 2 }} />);
 
     expect(screen.getByRole("link", { name: "Chats, 2 unread" })).toBeDefined();
-    // Mail carries no badge at all — see the comment on its row in `nav.ts`. Untriaged is the
-    // daemon's backlog, and an Awaiting You count that nothing can clear teaches a reader to
-    // ignore the tone everywhere it does mean them.
+    // Mail carries no badge at all — see the comment on its row in `nav.ts`.
     expect(screen.getByRole("link", { name: "Mail" })).toBeDefined();
   });
 
@@ -186,7 +183,7 @@ describe("Sidebar", () => {
   });
 
   /**
-   * The switcher above the scroll — since 2026-10-02 the one list of projects.
+   * The switcher above the scroll — the one list of projects.
    */
   describe("project switcher", () => {
     const roster = [
@@ -214,10 +211,30 @@ describe("Sidebar", () => {
       });
       // Any of the three modes: somebody reading Workflows has not left the project.
       const button = screen.getByRole("button", { name: /^bravo/ });
-      // The mode is a dot beside the name, its word the button's title.
-      expect(button.textContent).toContain("bravo");
-      expect(button.title).toBe("active");
-      expect(button.querySelector(".nav-switch-dot")?.getAttribute("data-mode")).toBe("active");
+      // The mode in words under the name, and the initial in the lead box.
+      expect(button.textContent).toContain("active");
+      expect(button.querySelector(".nav-switch-initial")?.textContent).toBe("B");
+    });
+
+    it("carries the project count on the band's second line", async () => {
+      const note = () => document.querySelector(".nav-switch-note")?.textContent;
+
+      const away = await renderWithRouter(<Sidebar projects={roster} />, { initialPath: "/feed" });
+      expect(note()).toBe("3 projects");
+      away.unmount();
+
+      const inside = await renderWithRouter(<Sidebar projects={roster} />, {
+        initialPath: "/projects/bravo/workflows",
+      });
+      expect(note()).toBe("active · 3 projects");
+      inside.unmount();
+
+      const one = await renderWithRouter(<Sidebar projects={[roster[0]]} />, { initialPath: "/feed" });
+      expect(note()).toBe("1 project");
+      one.unmount();
+
+      await renderWithRouter(<Sidebar />, { initialPath: "/feed" });
+      expect(note()).toBeUndefined();
     });
 
     it("does not take the wizard for a project called new", async () => {

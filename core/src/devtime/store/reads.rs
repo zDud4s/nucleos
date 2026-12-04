@@ -1,4 +1,4 @@
-//! The analytics reads of the devtime tables (spec 2026-10-17-analytics-devtime §5.1): rows
+//! The analytics reads of the devtime tables : rows
 //! already grouped by UTC day for `analytics/devtime.rs` to assemble. Read-only; the only writer F2
 //! reaches is the feedback upsert in `rules.rs`, through `precision::mark_case`.
 //!
@@ -8,28 +8,14 @@
 
 use crate::devtime::store::FeedbackRow;
 use sqlx::SqlitePool;
+// Moved to `nucleos-core` so the node's outbox payload reads the same query.
+pub use crate::central::span_days::{SPAN_DAY_PROJECT_SQL, SPAN_DAY_SQL, SpanDayRow};
 
-/// Milliseconds of span time on one UTC day, for one combination of the columns the page breaks it
-/// by.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
-pub struct SpanDayRow {
-    pub day: String,
-    pub kind: String,
-    pub waste: Option<String>,
-    pub rule_id: Option<String>,
-    pub lever: Option<String>,
-    pub confidence: String,
-    /// `main` or `other` (every `agent:*` / `bg:*` lane): only `main` is active time (spec §6.3).
-    pub lane_class: String,
-    pub ms: i64,
-}
-
-/// One read in its two forms (spec §6.5): `$global`, and `$project` with `$filter` spliced in after
-/// the window. One `(?3 IS NULL OR ss.project_id = ?3)` form was what these reads had, and EXPLAIN
-/// QUERY PLAN showed it `SCAN sp` for a single project too — SQLite plans the statement once, for
-/// either value of `?3`, so it cannot start from an index on `project_id`. The project form starts
-/// from `idx_devtime_sessions_project` (migration 0210) and reaches the rows by session; the
-/// global form names no `?3`, and is the same scan it always was.
+/// One read in its two forms: `$global`, and `$project` with `$filter` spliced in after the window.
+/// A single `(?3 IS NULL OR ss.project_id = ?3)` form is not used: SQLite plans the statement once,
+/// for either value of `?3`, so it would `SCAN sp` for a single project too and cannot start from an
+/// index on `project_id`. The project form starts from `idx_devtime_sessions_project` and reaches
+/// the rows by session; the global form names no `?3`.
 ///
 /// The span and message reads are the exception: they walk the day indexes of migration 0211 in
 /// GROUP BY order (`CROSS JOIN` keeps the devtime table outermost) and check the project per row,
@@ -55,70 +41,7 @@ macro_rules! global_and_project {
     };
 }
 
-// Span time clipped to `[?1, ?2)` and split at each UTC midnight — see `span_day_rows`.
-//
-// Two passes, because joining every span to a recursive list of the window's days made SQLite pair
-// each span with each day (50,000 spans x 180 days took 20 s in the debug build). A span that
-// starts and ends on one day is its own only piece: `one_day` reads those from
-// `idx_devtime_spans_day` already in GROUP BY order, so they are summed without a sort. The few
-// that cross a midnight (295 of 210,000 on the real database) come from
-// `idx_devtime_spans_multiday` and are cut one day at a time by `pieces`. Each piece is the old
-// `(min(e, d1) - max(s, d0))` of its day, and `substr(.., 1, 10)` is `date()` for the one stamp
-// format written (module doc). The `BETWEEN` repeats what the window already implies, so the index
-// is read from the window's first day instead of from the beginning.
-global_and_project!(
-    SPAN_DAY_SQL,
-    SPAN_DAY_PROJECT_SQL,
-    "WITH RECURSIVE one_day AS (
-         SELECT substr(sp.started_at, 1, 10) AS d, sp.kind, sp.waste, sp.rule_id, sp.lever,
-                sp.confidence,
-                CASE WHEN sp.lane = 'main' THEN 'main' ELSE 'other' END AS lane_class,
-                SUM((julianday(min(sp.ended_at, ?2)) - julianday(max(sp.started_at, ?1)))
-                    * 86400000.0) AS ms
-         FROM devtime_spans sp
-         CROSS JOIN devtime_sessions ss ON ss.session_id = sp.session_id
-         WHERE substr(sp.started_at, 1, 10) = substr(sp.ended_at, 1, 10)
-           AND substr(sp.started_at, 1, 10) BETWEEN substr(?1, 1, 10) AND substr(?2, 1, 10)
-           AND sp.started_at < ?2 AND sp.ended_at > ?1
-           AND min(sp.ended_at, ?2) > substr(sp.started_at, 1, 10) || 'T00:00:00.000Z'",
-    " AND ss.project_id = ?3",
-    "
-         GROUP BY 1, 2, 3, 4, 5, 6, 7
-     ),
-     clipped AS (
-         SELECT sp.kind, sp.waste, sp.rule_id, sp.lever, sp.confidence,
-                CASE WHEN sp.lane = 'main' THEN 'main' ELSE 'other' END AS lane_class,
-                max(sp.started_at, ?1) AS s, min(sp.ended_at, ?2) AS e
-         FROM devtime_spans sp
-         CROSS JOIN devtime_sessions ss ON ss.session_id = sp.session_id
-         WHERE substr(sp.started_at, 1, 10) <> substr(sp.ended_at, 1, 10)
-           AND sp.started_at < ?2 AND sp.ended_at > ?1",
-    "
-     ),
-     pieces(kind, waste, rule_id, lever, confidence, lane_class, d, s, e) AS (
-         SELECT kind, waste, rule_id, lever, confidence, lane_class, date(s), s, e
-         FROM clipped WHERE e > date(s) || 'T00:00:00.000Z'
-         UNION ALL
-         SELECT kind, waste, rule_id, lever, confidence, lane_class, date(d, '+1 day'),
-                date(d, '+1 day') || 'T00:00:00.000Z', e
-         FROM pieces WHERE e > date(d, '+1 day') || 'T00:00:00.000Z'
-     ),
-     parts AS (
-         SELECT d, kind, waste, rule_id, lever, confidence, lane_class, ms FROM one_day
-         UNION ALL
-         SELECT d, kind, waste, rule_id, lever, confidence, lane_class,
-                (julianday(min(e, date(d, '+1 day') || 'T00:00:00.000Z')) - julianday(s))
-                    * 86400000.0
-         FROM pieces
-     )
-     SELECT d AS day, kind, waste, rule_id, lever, confidence, lane_class,
-            CAST(round(SUM(ms)) AS INTEGER) AS ms
-     FROM parts
-     GROUP BY d, kind, waste, rule_id, lever, confidence, lane_class
-     ORDER BY d",
-);
-
-/// Span time clipped to `[since, until)` and split at each UTC midnight (spec §4.2, §6.2): a span
+/// Span time clipped to `[since, until)` and split at each UTC midnight: a span
 /// counts on the days it RUNS, so the per-day sum equals the clipped wall-clock length.
 ///
 /// The caller passes `until = min(window end, now)`, which is also what keeps a span whose recorded
@@ -241,7 +164,7 @@ pub async fn message_day_rows(
 }
 
 /// Turns on one UTC day (of `started_at`). `correction_known` counts turns whose
-/// `opens_with_correction` is known (spec §6.4's `turns_known`).
+/// `opens_with_correction` is known (`turns_known`).
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct TurnDayRow {
     pub day: String,
@@ -284,8 +207,7 @@ pub async fn turn_day_rows(
 }
 
 /// The window's sessions for the quality strip: how many overlap it, how many are `dirty`, how many
-/// were never ruled (`rules_version` NULL, column of 0171) — their spans count as `useful`
-/// (spec §6.6).
+/// were never ruled (`rules_version` NULL, column of 0171) — their spans count as `useful`.
 #[derive(Debug, Clone, Default, PartialEq, sqlx::FromRow)]
 pub struct SessionCounts {
     pub sessions: i64,
@@ -345,7 +267,7 @@ pub async fn finding_rule_counts(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindingOrder {
-    /// `cost_ms` descending — a sort weight, never minutes (spec §6.7).
+    /// `cost_ms` descending — a sort weight, never minutes.
     Cost,
     /// `started_at` descending.
     Recent,
@@ -392,7 +314,7 @@ const FINDING_SELECT: &str = "SELECT f.finding_key, f.project_id, f.session_id, 
        AND (?4 IS NULL OR f.rule_id = ?4)";
 
 /// One page of findings, keyset-paginated on `(sort value, finding_key)` so a page never repeats or
-/// skips a row while marks are written (spec §6.7). Fetches `limit + 1` to know whether more
+/// skips a row while marks are written. Fetches `limit + 1` to know whether more
 /// remain.
 #[allow(clippy::too_many_arguments)]
 pub async fn findings_page(
@@ -662,7 +584,7 @@ mod tests {
         rows.iter().filter(|r| r.day == day).map(|r| r.ms).sum()
     }
 
-    /// Spec §9: 23:30 -> 00:45 UTC is 30 minutes on the first day and 45 on the second, 75 in all.
+    /// 23:30 -> 00:45 UTC is 30 minutes on the first day and 45 on the second, 75 in all.
     #[tokio::test]
     async fn span_split_at_midnight_sums_to_clipped_length() {
         let pool = pool().await;
@@ -1018,5 +940,63 @@ mod tests {
             (mark.verdict.as_str(), mark.cause.as_deref()),
             ("confirmed", Some("spec_gap"))
         );
+    }
+
+    /// The node's payload carries the same per-day messages as the local read: bucketing its
+    /// `prompt` by the threshold gives the read's `bucket` rows.
+    #[tokio::test]
+    async fn message_day_rows_carry_the_same_bucket_as_the_local_read() {
+        use nucleos_core::central::{LINK_KEY, outbox, payload};
+
+        let pool = pool().await;
+        sqlx::query("INSERT INTO schema_meta (key, value) VALUES (?, '{}')")
+            .bind(LINK_KEY)
+            .execute(&pool)
+            .await
+            .unwrap();
+        session(&pool, "s1", "proj", "2026-11-21T09:00:00.000Z", None).await;
+        for (id, prompt) in [("m1", 500_i64), ("m2", 600), ("m3", 1000), ("m4", 1500)] {
+            sqlx::query(
+                "INSERT INTO devtime_messages (session_id, lane, message_id, first_at, last_at,
+                     model, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens,
+                     parser_version)
+                 VALUES ('s1', 'main', ?, '2026-11-21T10:00:00.000Z', '2026-11-21T10:00:00.000Z',
+                         'm', ?, 0, 0, 7, 1)",
+            )
+            .bind(id)
+            .bind(prompt)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let batch = outbox::next_batch(&pool, 10).await.unwrap();
+        let pending = batch.iter().find(|p| p.kind == "devtime_sessions").unwrap();
+        let value = payload::build(&pool, pending).await.unwrap().unwrap();
+        let threshold = 1000_i64;
+        let mut sent: std::collections::BTreeMap<(String, i64), (i64, i64, i64)> =
+            Default::default();
+        for row in value["day_rows"]["messages"].as_array().unwrap() {
+            let bucket = i64::from(row["prompt"].as_i64().unwrap() >= threshold);
+            let entry = sent
+                .entry((row["day"].as_str().unwrap().to_owned(), bucket))
+                .or_default();
+            entry.0 += row["input"].as_i64().unwrap();
+            entry.1 += row["output"].as_i64().unwrap();
+            entry.2 += row["messages"].as_i64().unwrap();
+        }
+        let local: std::collections::BTreeMap<(String, i64), (i64, i64, i64)> = message_day_rows(
+            &pool,
+            None,
+            "2026-11-21T00:00:00.000Z",
+            "2026-11-22T00:00:00.000Z",
+            &[threshold as u64],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| ((row.day, row.bucket), (row.input, row.output, row.messages)))
+        .collect();
+        assert_eq!(local.len(), 2);
+        assert_eq!(sent, local);
     }
 }

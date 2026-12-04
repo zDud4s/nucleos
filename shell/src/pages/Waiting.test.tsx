@@ -216,6 +216,8 @@ function waitingFetch(state: WaitingWorld): (path: string, init?: RequestInit) =
         return state.teamActions;
       case "/proposals/recruits":
         return state.recruits;
+      case "/areas":
+        return [{ slug: "coding", display_name: "Coding", permanent: 0, trial: 0, agents: 1, study_in_flight: false, last_study_at: null }];
       case "/team-actions":
         return state.openActions;
       case "/contacts/merges":
@@ -224,6 +226,10 @@ function waitingFetch(state: WaitingWorld): (path: string, init?: RequestInit) =
         return state.exclusions;
       case "/vcs/requests":
         return state.vcs;
+      case "/decisions?status=open":
+      case "/decisions?status=closed":
+      case "/decisions?status=answered":
+        return [];
       case "/waiting/git":
         return state.vcsWaiting ?? state.vcs.filter((row) => VCS_WANTS_A_PERSON.includes(row.status));
       default:
@@ -570,6 +576,7 @@ describe("Waiting - a section with nothing in it", () => {
       "Recruitment",
       "Contact merges",
       "Keep jobs apart?",
+      "Decisions",
       "Git queue",
     ];
     const line = await waitFor(() => {
@@ -1138,6 +1145,65 @@ describe("Waiting - the sections that are not there", () => {
     });
   });
 
+  it("shows the proposed area of a recruit, tagged New when approving creates it", async () => {
+    const world = waitingWorld({
+      recruits: [
+        proposal({
+          id: 302,
+          tool_name: null,
+          tool_input: JSON.stringify({ ...agentRequest(), area: "billing", area_is_new: true }),
+        }),
+        proposal({
+          id: 303,
+          tool_name: null,
+          tool_input: JSON.stringify({ ...agentRequest(), area: "coding", area_is_new: false }),
+        }),
+      ],
+    });
+    daemon.apiFetch.mockImplementation(waitingFetch(world));
+
+    await renderWaiting();
+
+    const list = await screen.findByRole("list", { name: "Recruitment" });
+    const areas = await within(list).findAllByTestId("recruit-area");
+    expect(areas).toHaveLength(2);
+    expect(within(areas[0]).getByText(/billing/)).toBeDefined();
+    expect(within(areas[0]).getByText("New")).toBeDefined();
+    expect(within(areas[1]).getByText(/coding/)).toBeDefined();
+    expect(within(areas[1]).queryByText("New")).toBeNull();
+  });
+
+  it("hires into another existing area only when the owner picks one", async () => {
+    const proposed = { ...agentRequest(), area: "billing", area_is_new: true };
+    const world = waitingWorld({
+      recruits: [proposal({ id: 304, tool_name: null, tool_input: JSON.stringify(proposed) })],
+    });
+    world.approveAnswer = { agent_id: "ag-10" };
+    daemon.apiFetch.mockImplementation(waitingFetch(world));
+
+    await renderWaiting();
+
+    const list = await screen.findByRole("list", { name: "Recruitment" });
+    const select = within(list).getByLabelText("Area") as HTMLSelectElement;
+    expect(select.value).toBe("billing");
+    await waitFor(() => expect(within(list).getByRole("option", { name: "coding" })).toBeDefined());
+    fireEvent.change(select, { target: { value: "coding" } });
+    expect(within(list).queryByText("New")).toBeNull();
+
+    fireEvent.click(within(list).getByRole("button", { name: "Hire" }));
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    fireEvent.click(
+      within(list).getByRole("button", { name: "Hire and add them to the roster" }),
+    );
+
+    await waitFor(() => {
+      expect(daemon.apiFetch).toHaveBeenCalledWith("/proposals/304/approve", {
+        method: "POST",
+        body: JSON.stringify({ hire: agentRequest(), area: "coding" }),
+      });
+    });
+  });
+
   it("keeps the frozen section order with the two team sections in place", async () => {
     const world = waitingWorld({
       sessions: [session({ id: 5, proposal_id: 91 })],
@@ -1169,8 +1235,10 @@ describe("Waiting - the sections that are not there", () => {
       "Keep jobs apart?",
       "Git queue",
     ]);
-    // Nothing is empty, so there is no absence line.
-    expect(screen.queryByText(/^Nothing waiting in:/)).toBeNull();
+    // Only Decisions is empty here, so it is the only name on the absence line.
+    const quiet = screen.getByText(/^Nothing waiting in:/).textContent ?? "";
+    expect(quiet).toContain("Decisions");
+    for (const name of headings) expect(quiet).not.toContain(name ?? "");
   });
 });
 
@@ -1541,10 +1609,9 @@ describe("Waiting - one verb pair", () => {
 
     await renderWaiting();
 
-    const said = await screen.findByText(
-      /the background service is not responding, so nothing is known about the suggested merges/,
-    );
+    const said = await screen.findByText(/The background service is not responding/);
     expect(said.textContent).not.toContain("núcleo");
+    expect(await screen.findByText(/Nothing is known about the suggested merges/)).toBeDefined();
   });
 });
 
@@ -1558,7 +1625,7 @@ describe("Waiting - reading states and small guards", () => {
 
     await renderWaiting();
 
-    expect(await screen.findByText(/nothing is known about the suggested merges/)).toBeDefined();
+    expect(await screen.findByText(/Nothing is known about the suggested merges/)).toBeDefined();
     expect(screen.getAllByRole("button", { name: "Retry" }).length).toBeGreaterThan(0);
   });
 

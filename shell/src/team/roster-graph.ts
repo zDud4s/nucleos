@@ -9,19 +9,14 @@ import type { TeamRunView, TeamView } from "../data/teams";
  * Pure — no React, no DOM, no fetch. The tab that draws it (`Roster.tsx`) is SVG over what this
  * returns, which is the only way the interesting half of the feature is testable without a browser.
  *
- * **The structure is the subject; the work is an extra.** The first version of this had three
- * ranks — director, roster, work in flight — and the work rank was what made it a graph. Measured
- * against a real idle department (`Vendas`, nothing running) it drew three boxes and the sentence
- * "nothing in flight", and said nothing at all about how the department is put together. So the
- * standing facts are ranks of their own and are always drawn: the department with the limits it
- * runs under, then its director, then its roster. Work in flight is a fourth rank that exists
- * when there is work and is simply absent when there is not.
+ * **The structure is the subject; the work is an extra.** The standing facts are ranks of their
+ * own and are always drawn: the department with the limits it runs under, then its director, then
+ * its roster. Work in flight is a fourth rank that exists when there is work and is absent when
+ * there is not.
  *
- * **Why a graph at all, when `RosterMatrix.tsx` decided a roster is a matrix.** That decision was
- * about the whole house — nine specialists against six departments, a membership, which reads
- * better as a grid. One department is a containment and not a membership: the department holds a
- * director, the director holds a roster, a specialist holds work. Containment is a tree, and a
- * tree is a graph.
+ * **Why a graph at all, when `RosterMatrix.tsx` draws a matrix.** The matrix is a membership
+ * across the house, which reads better as a grid. One department is a containment: the department
+ * holds a director, the director holds a roster, a specialist holds work. Containment is a tree.
  */
 
 /** 0 the department · 1 its director · 2 its roster · 3 the work in flight. */
@@ -65,10 +60,9 @@ export interface RosterModel {
 /**
  * The limits a department runs under, over two lines.
  *
- * These live in the Charter as form fields, which is where they are CHANGED. This is where they
- * are read, and a number somebody can only see by opening the form that edits it is a number
- * nobody checks. `budget_usd` is `null` for a department with no ceiling of its own, and null is
- * not zero — printing `$0.00` there would say the opposite of what it means.
+ * These are changed in the Charter and read here. `budget_usd` is `null` for a department with no
+ * ceiling of its own, and null is not zero — printing `$0.00` there would say the opposite of what
+ * it means.
  */
 function limitsOf(team: TeamView): string[] {
   const ceiling =
@@ -318,8 +312,8 @@ const rowY = (layer: RosterLayer): number =>
  * **`facts` are measured whole and `said` is measured clipped**, and the asymmetry is the point.
  * `said` is somebody's prose — a speciality, a list of departments — and has no upper bound, so it
  * is trimmed to fit and the box is sized to the trim. `facts` are this module's own sentences
- * about numbers the daemon holds; measuring them clipped is how the department's limits came out
- * as `no ceiling of its own · 5 ope…` in a box that had refused to grow to hold them.
+ * about numbers the daemon holds; measuring them clipped would truncate the department's limits
+ * in a box that refused to grow to hold them.
  */
 /**
  * `layered.ts`' CHAR_W and PAD_X are tuned to its 12px job graph; this chart is drawn at 13px
@@ -348,7 +342,7 @@ function boxWidth(layer: RosterLayer, lines: string[], said: string, facts: stri
 /**
  * Nodes into coordinates: a tree walked down, then across.
  *
- * **Not `layered.ts`'s `layout()`**, for the two reasons the spec gives at §5. `rankNodes` would
+ * **Not `layered.ts`'s `layout()`**, for two reasons. `rankNodes` would
  * rank the director's own item onto the specialists' row, because rank there is distance from a
  * source and this item's parent is the director; and `NODE_H` is one height for every rank, while
  * a department's box, a person's box and a piece of work's box are not the same size.

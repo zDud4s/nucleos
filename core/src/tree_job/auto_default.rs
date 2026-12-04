@@ -1,28 +1,22 @@
-//! A default answer for a question to the owner, applied when nobody answers in time
-//! (autonomy-trees spec B2, "resolve unless vetoed").
+//! A default answer for a question to the owner, applied when nobody answers in time.
 //!
-//! - A question that has a safe default carries it in three nullable columns of `decisions`
-//!   (migration 0301): the action, its deadline and the evidence the feed line quotes.
+//! - A question with a safe default carries it in three nullable columns of `decisions`: the
+//!   action, its deadline and the evidence the feed line quotes.
 //! - Only two actions are admitted, because only they throw no work away and merge no unverified
 //!   code: [`DefaultAction::RelaunchFreshWithDiagnosis`] and
-//!   [`DefaultAction::SplitRemainingIntoNewNodes`]. Dropping the branch and accepting a test as
-//!   flaky are not representable here, so no caller can attach them.
+//!   [`DefaultAction::SplitRemainingIntoNewNodes`]. Dropping the branch or accepting a flaky test
+//!   is not representable, so no caller can attach it.
 //! - [`sweep`] (called from `wrap::tick`) answers an expired default as the owner would, with the
 //!   origin [`ORIGIN`], through `open::answer_and_relaunch`. One default per node and three per job
 //!   at most, counted from the answered rows; past the cap the question keeps waiting for the owner
 //!   and its default is cleared.
-//! - Product, budget and irreversible questions never get one: their sites call plain
+//! - Product, budget and irreversible questions never get one: they call plain
 //!   `decisions::park_or_ask`.
 //!
-//! After the defaults, [`sweep`] also drives the decision runs (owner decision 2026-11-13): for
-//! every question that is not owner-only the tree launches one read-only run of its own
-//! orchestrator and applies its text as the answer at once, through `auto_resolve`. See the
-//! "decision runs" section below.
+//! After the defaults, [`sweep`] also drives the decision runs (see below). `split_remaining_into_new_nodes`
+//! has no mechanism to call yet: the sweep leaves it for the owner.
 //!
-//! `split_remaining_into_new_nodes` has no mechanism to call yet: it can be attached, and the sweep
-//! leaves it for the owner.
-//!
-//! The `autonomy:` section of the project's `speed.yaml` tunes it ([`Config`]); the kill switch is
+//! The `autonomy:` section of `speed.yaml` tunes it ([`Config`]); the kill switch is
 //! `autonomy.auto_default: false`, read when the default would be applied.
 
 use std::path::Path;
@@ -39,7 +33,7 @@ pub const ORIGIN: &str = "auto_default";
 
 const FEED_KIND: &str = "work_tree_auto_default";
 
-/// Two hours without an answer, the spec's default.
+/// Two hours without an answer.
 const DEFAULT_DEADLINE_SECS: i64 = 2 * 3600;
 const DEFAULT_PER_NODE: i64 = 1;
 const DEFAULT_PER_JOB: i64 = 3;
@@ -86,7 +80,7 @@ impl DefaultAction {
     }
 }
 
-/// The `autonomy:` knobs of B2.
+/// The `autonomy:` knobs of the default answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
@@ -263,6 +257,7 @@ pub async fn sweep(state: &AppState) {
             tracing::warn!(decision = %id, %error, "could not apply a default answer");
         }
     }
+    super::standing_answers::sweep(state).await;
     decision_run_tick(state).await;
 }
 
@@ -349,56 +344,58 @@ async fn apply_one(state: &AppState, row: Expired) -> Result<(), String> {
     Ok(())
 }
 
-// ----- decision runs (owner decision 2026-11-13: the tree decides itself) -----
+// ----- decision runs -----
 //
 // For every question that is not owner-only the tree launches ONE read-only run of its own
 // orchestrator, and that run's text is applied as the answer at once through
 // `auto_resolve::resolve_decision` (the normal `decisions::answer` path, then
-// `relaunch::answer_and_relaunch`, so the text lands in the relaunched node's prompt). There is no
-// deadline. The flag and the caps are `auto_resolve`'s (`autonomy.tree_decides_itself`,
-// `decision_runs_per_node`, `decision_runs_per_job`); runs in flight count against them, and when
-// they are spent the question falls through to the owner. A run is recorded in `tree_transitions`
-// as `(node, "decision_run", decision id)` with the run id as result, so a decision gets one run,
-// ever; `failed` (or an empty reservation) leaves the question to the owner for good, which is also
-// how a stalled-tree question ends up with the owner after its decision run failed.
+// `relaunch::answer_and_relaunch`). There is no deadline. The flag and the caps are
+// `auto_resolve`'s (`autonomy.tree_decides_itself`, `decision_runs_per_node`,
+// `decision_runs_per_job`); runs in flight count against them, and when they are spent the question
+// falls through to the owner. A run is recorded in `tree_transitions` as
+// `(node, "decision_run", decision id)` with the run id as result, so a decision gets one run,
+// ever; `failed` (or an empty reservation) leaves the question to the owner for good.
 
 const DECISION_RUN: &str = "decision_run";
-const RUN_FAILED: &str = "failed";
+pub(super) const RUN_FAILED: &str = "failed";
 /// An answer is appended to a prompt: keep it a directive, not an essay.
 const MAX_ANSWER_CHARS: usize = 4000;
 /// The standing mandate every decision run carries.
 const MANDATE: &str = "develop this spec until it is done";
 
-/// The kind of a question, read from its wording (`decisions` has no kind column). Anything not
-/// recognised as owner-only is `ordinary`.
+/// The kind of a question (`decisions` has no kind column): the tag its call site gave it, else
+/// the wording of its HEADER (never the appended handoff). Anything not recognised as owner-only is
+/// `ordinary`. See `decision_kind`.
 pub(super) fn classify(question: &str) -> &'static str {
-    let lower = question.to_lowercase();
-    if lower.contains("nucleos.tests.yaml") || lower.contains("scripts/gates.sh") {
-        "governance_file"
-    } else if lower.contains("widen") && lower.contains("path") {
-        "widen_paths"
-    } else if lower.contains("budget") {
-        "budget_raise"
-    } else if lower.contains("ticket #") || lower.contains("pick an owner") {
-        "ticket_ownership"
-    } else {
-        "ordinary"
-    }
+    super::decision_kind::kind_of(question)
 }
 
-/// The prompt of a decision run.
+/// The reply that sends a decision to the owner (see `decision_kind::wants_owner`).
+pub(super) const RUN_OWNER: &str = "owner";
+
+/// The prompt of a decision run. `spec_path` is the spec or plan the tree is finishing, when its
+/// goal names one.
 pub(super) fn decision_prompt(
     goal: &str,
     node_id: &str,
     branch_state: &str,
     question: &str,
+    spec_path: Option<&str>,
 ) -> String {
+    let spec = super::autonomy_rules::spec_line(spec_path);
+    let question = super::decision_kind::strip_tag(question);
     format!(
         "You are the orchestrator of a NucleOS tree, deciding for the owner. Standing mandate: \
-         {MANDATE}.\n\nTree goal: {goal}\nNode: {node_id}\nBranch state: {branch_state}\n\n\
+         {MANDATE}.\n\nTree goal: {goal}\n{spec}\nNode: {node_id}\nBranch state: {branch_state}\n\n\
          Question the tree is stuck on:\n{question}\n\n\
-         Decide it yourself from the goal and the state. Do not edit anything. Reply with the \
-         answer only: a short, concrete instruction for the node, no preamble."
+         Answer from the spec and repo state. Do not edit anything. Reply with the answer only: a \
+         short, concrete instruction for the node, no preamble. Only reply OWNER (the single word, \
+         then one line saying why) if the answer would change the spec's scope, needs an \
+         irreversible outward action, or edits a governance file (nucleos.tests.yaml, \
+         scripts/gates.sh, core/Cargo.toml, a bundle skill). A prerequisite that lives on a sibling \
+         branch that has not landed is not the owner's: tell the node to wait for that branch, not \
+         to reimplement it. Tests red outside the node's diff are pre-existing: tell it to \
+         continue."
     )
 }
 
@@ -453,7 +450,7 @@ pub(super) async fn decision_run_tick(state: &AppState) {
     }
 }
 
-async fn run_recorded(
+pub(super) async fn run_recorded(
     pool: &SqlitePool,
     node_id: &str,
     decision_id: &str,
@@ -488,9 +485,10 @@ async fn set_run_result(
     .map_err(|e| e.to_string())
 }
 
-/// Self-answers so far for a node or a job: answered with origin `auto`/`driver`, plus decision
-/// runs still in flight.
-async fn runs_spent(
+/// Self-answers so far for a node or a job: answered with origin `auto`/`driver`, plus every
+/// decision that ever got a decision-run row, whatever its result or status. A run that failed or
+/// whose decision went obsolete still cost plan, so it stays in the budget.
+pub(super) async fn runs_spent(
     pool: &SqlitePool,
     column: &'static str,
     value: &str,
@@ -499,11 +497,10 @@ async fn runs_spent(
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM decisions d WHERE d.{column} = ? AND (
             d.origin IN ('auto', 'driver')
-            OR (d.status = 'open' AND EXISTS (
+            OR EXISTS (
                 SELECT 1 FROM tree_transitions t
                 WHERE t.node_id = d.node_id AND t.transition = '{DECISION_RUN}'
-                  AND t.key = d.id
-                  AND COALESCE(t.result, '') NOT IN ('', '{RUN_FAILED}'))))"
+                  AND t.key = d.id))"
     )))
     .bind(value)
     .fetch_one(pool)
@@ -522,7 +519,7 @@ async fn decision_run_step(
         .map_err(|e| e.to_string())?;
     match recorded.as_deref() {
         // Failed, or reserved and never stored: the owner keeps it.
-        Some("") | Some(RUN_FAILED) => Ok(()),
+        Some("") | Some(RUN_FAILED) | Some(RUN_OWNER) => Ok(()),
         Some(run_id) => collect_decision_run(state, id, node_id, run_id).await,
         None => launch_decision_run(state, id, tree_id, node_id, question).await,
     }
@@ -537,6 +534,13 @@ async fn launch_decision_run(
 ) -> Result<(), String> {
     use super::auto_resolve as resolve;
     let pool = &state.pool;
+    // Sweep order: a decision the obsolete sweep is about to close gets no claim and no run.
+    if super::obsolete::is_obsolete(pool, id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
     let Some(job) = store::load(pool, tree_id)
         .await
         .map_err(|e| e.to_string())?
@@ -579,7 +583,14 @@ async fn launch_decision_run(
             || "no branch".to_owned(),
             |branch| format!("{} is {}", branch.name, branch.state),
         );
-    let text = decision_prompt(&job.goal, node_id, &branch_state, question);
+    let spec_path = super::autonomy_rules::spec_path_from_goal(&job.goal);
+    let text = decision_prompt(
+        &job.goal,
+        node_id,
+        &branch_state,
+        question,
+        spec_path.as_deref(),
+    );
     // "shadow" is plan-only: no worktree, no edits.
     let started = crate::execution::runs::create_run_inner(
         state,
@@ -592,6 +603,27 @@ async fn launch_decision_run(
     .await;
     match started {
         Ok(run_id) => set_run_result(pool, node_id, id, &run_id.to_string()).await,
+        // The account's plan limit holds claude runs: nothing started, so the claim is given back.
+        // Leaving the row would be counted by `runs_spent` and burn the decision's budget on a run
+        // that never existed; the next tick asks again.
+        Err(crate::execution::runs::CreateRunError::AccountLimit(message)) => {
+            sqlx::query(
+                "DELETE FROM tree_transitions WHERE node_id = ? AND transition = ? AND key = ?",
+            )
+            .bind(node_id)
+            .bind(DECISION_RUN)
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            tracing::info!(
+                node_id,
+                decision = id,
+                %message,
+                "decision run held back by the account limit; trying again later"
+            );
+            Ok(())
+        }
         Err(error) => {
             set_run_result(pool, node_id, id, RUN_FAILED).await?;
             Err(format!("could not start the decision run: {error:?}"))
@@ -626,6 +658,18 @@ async fn collect_decision_run(
     else {
         return set_run_result(pool, node_id, id, RUN_FAILED).await;
     };
+    // The run said the answer is the owner's (scope change, irreversible outward action, governance
+    // file), or it would edit a governance file the question was about: the owner keeps it.
+    let question = decisions::get(pool, id)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|decision| decision.question)
+        .unwrap_or_default();
+    if super::decision_kind::wants_owner(&answer)
+        || super::decision_kind::governance_in_play(&question, &answer)
+    {
+        return set_run_result(pool, node_id, id, RUN_OWNER).await;
+    }
     // `resolve_decision` re-checks the flag and the caps against answered rows.
     match resolve::resolve_decision(state, id, "ordinary", &answer, resolve::Origin::Auto).await {
         Ok(resolve::Outcome::Resolved(_) | resolve::Outcome::AlreadyDecided) => Ok(()),
@@ -638,7 +682,7 @@ async fn collect_decision_run(
 
 #[cfg(test)]
 mod decision_run_tests {
-    //! Tests of the decision runs (owner decision 2026-11-13).
+    //! Tests of the decision runs.
 
     use super::*;
     use crate::tree_job::auto_resolve;
@@ -681,10 +725,42 @@ mod decision_run_tests {
 
     #[test]
     fn the_prompt_carries_mandate_question_and_state() {
-        let text = decision_prompt("Ship B", "n7", "b1 is parked", "which way?");
+        let text = decision_prompt("Ship B", "n7", "b1 is parked", "which way?", None);
         for part in [MANDATE, "Ship B", "n7", "b1 is parked", "which way?"] {
             assert!(text.contains(part), "{part}");
         }
+        assert!(text.contains("Spec: none"), "{text}");
+    }
+
+    #[test]
+    fn the_prompt_carries_the_spec_path_and_the_owner_escape() {
+        let goal = "Finish the spec at C:/state/specs/2026-x.md (Title). Make every one true.";
+        let spec = crate::tree_job::autonomy_rules::spec_path_from_goal(goal);
+        let text = decision_prompt(goal, "n7", "b1 is parked", "which way?", spec.as_deref());
+        assert!(text.contains("Spec: C:/state/specs/2026-x.md"), "{text}");
+        assert!(
+            text.contains("Answer from the spec and repo state"),
+            "{text}"
+        );
+        for part in [
+            "OWNER",
+            "change the spec's scope",
+            "irreversible outward action",
+            "governance file",
+        ] {
+            assert!(text.contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn a_handoff_that_mentions_a_budget_is_not_owner_only() {
+        let question = "node n1 of branch api reported blocked; how should it go on?\n\n\
+                        The node's own report:\nBlocked reason: out of budget, widen the path";
+        assert_eq!(classify(question), "ordinary");
+        assert_eq!(
+            auto_resolve::verdict(&auto_resolve::Config::default(), classify(question), 0, 0),
+            auto_resolve::Verdict::Resolve
+        );
     }
 
     #[test]
@@ -777,6 +853,20 @@ mod decision_run_tests {
             updated_at: AT.to_owned(),
         };
         store::save(pool, &job).await.unwrap();
+        // A live node: without this row `obsolete::verdict` judges every decision on `NODE`
+        // obsolete ("node no longer exists") and the launch returns before any cap logic.
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, run_id,
+                                     tree_job_id, created_at, updated_at)
+             VALUES (?, 'dr-root', 1, 'orchestrator', 'title', 'goal', 'running', NULL, ?, ?, ?)",
+        )
+        .bind(NODE)
+        .bind(TREE)
+        .bind(AT)
+        .bind(AT)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     async fn seed_open(pool: &SqlitePool, id: &str, question: &str) {
@@ -897,6 +987,173 @@ mod decision_run_tests {
 
         assert_eq!(run_recorded(&state.pool, NODE, "d-9").await.unwrap(), None);
         assert_eq!(row(&state.pool, "d-9").await.0, "open");
+    }
+
+    /// Closes `id` the way the sweep does, leaving its run row behind.
+    async fn make_obsolete(pool: &SqlitePool, id: &str) {
+        assert!(
+            decisions::mark_obsolete(pool, id, "the root no longer waits")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn runs_spent_counts_obsolete_and_failed_decision_runs() {
+        let state = state().await;
+        seed_job(&state.pool).await;
+        // An obsolete decision whose run was launched, and an open one whose run failed: both
+        // cost a plan run, so both count against the caps.
+        seed_open(&state.pool, "d-obs", "which way?").await;
+        let run = seed_run(&state.pool, "completed", Some("left")).await;
+        seed_transition(&state.pool, "d-obs", &run.to_string()).await;
+        make_obsolete(&state.pool, "d-obs").await;
+        seed_open(&state.pool, "d-fail", "which way?").await;
+        seed_transition(&state.pool, "d-fail", RUN_FAILED).await;
+
+        assert_eq!(runs_spent(&state.pool, "node_id", NODE).await.unwrap(), 2);
+        assert_eq!(runs_spent(&state.pool, "tree_id", TREE).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn decision_run_tick_stops_at_the_cap_over_many_obsolete_decisions() {
+        let state = state().await;
+        seed_job(&state.pool).await;
+        // Three obsolete decisions with a run each: the per-node default cap (3) is spent.
+        for n in 0..3 {
+            let id = format!("d-{n}");
+            seed_open(&state.pool, &id, "which way?").await;
+            let run = seed_run(&state.pool, "failed", Some("429")).await;
+            seed_transition(&state.pool, &id, &run.to_string()).await;
+            make_obsolete(&state.pool, &id).await;
+        }
+        seed_open(&state.pool, "d-9", "which way?").await;
+
+        decision_run_tick(&state).await;
+
+        assert_eq!(run_recorded(&state.pool, NODE, "d-9").await.unwrap(), None);
+        assert_eq!(row(&state.pool, "d-9").await.0, "open");
+    }
+
+    /// The root's branch is dropped, landing sits at the cap and asks on the root every tick, the
+    /// sweep runs, and the decision runs follow.
+    #[tokio::test]
+    async fn landing_at_cap_on_merged_root_stays_bounded_over_many_ticks() {
+        const PER_NODE_CAP: i64 = 3;
+        let state = state().await;
+        let pool = &state.pool;
+        seed_job(pool).await;
+        let mut job = store::load(pool, TREE).await.unwrap().unwrap();
+        let mut branch = crate::tree_job::model::Branch::new("root", &[], "core", None);
+        branch.state = "dropped".to_owned();
+        branch.node_id = Some(job.root_node_id.clone());
+        job.manifest.branches.insert("root".to_owned(), branch);
+        store::update(pool, &job).await.unwrap();
+        let root = job.root_node_id.clone();
+
+        for _ in 0..50 {
+            decisions::park_or_ask(pool, TREE, &root, "Landing is at its cap. What now?")
+                .await
+                .unwrap();
+            decision_run_tick(&state).await;
+            crate::tree_job::obsolete::sweep_obsolete(pool)
+                .await
+                .unwrap();
+        }
+
+        let minted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM decisions")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE mode = 'shadow'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert!(minted <= PER_NODE_CAP, "{minted} decisions minted");
+        assert!(runs <= 1, "{runs} shadow runs launched");
+    }
+
+    /// Spend brake: a decision `obsolete::verdict` would close gets neither a run nor a claim
+    /// row; the sweep order must not spend a plan run on a question about to be closed.
+    #[tokio::test]
+    async fn launch_decision_run_skips_obsolete_decision() {
+        let state = state().await;
+        let pool = &state.pool;
+        seed_job(pool).await;
+        seed_open(pool, "d-obs", "which way?").await;
+        assert!(
+            !super::super::obsolete::is_obsolete(pool, "d-obs")
+                .await
+                .unwrap(),
+            "the default fixture is a live decision"
+        );
+        // The node's branch is now past the park, so its open decision is obsolete.
+        let mut job = store::load(pool, TREE).await.unwrap().unwrap();
+        let mut branch = crate::tree_job::model::Branch::new("api", &[], "core", None);
+        branch.state = "building".to_owned();
+        branch.node_id = Some(NODE.to_owned());
+        job.manifest.branches.insert("api".to_owned(), branch);
+        store::update(pool, &job).await.unwrap();
+        assert!(
+            super::super::obsolete::is_obsolete(pool, "d-obs")
+                .await
+                .unwrap(),
+            "the branch setup makes it obsolete"
+        );
+
+        launch_decision_run(&state, "d-obs", TREE, NODE, "which way?")
+            .await
+            .unwrap();
+
+        assert_eq!(run_recorded(pool, NODE, "d-obs").await.unwrap(), None);
+        let claims: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tree_transitions WHERE node_id = ? AND transition = ?",
+        )
+        .bind(NODE)
+        .bind(DECISION_RUN)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(claims, 0, "no claim row");
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE mode = 'shadow'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 0, "no run created");
+    }
+
+    /// The other side of the brake: a live, eligible decision still gets its one run and claim.
+    #[tokio::test]
+    async fn launch_decision_run_starts_one_run_for_a_live_decision() {
+        let state = state().await;
+        let pool = &state.pool;
+        seed_job(pool).await;
+        seed_open(pool, "d-live", "which way?").await;
+
+        launch_decision_run(&state, "d-live", TREE, NODE, "which way?")
+            .await
+            .unwrap();
+
+        let recorded = run_recorded(pool, NODE, "d-live").await.unwrap();
+        let run_id = recorded.expect("a claim row");
+        assert!(
+            run_id.parse::<i64>().is_ok(),
+            "the claim holds the run id, got {run_id:?}"
+        );
+        let claims: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tree_transitions WHERE node_id = ? AND transition = ?",
+        )
+        .bind(NODE)
+        .bind(DECISION_RUN)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(claims, 1, "exactly one claim row");
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE mode = 'shadow'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 1, "exactly one run created");
     }
 
     #[tokio::test]
