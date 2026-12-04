@@ -65,9 +65,21 @@ async fn exam_events(pool: &sqlx::SqlitePool, id: i64) -> i64 {
 
 #[test]
 fn the_exam_is_suspended_by_default() {
-    // Production reads the environment; only assert the default when nobody switched it on.
-    if std::env::var(EXAM_PROMOTION_ENV).is_err() {
-        assert_eq!(exam_promotion(), ExamPromotion::Suspended);
+    // No stored `area` document: both switches default to off.
+    assert_eq!(exam_promotion(), ExamPromotion::Suspended);
+}
+
+#[test]
+fn the_exam_is_active_only_with_study_and_exam_both_on() {
+    use crate::area::settings::testing::scoped;
+    for (study, exam, want) in [
+        (false, false, ExamPromotion::Suspended),
+        (true, false, ExamPromotion::Suspended),
+        (false, true, ExamPromotion::Suspended),
+        (true, true, ExamPromotion::Active),
+    ] {
+        let _guard = scoped(study, exam);
+        assert_eq!(exam_promotion(), want, "study={study} exam={exam}");
     }
 }
 
@@ -109,6 +121,27 @@ async fn active_promotes_a_winning_row_as_before() {
     assert_eq!(report.promoted, 1);
     assert_eq!(row_state(&pool, id).await, ("active".to_string(), 0));
     assert_eq!(exam_events(&pool, id).await, 1);
+}
+
+#[tokio::test]
+async fn an_effective_exam_applies_its_verdict_behind_a_passed_aa_gate() {
+    let (pool, id) = setup_winnable_row().await;
+    let _guard = crate::area::settings::testing::scoped(true, true);
+    let report = run_to_a_win(&pool, exam_promotion()).await;
+    assert_eq!(report.promoted, 1);
+    assert_eq!(row_state(&pool, id).await, ("active".to_string(), 0));
+    assert_eq!(exam_events(&pool, id).await, 1);
+}
+
+#[tokio::test]
+async fn an_exam_that_is_not_effective_applies_no_verdict() {
+    for (study, exam) in [(false, false), (true, false), (false, true)] {
+        let (pool, id) = setup_winnable_row().await;
+        let _guard = crate::area::settings::testing::scoped(study, exam);
+        let report = run_to_a_win(&pool, exam_promotion()).await;
+        assert_eq!(report.promoted, 0, "study={study} exam={exam}");
+        assert_eq!(row_state(&pool, id).await, ("active".to_string(), 1));
+    }
 }
 
 /// Runs the backfill statement of migration 0362 again over the current rows.

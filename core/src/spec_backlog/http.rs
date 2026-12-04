@@ -10,10 +10,10 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::spec_backlog::accept::{AnswerError, answer_one, post_accept_proposals};
 use crate::spec_backlog::model::{DepSource, SpecStatus};
 use crate::spec_backlog::{finish, scan, store};
 use crate::state::AppState;
-use crate::tree_job::decisions::DecisionError;
 
 #[derive(Debug, Deserialize)]
 struct FinishRequest {
@@ -96,6 +96,7 @@ pub fn routes() -> Router<AppState> {
         .route("/backlog/finish/cancel", post(post_finish_cancel))
         .route("/decisions", get(get_decisions))
         .route("/decisions/triage/rules/run", post(post_triage_rules_run))
+        .route("/decisions/accept-proposals", post(post_accept_proposals))
         .route("/decisions/{id}", post(post_decision))
         .route("/decisions/{id}/reopen", post(post_decision_reopen))
 }
@@ -492,73 +493,33 @@ async fn post_decision(
     Path(id): Path<String>,
     Json(request): Json<DecisionRequest>,
 ) -> Answer {
-    if id.starts_with("sq-") {
-        if request.answer.trim().is_empty() {
-            return refuse(StatusCode::BAD_REQUEST, "the answer is empty");
-        }
-        return match crate::spec_backlog::answer(&state.pool, &id, &request.answer, "shell").await {
-            Ok(answered) => {
-                if answered.reopened.is_some() {
-                    crate::spec_backlog::relaunch_answered(state);
-                }
-                (
-                    StatusCode::OK,
-                    Json(json!({ "question": answered.question })),
-                )
-            }
-            Err(store::StoreError::NotFound(_)) => {
-                refuse(StatusCode::NOT_FOUND, format!("decision {id} not found"))
-            }
-            Err(store::StoreError::AlreadyDecided(_)) => refuse(
-                StatusCode::CONFLICT,
-                format!("decision {id} is already decided"),
-            ),
-            Err(error) => failed("could not answer the decision", error),
+    let answered = if request.drop && id.starts_with("d-") {
+        let text = match request.answer.trim() {
+            "" => "drop the branch",
+            text => text,
         };
-    }
-    if id.starts_with("d-") {
-        let answered = if request.drop {
-            let text = match request.answer.trim() {
-                "" => "drop the branch",
-                text => text,
-            };
-            crate::tree_job::decisions::answer_dropping(&state.pool, &id, text, "shell")
-                .await
-                .map(|decision| crate::tree_job::open::Answered {
-                    decision,
-                    relaunched: None,
-                    widened: None,
-                })
-        } else {
-            crate::tree_job::open::answer_and_relaunch_widening(
-                &state,
-                &id,
-                &request.answer,
-                "shell",
-                request.widen_paths.as_deref(),
-            )
+        crate::tree_job::decisions::answer_dropping(&state.pool, &id, text, "shell")
             .await
-        };
-        return match answered {
-            Ok(answered) => (
-                StatusCode::OK,
-                Json(json!({ "question": answered.decision.question })),
-            ),
-            Err(DecisionError::NotFound(_)) => {
-                refuse(StatusCode::NOT_FOUND, format!("decision {id} not found"))
-            }
-            Err(DecisionError::AlreadyDecided(_)) => refuse(
-                StatusCode::CONFLICT,
-                format!("decision {id} is already decided"),
-            ),
-            Err(DecisionError::Invalid(reason)) => {
-                refuse(StatusCode::BAD_REQUEST, format!("invalid answer: {reason}"))
-            }
-            Err(DecisionError::Db(error)) => failed("could not answer the decision", error),
-            Err(error) => failed("could not answer the decision", error),
-        };
+            .map(|decision| decision.question)
+            .map_err(AnswerError::from)
+    } else {
+        answer_one(&state, &id, &request.answer, request.widen_paths.as_deref()).await
+    };
+    match answered {
+        Ok(question) => (StatusCode::OK, Json(json!({ "question": question }))),
+        Err(AnswerError::Blank) => refuse(StatusCode::BAD_REQUEST, "the answer is empty"),
+        Err(AnswerError::NotFound) => {
+            refuse(StatusCode::NOT_FOUND, format!("decision {id} not found"))
+        }
+        Err(AnswerError::AlreadyDecided) => refuse(
+            StatusCode::CONFLICT,
+            format!("decision {id} is already decided"),
+        ),
+        Err(AnswerError::Invalid(reason)) => {
+            refuse(StatusCode::BAD_REQUEST, format!("invalid answer: {reason}"))
+        }
+        Err(AnswerError::Failed(error)) => failed("could not answer the decision", error),
     }
-    refuse(StatusCode::NOT_FOUND, format!("decision {id} not found"))
 }
 
 #[cfg(test)]

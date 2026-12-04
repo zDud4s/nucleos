@@ -16,18 +16,21 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import functools
 import json
 import os
 import re
 import shutil
 import statistics
 import sys
+import threading
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import heavy  # noqa: E402
 import tree_view  # noqa: E402
+import broker_view  # noqa: E402
 
 try:
     import psutil
@@ -170,11 +173,25 @@ def badges(rec: dict) -> str:
 
 # ------------------------------------------------------------------ health
 
-def ts_epoch(ts) -> float | None:
+@functools.lru_cache(maxsize=65536)
+def _ts_epoch(ts: str) -> float | None:
+    # strptime costs ~20 us a call and a frame parses ~80k stamps (~2 s); fromisoformat is
+    # ~20x faster and the cache makes a stamp seen on an earlier frame free.
+    try:
+        d = datetime.datetime.fromisoformat(ts)
+        if d.tzinfo is None:
+            return None
+        return d.timestamp()
+    except ValueError:
+        pass
     try:
         return datetime.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S%z").timestamp()
-    except (ValueError, TypeError):
+    except ValueError:
         return None
+
+
+def ts_epoch(ts) -> float | None:
+    return _ts_epoch(ts) if isinstance(ts, str) else None
 
 
 def dynamic_state(held: list, cap: int | None = None) -> dict | None:
@@ -833,7 +850,7 @@ def job_cells(f: Path, r: dict, primed: dict, owned: set[int]) -> tuple[dict, li
     owned |= tree
     details += [(i, rustc_line(info, "rustc ")) for i, info in enumerate(infos)]
     cells = {"job": job_kind(r), "phase_name": now, "progress": prog_txt, "time": took,
-             "notes": f" {DIM}·{RESET} ".join(notes)}
+             "notes": f" {DIM}·{RESET} ".join(notes), "_rustc": infos}
     return cells, sorted(details, key=lambda d: d[0])
 
 
@@ -856,6 +873,11 @@ def build(primed: dict, cols: int = 10**6) -> dict:
     now = time.time()
     locks = worktree_locks(d)
     alerts: list[str] = []
+    tags: list[str] = []  # item ids the lines point at: `[<n>z` is tags[n-1], see `mark_lines`
+
+    def tg(kind: str, item_id: str) -> str:
+        tags.append(item_id)
+        return f"[{len(tags)}{kind}"
     dyn = dynamic_state(held)
     # The dynamic ceiling comes from the same probe the state was read with.
     dcap = dyn["cap"] if dyn is not None else cap
@@ -931,15 +953,18 @@ def build(primed: dict, cols: int = 10**6) -> dict:
             notes_of[wt].append(f"{YELLOW}{len(lock['waiters'])} waiting{RESET}")
     owned: set[int] = set()
     by_phase: dict[str, list[dict]] = {}
+    cells_of: dict = {}
     for f, r in held:
         cells, details = job_cells(f, r, primed, owned)
+        cells_of[r.get("pid")] = (cells, cells.pop("_rustc", []))
         wt = job_worktree(r)
         by_phase.setdefault(cells["phase_name"], []).append(
             {"wt": wt, "job": cells["job"], "progress": cells["progress"], "time": cells["time"],
-             "own": cells["notes"], "details": details})
+             "own": cells["notes"], "details": details, "id": broker_view.run_id(r)})
     busy = {t["wt"] for rows_ in by_phase.values() for t in rows_}
     idle = [{"wt": wt, "job": f"{DIM}·{RESET}", "progress": "",
-             "time": fmt_short(lock_of[wt]["age"]), "own": "", "details": []}
+             "time": fmt_short(lock_of[wt]["age"]), "own": "", "details": [],
+             "id": broker_view.lock_id(lock_of[wt]["rec"])}
             for wt in lock_of if wt not in busy]
     order = [p for p in PHASE_ORDER if p in by_phase]
     order += [p for p in by_phase if p not in PHASE_ORDER]
@@ -970,7 +995,7 @@ def build(primed: dict, cols: int = 10**6) -> dict:
         for head, rows_ in sections:
             running.append(f"{YELLOW}{BOLD}{head} ({len(rows_)}){RESET}")
             for t in rows_:
-                base = (" " + pad(t["wt"], w["wt"]) + "  " + pad(t["gate"], w["gate"]) + "  "
+                base = (tg("z", t["id"]) + " " + pad(t["wt"], w["wt"]) + "  " + pad(t["gate"], w["gate"]) + "  "
                         + pad(t["job"], w["job"]) + "  " + pad(t["progress"], w["progress"])
                         + "  " + pad(t["time"], w["time"]))
                 line = base + "  " + t["notes"]
@@ -989,13 +1014,17 @@ def build(primed: dict, cols: int = 10**6) -> dict:
 
     side: list[str] = []
     side.append(f"{BOLD}QUEUED ({len(queue)}){RESET}" + ("" if queue else f"  {DIM}empty{RESET}"))
-    for i, (f, r) in enumerate(queue[:QUEUE_ROWS], 1):
+    reasons: dict[int, str] = {}
+    for i, (f, r) in enumerate(queue, 1):
         reason = queue_reason(i, r, used, dcap, dyn)
         if r.get("wait_why"):
             reason += f" [{', '.join(str(w) for w in r['wait_why'])}]"
+        reasons[i] = reason
+        if i > QUEUE_ROWS:
+            continue
         n_retry = retries(r, rows, now)
         prio = heavy._int_prio(r.get("prio"))
-        side.append(f"  {i}. {job_worktree(r)[:18]:<18} {job_kind(r)[:16]:<16} "
+        side.append(f"{tg('z', broker_view.queue_id(f, r)) if i <= QUEUE_ROWS else ''}  {i}. {job_worktree(r)[:18]:<18} {job_kind(r)[:16]:<16} "
                     f"{fmt_short(age_s(f, r)):>5}  {DIM}{reason}{RESET}"
                     + (f"  prio {prio}" if prio != 0 else "")
                     + (f"  {RED}{n_retry} retries/1h{RESET}" if n_retry else ""))
@@ -1004,7 +1033,8 @@ def build(primed: dict, cols: int = 10**6) -> dict:
     denied = denial_counts(d, now)
     if denied:
         side.append(f"  {DIM}denied 1h: "
-                    + " · ".join(f"{w} {n}" for w, n in denied[:5]) + RESET)
+                    + " · ".join(f"{tg('y', broker_view.denial_id(w))}{w} {n}[0x" for w, n in denied[:5])
+                    + RESET)
     side.append("")
 
     recent = recent_runs(d)
@@ -1016,11 +1046,11 @@ def build(primed: dict, cols: int = 10**6) -> dict:
             marks.append((r, f"{GREEN}✓{RESET}" if code == 0 else
                           f"{RED}✗ {EXIT_WORDS.get(code, f'exit {code}')}{RESET}"))
         mark_w = max(visible_len(m) for _, m in marks)
-        for r, mark in marks:
+        for k, (r, mark) in enumerate(marks):
             end = ts_epoch(r.get("end"))
             dur = _num(r.get("run_s"))
             ago = fmt_short(max(0, now - end)) if end else ""
-            side.append(f"  {pad(mark, mark_w)} {DIM}{ago:>4}{RESET}  {job_worktree(r)[:20]:<20} "
+            side.append(f"{tg('z', broker_view.log_id(r, k))}  {pad(mark, mark_w)} {DIM}{ago:>4}{RESET}  {job_worktree(r)[:20]:<20} "
                         f"{job_kind(r)[:20]:<20} {fmt_age(dur) if dur is not None else '-':>6}")
         side.append("")
 
@@ -1069,35 +1099,56 @@ def build(primed: dict, cols: int = 10**6) -> dict:
         side.append(f"{BOLD}ORPHAN LOCKS ({len(stale)}){RESET} "
                     f"{DIM}dead pid, taken over next call{RESET}")
         for r in stale:
-            side.append(f"  {RED}✗{RESET} {job_worktree(r):<28} {DIM}{short_argv(r)}{RESET}")
+            side.append(f"{tg('z', broker_view.orphan_id(r))}  {RED}✗{RESET} {job_worktree(r):<28} {DIM}{short_argv(r)}{RESET}")
 
     strays = stray_rustc(owned, primed)
     if strays:
         side.append("")
         side.append(f"{BOLD}RUSTC OUTSIDE THE BROKER ({len(strays)}){RESET} "
                     f"{DIM}cargo started without heavy.py{RESET}")
-        side.extend(rustc_line(i, "  ", with_target=True) for i in strays)
+        side.extend(tg("z", broker_view.stray_id(i)) + rustc_line(i, "  ", with_target=True)
+                    for i in strays)
 
     footer = f"{DIM}Ctrl+C to quit  ·  GATE: agents on that tree fail fast  ·  {d}{RESET}"
     if psutil is None:
         footer += f"  {DIM}(pip install psutil to see rustc and RAM){RESET}"
-    return {"header": header, "footer": footer,
-            "alerts": ([f"{BOLD}ALERTS{RESET}"] + [f"  {a}" for a in alerts]) if alerts else [],
-            "running": running, "side": side}
+    alert_lines = ([f"{BOLD}ALERTS{RESET}"] + [f"  {a}" for a in alerts]) if alerts else []
+    try:
+        items = broker_view.make_items({
+            "d": d, "now": now, "cols": cols, "held": held, "queue": queue[:QUEUE_ROWS], "cells": cells_of,
+            "reasons": reasons, "rows": rows, "recent": recent, "denials": denial_counts(d, now)[:5],
+            "denial_rows": read_jsonl_tail(d, "denials.jsonl", 65536), "stale": stale, "strays": strays,
+            "idle": [lock_of[wt] for wt in lock_of if wt not in busy]})
+    except Exception as exc:  # the list must not take the overview down with it
+        items = []
+        alert_lines += [f"  {RED}item list failed: {type(exc).__name__}: {exc}{RESET}"]
+    return {"header": header, "footer": footer, "alerts": alert_lines,
+            "running": running, "side": side, "items": items, "tags": tags}
 
 
-def frame(primed: dict, cols: int = 120, rows: int | None = None) -> str:
+def frame(primed: dict, cols: int = 120, rows: int | None = None, keep: dict | None = None,
+          sel: str | None = None) -> str:
     """The screen as text. Narrow (`cols` < WIDE_COLS): one column, alerts first. Wide: running
     groups left, alerts/queue/slots/health right, each column fitted to `rows` on its own.
-    With `rows` None a narrow frame is returned unfitted, detail lines still marked for `fit`."""
+    With `rows` None a narrow frame is returned unfitted, detail lines still marked for `fit`.
+    `sel` is the selected item id: a cut never hides its row."""
     s = build(primed, cols)
+    if keep is not None:
+        keep["build"] = s  # the parts the navigable screen is made of
+    return layout(s, cols, rows, sel)
+
+
+def layout(s: dict, cols: int, rows: int | None = None, sel: str | None = None) -> str:
+    """`frame`'s cheap half: lay the parts `build` returned out for a size. Pure formatting, so
+    the key loop redraws from cached parts at the current size and selection."""
+    want = _wants(s.get("tags") or [], sel)
     if cols < WIDE_COLS:
         lines = [s["header"], ""] + s["alerts"] + [""] + s["running"] + [""] + s["side"] + ["", s["footer"]]
         text = "\n".join(lines)
-        return text if rows is None else "\n".join(fit(text, rows))
+        return text if rows is None else "\n".join(fit(text, rows, want))
     room = 10**6 if rows is None else max(3, rows - 3)
-    left = fit("\n".join(s["running"]), room)
-    right = fit("\n".join(s["alerts"] + ([""] if s["alerts"] else []) + s["side"]), room)
+    left = fit("\n".join(s["running"]), room, want)
+    right = fit("\n".join(s["alerts"] + ([""] if s["alerts"] else []) + s["side"]), room, want)
     # The left column is as wide as its widest line (so the right one sits right beside it,
     # never across a gap), short of what leaves the right column SIDE_MIN.
     need = max((visible_len(l) for l in left), default=0)
@@ -1112,10 +1163,25 @@ def frame(primed: dict, cols: int = 120, rows: int | None = None) -> str:
     return "\n".join([s["header"], ""] + body + [s["footer"]])
 
 
-def fit(text: str, rows: int) -> list[str]:
+_TAG = re.compile(r"\[(\d+)[zy]")
+
+
+def _wants(tags: list[str], sel: str | None):
+    """A predicate on a screen line: does it carry the selected item's row?"""
+    if sel is None or not tags:
+        return None
+
+    def want(line: str) -> bool:
+        return any(0 < int(m.group(1)) <= len(tags) and tags[int(m.group(1)) - 1] == sel
+                   for m in _TAG.finditer(line))
+    return want
+
+
+def fit(text: str, rows: int, want=None) -> list[str]:
     """The text cut to the given height, so it never scrolls: drop the detail lines (rustc,
     last finished test) of each job from the last rank up, then cut the tail and say how
-    much was left out. Marked lines are returned without their mark."""
+    much was left out. Marked lines are returned without their mark. `want(line)` picks the
+    selected row: when the cut would hide it the window moves down to show it."""
     lines = text.split("\n")
 
     def keep(limit: int) -> list[str]:
@@ -1140,20 +1206,116 @@ def fit(text: str, rows: int) -> list[str]:
         out[-1] += f"   {DIM}(+{hidden} detail lines not shown){RESET}"
     if len(out) > rows:
         cut = len(out) - rows + 1
-        out = out[:rows - 1] + [f"{YELLOW}… {cut} more lines: enlarge the terminal{RESET}"]
+        at = next((i for i, line in enumerate(out) if want and want(line)), None)
+        start = 0
+        if at is not None and at >= rows - 1:
+            start = min(at - (rows - 2), len(out) - (rows - 1))  # the selected row is the last shown
+        out = out[start:start + rows - 1] + [f"{YELLOW}… {cut} more lines: enlarge the terminal{RESET}"]
     return out
 
 
-def render(primed: dict, cols: int, rows: int) -> list[str]:
+def render(primed: dict, cols: int, rows: int, keep: dict | None = None, sel: str | None = None) -> list[str]:
     """One screenful: the frame cut to `rows` and every line clipped to `cols`. A frame that
     raises becomes a red footer on the last row instead of ending the view."""
     try:
-        text, err = frame(primed, cols, rows), None
+        text, err = frame(primed, cols, rows, keep, sel), None
     except Exception as exc:  # a view must outlive one bad frame
         text, err = "", f"{RED}frame error: {type(exc).__name__}: {exc}{RESET}"
     out = text.split("\n") if text else []
     out = out[:rows - 1] + [err] if err else out[:rows]
     return [clip(line, cols) for line in out]
+
+
+class Collector:
+    """Gathers the costly data (the broker frame, held jobs) on a background thread, about every
+    `interval` seconds, so the key loop only formats what is cached and never waits on it."""
+
+    def __init__(self, interval: float):
+        self.interval = max(0.2, interval)
+        self.primed: dict = {}
+        self.size = (120, 40)  # (cols, rows) the broker frame is built for
+        self.broker: list[str] = []
+        self.model: dict = {"header": "", "alerts": [], "items": [], "tags": []}  # the navigable broker screen
+        self.jobs: list[dict] = []
+        self.version = 0
+        self.took = 0.0
+        self._lock = threading.Lock()
+
+    def collect(self) -> None:
+        """One pass: the data is built outside the lock and swapped in whole."""
+        t0 = time.perf_counter()
+        cols, rows = self.size
+        keep: dict = {}
+        lines = render(self.primed, cols, rows - 2, keep)  # a tab bar above and a hint below
+        built = keep.get("build")
+        model = ({k: built[k] for k in ("header", "alerts", "items", "tags", "running", "side", "footer")}
+                 if built else None)
+        prune_primed(self.primed)
+        try:
+            jobs = held_jobs()
+        except Exception:  # a bad record must not end the thread
+            jobs = self.jobs
+        with self._lock:
+            self.broker, self.jobs, self.took = lines, jobs, time.perf_counter() - t0
+            if model is not None:  # a frame that failed keeps the last good list
+                self.model = model
+            self.version += 1
+
+    def get(self) -> tuple[list[str], list[dict], int]:
+        with self._lock:
+            return self.broker, self.jobs, self.version
+
+    def get_model(self) -> dict:
+        with self._lock:
+            return self.model
+
+    def start(self) -> None:
+        def loop() -> None:
+            while True:
+                try:
+                    self.collect()
+                except Exception:
+                    pass
+                time.sleep(self.interval)
+        threading.Thread(target=loop, daemon=True).start()
+
+
+def relayout(model: dict, cols: int, rows: int, sel: str | None) -> list[str]:
+    """The broker screen lines for a size and selection, from the parts the Collector cached."""
+    try:
+        return [clip(l, cols) for l in layout(model, cols, rows, sel).split("\n")[:rows]]
+    except Exception:
+        return []
+
+
+def apply_keys(keys: list[str], screen: str, ui: dict, order: list[str], *, tree: dict | None = None,
+               run=None) -> tuple[str, dict, bool]:
+    """Fold every pending key into (screen, ui); the bool is True on `q`. Pure, so a test drives it
+    with a queue of keys and sees one redraw's worth of result. `order` is the selectable ids of
+    the current screen (trees or broker items), `tree` the overview entry of the open tree. While
+    an answer is typed no letter is a command (q/t/b are text). A confirmed action is handed to
+    `run(act) -> (ok, message)`; the message becomes the notice and an answered decision is marked
+    done."""
+    for key in keys:
+        if screen == "trees" and tree_view.text_mode(ui):
+            ui = tree_view.handle_key(ui, key, order, tree)
+        elif key == "q":
+            return screen, ui, True
+        elif key in ("t", "b"):
+            screen = "trees" if key == "t" else "broker"
+            ui = {"screen": "list", "sel": ui["sel"]}
+        elif screen == "trees":
+            ui = tree_view.handle_key(ui, key, order, tree)
+        else:
+            ui = broker_view.handle_key(ui, key, order)
+        act = ui.get("act")
+        if act:
+            ui = {k: v for k, v in ui.items() if k != "act"}
+            ok, msg = run(act) if run else (False, "no daemon client")
+            ui["notice"] = (f"{RED}{msg}{RESET}" if not ok else f"{GREEN}{msg}{RESET}")
+            if ok:
+                ui["done"] = sorted(set(ui.get("done") or ()) | {str(act["id"])})
+    return screen, ui, False
 
 
 def main() -> int:
@@ -1165,10 +1327,14 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError):
         pass
-    primed: dict = {}
     tree_view.HW = sys.modules[__name__]
     poller = tree_view.Poller()
     poller.start()
+    client = tree_view.Client()
+    collector = Collector(args.interval)
+    size = shutil.get_terminal_size((120, 40))
+    collector.size = (size.columns, max(5, size.lines))
+    collector.start()
     screen = "broker"
     ui = {"screen": "list", "sel": None}  # the trees screen: the list, or one tree in detail
     # Alternate screen (no scrollback to push frames into, as htop and less do), cursor
@@ -1176,35 +1342,55 @@ def main() -> int:
     # from the top-left instead of clearing the screen, which is what made the VS Code
     # terminal grow a scrollback and stop following.
     sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?7l")
+    pending: list[str] = []
     try:
         with tree_view.Keys() as keys:
             while True:
                 size = shutil.get_terminal_size((120, 40))
                 rows = max(5, size.lines)
+                collector.size = (size.columns, rows)
+                broker, jobs, _ = collector.get()
+                model = collector.get_model()
+                snap = poller.snapshot()
+                order = (tree_view.selectable_ids(snap, jobs) if screen == "trees"
+                         else broker_view.item_ids(model))
+                open_tree = next((t for t in snap.get("overview") or []
+                                  if t.get("id") == ui.get("sel")), None) if ui.get("screen") == "detail" else None
+                open_tree = tree_view.with_full_questions(open_tree, snap)
+                screen, ui, quit_ = apply_keys(pending, screen, ui, order, tree=open_tree,
+                                               run=lambda act: do_action(client, poller, act))
+                pending = []
+                keys.keep_case = screen == "trees" and tree_view.text_mode(ui)
+                if quit_:
+                    return 0
                 if screen == "trees":
-                    snap, jobs = poller.snapshot(), held_jobs()
-                    ui = tree_view.handle_key(ui, None, tree_view.selectable_ids(snap, jobs))
+                    ui = tree_view.handle_key(ui, None, order, open_tree)  # keeps a selection that exists
                     poller.select(ui["sel"] if ui["screen"] == "detail" else None)
                     out = tree_view.render_trees(snap, size.columns, rows, jobs, ui=ui)
                 else:
-                    out = [tree_view.tabs("broker")] + render(primed, size.columns, rows - 1)
-                    prune_primed(primed)
+                    ui = broker_view.handle_key(ui, None, order)
+                    if "running" in model:  # re-laid out at once for this size and selection
+                        broker = relayout(model, size.columns, rows - 2, ui.get("sel")) or broker
+                    out = broker_view.render_broker(model, broker, size.columns, rows, ui)
                 sys.stdout.write("\x1b[H" + "\x1b[K\n".join(out) + "\x1b[K\x1b[J")
                 sys.stdout.flush()
-                key = keys.wait(args.interval)
-                if key == "q":
-                    return 0
-                if key in ("t", "b"):
-                    screen = "trees" if key == "t" else "broker"
-                    ui = {"screen": "list", "sel": ui["sel"]}
-                elif screen == "trees" and key:
-                    snap = poller.snapshot()
-                    ui = tree_view.handle_key(ui, key, tree_view.selectable_ids(snap, held_jobs()))
+                # A key redraws at once; otherwise the frame is refreshed a few times a second
+                # (cheap: it only formats cached data), well inside `--interval`.
+                pending = keys.wait_keys(min(0.5, args.interval))
     except KeyboardInterrupt:
         return 0
     finally:
         sys.stdout.write("\x1b[?7h\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
+
+
+def do_action(client, poller, act: dict) -> tuple[bool, str]:
+    """Send a confirmed tree action to the daemon, then refresh the overview in the background
+    (it is a slow query, so the screen shows the answered decision as done meanwhile)."""
+    ok, msg = tree_view.perform(client, act)
+    if ok:
+        threading.Thread(target=poller.poll_overview, daemon=True).start()
+    return ok, msg
 
 
 def held_jobs() -> list[dict]:

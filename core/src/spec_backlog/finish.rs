@@ -122,8 +122,9 @@ pub trait SpecPreparer: Send + Sync {
     async fn extract(&self, spec_id: &str) -> Result<(), String>;
     async fn audit(&self, spec_id: &str, lineage: &SpecLineage) -> Result<AuditReport, String>;
 
-    /// `audit`, before any tree exists: a doubt here means the work was not started, so no owner
-    /// question is raised.
+    /// `audit`, before any tree exists (and of a stuck one): it judges the integration branch, not
+    /// the spec branch. A doubt here means the work was not started, so no owner question is
+    /// raised.
     async fn audit_before_tree(
         &self,
         spec_id: &str,
