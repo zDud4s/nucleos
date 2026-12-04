@@ -324,6 +324,8 @@ pub async fn apply(
 /// is not finished (they stay `running` after reporting, until the driver closes them), and every
 /// node of a job whose manifest cannot be read (named in the feed, once per job).
 pub async fn reconcile_running(pool: &SqlitePool) -> Result<Vec<String>, NodeRunError> {
+    // Every pass, run-end wake or sweep tick, also journals the runs that ended since the last one.
+    crate::tree_journal::facts_runs::sync_closed_runs(pool).await;
     let candidates: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT id, tree_job_id, run_id FROM work_nodes
          WHERE status = 'running' AND tree_job_id IS NOT NULL AND run_id IS NOT NULL",
@@ -389,6 +391,7 @@ pub async fn reconcile_running(pool: &SqlitePool) -> Result<Vec<String>, NodeRun
         .await?
         .rows_affected();
         if changed == 1 {
+            crate::work_nodes::journal_daemon_close(pool, &id).await;
             marked.push(id);
         }
     }
@@ -671,7 +674,7 @@ pub async fn launch_resuming(
         refuse_engine_change(previous.as_deref(), &tree.launch)?;
         keep_engine(previous.as_deref(), &mut tree.launch);
     }
-    let run_id = match tree_run {
+    let created = match tree_run {
         Some((project_id, project_root, tree)) => {
             let (prompt, session) = match resume {
                 Some((session, continuation)) => (continuation, Some(session)),
@@ -696,15 +699,20 @@ pub async fn launch_resuming(
                 root_id,
                 node_kind == crate::work_nodes::KIND_LEAF,
             )
-            .await?
+            .await
         }
         None => {
             crate::execution::runs::create_run_with_worktree_box(
                 state, prompt, project_id, cwd, mode, false,
             )
-            .await?
+            .await
         }
     };
+    // A launch the account limits refused is a brake that touched this node's branch.
+    if let Err(crate::execution::runs::CreateRunError::AccountLimit(message)) = &created {
+        crate::tree_journal::facts_runs::brake(pool, node_id, message).await;
+    }
+    let run_id = created?;
 
     sqlx::query(
         "UPDATE tree_transitions SET result = ? WHERE node_id = ? AND transition = ? AND key = ?",
@@ -732,6 +740,7 @@ pub async fn launch_resuming(
         .bind(run_id)
         .execute(pool)
         .await?;
+    crate::tree_journal::facts_runs::run_opened(pool, node_id, run_id).await;
     Ok(run_id)
 }
 
@@ -1138,6 +1147,60 @@ mod tests {
         assert_eq!(reconciled(&pool).await, ["node-1"]);
 
         assert_failed_naming_run(&pool, "node-1", DEAD_RUN).await;
+    }
+
+    #[tokio::test]
+    async fn a_node_whose_run_died_gets_the_daemon_close_entry() {
+        let pool = pool_with_job().await;
+        seed_run(&pool, DEAD_RUN, "interrupted").await;
+        seed_node(&pool, "node-1", "running", Some(JOB), Some(DEAD_RUN)).await;
+
+        assert_eq!(reconciled(&pool).await, ["node-1"]);
+
+        let entries = crate::tree_journal::list_tree(&pool, JOB).await.unwrap();
+        let close: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.kind == crate::tree_journal::Kind::Close)
+            .collect();
+        assert_eq!(close.len(), 1);
+        assert_eq!(close[0].author, "daemon");
+        assert_eq!(close[0].node_id.as_deref(), Some("node-1"));
+        assert_eq!(close[0].text, "node ended without closing");
+    }
+
+    #[tokio::test]
+    async fn a_finished_run_is_journaled_once_with_its_tokens_and_cost() {
+        let pool = pool_with_job().await;
+        seed_run(&pool, DEAD_RUN, "completed").await;
+        sqlx::query(
+            "UPDATE runs SET cost_usd = 1.5, input_tokens = 10, output_tokens = 20, \
+             cache_read_tokens = 30, cache_creation_tokens = 40 WHERE id = ?",
+        )
+        .bind(DEAD_RUN)
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_node(&pool, "node-1", "running", Some(JOB), Some(DEAD_RUN)).await;
+        crate::tree_journal::facts_runs::run_opened(&pool, "node-1", DEAD_RUN).await;
+
+        reconciled(&pool).await;
+        reconciled(&pool).await;
+
+        let entries = crate::tree_journal::list_tree(&pool, JOB).await.unwrap();
+        let closed: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.kind == crate::tree_journal::Kind::RunClosed)
+            .collect();
+        assert_eq!(closed.len(), 1, "a run closes once in the journal");
+        let payload = closed[0].payload.as_ref().unwrap();
+        assert_eq!(payload["tokens"], 100);
+        assert_eq!(payload["cost_usd"], 1.5);
+        assert_eq!(payload["status"], "completed");
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.kind == crate::tree_journal::Kind::RunOpened)
+        );
     }
 
     #[tokio::test]
