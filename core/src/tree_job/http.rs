@@ -471,6 +471,9 @@ async fn get_tree(
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let open_decisions =
         super::decisions_view::decisions_view(&state.pool, &job, &mut manifest).await?;
+    super::stalled::refresh_gate_views(&state.pool, &job.manifest, &mut manifest)
+        .await
+        .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let nodes = crate::tree_job::nesting::describe_nodes(&state.pool, &job.manifest)
         .await
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
