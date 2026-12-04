@@ -73,6 +73,17 @@ class WatchTests(unittest.TestCase):
         })
         env.start()
         self.addCleanup(env.stop)
+        # `frame` lists rustc processes started outside the broker; on a machine that is
+        # compiling, that live probe would change the frame, so the tests see none.
+        stray = mock.patch.object(W, "stray_rustc", return_value=[])
+        stray.start()
+        self.addCleanup(stray.stop)
+        # Likewise the RAM probe (a RAM alert above 2 GB used adds a row to the right column) and
+        # the dynamic-admission probe read the live host, so a loaded machine changed the layout.
+        for name, value in (("psutil", None),):
+            patch = mock.patch.object(W, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.dead = spawn_and_reap_pid()
         self.assertFalse(heavy.is_alive(self.dead), "the 'dead' pid is still alive")
         self.assertTrue(heavy.is_alive(os.getpid()))
@@ -463,6 +474,19 @@ class WatchTests(unittest.TestCase):
         self.assertLess(next(i for i, l in enumerate(lines) if "RUNNING" in l),
                         next(i for i, l in enumerate(lines) if "QUEUED" in l))
         self.assertTrue(all("QUEUED" not in l or l.index("QUEUED") < 5 for l in lines))
+
+    def test_fit_keeps_the_selected_row_visible(self) -> None:
+        tags = [f"id{n}" for n in range(1, 31)]
+        text = "\n".join(f"[{n}z row {n}" for n in range(1, 31))
+        want = W._wants(tags, "id25")
+        out = W.fit(text, 10, want)
+        self.assertEqual(len(out), 10)
+        self.assertTrue(any("row 25" in l for l in out))
+        self.assertIn("more lines", out[-1])
+        top = W.fit(text, 10, W._wants(tags, "id2"))
+        self.assertIn("row 2", "\n".join(top))
+        last = W.fit(text, 10, W._wants(tags, "id30"))
+        self.assertTrue(any("row 30" in l for l in last))
 
     def test_wide_columns_are_fitted_independently(self) -> None:
         for i in range(30):

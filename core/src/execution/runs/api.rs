@@ -391,6 +391,9 @@ pub enum ResumeError {
     ProposalNotFound,
     ProposalNotPending,
     NotResumable(&'static str),
+    /// A plan-limit pause or the failure breaker stands: the gate's own "try later: " text.
+    /// The proposal stays pending, so the same decision can be repeated.
+    Braked(String),
     /// Inside a job every ending already has an owner — the job's policy — and a decline would go
     /// over it.
     BelongsToAJob,

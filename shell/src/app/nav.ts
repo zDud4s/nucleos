@@ -22,6 +22,7 @@ import {
   Files,
   FolderKanban,
   Gauge,
+  GitBranch,
   Globe,
   Hourglass,
   LayoutDashboard,
@@ -94,6 +95,7 @@ export const NAV: NavGroup[] = [
       */
       { id: "projects", label: "Projects", path: "/projects", icon: FolderKanban },
       { id: "autopilot", label: "Autopilot", path: "/autopilot", icon: Gauge },
+      { id: "trees", label: "Trees", path: "/trees", icon: GitBranch },
       { id: "waiting", label: "Waiting", path: "/waiting", icon: Hourglass, badge: "proposals" },
       { id: "runs", label: "Runs", path: "/runs", icon: Activity },
       /** Trends over the runs above: cost, tokens, gate, deliveries, quota — by UTC day. */

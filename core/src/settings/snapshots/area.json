@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "`area` settings: whether the area principles are studied and examined.",
+  "properties": {
+    "exam": {
+      "default": false,
+      "description": "Exam: trial principles are examined and the verdict promotes or expires them; needs study on. Off by default.",
+      "type": "boolean"
+    },
+    "study": {
+      "default": false,
+      "description": "Study: research agents may study the areas, and principles on trial are shown to agents. Off by default.",
+      "type": "boolean"
+    }
+  },
+  "title": "AreaConfig",
+  "type": "object"
+}

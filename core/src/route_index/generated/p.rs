@@ -495,6 +495,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/projects/{id}/tasks/{task}/approve-paths",
+        purpose: "Post project approve paths.",
+        body: Body::Shapeless("ApprovePathsBody"),
+        handler: "post_project_approve_paths",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/projects/{id}/tasks/{task}/done",
         purpose: "Post project done.",
         body: Body::Shapeless("CloseBody"),

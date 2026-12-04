@@ -514,6 +514,12 @@ async fn approve_action_approval(
                 "this approval cannot resume the run: {reason}"
             )))
         }
+        Err(ResumeError::Braked(reason)) => {
+            tracing::warn!(proposal_id = id, %reason, "approval refused by the launch brake");
+            Err(DecideError::Conflict(format!(
+                "this approval cannot resume the run: {reason}"
+            )))
+        }
         // The approval never returns this, but the `match` is exhaustive.
         Err(ResumeError::BelongsToAJob) => Err(DecideError::Conflict(
             "this run is a job's node, and the job's own policy decides what happens to it"

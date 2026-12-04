@@ -99,6 +99,7 @@ const PROJECT_SCOPED: &[&str] = &[
     "slot_samples",
     "slot_samples_daily",
     "spec_finish_intents",
+    "spec_finish_spec_intents",
     // Only the registry row goes: the files on disk are not touched. Specs with no project never
     // match. `spec_criteria`, `spec_deps` and `spec_questions` have no `project_id` and no foreign
     // key, so neither this list nor VIA_PARENT reaches them: they are written out in `remove`,
@@ -147,10 +148,12 @@ const VIA_PARENT: &[(&str, &str, &str)] = &[
     ("run_knowledge", "run_id", "runs"),
     // The CASCADE would take it anyway; listing it keeps the forget explicit.
     ("run_loadout", "run_id", "runs"),
+    // The owner's path approvals on a ticket (migration 0383). The CASCADE would take them too.
+    ("task_approved_paths", "task_id", "task_claims"),
     // A task claim's event log, owned through its task.
     ("task_claim_events", "task_id", "task_claims"),
     ("task_claim_reports", "task_id", "task_claims"),
-    // The append-only facts journal of a tree job (migration 0355): owned by the project through its
+    // The append-only facts journal of a tree job (migration 0356): owned by the project through its
     // tree job only, like the claim logs above.
     ("tree_journal", "tree_job_id", "tree_jobs"),
 ];
