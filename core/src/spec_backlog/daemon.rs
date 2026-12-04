@@ -875,21 +875,25 @@ where
         if backing_off(&state.pool, &project_id).await {
             continue;
         }
+        // A pass that is only waiting holds no claim, and must not be started a second time.
+        let Some(in_flight) = super::gate::whole_pass(&state.pool, &project_id, &created_at) else {
+            continue;
+        };
         let Some(claim) = super::finish::claim_project(&project_id) else {
             continue;
         };
         let state = state.clone();
         let pass = pass.clone();
-        passes.spawn(async move {
-            // Held until the pass is settled, then free for an owner request to take.
-            let _claim = claim;
+        // The claim is given back while the pass waits on its trees, and for good once it settles.
+        passes.spawn(super::gate::holding(claim, async move {
+            let _in_flight = in_flight;
             let result = pass(state.clone(), project_id.clone()).await;
             // The sweep always runs a whole-project pass.
             let scope = FinishScope::All {
                 project_id: Some(project_id.clone()),
             };
             settle_intent(&state.pool, &project_id, &created_at, &scope, &result).await;
-        });
+        }));
     }
     while let Some(ended) = passes.join_next().await {
         if let Err(error) = ended {
@@ -898,10 +902,14 @@ where
     }
 }
 
-/// One sweep over the finish intents: a whole-project pass for each.
+/// One sweep over the finish intents: the queued single-spec requests first, then a whole-project
+/// pass for each project intent.
 pub async fn sweep_finishes(state: &AppState) {
     run_triage_rules(state).await;
-    sweep_with(state, |state, project_id| async move {
+    let queued = super::gate::sweep_queued(state, |state, spec_id| async move {
+        finish(&state, FinishScope::One { spec_id }).await
+    });
+    let whole = sweep_with(state, |state, project_id| async move {
         finish(
             &state,
             FinishScope::All {
@@ -909,8 +917,9 @@ pub async fn sweep_finishes(state: &AppState) {
             },
         )
         .await
-    })
-    .await;
+    });
+    // Biased: a queued request claims its project before a whole-project pass does.
+    tokio::join!(biased; queued, whole);
 }
 
 /// Runs the triage rules (idempotent) on every sweep: the first run of the process, right after the
@@ -936,7 +945,9 @@ pub async fn run_sweep_loop(state: AppState) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        sweep_finishes(&state).await;
+        // Spawned: a pass can wait on trees for hours, and later sweeps must still run.
+        let state = state.clone();
+        tokio::spawn(async move { sweep_finishes(&state).await });
     }
 }
 
