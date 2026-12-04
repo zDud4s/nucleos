@@ -49,6 +49,16 @@ pub(super) fn routes() -> Router<AppState> {
             "/hooks/devtime-session/opt-in",
             post(crate::hooks::devtime_session_opt_in),
         )
+        // The short summary alone, asked by cwd, and its per-project switch. Like `devtime-session`,
+        // these are in no scope's table.
+        .route(
+            "/hooks/devtime-summary",
+            post(crate::hooks::devtime_summary),
+        )
+        .route(
+            "/hooks/devtime-summary/enabled",
+            post(crate::hooks::devtime_summary_toggle),
+        )
 }
 
 /// `POST /hooks/agent-model`: decides and records the model for one subagent spawn. Always 200.
