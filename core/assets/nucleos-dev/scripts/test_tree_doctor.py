@@ -46,6 +46,11 @@ class DoctorTests(unittest.TestCase):
         for check in report["checks"]:
             self.assertTrue(check["ok"])
 
+    def test_report_carries_the_retirement_note(self):
+        report = tree_doctor.run_checks(Path("/r"), **make_deps())
+        self.assertIn("R1-R5", report["deprecation"])
+        self.assertIn("retired", report["deprecation"])
+
     def test_failure_has_one_cause_line_and_repair(self):
         report = tree_doctor.run_checks(
             Path("/r"), **make_deps(dir_exists=lambda p: p != "/b")
