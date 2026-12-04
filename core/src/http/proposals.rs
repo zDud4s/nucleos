@@ -264,6 +264,10 @@ pub(super) async fn post_proposal_decline_action(
             StatusCode::CONFLICT,
             format!("this run cannot continue: {reason}"),
         )),
+        Err(crate::execution::runs::ResumeError::Braked(reason)) => Err((
+            StatusCode::CONFLICT,
+            format!("this run cannot continue: {reason}"),
+        )),
         Err(crate::execution::runs::ResumeError::Db(error)) => {
             tracing::warn!(proposal_id = id, %error, "declining an action failed");
             Err((

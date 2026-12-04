@@ -99,6 +99,7 @@ const PROJECT_SCOPED: &[&str] = &[
     "slot_samples",
     "slot_samples_daily",
     "spec_finish_intents",
+    "spec_finish_spec_intents",
     // Only the registry row goes: the files on disk are not touched. Specs with no project never
     // match. `spec_criteria`, `spec_deps` and `spec_questions` have no `project_id` and no foreign
     // key, so neither this list nor VIA_PARENT reaches them: they are written out in `remove`,
@@ -152,7 +153,7 @@ const VIA_PARENT: &[(&str, &str, &str)] = &[
     // A task claim's event log, owned through its task.
     ("task_claim_events", "task_id", "task_claims"),
     ("task_claim_reports", "task_id", "task_claims"),
-    // The append-only facts journal of a tree job (migration 0355): owned by the project through its
+    // The append-only facts journal of a tree job (migration 0356): owned by the project through its
     // tree job only, like the claim logs above.
     ("tree_journal", "tree_job_id", "tree_jobs"),
 ];

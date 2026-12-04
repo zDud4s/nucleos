@@ -16,7 +16,7 @@ use super::model::JOB_TERMINAL_STATE;
 use super::node_run::{self, NodeRunError};
 use super::report::{Report, parse_report, render_handoff, report_problems};
 use super::store::{self, StoreError};
-use crate::work_nodes::{self, CloseArgs, Node, NodeError, NodeLimits};
+use crate::work_nodes::{self, CloseArgs, Node, NodeError, NodeLimits, OwnerFields};
 
 /// The longest report the daemon accepts, in non-blank lines: the default of `tree_state.py`.
 pub const REPORT_MAX_LINES: usize = 60;
@@ -193,6 +193,7 @@ pub async fn close_node(
     limits: &NodeLimits,
     report: &str,
     checklist: Option<&str>,
+    owner: Option<&OwnerFields>,
 ) -> Result<Node, CloseError> {
     let node = work_nodes::get(pool, node_id).await?;
     let Some(job_id) = tree_job_of(pool, node_id).await? else {
@@ -240,6 +241,13 @@ pub async fn close_node(
     if !problems.is_empty() {
         return Err(CloseError::Invalid(problems));
     }
+    // Every close state answers the three owner questions; checked before anything is written.
+    // `None` is a close the daemon writes itself (a recovered handoff): it has no owner fields and
+    // leaves a daemon-authored journal entry instead.
+    let checked = match owner {
+        Some(fields) => Some(fields.check(limits)?),
+        None => None,
+    };
 
     let records = holds
         && matches!(
@@ -257,7 +265,7 @@ pub async fn close_node(
         .into());
     }
     if records {
-        return record_report(pool, state_dir, &node, &parsed).await;
+        return record_report(pool, state_dir, &node, &parsed, checked.as_ref()).await;
     }
 
     let dir = state_dir.join("nodes").join(&node.root_id);
@@ -269,7 +277,14 @@ pub async fn close_node(
         summary: parsed.summary.clone(),
         handoff_path: file.to_string_lossy().into_owned(),
     };
-    Ok(work_nodes::close(pool, &node.id, limits, &args).await?)
+    match owner {
+        Some(owner) => Ok(work_nodes::close_owned(pool, &node.id, limits, &args, owner).await?),
+        None => {
+            let closed = work_nodes::close(pool, &node.id, limits, &args).await?;
+            work_nodes::journal_daemon_close(pool, &closed.id).await;
+            Ok(closed)
+        }
+    }
 }
 
 /// Records a valid report on a node that may not close yet, and leaves the node `running`.
@@ -283,6 +298,7 @@ async fn record_report(
     state_dir: &Path,
     node: &Node,
     parsed: &Report,
+    owner: Option<&work_nodes::CheckedOwnerFields>,
 ) -> Result<Node, CloseError> {
     let Some(run_id) = node.run_id.as_deref() else {
         return Err(NodeError::Conflict(format!(
@@ -306,15 +322,34 @@ async fn record_report(
     tokio::fs::create_dir_all(&dir).await?;
     let file = dir.join(format!("{}.md", node.id));
     tokio::fs::write(&file, render_handoff(parsed)).await?;
-    sqlx::query("UPDATE work_nodes SET handoff_path = ? WHERE id = ?")
-        .bind(file.to_string_lossy().into_owned())
-        .bind(&node.id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE work_nodes SET handoff_path = ?, purpose = COALESCE(?, purpose), \
+         what_it_did = COALESCE(?, what_it_did), \
+         what_changes_for_you = COALESCE(?, what_changes_for_you) WHERE id = ?",
+    )
+    .bind(file.to_string_lossy().into_owned())
+    .bind(owner.map(|o| o.purpose.as_str()))
+    .bind(owner.map(|o| o.what_it_did.as_str()))
+    .bind(owner.map(|o| o.what_changes_for_you.as_str()))
+    .bind(&node.id)
+    .execute(pool)
+    .await?;
     node_run::apply(pool, &node.id, "report", run_id, &parsed.status)
         .await
         .map_err(report_error)?;
-    Ok(work_nodes::get(pool, &node.id).await?)
+    let recorded = work_nodes::get(pool, &node.id).await?;
+    // The journal entry is best effort: the report is already recorded and must stand.
+    match owner {
+        Some(owner) => {
+            let mut entry = recorded.clone();
+            entry.status = parsed.status.clone();
+            if let Err(error) = work_nodes::journal_close(pool, &entry, owner).await {
+                tracing::warn!(node = %node.id, %error, "could not write the close journal entry");
+            }
+        }
+        None => work_nodes::journal_daemon_close(pool, &node.id).await,
+    }
+    Ok(recorded)
 }
 
 /// `node_run::apply` only fails on the database or, never here, on the store.
@@ -340,7 +375,16 @@ mod tests {
     use crate::tree_job::model::{BRANCH_STATES, Branch, Manifest};
     use crate::tree_job::report::{OUTCOME_STATUS, parse_report, render_handoff, report_problems};
     use crate::tree_job::store::{self, StoreError, TreeJob};
-    use crate::work_nodes::{self, Node, NodeError, NodeLimits, OpenArgs};
+    use crate::work_nodes::{self, Node, NodeError, NodeLimits, OpenArgs, OwnerFields};
+
+    /// The three owner answers every close carries.
+    fn owner_ok() -> OwnerFields {
+        OwnerFields {
+            purpose: Some("Keeps the journal honest.".to_owned()),
+            what_it_did: Some("Added the close fields.".to_owned()),
+            what_changes_for_you: Some("Closes now explain themselves.".to_owned()),
+        }
+    }
 
     const JOB: &str = "job-1";
     const STAMP: &str = "2026-10-30T10:00:00+00:00";
@@ -410,6 +454,7 @@ mod tests {
                 &NodeLimits::default(),
                 report,
                 checklist,
+                Some(&owner_ok()),
             )
             .await
         }
@@ -772,6 +817,7 @@ mod tests {
             &limits,
             &done_report(&fx.leaf),
             None,
+            Some(&owner_ok()),
         )
         .await
         .unwrap_err();
@@ -782,10 +828,107 @@ mod tests {
         assert_eq!(row.closed_at, None);
 
         let short = report_for(&fx.leaf.id, &fx.leaf.root_id, "done", "none", "Done.");
-        let closed = close_node(&fx.pool, state_dir, &fx.leaf.id, &limits, &short, None)
+        let closed = close_node(
+            &fx.pool,
+            state_dir,
+            &fx.leaf.id,
+            &limits,
+            &short,
+            None,
+            Some(&owner_ok()),
+        )
+        .await
+        .unwrap();
+        fx.assert_closed(&fx.leaf, &closed, &short).await;
+    }
+
+    // --- Owner fields: every close state answers the three questions ---------------------------
+
+    #[tokio::test]
+    async fn a_close_without_owner_fields_is_refused_naming_every_missing_one() {
+        let fx = Fixture::new(None).await;
+        let error = close_node(
+            &fx.pool,
+            fx.dir.path(),
+            &fx.leaf.id,
+            &NodeLimits::default(),
+            &done_report(&fx.leaf),
+            None,
+            Some(&OwnerFields {
+                purpose: Some("   ".to_owned()),
+                ..OwnerFields::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+        let text = error.to_string();
+        for field in ["purpose", "what_it_did", "what_changes_for_you"] {
+            assert!(text.contains(field), "{field} missing from {text:?}");
+        }
+        fx.assert_untouched(&fx.leaf).await;
+    }
+
+    #[tokio::test]
+    async fn an_owner_field_over_the_limit_is_refused_for_every_close_state() {
+        for outcome in ["done", "failed", "blocked", "handoff"] {
+            let fx = Fixture::new(None).await;
+            let report = report_for(&fx.leaf.id, &fx.leaf.root_id, outcome, "none", SUMMARY);
+            let owner = OwnerFields {
+                what_it_did: Some("x".repeat(301)),
+                ..owner_ok()
+            };
+            let error = close_node(
+                &fx.pool,
+                fx.dir.path(),
+                &fx.leaf.id,
+                &NodeLimits::default(),
+                &report,
+                None,
+                Some(&owner),
+            )
+            .await
+            .unwrap_err();
+
+            assert_eq!(
+                error.status_code(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{outcome}"
+            );
+            assert!(error.to_string().contains("what_it_did"), "{outcome}");
+            fx.assert_untouched(&fx.leaf).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_valid_close_stores_the_owner_fields_and_writes_a_journal_close_entry() {
+        let fx = Fixture::new(None).await;
+        let closed = fx
+            .send(&fx.leaf, &done_report(&fx.leaf), None)
             .await
             .unwrap();
-        fx.assert_closed(&fx.leaf, &closed, &short).await;
+
+        let row: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT purpose, what_it_did, what_changes_for_you FROM work_nodes WHERE id = ?",
+        )
+        .bind(&closed.id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        let owner = owner_ok();
+        assert_eq!(row.0, owner.purpose);
+        assert_eq!(row.1, owner.what_it_did);
+        assert_eq!(row.2, owner.what_changes_for_you);
+
+        let kind: String = sqlx::query_scalar(
+            "SELECT kind FROM tree_journal WHERE node_id = ? AND kind = 'close'",
+        )
+        .bind(&closed.id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(kind, "close");
     }
 
     // --- Behaviour 3: the report must be this node's ------------------------------------------
@@ -1167,6 +1310,7 @@ mod tests {
             &NodeLimits::default(),
             &report,
             None,
+            Some(&owner_ok()),
         )
         .await;
 
@@ -1321,6 +1465,7 @@ mod tests {
             &NodeLimits::default(),
             &report,
             None,
+            Some(&owner_ok()),
         )
         .await
         .unwrap_err();
