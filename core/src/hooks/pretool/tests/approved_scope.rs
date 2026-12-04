@@ -122,7 +122,10 @@ async fn memory_decisions_plans_and_specs_stay_refused_even_when_approved() {
             decision.reason
         );
         assert_eq!(
-            classifier::approvable_target(&format!("C:/work/repo/{file}"), Path::new("C:/work/repo")),
+            classifier::approvable_target(
+                &format!("C:/work/repo/{file}"),
+                Path::new("C:/work/repo")
+            ),
             None,
             "{file}"
         );

@@ -125,9 +125,7 @@ async fn judge(
     else {
         return Err(Failed::NotListed(target));
     };
-    let owned = declared_paths(&state.pool, run_id)
-        .await
-        .map_err(lookup)?;
+    let owned = declared_paths(&state.pool, run_id).await.map_err(lookup)?;
     let shared = crate::node_scope::project_limits(&state.pool, Some(project_id))
         .await
         .shared_files;
