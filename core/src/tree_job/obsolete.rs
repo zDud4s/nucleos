@@ -200,6 +200,10 @@ fn verdict(
     if job.state == JOB_TERMINAL_STATE {
         return Some(tree_end_reason(job));
     }
+    // A paused landing's question: the root is closed meanwhile, and `land_owner` closes it itself.
+    if id.starts_with(super::land_owner::ID_PREFIX) {
+        return None;
+    }
     if id.starts_with(PENDING_PREFIX) {
         return (!pending_record_matches(job, id))
             .then(|| "the pending start no longer exists".to_owned());

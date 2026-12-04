@@ -269,6 +269,7 @@ pub(super) async fn check(
             || has_open_decision(state, &job).await?
             || paused_on_quota(state, &job, now).await?
             || waits_on_verify(&progress)
+            || super::land_owner::waiting(pool, &job).await?
         {
             return Ok(());
         }
