@@ -653,9 +653,9 @@ impl NucleosTools {
         description = "Update a work node: its status, a decision to record, or the peak context \
                        size it has reached. Only the fields you pass change. widen_paths: globs \
                        you need beyond your owned paths; accepted unless a sibling owns them. \
-                       log: one optional journal line {kind: tentei|falhou|decidi|nota, text of \
-                       at most 300 characters}; a longer text is refused, never shortened, and a \
-                       node may write at most 50."
+                       log {kind, text}: one journal entry for a node of a tree job; kind is \
+                       tried, failed, decided or note, text at most 300 characters (longer is \
+                       refused, never cut), at most 50 entries per node."
     )]
     pub(super) async fn node_update(
         &self,
@@ -679,7 +679,7 @@ impl NucleosTools {
                         "context_peak": context_peak,
                         "widen_paths": widen_paths,
                         "pointers": pointers,
-                        "log": log,
+                        "log": log.map(|l| serde_json::json!({"kind": l.kind, "text": l.text})),
                     }),
                 )
                 .await,
@@ -689,9 +689,10 @@ impl NucleosTools {
     #[tool(
         description = "Close a work node with a final status and a summary of at most 1500 \
                        characters (longer is refused). handoff_path must be a file that exists. \
-                       Every status also needs para_que_serve, o_que_fez and o_que_muda_para_ti, \
-                       one sentence each of at most 300 characters; a missing or longer one is \
-                       refused by name and you repeat the call."
+                       Every status (done, failed, blocked, handoff) also needs purpose, \
+                       what_it_did and what_changes_for_you, one sentence each of at most 300 \
+                       characters; a missing or longer one is refused by name and you repeat the \
+                       call."
     )]
     pub(super) async fn node_close(
         &self,
@@ -700,9 +701,9 @@ impl NucleosTools {
             status,
             summary,
             handoff_path,
-            para_que_serve,
-            o_que_fez,
-            o_que_muda_para_ti,
+            purpose,
+            what_it_did,
+            what_changes_for_you,
         }): Parameters<NodeCloseParams>,
     ) -> String {
         json_result(
@@ -713,9 +714,9 @@ impl NucleosTools {
                         "status": status,
                         "summary": summary,
                         "handoff_path": handoff_path,
-                        "para_que_serve": para_que_serve,
-                        "o_que_fez": o_que_fez,
-                        "o_que_muda_para_ti": o_que_muda_para_ti,
+                        "purpose": purpose,
+                        "what_it_did": what_it_did,
+                        "what_changes_for_you": what_changes_for_you,
                     }),
                 )
                 .await,
