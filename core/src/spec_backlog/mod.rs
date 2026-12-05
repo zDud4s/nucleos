@@ -6,6 +6,7 @@ mod backoff;
 mod cancel;
 pub mod criteria;
 mod daemon;
+mod dep_path;
 pub mod deps;
 pub mod estado;
 pub mod extract;
