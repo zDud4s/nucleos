@@ -807,10 +807,11 @@ fn tree_route_id<'a>(path: &'a str, head: &str, tail: &str) -> Option<&'a str> {
 }
 
 /// Whether a run key bound to a tree node may use a tree or node route. Admits exactly
-/// `POST /trees/{id}/branch_start` for its own tree, `PATCH /nodes/{id}` and `POST /nodes/{id}/close`
-/// for the node it is bound to (`work_nodes.run_id`, text), and `POST /nodes` when that node is an
-/// orchestrator (the handler then requires `parent_id` to be that node). Everything else, every
-/// error and a run bound to no node is refused: the binding is the credential. `grants` stays pure.
+/// `GET /trees/{id}` and `POST /trees/{id}/branch_start` for its own tree, `PATCH /nodes/{id}` and
+/// `POST /nodes/{id}/close` for the node it is bound to (`work_nodes.run_id`, text), and
+/// `POST /nodes` when that node is an orchestrator (the handler then requires `parent_id` to be that
+/// node). Everything else, every error and a run bound to no node is refused: the binding is the
+/// credential. `grants` stays pure.
 async fn tree_run_admits(
     pool: &sqlx::SqlitePool,
     scope: &Scope,
@@ -821,7 +822,9 @@ async fn tree_run_admits(
     let Scope::Run(run_id) = scope else {
         return false;
     };
-    let tree_route = *method == Method::POST && matched == "/trees/{id}/branch_start";
+    let status_route = *method == Method::GET && matched == "/trees/{id}";
+    let start_route = *method == Method::POST && matched == "/trees/{id}/branch_start";
+    let tree_route = status_route || start_route;
     let update_route = *method == Method::PATCH && matched == "/nodes/{id}";
     let close_route = *method == Method::POST && matched == "/nodes/{id}/close";
     let open_route = *method == Method::POST && matched == "/nodes";
@@ -842,7 +845,8 @@ async fn tree_run_admits(
             .any(|(_, _, kind)| kind == crate::work_nodes::KIND_ORCHESTRATOR);
     }
     if tree_route {
-        let Some(tree) = tree_route_id(path, "/trees/", "/branch_start") else {
+        let tail = if start_route { "/branch_start" } else { "" };
+        let Some(tree) = tree_route_id(path, "/trees/", tail) else {
             return false;
         };
         for (_, root_id, _) in &bound {
@@ -1206,8 +1210,8 @@ pub async fn require_token(
     {
         allowed = loadout_admits(&state.pool, &scope, req.method(), matched, req.headers()).await;
     }
-    // The tree-run door: an autonomous tree run's key on its own tree's branch_start and on its
-    // own node's update and close, decided by the run's `work_nodes` binding.
+    // The tree-run door: an autonomous tree run's key on its own tree's status and branch_start
+    // and on its own node's update and close, decided by the run's `work_nodes` binding.
     if !allowed
         && device.is_none()
         && let Some(matched) = route.as_deref()
@@ -1498,6 +1502,7 @@ mod tests {
             .route("/loadout/tool-requests", post(|| async {}))
             // Mounted so the tree-run door's refusals are not 404s.
             .route("/trees", post(|| async {}))
+            .route("/trees/{id}", get(|| async {}))
             .route("/trees/{id}/branch_start", post(|| async {}))
             .route("/nodes", post(|| async {}))
             .route("/nodes/active", get(|| async {}))
@@ -3302,6 +3307,47 @@ mod tests {
             status_with_json(&app, "POST", "/trees/no-such-tree/branch_start", &key).await,
             StatusCode::FORBIDDEN,
             "a tree that does not exist"
+        );
+    }
+
+    /// A run bound to a node of tree X, the root node's included, reads `/trees/X` and is refused
+    /// (403) on another tree, an unknown one, and every tree when it is bound to no node.
+    #[tokio::test]
+    async fn tree_run_key_may_read_the_status_of_its_own_tree_only() {
+        let state = test_state("owner-token").await;
+        let app = protected_router(state.clone());
+        seed_tree(&state, "tree-x", "root-x").await;
+        seed_tree(&state, "tree-y", "root-y").await;
+        let leaf = tree_run_key(&state, "leaf-x", "root-x", "tree-x").await;
+        let (root_run, root) = running_run_with_token(&state).await;
+        sqlx::query("UPDATE work_nodes SET run_id = ? WHERE id = 'root-x'")
+            .bind(root_run.to_string())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (_, unbound) = running_run_with_token(&state).await;
+
+        for key in [&leaf, &root] {
+            assert_eq!(
+                status_with_json(&app, "GET", "/trees/tree-x", key).await,
+                StatusCode::OK,
+                "its own tree"
+            );
+            assert_eq!(
+                status_with_json(&app, "GET", "/trees/tree-y", key).await,
+                StatusCode::FORBIDDEN,
+                "another tree"
+            );
+            assert_eq!(
+                status_with_json(&app, "GET", "/trees/no-such-tree", key).await,
+                StatusCode::FORBIDDEN,
+                "a tree that does not exist"
+            );
+        }
+        assert_eq!(
+            status_with_json(&app, "GET", "/trees/tree-x", &unbound).await,
+            StatusCode::FORBIDDEN,
+            "a run bound to no node"
         );
     }
 
