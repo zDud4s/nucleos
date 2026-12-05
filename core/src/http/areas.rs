@@ -337,7 +337,10 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(monthly, vec![("coding".to_owned(), "2026-12".to_owned(), 2)]);
+        assert_eq!(
+            monthly,
+            vec![("coding".to_owned(), "2026-12".to_owned(), 2)]
+        );
     }
 
     #[tokio::test]
