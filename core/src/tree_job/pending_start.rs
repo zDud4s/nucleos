@@ -144,12 +144,25 @@ fn fifo_order(pending: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)
 }
 
 /// How a replay ended, as far as the queue is concerned.
+#[derive(Debug, PartialEq)]
 enum Replay {
-    /// Started, failed for good, dropped or waiting on its base: the next record may be tried.
+    /// Started, failed for good, dropped, or waiting on its base or on something that is about this
+    /// start alone: the next record may be tried.
     Settled,
-    /// Admission still refuses it (a slot, the disk or a project-wide cap): the records behind it
+    /// Capacity still refuses it (a slot, the disk or a project-wide cap): the records behind it
     /// wait too.
     Refused,
+}
+
+/// PURE: what a replay answered `queued` means for the records behind it. A refusal for capacity
+/// (a cap, a slot, the disk) makes them wait too, so none jumps the queue; one marked
+/// `capacity: false` is about this start alone and lets them be tried.
+fn queued_replay(body: &Value) -> Replay {
+    if body["capacity"] == json!(false) {
+        Replay::Settled
+    } else {
+        Replay::Refused
+    }
 }
 
 /// The admission a new branch of `layer` would get from `manifest` right now: the project's disk,
@@ -277,8 +290,7 @@ async fn retry_pending_start(
             set_waits_for_base(pool, &job.id, name, base).await?;
             return Ok(Replay::Settled);
         }
-        // A project-wide cap (or a slot taken since the check above) is full.
-        return Ok(Replay::Refused);
+        return Ok(queued_replay(&body));
     }
 
     // A record with a decision goes on to answer it, whatever it also waited for.
@@ -799,6 +811,15 @@ mod tests {
         let created: Value = serde_json::from_slice(&bytes).unwrap();
         let root = created["root_node_id"].as_str().unwrap().to_owned();
         (state, container, root)
+    }
+
+    #[test]
+    fn only_a_capacity_refusal_holds_the_queue_behind_it() {
+        assert_eq!(queued_replay(&json!({"queued": true})), Replay::Refused);
+        assert_eq!(
+            queued_replay(&json!({"queued": true, "capacity": false})),
+            Replay::Settled
+        );
     }
 
     #[test]
