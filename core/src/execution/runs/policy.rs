@@ -14,12 +14,14 @@ pub(super) const MAX_AUTONOMOUS_ATTEMPTS: u32 = 2;
 /// own scoped key (`auth::mint_run_token`), orchestrator turns an `assistant:` key
 /// (`sandbox::assistant_routes::mint_assistant_token`), and no caller holds the control token.
 /// `artifacts` is `Some` only for a node of a job; `capacity` is the speed/ceiling contract every
-/// session is handed, set here so no launcher can forget it.
+/// session is handed, set here so no launcher can forget it. `vip` marks a run of a VIP tree: it
+/// sets `NUCLEOS_HEAVY_PRIO=-1` so the heavy broker lets its commands queue-jump.
 pub fn run_env(
     token: &str,
     id: i64,
     artifacts: Option<&std::path::Path>,
     capacity: crate::speed::Capacity,
+    vip: bool,
 ) -> Vec<(String, String)> {
     let mut env = vec![
         // Derived, never written out again: a literal lets the daemon bind one port and send its
@@ -38,8 +40,34 @@ pub fn run_env(
         ));
     }
     env.extend(capacity.env());
+    if vip {
+        env.push((HEAVY_PRIO_ENV.to_string(), "-1".to_string()));
+    }
     env
 }
+
+/// Whether run `run_id` is a node of a VIP tree: the tree job of the work node bound to the run
+/// carries `priority`. Fails open (`false`): a storage error or a run outside a tree is not VIP.
+pub async fn run_is_vip(pool: &sqlx::SqlitePool, run_id: i64) -> bool {
+    let job_id: Option<String> = sqlx::query_scalar(
+        "SELECT tree_job_id FROM work_nodes WHERE run_id = ? AND tree_job_id IS NOT NULL LIMIT 1",
+    )
+    .bind(run_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let Some(job_id) = job_id else {
+        return false;
+    };
+    matches!(
+        crate::tree_job::store::load(pool, &job_id).await,
+        Ok(Some(job)) if crate::tree_job::http::is_vip(&job.manifest)
+    )
+}
+
+/// The env var the heavy broker reads for a queue-jumping priority (`heavy.py --prio`).
+pub const HEAVY_PRIO_ENV: &str = "NUCLEOS_HEAVY_PRIO";
 
 pub struct JobNodeMcp {
     pub(super) path: std::path::PathBuf,

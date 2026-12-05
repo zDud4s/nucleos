@@ -3289,6 +3289,26 @@ mod tests {
         assert!(body["project_id"].is_null(), "{body}");
     }
 
+    /// `priority` reaches the daemon body as a boolean: true when asked, false when left out.
+    #[test]
+    fn tree_launch_body_carries_priority() {
+        let mut args = serde_json::json!({
+            "id": "tree-3",
+            "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
+            "feature_branch": "feat/tree",
+            "project_root": "C:/repo",
+            "priority": true,
+        });
+        let params: TreeLaunchParams = serde_json::from_value(args.clone()).unwrap();
+        assert_eq!(params.into_body()["priority"], serde_json::json!(true));
+
+        args.as_object_mut().unwrap().remove("priority");
+        let params: TreeLaunchParams = serde_json::from_value(args).unwrap();
+        assert_eq!(params.into_body()["priority"], serde_json::json!(false));
+    }
+
     /// `after` is forwarded as the JSON key `after` when given, and is null when left out.
     #[test]
     fn tree_launch_sends_after() {

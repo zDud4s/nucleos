@@ -354,6 +354,8 @@ pub async fn resume_for_correction(
             correction,
             None,
             crate::speed::Capacity::solo(),
+            // A correction runs in a worktree of its own, outside any tree.
+            false,
         ),
         steerable != 0,
         run_timeout_for_mode(state.run_timeout, "worktree"),
@@ -849,6 +851,8 @@ pub(super) async fn continue_paused_run(
     );
     // Taken before `prompt` moves into the launch.
     let prompt_for_route = prompt.clone();
+    // Read before the launch closure, which is sync.
+    let vip = job_id.is_some() && super::run_is_vip(&state.pool, resume_id).await;
     // This launch is the owner's answer, so the exec gate holds it to a pause and not to the caps.
     super::limit_brake::in_owner_approval(|| {
         spawn_run(
@@ -889,6 +893,7 @@ pub(super) async fn continue_paused_run(
                     })
                     .as_deref(),
                 crate::speed::Capacity::solo(),
+                vip,
             ),
             // Inherited from the run being resumed, like the handoff successor's. The row above carries
             // the same value, so the launch listens exactly when `post_run_message` will admit a turn.

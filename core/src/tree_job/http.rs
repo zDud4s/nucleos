@@ -131,7 +131,9 @@ fn now() -> String {
 
 use super::slots::LIVE_STATES;
 pub use super::slots::{apply_global_cap, branch_admission, overlap_outside_base_chain};
-pub(crate) use super::slots::{global_cap, global_cap_reached, project_live_branches};
+pub(crate) use super::slots::{
+    apply_project_cap, global_cap, global_cap_reached, is_vip, project_live_branches,
+};
 #[cfg(test)]
 use super::slots::{global_cap_from_yaml, slot_holding_branches};
 pub(super) use super::slots::{live_code_branches, tree_limits};
@@ -197,6 +199,10 @@ struct TreeBody {
     /// Stored in the manifest (`extra["engine"]`) so a relaunch resolves the same pins.
     #[serde(default)]
     engine: Option<crate::engines::choice::EngineArg>,
+    /// Owner VIP lane: the tree starts now, ahead of every queue, and counts against
+    /// `tree.max_live_vip`. Stored in the manifest (`extra["priority"]`).
+    #[serde(default)]
+    priority: bool,
 }
 
 /// The manifest key the launch's engine map is stored under.
@@ -374,6 +380,11 @@ async fn post_tree(
     manifest.extra.insert("landing".to_owned(), json!(land));
     if let Some(engine) = &engine {
         manifest.extra.insert(ENGINE_KEY.to_owned(), json!(engine));
+    }
+    if body.priority {
+        manifest
+            .extra
+            .insert(super::slots::PRIORITY_KEY.to_owned(), json!(true));
     }
     if let Some((pred_id, reason)) = &waiting_reason {
         manifest.extra.insert(
@@ -750,13 +761,7 @@ async fn post_branch(
         max_live,
         &sizes,
     );
-    let project_live = project_live_branches(&state.pool, &job.manifest.project_root).await;
-    let admission = apply_global_cap(
-        admission,
-        &layer,
-        project_live,
-        global_cap(&job.manifest.project_root),
-    );
+    let admission = apply_project_cap(&state.pool, &job.manifest, admission, &layer).await;
     let admission = global_leaf_gate(&state.pool, &job.manifest, &name, &layer, admission).await;
     if !admission.admit {
         let error = format!("branch not admitted: {}", admission.reasons.join("; "));
@@ -1575,6 +1580,44 @@ mod tests {
         let manifest = manifest_of("tree-1", live_branches(CAP - 1, "building", CORE), &[]);
 
         assert_admitted(&admit(&manifest, PLENTY_GB, &[]));
+    }
+
+    #[test]
+    fn a_vip_tree_is_read_from_the_manifest_priority_flag() {
+        let mut manifest = manifest_of("tree-1", Vec::new(), &[]);
+        assert!(!super::is_vip(&manifest));
+        manifest
+            .extra
+            .insert("priority".to_owned(), serde_json::json!(true));
+        assert!(super::is_vip(&manifest));
+    }
+
+    #[test]
+    fn a_vip_branch_is_admitted_at_the_global_cap_and_refused_over_the_vip_cap() {
+        use crate::tree_job::slots::{apply_vip_cap, vip_cap_from_yaml};
+        let third = manifest_of("tree-3", Vec::new(), &[]);
+        // Nine shared leaves are live, but none is a VIP leaf: the shared cap is not consulted.
+        assert!(apply_vip_cap(admit(&third, PLENTY_GB, &[]), CORE, 0, 4).admit);
+        let refused = apply_vip_cap(admit(&third, PLENTY_GB, &[]), CORE, 4, 4);
+        assert!(!refused.admit);
+        assert!(refused.waitable);
+        assert!(refused.reasons[0].starts_with("max_live_vip:"));
+        assert_eq!(
+            vip_cap_from_yaml(
+                "tree:
+  max_live_vip: 2
+"
+            ),
+            2
+        );
+        assert_eq!(
+            vip_cap_from_yaml(
+                "tree:
+  floor_gb: 0
+"
+            ),
+            4
+        );
     }
 
     #[test]

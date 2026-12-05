@@ -11,8 +11,7 @@ use super::budget::Admission;
 use super::decisions;
 use super::driver::{now, persist};
 use super::http::{
-    DOCS_LAYER, admission_book, apply_global_cap, branch_admission, global_cap, job_lock,
-    live_sizes_gb, project_live_branches, tree_limits,
+    DOCS_LAYER, admission_book, branch_admission, job_lock, live_sizes_gb, tree_limits,
 };
 use super::model::{JOB_TERMINAL_STATE, Manifest};
 use super::store::{self, TreeJob};
@@ -140,9 +139,7 @@ async fn current_admission(
     layer: &str,
 ) -> Result<Admission, String> {
     let admission = tree_admission(manifest, layer).await?;
-    let project_live = project_live_branches(pool, &manifest.project_root).await;
-    let cap = global_cap(&manifest.project_root);
-    Ok(apply_global_cap(admission, layer, project_live, cap))
+    Ok(super::http::apply_project_cap(pool, manifest, admission, layer).await)
 }
 
 /// [`current_admission`] without the project-wide caps: what the tree's own cap and disk say.
