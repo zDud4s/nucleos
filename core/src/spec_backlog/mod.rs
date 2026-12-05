@@ -11,6 +11,7 @@ pub mod finish;
 pub mod http;
 pub mod model;
 pub mod prompts;
+mod rekey;
 mod review;
 pub mod scan;
 pub mod store;
