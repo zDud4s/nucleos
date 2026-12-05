@@ -5,6 +5,7 @@ use std::fmt;
 
 use serde_json::Value;
 
+use crate::spec_backlog::dep_path;
 use crate::spec_backlog::model::{CriterionKind, CriterionStatus, NewCriterion, SpecKind};
 
 /// What the extraction agent returned, validated.
@@ -148,9 +149,9 @@ pub fn parse(raw: &str, known_paths: &[String]) -> Result<Extraction, ParseError
 
     let mut depends_on: Vec<String> = Vec::new();
     for dep in declared_deps {
-        if known_paths.contains(&dep) {
-            if !depends_on.contains(&dep) {
-                depends_on.push(dep);
+        if let Some(known) = dep_path::match_known(&dep, known_paths) {
+            if !depends_on.contains(known) {
+                depends_on.push(known.clone());
             }
         } else {
             questions.push(format!(
@@ -283,6 +284,19 @@ mod tests {
             ParseError::NoJsonBlock
         );
         assert_eq!(parse_err("", &[]), ParseError::NoJsonBlock);
+    }
+
+    #[test]
+    fn prefixed_spelling_of_a_known_spec_raises_no_question() {
+        for spelling in [".ai/specs/known.md", r"specs\known.md", "known.md"] {
+            let raw = serde_json::json!({
+                "kind": "note", "criteria": [], "depends_on": [spelling], "questions": []
+            })
+            .to_string();
+            let extraction = parse_ok(&raw, &known());
+            assert_eq!(extraction.depends_on, vec![KNOWN_DEP.to_owned()]);
+            assert!(extraction.questions.is_empty(), "{spelling}");
+        }
     }
 
     #[test]
