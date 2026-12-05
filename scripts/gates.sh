@@ -196,7 +196,8 @@ run() {
 #   NUCLEOS_GATE_SKIP_CLIPPY    `1` skips the `core: clippy` step. Only the verify executor sets it,
 #                               on a test unit whose check unit passed for the same tree
 #                               (core/src/verify/skip_clippy.rs); every other caller keeps clippy.
-# gate_build_args sets `gate_args` (flags for a compiling subcommand), gate_threads sets `gate_tt`.
+# gate_build_args [kinds] (comma list of check|build|test, default check) picks the seed donor's kind;
+# it sets `gate_args` (flags for a compiling subcommand), gate_threads sets `gate_tt`.
 # gate_seed_target: a cold warm target dir (no `debug/` yet) gets the registry crates' fingerprints
 # and artifacts from a recent sibling (scripts/gate_seed.py), so ~290 dependencies do not recompile
 # in every new worktree. Once per gate, fail-open, NUCLEOS_GATE_SEED=0 turns it off.
@@ -207,13 +208,13 @@ gate_seed_target() {
   [ "${NUCLEOS_GATE_SEED:-}" != 0 ] || return 0
   local seed_py
   if [ "${OS:-}" = Windows_NT ]; then seed_py="${NUCLEOS_HEAVY_PYTHON:-python}"; else seed_py="${NUCLEOS_HEAVY_PYTHON:-python3}"; fi
-  "$seed_py" "$repo_root/scripts/gate_seed.py" "$NUCLEOS_TARGET_DIR" || true
+  "$seed_py" "$repo_root/scripts/gate_seed.py" "$NUCLEOS_TARGET_DIR" "${1:-check}" || true
   return 0
 }
 
 gate_build_args() {
   gate_args=()
-  gate_seed_target
+  gate_seed_target "${1:-}"
   [ -n "${NUCLEOS_TARGET_DIR:-}" ] && gate_args+=(--target-dir "$NUCLEOS_TARGET_DIR")
   [ -n "${NUCLEOS_GATE_JOBS:-}" ] && gate_args+=(-j "$NUCLEOS_GATE_JOBS")
   return 0
@@ -585,7 +586,7 @@ if [ "$target" = core ] || [ "$target" = all ]; then
 
   run "core: fmt"    . cargo fmt --all -- --check
   # `cargo fmt` compiles nothing and takes no --target-dir, so it needs no flag.
-  gate_build_args
+  gate_build_args check,test
   # NUCLEOS_GATE_SKIP_CLIPPY=1: the verify executor sets it on a test unit whose group's check unit
   # (the same clippy) already passed for this very tree; running it again costs ~6.5 minutes twice.
   if [ "${NUCLEOS_GATE_SKIP_CLIPPY:-}" = 1 ]; then
@@ -945,7 +946,7 @@ if [ "$target" = sandbox ]; then
       print_summary
       exit "$?" ;;
   esac
-  gate_build_args
+  gate_build_args build
   run "sandbox: probe" . cargo run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon --bin nucleos-core -- --sandbox-probe
   if [ -n "$failures" ] || [ -n "$unadmitted" ]; then
     # Not left to `run`: its keep-going mode would still start them.
