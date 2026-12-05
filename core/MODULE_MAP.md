@@ -1014,7 +1014,6 @@ the contract, not a snapshot.
 | `tree_job/autonomy_rules.rs` | The autonomy block every daemon node prompt carries (decide inside your goal, `blocked` only for four reasons, `waits-for: <branch>` marker, defaults for red-on-master tests, MODULE_MAP rows and running out of context) plus the `Spec:` pointer line and `spec_path_from_goal`; pure text. |
 | `tree_job/boot_counter.rs` | The durable per-node count of boot relaunches (`boot_relaunches`, migration 0333): `gate` counts each relaunch `relaunch_resumed` makes, refuses the 4th (`CAP` 3) and asks the owner once; reset by progress (context peak grows) or a real owner answer (`decisions::last_owner_answer_seq`). |
 | `tree_job/branch_size.rs` | Measures the disk a branch's target directory takes (`dir_size_bytes`): a linked root is resolved first, links met inside the walk are not followed. |
-| `tree_job/branch_size.rs` | Measuring the disk a branch's target directory takes: the bytes of its regular files, resolving a linked root and not following links inside. |
 | `tree_job/branch_start.rs` | `POST /trees/{id}/branch_start`, the whole start of one branch in a single idempotent call for the `tree_branch_start` tool: add, open, node, bind, launch. |
 | `tree_job/budget.rs` | Stub, not implemented yet (wave 5): the admission budget of a tree's branches, per layer, with a docs branch costing nothing. |
 | `tree_job/checklist.rs` | The node checklist close rule: a node closes only with all items `[x]` or one `[!]`. No database. |
