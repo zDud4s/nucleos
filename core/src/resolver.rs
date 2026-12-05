@@ -36,8 +36,8 @@ use prompt::resolution_prompt;
 pub(crate) use prompt::denied_tools as resolver_denied_tools;
 use std::ops::ControlFlow;
 
-/// The one-off startup pass of the tickets migration, best-effort and idempotent: it
-/// settles the moot `vcs_requests` rows by the resolver's own rules, then closes with the note
+/// The once-per-boot pass of the tickets migration, off the startup path (it makes git calls per
+/// row), best-effort and idempotent: it settles the moot `vcs_requests` rows by the resolver's own rules, then closes with the note
 /// `legacy_cleanup` the `conflict:` tickets left with no unsettled row and the `direct-write:` ones
 /// older than the TTL. A failure is logged and never stops the daemon.
 pub async fn legacy_cleanup(pool: &sqlx::SqlitePool) {
@@ -79,6 +79,11 @@ const LAUNCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 /// Stopping comes before starting: a tick that minted before it cancelled could spend on a project
 /// already at its ceiling because of work that is about to be cancelled.
 pub async fn run_resolution_loop(state: AppState) {
+    // Before the first tick: `launch_once` must not pick a row this pass is about to settle.
+    let started = std::time::Instant::now();
+    legacy_cleanup(&state.pool).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    tracing::info!(elapsed_ms, "legacy cleanup done");
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     let mut launch_interval = tokio::time::interval(LAUNCH_POLL_INTERVAL);
     let mut refused = Refusals::default();
