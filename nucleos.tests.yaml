@@ -71,6 +71,7 @@ tests:
         - scripts/test-gate-seed.py
         - scripts/build-slot.sh
         - scripts/test-build-slot.py
+        - scripts/tests/test_gates_sandbox_group.py
         - scripts/run-daemon.ps1
         - scripts/test-run-daemon.py
         - scripts/refresh-models.py
@@ -121,6 +122,8 @@ tests:
         - scripts/heavy_failfirst.py
         # Its test, heavy_tests/test_heavy_watch.py, is picked up by the same unittest discovery.
         - scripts/heavy_watch.py
+        - scripts/tree_view.py
+        - scripts/broker_view.py
         - scripts/heavy_tests/
         # The gate script runs the broker's unittest line itself.
         - scripts/gates.sh

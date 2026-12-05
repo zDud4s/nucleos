@@ -1042,6 +1042,8 @@ async fn landing_step(
     parks: &mut Vec<Park>,
 ) -> Result<(), String> {
     let pool = &state.pool;
+    // A landing paused for the owner asks them; one decided elsewhere closes its question.
+    super::land_owner::step(pool, job).await?;
     // A red final verify starts a fix run of the integrated tip; the landing waits for it.
     if super::final_verify::step(state, job, parks).await? {
         return Ok(());
@@ -1071,6 +1073,17 @@ async fn landing_step(
         super::already_landed::finish_if_already_landed(state, job).await?;
         return Ok(());
     }
+    // A start still waiting for a slot has no branch yet: the tree is not complete without it.
+    if job
+        .manifest
+        .extra
+        .get("pending_starts")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|pending| !pending.is_empty())
+    {
+        return Ok(());
+    }
+
     let empty = is_empty_tree(&job.manifest);
     if !empty && check_may_land(&job.manifest).is_err() {
         return Ok(());
@@ -4902,6 +4915,50 @@ pub(super) mod tests {
         let stored = fx.job(JOB).await;
         assert_eq!(pending_starts(&stored), before, "the record is kept");
         assert!(!stored.manifest.branches.contains_key(PENDING_NAME));
+    }
+
+    #[tokio::test]
+    async fn a_pending_start_waits_while_another_tree_fills_the_project_cap() {
+        const JOB: &str = "drv-pending-global-cap";
+        let fx = Fixture::new().await;
+        let mut live = crate::tree_job::model::Branch::new("other", &[], PENDING_LAYER, None);
+        live.state = "building".to_owned();
+        fx.seed_job("drv-pending-cap-holder", vec![live], None)
+            .await;
+        fx.seed_job(JOB, vec![], None).await;
+        let workflow = fx.repo.join(".nucleos").join("workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "tree:\n  base_branch: master\n  floor_gb: 0\n  max_live_branches_global: 1\n",
+        )
+        .unwrap();
+        let mut stored = fx.job(JOB).await;
+        stored.manifest.extra.insert(
+            "pending_starts".to_owned(),
+            json!({ PENDING_NAME: {
+                "caller": root_node_of(JOB),
+                "goal": "Do the work",
+                "prompt": "Do not run.",
+                "paths": ["late/**"],
+                "layer": PENDING_LAYER,
+                "base": null,
+                "congestion": true,
+            }}),
+        );
+        store::update(&fx.state.pool, &stored).await.unwrap();
+        let before = pending_starts(&fx.job(JOB).await);
+
+        fx.tick(JOB, &FakeGate::answering(vec![])).await;
+        fx.tick(JOB, &FakeGate::answering(vec![])).await;
+
+        let stored = fx.job(JOB).await;
+        assert_eq!(pending_starts(&stored), before, "the record is kept");
+        assert!(!stored.manifest.branches.contains_key(PENDING_NAME));
+        assert_ne!(
+            stored.state, "finished",
+            "a waiting start is unfinished work"
+        );
     }
 
     /// A branch an earlier call added and left `queued`, replayed while a project-wide cap is full:

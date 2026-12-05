@@ -405,7 +405,7 @@ async fn a_user_agent_created_at_runtime_is_classified_without_a_restart() {
     );
 }
 
-use super::block::{block_for_agent, build_block, record_shown, truncate_chars};
+use super::block::{block_for_agent, build_block, build_block_with, record_shown, truncate_chars};
 
 async fn seed_area_row(
     pool: &SqlitePool,
@@ -499,10 +499,10 @@ async fn thirty_long_principles_are_capped_by_the_budget_with_an_index_for_the_r
         assert!(line.split_once(": ").unwrap().1.chars().count() <= AREA_PRINCIPLE_CHARS);
     }
     assert!(permanent_part(&block.text).chars().count() <= AREA_TOP_CHARS);
-    // Shown bodies plus the capped title index (AREA_INDEX_TITLES = 20); the tail is dropped and
-    // no promise of a full-text lookup is made.
-    assert_eq!(block.text.matches("\n- p").count(), shown + 20);
-    assert!(block.text.contains("p09") && !block.text.contains("p30"));
+    // Shown bodies plus the title index (AREA_INDEX_TITLES = 50 covers the 30 - shown rest), so
+    // every principle appears once and no promise of a full-text lookup is made.
+    assert_eq!(block.text.matches("\n- p").count(), 30);
+    assert!(block.text.contains("p09") && block.text.contains("p30"));
     assert!(!block.text.contains("Ask for the full text"));
     // The first line is a highest-gain row (p01..p08), not a high green-rate one.
     let first = block.text.lines().nth(1).unwrap();
@@ -530,9 +530,16 @@ async fn short_principles_stop_at_the_top_eight() {
     }
     let block = build_block(&pool, "coding", "anything").await.unwrap();
     assert_eq!(block.shown_ids.len(), AREA_TOP_N);
-    // 8 bodies plus the title index capped at 20 (AREA_INDEX_TITLES), not all 22 remaining.
-    assert_eq!(block.text.matches("\n- p").count(), AREA_TOP_N + 20);
+    // 8 bodies plus the title index listing all 22 remaining (under AREA_INDEX_TITLES = 50).
+    assert_eq!(block.text.matches("\n- p").count(), AREA_TOP_N + 22);
     assert_eq!(block.text.matches(": short body").count(), AREA_TOP_N);
+    let index = block
+        .text
+        .split_once("More principles (titles only):")
+        .unwrap()
+        .1;
+    assert_eq!(index.matches("\n- p").count(), 22);
+    assert!(!index.contains(':'));
 }
 
 #[tokio::test]
@@ -614,10 +621,60 @@ async fn trial_lines_are_at_most_three_on_their_own_cap_and_marked() {
             .await,
         );
     }
-    let block = build_block(&pool, "coding", "x").await.unwrap();
+    let block = build_block_with(&pool, "coding", "x", true).await.unwrap();
     assert_eq!(block.shown_ids.len(), AREA_TOP_N + AREA_TRIAL_LINES);
     assert_eq!(block.text.matches("(on trial) ").count(), 3);
     assert_eq!(&block.shown_ids[AREA_TOP_N..], &trial[..3]);
+}
+
+/// Seeds three permanent and two trial principles in `coding`.
+async fn seed_permanent_and_trial(pool: &SqlitePool) -> (Vec<i64>, Vec<i64>) {
+    let at = "2026-11-30T00:00:00+00:00";
+    let mut permanent = Vec::new();
+    for title in ["perm-a", "perm-b", "perm-c"] {
+        permanent.push(seed_area_row(pool, "coding", title, "kept", false, at).await);
+    }
+    let mut trial = Vec::new();
+    for title in ["trial-a", "trial-b"] {
+        trial.push(seed_area_row(pool, "coding", title, "probation", true, at).await);
+    }
+    (permanent, trial)
+}
+
+#[tokio::test]
+async fn trial_principles_reach_the_prompt_only_while_study_is_on() {
+    let pool = pool().await;
+    let (permanent, trial) = seed_permanent_and_trial(&pool).await;
+
+    // The default (study off): permanents only.
+    let off = build_block(&pool, "coding", "x").await.unwrap();
+    assert_eq!(off.shown_ids.len(), permanent.len());
+    assert!(permanent.iter().all(|id| off.shown_ids.contains(id)));
+    assert!(!off.text.contains("(on trial) ") && !off.text.contains("trial-a"));
+
+    // Study on, whatever the exam says: permanents first, then the trial lines.
+    for exam in [false, true] {
+        let _guard = super::settings::testing::scoped(true, exam);
+        let on = build_block(&pool, "coding", "x").await.unwrap();
+        let want = permanent.len() + trial.len();
+        assert_eq!(on.shown_ids.len(), want, "exam={exam}");
+        assert_eq!(&on.shown_ids[permanent.len()..], &trial[..]);
+        assert_eq!(on.text.matches("(on trial) ").count(), trial.len());
+    }
+
+    // Exam on with study off is not effective: still permanents only.
+    let _guard = super::settings::testing::scoped(false, true);
+    let blocked = build_block(&pool, "coding", "x").await.unwrap();
+    assert_eq!(blocked.shown_ids, off.shown_ids);
+}
+
+#[tokio::test]
+async fn an_area_with_only_trial_principles_has_an_empty_block_while_study_is_off() {
+    let pool = pool().await;
+    let at = "2026-11-30T00:00:00+00:00";
+    seed_area_row(&pool, "coding", "t", "probation", true, at).await;
+    let block = build_block(&pool, "coding", "x").await.unwrap();
+    assert!(block.text.is_empty() && block.shown_ids.is_empty());
 }
 
 #[test]

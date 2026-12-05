@@ -99,6 +99,7 @@ const PROJECT_SCOPED: &[&str] = &[
     "slot_samples",
     "slot_samples_daily",
     "spec_finish_intents",
+    "spec_finish_spec_intents",
     // Only the registry row goes: the files on disk are not touched. Specs with no project never
     // match. `spec_criteria`, `spec_deps` and `spec_questions` have no `project_id` and no foreign
     // key, so neither this list nor VIA_PARENT reaches them: they are written out in `remove`,
@@ -107,6 +108,9 @@ const PROJECT_SCOPED: &[&str] = &[
     "target_watch",
     // Their event log hangs off task_claims (VIA_PARENT below).
     "task_claims",
+    // The project's task metrics (migration 0333): per-project history. The owner's interventions
+    // hang off them and are deleted in `remove`, ahead of the loop.
+    "task_metrics",
     "task_sessions",
     // Jobs with no project never match. `tree_transitions` and `tree_budgets` have no `project_id`
     // and no foreign key, so neither this list nor VIA_PARENT reaches them: they are written out
@@ -147,10 +151,12 @@ const VIA_PARENT: &[(&str, &str, &str)] = &[
     ("run_knowledge", "run_id", "runs"),
     // The CASCADE would take it anyway; listing it keeps the forget explicit.
     ("run_loadout", "run_id", "runs"),
+    // The owner's path approvals on a ticket (migration 0383). The CASCADE would take them too.
+    ("task_approved_paths", "task_id", "task_claims"),
     // A task claim's event log, owned through its task.
     ("task_claim_events", "task_id", "task_claims"),
     ("task_claim_reports", "task_id", "task_claims"),
-    // The append-only facts journal of a tree job (migration 0355): owned by the project through its
+    // The append-only facts journal of a tree job (migration 0356): owned by the project through its
     // tree job only, like the claim logs above.
     ("tree_journal", "tree_job_id", "tree_jobs"),
 ];
@@ -575,6 +581,9 @@ pub async fn remove(
                     SELECT id FROM work_nodes WHERE project_id = ?1 AND id = root_id
                     UNION
                     SELECT root_node_id FROM tree_jobs WHERE project_id = ?1)",
+            // The owner's interventions on a task (migration 0333): no foreign key, like the above.
+            "DELETE FROM task_interventions
+              WHERE task_id IN (SELECT id FROM task_metrics WHERE project_id = ?1)",
         ] {
             forgotten += sqlx::query(sql)
                 .bind(project_id)
@@ -1960,6 +1969,24 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+            sqlx::query(
+                "INSERT INTO task_metrics
+                     (id, project_id, source, size_class, requested_at, created_at, updated_at)
+                 VALUES (?, ?, 'tree', 'small', 'x', 'x', 'x')",
+            )
+            .bind(format!("m-{project}"))
+            .bind(project)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO task_interventions (task_id, kind, at, source, source_ref)
+                 VALUES (?, 'correction', 'x', 'prompt', 'r')",
+            )
+            .bind(format!("m-{project}"))
+            .execute(&pool)
+            .await
+            .unwrap();
         }
 
         remove(&pool, "alpha", true).await.unwrap();
@@ -1968,6 +1995,8 @@ mod tests {
             ("task_claims", 1_i64),
             ("task_claim_events", 1),
             ("task_sessions", 1),
+            ("task_metrics", 1),
+            ("task_interventions", 1),
         ] {
             let left: i64 =
                 sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
@@ -1978,6 +2007,13 @@ mod tests {
                 left, expected,
                 "{table}: alpha's rows must go and bravo's must stay"
             );
+        }
+        for sql in [
+            "SELECT id FROM task_metrics",
+            "SELECT task_id FROM task_interventions",
+        ] {
+            let kept: String = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+            assert_eq!(kept, "m-bravo", "{sql}: the surviving row must be bravo's");
         }
     }
 

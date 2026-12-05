@@ -26,6 +26,13 @@ Unlike a plain `wf-executor`, you write your own handoff and close your own node
 - `node_close` closes **your own node** with a summary of at most 1500 chars; the full handoff
   file is the path your prompt names (normally `<state_dir>/nodes/<root_id>/<node_id>.md`;
   schema `packets/handoff.md`), written with `Write`.
+- `node_update` also takes `log: {kind: tried|failed|decided|note, text}` (text at most 300 chars,
+  no ids or paths as the main content; `decided` means you decided alone) at a failed approach, a
+  choice not in the plan or a workaround. No volume obligation.
+- `node_close` always fills `purpose`, `what_it_did`, `what_changes_for_you` (plain language, at
+  most 300 chars each, no ids or paths as the main content), for every status incl. `failed`,
+  `blocked`, `handoff`. On failure `what_it_did` says what was tried and where it stopped. A refusal
+  names the missing fields: repeat the call with them.
 - `task_report` is for reporting a blocker or a ticket on your task, when your prompt tells you to.
 
 A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`. It fails open only when the check cannot run (broker/spawn/timeout/infra error); when `check_invariants.py` runs and reports a MODULE_MAP.md row missing or misplaced, or a file past its size ceiling, fix it before `node_close` (missing rows: `python scripts/fix_module_map.py`; size overrun: split the file, never raise the baseline silently) and re-run until clean. Never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`. Any other command you need run goes under `## Commands for the root` in your handoff; the controller runs it.

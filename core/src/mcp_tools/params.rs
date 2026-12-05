@@ -29,6 +29,10 @@ pub(super) struct TreeLaunchParams {
     /// Your own id for the job; launching it again replays the stored one.
     pub(super) id: String,
     pub(super) goal: String,
+    /// Required. A short name for the tree, in plain language for the owner (max 120 characters).
+    pub(super) title: String,
+    /// Required. What the tree is for, in plain language for the owner (max 300 characters).
+    pub(super) purpose: String,
     pub(super) feature_branch: String,
     pub(super) project_root: String,
     /// Optional: the daemon finds the project registered with `project_root` when it is omitted.
@@ -64,6 +68,8 @@ impl TreeLaunchParams {
         serde_json::json!({
             "id": self.id,
             "goal": self.goal,
+            "title": self.title,
+            "purpose": self.purpose,
             "feature_branch": self.feature_branch,
             "project_root": self.project_root,
             "project_id": self.project_id,
@@ -618,6 +624,9 @@ pub(super) struct VerifyParams {
     /// The workflow task this verification is for, the same id you pass to `record`, so the
     /// task's verifications can be counted. Optional.
     pub(super) task_id: Option<String>,
+    /// Re-run units this worktree already ended at the same fingerprint, instead of answering with
+    /// that result: for a red caused by the environment, once it is fixed. Absent means false.
+    pub(super) force: Option<bool>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -775,16 +784,17 @@ pub(super) struct NodeUpdateParams {
     pub(super) widen_paths: Option<Vec<String>>,
     /// Files this node should start from (paths); replaces the stored list.
     pub(super) pointers: Option<Vec<String>>,
-    /// One line for the tree's journal. Optional; a node may write at most 50.
-    pub(super) log: Option<NodeLogParam>,
+    /// One journal entry for this node: what you tried, what failed, what you decided, or a note.
+    /// At most 50 entries per node.
+    pub(super) log: Option<NodeLogParams>,
 }
 
-/// One journal line a node writes with `node_update`.
-#[derive(serde::Deserialize, serde::Serialize, rmcp::schemars::JsonSchema)]
-pub(super) struct NodeLogParam {
-    /// One of "tentei" (I tried), "falhou" (it failed), "decidi" (I decided) or "nota" (a note).
+/// One journal entry written through `node_update`.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct NodeLogParams {
+    /// One of `tried`, `failed`, `decided`, `note`.
     pub(super) kind: String,
-    /// The line itself, at most 300 characters. A longer text is refused, never shortened.
+    /// The entry, at most 300 characters. Longer text is refused, not cut.
     pub(super) text: String,
 }
 
@@ -798,13 +808,13 @@ pub(super) struct NodeCloseParams {
     pub(super) summary: String,
     /// A path to the handoff file. It must exist.
     pub(super) handoff_path: String,
-    /// What this work is for, in one sentence of at most 300 characters. Required in every status.
-    pub(super) para_que_serve: String,
-    /// What you did, in one sentence of at most 300 characters. Required in every status.
-    pub(super) o_que_fez: String,
-    /// What changes for the owner, in one sentence of at most 300 characters. Required in every
+    /// What this node is for, in one plain sentence, at most 300 characters. Required in every
     /// status.
-    pub(super) o_que_muda_para_ti: String,
+    pub(super) purpose: String,
+    /// What the node did, at most 300 characters. Required in every status.
+    pub(super) what_it_did: String,
+    /// What changes for the owner because of it, at most 300 characters. Required in every status.
+    pub(super) what_changes_for_you: String,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]

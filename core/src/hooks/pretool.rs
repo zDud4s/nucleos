@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod approved_ticket;
 mod filter_rewrite;
 mod generated_context;
 mod job_tools;
@@ -1173,6 +1174,19 @@ pub(super) async fn pretooluse_decision_from(
             None
         };
         if let Some(sentence) = cannot_wait {
+            // The one lift such a run has: a path the owner approved on its ticket (#483).
+            if classification.action_class == "self-governing-file"
+                && let Some(allow) = approved_ticket::allow(
+                    &state,
+                    &payload,
+                    run_id,
+                    cwd.as_deref(),
+                    project_id.as_deref(),
+                )
+                .await
+            {
+                return Json(allow);
+            }
             tracing::info!(
                 run_id,
                 tool_name = %payload.tool_name,
@@ -1311,8 +1325,8 @@ mod tests {
     };
     use serde_json::json;
 
-    /// `limits("leaf")`: warn 96k, wrap 120k. `limits("orchestrator")`: wrap 150k. Block is 200k.
-    const LEAF_IN_WARN: i64 = 100_000;
+    /// `limits("leaf")`: warn 80k, wrap 100k. `limits("orchestrator")`: warn 100k, wrap 125k. Block is 200k.
+    const LEAF_IN_WARN: i64 = 90_000;
     const LEAF_OVER_WRAP: i64 = 125_000;
     const ORCHESTRATOR_OVER_WRAP: i64 = 155_000;
     const AT_BLOCK: i64 = 200_000;
@@ -2901,6 +2915,137 @@ mod tests {
         let (status, approvals) = run_status_and_action_approvals(&state, run_id).await;
         assert_eq!(status, "awaiting_approval");
         assert_eq!(approvals, 1);
+    }
+
+    const SKILL: &str = ".claude/skills/x/SKILL.md";
+
+    fn skill_write(relative: &str) -> Value {
+        json!({"file_path": format!("C:\\work\\repo\\{relative}"), "content": "text"})
+    }
+
+    /// A ticket held by the job `holder_job`, whose agent-written paths name `SKILL`.
+    async fn seed_ticket(state: &AppState, holder_job: &str) -> i64 {
+        use crate::task_claims::{Holder, HolderKind, NewTask, TaskKind, keys};
+        let new = NewTask {
+            key: keys::normalize("topic:skill-fix", Path::new("/repo")).unwrap(),
+            kind: TaskKind::Declared,
+            title: "fix the skill".to_owned(),
+            detail: json!({}),
+            guard_paths: vec![SKILL.to_owned()],
+            hint_paths: vec![SKILL.to_owned()],
+        };
+        let holder = Holder {
+            kind: HolderKind::Job,
+            id: holder_job.to_owned(),
+            worktree: r"C:\work\repo".to_owned(),
+        };
+        let outcome = crate::task_claims::store::claim(
+            &state.pool,
+            PROJECT,
+            new,
+            &holder,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.is_won());
+        sqlx::query_scalar("SELECT MAX(id) FROM task_claims")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn approve_skill(state: &AppState, ticket: i64) {
+        assert!(
+            crate::task_claims::approved_paths::replace(
+                &state.pool,
+                PROJECT,
+                ticket,
+                &[SKILL.to_owned()],
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap()
+        );
+    }
+
+    /// Refused at the approval gate itself, not by an earlier fence that would let these tests
+    /// pass with the lift broken.
+    fn assert_unapproved(decision: &Decision) {
+        assert_eq!(decision.decision, "deny", "got {:?}", decision.reason);
+        assert!(
+            decision
+                .reason
+                .contains(node_context::TREE_RUN_CANNOT_WAIT_FOR_APPROVAL),
+            "got {:?}",
+            decision.reason
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tree_run_writes_only_the_paths_its_ticket_was_approved_for() {
+        let state = test_state().await;
+        // Not a `docs` branch: that one is fenced to its declared paths before the lift.
+        let run_id = seed_tree_branch_run(&state, "code", &[".claude/**"]).await;
+        let ticket = seed_ticket(&state, &format!("tree-{run_id}")).await;
+
+        // Hint and guard paths alone are agent-written: they approve nothing.
+        let decision = decide(&state, run_id, "Write", skill_write(SKILL)).await;
+        assert_unapproved(&decision);
+
+        approve_skill(&state, ticket).await;
+        let decision = decide(&state, run_id, "Write", skill_write(SKILL)).await;
+        assert_eq!(decision.decision, "allow", "got {:?}", decision.reason);
+
+        for other in [".claude/skills/y/SKILL.md", ".claude/settings.json"] {
+            let decision = decide(&state, run_id, "Write", skill_write(other)).await;
+            assert_unapproved(&decision);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_on_another_holders_ticket_does_not_lift_the_refusal() {
+        let state = test_state().await;
+        let run_id = seed_tree_branch_run(&state, "code", &[".claude/**"]).await;
+        let ticket = seed_ticket(&state, "some-other-job").await;
+        approve_skill(&state, ticket).await;
+
+        let decision = decide(&state, run_id, "Write", skill_write(SKILL)).await;
+        assert_unapproved(&decision);
+    }
+
+    #[tokio::test]
+    async fn a_failed_approval_lookup_refuses_the_write() {
+        let state = test_state().await;
+        let run_id = seed_tree_branch_run(&state, "code", &[".claude/**"]).await;
+        let ticket = seed_ticket(&state, &format!("tree-{run_id}")).await;
+        approve_skill(&state, ticket).await;
+        sqlx::query("DROP TABLE task_approved_paths")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let decision = decide(&state, run_id, "Write", skill_write(SKILL)).await;
+        assert_unapproved(&decision);
+    }
+
+    #[tokio::test]
+    async fn a_resolver_run_writes_a_path_approved_for_the_tree_it_merges() {
+        let state = test_state().await;
+        let node_run = seed_tree_branch_run(&state, "code", &[".claude/**"]).await;
+        let ticket = seed_ticket(&state, &format!("tree-{node_run}")).await;
+        approve_skill(&state, ticket).await;
+        let resolver = seed_run(&state, "worktree", Some(1_000)).await;
+        make_resolver(&state, resolver).await;
+        sqlx::query("UPDATE vcs_requests SET args = ? WHERE resolution_run_id = ?")
+            .bind(r#"{"op":"merge","source":"feature/docs","target":"master"}"#)
+            .bind(resolver)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let decision = decide(&state, resolver, "Write", skill_write(SKILL)).await;
+        assert_eq!(decision.decision, "allow", "got {:?}", decision.reason);
     }
 
     /// Hands `run_id` to an escalated merge as its resolver, as `launch_once` does.

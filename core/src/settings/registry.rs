@@ -1,5 +1,5 @@
 //! The document kinds the settings store knows: a trait that ties a Rust type to a name and a scope kind,
-//! and the table of the documents: the 23 fixed ones plus one `channels/<id>` row per channel manifest.
+//! and the table of the documents: the 24 fixed ones plus one `channels/<id>` row per channel manifest.
 
 use std::sync::LazyLock;
 
@@ -178,6 +178,11 @@ static DOCUMENTS: LazyLock<Vec<DocType>> = LazyLock::new(|| {
         of::<KeepAwakeConfig>(files::KEEP_AWAKE_FILE, "when the daemon restarts"),
         of::<BackgroundConfig>(files::BACKGROUND_FILE, "when the daemon restarts"),
         of::<GitConfig>(files::GIT_FILE, "from the next merge"),
+        // New in the settings store: no legacy file ever held it (the name only satisfies the table).
+        of::<crate::area::settings::AreaConfig>(
+            "area.yaml",
+            "at once — the study loop and the exam read it at each tick, and a prompt reads it when it is built",
+        ),
         of::<CentralConfig>(files::CENTRAL_FILE, "from the next take of a project"),
         of::<DevtimeConfig>(
             files::DEVTIME_FILE,
@@ -411,16 +416,16 @@ mod tests {
     }
 
     #[test]
-    fn there_are_twenty_three_documents_with_unique_names() {
-        // 23 fixed documents plus one `channels/<id>` per manifest.
+    fn there_are_twenty_four_documents_with_unique_names() {
+        // 24 fixed documents plus one `channels/<id>` per manifest.
         let channels = crate::channels::registry::MANIFESTS.len();
         let docs = documents();
-        assert_eq!(docs.len(), 23 + channels);
+        assert_eq!(docs.len(), 24 + channels);
         let names: BTreeSet<_> = docs.iter().map(|doc| doc.name).collect();
-        assert_eq!(names.len(), 23 + channels);
+        assert_eq!(names.len(), 24 + channels);
         assert_eq!(
             docs.iter().filter(|doc| doc.kind == Kind::Machine).count(),
-            18 + channels
+            19 + channels
         );
         let project: Vec<_> = docs
             .iter()

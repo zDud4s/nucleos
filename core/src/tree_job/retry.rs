@@ -190,7 +190,7 @@ pub(super) fn is_broker_unmeasured(reason: &str) -> bool {
 /// broker that gave up (exit 75) or killed a stalled command (exit 76), a pool timeout, or cargo
 /// failing with no diagnostic. A finding that names a compiler error, a panic or a failed test is
 /// the branch's own and never infrastructure, whatever else the output says.
-pub(super) fn is_infra_findings(findings: &str) -> bool {
+pub(crate) fn is_infra_findings(findings: &str) -> bool {
     if infrastructure_failure(findings).is_some() {
         return true;
     }
@@ -612,11 +612,15 @@ pub(super) async fn count_land_attempt(
             return persist(pool, job).await;
         }
     }
-    let count = land_record(job)
+    let mut count = land_record(job)
         .get("count")
         .and_then(Value::as_i64)
         .unwrap_or(0)
         + 1;
+    // The owner said no: submitting again would only ask the same thing, so the root asks now.
+    if reason.contains(crate::execution::vcs::OWNER_REFUSED_REASON) {
+        count = count.max(LAND_ATTEMPTS);
+    }
     set_land_record(job, count, reason);
     persist(pool, job).await?;
     if count >= LAND_ATTEMPTS {
