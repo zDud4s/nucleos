@@ -883,8 +883,8 @@ mod heavy_dir_tests {
         {
             let status = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
+                .arg(link.to_string_lossy().replace('/', "\\"))
+                .arg(target.to_string_lossy().replace('/', "\\"))
                 .status()
                 .expect("mklink should start");
             assert!(status.success(), "mklink /J should not need elevation");
@@ -922,7 +922,10 @@ mod heavy_dir_tests {
         std::fs::write(elsewhere.path().join("keep.txt"), "x").unwrap();
         std::fs::create_dir_all(tree.path().join("shell/src-tauri")).unwrap();
         std::fs::create_dir_all(tree.path().join("site")).unwrap();
-        link_dir(&tree.path().join("shell/src-tauri/target"), elsewhere.path());
+        link_dir(
+            &tree.path().join("shell/src-tauri/target"),
+            elsewhere.path(),
+        );
         link_dir(&tree.path().join("site/node_modules"), elsewhere.path());
 
         assert_eq!(remove_heavy_dirs(tree.path()), 0);
