@@ -318,7 +318,10 @@ pub(crate) async fn project_live_branches(pool: &sqlx::SqlitePool, project_root:
 }
 
 /// [`project_live_branches`] over the VIP trees only.
-pub(crate) async fn project_live_vip_branches(pool: &sqlx::SqlitePool, project_root: &str) -> usize {
+pub(crate) async fn project_live_vip_branches(
+    pool: &sqlx::SqlitePool,
+    project_root: &str,
+) -> usize {
     project_live_scoped(pool, project_root, true).await
 }
 
@@ -377,17 +380,18 @@ pub fn apply_global_cap(
     project_live: usize,
     cap: usize,
 ) -> Admission {
-    apply_cap(admission, layer, project_live, cap, "max_live_branches_global")
+    apply_cap(
+        admission,
+        layer,
+        project_live,
+        cap,
+        "max_live_branches_global",
+    )
 }
 
 /// The VIP counterpart of [`apply_global_cap`]: `vip_live` counts only VIP leaves and `cap` is
 /// `tree.max_live_vip`; the refusal starts with `max_live_vip`.
-pub fn apply_vip_cap(
-    admission: Admission,
-    layer: &str,
-    vip_live: usize,
-    cap: usize,
-) -> Admission {
+pub fn apply_vip_cap(admission: Admission, layer: &str, vip_live: usize, cap: usize) -> Admission {
     apply_cap(admission, layer, vip_live, cap, "max_live_vip")
 }
 
@@ -424,9 +428,7 @@ fn apply_cap(
     admission.disk_only = false;
     admission.reasons.insert(
         0,
-        format!(
-            "{label}: {project_live} leaves are live in the project, the limit is {cap}"
-        ),
+        format!("{label}: {project_live} leaves are live in the project, the limit is {cap}"),
     );
     admission
 }

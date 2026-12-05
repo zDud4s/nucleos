@@ -206,7 +206,14 @@ pub fn leaf_limit_verdict(
     live: usize,
     limit: usize,
 ) -> Admission {
-    limit_verdict(admission, branch_name, layer, live, limit, LEAF_LIMIT_REASON)
+    limit_verdict(
+        admission,
+        branch_name,
+        layer,
+        live,
+        limit,
+        LEAF_LIMIT_REASON,
+    )
 }
 
 /// Starts every refusal of the VIP leaf limit (`tree.max_live_vip`).

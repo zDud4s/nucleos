@@ -1602,12 +1602,22 @@ mod tests {
         assert!(!refused.admit);
         assert!(refused.waitable);
         assert!(refused.reasons[0].starts_with("max_live_vip:"));
-        assert_eq!(vip_cap_from_yaml("tree:
+        assert_eq!(
+            vip_cap_from_yaml(
+                "tree:
   max_live_vip: 2
-"), 2);
-        assert_eq!(vip_cap_from_yaml("tree:
+"
+            ),
+            2
+        );
+        assert_eq!(
+            vip_cap_from_yaml(
+                "tree:
   floor_gb: 0
-"), 4);
+"
+            ),
+            4
+        );
     }
 
     #[test]
