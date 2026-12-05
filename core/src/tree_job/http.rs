@@ -471,6 +471,9 @@ async fn get_tree(
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let open_decisions =
         super::decisions_view::decisions_view(&state.pool, &job, &mut manifest).await?;
+    super::stalled::refresh_gate_views(&state.pool, &job.manifest, &mut manifest)
+        .await
+        .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let nodes = crate::tree_job::nesting::describe_nodes(&state.pool, &job.manifest)
         .await
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
@@ -1778,7 +1781,7 @@ mod tests {
         let state = test_state().await;
         let fixing = with_node(branch(BRANCH, "fixing", CORE, &[CODE_PATH], None), NODE);
         seed_job(&state.pool, JOB, "open", vec![fixing], &[]).await;
-        // Its run ended: the node still names it, but the run is no longer live.
+        // Its run ended: the node still names it, but the run is not live.
         give_node_a_run(&state.pool, NODE, "completed").await;
 
         let live = project_live_branches(&state.pool, &project_root()).await;
