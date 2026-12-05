@@ -84,17 +84,31 @@ pub(super) fn sweep_all(
     machine_root: &Path,
     config: &VerifyConfig,
 ) -> Vec<PathBuf> {
+    sweep_all_counted(executor, homes, machine_root, config).0
+}
+
+/// [`sweep_all`], also summing what each home's sweep skipped.
+pub(super) fn sweep_all_counted(
+    executor: &Executor,
+    homes: &[PathBuf],
+    machine_root: &Path,
+    config: &VerifyConfig,
+) -> (Vec<PathBuf>, warm::Skipped) {
     let mut removed = Vec::new();
+    let mut skipped = warm::Skipped::default();
     for home in homes {
         let caps = sweep_caps(home, machine_root, config);
-        removed.extend(warm::sweep(
+        let (gone, skips) = warm::sweep_counted(
             home,
             &caps,
             &|dir| executor.try_reserve_removal(dir),
             &|dir| executor.release_removal(dir),
-        ));
+        );
+        removed.extend(gone);
+        skipped.in_use += skips.in_use;
+        skipped.fresh += skips.fresh;
     }
-    removed
+    (removed, skipped)
 }
 
 /// One warm-state sweep, off the async threads. `_running` is released when it ends.
@@ -108,13 +122,17 @@ pub(super) async fn sweep_once(executor: Arc<Executor>, _running: Sweeping) {
     let guard = Arc::clone(&executor);
     let result = tokio::task::spawn_blocking(move || {
         let homes = sweep_homes(&home, &machine_root);
-        sweep_all(&guard, &homes, &machine_root, &config)
+        sweep_all_counted(&guard, &homes, &machine_root, &config)
     })
     .await;
     match result {
-        Ok(removed) if !removed.is_empty() => {
+        Ok((removed, skipped))
+            if !removed.is_empty() || skipped.in_use > 0 || skipped.fresh > 0 =>
+        {
             tracing::info!(
                 count = removed.len(),
+                skipped_in_use = skipped.in_use,
+                skipped_fresh = skipped.fresh,
                 "verify executor: warm sweep removed dirs"
             );
         }

@@ -47,7 +47,7 @@ const POLL: Duration = Duration::from_millis(500);
 const IDLE_POLL: Duration = Duration::from_secs(30);
 /// How often the orphan reaper runs on its own, whatever `start_ready` is doing.
 const REAP_EVERY: Duration = Duration::from_secs(60);
-const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
+const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 /// The first sweep after start, so a restart reclaims what piled up without waiting `SWEEP_EVERY`.
 const FIRST_SWEEP_AFTER: Duration = Duration::from_secs(2 * 60);
 /// How often a unit looks again at a warm dir the sweep is removing.
@@ -2203,6 +2203,41 @@ mod tests {
         let removed = sweep_all(&ex, &homes, machine.path(), &ex.config);
         assert_eq!(removed, vec![orphan.clone()]);
         assert!(!orphan.exists());
+    }
+
+    #[tokio::test]
+    async fn a_sweep_over_the_cap_skips_a_held_dir_and_reports_it() {
+        use super::warm_sweep::sweep_all_counted;
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let config = VerifyConfig {
+            disk_cap_gb: 0,
+            ..VerifyConfig::default()
+        };
+        let ex = Executor::new(test_pool().await, config, Some(root.path().to_path_buf()));
+        let make = |id: &str| {
+            let dir = root.path().join("warm/proj").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(warm::MARKER_WORKTREE), wt.path().to_string_lossy().as_ref())
+                .unwrap();
+            std::fs::write(dir.join(warm::MARKER_USED), "10").unwrap();
+            std::fs::write(dir.join("data"), vec![0u8; 100]).unwrap();
+            dir
+        };
+        let held = make("held");
+        let free = make("free");
+        ex.lock().in_use.insert(held.clone(), 1);
+
+        let homes = vec![root.path().to_path_buf()];
+        let (removed, skipped) = sweep_all_counted(&ex, &homes, root.path(), &ex.config);
+        assert_eq!(removed, vec![free.clone()]);
+        assert_eq!(skipped.in_use, 1);
+        assert!(held.exists() && !free.exists());
+
+        // Once the unit lets go, the next sweep reclaims the dir.
+        ex.lock().in_use.clear();
+        let (removed, _) = sweep_all_counted(&ex, &homes, root.path(), &ex.config);
+        assert_eq!(removed, vec![held.clone()]);
     }
 
     #[tokio::test]
