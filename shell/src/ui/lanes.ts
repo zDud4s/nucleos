@@ -89,6 +89,7 @@ const LANE_OF: Record<string, FeedLane> = {
   work_tree_context_fit: "jobs",
   work_tree_finished: "jobs",
   work_tree_pending: "jobs",
+  work_tree_pending_stale: "jobs",
   work_tree_conflict: "jobs",
   work_tree_corrupt: "jobs",
   work_tree_root_start_failed: "jobs",
