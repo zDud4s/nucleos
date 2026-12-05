@@ -575,7 +575,7 @@ pub async fn prepare_artifacts(worktree: &Path) -> io::Result<PathBuf> {
 /// how many it removed. `.git` is skipped. Any failure is an error: the caller must not go on to
 /// delete a tree that still holds a link, because on Windows git deletes THROUGH a junction and
 /// would empty the link's target.
-fn unlink_links(root: &Path) -> io::Result<usize> {
+pub(crate) fn unlink_links(root: &Path) -> io::Result<usize> {
     let mut removed = 0;
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
