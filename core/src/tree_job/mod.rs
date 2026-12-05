@@ -11,6 +11,7 @@ mod autofmt;
 mod autofmt_driver_tests;
 pub(crate) mod autonomy_rules;
 pub mod boot_counter;
+pub(crate) mod branch_dropped;
 mod branch_size;
 pub mod branch_start;
 pub mod budget;
