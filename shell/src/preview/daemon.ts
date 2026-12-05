@@ -788,6 +788,39 @@ function ago(ms: number): string {
   return new Date(NOW - ms).toISOString();
 }
 
+/* Hundreds of open decisions, so the Waiting page is looked at where height matters. */
+const OPEN_DECISIONS = Array.from({ length: 320 }, (_, i) => {
+  const spec = i % 3 === 0;
+  const group = i % 2 === 0 ? i % 5 : i % 40;
+  return {
+    id: `${spec ? "sq" : "dec"}-${i}`,
+    origin: spec ? "spec_question" : "tree_decision",
+    tree_id: spec ? null : `tree-${group}`,
+    node_id: spec ? null : `node-${i}`,
+    subject: spec ? `5f0c9a${group}` : `tree-${group}`,
+    subject_title: spec ? `2026-12-01-invoice-export-${group}` : null,
+    question:
+      i % 7 === 0
+        ? `The gate failed on branch b${i}\n${"vitest: expected true to be false\n".repeat(30)}`
+        : `Question ${i}: should the export keep the old column order, or follow the new schema everywhere?`,
+    at: ago((i + 1) * 3 * MINUTE),
+    status: "open",
+    kind: i % 11 === 0 ? "notice" : "decision",
+    proposed_answer: i % 4 === 0 ? "Follow the new schema" : null,
+  };
+});
+
+const HANDLED_DECISIONS = Array.from({ length: 120 }, (_, i) => ({
+  id: `done-${i}`,
+  tree_id: "tree-1",
+  question: `Settled question ${i}`,
+  at: ago((i + 1) * HOUR),
+  status: "closed",
+  closed_by: "rule:stale",
+  closed_reason: "Branch already merged",
+  closed_at: ago(i * HOUR),
+}));
+
 /* The council page's fixtures: one finished council with three seats and a verdict, one still deliberating. */
 const COUNCIL_SEAT = (idx: number, ref: string, answer: string) => ({
   seat_idx: idx, kind: "model", ref, agent_id: null, agent_name: null, role: null,
@@ -4788,6 +4821,9 @@ export function answer(path: string, init?: RequestInit): unknown {
   if (path === "/team-triggers") return TRIGGERS;
   if (path === "/team-actions") return ACTIONS;
   if (path === "/vcs/requests") return VCS_REQUESTS;
+  if (path === "/decisions?status=open") return OPEN_DECISIONS;
+  if (path === "/decisions?status=closed") return HANDLED_DECISIONS;
+  if (path.startsWith("/decisions?status=answered")) return [];
   // The preview settles nothing, so every escalated or blocked row is still waiting.
   if (path === "/waiting/git") {
     return VCS_REQUESTS.filter(
