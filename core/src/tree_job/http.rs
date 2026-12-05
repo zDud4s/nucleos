@@ -758,6 +758,8 @@ async fn post_branch(
         })?
     };
     let sizes = live_sizes_gb(&job.manifest).await;
+    // Held over the check and the insert, as at the open: one tree at a time reads the cap.
+    let _admission = super::slots::ADMISSION.lock().await;
     let admission = branch_admission(
         &admission_book(),
         &job.manifest,

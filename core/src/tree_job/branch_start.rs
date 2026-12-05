@@ -1143,8 +1143,16 @@ async fn start_branch(
                 | CreateRunError::AccountLimit(_),
             ),
         ) if layer != "docs" => {
+            let account = matches!(error, NodeRunError::Create(CreateRunError::AccountLimit(_)));
             let reason = Value::String(error.to_string());
-            return Ok(queue_for_room(&state, &id, &name, &for_room, &reason, &shape_json).await);
+            let mut queued =
+                queue_for_room(&state, &id, &name, &for_room, &reason, &shape_json).await;
+            // An account's limit frees no room by waiting in line: `pending_start` reads this so the
+            // record does not hold back the ones behind it.
+            if account {
+                queued.0["capacity"] = json!(false);
+            }
+            return Ok(queued);
         }
         Err(error) => return Err(run_refusal(error)),
     };
