@@ -1796,7 +1796,8 @@ mod tests {
     async fn the_kill_switch_thrown_during_the_wait_stops_the_sync() {
         let fixture = stale_project().await;
         let state = &fixture.state;
-        repair_is_under_way(state, 2).await;
+        // A long lease, so only the kill switch can end the wait: a short one can expire under load.
+        repair_is_under_way(state, LONG_LEASE).await;
 
         let syncing = sync(state, fixture.repo.path());
         let killing = async {

@@ -34,6 +34,9 @@ use crate::state::AppState;
 
 pub use super::machine_dirs::dev_home;
 
+mod tree_config;
+pub(super) use tree_config::project_tree_config;
+
 /// Where a project's tree worktrees live, relative to its root.
 pub const WORKTREES_DIR: &str = ".claude/worktrees";
 const DOCS_LAYER: &str = "docs";
@@ -335,9 +338,16 @@ pub(super) fn unlink(link: &Path) -> std::io::Result<()> {
 }
 
 /// A junction on Windows (it needs no privilege), a symlink elsewhere. An existing path at `link`
-/// is an error: a tracked directory of the worktree must not be shadowed.
+/// is an error (a tracked directory of the worktree must not be shadowed), unless it is already a
+/// link to `source`.
 pub(super) fn make_link(source: &Path, link: &Path) -> Result<(), String> {
-    if link.symlink_metadata().is_ok() {
+    if let Ok(metadata) = link.symlink_metadata() {
+        if metadata.file_type().is_symlink()
+            && let (Ok(target), Ok(wanted)) = (link.canonicalize(), source.canonicalize())
+            && target == wanted
+        {
+            return Ok(());
+        }
         return Err(format!("{} already exists in the worktree", link.display()));
     }
     if let Some(parent) = link.parent() {
@@ -392,6 +402,21 @@ pub(super) fn safe_relative(link: &str) -> bool {
             .all(|part| matches!(part, std::path::Component::Normal(_)))
 }
 
+/// Unlinks every link inside the worktree at `path`, whatever the config says now: it may have
+/// changed or stopped parsing since the open. False when the worktree must not be removed.
+pub(super) fn no_links_left(path: &Path) -> bool {
+    match crate::execution::worktree::unlink_links(path) {
+        Ok(_) => true,
+        Err(error) => {
+            let kept = path.symlink_metadata().is_ok();
+            if kept {
+                tracing::warn!(worktree = %path.display(), %error, "worktree kept: a link may still be there");
+            }
+            !kept
+        }
+    }
+}
+
 /// Undoes a half-made open: links first (without following them), then the worktree, its branch
 /// and a feature branch this very call made. Every step is best effort.
 async fn roll_back(
@@ -407,7 +432,8 @@ async fn roll_back(
             tracing::warn!(link = %link.display(), %error, "open rollback: link not removed");
         }
     }
-    if worktree_added {
+    // `git worktree remove --force` would follow a junction that is still there.
+    if worktree_added && no_links_left(worktree) {
         let worktree = path_text(worktree);
         for args in [
             vec!["worktree", "remove", "--force", worktree.as_str()],
@@ -426,9 +452,9 @@ async fn roll_back(
 }
 
 /// Removes the worktree and the git branch of an opened branch that no node was ever bound to (a
-/// start refused after its open), so that a new start of the same name opens afresh. The project's
-/// links go first, without following them; when one of them is still there the worktree stays on
-/// disk, since `git worktree remove --force` would follow a junction into the project. Best effort:
+/// start refused after its open), so that a new start of the same name opens afresh. Every link in
+/// it goes first, without following it; when one cannot be removed the worktree stays on disk,
+/// since `git worktree remove --force` would follow a junction into the project. Best effort:
 /// every failure is logged, and a worktree left behind makes the next open answer
 /// `WorktreeExists`.
 pub(super) async fn discard_unbound_worktree(
@@ -438,21 +464,8 @@ pub(super) async fn discard_unbound_worktree(
 ) {
     let path = PathBuf::from(worktree);
     if path.symlink_metadata().is_ok() {
-        let (_, links) = project_tree_config(project_root).await;
-        for name in links.iter().filter(|name| safe_relative(name)) {
-            let link = path.join(name);
-            if link.symlink_metadata().is_ok()
-                && let Err(error) = unlink(&link)
-            {
-                tracing::warn!(link = %link.display(), %error, "unbound worktree: link not removed");
-            }
-            if link.symlink_metadata().is_ok() {
-                tracing::warn!(
-                    worktree,
-                    "unbound worktree kept: one of its links is still there"
-                );
-                return;
-            }
+        if !no_links_left(&path) {
+            return;
         }
         let text = path_text(&path);
         if let Err(error) = git(project_root, &["worktree", "remove", "--force", &text]).await {
@@ -944,39 +957,6 @@ fn refusal(error: OpenError) -> Refusal {
     refuse(status, error.to_string())
 }
 
-/// `tree:` of the project's `speed.yaml`: the integration branch and the links. The integration
-/// branch defaults to the branch the main checkout is on, then to `master`. The `tree:` block of the
-/// project's own `project.yaml` lives in the state dir, outside the root, and is not read here.
-pub(super) async fn project_tree_config(root: &str) -> (String, Vec<String>) {
-    let doc = std::fs::read_to_string(Path::new(root).join(".nucleos/workflow/speed.yaml"))
-        .ok()
-        .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok());
-    let tree = doc.as_ref().and_then(|doc| doc.get("tree"));
-    let links = tree
-        .and_then(|tree| tree.get("links"))
-        .and_then(serde_yaml::Value::as_sequence)
-        .map(|links| {
-            links
-                .iter()
-                .filter_map(|link| link.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let configured = tree
-        .and_then(|tree| tree.get("base_branch"))
-        .and_then(serde_yaml::Value::as_str)
-        .map(str::to_owned);
-    let base = match configured {
-        Some(base) => base,
-        None => git(root, &["symbolic-ref", "--short", "HEAD"])
-            .await
-            .ok()
-            .filter(|branch| !branch.is_empty())
-            .unwrap_or_else(|| "master".to_owned()),
-    };
-    (base, links)
-}
-
 /// The free disk, in GB, on the volume holding `project_root`: the one figure every tree admission
 /// (the open, the branch route, the driver's retry) measures the machine with.
 ///
@@ -995,7 +975,7 @@ pub(super) fn free_disk_gb(project_root: &Path) -> std::io::Result<f64> {
     crate::health::available_space(project_root).map(|bytes| bytes as f64 / BYTES_PER_GB)
 }
 
-/// The `OpenConfig` the open route builds for a project: `speed.yaml`'s integration branch and
+/// The `OpenConfig` the open route builds for a project: the configured integration branch and
 /// links, the tree limits and the free disk. Shared with the root start.
 pub(super) async fn open_config(root: &str) -> OpenConfig {
     let (floor_gb, max_live_branches) = tree_limits(root);
