@@ -79,6 +79,7 @@ pub mod map {
     pub mod intent;
 }
 pub mod mcp_tools;
+pub mod memory_budget;
 pub use nucleos_base::mentions;
 pub mod models;
 pub mod node_scope;
@@ -121,6 +122,7 @@ pub mod state;
 pub use nucleos_base::storage;
 pub use nucleos_base::supervise;
 pub mod task_claims;
+pub mod task_metrics;
 pub mod team;
 pub use nucleos_base::team_notes;
 pub use nucleos_base::test_select;
@@ -135,6 +137,7 @@ pub mod tree_cost;
 pub mod tree_job;
 pub mod tree_journal;
 pub mod tree_overview;
+pub mod tuner;
 pub use nucleos_base::trust;
 pub mod verify;
 pub mod voice_router;
