@@ -219,6 +219,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     // a branch that conflicts and goes to the resolver (held, as `job_item_conflicted` is), a manifest
     // that cannot be read, a root run that did not start, and a node left without its relaunch.
     work_tree_pending: { tone: "info", label: "node tree start admitted" },
+    work_tree_pending_stale: { tone: "paused", label: "node tree start waiting for days" },
     work_tree_conflict: { tone: "paused", label: "node tree branch did not merge" },
     work_tree_corrupt: { tone: "danger", label: "node tree unreadable" },
     work_tree_root_start_failed: { tone: "danger", label: "node tree root did not start" },
