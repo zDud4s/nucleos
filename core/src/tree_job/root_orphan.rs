@@ -160,14 +160,16 @@ pub async fn sweep_finished_worktrees(pool: &SqlitePool, min_age: std::time::Dur
 /// Removes the leftover root worktree of `tree_id` under `project_root`, then its git branch.
 /// Nothing is done when no worktree stands at the path. Best effort: a step that fails is logged
 /// and the start goes on to report whatever it then meets.
-pub(super) async fn clear(project_root: &str, tree_id: &str, links: &[String]) {
+pub(super) async fn clear(project_root: &str, tree_id: &str) {
     let root = PathBuf::from(project_root);
     let worktree = open::worktree_path(&root, tree_id, ROOT_BRANCH);
     if worktree.symlink_metadata().is_err() {
         return;
     }
     tracing::warn!(worktree = %worktree.display(), "removing the worktree an earlier root start left");
-    unlink_all(&worktree, links);
+    if !open::no_links_left(&worktree) {
+        return;
+    }
     let path = worktree.to_string_lossy().replace('\\', "/");
     if let Err(error) = open::git(project_root, &["worktree", "remove", "--force", &path]).await {
         tracing::warn!(%error, "orphan root worktree: git could not remove it");
@@ -191,18 +193,6 @@ pub(super) async fn clear(project_root: &str, tree_id: &str, links: &[String]) {
         && let Err(error) = open::git(project_root, &["branch", "-D", &branch]).await
     {
         tracing::warn!(%error, "orphan root worktree: branch not removed");
-    }
-}
-
-/// Takes each configured link off the worktree without following it.
-fn unlink_all(worktree: &Path, links: &[String]) {
-    for name in links {
-        let link = worktree.join(name);
-        if link.symlink_metadata().is_ok()
-            && let Err(error) = open::unlink(&link)
-        {
-            tracing::warn!(link = %link.display(), %error, "orphan root worktree: link not removed");
-        }
     }
 }
 
@@ -254,7 +244,7 @@ mod tests {
         let (worktree, modules) = orphan(&repo);
         let root = repo.to_string_lossy().replace('\\', "/");
 
-        clear(&root, "job-1", &["shell/node_modules".to_owned()]).await;
+        clear(&root, "job-1").await;
 
         assert!(worktree.symlink_metadata().is_err(), "the worktree is gone");
         assert!(
@@ -274,7 +264,7 @@ mod tests {
         let container = space_free_tempdir("tree-root-orphan-");
         let repo = container.path().join("repo");
         initialize_repo(&repo);
-        clear(&repo.to_string_lossy().replace('\\', "/"), "job-1", &[]).await;
+        clear(&repo.to_string_lossy().replace('\\', "/"), "job-1").await;
         assert!(!open::worktree_path(&repo, "job-1", ROOT_BRANCH).exists());
     }
 }
