@@ -355,7 +355,7 @@ async fn start_steps(state: &AppState, job: &TreeJob) -> Result<i64, String> {
         _ => false,
     };
     if queued {
-        super::root_orphan::clear(&job.manifest.project_root, id, &config.links).await;
+        super::root_orphan::clear(&job.manifest.project_root, id).await;
     }
     let opened = match open::open_branch(&state.pool, id, ROOT_BRANCH, &config).await {
         Ok(opened) => opened,
