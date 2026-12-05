@@ -862,6 +862,7 @@ pub(super) async fn spawn_handoff_if_needed(
             successor.id,
             node_artifacts.as_deref(),
             crate::speed::Capacity::solo(),
+            super::run_is_vip(&state.pool, successor.id).await,
         ),
         successor.steerable,
         // What is LEFT of the chain's clock, not the whole span again: a successor continues one

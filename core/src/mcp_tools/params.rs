@@ -49,6 +49,9 @@ pub(super) struct TreeLaunchParams {
     /// engine cannot take its run fails with the reason.
     #[serde(default)]
     pub(super) engine: Option<crate::engines::choice::EngineArg>,
+    /// Owner VIP lane: start now, ahead of every queue.
+    #[serde(default)]
+    pub(super) priority: Option<bool>,
     /// Filled in by the NucleOS hook. Leave empty.
     pub(super) session_id: Option<String>,
 }
@@ -78,6 +81,7 @@ impl TreeLaunchParams {
             "land": land,
             "after": self.after,
             "engine": self.engine,
+            "priority": self.priority.unwrap_or(false),
             "launching_session_id": self.session_id,
         })
     }

@@ -172,12 +172,15 @@ async fn stored_live_leaves(
     pool: &sqlx::SqlitePool,
     project_root: &str,
     skip_tree: Option<&str>,
+    only_vip: bool,
 ) -> usize {
     let jobs = super::store::list_non_terminal(pool)
         .await
         .unwrap_or_default();
     live_leaves_elsewhere(
-        jobs.iter().map(|job| &job.manifest),
+        jobs.iter()
+            .map(|job| &job.manifest)
+            .filter(|manifest| !only_vip || super::slots::is_vip(manifest)),
         project_root,
         skip_tree,
     )
@@ -189,7 +192,7 @@ pub async fn global_leaves_full(pool: &sqlx::SqlitePool, project_root: &str) -> 
     if project_root.is_empty() {
         return false;
     }
-    let live = stored_live_leaves(pool, project_root, None).await;
+    let live = stored_live_leaves(pool, project_root, None, false).await;
     live >= max_live_leaves(project_root)
 }
 
@@ -197,11 +200,44 @@ pub async fn global_leaves_full(pool: &sqlx::SqlitePool, project_root: &str) -> 
 /// fill `limit`. Docs, the root (the owner's `tree_launch` and the launchers open it) and an
 /// already refused start pass unchanged. The reason is added in front of the others.
 pub fn leaf_limit_verdict(
+    admission: Admission,
+    branch_name: &str,
+    layer: &str,
+    live: usize,
+    limit: usize,
+) -> Admission {
+    limit_verdict(
+        admission,
+        branch_name,
+        layer,
+        live,
+        limit,
+        LEAF_LIMIT_REASON,
+    )
+}
+
+/// Starts every refusal of the VIP leaf limit (`tree.max_live_vip`).
+pub const VIP_LIMIT_REASON: &str = "max_live_vip";
+
+/// [`leaf_limit_verdict`] for a VIP tree: `live` counts only VIP leaves and `limit` is
+/// `tree.max_live_vip`.
+pub fn vip_leaf_limit_verdict(
+    admission: Admission,
+    branch_name: &str,
+    layer: &str,
+    live: usize,
+    limit: usize,
+) -> Admission {
+    limit_verdict(admission, branch_name, layer, live, limit, VIP_LIMIT_REASON)
+}
+
+fn limit_verdict(
     mut admission: Admission,
     branch_name: &str,
     layer: &str,
     live: usize,
     limit: usize,
+    reason: &str,
 ) -> Admission {
     if layer == DOCS_LAYER || branch_name == super::root::ROOT_BRANCH || live < limit {
         return admission;
@@ -209,7 +245,7 @@ pub fn leaf_limit_verdict(
     admission.reasons.insert(
         0,
         format!(
-            "{LEAF_LIMIT_REASON}: {live} leaves are live across the project's trees, the limit is {limit}"
+            "{reason}: {live} leaves are live across the project's trees, the limit is {limit}"
         ),
     );
     // A leaf that ends frees the limit, so it alone is a wait; a refusal that was already not
@@ -232,8 +268,14 @@ pub async fn global_leaf_gate(
     if layer == DOCS_LAYER || branch_name == super::root::ROOT_BRANCH {
         return admission;
     }
-    let others = stored_live_leaves(pool, &manifest.project_root, Some(&manifest.tree_id)).await;
+    let vip = super::slots::is_vip(manifest);
+    let others =
+        stored_live_leaves(pool, &manifest.project_root, Some(&manifest.tree_id), vip).await;
     let live = others + live_leaves_in(manifest);
+    if vip {
+        let limit = super::slots::vip_cap(&manifest.project_root);
+        return vip_leaf_limit_verdict(admission, branch_name, layer, live, limit);
+    }
     let limit = max_live_leaves(&manifest.project_root);
     leaf_limit_verdict(admission, branch_name, layer, live, limit)
 }
@@ -616,6 +658,27 @@ mod tests {
         let verdict = leaf_limit_verdict(refused, "next", LAYER, 4, 4);
 
         assert!(!verdict.waitable);
+    }
+
+    #[test]
+    fn a_vip_leaf_is_refused_only_at_the_vip_limit_with_its_own_reason() {
+        let admitted_below = vip_leaf_limit_verdict(admitted(), "next", LAYER, 3, 4);
+        let refused = vip_leaf_limit_verdict(admitted(), "next", LAYER, 4, 4);
+
+        assert_eq!(admitted_below, admitted());
+        assert!(!refused.admit);
+        assert!(refused.waitable);
+        assert!(refused.reasons[0].starts_with(VIP_LIMIT_REASON));
+        assert!(!refused.reasons[0].starts_with(LEAF_LIMIT_REASON));
+    }
+
+    #[test]
+    fn the_vip_limit_leaves_the_root_and_docs_alone() {
+        let root =
+            vip_leaf_limit_verdict(admitted(), crate::tree_job::root::ROOT_BRANCH, LAYER, 9, 4);
+        let docs = vip_leaf_limit_verdict(admitted(), "notes", "docs", 9, 4);
+
+        assert!(root.admit && docs.admit);
     }
 
     #[test]
