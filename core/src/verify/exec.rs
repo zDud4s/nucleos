@@ -21,7 +21,7 @@ use crate::gate::ArgvOutcome;
 use crate::tests_map::{self, MapState};
 #[cfg(test)]
 use crate::verify::broker::broker_queue_wait_secs;
-use crate::verify::broker::{MAX_QUEUE_TIMEOUT_REQUEUES, unit_argv, unit_broker_wait};
+use crate::verify::broker::{MAX_QUEUE_TIMEOUT_REQUEUES, unit_argv_for, unit_broker_wait};
 #[cfg(test)]
 use crate::verify::exit_status::{
     BROKER_QUEUE_TIMEOUT_EXIT, BROKER_SPAWN_FAILED_EXIT, BROKER_STALLED_EXIT, is_infra_exit_code,
@@ -661,11 +661,21 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     let mut env = executor.warm_env(&claimed).await;
     env.extend(executor.gate_env(&claimed).await);
     env.extend(crate::verify::skip_clippy::env(&executor.pool, claimed.id).await);
-    let (argv, via_broker) = unit_argv(
+    // A unit of a VIP tree's branch queue-jumps in the broker: `--prio -1` on the default prefix,
+    // and the env var for a unit that reaches `heavy.py` through `gates.sh`.
+    let vip = crate::tree_job::slots::worktree_is_vip(&executor.pool, &claimed.worktree).await;
+    if vip {
+        env.push((
+            crate::execution::runs::HEAVY_PRIO_ENV.to_owned(),
+            "-1".to_owned(),
+        ));
+    }
+    let (argv, via_broker) = unit_argv_for(
         &executor.config.broker_prefix,
         &claimed.argv,
         Path::new(&claimed.worktree),
         claimed.id,
+        vip,
     );
     let mut timeout_ms = if claimed.timeout_ms > 0 {
         u64::try_from(claimed.timeout_ms).unwrap_or(u64::MAX)
@@ -894,7 +904,7 @@ mod tests {
     use super::warm_sweep::sweep_caps;
     use super::*;
     use crate::execution::admission::{AdmissionBook, Poll};
-    use crate::verify::broker::final_argv;
+    use crate::verify::broker::{final_argv, unit_argv, unit_argv_for};
 
     async fn test_pool() -> SqlitePool {
         crate::testdb::fresh_pool().await
@@ -2509,6 +2519,29 @@ mod tests {
             assert!(via);
             assert_eq!(argv[..3], prefix[..]);
         }
+        // A VIP unit's default broker also carries `--prio -1`, ahead of `--`.
+        let unit = strings(&["cargo", "test", "-p", "nucleos-core"]);
+        let (argv, via) = unit_argv_for(&[], &unit, wt.path(), 7, true);
+        assert!(via);
+        assert_eq!(
+            argv[..9],
+            strings(&[
+                "python",
+                "scripts/heavy.py",
+                "--agent",
+                "verify-unit-7",
+                "--wait-max",
+                "3600",
+                "--prio",
+                "-1",
+                "--"
+            ])[..]
+        );
+        assert_eq!(argv[9..], unit[..]);
+        // A configured prefix is the machine's own and stays as it is.
+        let prefix = strings(&["python", "heavy.py", "--"]);
+        let (argv, _) = unit_argv_for(&prefix, &unit, wt.path(), 7, true);
+        assert_eq!(argv[..3], prefix[..]);
         // Not cargo, or no broker in the worktree: unchanged.
         let other = strings(&["bash", "scripts/gates.sh", "core"]);
         assert_eq!(unit_argv(&[], &other, wt.path(), 1), (other.clone(), false));
