@@ -3,10 +3,12 @@
 //! wait for or their parked (or queued) parent branch admit them. A record is consumed, never left
 //! behind: a crash between any two writes repeats safely.
 
+use axum::Json;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
+use super::branch_start::{PendingStart, remember_pending_start, with_shape};
 use super::budget::Admission;
 use super::decisions;
 use super::driver::{now, persist};
@@ -17,6 +19,30 @@ use super::model::{JOB_TERMINAL_STATE, Manifest};
 use super::store::{self, TreeJob};
 use crate::state::AppState;
 use crate::work_nodes;
+
+/// Stores a start that there is no room to run now (a slot, the disk, a cap or the account limit)
+/// and answers its caller that it is queued, with the refusal as the reason.
+pub(super) async fn queue_for_room(
+    state: &AppState,
+    job_id: &str,
+    name: &str,
+    pending: &PendingStart<'_>,
+    reason: &Value,
+    shape: &Value,
+) -> Json<Value> {
+    remember_pending_start(state, job_id, name, pending).await;
+    Json(with_shape(
+        json!({
+            "branch": name,
+            "queued": true,
+            "pending": true,
+            "state": "pending",
+            "reason": reason,
+            "replayed": false,
+        }),
+        shape,
+    ))
+}
 
 /// Replays each start that `branch_start` stored, once admission lets the branch through. Still
 /// short (disk, admission slot or a project-wide cap): nothing is announced and the record stays.
