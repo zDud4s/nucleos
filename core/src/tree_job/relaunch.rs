@@ -438,6 +438,10 @@ pub(super) fn refusal_question(node_id: &str, reason: &str) -> String {
     )
 }
 
+/// The pause after each start of [`relaunch_resumed`], so a boot with many unfinished trees
+/// trickles its agents out instead of creating every run at once.
+const START_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Starts again the agents that boot recovery left without a run, once per pass:
 ///
 /// - every launch whose empty reservation `resume_all` cleared, from its stored prompt and under
@@ -473,6 +477,7 @@ pub async fn relaunch_resumed(state: &AppState, resumed: &store::Resumed) -> Rel
                     Ok(run_id) => {
                         handled.insert(node.clone());
                         relaunched.started.push((node.clone(), run_id));
+                        tokio::time::sleep(START_PAUSE).await;
                     }
                     Err(reason) => note_skipped(pool, &mut relaunched, node, reason).await,
                 }
@@ -542,6 +547,7 @@ pub async fn relaunch_resumed(state: &AppState, resumed: &store::Resumed) -> Rel
                 Ok(new_run) => {
                     handled.insert(node.clone());
                     relaunched.started.push((node, new_run));
+                    tokio::time::sleep(START_PAUSE).await;
                 }
                 Err(reason) => note_skipped(pool, &mut relaunched, &node, reason).await,
             }
