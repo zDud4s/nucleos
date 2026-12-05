@@ -6,6 +6,9 @@ use std::path::Path;
 
 use crate::verify::exec::weight_of;
 
+/// The queue wait assumed for a broker with no explicit `--wait-max`: one day, effectively unbounded.
+pub(super) const UNBOUNDED_QUEUE_WAIT_SECS: u64 = 86_400;
+
 /// The argv that actually runs: the machine's broker, then the unit.
 pub(super) fn final_argv(prefix: &[String], argv: &[String]) -> Vec<String> {
     prefix.iter().chain(argv.iter()).cloned().collect()
@@ -24,19 +27,13 @@ pub(super) fn default_broker_prefix(
     if weight_of(argv, i64::MAX) != 2 || !worktree.join("scripts").join("heavy.py").is_file() {
         return None;
     }
-    // WHY `--wait-max`: `--agent` caps the queue wait at 540 s (`AGENT_WAIT_MAX_S`), sized for an
-    // agent tool call limited to 600 s. A daemon unit has no such limit, and a burst of clippy
-    // units would time out without ever running. `--agent` stays, it labels the job.
+    // WHY no `--wait-max`: a daemon unit has no tool-call limit, so the broker queue wait is not
+    // capped here (`UNBOUNDED_QUEUE_WAIT_SECS`). `--agent` stays, it labels the job.
     Some(
         ["python", "scripts/heavy.py", "--agent"]
             .iter()
             .map(|word| (*word).to_owned())
-            .chain([
-                format!("verify-unit-{unit}"),
-                "--wait-max".to_owned(),
-                "3600".to_owned(),
-                "--".to_owned(),
-            ])
+            .chain([format!("verify-unit-{unit}"), "--".to_owned()])
             .collect(),
     )
 }
@@ -61,10 +58,8 @@ pub(super) fn unit_argv(
 /// wall clock around the whole broker process and `scripts/heavy.py` prints no reliable line when
 /// it admits the child (only a "waited ... for a free cargo target slot" note on one path), so the
 /// clock cannot start at admission. Instead the broker's own maximum queue wait is added on top of
-/// the timeout, so time spent queued never kills a unit. `heavy.py` waits `AGENT_WAIT_MAX_S`
-/// (540) with `--agent` and `CALLER_WAIT_MAX_S` (3600) without; an explicit positive `--wait-max N`
-/// or `--wait-max=N` in the prefix wins over both. `NUCLEOS_HEAVY_WAIT_MAX` is unknowable here, so a
-/// prefix without `--agent` gets the larger one.
+/// the timeout, so time spent queued never kills a unit. An explicit positive `--wait-max N` or
+/// `--wait-max=N` in the prefix wins; otherwise the wait is [`UNBOUNDED_QUEUE_WAIT_SECS`].
 pub(super) fn broker_queue_wait_secs(prefix: &[String]) -> u64 {
     let explicit = prefix.iter().enumerate().find_map(|(i, word)| {
         let value = match word.strip_prefix("--wait-max=") {
@@ -80,11 +75,7 @@ pub(super) fn broker_queue_wait_secs(prefix: &[String]) -> u64 {
     if let Some(secs) = explicit {
         return secs.ceil() as u64;
     }
-    if prefix.iter().any(|word| word == "--agent") {
-        540
-    } else {
-        3600
-    }
+    UNBOUNDED_QUEUE_WAIT_SECS
 }
 
 /// True when `argv` runs the repository's gate script. `scripts/gates.sh` hands every cargo, go and

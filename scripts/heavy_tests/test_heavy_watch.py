@@ -316,6 +316,10 @@ class WatchTests(unittest.TestCase):
         self.assertIn("ORPHAN LOCKS", text)
 
     def test_alerts_survive_a_tall_queue(self) -> None:
+        # The wait is unbounded by default: the exit-75 countdown needs an explicit cap.
+        cap_env = mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_WAIT_MAX": "540"})
+        cap_env.start()
+        self.addCleanup(cap_env.stop)
         base = time.time_ns()
         for i in range(40):
             f = self.dir / "queue" / f"1-{base + i}-{os.getpid()}"

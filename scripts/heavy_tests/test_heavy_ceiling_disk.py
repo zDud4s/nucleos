@@ -146,6 +146,7 @@ class SustainedDisk(Base):
         self.assertEqual(adm["disk_busy_pct"], 97)
 
     def test_suite_cap_still_applies_when_disk_ok(self):
+        os.environ["NUCLEOS_HEAVY_SUITE_CAP"] = "4"  # the default is derived from the machine now
         cls = "cargo|nextest|nucleos-base+nucleos-core|a|c"
         ok, adm = hc.dynamic_fit(4, ROOMY, 999.0, 12, True, head_cls=cls, suites_held=4,
                                  disk={"busy_pct": 10, "hist": self.hist(10, 10, 10, 10)})

@@ -1565,16 +1565,16 @@ mod tests {
         // No broker script in the worktree: only the gate script reaches a broker.
         assert_eq!(unit_broker_wait(&none, &cargo, wt.path(), 1), None);
         assert_eq!(unit_broker_wait(&none, &git, wt.path(), 1), None);
-        assert_eq!(unit_broker_wait(&none, &gates, wt.path(), 1), Some(3600));
+        assert_eq!(unit_broker_wait(&none, &gates, wt.path(), 1), Some(86_400));
         let windows_gates = strings(&["bash", "C:\\work\\scripts\\gates.sh", "core"]);
         assert_eq!(
             unit_broker_wait(&none, &windows_gates, wt.path(), 1),
-            Some(3600)
+            Some(86_400)
         );
         // The worktree ships the broker: a cargo unit gets the default prefix (with `--agent`).
         std::fs::create_dir_all(wt.path().join("scripts")).unwrap();
         std::fs::write(wt.path().join("scripts").join("heavy.py"), "").unwrap();
-        assert_eq!(unit_broker_wait(&none, &cargo, wt.path(), 1), Some(3600));
+        assert_eq!(unit_broker_wait(&none, &cargo, wt.path(), 1), Some(86_400));
         assert_eq!(
             unit_broker_wait(&none, &git, wt.path(), 1),
             None,
@@ -1582,7 +1582,7 @@ mod tests {
         );
         // A configured prefix covers every unit.
         let prefix = strings(&["python", "heavy.py", "--"]);
-        assert_eq!(unit_broker_wait(&prefix, &git, wt.path(), 1), Some(3600));
+        assert_eq!(unit_broker_wait(&prefix, &git, wt.path(), 1), Some(86_400));
     }
 
     #[tokio::test]

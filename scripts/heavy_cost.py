@@ -872,6 +872,9 @@ def dynamic_max_jobs(p=None) -> int:
         cap = int(lg) // 2
         if _num(total) and total > 0:
             cap = min(cap, max(MIN_DYNAMIC_MAX_JOBS, round(total / CEILING_JOB_BUDGET_MB)))
+        else:
+            # RAM unknown: the old default stays the upper bound (only logical is known).
+            cap = min(cap, DEFAULT_DYNAMIC_MAX_JOBS)
         return max(1, cap)
     if _num(total) and total > 0:
         return min(DEFAULT_DYNAMIC_MAX_JOBS,
@@ -1190,7 +1193,7 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     # the pressure guard backs admission.
     if idle is not None and idle < need_idle:
         why.append("idle")
-    if settle_needed(avail, idle, p) and since_admit_s < settle_s():
+    if since_admit_s < settle_window(avail, idle, p, n_held):
         why.append("settle")
     if n_held >= ceiling:
         why.append("ceiling")
@@ -1303,13 +1306,44 @@ def effective_idle(logical, busy, held_pred) -> float | None:
     return float(logical) - float(busy) - float(held_pred or 0.0)
 
 
+SETTLE_FULL_S = 8.0
+SETTLE_FLOOR_S = 3.0
+SETTLE_FULL_HEADROOM = 0.5   # headroom from which the window sits on its floor
+SETTLE_RAM_SPAN_JOBS = 4     # job budgets above the floor that count as full RAM headroom
+
+
+def settle_window(avail_mb, idle_cores, p=None, n_held: int = 0) -> float:
+    """The settle window in seconds. NUCLEOS_HEAVY_SETTLE_S, when a number >= 0, is used verbatim
+    (0 = off). Otherwise 8 s with no headroom, shrinking linearly to a 3 s floor at 0.5 headroom,
+    where headroom is the narrower of the idle-core share of the machine and the free RAM above
+    the floor over SETTLE_RAM_SPAN_JOBS job budgets. An unknown figure is no headroom. `n_held`
+    is accepted for callers that pass it. Never raises."""
+    try:
+        v = float(os.environ.get("NUCLEOS_HEAVY_SETTLE_S", ""))
+        if v >= 0:
+            return v
+    except ValueError:
+        pass
+    try:
+        heads = []
+        if _num(idle_cores):
+            heads.append(max(0.0, float(idle_cores)) / max(1, logical_of(p)))
+        if _num(avail_mb):
+            span = SETTLE_RAM_SPAN_JOBS * CEILING_JOB_BUDGET_MB
+            heads.append(max(0.0, float(avail_mb) - min_avail_mb(p)) / span)
+        h = min(heads) if heads else 0.0
+        frac = min(1.0, max(0.0, h) / SETTLE_FULL_HEADROOM)
+        return SETTLE_FULL_S - (SETTLE_FULL_S - SETTLE_FLOOR_S) * frac
+    except Exception:
+        return SETTLE_FULL_S
+
+
 def settle_needed(avail_mb: float, idle_cores: float | None, p: dict | None) -> bool:
-    """Whether the settle window applies: always. A job admitted a moment ago has not ramped up,
-    so the probe still shows the room it is about to take, however much is free (2026-11-29: 8
-    jobs admitted in 22 s emptied a 64 GB machine); the old waiver at 25 % free is gone. The
-    window itself is NUCLEOS_HEAVY_SETTLE_S, and 0 turns it off. The arguments are kept for
-    callers that still pass them."""
-    return True
+    """Whether the settle window applies: whenever it is above 0 (see settle_window). A job
+    admitted a moment ago has not ramped up, so the probe still shows the room it is about to
+    take, however much is free (2026-11-29: 8 jobs admitted in 22 s emptied a 64 GB machine);
+    NUCLEOS_HEAVY_SETTLE_S=0 turns it off."""
+    return settle_window(avail_mb, idle_cores, p) > 0
 
 
 def budget(p: dict) -> tuple[float, float, float]:

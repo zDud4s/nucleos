@@ -206,11 +206,45 @@ pub async fn timed_gate(
 
 /// The worktree's HEAD, or `None` when it is not a repository or git did not answer in time.
 async fn head_sha(worktree: &Path) -> Option<String> {
+    rev_parse(worktree, "HEAD").await
+}
+
+/// The git tree id of the worktree's HEAD commit: equal for two checkouts holding equal content,
+/// whatever their commit ids. `None` when it is not a repository, git did not answer in time, or
+/// the checkout has uncommitted changes (the tree id would not describe what a unit measures).
+async fn clean_tree_id(worktree: &Path) -> Option<String> {
+    let mut status = crate::execution::worktree::git();
+    status
+        .arg("-C")
+        .arg(worktree)
+        .args(["status", "--porcelain"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        status.env_remove(var);
+    }
+    let output = tokio::time::timeout(SHA_TIMEOUT, status.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() || !output.stdout.is_empty() {
+        return None;
+    }
+    rev_parse(worktree, "HEAD^{tree}").await
+}
+
+/// `git rev-parse <rev>` in `worktree`, or `None` on any failure.
+async fn rev_parse(worktree: &Path, rev: &str) -> Option<String> {
     let mut command = crate::execution::worktree::git();
     command
         .arg("-C")
         .arg(worktree)
-        .args(["rev-parse", "HEAD"])
+        .args(["rev-parse", rev])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     // The unit measures the checkout at `worktree`: a GIT_DIR inherited from the environment the
@@ -311,6 +345,41 @@ pub async fn enqueue(pool: &SqlitePool, request: &Request, now_ms: i64) -> sqlx:
     let argv = serde_json::to_string(&request.argv).unwrap_or_else(|_| "[]".to_owned());
     // IMMEDIATE takes the write lock up front: in a deferred transaction two equal submits could
     // both run the join SELECT, both miss, and both insert (or the second would get SQLITE_BUSY).
+    // A post-gate request or a rerun never joins a unit of another worktree.
+    let cross_worktree = request.requested_by != REQUESTED_BY_POSTGATE
+        && !matches!(
+            request.requested_by.as_str(),
+            REQUESTED_BY_FLAKE_CHECK | REQUESTED_BY_BISECT | REQUESTED_BY_PROBE
+        );
+    // Read before the write lock is taken: git must not run inside the transaction for our own tree.
+    let own_tree = match &request.fingerprint {
+        Some(_) if cross_worktree => clean_tree_id(Path::new(&request.worktree)).await,
+        _ => None,
+    };
+    // Cross-worktree join candidates are resolved here, before the write lock: `clean_tree_id`
+    // shells out to git, and nothing inside the transaction may spawn a process.
+    let mut verified_ids: Vec<i64> = Vec::new();
+    if let (Some(own_tree), Some(fingerprint)) = (own_tree.as_deref(), request.fingerprint.as_ref()) {
+        let candidates: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, worktree FROM verify_runs WHERE status = 'running' \
+             AND project_id IS ? AND worktree <> ? AND group_name IS ? AND kind IS ? \
+             AND argv = ? AND fingerprint = ? ORDER BY id",
+        )
+        .bind(&request.project_id)
+        .bind(&request.worktree)
+        .bind(&request.group_name)
+        .bind(&request.kind)
+        .bind(&argv)
+        .bind(fingerprint)
+        .fetch_all(pool)
+        .await?;
+        // Sequential: `futures` is not a dependency of this crate, and candidates are few.
+        for (id, worktree) in candidates {
+            if clean_tree_id(Path::new(&worktree)).await.as_deref() == Some(own_tree) {
+                verified_ids.push(id);
+            }
+        }
+    }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     // A recheck (`flake-check`) or a bisection probe exists to run again: it never joins a unit
     // that is already in flight, whatever the fingerprint says.
@@ -343,6 +412,30 @@ pub async fn enqueue(pool: &SqlitePool, request: &Request, now_ms: i64) -> sqlx:
             .await?;
             tx.commit().await?;
             return Ok(Submitted { id, joined: true });
+        }
+        // An equal unit already running in another worktree holding the same git tree measures
+        // the same content: join it. Only a running unit, never a queued one. The candidates'
+        // trees were verified above, outside the transaction; here is one cheap re-check that a
+        // verified row is still running with the same identity.
+        for id in &verified_ids {
+            let still: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM verify_runs WHERE id = ? AND status = 'running' \
+                 AND project_id IS ? AND worktree <> ? AND group_name IS ? AND kind IS ? \
+                 AND argv = ? AND fingerprint = ?",
+            )
+            .bind(id)
+            .bind(&request.project_id)
+            .bind(&request.worktree)
+            .bind(&request.group_name)
+            .bind(&request.kind)
+            .bind(&argv)
+            .bind(fingerprint)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(id) = still {
+                tx.commit().await?;
+                return Ok(Submitted { id, joined: true });
+            }
         }
     }
     let id = sqlx::query(
