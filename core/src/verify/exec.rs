@@ -142,15 +142,10 @@ pub struct Executor {
     broker_ceiling: usize,
 }
 
-/// The safety ceiling on units handed to the broker at once: the logical cores, so a flood of
-/// queued units cannot spawn an unbounded number of processes waiting in the broker's queue.
-///
-/// Each of those units pins its warm dir from the claim (`run_unit`), because the wait happens
-/// inside the child process, where the executor cannot see when the broker admits it and cargo
-/// starts using the dir. The ceiling therefore also bounds how many dirs the sweep must skip, so
-/// the disk caps can bite on the rest.
+/// The safety ceiling on units handed to the broker at once: twice the logical cores, so a flood
+/// of queued units cannot spawn an unbounded number of processes waiting in the broker's queue.
 fn broker_ceiling_for(cores: usize) -> usize {
-    cores.max(1)
+    cores.saturating_mul(2).max(1)
 }
 
 /// Holds a unit's weight and warm dirs; gives them back on drop, whatever path ended the unit.
@@ -1537,7 +1532,7 @@ mod tests {
 
     #[test]
     fn the_broker_ceiling_and_queue_wait() {
-        assert_eq!(broker_ceiling_for(8), 8);
+        assert_eq!(broker_ceiling_for(8), 16);
         assert_eq!(broker_ceiling_for(0), 1);
         let agent = strings(&["python", "heavy.py", "--agent", "x", "--"]);
         assert_eq!(broker_queue_wait_secs(&agent), 540);
