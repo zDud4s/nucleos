@@ -4514,44 +4514,54 @@ def mark_seen(held: bool = False) -> None:
 
 def _guard_up(guard: str) -> bool:
     """The executor's sweep is still deciding about, or removing, the warm dir: the guard file
-    exists and the process that raised it (its pid is the content) is alive. A guard a dead
-    daemon left behind does not count."""
+    exists and the process that raised it is alive. The content is `<pid>` or `<pid> <creation
+    time>`; with a creation time a reused pid is not the daemon. A guard a dead daemon left behind
+    does not count."""
     if not os.path.exists(guard):
         return False
     try:
-        pid = int(Path(guard).read_text().strip())
-    except (OSError, ValueError):
+        parts = Path(guard).read_text().split()
+        pid = int(parts[0])
+        ctime = int(parts[1]) if len(parts) > 1 else None
+    except (OSError, ValueError, IndexError):
         return True  # being written or deleted right now: assume it is up
-    return is_alive(pid)
+    return is_alive(pid, ctime)
 
 
-def mark_started(held: bool = False) -> None:
+def mark_started(held: bool = False) -> int | None:
     """Tell the verify executor this command is admitted, before it spawns anything: create
     `<NUCLEOS_START_MARKER>.started`, THEN wait while the removal guard exists. The sweep creates
     the guard and THEN looks for `.started`, so whichever file is created second sees the other:
     either the sweep keeps the dir, or this call returns only after the sweep finished with it
     (the command then recreates what it needs). Fail-open: when `.started` cannot be written the
-    `.seen` mark is withdrawn, so the executor keeps the dir pinned rather than think it queued."""
+    `.seen` mark is withdrawn, so the executor keeps the dir pinned rather than think it queued.
+    Returns None to go on and spawn, or EXIT_QUEUE_TIMEOUT (retry) when the command must not run:
+    the guard is still up at the deadline, or neither marker could be written or withdrawn."""
     base = os.environ.get(START_MARKER_ENV)
     if held or not base:
-        return
+        return None
     try:
         _touch(base + ".started")
     except Exception:
         try:
             os.unlink(base + ".seen")
-        except OSError:
+        except FileNotFoundError:
             pass
-        return
+        except OSError:
+            return EXIT_QUEUE_TIMEOUT  # still looks queued, and would run under a removal
+        return None
     guard = os.environ.get(START_GUARD_ENV)
     if not guard:
-        return
+        return None
     try:
         deadline = time.time() + _env_float("NUCLEOS_START_GUARD_WAIT_S", START_GUARD_WAIT_S)
         while time.time() < deadline and _guard_up(guard):
             time.sleep(0.05)
+        if _guard_up(guard):
+            return EXIT_QUEUE_TIMEOUT
     except Exception:
         pass
+    return None
 
 
 def _spawn_failed(argv: list[str], exc: BaseException) -> int:
@@ -4570,7 +4580,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     warm = os.environ.get("NUCLEOS_HEAVY_WARM") == "1"
 
     if os.environ.get("NUCLEOS_HEAVY") == "0":
-        mark_started(held)
+        stop = mark_started(held)
+        if stop is not None:
+            return stop
         try:
             code, _ = run_child(argv, env, None)
         except OSError as exc:
@@ -4958,7 +4970,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             env.update(stripped)  # the fallback re-runs the original argv: give back the dirs
         had_token = bool(holding)  # _release_all hands it back; the row says what it WAS
         _release_all(directory, lock_hash, holding, lease)
-        mark_started(held)
+        stop = mark_started(held)
+        if stop is not None:
+            return stop
         try:
             code, stats = run_child(argv, env, None)
         except OSError as exc2:
@@ -4975,7 +4989,10 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         }, _safe_state_dir())
         return code
 
-    mark_started(held)  # admitted: the unit's warm dir is in use from here on
+    stop = mark_started(held)  # admitted: the unit's warm dir is in use from here on
+    if stop is not None:
+        _release_all(directory, lock_hash, holding, lease)
+        return stop
     t_run = time.time()
     drop_at: list[float] = []
     try:

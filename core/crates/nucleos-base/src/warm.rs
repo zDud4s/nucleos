@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -197,7 +198,54 @@ pub fn raise_guard(dir: &Path) -> io::Result<()> {
     if let Some(parent) = guard.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(guard, std::process::id().to_string())
+    std::fs::write(guard, guard_content(std::process::id(), own_start_token()))
+}
+
+/// `<pid> <start token>`, or just `<pid>` where the token cannot be read. The token is what
+/// `scripts/heavy.py` compares with a process's creation time (`proc_identity`): the creation
+/// FILETIME on Windows, `starttime` of `/proc/<pid>/stat` on Linux.
+fn guard_content(pid: u32, token: Option<u64>) -> String {
+    match token {
+        Some(token) => format!("{pid} {token}"),
+        None => pid.to_string(),
+    }
+}
+
+#[cfg(windows)]
+fn own_start_token() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: the pseudo-handle of the current process needs no closing; the out-pointers are
+    // valid locals.
+    let timed = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } != 0;
+    timed.then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+#[cfg(target_os = "linux")]
+fn own_start_token() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // Field 22, counted after the parenthesised command name.
+    let rest = raw.get(raw.rfind(')')? + 2..)?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn own_start_token() -> Option<u64> {
+    None
 }
 
 /// Lowers the removal guard of `dir`; no guard is fine.
@@ -216,13 +264,19 @@ pub struct StartMarker {
 }
 
 impl StartMarker {
+    /// Every marker is unique (`unit-<id>-<claim>`): a reservation that outlives its unit's
+    /// requeue never touches the entry or files of the claim that follows. A crash leaves its
+    /// files behind (empty, tiny); a restarted counter reuses a name only after [`Self::reset`]
+    /// cleared it.
     pub fn new(root: &Path, project_id: &str, unit: i64) -> io::Result<Self> {
+        static CLAIMS: AtomicU64 = AtomicU64::new(0);
         check_project_id(project_id)?;
+        let claim = CLAIMS.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             base: root
                 .join(START_DIR)
                 .join(project_id)
-                .join(format!("unit-{unit}")),
+                .join(format!("unit-{unit}-{claim}")),
         })
     }
 
@@ -817,14 +871,37 @@ mod tests {
         let dir = root.path().join("warm/proj/abc");
         let guard = removal_guard(&dir).unwrap();
         raise_guard(&dir).unwrap();
+        let content = std::fs::read_to_string(&guard).unwrap();
         assert_eq!(
-            std::fs::read_to_string(&guard).unwrap(),
-            std::process::id().to_string()
+            content,
+            guard_content(std::process::id(), own_start_token())
         );
+        assert!(content.starts_with(&std::process::id().to_string()));
         lower_guard(&dir);
         assert!(!guard.exists());
         lower_guard(&dir);
         assert!(raise_guard(&root.path().join("not/a/warm/dir")).is_err());
+    }
+
+    #[test]
+    fn a_guard_carries_the_start_token_when_there_is_one() {
+        assert_eq!(guard_content(7, Some(99)), "7 99");
+        assert_eq!(guard_content(7, None), "7");
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(own_start_token().is_some());
+    }
+
+    #[test]
+    fn two_markers_of_one_unit_never_share_files() {
+        let root = tempfile::tempdir().unwrap();
+        let first = StartMarker::new(root.path(), "proj", 7).unwrap();
+        let second = StartMarker::new(root.path(), "proj", 7).unwrap();
+        assert_ne!(first, second);
+        first.reset().unwrap();
+        second.reset().unwrap();
+        std::fs::write(with_suffix(second.base(), SEEN_SUFFIX), "").unwrap();
+        first.clear();
+        assert!(second.is_queued(), "clearing one claim leaves the next");
     }
 
     #[test]

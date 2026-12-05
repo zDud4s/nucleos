@@ -2426,6 +2426,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_old_reservation_dropping_leaves_the_reclaimed_units_marker_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        let dir = root.path().join("warm/proj/abc");
+        let reservation = |marker: &warm::StartMarker| Reservation {
+            executor: Arc::clone(&ex),
+            id: 9,
+            cancel: Arc::new(Notify::new()),
+            weight: 0,
+            brokered: true,
+            dirs: Vec::new(),
+            queued: vec![(dir.clone(), marker.clone())],
+            _admission: None,
+        };
+        let old = warm::StartMarker::new(root.path(), "proj", 9).unwrap();
+        let new = warm::StartMarker::new(root.path(), "proj", 9).unwrap();
+        old.reset().unwrap();
+        new.reset().unwrap();
+        touch(&new, ".seen");
+        touch(&new, ".started");
+        ex.lock()
+            .queued
+            .entry(dir.clone())
+            .or_default()
+            .extend([old.clone(), new.clone()]);
+
+        drop(reservation(&old));
+
+        assert_eq!(ex.lock().queued[&dir], vec![new.clone()]);
+        assert!(new.has_started(), "the new claim's files survive");
+        assert!(!ex.try_reserve_removal(&dir), "the new claim still pins the dir");
+    }
+
+    #[tokio::test]
     async fn a_sweep_of_two_homes_removes_an_orphan_from_the_second() {
         use super::warm_sweep::{sweep_all, sweep_homes};
         let moved = tempfile::tempdir().unwrap();

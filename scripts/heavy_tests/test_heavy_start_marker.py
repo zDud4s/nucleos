@@ -175,6 +175,67 @@ class StartMarkerTests(unittest.TestCase):
         self.assertGreaterEqual(waited, 0.5)
         self.assertFalse(self.guard.exists())
 
+    def _mark_started_with_guard(self, heavy, content: str, wait_s: str = "1"):
+        self.guard.parent.mkdir(parents=True, exist_ok=True)
+        self.guard.write_text(content)
+        os.environ["NUCLEOS_START_MARKER"] = str(self.base)
+        os.environ["NUCLEOS_START_GUARD"] = str(self.guard)
+        os.environ["NUCLEOS_START_GUARD_WAIT_S"] = wait_s
+        try:
+            return heavy.mark_started()
+        finally:
+            for key in ("NUCLEOS_START_MARKER", "NUCLEOS_START_GUARD",
+                        "NUCLEOS_START_GUARD_WAIT_S"):
+                os.environ.pop(key, None)
+
+    def test_a_guard_still_up_at_the_deadline_asks_for_a_retry(self) -> None:
+        heavy = load_heavy()
+        result = self._mark_started_with_guard(heavy, str(os.getpid()))
+        self.assertEqual(result, heavy.EXIT_QUEUE_TIMEOUT)
+
+    def test_a_guard_of_a_missing_process_lets_the_command_run(self) -> None:
+        heavy = load_heavy()
+        self.assertIsNone(self._mark_started_with_guard(heavy, "999999999", "5"))
+
+    def test_a_reused_pid_with_another_creation_time_is_not_a_live_guard(self) -> None:
+        heavy = load_heavy()
+        alive, ctime = heavy.proc_identity(os.getpid())
+        if ctime is None:
+            self.skipTest("no process creation time on this platform")
+        began = time.time()
+        result = self._mark_started_with_guard(heavy, f"{os.getpid()} {ctime + 1}", "30")
+        self.assertIsNone(result)
+        self.assertLess(time.time() - began, 10)
+
+    def test_a_guard_with_the_right_creation_time_is_live(self) -> None:
+        heavy = load_heavy()
+        alive, ctime = heavy.proc_identity(os.getpid())
+        if ctime is None:
+            self.skipTest("no process creation time on this platform")
+        result = self._mark_started_with_guard(heavy, f"{os.getpid()} {ctime}")
+        self.assertEqual(result, heavy.EXIT_QUEUE_TIMEOUT)
+
+    def test_a_pid_only_guard_keeps_the_pid_only_check(self) -> None:
+        heavy = load_heavy()
+        self.assertEqual(self._mark_started_with_guard(heavy, str(os.getpid())),
+                         heavy.EXIT_QUEUE_TIMEOUT)
+
+    def test_when_neither_mark_can_be_changed_the_command_does_not_run(self) -> None:
+        heavy = load_heavy()
+        self.base.parent.mkdir(parents=True)
+        # Directories where both files should be: `.started` cannot be created and `.seen`
+        # cannot be unlinked, so the job would run looking queued.
+        Path(str(self.base) + ".started").mkdir()
+        seen = Path(str(self.base) + ".seen")
+        seen.mkdir()
+        (seen / "pin").write_text("")
+        os.environ["NUCLEOS_START_MARKER"] = str(self.base)
+        try:
+            result = heavy.mark_started()
+        finally:
+            os.environ.pop("NUCLEOS_START_MARKER", None)
+        self.assertEqual(result, heavy.EXIT_QUEUE_TIMEOUT)
+
 
 if __name__ == "__main__":
     unittest.main()
