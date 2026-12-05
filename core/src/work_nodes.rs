@@ -20,8 +20,8 @@ use crate::workflow_records::{self, RecordArgs};
 
 mod journal;
 mod paths;
-use journal::{append_log, check_log, tree_job_id_of};
 pub use journal::{LogArgs, journal_branch, store_owner};
+use journal::{append_log, check_log, tree_job_id_of};
 pub(crate) use paths::check_containment;
 pub use paths::{globs_overlap, normalise_glob, path_contained, sets_overlap};
 
