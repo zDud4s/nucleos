@@ -1496,7 +1496,7 @@ mod tests {
 
         let first = job.manifest.branches.get_mut("first").unwrap();
         first.state = "merged".to_owned();
-        // A merged branch's node is closed, so it no longer holds its owned paths.
+        // A merged branch's node is closed, which frees its owned paths.
         sqlx::query("UPDATE work_nodes SET status = 'done' WHERE id = ?")
             .bind(first.node_id.clone().unwrap())
             .execute(&state.pool)
