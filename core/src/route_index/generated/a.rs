@@ -126,7 +126,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         method: "POST",
         path: "/agents",
         purpose: "Create agent.",
-        body: Body::Shapeless("AgentRequest"),
+        body: Body::Shapeless("Value"),
         handler: "create_agent",
     },
     RouteEntry {
@@ -154,7 +154,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         method: "PUT",
         path: "/agents/{id}",
         purpose: "Update agent.",
-        body: Body::Shapeless("AgentRequest"),
+        body: Body::Shapeless("Value"),
         handler: "update_agent",
     },
     RouteEntry {
