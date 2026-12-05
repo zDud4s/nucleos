@@ -48,6 +48,8 @@ const IDLE_POLL: Duration = Duration::from_secs(30);
 /// How often the orphan reaper runs on its own, whatever `start_ready` is doing.
 const REAP_EVERY: Duration = Duration::from_secs(60);
 const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
+/// The first sweep after start, so a restart reclaims what piled up without waiting `SWEEP_EVERY`.
+const FIRST_SWEEP_AFTER: Duration = Duration::from_secs(2 * 60);
 /// How often a unit looks again at a warm dir the sweep is removing.
 const REMOVING_POLL: Duration = Duration::from_millis(100);
 /// How long past its ceiling a unit may hang before the executor gives up on it itself.
@@ -874,7 +876,7 @@ impl Executor {
 /// The worker: schedules on every wake and every poll interval, sweeps warm state every
 /// `SWEEP_EVERY`.
 pub async fn run_executor(executor: Arc<Executor>) {
-    let first_sweep = tokio::time::Instant::now() + SWEEP_EVERY;
+    let first_sweep = tokio::time::Instant::now() + FIRST_SWEEP_AFTER;
     let mut sweep = tokio::time::interval_at(first_sweep, SWEEP_EVERY);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reap = tokio::time::interval_at(tokio::time::Instant::now() + REAP_EVERY, REAP_EVERY);
@@ -2168,6 +2170,35 @@ mod tests {
         assert!(ex.try_reserve_removal(&dir));
         ex.release_removal(&dir);
         assert!(ex.lock().removing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sweep_of_two_homes_removes_an_orphan_from_the_second() {
+        use super::warm_sweep::{sweep_all, sweep_homes};
+        let moved = tempfile::tempdir().unwrap();
+        let machine = tempfile::tempdir().unwrap();
+        let ex = executor(4, moved.path()).await;
+        let orphan = machine.path().join("warm/proj/abc");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(
+            orphan.join(warm::MARKER_WORKTREE),
+            machine
+                .path()
+                .join("no-such-worktree")
+                .to_string_lossy()
+                .as_ref(),
+        )
+        .unwrap();
+        std::fs::write(orphan.join(warm::MARKER_USED), "0").unwrap();
+
+        let homes = sweep_homes(moved.path(), machine.path());
+        assert_eq!(homes.len(), 2);
+        // The same home twice is swept once.
+        assert_eq!(sweep_homes(moved.path(), moved.path()).len(), 1);
+
+        let removed = sweep_all(&ex, &homes, machine.path(), &ex.config);
+        assert_eq!(removed, vec![orphan.clone()]);
+        assert!(!orphan.exists());
     }
 
     #[tokio::test]
