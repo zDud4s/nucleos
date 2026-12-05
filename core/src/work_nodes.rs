@@ -340,6 +340,37 @@ pub async fn get(pool: &SqlitePool, id: &str) -> Result<Node, NodeError> {
     row.map(Node::from).ok_or(NodeError::NotFound)
 }
 
+/// Moves every node bound to run `from` onto run `to`, the run that continues it: `run_id`,
+/// `session_id` and a `work_node_runs` row, as a launch binds a node. The history row of `from`
+/// stays. On the caller's connection, so it lands with the rest of a hand-over.
+pub(crate) async fn rebind_run(
+    conn: &mut SqliteConnection,
+    from: i64,
+    to: i64,
+) -> sqlx::Result<()> {
+    // The history first: after the update no node names `from` any more.
+    sqlx::query(
+        "INSERT OR IGNORE INTO work_node_runs (node_id, run_id)
+         SELECT id, ? FROM work_nodes WHERE run_id = ?",
+    )
+    .bind(to)
+    .bind(from.to_string())
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE work_nodes SET run_id = ?, session_id = (SELECT session_id FROM runs WHERE id = ?),
+                updated_at = ?
+         WHERE run_id = ?",
+    )
+    .bind(to.to_string())
+    .bind(to)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(from.to_string())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// [`get`] on a connection the caller holds, so a write transaction reads what it will change.
 async fn get_on(conn: &mut SqliteConnection, id: &str) -> Result<Node, NodeError> {
     let row: Option<NodeRow> = sqlx::query_as(select_nodes!("WHERE id = ?"))
