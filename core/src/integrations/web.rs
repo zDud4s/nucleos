@@ -270,10 +270,13 @@ pub async fn prune(
     // Within the cutoff's own day `T` (0x54) sorts after the space (0x20), so a row a few hours too
     // old would compare as NEWER and survive. `retention_is_exact_at_the_boundary` pins this.
     let cutoff = (now - chrono::Duration::days(retain_days)).to_rfc3339();
-    let result = sqlx::query("DELETE FROM web_pages WHERE fetched_at < ?")
-        .bind(&cutoff)
-        .execute(pool)
-        .await?;
+    // Safe to retry: one DELETE against a cutoff fixed above.
+    let result = crate::storage::retry_write(|| {
+        sqlx::query("DELETE FROM web_pages WHERE fetched_at < ?")
+            .bind(&cutoff)
+            .execute(pool)
+    })
+    .await?;
 
     Ok(result.rows_affected())
 }

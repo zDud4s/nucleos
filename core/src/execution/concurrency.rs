@@ -270,10 +270,13 @@ pub async fn reconcile_orphaned_slots_at(
     pool: &SqlitePool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> sqlx::Result<u64> {
-    let swept = sqlx::query(ORPHANED_SLOTS_SQL)
-        .bind(crate::execution::wave::cutoff(now))
-        .execute(pool)
-        .await?;
+    // Safe to retry: one DELETE of what is orphaned at the moment it runs.
+    let swept = crate::storage::retry_write(|| {
+        sqlx::query(ORPHANED_SLOTS_SQL)
+            .bind(crate::execution::wave::cutoff(now))
+            .execute(pool)
+    })
+    .await?;
     Ok(swept.rows_affected())
 }
 

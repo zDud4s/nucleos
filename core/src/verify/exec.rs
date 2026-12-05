@@ -21,7 +21,7 @@ use crate::gate::ArgvOutcome;
 use crate::tests_map::{self, MapState};
 #[cfg(test)]
 use crate::verify::broker::broker_queue_wait_secs;
-use crate::verify::broker::{MAX_QUEUE_TIMEOUT_REQUEUES, unit_argv, unit_broker_wait};
+use crate::verify::broker::{MAX_QUEUE_TIMEOUT_REQUEUES, unit_argv_for, unit_broker_wait};
 #[cfg(test)]
 use crate::verify::exit_status::{
     BROKER_QUEUE_TIMEOUT_EXIT, BROKER_SPAWN_FAILED_EXIT, BROKER_STALLED_EXIT, is_infra_exit_code,
@@ -47,7 +47,9 @@ const POLL: Duration = Duration::from_millis(500);
 const IDLE_POLL: Duration = Duration::from_secs(30);
 /// How often the orphan reaper runs on its own, whatever `start_ready` is doing.
 const REAP_EVERY: Duration = Duration::from_secs(60);
-const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
+const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
+/// The first sweep after start, so a restart reclaims what piled up without waiting `SWEEP_EVERY`.
+const FIRST_SWEEP_AFTER: Duration = Duration::from_secs(2 * 60);
 /// How often a unit looks again at a warm dir the sweep is removing.
 const REMOVING_POLL: Duration = Duration::from_millis(100);
 /// How long past its ceiling a unit may hang before the executor gives up on it itself.
@@ -368,6 +370,10 @@ impl Executor {
             }
             Err(error) => tracing::warn!(%error, "verify executor: cannot sweep orphaned units"),
         }
+        // After the reap, so an interrupted unit of an already-red gate is not run again.
+        if let Err(error) = super::doomed::sweep(&self.writes()).await {
+            tracing::warn!(%error, "verify executor: cannot sweep the units of red gates");
+        }
         // Units queued for a worktree that has been removed will never be wanted again.
         match verify_runs::expire_vanished_worktrees(&self.writes()).await {
             Ok(expired) => {
@@ -661,11 +667,21 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     let mut env = executor.warm_env(&claimed).await;
     env.extend(executor.gate_env(&claimed).await);
     env.extend(crate::verify::skip_clippy::env(&executor.pool, claimed.id).await);
-    let (argv, via_broker) = unit_argv(
+    // A unit of a VIP tree's branch queue-jumps in the broker: `--prio -1` on the default prefix,
+    // and the env var for a unit that reaches `heavy.py` through `gates.sh`.
+    let vip = crate::tree_job::slots::worktree_is_vip(&executor.pool, &claimed.worktree).await;
+    if vip {
+        env.push((
+            crate::execution::runs::HEAVY_PRIO_ENV.to_owned(),
+            "-1".to_owned(),
+        ));
+    }
+    let (argv, via_broker) = unit_argv_for(
         &executor.config.broker_prefix,
         &claimed.argv,
         Path::new(&claimed.worktree),
         claimed.id,
+        vip,
     );
     let mut timeout_ms = if claimed.timeout_ms > 0 {
         u64::try_from(claimed.timeout_ms).unwrap_or(u64::MAX)
@@ -864,7 +880,7 @@ impl Executor {
 /// The worker: schedules on every wake and every poll interval, sweeps warm state every
 /// `SWEEP_EVERY`.
 pub async fn run_executor(executor: Arc<Executor>) {
-    let first_sweep = tokio::time::Instant::now() + SWEEP_EVERY;
+    let first_sweep = tokio::time::Instant::now() + FIRST_SWEEP_AFTER;
     let mut sweep = tokio::time::interval_at(first_sweep, SWEEP_EVERY);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reap = tokio::time::interval_at(tokio::time::Instant::now() + REAP_EVERY, REAP_EVERY);
@@ -894,7 +910,7 @@ mod tests {
     use super::warm_sweep::sweep_caps;
     use super::*;
     use crate::execution::admission::{AdmissionBook, Poll};
-    use crate::verify::broker::final_argv;
+    use crate::verify::broker::{final_argv, unit_argv, unit_argv_for};
 
     async fn test_pool() -> SqlitePool {
         crate::testdb::fresh_pool().await
@@ -2161,6 +2177,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sweep_of_two_homes_removes_an_orphan_from_the_second() {
+        use super::warm_sweep::{sweep_all, sweep_homes};
+        let moved = tempfile::tempdir().unwrap();
+        let machine = tempfile::tempdir().unwrap();
+        let ex = executor(4, moved.path()).await;
+        let orphan = machine.path().join("warm/proj/abc");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(
+            orphan.join(warm::MARKER_WORKTREE),
+            machine
+                .path()
+                .join("no-such-worktree")
+                .to_string_lossy()
+                .as_ref(),
+        )
+        .unwrap();
+        std::fs::write(orphan.join(warm::MARKER_USED), "0").unwrap();
+
+        let homes = sweep_homes(moved.path(), machine.path());
+        assert_eq!(homes.len(), 2);
+        // The same home twice is swept once.
+        assert_eq!(sweep_homes(moved.path(), moved.path()).len(), 1);
+
+        let removed = sweep_all(&ex, &homes, machine.path(), &ex.config);
+        assert_eq!(removed, vec![orphan.clone()]);
+        assert!(!orphan.exists());
+    }
+
+    #[tokio::test]
+    async fn a_sweep_over_the_cap_skips_a_held_dir_and_reports_it() {
+        use super::warm_sweep::sweep_all_counted;
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let config = VerifyConfig {
+            disk_cap_gb: 0,
+            ..VerifyConfig::default()
+        };
+        let ex = Executor::new(test_pool().await, config, Some(root.path().to_path_buf()));
+        let make = |id: &str| {
+            let dir = root.path().join("warm/proj").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(warm::MARKER_WORKTREE), wt.path().to_string_lossy().as_ref())
+                .unwrap();
+            std::fs::write(dir.join(warm::MARKER_USED), "10").unwrap();
+            std::fs::write(dir.join("data"), vec![0u8; 100]).unwrap();
+            dir
+        };
+        let held = make("held");
+        let free = make("free");
+        ex.lock().in_use.insert(held.clone(), 1);
+
+        let homes = vec![root.path().to_path_buf()];
+        let (removed, skipped) = sweep_all_counted(&ex, &homes, root.path(), &ex.config);
+        assert_eq!(removed, vec![free.clone()]);
+        assert_eq!(skipped.in_use, 1);
+        assert!(held.exists() && !free.exists());
+
+        // Once the unit lets go, the next sweep reclaims the dir.
+        ex.lock().in_use.clear();
+        let (removed, _) = sweep_all_counted(&ex, &homes, root.path(), &ex.config);
+        assert_eq!(removed, vec![held.clone()]);
+    }
+
+    #[tokio::test]
     async fn a_sweep_does_not_overlap_another() {
         let root = tempfile::tempdir().unwrap();
         let ex = executor(4, root.path()).await;
@@ -2509,6 +2589,29 @@ mod tests {
             assert!(via);
             assert_eq!(argv[..3], prefix[..]);
         }
+        // A VIP unit's default broker also carries `--prio -1`, ahead of `--`.
+        let unit = strings(&["cargo", "test", "-p", "nucleos-core"]);
+        let (argv, via) = unit_argv_for(&[], &unit, wt.path(), 7, true);
+        assert!(via);
+        assert_eq!(
+            argv[..9],
+            strings(&[
+                "python",
+                "scripts/heavy.py",
+                "--agent",
+                "verify-unit-7",
+                "--wait-max",
+                "3600",
+                "--prio",
+                "-1",
+                "--"
+            ])[..]
+        );
+        assert_eq!(argv[9..], unit[..]);
+        // A configured prefix is the machine's own and stays as it is.
+        let prefix = strings(&["python", "heavy.py", "--"]);
+        let (argv, _) = unit_argv_for(&prefix, &unit, wt.path(), 7, true);
+        assert_eq!(argv[..3], prefix[..]);
         // Not cargo, or no broker in the worktree: unchanged.
         let other = strings(&["bash", "scripts/gates.sh", "core"]);
         assert_eq!(unit_argv(&[], &other, wt.path(), 1), (other.clone(), false));

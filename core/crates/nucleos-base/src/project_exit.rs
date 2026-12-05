@@ -108,7 +108,7 @@ const PROJECT_SCOPED: &[&str] = &[
     "target_watch",
     // Their event log hangs off task_claims (VIA_PARENT below).
     "task_claims",
-    // The project's task metrics (migration 0333): per-project history. The owner's interventions
+    // The project's task metrics (migration 0386): per-project history. The owner's interventions
     // hang off them and are deleted in `remove`, ahead of the loop.
     "task_metrics",
     "task_sessions",
@@ -581,7 +581,7 @@ pub async fn remove(
                     SELECT id FROM work_nodes WHERE project_id = ?1 AND id = root_id
                     UNION
                     SELECT root_node_id FROM tree_jobs WHERE project_id = ?1)",
-            // The owner's interventions on a task (migration 0333): no foreign key, like the above.
+            // The owner's interventions on a task (migration 0386): no foreign key, like the above.
             "DELETE FROM task_interventions
               WHERE task_id IN (SELECT id FROM task_metrics WHERE project_id = ?1)",
         ] {

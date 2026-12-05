@@ -47,7 +47,7 @@ mod run_env_tests {
     /// one too, and stayed a literal after the port stopped being one.
     #[test]
     fn a_run_calls_back_on_the_port_this_daemon_binds() {
-        let env = run_env("tok", 7, None, crate::speed::Capacity::solo());
+        let env = run_env("tok", 7, None, crate::speed::Capacity::solo(), false);
         let url = env
             .iter()
             .find(|(key, _)| key == "NUCLEOS_DAEMON_URL")
@@ -61,6 +61,22 @@ mod run_env_tests {
         );
     }
 
+    /// A VIP run is told to queue-jump in the heavy broker; any other run carries no priority.
+    #[test]
+    fn a_vip_run_carries_the_heavy_priority_and_others_do_not() {
+        let prio = |env: &[(String, String)]| {
+            env.iter()
+                .find(|(key, _)| key == "NUCLEOS_HEAVY_PRIO")
+                .map(|(_, value)| value.clone())
+        };
+
+        let vip = run_env("tok", 7, None, crate::speed::Capacity::solo(), true);
+        let plain = run_env("tok", 7, None, crate::speed::Capacity::solo(), false);
+
+        assert_eq!(prio(&vip).as_deref(), Some("-1"));
+        assert_eq!(prio(&plain), None);
+    }
+
     /// Every session the daemon launches carries the speed/ceiling contract the workflow reads — a
     /// lone run as a team of one at `normal`, a department's session with what it was granted.
     #[test]
@@ -71,7 +87,7 @@ mod run_env_tests {
                 .map(|(_, value)| value.clone())
         };
 
-        let solo = run_env("tok", 7, None, crate::speed::Capacity::solo());
+        let solo = run_env("tok", 7, None, crate::speed::Capacity::solo(), false);
         assert_eq!(value(&solo, "WORKFLOW_SPEED").as_deref(), Some("normal"));
         assert_eq!(
             value(&solo, "WORKFLOW_PARALLEL_CEILING").as_deref(),
@@ -83,6 +99,7 @@ mod run_env_tests {
             7,
             None,
             crate::speed::Capacity::team(crate::speed::Speed::Fast, 3),
+            false,
         );
         assert_eq!(value(&fast, "WORKFLOW_SPEED").as_deref(), Some("fast"));
         assert_eq!(
