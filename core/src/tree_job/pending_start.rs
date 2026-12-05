@@ -180,8 +180,9 @@ async fn retry_pending_start(
     {
         // The base was dropped (or left the tree): it will never merge, so the waiting branch is
         // dropped with the base named, instead of staying queued behind a start nobody retries.
+        // One that was never added is added as dropped, so its own dependents see it go.
         let reason = format!("base branch {base} was dropped");
-        return drop_waiting_branch(pool, &job.id, name, &reason, None)
+        return drop_waiting_branch(pool, &job.id, name, &reason, Some(record))
             .await
             .map(|()| Replay::Settled);
     }
@@ -220,6 +221,7 @@ async fn retry_pending_start(
             // A record from before congestion waits (it has a decision, or crashed before it) asks
             // now, once. A congestion record never asks anybody.
             if admission.disk_only
+                && waits_for_base.is_none()
                 && record["congestion"] != json!(true)
                 && record["decision_id"].as_str().is_none()
             {
@@ -344,13 +346,54 @@ async fn set_waits_for_base(
     persist(pool, &mut job).await
 }
 
-/// PURE: whether `base` is a branch of the tree that has not merged. A base the tree does not know
-/// does not hold a start back (as in `open_branch`).
-fn base_still_unmerged(manifest: &Manifest, base: &str) -> bool {
+/// PURE: the stored start of `name` when it has no branch yet. A branch takes precedence over a
+/// record of the same name.
+pub(super) fn pending_record<'a>(manifest: &'a Manifest, name: &str) -> Option<&'a Value> {
+    if manifest.branches.contains_key(name) {
+        return None;
+    }
+    manifest.extra.get("pending_starts")?.get(name)
+}
+
+/// PURE: the base a queued branch waits on: named, in the tree and not merged yet. The same test
+/// `open_branch` applies before it refuses with `BaseNotMerged`.
+pub(super) fn unmerged_base<'m>(
+    manifest: &'m Manifest,
+    branch: &'m super::model::Branch,
+) -> Option<&'m str> {
+    let base = branch.base.as_deref()?;
     manifest
         .branches
         .get(base)
-        .is_some_and(|branch| branch.state != "merged")
+        .is_some_and(|base_branch| base_branch.state != "merged")
+        .then_some(base)
+}
+
+/// Whether a start of `name` on `base` has to be stored whole because `base` is itself a pending
+/// start, from a fresh read of the manifest.
+pub(super) async fn starts_behind_pending_base(
+    pool: &SqlitePool,
+    job_id: &str,
+    name: &str,
+    base: &str,
+) -> Result<bool, super::branch_start::Refusal> {
+    let job = store::load(pool, job_id)
+        .await
+        .map_err(super::branch_start::store_refusal)?;
+    Ok(job.is_some_and(|job| {
+        base != name
+            && !job.manifest.branches.contains_key(name)
+            && pending_record(&job.manifest, base).is_some()
+    }))
+}
+
+/// PURE: whether `base` is a branch that has not merged, or a start still pending. A base the tree
+/// does not know does not hold a start back (as in `open_branch`).
+fn base_still_unmerged(manifest: &Manifest, base: &str) -> bool {
+    match manifest.branches.get(base) {
+        Some(branch) => branch.state != "merged",
+        None => pending_record(manifest, base).is_some(),
+    }
 }
 
 /// PURE: why a start is still queued behind `base`, with the decision the base is parked on if known.
@@ -424,12 +467,12 @@ async fn note_waiting(
     persist(pool, &mut job).await
 }
 
-/// The base a pending start waits for was dropped, or is no longer in the tree.
+/// The base a pending start waits for was dropped, or is neither in the tree nor pending.
 fn base_is_gone(manifest: &Manifest, base: &str) -> bool {
-    manifest
-        .branches
-        .get(base)
-        .is_none_or(|branch| branch.state == "dropped")
+    match manifest.branches.get(base) {
+        Some(branch) => branch.state == "dropped",
+        None => pending_record(manifest, base).is_none(),
+    }
 }
 
 /// PURE: whether a node in `status` can no longer take children. The tree's own root is exempt (its
@@ -773,6 +816,20 @@ mod tests {
         let created: Value = serde_json::from_slice(&bytes).unwrap();
         let root = created["root_node_id"].as_str().unwrap().to_owned();
         (state, container, root)
+    }
+
+    #[test]
+    fn a_pending_base_is_neither_merged_nor_gone() {
+        let mut manifest = Manifest::new("job-1", "feat/tree", "Ship it", "C:/p", &[]);
+        manifest
+            .extra
+            .insert("pending_starts".to_owned(), json!({ "api": {} }));
+        assert!(base_still_unmerged(&manifest, "api"));
+        assert!(!base_is_gone(&manifest, "api"));
+
+        manifest.extra.remove("pending_starts");
+        assert!(!base_still_unmerged(&manifest, "api"));
+        assert!(base_is_gone(&manifest, "api"));
     }
 
     #[test]
