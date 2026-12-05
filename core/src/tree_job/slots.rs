@@ -38,6 +38,40 @@ const DEFAULT_FLOOR_GB: f64 = 15.0;
 const DEFAULT_MAX_LIVE_BRANCHES: usize = 4;
 /// The heavy broker's target slots: the project-wide default for live leaves over all trees.
 const DEFAULT_MAX_LIVE_BRANCHES_GLOBAL: usize = 4;
+/// Live leaves allowed across the project's VIP trees (`tree.max_live_vip`).
+pub(crate) const DEFAULT_MAX_LIVE_VIP: usize = 4;
+/// The manifest key a VIP (priority) launch is stored under.
+pub(crate) const PRIORITY_KEY: &str = "priority";
+
+/// Whether the tree of `manifest` was launched with `priority: true`: it starts ahead of every other
+/// tree and counts against its own cap (`tree.max_live_vip`), not the shared ones.
+pub(crate) fn is_vip(manifest: &Manifest) -> bool {
+    manifest
+        .extra
+        .get(PRIORITY_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// `tree.max_live_vip` of a `speed.yaml` text, else [`DEFAULT_MAX_LIVE_VIP`]. A zero keeps the default.
+pub(crate) fn vip_cap_from_yaml(text: &str) -> usize {
+    serde_yaml::from_str::<serde_yaml::Value>(text)
+        .ok()
+        .as_ref()
+        .and_then(|doc| doc.get("tree"))
+        .and_then(|tree| tree.get("max_live_vip"))
+        .and_then(serde_yaml::Value::as_u64)
+        .and_then(|cap| usize::try_from(cap).ok())
+        .filter(|cap| *cap > 0)
+        .unwrap_or(DEFAULT_MAX_LIVE_VIP)
+}
+
+/// The project-wide cap on live leaves of VIP trees (`tree.max_live_vip`).
+pub(crate) fn vip_cap(project_root: &str) -> usize {
+    std::fs::read_to_string(FsPath::new(project_root).join(".nucleos/workflow/speed.yaml"))
+        .map(|text| vip_cap_from_yaml(&text))
+        .unwrap_or(DEFAULT_MAX_LIVE_VIP)
+}
 
 pub(super) fn live_code_branches(manifest: &Manifest) -> impl Iterator<Item = &Branch> {
     manifest
@@ -280,6 +314,15 @@ pub(crate) fn normalize_root(root: &str) -> String {
 /// listed counts as 0: the global cap is a throttle, it must not turn a storage error into a
 /// refusal.
 pub(crate) async fn project_live_branches(pool: &sqlx::SqlitePool, project_root: &str) -> usize {
+    project_live_scoped(pool, project_root, false).await
+}
+
+/// [`project_live_branches`] over the VIP trees only.
+pub(crate) async fn project_live_vip_branches(pool: &sqlx::SqlitePool, project_root: &str) -> usize {
+    project_live_scoped(pool, project_root, true).await
+}
+
+async fn project_live_scoped(pool: &sqlx::SqlitePool, project_root: &str, only_vip: bool) -> usize {
     // A manifest keeps its root with forward slashes (`Manifest::new`); a caller may hold a native
     // Windows path.
     let project_root = normalize_root(project_root);
@@ -290,6 +333,7 @@ pub(crate) async fn project_live_branches(pool: &sqlx::SqlitePool, project_root:
     for job in jobs
         .iter()
         .filter(|job| normalize_root(&job.manifest.project_root) == project_root)
+        .filter(|job| !only_vip || is_vip(&job.manifest))
     {
         for branch in slot_candidates(&job.manifest) {
             if consumes_capacity(pool, branch).await {
@@ -305,16 +349,71 @@ pub(crate) fn global_cap_reached(project_live: usize, cap: usize) -> bool {
     project_live >= cap
 }
 
+/// Whether `worktree` is the checkout of a branch of a live VIP tree. Fails open (`false`) on a
+/// storage error: a unit that is wrongly not VIP only waits its turn.
+pub(crate) async fn worktree_is_vip(pool: &sqlx::SqlitePool, worktree: &str) -> bool {
+    let wanted = normalize_root(worktree);
+    let Ok(jobs) = store::list_non_terminal(pool).await else {
+        return false;
+    };
+    jobs.iter().filter(|job| is_vip(&job.manifest)).any(|job| {
+        job.manifest.branches.values().any(|branch| {
+            branch
+                .worktree
+                .as_deref()
+                .is_some_and(|path| normalize_root(path) == wanted)
+        })
+    })
+}
+
 /// Adds the project-wide cap to an admission: at the cap a code branch is refused with a reason
 /// that starts with `max_live_branches_global`. Unlike the per-tree cap it is a wait: a leaf of any
 /// tree that ends frees it, unless something else already refused it for good. A docs branch takes
 /// no slot and is untouched.
 // Soft cap: two simultaneous interactive starts can both read the same count and overshoot by one.
 pub fn apply_global_cap(
+    admission: Admission,
+    layer: &str,
+    project_live: usize,
+    cap: usize,
+) -> Admission {
+    apply_cap(admission, layer, project_live, cap, "max_live_branches_global")
+}
+
+/// The VIP counterpart of [`apply_global_cap`]: `vip_live` counts only VIP leaves and `cap` is
+/// `tree.max_live_vip`; the refusal starts with `max_live_vip`.
+pub fn apply_vip_cap(
+    admission: Admission,
+    layer: &str,
+    vip_live: usize,
+    cap: usize,
+) -> Admission {
+    apply_cap(admission, layer, vip_live, cap, "max_live_vip")
+}
+
+/// Applies the project-wide cap that fits `manifest`: the shared one, or for a VIP tree the VIP one.
+pub(crate) async fn apply_project_cap(
+    pool: &sqlx::SqlitePool,
+    manifest: &Manifest,
+    admission: Admission,
+    layer: &str,
+) -> Admission {
+    let root = &manifest.project_root;
+    if is_vip(manifest) {
+        let live = project_live_vip_branches(pool, root).await;
+        apply_vip_cap(admission, layer, live, vip_cap(root))
+    } else {
+        let live = project_live_branches(pool, root).await;
+        apply_global_cap(admission, layer, live, global_cap(root))
+    }
+}
+
+fn apply_cap(
     mut admission: Admission,
     layer: &str,
     project_live: usize,
     cap: usize,
+    label: &str,
 ) -> Admission {
     if layer == DOCS_LAYER || !global_cap_reached(project_live, cap) {
         return admission;
@@ -326,7 +425,7 @@ pub fn apply_global_cap(
     admission.reasons.insert(
         0,
         format!(
-            "max_live_branches_global: {project_live} leaves are live in the project, the limit is {cap}"
+            "{label}: {project_live} leaves are live in the project, the limit is {cap}"
         ),
     );
     admission

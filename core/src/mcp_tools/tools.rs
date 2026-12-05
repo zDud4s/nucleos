@@ -764,7 +764,8 @@ impl NucleosTools {
                        optional: a runner name pins every node of the tree to that engine, an \
                        object pins per role (`root`, `orchestrator`, `leaf`, `all`); a pin has no \
                        fallback, so a node whose engine cannot take its run fails with the \
-                       reason. Returns {id, \
+                       reason. `priority` is optional: owner VIP lane: start now, ahead of every \
+                       queue. Returns {id, \
                        root_node_id, state, replayed} plus `reason` when `state` is \
                        \"root_pending\": the root run did NOT start (the reason says why, e.g. \
                        the disk floor) and the daemon retries it on its own each sweep; \

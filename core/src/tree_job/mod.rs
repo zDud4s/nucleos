@@ -75,7 +75,7 @@ pub mod root_pending;
 pub mod run_end;
 pub mod self_check;
 pub mod session_wake;
-mod slots;
+pub(crate) mod slots;
 mod stale_rollup;
 mod stalled;
 mod standing_answers;

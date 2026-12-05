@@ -599,13 +599,8 @@ pub async fn open_branch(
         config.max_live_branches,
         &sizes,
     );
-    let project_live = super::http::project_live_branches(pool, &job.manifest.project_root).await;
-    let admission = super::http::apply_global_cap(
-        admission,
-        &branch.layer,
-        project_live,
-        super::http::global_cap(&job.manifest.project_root),
-    );
+    let admission =
+        super::http::apply_project_cap(pool, &job.manifest, admission, &branch.layer).await;
     let admission =
         super::budget::global_leaf_gate(pool, &job.manifest, branch_name, &branch.layer, admission)
             .await;
