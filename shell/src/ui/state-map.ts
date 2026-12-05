@@ -385,6 +385,8 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     backup_taken: { tone: "info", label: "automatic backup taken" },
     backup_failed: { tone: "danger", label: "automatic backup failed" },
     "web.read": { tone: "info", label: "web page read" },
+    // A voice memo was stored (`integrations/voice.rs`); the line names the row, never the words. A fact.
+    "voice.memo": { tone: "info", label: "voice memo recorded" },
     // `execution/runs/limit_brake.rs` (raw SQL): claude launches are held while the plan limit or the failure breaker pauses them; the journal's briefing counts these lines.
     claude_run_limit: { tone: "paused", label: "claude launches held by a limit" },
   },
