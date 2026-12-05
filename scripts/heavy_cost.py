@@ -1071,7 +1071,7 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
                 suites_held: int = 0, reserved_mb: float = 0.0,
                 head_pred_mem_mb: float | None = None,
                 head_pred_cores: float | None = None,
-                suspended: bool = False) -> tuple[bool, dict]:
+                suspended: bool = False, vip: bool = False) -> tuple[bool, dict]:
     """Dynamic admission decision for the head of the queue. Returns (ok, adm); `adm` is the
     record kept with the admission (it is meaningful on a denial too, the caller ignores it).
 
@@ -1089,7 +1089,8 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     "idle", "settle", "ceiling", "disk"), all evaluated, empty when admitted, alone or on the
     static fallback. While any held job is suspended by the pressure guard (`suspended`, the
     caller reads it off the held records) nothing is admitted, a bypass included: rule and
-    reason "suspended"."""
+    reason "suspended". A `vip` head (prio -1) gets one reserved slot above `ceiling` and skips
+    the disk and suite-cap rules; RAM, idle cores and settle still apply."""
     avail = None
     idle = None
     usable = isinstance(p, dict)
@@ -1129,7 +1130,7 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     if suspended:
         why.append("suspended")
         return False, adm("suspended")
-    busy = disk_saturated(disk)
+    busy = None if vip else disk_saturated(disk)
     if busy is not None:
         why.append("disk")
         return False, {**adm("disk"), "disk_busy_pct": busy}
@@ -1138,7 +1139,7 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     # It never exceeds the held-jobs ceiling, so NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS still bounds it.
     try:
         scap = min(suite_cap(), int(ceiling))
-        if scap > 0 and is_suite_class(head_cls) and suites_held >= scap:
+        if not vip and scap > 0 and is_suite_class(head_cls) and suites_held >= scap:
             why.append("suite_cap")
             return False, {**adm("suite_cap"), "suites_held": suites_held, "suite_cap": scap}
     except Exception:
@@ -1156,7 +1157,7 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
         why.append("idle")
     if settle_needed(avail, idle, p) and since_admit_s < settle_s():
         why.append("settle")
-    if n_held >= ceiling:
+    if n_held >= int(ceiling) + (1 if vip else 0):
         why.append("ceiling")
     return not why, adm("room")
 
