@@ -4,7 +4,7 @@
 //! parents, and only logs it. The resolution's `verify_runs` row keeps the raw red output, so a reader
 //! of the run record sees a failed gate next to a landed merge with no explanation. This wraps
 //! `judged`: it captures the raw outcome of the gate and, when the verdict flips to a pass, records
-//! why in the gate's own words (the `preexisting_note` wording of the tree gate) in the log with the
+//! why in the gate's own words (the tree gate's `pre-existing:` wording) in the log with the
 //! run id.
 
 use std::sync::{Arc, Mutex};
