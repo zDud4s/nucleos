@@ -196,6 +196,48 @@ async fn prune_discarded_for_projects(
     }
 }
 
+/// Build output a finished tree no longer needs, relative to its root. `shell/src-tauri/target` is
+/// ~4.5 GB per worktree and `site/node_modules` is large too; neither is source.
+const HEAVY_DIRS: [&str; 2] = ["shell/src-tauri/target", "site/node_modules"];
+
+/// Deletes `HEAVY_DIRS` under a finished tree's `root`, and only when each is a REAL directory.
+/// A symlink or junction is left alone (the tree's own unlink step removes the link itself): a
+/// delete must never reach through one into the directory it points at. Errors are logged and never
+/// fail the gc. Returns how many directories were deleted.
+pub(crate) fn remove_heavy_dirs(root: &Path) -> usize {
+    let mut removed = 0;
+    for relative in HEAVY_DIRS {
+        let dir = root.join(relative);
+        let meta = match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                tracing::warn!(
+                    path = %dir.display(),
+                    %error,
+                    "could not inspect a heavy build directory"
+                );
+                continue;
+            }
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => removed += 1,
+            Err(error) => {
+                tracing::warn!(
+                    path = %dir.display(),
+                    %error,
+                    "failed to delete a heavy build directory"
+                );
+            }
+        }
+    }
+    removed
+}
+
 pub async fn gc_pass(
     pool: &SqlitePool,
     now: DateTime<Utc>,
@@ -265,6 +307,11 @@ pub async fn gc_pass(
                 "failed to clear a stale merge; leaving it to the removal path"
             ),
         }
+
+        // The owner is terminal: drop the multi-GB build output first, so it goes even when the
+        // removal below fails and the tree lingers.
+        let tree = PathBuf::from(&worktree.path);
+        let _ = tokio::task::spawn_blocking(move || remove_heavy_dirs(&tree)).await;
 
         match remove(
             Path::new(&worktree.project_root),
@@ -824,5 +871,65 @@ mod prune_tests {
         gc_pass(&pool, now, chrono::Duration::hours(72), &[]).await;
 
         assert_eq!(refs(repo.path()), vec![format!("fix-keep-{fresh}")]);
+    }
+}
+
+#[cfg(test)]
+mod heavy_dir_tests {
+    use super::*;
+
+    fn link_dir(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("mklink should start");
+            assert!(status.success(), "mklink /J should not need elevation");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("create symlink");
+    }
+
+    #[test]
+    fn remove_heavy_dirs_deletes_real_directories() {
+        let tree = tempfile::tempdir().unwrap();
+        let target = tree.path().join("shell/src-tauri/target/debug");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("big.bin"), "x").unwrap();
+        let modules = tree.path().join("site/node_modules/pkg");
+        std::fs::create_dir_all(&modules).unwrap();
+        std::fs::write(tree.path().join("shell/src-tauri/Cargo.toml"), "x").unwrap();
+
+        assert_eq!(remove_heavy_dirs(tree.path()), 2);
+
+        assert!(!tree.path().join("shell/src-tauri/target").exists());
+        assert!(!tree.path().join("site/node_modules").exists());
+        assert!(tree.path().join("shell/src-tauri/Cargo.toml").exists());
+        assert_eq!(
+            remove_heavy_dirs(tree.path()),
+            0,
+            "nothing left is not an error"
+        );
+    }
+
+    #[test]
+    fn remove_heavy_dirs_never_deletes_through_a_link() {
+        let tree = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("keep.txt"), "x").unwrap();
+        std::fs::create_dir_all(tree.path().join("shell/src-tauri")).unwrap();
+        std::fs::create_dir_all(tree.path().join("site")).unwrap();
+        link_dir(&tree.path().join("shell/src-tauri/target"), elsewhere.path());
+        link_dir(&tree.path().join("site/node_modules"), elsewhere.path());
+
+        assert_eq!(remove_heavy_dirs(tree.path()), 0);
+
+        assert!(
+            elsewhere.path().join("keep.txt").exists(),
+            "the link target must survive"
+        );
     }
 }

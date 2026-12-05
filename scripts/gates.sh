@@ -219,6 +219,23 @@ gate_build_args() {
   return 0
 }
 
+# gate_tauri_target sets `tauri_td` (flags) so the shell/src-tauri steps build into ONE shared
+# directory outside every worktree, not each worktree's own ~4.5 GB `shell/src-tauri/target`
+# (measured 2026-12-05: ~20 worktrees held ~90 GB). `--target-dir` beats the crate's own
+# `.cargo/config.toml` target-dir. Concurrent builds are safe: the toolchain takes its file lock on
+# the target dir ("Blocking waiting for file lock on build directory"), so two gates queue instead
+# of corrupting each other, and the crate's own artifacts are keyed by its path, so worktrees do not
+# reuse each other's. NUCLEOS_SHELL_TARGET_DIR overrides the location; NUCLEOS_DEV_HOME is the dev home.
+gate_tauri_target() {
+  local d="${NUCLEOS_SHELL_TARGET_DIR:-}"
+  if [ -z "$d" ]; then
+    if [ -n "${NUCLEOS_DEV_HOME:-}" ]; then d="$NUCLEOS_DEV_HOME/cargo-target-shell"
+    elif [ "${OS:-}" = Windows_NT ]; then d="C:/nucleos-dev/cargo-target-shell"
+    else d="${TMPDIR:-/tmp}/nucleos-cargo-target-shell"; fi
+  fi
+  tauri_td=(--target-dir "$d")
+}
+
 gate_threads() {
   # gate_threads <nextest|libtest>
   gate_tt=()
@@ -750,10 +767,11 @@ if [ "$target" = tauri ] || [ "$target" = all ]; then
       failures="$failures  shell/src-tauri: frontend build failed"$'\n'
     fi
   fi
+  gate_tauri_target
   if [ -d shell/dist ]; then
     run "shell/src-tauri: fmt"    shell/src-tauri cargo fmt --all -- --check
-    run "shell/src-tauri: clippy" shell/src-tauri cargo clippy --all-targets -- -D warnings
-    run "shell/src-tauri: test"   shell/src-tauri cargo test
+    run "shell/src-tauri: clippy" shell/src-tauri cargo clippy "${tauri_td[@]}" --all-targets -- -D warnings
+    run "shell/src-tauri: test"   shell/src-tauri cargo test "${tauri_td[@]}"
   fi
   # The voice pillar's Rust side (voice.rs, voice_capture.rs, dictation.rs): its decisions are pure
   # and tested, so this one has to run wherever the crate can compile -- including a checkout with
@@ -761,10 +779,10 @@ if [ "$target" = tauri ] || [ "$target" = all ]; then
   # be a directory, so without a built frontend it is pointed at the tracked icons folder for this
   # run alone (tauri-build reads TAURI_CONFIG as a merge patch); a built one is used as it is.
   if [ -d shell/dist ]; then
-    run "shell/src-tauri: voice test" . cargo test --manifest-path shell/src-tauri/Cargo.toml
+    run "shell/src-tauri: voice test" . cargo test "${tauri_td[@]}" --manifest-path shell/src-tauri/Cargo.toml
   else
     TAURI_CONFIG='{"build":{"frontendDist":"icons"}}' \
-      run "shell/src-tauri: voice test" . cargo test --manifest-path shell/src-tauri/Cargo.toml
+      run "shell/src-tauri: voice test" . cargo test "${tauri_td[@]}" --manifest-path shell/src-tauri/Cargo.toml
   fi
 fi
 
