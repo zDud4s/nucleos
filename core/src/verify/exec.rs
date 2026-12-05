@@ -370,6 +370,10 @@ impl Executor {
             }
             Err(error) => tracing::warn!(%error, "verify executor: cannot sweep orphaned units"),
         }
+        // After the reap, so an interrupted unit of an already-red gate is not run again.
+        if let Err(error) = super::doomed::sweep(&self.writes()).await {
+            tracing::warn!(%error, "verify executor: cannot sweep the units of red gates");
+        }
         // Units queued for a worktree that has been removed will never be wanted again.
         match verify_runs::expire_vanished_worktrees(&self.writes()).await {
             Ok(expired) => {
