@@ -242,6 +242,9 @@ pub async fn gate_scope_ticketed(
             return (None, ScopeVerdict::Unavailable);
         }
     };
+    if let Err(error) = super::doomed::mark_run_gate(&executor.pool, id, &caller.label()).await {
+        tracing::warn!(%error, ticket = id, "verify: cannot mark the run gate");
+    }
     let verdict = match wait_ticket(&executor.pool, id, wait).await {
         Ok(Some((ticket, _))) => {
             // Only a map that was the root's at submit time may be vouched for later; see
