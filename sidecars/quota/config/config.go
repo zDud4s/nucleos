@@ -38,7 +38,7 @@ const DefaultAddr = "127.0.0.1:8796"
 const (
 	defaultFetchTimeout = 15 * time.Second
 	// 60s on success and 10s on error are not invented here: they are the TTLs the Python dashboard
-	// settled on against this same endpoint (`.ai/dashboard/server/usage.py`), and the whole point
+	// settled on against this same endpoint (the archived `usage.py`), and the whole point
 	// of a quota reader is that it must not itself become a reason to run out of quota.
 	defaultSuccessTTL = 60 * time.Second
 	defaultErrorTTL   = 10 * time.Second

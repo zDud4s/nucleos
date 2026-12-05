@@ -5,7 +5,7 @@
 //
 // # This file is where the spike's findings stop being prose
 //
-// The spike of 2026-08-15 (`.ai/local/spikes/2026-08-15-pinchtab.md`) measured which containment
+// The spike of 2026-08-15 (`<state_dir>/spikes/2026-08-15-pinchtab.md`) measured which containment
 // mechanisms actually work in Chrome 151. Three of the spec's original answers were wrong, and the
 // corrections live here as flags rather than as paragraphs, because a paragraph cannot fail a test.
 //
