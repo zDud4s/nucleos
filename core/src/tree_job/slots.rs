@@ -68,8 +68,17 @@ pub fn branch_admission(
     // A branch whose gate waits out a load backoff runs nothing, for hours at most: it still grows
     // on disk (counted above) but holds no slot, or a gate re-measuring under load starves every
     // other start.
+    // An orchestrator that only waits on its children holds no slot either, or its own queued
+    // child would wait on it for ever. The root's children name no parent, so it waits as soon
+    // as the tree holds any unfinished branch or pending start besides it.
+    let waiting = waiting_parents(manifest);
+    let root_waits = manifest.branches.values().any(|branch| {
+        branch.name != ROOT_BRANCH && !TERMINAL_STATES.contains(&branch.state.as_str())
+    }) || pending_records(manifest).next().is_some();
     let live = live_code_branches(manifest)
         .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
+        .filter(|branch| !waiting.contains(branch.name.as_str()))
+        .filter(|branch| !(branch.name == ROOT_BRANCH && root_waits))
         .count();
     let mut reasons = Vec::new();
     let capped = live >= max_live_branches;
@@ -80,7 +89,7 @@ pub fn branch_admission(
     }
     let checked = check_admission(book, manifest, layer, free_disk_gb - growth_gb, floor_gb);
     let disk_only = checked.disk_only && !capped;
-    let waitable = checked.waitable && !capped; // the cap lifts only when a branch ends
+    let waitable = capped || checked.waitable; // a sibling that ends frees the cap
     reasons.extend(checked.reasons);
     if !reasons.is_empty() && growth_gb > 0.0 {
         reasons.push(format!(
@@ -171,26 +180,34 @@ pub(crate) fn global_cap(project_root: &str) -> usize {
         .unwrap_or(DEFAULT_MAX_LIVE_BRANCHES_GLOBAL)
 }
 
-/// Live leaves of `manifest` that hold a slot: the root only plans and delegates, so it is not a
-/// leaf, an orchestrator that only waits for its live children builds nothing (counting it would
-/// deadlock a nested tree), and a gate waiting out a load backoff runs nothing.
-pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
-    // A parent of any non-terminal branch (queued children included) or of a pending start is an
-    // orchestrator, whatever its own state.
-    let pending_parents = manifest
+/// The records of the starts waiting in `manifest`.
+fn pending_records(manifest: &Manifest) -> impl Iterator<Item = &Value> {
+    manifest
         .extra
         .get("pending_starts")
         .and_then(Value::as_object)
         .into_iter()
         .flat_map(|pending| pending.values())
-        .filter_map(|record| record["parent"].as_str());
-    let mut parents: BTreeSet<&str> = manifest
+}
+
+/// The parents of any non-terminal branch (queued children included) or of a pending start: they
+/// are orchestrators waiting on children, whatever their own state.
+fn waiting_parents(manifest: &Manifest) -> BTreeSet<&str> {
+    manifest
         .branches
         .values()
         .filter(|branch| !TERMINAL_STATES.contains(&branch.state.as_str()))
         .filter_map(|branch| branch.parent.as_deref())
-        .collect();
-    parents.extend(pending_parents);
+        .chain(pending_records(manifest).filter_map(|record| record["parent"].as_str()))
+        .collect()
+}
+
+/// Live leaves of `manifest` that hold a slot: the root only plans and delegates, so it is not a
+/// leaf, an orchestrator that only waits for its live children builds nothing (counting it would
+/// deadlock a nested tree), and a gate waiting out a load backoff runs nothing. Both project caps
+/// count with this.
+pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
+    let parents = waiting_parents(manifest);
     live_code_branches(manifest)
         .filter(|branch| ACTIVE_STATES.contains(&branch.state.as_str()))
         .filter(|branch| branch.name != ROOT_BRANCH)
@@ -210,22 +227,24 @@ pub(crate) fn normalize_root(root: &str) -> String {
     }
 }
 
-/// Slot-holding live branches over every unfinished tree of `project_root`. A job that cannot be
-/// listed counts as 0: the global cap is a throttle, it must not turn a storage error into a
-/// refusal.
+/// Slot-holding live branches over every unfinished tree of `project_root`. When the jobs cannot
+/// be listed the project counts as full (the cap itself), so a store fault never lets leaves past
+/// the limit.
 pub(crate) async fn project_live_branches(pool: &sqlx::SqlitePool, project_root: &str) -> usize {
     // A manifest keeps its root with forward slashes (`Manifest::new`); a caller may hold a native
     // Windows path.
-    let project_root = normalize_root(project_root);
-    store::list_non_terminal(pool)
-        .await
-        .map(|jobs| {
-            jobs.iter()
-                .filter(|job| normalize_root(&job.manifest.project_root) == project_root)
-                .map(|job| slot_holding_branches(&job.manifest))
-                .sum()
-        })
-        .unwrap_or(0)
+    let wanted = normalize_root(project_root);
+    match store::list_non_terminal(pool).await {
+        Ok(jobs) => jobs
+            .iter()
+            .filter(|job| normalize_root(&job.manifest.project_root) == wanted)
+            .map(|job| slot_holding_branches(&job.manifest))
+            .sum(),
+        Err(error) => {
+            tracing::warn!(%error, "cannot count live branches; the project counts as full");
+            global_cap(project_root)
+        }
+    }
 }
 
 /// Whether the project already runs `cap` or more leaves.
@@ -234,8 +253,8 @@ pub(crate) fn global_cap_reached(project_live: usize, cap: usize) -> bool {
 }
 
 /// Adds the project-wide cap to an admission: at the cap a code branch is refused with a reason
-/// that starts with `max_live_branches_global`. Unlike the per-tree cap it is a wait: a leaf of any
-/// tree that ends frees it, unless something else already refused it for good. A docs branch takes
+/// that starts with `max_live_branches_global`. It is a wait: a leaf of any tree that ends
+/// frees it, unless something else already refused it for good. A docs branch takes
 /// no slot and is untouched.
 // Soft cap: two simultaneous interactive starts can both read the same count and overshoot by one.
 pub fn apply_global_cap(
@@ -247,7 +266,7 @@ pub fn apply_global_cap(
     if layer == DOCS_LAYER || !global_cap_reached(project_live, cap) {
         return admission;
     }
-    // A refusal that was already not waitable (the per-tree cap) stays so.
+    // A refusal that was already not waitable stays so.
     admission.waitable = admission.admit || admission.waitable;
     admission.admit = false;
     admission.disk_only = false;
