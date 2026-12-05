@@ -3263,6 +3263,68 @@ def apply_cargo_jobs(env: dict | None, argv: list[str], pred_cores,
         return None
 
 
+SCCACHE_DEFAULT_PORT = "4226"  # sccache's own default, pinned so every job meets one server
+
+
+def pin_sccache_env(env: dict) -> dict:
+    """Make every cargo child talk to ONE sccache server with ONE cache. The server is per port
+    and takes its dir/size from whichever client starts it first, so jobs that differ in these
+    vars (or in the user env they inherit) split the cache. Existing values win (override).
+    Edits env in place and returns it."""
+    env.setdefault("SCCACHE_DIR", str(_dev_home() / "sccache"))
+    env.setdefault("SCCACHE_CACHE_SIZE", "10G")
+    env.setdefault("SCCACHE_SERVER_PORT", SCCACHE_DEFAULT_PORT)
+    return env
+
+
+def _sccache_exe(env: dict) -> str | None:
+    wrapper = env.get("RUSTC_WRAPPER") or ""
+    if wrapper and "sccache" in os.path.basename(wrapper).lower() and os.path.exists(wrapper):
+        return wrapper
+    return shutil.which("sccache", path=env.get("PATH"))
+
+
+def sccache_counters(env: dict, timeout: float = 5.0) -> dict | None:
+    """Server-wide hit/miss/non-cacheable totals from `sccache --show-stats`, or None on any
+    failure (no sccache, timeout, bad JSON). Best effort: it must never fail a job."""
+    try:
+        exe = _sccache_exe(env)
+        if not exe:
+            return None
+        out = subprocess.run([exe, "--show-stats", "--stats-format=json"], env=env,
+                             capture_output=True, timeout=timeout)
+        if out.returncode != 0:
+            return None
+        return parse_sccache_stats(out.stdout.decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def parse_sccache_stats(text: str) -> dict | None:
+    try:
+        st = json.loads(text)
+        st = st.get("stats", st)
+
+        def total(v) -> int:
+            if isinstance(v, dict):
+                return sum(int(x) for x in (v.get("counts") or {}).values())
+            return int(v or 0)
+
+        return {"hits": total(st.get("cache_hits")), "misses": total(st.get("cache_misses")),
+                "noncacheable": int(st.get("requests_not_cacheable") or 0)}
+    except Exception:
+        return None
+
+
+def sccache_delta(before: dict | None, after: dict | None) -> dict:
+    """Row fields for the counter change across one job. The server is shared, so with
+    concurrent jobs the delta also holds their requests: read it as a per-window aggregate."""
+    if not before or not after:
+        return {}
+    return {f"sccache_{k}": max(0, after[k] - before[k])
+            for k in ("hits", "misses", "noncacheable")}
+
+
 def sanitize_cargo_env(env: dict, home: str | None = None) -> dict:
     """Neutralise stale toolchain paths a cargo child would inherit: a `-B <dir>` link arg
     (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, or rustflags in $CARGO_HOME/config.toml) naming a
@@ -4734,6 +4796,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 run_argv = moved[0]
                 for k in moved[1]:
                     stripped[k] = env.pop(k)
+        if env is not None:
+            pin_sccache_env(env)  # one server, one cache for every job (also a wrapper's cargo)
         if env is not None and _is_cargo(argv):
             env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
         ff = _failfirst_plan(argv, run_argv, directory)
@@ -4825,6 +4889,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             if cj is not None:
                 held_extra = {"cargo_jobs": cj}
                 row["cargo_jobs"] = cj
+        sc_before = sccache_counters(env) if env is not None and _is_cargo(argv) else None
         code, stats = run_child(run_argv, env, job, low=warm,
                                 progress=directory / "progress" / str(os.getpid()),
                                 yield_check=yield_check, on_test_phase=on_test_phase,
@@ -4837,6 +4902,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     except BaseException:
         _release_all(directory, lock_hash, holding, lease)
         raise
+    if sc_before is not None:
+        row.update(sccache_delta(sc_before, sccache_counters(env)))
     stalled = bool(stats.get("stalled"))
     pressure = bool(stats.get("pressure")) and not stalled
     preempted = bool(stats.get("preempted")) and not stalled
