@@ -173,6 +173,10 @@ pub struct OwnerDecision {
     pub id: String,
     /// The spec id for a spec question, the tree id (possibly empty) for a tree decision.
     pub subject: String,
+    /// The file stem of the spec's path, for a spec question; `None` for a tree decision and when
+    /// the spec row is missing.
+    #[serde(default)]
+    pub subject_title: Option<String>,
     pub question: String,
     pub answer: Option<String>,
     pub status: String,
