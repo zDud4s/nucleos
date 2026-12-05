@@ -36,6 +36,8 @@ pub(super) enum Reply {
     Generated(usize),
     /// A one-letter reply to a decision question.
     Letter(char),
+    /// This text as it is.
+    Text(String),
 }
 
 /// The `i`-th valid candidate of a generator reply.
@@ -119,6 +121,7 @@ impl KitRunner {
             Reply::Wrong => "nope".to_string(),
             Reply::Empty => String::new(),
             Reply::Letter(letter) => letter.to_string(),
+            Reply::Text(text) => text,
             Reply::Infra(why) => return Err(why),
             Reply::Generated(n) => {
                 serde_json::Value::Array((0..n).map(candidate_json).collect()).to_string()
@@ -204,6 +207,11 @@ async fn seed_set(
     .execute(pool)
     .await
     .unwrap();
+    // A coding task without test cases reads as unscorable, so coding seeds carry one.
+    let answer_key = match kind {
+        "coding" => json!({"language": "python", "tests": [{"input": "1", "expected": "1"}]}),
+        _ => json!({}),
+    };
     let mut ids = Vec::new();
     for i in 0..n {
         let checks: Vec<_> = (1..=CHECKS)
@@ -216,11 +224,12 @@ async fn seed_set(
             "INSERT INTO area_exam_tasks
                (area, kind, prompt, answer_key, created_at, calibrated_at, knowledge_id,
                 principle_hash, checks, decision_question)
-             VALUES (?, ?, ?, '{}', ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(area)
         .bind(kind)
         .bind(format!("question {i} [source: quote-{i}]"))
+        .bind(answer_key.to_string())
         .bind(NOW)
         .bind(calibrated_at)
         .bind(knowledge_id)
