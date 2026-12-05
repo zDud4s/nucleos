@@ -1023,8 +1023,11 @@ def dynamic_probe() -> dict | None:
 
 
 # Seen 2026-11-30 01:10: 9 full suites queued up to 55 min behind cap 3 with CPU at 20% and 28 GB
-# free. RAM admission (dynamic_fit) and the pressure guard still bound a 4th suite.
-DEFAULT_SUITE_CAP = 4
+# free, so the cap went to 4. Measured 2026-12-05 over 665 suites (log.jsonl, 11-28..12-05):
+# throughput is flat from 3 to 4 concurrent suites (3.0 vs 2.9 suites per 1000 s) while the median
+# run is 36% slower, p90 50% worse and the test phase 1.7x longer (SQLite pool timeouts in tests).
+# Back to 3; NUCLEOS_HEAVY_SUITE_CAP still raises it for a one-off burst.
+DEFAULT_SUITE_CAP = 3
 
 
 def is_suite_class(cls) -> bool:
@@ -1040,7 +1043,7 @@ def is_suite_class(cls) -> bool:
 
 
 def suite_cap() -> int:
-    """Max concurrent full suites held (NUCLEOS_HEAVY_SUITE_CAP, default 4; 0 = off). Garbage or
+    """Max concurrent full suites held (NUCLEOS_HEAVY_SUITE_CAP, default 3; 0 = off). Garbage or
     negative takes the default."""
     try:
         v = int(os.environ.get("NUCLEOS_HEAVY_SUITE_CAP", ""))
