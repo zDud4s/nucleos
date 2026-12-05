@@ -851,6 +851,8 @@ pub(super) async fn continue_paused_run(
     );
     // Taken before `prompt` moves into the launch.
     let prompt_for_route = prompt.clone();
+    // Read before the launch closure, which is sync.
+    let vip = job_id.is_some() && super::run_is_vip(&state.pool, resume_id).await;
     // This launch is the owner's answer, so the exec gate holds it to a pause and not to the caps.
     super::limit_brake::in_owner_approval(|| {
         spawn_run(
@@ -891,7 +893,7 @@ pub(super) async fn continue_paused_run(
                     })
                     .as_deref(),
                 crate::speed::Capacity::solo(),
-                job_id.is_some() && super::run_is_vip(&state.pool, resume_id).await,
+                vip,
             ),
             // Inherited from the run being resumed, like the handoff successor's. The row above carries
             // the same value, so the launch listens exactly when `post_run_message` will admit a turn.
