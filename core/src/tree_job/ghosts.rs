@@ -222,7 +222,7 @@ pub(super) async fn clear_ghosts(
             changed = true;
         }
     }
-    // This start is in flight on the branch now, so it is no longer a refused one's.
+    // This start is in flight on the branch, so the branch does not count as a refused one's.
     if let Some(branch) = job.manifest.branches.get_mut(name) {
         changed |= branch.extra.remove(START_REFUSED_KEY).is_some();
     }

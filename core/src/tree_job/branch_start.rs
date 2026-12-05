@@ -2631,12 +2631,12 @@ mod tests {
         assert!(job.manifest.branches["notes"].node_id.is_some());
     }
 
-    /// A tree that holds one live branch, so a single leftover fills it.
+    /// A tree with room for one branch beside its root, so a single leftover fills it.
     async fn one_slot_tree() -> (AppState, Router, String, Repo) {
         let (state, app, caller, repo) = tree().await;
         std::fs::write(
             repo.path.join(".nucleos/workflow/speed.yaml"),
-            "tree:\n  floor_gb: 0\n  max_live_branches: 1\n  max_live_leaves: 12\n",
+            "tree:\n  floor_gb: 0\n  max_live_branches: 2\n  max_live_leaves: 12\n",
         )
         .unwrap();
         (state, app, caller, repo)
