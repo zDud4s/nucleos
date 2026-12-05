@@ -29,6 +29,15 @@ pub(super) const LIVE_STATES: [&str; 7] = [
 /// The states in which a leaf really consumes build/test capacity. `green`, `red`, `reviewing` and
 /// `open` wait on a reviewer or an owner and hold no CPU, so they take no global slot.
 const ACTIVE_STATES: [&str; 3] = ["building", "gating", "fixing"];
+/// How long an opened branch with no node bound yet holds a slot. The binding follows the open at
+/// once; the limit keeps a start that died between the two from holding the slot for ever.
+const RESERVATION_MINUTES: i64 = 10;
+/// `Branch::extra` key of the moment `open_branch` took a code branch's slot.
+pub(super) const SLOT_RESERVED_KEY: &str = "slot_reserved_at";
+/// Held, process-wide, over a project-cap check and the write that makes the winner count, so two
+/// trees cannot take the same free slot. The innermost lock: taken after the job lock (and after the
+/// pending-start replay lock), and nothing else is locked while it is held.
+pub(super) static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The defaults of `tree:` in `speed.yaml`, used when a project has no config.
 const DEFAULT_FLOOR_GB: f64 = 15.0;
 const DEFAULT_MAX_LIVE_BRANCHES: usize = 4;
@@ -209,11 +218,26 @@ fn waiting_parents(manifest: &Manifest) -> BTreeSet<&str> {
 pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
     let parents = waiting_parents(manifest);
     live_code_branches(manifest)
-        .filter(|branch| ACTIVE_STATES.contains(&branch.state.as_str()))
+        .filter(|branch| ACTIVE_STATES.contains(&branch.state.as_str()) || reserved(branch))
         .filter(|branch| branch.name != ROOT_BRANCH)
         .filter(|branch| !parents.contains(branch.name.as_str()))
         .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
         .count()
+}
+
+/// Whether `branch` was just opened and still waits for its node: its slot is already taken.
+fn reserved(branch: &Branch) -> bool {
+    branch.state == "open"
+        && branch.node_id.is_none()
+        && branch
+            .extra
+            .get(SLOT_RESERVED_KEY)
+            .and_then(Value::as_str)
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| {
+                chrono::Utc::now().signed_duration_since(at)
+                    < chrono::Duration::minutes(RESERVATION_MINUTES)
+            })
 }
 
 /// A project root for comparison: forward slashes, no trailing slash, ASCII-lowercase on Windows.
@@ -256,7 +280,7 @@ pub(crate) fn global_cap_reached(project_live: usize, cap: usize) -> bool {
 /// that starts with `max_live_branches_global`. It is a wait: a leaf of any tree that ends
 /// frees it, unless something else already refused it for good. A docs branch takes
 /// no slot and is untouched.
-// Soft cap: two simultaneous interactive starts can both read the same count and overshoot by one.
+// A caller that acts on the verdict holds `ADMISSION` from the count to the write.
 pub fn apply_global_cap(
     mut admission: Admission,
     layer: &str,
