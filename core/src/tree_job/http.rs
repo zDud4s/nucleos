@@ -3051,6 +3051,94 @@ mod tests {
         assert_eq!(loaded(&state.pool, JOB).await.state, "open");
     }
 
+    /// A job waiting on an abandoned tree, already asked about it: the root node and the decision.
+    async fn asked_about_a_refused_wait(state: &AppState, repo: &Repo) -> (String, String) {
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        let mut body = repo_tree_body(JOB, repo);
+        body["after"] = json!("pred");
+        assert_first_call(&post(&app(state), "/trees", body).await);
+        end_job(
+            &state.pool,
+            "pred",
+            &[("finish", json!({"status": "abandoned", "reason": "x"}))],
+        )
+        .await;
+        crate::tree_job::driver::advance_job(state, JOB).await;
+        let root = loaded(&state.pool, JOB).await.root_node_id;
+        let decision = sqlx::query_scalar("SELECT id FROM decisions WHERE node_id = ?")
+            .bind(&root)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        (root, decision)
+    }
+
+    async fn assert_started_without_after(state: &AppState, root: &str) {
+        assert_eq!(run_rows(&state.pool).await, 1);
+        assert!(!is_waiting_after(&state.pool, JOB).await);
+        let job = loaded(&state.pool, JOB).await;
+        assert!(job.manifest.branches.contains_key("root"));
+        assert_eq!(decisions_on(&state.pool, root).await, 1);
+        let released = feed_lines_naming(&state.pool, "released").await;
+        assert_eq!(released.len(), 1, "{released:?}");
+        assert!(!released[0].contains("landed"), "{released:?}");
+    }
+
+    #[tokio::test]
+    async fn answering_to_launch_without_after_starts_the_root_and_asks_nothing_again() {
+        let state = test_state().await;
+        let repo = Repo::new();
+        let (root, decision) = asked_about_a_refused_wait(&state, &repo).await;
+
+        let answered = crate::tree_job::open::answer_and_relaunch(
+            &state,
+            &decision,
+            "Launch it again without `after`.",
+            "shell",
+        )
+        .await
+        .unwrap();
+
+        assert!(answered.relaunched.is_some());
+        crate::tree_job::after::release(&state, JOB).await.unwrap();
+        assert_started_without_after(&state, &root).await;
+    }
+
+    #[tokio::test]
+    async fn release_acts_on_a_recorded_answer_to_launch_without_after() {
+        let state = test_state().await;
+        let repo = Repo::new();
+        let (root, decision) = asked_about_a_refused_wait(&state, &repo).await;
+        // The answer alone, as after a crash before the start.
+        crate::tree_job::decisions::answer(&state.pool, &decision, "launch without after", "shell")
+            .await
+            .unwrap();
+
+        crate::tree_job::after::release(&state, JOB).await.unwrap();
+        crate::tree_job::after::release(&state, JOB).await.unwrap();
+
+        assert_started_without_after(&state, &root).await;
+    }
+
+    #[tokio::test]
+    async fn another_or_negated_answer_does_not_start_the_waiting_job() {
+        for text in ["Do not launch without after", "let me think"] {
+            let state = test_state().await;
+            let repo = Repo::new();
+            let (_, decision) = asked_about_a_refused_wait(&state, &repo).await;
+
+            let answered =
+                crate::tree_job::open::answer_and_relaunch(&state, &decision, text, "shell")
+                    .await
+                    .unwrap();
+            crate::tree_job::after::release(&state, JOB).await.unwrap();
+
+            assert_eq!(answered.relaunched, None, "{text}");
+            assert_eq!(run_rows(&state.pool).await, 0, "{text}");
+            assert!(is_waiting_after(&state.pool, JOB).await, "{text}");
+        }
+    }
+
     #[tokio::test]
     async fn an_unknown_predecessor_asks_the_owner_once() {
         let state = test_state().await;

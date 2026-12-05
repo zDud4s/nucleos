@@ -814,6 +814,7 @@ pub async fn answer_and_relaunch_widening(
     let pool = &state.pool;
     let waiting = node_waiting_on(pool, decision_id).await;
     let fenced = is_fence_refusal(pool, decision_id).await;
+    let without_after = super::after::wants_launch_without(state, decision_id, text).await;
     let (decision, widened) =
         decisions::answer_widening(pool, decision_id, text, origin, widen).await?;
     if widened.is_some() {
@@ -821,6 +822,15 @@ pub async fn answer_and_relaunch_widening(
             decision,
             relaunched: None,
             widened,
+        });
+    }
+    // A waiting root has no stored launch to start again: `after` starts it afresh.
+    if let Some(job_id) = without_after {
+        let relaunched = super::after::launch_without(state, &job_id).await;
+        return Ok(Answered {
+            decision,
+            relaunched,
+            widened: None,
         });
     }
     // A fence refusal answered without widening: say so, rather than leave the next refusal to
