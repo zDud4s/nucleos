@@ -135,7 +135,8 @@ pub async fn redeem(
 
 /// Inside `access::forget`'s transaction: deletes the UNUSED tokens of `channel` whose
 /// conversation is no longer allowed. Allowed (conservative rule): equal to a remaining
-/// identity's `conversation_ref`, or listed in `project_conversations`. Returns the rows deleted.
+/// identity's `conversation_ref`, or listed in `project_conversations` (where the caller also puts
+/// covered threads and the category topics of paired chats). Returns the rows deleted.
 pub async fn purge_unallowed(
     conn: &mut SqliteConnection,
     channel: &str,
