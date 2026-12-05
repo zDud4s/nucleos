@@ -9,7 +9,7 @@ use super::{
 
 /// Most titles listed in the titles-only index. Team agents have no tool to recall a full text,
 /// so the index is a pointer for the reader and is kept short.
-const AREA_INDEX_TITLES: usize = 20;
+const AREA_INDEX_TITLES: usize = 50;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AreaBlock {
