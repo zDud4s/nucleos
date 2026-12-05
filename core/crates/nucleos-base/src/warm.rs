@@ -152,6 +152,110 @@ pub fn forget_worktree(root: &Path, project_id: &str, worktree: &Path) -> io::Re
     }
 }
 
+/// Exported to a brokered unit: the base path of its start marker. `scripts/heavy.py` writes
+/// `<base>.seen` when it queues a command and `<base>.started` when it admits it, before it
+/// spawns the command.
+pub const START_MARKER_ENV: &str = "NUCLEOS_START_MARKER";
+
+/// Exported with [`START_MARKER_ENV`]: the removal guard of the unit's worktree dir. While that
+/// file exists the sweep is deciding about or removing the dir, and `heavy.py` waits for it to go
+/// before it starts the command.
+pub const START_GUARD_ENV: &str = "NUCLEOS_START_GUARD";
+
+/// Beside `warm/`, never inside it: the sweep walks `warm/` and would take these for worktree dirs.
+const START_DIR: &str = "warm-start";
+const SEEN_SUFFIX: &str = ".seen";
+const STARTED_SUFFIX: &str = ".started";
+const GUARD_SUFFIX: &str = ".removing";
+
+fn with_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// The removal guard of a worktree dir (`<root>/warm/<project>/<wt-id>`): `<root>/warm-start/
+/// <project>/<wt-id>.removing`. `None` for a path that is not laid out like that.
+pub fn removal_guard(dir: &Path) -> Option<PathBuf> {
+    let id = dir.file_name()?;
+    let project_dir = dir.parent()?;
+    let project = project_dir.file_name()?;
+    let warm_dir = project_dir.parent()?;
+    if warm_dir.file_name()? != "warm" {
+        return None;
+    }
+    let mut name = id.to_os_string();
+    name.push(GUARD_SUFFIX);
+    Some(warm_dir.parent()?.join(START_DIR).join(project).join(name))
+}
+
+/// Raises the removal guard of `dir`; the file names the sweeping process, so a guard a dead
+/// daemon left behind is told from a live one. Create-then-check against the start marker is what
+/// serializes a sweep with an admission: whichever of the two files is created second sees the other.
+pub fn raise_guard(dir: &Path) -> io::Result<()> {
+    let guard = removal_guard(dir).ok_or_else(|| invalid("not a warm worktree dir"))?;
+    if let Some(parent) = guard.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(guard, std::process::id().to_string())
+}
+
+/// Lowers the removal guard of `dir`; no guard is fine.
+pub fn lower_guard(dir: &Path) {
+    if let Some(guard) = removal_guard(dir) {
+        let _ = std::fs::remove_file(guard);
+    }
+}
+
+/// What one brokered unit tells the executor about its job: `<base>.seen` once `heavy.py` has
+/// queued it, `<base>.started` once `heavy.py` admits it. A unit that never writes `.seen` (an
+/// older broker, no broker at all) is never taken for queued, so its dir stays pinned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartMarker {
+    base: PathBuf,
+}
+
+impl StartMarker {
+    pub fn new(root: &Path, project_id: &str, unit: i64) -> io::Result<Self> {
+        check_project_id(project_id)?;
+        Ok(Self {
+            base: root
+                .join(START_DIR)
+                .join(project_id)
+                .join(format!("unit-{unit}")),
+        })
+    }
+
+    /// The path exported as [`START_MARKER_ENV`].
+    pub fn base(&self) -> &Path {
+        &self.base
+    }
+
+    /// Creates the marker's directory and drops what an earlier attempt of the unit left.
+    pub fn reset(&self) -> io::Result<()> {
+        if let Some(parent) = self.base.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        self.clear();
+        Ok(())
+    }
+
+    pub fn clear(&self) {
+        let _ = std::fs::remove_file(with_suffix(&self.base, SEEN_SUFFIX));
+        let _ = std::fs::remove_file(with_suffix(&self.base, STARTED_SUFFIX));
+    }
+
+    /// The broker has the command queued and has not admitted it.
+    pub fn is_queued(&self) -> bool {
+        with_suffix(&self.base, SEEN_SUFFIX).exists() && !self.has_started()
+    }
+
+    /// The broker admitted the command: its process may use the dir from here on.
+    pub fn has_started(&self) -> bool {
+        with_suffix(&self.base, STARTED_SUFFIX).exists()
+    }
+}
+
 pub struct Caps {
     pub machine_bytes: u64,
     pub project_bytes: HashMap<String, u64>,
@@ -688,5 +792,56 @@ mod tests {
         w.insert("X".to_string(), warm("../out"));
         let e = prepare(root.path(), "p", wt.path(), &w).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn the_removal_guard_lives_beside_warm_not_inside_it() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let dir = worktree_dir(root.path(), "proj", wt.path()).unwrap();
+        let guard = removal_guard(&dir).unwrap();
+        assert_eq!(
+            guard,
+            root.path()
+                .join("warm-start/proj")
+                .join(format!("{}.removing", worktree_id(wt.path())))
+        );
+        assert!(!guard.starts_with(root.path().join("warm")));
+        assert_eq!(removal_guard(&root.path().join("elsewhere/proj/abc")), None);
+        assert_eq!(removal_guard(Path::new("abc")), None);
+    }
+
+    #[test]
+    fn a_guard_is_raised_and_lowered() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("warm/proj/abc");
+        let guard = removal_guard(&dir).unwrap();
+        raise_guard(&dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&guard).unwrap(),
+            std::process::id().to_string()
+        );
+        lower_guard(&dir);
+        assert!(!guard.exists());
+        lower_guard(&dir);
+        assert!(raise_guard(&root.path().join("not/a/warm/dir")).is_err());
+    }
+
+    #[test]
+    fn a_start_marker_is_queued_only_between_seen_and_started() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = StartMarker::new(root.path(), "proj", 7).unwrap();
+        marker.reset().unwrap();
+        assert!(!marker.is_queued(), "a broker that wrote nothing is not queued");
+        assert!(!marker.has_started());
+        std::fs::write(with_suffix(marker.base(), SEEN_SUFFIX), "").unwrap();
+        assert!(marker.is_queued());
+        std::fs::write(with_suffix(marker.base(), STARTED_SUFFIX), "").unwrap();
+        assert!(marker.has_started());
+        assert!(!marker.is_queued());
+        // A retry of the unit starts clean.
+        marker.reset().unwrap();
+        assert!(!marker.is_queued() && !marker.has_started());
+        assert!(StartMarker::new(root.path(), "a/b", 1).is_err());
     }
 }
