@@ -20,14 +20,14 @@ const STALE_FEED_KIND: &str = "work_tree_pending_stale";
 /// The record key saying the owner was already told.
 const STALE_MARKER: &str = "stale_noted";
 
-/// PURE: the place of a record in the project-wide queue: `queued_at` (absent is oldest), then
-/// `queue_seq`, tree id and branch name.
-fn queue_key<'a>(
-    tree: &'a str,
-    name: &'a str,
-    record: &'a Value,
-) -> (&'a str, u64, &'a str, &'a str) {
+/// The place of a record in the project-wide queue, see [`queue_key`].
+type QueueKey<'a> = (bool, &'a str, u64, &'a str, &'a str);
+
+/// PURE: the place of a record in the project-wide queue: VIP trees first (`!vip` sorts them
+/// ahead), then `queued_at` (absent is oldest), `queue_seq`, tree id and branch name.
+fn queue_key<'a>(vip: bool, tree: &'a str, name: &'a str, record: &'a Value) -> QueueKey<'a> {
     (
+        !vip,
         record["queued_at"].as_str().unwrap_or(""),
         record["queue_seq"].as_u64().unwrap_or(0),
         tree,
@@ -62,7 +62,8 @@ pub(super) async fn older_takes_the_slot(
     };
     let root = &job.manifest.project_root;
     let normalized = super::slots::normalize_root(root);
-    let mine = queue_key(&job.id, name, record);
+    let vip = super::slots::is_vip(&job.manifest);
+    let mine = queue_key(vip, &job.id, name, record);
     let mut older = 0;
     for other in &jobs {
         if other.id != job.id
@@ -74,11 +75,25 @@ pub(super) async fn older_takes_the_slot(
     if older == 0 {
         return false;
     }
-    let live = project_live_branches(pool, root).await;
-    let leaves = super::budget::live_leaves_elsewhere(jobs.iter().map(|j| &j.manifest), root, None);
-    let free = global_cap(root)
-        .saturating_sub(live)
-        .min(super::budget::max_live_leaves(root).saturating_sub(leaves));
+    // A VIP start competes only for the VIP cap, so only VIP leaves count against it.
+    let free = if vip {
+        let live = super::slots::project_live_vip_branches(pool, root).await;
+        let leaves = super::budget::live_leaves_elsewhere(
+            jobs.iter()
+                .map(|j| &j.manifest)
+                .filter(|manifest| super::slots::is_vip(manifest)),
+            root,
+            None,
+        );
+        super::slots::vip_cap(root).saturating_sub(live.max(leaves))
+    } else {
+        let live = project_live_branches(pool, root).await;
+        let leaves =
+            super::budget::live_leaves_elsewhere(jobs.iter().map(|j| &j.manifest), root, None);
+        global_cap(root)
+            .saturating_sub(live)
+            .min(super::budget::max_live_leaves(root).saturating_sub(leaves))
+    };
     older >= free
 }
 
@@ -86,7 +101,8 @@ pub(super) async fn older_takes_the_slot(
 /// swept now. It walks them as `retry_pending_starts` does: a record that waits (backoff, base) or
 /// settles without a start is passed over, and the first one the tree's own admission refuses ends
 /// the walk, as it ends the sweep.
-async fn eligible_older(pool: &SqlitePool, job: &TreeJob, mine: (&str, u64, &str, &str)) -> usize {
+async fn eligible_older(pool: &SqlitePool, job: &TreeJob, mine: QueueKey<'_>) -> usize {
+    let vip = super::slots::is_vip(&job.manifest);
     let manifest = &job.manifest;
     let Some(pending) = manifest
         .extra
@@ -97,7 +113,7 @@ async fn eligible_older(pool: &SqlitePool, job: &TreeJob, mine: (&str, u64, &str
     };
     let mut count = 0;
     for (name, record) in fifo_order(pending) {
-        if queue_key(&job.id, name, record) >= mine {
+        if queue_key(vip, &job.id, name, record) >= mine {
             break;
         }
         if !is_due(record) {
@@ -305,6 +321,19 @@ mod tests {
             .fetch_one(&state.pool)
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn queue_key_sorts_a_vip_record_before_an_older_non_vip_one() {
+        let old = json!({"queued_at": "2026-01-01T10:00:00+00:00", "queue_seq": 1});
+        let young = json!({"queued_at": "2026-01-02T10:00:00+00:00", "queue_seq": 9});
+
+        let plain_old = queue_key(false, "tree-a", "first", &old);
+        let vip_young = queue_key(true, "tree-b", "second", &young);
+        let vip_older = queue_key(true, "tree-c", "third", &old);
+
+        assert!(vip_young < plain_old);
+        assert!(vip_older < vip_young);
     }
 
     #[tokio::test]

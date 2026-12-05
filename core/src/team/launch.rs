@@ -483,7 +483,7 @@ pub(super) async fn spawn_agent(
               max_budget_usd: Option<f64>| crate::execution::runner::RunRequest {
             prompt,
             // The RUN's own key, never `state.token`. `auth::TEAM_ROUTES` is what it reaches.
-            env: crate::execution::runs::run_env(&token, run_id, None, capacity),
+            env: crate::execution::runs::run_env(&token, run_id, None, capacity, false),
             // An empty folder of the run's own: no project, so the `PreToolUse` hook may never fire
             // and the route table has to hold alone, but never the daemon's checkout either.
             cwd: seat_dir.clone(),
