@@ -919,9 +919,9 @@ struct DecisionRow {
 }
 
 /// The owner's single list: every spec question not closed and, when the tree-job `decisions` table
-/// exists, every tree decision, oldest first. The migration's view covers the questions, closed
-/// ones included, so they are filtered here; the union is here because that view cannot reference
-/// a table that may not exist.
+/// exists, every tree decision, oldest first. The `owner_decisions` view (0389) is the same
+/// union for SQL readers; this reads the two tables so the Rust-only columns (obsolete reason) stay
+/// here and a pool without `decisions` still answers.
 pub async fn list_owner_decisions(pool: &SqlitePool) -> Result<Vec<OwnerDecision>, StoreError> {
     list_owner_decisions_by_status(pool, None).await
 }
@@ -968,7 +968,7 @@ impl DecisionFilter {
     }
 }
 
-const QUESTION_COLUMNS: &str = "id, subject AS spec_id, question, answer, status, created_at, \
+const QUESTION_COLUMNS: &str = "id, spec_id, question, answer, status, created_at, \
      answered_at, closed_reason, closed_by, closed_at, duplicate_of, citation, proposed_answer, \
      triage_run_id, reopened_at, reopened_by";
 const DECISION_COLUMNS: &str = "id, tree_id, node_id, question, answer, status, at, answered_at, \
@@ -986,7 +986,7 @@ pub async fn list_owner_decisions_filtered(
     let questions: Vec<QuestionRow> = match status {
         Some(status) => {
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT {QUESTION_COLUMNS} FROM owner_decisions WHERE status = ?"
+                "SELECT {QUESTION_COLUMNS} FROM spec_questions WHERE status = ?"
             )))
             .bind(status)
             .fetch_all(pool)
@@ -994,7 +994,7 @@ pub async fn list_owner_decisions_filtered(
         }
         None => {
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT {QUESTION_COLUMNS} FROM owner_decisions \
+                "SELECT {QUESTION_COLUMNS} FROM spec_questions \
                  WHERE status NOT IN ('closed', 'triage')"
             )))
             .fetch_all(pool)
