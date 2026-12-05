@@ -1521,8 +1521,10 @@ mod tests {
         second["base"] = json!("first");
         post(&app, &uri(), second).await;
         let mut job = job_of(&state).await;
-        job.manifest.extra["pending_starts"]
-            .as_object_mut()
+        job.manifest
+            .extra
+            .get_mut("pending_starts")
+            .and_then(Value::as_object_mut)
             .unwrap()
             .remove("first");
         crate::tree_job::store::update(&state.pool, &job)
