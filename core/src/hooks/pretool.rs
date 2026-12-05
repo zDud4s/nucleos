@@ -2647,13 +2647,13 @@ mod tests {
     #[tokio::test]
     async fn docs_run_mkdir_in_declared_docs_area_is_allowed() {
         let state = test_state().await;
-        let run_id = seed_tree_branch_run(&state, "docs", &[".ai/notes/**"]).await;
+        let run_id = seed_tree_branch_run(&state, "docs", &["<state_dir>/notes/**"]).await;
 
         let decision = decide(
             &state,
             run_id,
             "Bash",
-            json!({"command": "mkdir -p .ai/notes/x"}),
+            json!({"command": "mkdir -p notes/x"}),
         )
         .await;
 
