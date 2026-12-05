@@ -1,7 +1,7 @@
 //! Warm-state sweep: the disk caps it enforces and the single-flight mark of a running sweep.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -60,6 +60,43 @@ impl Drop for Sweeping {
     }
 }
 
+/// Every warm home to sweep: the executor's own and the machine root (`~/.nucleos`, what
+/// `warm::home` gives with `NUCLEOS_WARM_HOME` unset). A daemon started without the variable, or
+/// an older one, leaves dirs there that a sweep of the moved home alone would never see. Each home
+/// is its own pool; a path listed twice (compared canonically) is swept once.
+pub(super) fn sweep_homes(warm_home: &Path, machine_root: &Path) -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for home in [warm_home, machine_root] {
+        let key = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        if !seen.contains(&key) {
+            seen.push(key);
+            homes.push(home.to_path_buf());
+        }
+    }
+    homes
+}
+
+/// Sweeps every home in `homes` with the same caps; in-use protection comes from the executor.
+pub(super) fn sweep_all(
+    executor: &Executor,
+    homes: &[PathBuf],
+    machine_root: &Path,
+    config: &VerifyConfig,
+) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    for home in homes {
+        let caps = sweep_caps(home, machine_root, config);
+        removed.extend(warm::sweep(
+            home,
+            &caps,
+            &|dir| executor.try_reserve_removal(dir),
+            &|dir| executor.release_removal(dir),
+        ));
+    }
+    removed
+}
+
 /// One warm-state sweep, off the async threads. `_running` is released when it ends.
 pub(super) async fn sweep_once(executor: Arc<Executor>, _running: Sweeping) {
     let (Some(home), Some(machine_root)) =
@@ -70,13 +107,8 @@ pub(super) async fn sweep_once(executor: Arc<Executor>, _running: Sweeping) {
     let config = executor.config.clone();
     let guard = Arc::clone(&executor);
     let result = tokio::task::spawn_blocking(move || {
-        let caps = sweep_caps(&home, &machine_root, &config);
-        warm::sweep(
-            &home,
-            &caps,
-            &|dir| guard.try_reserve_removal(dir),
-            &|dir| guard.release_removal(dir),
-        )
+        let homes = sweep_homes(&home, &machine_root);
+        sweep_all(&guard, &homes, &machine_root, &config)
     })
     .await;
     match result {
