@@ -687,10 +687,11 @@ async fn a_repeat_study_sends_existing_titles_and_renews_the_exam_bank() {
             .reply("reviewer", ACCEPT_ALL),
     )
     .await;
-    let calls = driver.calls.lock().unwrap();
-    assert!(calls[0].1.contains("Escape output per context"));
-    assert!(calls[0].1.contains("do not repeat"));
-    drop(calls);
+    {
+        let calls = driver.calls.lock().unwrap();
+        assert!(calls[0].1.contains("Escape output per context"));
+        assert!(calls[0].1.contains("do not repeat"));
+    }
     assert_eq!(
         count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await,
         3
