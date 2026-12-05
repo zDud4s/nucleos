@@ -2,7 +2,7 @@
 """Heavy-command broker: runs one build/test command under a per-machine admission
 scheme and appends one telemetry line per run.
 
-    heavy.py [--prio 0|1|2] [--agent ID] [--kind auto|cargo|node|go] [--] argv...
+    heavy.py [--prio -1|0|1|2] [--agent ID] [--kind auto|cargo|node|go] [--] argv...
     heavy.py status
     heavy.py report [--since YYYY-MM-DD]
     heavy.py hold-worktree [--prio N] [--] argv...
@@ -41,6 +41,12 @@ length of NUCLEOS_HEAVY_DISK_QUEUE (default off). A sample takes NUCLEOS_HEAVY_D
 (default 1.0) and is cached NUCLEOS_HEAVY_DISK_CACHE_S (default 3) in `disk.json`. The head is
 still admitted when nothing is held; the light lane is not gated. NUCLEOS_HEAVY_FAKE_DISK is a
 JSON test hook (e.g. {"busy_pct": 97}). Each run's telemetry also records `write_mb`.
+
+VIP lane: priority -1 (`--prio -1` or NUCLEOS_HEAVY_PRIO=-1) orders before every other request and
+is never overtaken (aging only lifts down to 0). Its queue file is named `v-<epoch_ns>-<pid>`. At
+the head it gets ONE reserved slot above the ceiling (NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS + 1, never
+more) and ignores the suite cap and the disk-busy rule; the RAM, idle-core and settle checks still
+apply, so a VIP never starves the machine. `status` marks its entries `VIP`.
 
 Standard library only. Never `os.kill(pid, 0)` on Windows: CPython maps it to
 TerminateProcess.
@@ -829,12 +835,30 @@ def _epoch_ns(path: Path) -> int:
         return 0
 
 
+VIP_PRIO = -1  # the VIP lane: orders before everything, never aged, see the module docs
+VIP_TAG = "v"  # its queue-file-name prefix: a bare "-1" would be eaten by the split on "-"
+
+
+def _prio_tag(prio) -> str:
+    """The `<prio>` part of a `<prio>-<epoch_ns>-<pid>` queue file name."""
+    return VIP_TAG if prio == VIP_PRIO else str(prio)
+
+
+def _prio_label(prio: int) -> str:
+    """`prio=N`, or `prio=VIP` for the VIP lane, as `status` shows it."""
+    return "prio=VIP" if prio == VIP_PRIO else f"prio={prio}"
+
+
 def _wkey(path: Path) -> tuple[int, int]:
     """(priority, arrival) encoded in a `<prio>-<epoch_ns>-<pid>` file name."""
-    try:
-        prio = int(path.name.split("-")[0])
-    except (IndexError, ValueError):
-        prio = 1
+    head = path.name.split("-")[0]
+    if head == VIP_TAG:
+        prio = VIP_PRIO
+    else:
+        try:
+            prio = int(head)
+        except ValueError:
+            prio = 1
     return prio, _epoch_ns(path)
 
 
@@ -1065,7 +1089,8 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
                                          suites_held=hc.held_suites(reserve),
                                          reserved_mb=hc.held_reserved_mb(reserve),
                                          head_pred_mem_mb=r.get("pred_mem_mb"),
-                                         head_pred_cores=r.get("pred_cores"))
+                                         head_pred_cores=r.get("pred_cores"),
+                                         vip=_int_prio(r.get("prio")) == VIP_PRIO)
             except Exception:
                 break
             if not ok:
@@ -1184,7 +1209,8 @@ def _bypass_head(hc, order: list, held_ents: list, pr: dict | None, dk: dict | N
             held_pred_cores=hc.held_pred_cores(held_ents), head_cls=head.get("cls"),
             reserved_mb=hc.held_reserved_mb(held_ents),
             head_pred_mem_mb=head.get("pred_mem_mb"), head_pred_cores=head.get("pred_cores"),
-            suspended=hc.any_suspended(held_ents))
+            suspended=hc.any_suspended(held_ents),
+            vip=_int_prio(head.get("prio")) == VIP_PRIO)
         ceiling = hc.dynamic_max_jobs(pr)
         ok, adm = hc.dynamic_fit(len(recs), pr, since, ceiling, static_fit, disk=dk,
                                  suites_held=hc.held_suites(held_ents), **common)
@@ -1305,7 +1331,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
     me = os.getpid()
     poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
     t0 = time.time()
-    qfile = queue_dir / f"{rec['prio']}-{arrival_ns or time.time_ns()}-{me}"
+    qfile = queue_dir / f"{_prio_tag(rec['prio'])}-{arrival_ns or time.time_ns()}-{me}"
     queued = False
     last_report = t0
     denials = DenialLog(directory)
@@ -1485,7 +1511,8 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                     reserved_mb=hc.held_reserved_mb(held_ents),
                                     head_pred_mem_mb=rec.get("pred_mem_mb"),
                                     head_pred_cores=rec.get("pred_cores"),
-                                    suspended=hc.any_suspended(held_ents))
+                                    suspended=hc.any_suspended(held_ents),
+                                    vip=_int_prio(rec.get("prio")) == VIP_PRIO)
                                 if bp is not None and isinstance(adm, dict):
                                     adm["bypass_of"] = bp  # the head this admission went ahead of
                                 if (not fit and position == 1 and isinstance(adm, dict)
@@ -1866,7 +1893,7 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
     poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
     t0 = time.time()
     arrival = time.time_ns()
-    wfile = wdir / f"{rec['prio']}-{arrival}-{me}"
+    wfile = wdir / f"{_prio_tag(rec['prio'])}-{arrival}-{me}"
     mine = (int(rec["prio"]), arrival)
     queued = False
     queued_reaped = False
@@ -4295,7 +4322,7 @@ def _append_whole_nt(path: Path, data: bytes) -> bool:
 
 def _int_prio(value, default=1) -> int:
     try:
-        return max(0, min(WARM_PRIO, int(value)))
+        return max(VIP_PRIO, min(WARM_PRIO, int(value)))
     except (TypeError, ValueError):
         return default
 
@@ -5229,7 +5256,7 @@ def cmd_status() -> int:
     order = _queue_order(_entries(d / "queue", reap=False), d)
     print(f"queue: {len(order)}")
     for f, rec in order:
-        print(_line(rec, f"prio={_int_prio(rec.get('prio'))} age={_age(f)}"))
+        print(_line(rec, f"{_prio_label(_int_prio(rec.get('prio')))} age={_age(f)}"))
     held = _entries(d / "held", reap=False)
     print(f"held: {len(held)}  weight: {sum(int(r.get('weight') or 1) for _, r in held)}")
     for f, rec in held:
@@ -5285,7 +5312,7 @@ def cmd_status() -> int:
         lock_lines.append(_line(rec, f"lock={lock.name[: -len('.lock')]} age={_age(lock, rec)} "
                                      f"waiters={len(waiting)} state={'live' if alive else 'dead'}"))
         for f, wrec in waiting:
-            lock_lines.append(_line(wrec, f"  waiting prio={_wkey(f)[0]} age={_age(f)}"))
+            lock_lines.append(_line(wrec, f"  waiting {_prio_label(_wkey(f)[0])} age={_age(f)}"))
     print(f"worktree locks: {len(locks)} (dead: {dead})")
     if reaped:
         print(f"reaped dead locks: {len(reaped)} ({', '.join(reaped)})")
