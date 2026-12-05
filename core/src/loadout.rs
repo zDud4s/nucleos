@@ -36,7 +36,9 @@ pub struct LoadoutInput<'a> {
     pub agent: Option<&'a str>,
     /// The team that agent works for, when there is one: the team's memory joins the chain.
     pub team: Option<&'a str>,
-    /// The craft area of that agent, when it has one: the area's memory joins the chain.
+    /// The craft area of that agent, when it has one. Its rows do not join the brief's chain:
+    /// `area::block` renders them under their own cap and records their exposure, so reading them
+    /// here too would show and trace each one twice and spend the brief's budget on them.
     pub area: Option<&'a str>,
     /// The project the work belongs to, when there is one.
     pub project: Option<&'a str>,
@@ -357,7 +359,7 @@ fn context_for(input: &LoadoutInput<'_>, agent: Option<&str>, team: Option<&str>
     }
     context.agent = agent.map(str::to_owned);
     context.team = team.map(str::to_owned);
-    context.area = input.area.map(str::to_owned);
+    // `input.area` stays out on purpose: see its doc.
     context.node = input.node;
     context.files = input.files.to_vec();
     context
@@ -726,9 +728,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_input_with_an_area_reads_that_areas_rows_and_the_default_reads_none() {
+    async fn an_input_with_an_area_leaves_the_areas_rows_to_the_area_block() {
         let pool = crate::testdb::fresh_pool().await;
-        seed(&pool, "area", Some("coding"), "zanzibar area-coding-note")
+        let row = seed(&pool, "area", Some("coding"), "zanzibar area-coding-note")
             .await
             .unwrap();
         let files: Vec<String> = Vec::new();
@@ -737,17 +739,11 @@ mod tests {
         asked.area = Some("coding");
         let with = resolve(&pool, &asked).await;
         assert!(
-            with.block.contains("area-coding-note"),
-            "the area's row was not rendered: {}",
+            !with.block.contains("area-coding-note"),
+            "the generic brief rendered an area row: {}",
             with.block
         );
-
-        let without = resolve(&pool, &input(None, None, None, None, &files)).await;
-        assert!(
-            !without.block.contains("area-coding-note"),
-            "an input without an area read an area row: {}",
-            without.block
-        );
+        assert!(!traced_ids(&with).contains(&row));
     }
 
     #[tokio::test]
