@@ -637,6 +637,13 @@ pub(super) async fn prepare_handoff_successor_bounded(
         .bind(run_id)
         .execute(pool)
         .await?;
+
+    // The tree node follows too, or its gates and facts read the successor as no node run. After
+    // the link, so a successor that lost it never takes the node. One transaction: the history row
+    // and the binding are two writes.
+    let mut tx = crate::storage::begin_write(pool).await?;
+    crate::work_nodes::rebind_run(&mut tx, run_id, successor_id).await?;
+    tx.commit().await?;
     Ok(true)
     }
     .await;
@@ -926,6 +933,96 @@ mod wake_tests {
                 .await
                 .unwrap();
         assert_eq!(failed, 1, "the signal follows the failed write");
+    }
+
+    /// A run over the handoff threshold, with a tree node bound to it.
+    async fn node_run(pool: &sqlx::SqlitePool, run_id: i64) {
+        sqlx::query(
+            "INSERT INTO runs (id, project_id, prompt, status, mode, context_fill, session_id, created_at)
+             VALUES (?, 'project-w', 'the task', 'running', 'real', ?, 'old-session', '2026-10-19T00:00:00Z')",
+        )
+        .bind(run_id)
+        .bind(HANDOFF_CONTEXT_LIMIT_FLOOR * 4 / 5)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, run_id, session_id, created_at, updated_at)
+             VALUES ('n-handoff', 'n-handoff', 0, 'leaf', 't', 'g', 'running', ?, 'old-session',
+                     '2026-10-19T00:00:00Z', '2026-10-19T00:00:00Z')",
+        )
+        .bind(run_id.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO work_node_runs (node_id, run_id) VALUES ('n-handoff', ?)")
+            .bind(run_id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// The node's `(run_id, session_id)` and its history.
+    async fn binding(pool: &sqlx::SqlitePool) -> ((String, Option<String>), Vec<i64>) {
+        let bound =
+            sqlx::query_as("SELECT run_id, session_id FROM work_nodes WHERE id = 'n-handoff'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let history = sqlx::query_scalar(
+            "SELECT run_id FROM work_node_runs WHERE node_id = 'n-handoff' ORDER BY run_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        (bound, history)
+    }
+
+    #[tokio::test]
+    async fn a_handoff_successor_takes_the_tree_node() {
+        let state = crate::channels::testkit::state().await;
+        node_run(&state.pool, 43911).await;
+
+        prepare_handoff_successor(&state.pool, 43911)
+            .await
+            .unwrap()
+            .expect("a successor");
+
+        let (successor, session): (i64, Option<String>) = sqlx::query_as(
+            "SELECT r.id, r.session_id FROM runs r JOIN runs p ON p.successor_run_id = r.id
+             WHERE p.id = 43911",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            binding(&state.pool).await,
+            ((successor.to_string(), session), vec![43911, successor])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_handoff_that_cannot_complete_leaves_the_tree_node_on_its_run() {
+        let state = crate::channels::testkit::state().await;
+        node_run(&state.pool, 43921).await;
+        sqlx::query(
+            "CREATE TRIGGER node_test_refuse_handoff_event BEFORE INSERT ON run_events
+             WHEN NEW.kind = 'context_handoff'
+             BEGIN SELECT RAISE(ABORT, 'refused for the node test'); END",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        assert!(prepare_handoff_successor(&state.pool, 43921).await.is_err());
+
+        assert_eq!(
+            binding(&state.pool).await,
+            (
+                ("43921".to_owned(), Some("old-session".to_owned())),
+                vec![43921]
+            )
+        );
     }
 }
 

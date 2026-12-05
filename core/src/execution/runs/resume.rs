@@ -739,8 +739,10 @@ pub(super) async fn continue_paused_run(
         .bind(original_run_id)
         .execute(&mut *tx)
         .await?;
-    // The conflict follows its resolver, for the same reason as the three above and in the same
-    // shape.
+    // And the tree node bound to it, or the resume is not read as a node run.
+    crate::work_nodes::rebind_run(&mut tx, original_run_id, resume_id).await?;
+    // The conflict follows its resolver, for the same reason as the hand-overs above and in the
+    // same shape.
     sqlx::query("UPDATE vcs_requests SET resolution_run_id = ? WHERE resolution_run_id = ?")
         .bind(resume_id)
         .bind(original_run_id)
@@ -1049,8 +1051,8 @@ async fn return_unspawned_resume(
     .bind(resume_id)
     .execute(&mut *tx)
     .await?;
-    // The four hand-overs back, in `continue_paused_run`'s order and with its filters: the tree and
-    // the slot (a no-op for a job's), the job node, and a conflict resolution.
+    // The hand-overs back, in `continue_paused_run`'s order and with its filters: the tree and the
+    // slot (a no-op for a job's), the job node, the tree node, and a conflict resolution.
     sqlx::query("UPDATE worktrees SET owner_id = ? WHERE owner_kind = 'run' AND owner_id = ?")
         .bind(original)
         .bind(resume_id)
@@ -1066,6 +1068,8 @@ async fn return_unspawned_resume(
         .bind(resume_id)
         .execute(&mut *tx)
         .await?;
+    // The unlaunched resume keeps its history row: it was a run of the node, one that never ran.
+    crate::work_nodes::rebind_run(&mut tx, resume_id, original).await?;
     sqlx::query("UPDATE vcs_requests SET resolution_run_id = ? WHERE resolution_run_id = ?")
         .bind(original)
         .bind(resume_id)
@@ -1145,6 +1149,83 @@ mod unspawned_resume_tests {
             .fetch_one(&state.pool)
             .await
             .unwrap()
+    }
+
+    /// Binds a tree node to `run_id`, as a launch does.
+    async fn bind_node(state: &AppState, run_id: i64) {
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, run_id, session_id, created_at, updated_at)
+             VALUES ('n-resume', 'n-resume', 0, 'leaf', 't', 'g', 'running', ?,
+                     (SELECT session_id FROM runs WHERE id = ?),
+                     '2026-10-19T00:00:00Z', '2026-10-19T00:00:00Z')",
+        )
+        .bind(run_id.to_string())
+        .bind(run_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO work_node_runs (node_id, run_id) VALUES ('n-resume', ?)")
+            .bind(run_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    }
+
+    /// The node is bound to `run_id` with that run's session, and its history is `history`.
+    async fn assert_node_on(state: &AppState, run_id: i64, history: &[i64]) {
+        let (bound, matches): (String, bool) = sqlx::query_as(
+            "SELECT n.run_id, n.session_id IS r.session_id FROM work_nodes n, runs r
+             WHERE n.id = 'n-resume' AND r.id = ?",
+        )
+        .bind(run_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!((bound, matches), (run_id.to_string(), true));
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "SELECT run_id FROM work_node_runs WHERE node_id = 'n-resume' ORDER BY run_id",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, history);
+    }
+
+    #[tokio::test]
+    async fn an_approved_or_declined_resume_takes_the_tree_node() {
+        for how in [super::Continuation::Approve, super::Continuation::Decline] {
+            let (state, _runner) =
+                test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600))
+                    .await;
+            let (proposal_id, _branch, _container) =
+                seed_real_worktree_approval(&state, "cargo build").await;
+            let original = original_of(&state, proposal_id).await;
+            bind_node(&state, original).await;
+
+            let resume_id = super::continue_paused_run(&state, proposal_id, how)
+                .await
+                .unwrap();
+
+            assert_node_on(&state, resume_id, &[original, resume_id]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unlaunched_resume_hands_the_tree_node_back() {
+        let (state, _runner) =
+            test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600)).await;
+        let (proposal_id, _branch, _container) =
+            seed_real_worktree_approval(&state, "cargo build").await;
+        let original = original_of(&state, proposal_id).await;
+        bind_node(&state, original).await;
+        let resume_id = approve_without_launching(&state, proposal_id).await;
+        assert_node_on(&state, resume_id, &[original, resume_id]).await;
+
+        crate::execution::runs::reconcile_orphaned_runs(&state.pool)
+            .await
+            .unwrap();
+
+        assert_node_on(&state, original, &[original, resume_id]).await;
     }
 
     #[tokio::test]
