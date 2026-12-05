@@ -1494,7 +1494,14 @@ mod tests {
         assert!(job.manifest.branches.contains_key("first"));
         assert!(!job.manifest.branches.contains_key("second"));
 
-        job.manifest.branches.get_mut("first").unwrap().state = "merged".to_owned();
+        let first = job.manifest.branches.get_mut("first").unwrap();
+        first.state = "merged".to_owned();
+        // A merged branch's node is closed, so it no longer holds its owned paths.
+        sqlx::query("UPDATE work_nodes SET status = 'done' WHERE id = ?")
+            .bind(first.node_id.clone().unwrap())
+            .execute(&state.pool)
+            .await
+            .unwrap();
         crate::tree_job::store::update(&state.pool, &job)
             .await
             .unwrap();
