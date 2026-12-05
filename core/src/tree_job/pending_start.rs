@@ -181,7 +181,8 @@ async fn retry_pending_start(
         // The base was dropped (or left the tree): it will never merge, so the waiting branch is
         // dropped with the base named, instead of staying queued behind a start nobody retries.
         let reason = format!("base branch {base} was dropped");
-        return drop_waiting_branch(pool, &job.id, name, &reason, None)
+        // A start a cap kept out of the manifest is added from its record, so it shows as dropped.
+        return drop_waiting_branch(pool, &job.id, name, &reason, Some(record))
             .await
             .map(|()| Replay::Settled);
     }
@@ -697,6 +698,110 @@ async fn drop_pending_start(pool: &SqlitePool, job_id: &str, name: &str) -> Resu
         .extra
         .insert(super::branch_start::GENERATION_KEY.to_owned(), json!(next));
     persist(pool, &mut job).await
+}
+
+/// `manifest.extra` key counting how many pending records of a branch were consumed, plus one: the
+/// generation the next record is written under.
+pub(super) const GENERATION_KEY: &str = "pending_start_generation";
+
+/// The generation a pending record written now gets: the manifest's counter, 1 when it has none.
+pub(super) fn current_generation(extra: &std::collections::BTreeMap<String, Value>) -> u64 {
+    extra
+        .get(GENERATION_KEY)
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+}
+
+/// The id of the decision that tells the owner a pending start waits: fixed by job, branch name and
+/// generation, so an ask whose id never reached the record is found again, not made twice, while a
+/// later refusal of the same branch (a new generation) is a new question.
+pub(super) fn pending_decision_id(job_id: &str, name: &str, generation: u64) -> String {
+    format!("pending-{job_id}-{name}-{generation}")
+}
+
+/// Opens (insert-or-ignore) the decision of a pending start and returns its id.
+pub(super) async fn ask_for_pending(
+    pool: &SqlitePool,
+    job_id: &str,
+    name: &str,
+    generation: u64,
+    caller: &str,
+    layer: &str,
+) -> Result<String, String> {
+    let question = format!(
+        "Branch {name} (layer {layer}) waits for disk space and starts by itself once there is room."
+    );
+    decisions::ask_pending_with_id(
+        pool,
+        job_id,
+        caller,
+        &question,
+        &pending_decision_id(job_id, name, generation),
+    )
+    .await
+    .map(|asked| asked.id)
+    .map_err(|e| e.to_string())
+}
+
+/// Writes `id` as the `decision_id` of the pending record of `name`. False when there is no record.
+pub(super) fn set_decision_id(job: &mut TreeJob, name: &str, id: &str) -> bool {
+    let record = job
+        .manifest
+        .extra
+        .get_mut("pending_starts")
+        .and_then(|held| held.get_mut(name))
+        .and_then(Value::as_object_mut);
+    match record {
+        Some(record) => {
+            record.insert("decision_id".to_owned(), json!(id));
+            job.updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+            true
+        }
+        None => false,
+    }
+}
+
+/// A pending record with no `decision_id` (a crash between the record and the ask, or the ask and
+/// the id) asks now, once, and stores the id. Under the job's lock, from a fresh read; the caller
+/// must not hold it. A record that is gone or already has an id is left alone.
+pub(super) async fn heal_pending_decision(
+    state: &AppState,
+    job_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    let lock = job_lock(job_id);
+    let _guard = lock.lock().await;
+    let Some(mut job) = store::load(&state.pool, job_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    let Some(record) = job
+        .manifest
+        .extra
+        .get("pending_starts")
+        .and_then(|held| held.get(name))
+    else {
+        return Ok(());
+    };
+    if record["decision_id"].as_str().is_some() {
+        return Ok(());
+    }
+    let caller = record["caller"].as_str().unwrap_or_default().to_owned();
+    let layer = record["layer"]
+        .as_str()
+        .unwrap_or(super::branch_start::DEFAULT_LAYER)
+        .to_owned();
+    // The record's own generation; one written before generations existed is generation 1.
+    let generation = record["generation"].as_u64().unwrap_or(1);
+    let id = ask_for_pending(&state.pool, job_id, name, generation, &caller, &layer).await?;
+    if set_decision_id(&mut job, name, &id) {
+        store::update(&state.pool, &job)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

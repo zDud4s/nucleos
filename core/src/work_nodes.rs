@@ -20,8 +20,8 @@ use crate::workflow_records::{self, RecordArgs};
 
 mod journal;
 mod paths;
-use journal::{append_log, check_log, tree_job_id_of};
 pub use journal::{LogArgs, journal_branch, store_owner};
+use journal::{append_log, check_log, tree_job_id_of};
 pub(crate) use paths::check_containment;
 pub use paths::{globs_overlap, normalise_glob, path_contained, sets_overlap};
 
@@ -968,7 +968,9 @@ async fn close_with(
     // A node of a tree job answers the three owner questions on every close; the `tree.py` route
     // (no tree job) is exempt.
     let checked = match owner {
-        Some(fields) if tree_job_id_of(pool, id).await?.is_some() => Some(fields.check(limits)?),
+        Some(fields) if tree_job_id_of(&mut *tx, id).await?.is_some() => {
+            Some(fields.check(limits)?)
+        }
         _ => None,
     };
     let now = chrono::Utc::now().to_rfc3339();
