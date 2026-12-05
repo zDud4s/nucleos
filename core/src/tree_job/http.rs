@@ -3653,7 +3653,7 @@ mod tests {
         assert!(loaded(&state.pool, JOB).await.manifest.branches.is_empty());
     }
 
-    /// The retired `.ai/` layout is no longer a path a docs branch may write.
+    /// The retired `.ai/` layout is not a path a docs branch may write.
     #[tokio::test]
     async fn post_branch_of_the_docs_layer_with_a_retired_ai_path_is_422() {
         let state = test_state().await;

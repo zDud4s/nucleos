@@ -24,9 +24,9 @@ pub(super) const PROPOSAL_ADVICE_CEILING: std::time::Duration =
 /// The question the council is asked about a refused action.
 ///
 /// Deliberately phrased as "what should the person weigh", not "should this be allowed". The
-/// council is not the arbiter here and must not be invited to behave like one — `.ai/decisions.md`
-/// fixed that the arbiter of an ambiguity is the human, and a synthesis written as a verdict is one
-/// a tired person approves without reading.
+/// council is not the arbiter here and must not be invited to behave like one —
+/// `<state_dir>/decisions.md` fixed that the arbiter of an ambiguity is the human, and a synthesis
+/// written as a verdict is one a tired person approves without reading.
 ///
 /// The tool input is the agent's own text and goes to every seat and to the chairman, so it is
 /// treated exactly as the judge treats it (`judge::render_state`): through `redact_for_judge`, so a
@@ -54,9 +54,10 @@ pub(super) fn proposal_advice_question(tool_name: &str, reason: &str, tool_input
 ///
 /// **A NOTE, never a verdict.** `proposals::note` writes a `proposal_events` row whose `from_status`
 /// and `to_status` are both the status the proposal already has — it decides nothing, and it exists
-/// for exactly this. `transition` is not called here and must not be: `.ai/decisions.md` records
-/// that the arbiter of an ambiguity is the human and that the council gates nothing, so a council
-/// approving its own advice would contradict a standing decision rather than extend a feature.
+/// for exactly this. `transition` is not called here and must not be:
+/// `<state_dir>/decisions.md` records that the arbiter of an ambiguity is the human and that the
+/// council gates nothing, so a council approving its own advice would contradict a standing
+/// decision rather than extend a feature.
 ///
 /// **Best-effort, exactly like `record_refused_action` beside it.** Detached into its own task and
 /// returning nothing: the proposal is already written and the run is already parked by the time
