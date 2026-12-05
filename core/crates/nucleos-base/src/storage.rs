@@ -280,6 +280,17 @@ where
     }
 }
 
+/// [`retry_busy`] for one autocommit statement, with the attempts and pause of [`begin_write`].
+///
+/// A statement that failed busy was not applied, so `op` runs it again from the start. `op` must be
+/// ONE statement: a unit of several would repeat the ones that had already committed.
+pub async fn retry_write<T, Fut>(op: impl FnMut() -> Fut) -> Result<T, sqlx::Error>
+where
+    Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+{
+    retry_busy(BEGIN_WRITE_ATTEMPTS, BEGIN_WRITE_PAUSE, is_busy, op).await
+}
+
 /// How many times a write that ends something is tried while the database is busy. Each attempt
 /// already waits up to the pool's 3s acquire timeout plus its 3s busy_timeout (about 6s), so with
 /// two [`SETTLE_PAUSE`]s of 500ms between the three attempts the worst case is about 19s. Nothing
@@ -289,6 +300,8 @@ where
 pub const SETTLE_ATTEMPTS: u32 = 3;
 
 /// The pause between two attempts of [`settle_write`].
+///
+/// Not for an ordinary autocommit write: see [`retry_write`].
 pub const SETTLE_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Tries a write that ends something (a run, an item, a seat) up to [`SETTLE_ATTEMPTS`] times while
@@ -1018,6 +1031,48 @@ mod tests {
                 .expect("no other test in this crate may install a global subscriber");
             sink
         })
+    }
+
+    #[tokio::test]
+    async fn retry_write_runs_a_busy_statement_again_and_returns_its_value() {
+        let mut calls = 0;
+
+        let value = retry_write(|| {
+            calls += 1;
+            let first = calls == 1;
+            async move {
+                if first {
+                    Err(sqlx::Error::PoolTimedOut)
+                } else {
+                    Ok(7)
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(value.unwrap(), 7);
+        assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn retry_write_gives_up_after_the_attempts_and_skips_other_errors() {
+        let mut calls = 0;
+        let busy: Result<(), _> = retry_write(|| {
+            calls += 1;
+            async { Err(sqlx::Error::PoolTimedOut) }
+        })
+        .await;
+        assert!(busy.is_err());
+        assert_eq!(calls, BEGIN_WRITE_ATTEMPTS);
+
+        let mut calls = 0;
+        let other: Result<(), _> = retry_write(|| {
+            calls += 1;
+            async { Err(sqlx::Error::RowNotFound) }
+        })
+        .await;
+        assert!(other.is_err());
+        assert_eq!(calls, 1);
     }
 
     #[tokio::test]
