@@ -184,8 +184,8 @@ class SeedTests(unittest.TestCase):
             return os.path.samefile(d / rel, s / rel)
 
         self.assertTrue(same("deps/libserde-aaaa.rlib"))
-        self.assertTrue(same("build/serde-aaaa/out/gen.rs"))
-        self.assertTrue(same("build/serde-bbbb/build_script_build-bbbb.exe"))
+        self.assertFalse(same("build/serde-aaaa/out/gen.rs"))
+        self.assertFalse(same("build/serde-bbbb/build_script_build-bbbb.exe"))
         self.assertFalse(same("build/serde-aaaa/output"))
         self.assertFalse(same(".fingerprint/serde-aaaa/lib-serde"))
 

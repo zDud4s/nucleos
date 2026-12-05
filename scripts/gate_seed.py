@@ -201,8 +201,8 @@ def seed_from(donor, target_dir, stats=None):
     """Seed target_dir/debug from donor/debug. Returns the entry count.
 
     `stats` is [linked files, copied bytes], filled in for the caller's log line. Hashed registry
-    artifacts (`deps/*` and everything under `build/*`) are hardlinked; only the path-bearing
-    `output`/`root-output` and the `.fingerprint` JSON are copied."""
+    artifacts in `deps/*` are hardlinked (cargo replaces them, never writes into them); `build/*`
+    (~100 MB, build scripts may rewrite out/ in place) and the `.fingerprint` JSON are copied."""
     stats = stats if stats is not None else [0, 0]
     src, tmp = os.path.join(donor, "debug"), os.path.join(target_dir, "debug.seeding")
     new = os.path.abspath(target_dir)
@@ -222,7 +222,9 @@ def seed_from(donor, target_dir, stats=None):
                 continue
             s = os.path.join(base, e)
             if os.path.isdir(s):
-                _seed_tree(s, os.path.join(tmp, sub, e), old_forms, new, stats, link=(sub == "build"))
+                # build/* is copied, never linked: a rerun build script may fs::write into its
+                # out/ files in place, which would change the donor's copy through a hardlink.
+                _seed_tree(s, os.path.join(tmp, sub, e), old_forms, new, stats, link=False)
             else:
                 shutil.copy2(s, os.path.join(tmp, sub, e))
                 stats[1] += os.path.getsize(s)
