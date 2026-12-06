@@ -97,7 +97,10 @@ mod tests {
     fn a_delta_is_sorted_by_its_size() {
         assert_eq!(MasterDelta::from_files(Vec::new()), MasterDelta::Unmoved);
         let few: Vec<String> = (0..DELTA_CAP).map(|n| format!("f{n}")).collect();
-        assert_eq!(MasterDelta::from_files(few.clone()), MasterDelta::Files(few));
+        assert_eq!(
+            MasterDelta::from_files(few.clone()),
+            MasterDelta::Files(few)
+        );
         let many: Vec<String> = (0..=DELTA_CAP).map(|n| format!("f{n}")).collect();
         assert_eq!(MasterDelta::from_files(many), MasterDelta::Wide);
     }
