@@ -372,8 +372,76 @@ def test_any_other_red_is_not_retried() -> None:
     assert (status, calls) == (0, 1), (status, calls, output[-2000:])
 
 
+SPAWN = ("        START [   0.000s] nucleos-daemon::bin/nucleos-core a::b\n"
+         "     EXECFAIL [   0.001s] nucleos-daemon::bin/nucleos-core a::b\n"
+         "  error: error spawning child process\n"
+         "    caused by: The system cannot find the file specified. (os error 2)\n")
+
+
+def nextest_report(body: str = SPAWN, summary: str = "Summary [  9.0s] 15228 tests run: 14089 passed, "
+                   "30 exec failed, 1109 not run") -> str:
+    return "Starting 15228 tests\n" + body + "\n------------\n" + summary + "\nerror: test run failed\n"
+
+
+def drive_step(label: str, runs: list[tuple[int, str]]) -> tuple[int, str, int]:
+    steps = f"""suite() {{
+  echo x >> calls
+  n="$(grep -c x calls)"
+  cat "out$n"
+  return "$(cat "status$n")"
+}}
+run "{label}" . suite
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        for n, (code, text) in enumerate(runs, 1):
+            (Path(tmp) / f"out{n}").write_bytes(text.encode("utf-8"))
+            (Path(tmp) / f"status{n}").write_bytes(str(code).encode())
+        status, output = drive(steps, Path(tmp))
+        calls = len((Path(tmp) / "calls").read_text().split())
+    return status, output, calls
+
+
+def test_vanished_test_executables_alone_are_retried_once_with_a_diagnosis() -> None:
+    green = (0, "suite passed\n")
+    for label in ("core: test", "core: invariants"):
+        status, output, calls = drive_step(label, [(100, nextest_report()), green])
+        assert (status, calls) == (0, 2), (label, status, calls, output[-2000:])
+        assert "\ndiagnosis: target dir: " in output and "\nretry " + label + ": " in output, output[-2000:]
+        assert "this verdict is from a retry" in output, output[-1000:]
+    red = (100, nextest_report())
+    status, output, calls = drive_step("core: test", [red, red])
+    assert (status, calls) == (1, 2), (status, calls, output[-2000:])
+    status, output, calls = drive_step("core: test", [red, (75, "queue timeout\n")])
+    assert (status, calls) == (75, 2), (status, calls, output[-2000:])
+
+
+def test_any_other_nextest_red_is_not_retried() -> None:
+    fail = "        FAIL [   0.1s] nucleos-daemon::bin/nucleos-core a::c\n"
+    cases = {
+        "a failed test beside the spawn errors": nextest_report(SPAWN + fail, "Summary [ 9s] 5 tests run: 3 passed, 1 failed, 1 exec failed"),
+        "a failed test hidden from the summary": nextest_report(SPAWN + fail),
+        "a timeout": nextest_report(SPAWN + "     TIMEOUT [  60s] x::y\n"),
+        "another os error": nextest_report(SPAWN.replace("(os error 2)", "(os error 5)")),
+        "an os error 5 beside an os error 2": nextest_report(SPAWN + "caused by: Access is denied. (os error 5)\n"),
+        "no spawn error": nextest_report("     FAIL [ 1s] x::y\n"),
+        "no summary": "Starting 3 tests\n" + SPAWN,
+        "a summary with no exec failures": nextest_report(summary="Summary [ 1s] 3 tests run: 3 passed"),
+        "a compile error": nextest_report(SPAWN + "error[E0432]: unresolved import\n"),
+        "a different step": nextest_report(),
+    }
+    for name, text in cases.items():
+        label = "core: clippy" if name == "a different step" else "core: test"
+        status, output, calls = drive_step(label, [(100, text), (0, "must not run\n")])
+        assert calls == 1, (name, status, calls, output[-2000:])
+        assert status != 0 and "\nretry " not in output, (name, output[-2000:])
+    status, output, calls = drive_step("core: test", [(0, nextest_report()), (1, "must not run\n")])
+    assert (status, calls) == (0, 1), (status, calls, output[-2000:])
+
+
 test_start_timeouts_alone_are_retried_once_and_the_retry_decides()
 test_any_other_red_is_not_retried()
+test_vanished_test_executables_alone_are_retried_once_with_a_diagnosis()
+test_any_other_nextest_red_is_not_retried()
 test_a_broker_queue_timeout_exits_75_unless_a_step_really_failed()
 test_a_red_step_keeps_its_full_log()
 test_old_logs_are_pruned_to_forty()
