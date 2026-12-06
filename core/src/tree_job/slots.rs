@@ -250,10 +250,11 @@ fn waiting_parents(manifest: &Manifest) -> BTreeSet<&str> {
         .collect()
 }
 
-/// Live leaves of `manifest` that may hold a slot: the root only plans and delegates, so it is not a
+/// Live leaves of `manifest` that hold a slot: the root only plans and delegates, so it is not a
 /// leaf, an orchestrator that only waits for its live children builds nothing (counting it would
-/// deadlock a nested tree), and a gate waiting out a load backoff runs nothing. Whether such a leaf
-/// really consumes anything is [`consumes_capacity`]. Both project caps count with this.
+/// deadlock a nested tree), and a gate waiting out a load backoff runs nothing. A just-opened branch
+/// still waiting for its node is [`reserved`] and holds its slot. Whether a candidate really
+/// consumes anything is [`consumes_capacity`]. Both project caps count with this.
 pub(crate) fn slot_candidates(manifest: &Manifest) -> Vec<&Branch> {
     let parents = waiting_parents(manifest);
     live_code_branches(manifest)
@@ -264,7 +265,7 @@ pub(crate) fn slot_candidates(manifest: &Manifest) -> Vec<&Branch> {
         .collect()
 }
 
-/// [`slot_candidates`] counted, with no look at the database.
+/// [`slot_candidates`] counted, with no look at the database. The per-tree and sync counts use this.
 pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
     slot_candidates(manifest).len()
 }
