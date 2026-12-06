@@ -297,8 +297,13 @@ pub async fn gather(pool: &SqlitePool, node: &Node, cfg: &Thresholds) -> Inputs 
         inputs.blocked_asking_info = ASKING_WORDS.iter().any(|word| text.contains(word));
     }
 
-    // The layer percentile of tokens per changed line, from the cards already stored. The node's
-    // own tokens per line has no source yet (nothing records changed lines), so o3 abstains.
+    // The node's own tokens per changed line: the lines were measured and stored at close
+    // (`record_changed_lines`); a node never measured, or with no change, abstains.
+    inputs.tokens_per_line = match (inputs.tokens, stored_changed_lines(pool, id).await) {
+        (Some(tokens), Some(lines)) if lines > 0 => Some(tokens as f64 / lines as f64),
+        _ => None,
+    };
+    // The layer percentile of tokens per changed line, from the cards already stored.
     let since =
         (chrono::Utc::now() - chrono::Duration::days(i64::from(cfg.o3_window_days))).to_rfc3339();
     let mut samples: Vec<f64> = sqlx::query_scalar::<_, f64>(
@@ -376,6 +381,8 @@ pub fn feed_summary(node: &Node, card: &Card) -> String {
 /// The hook `work_nodes::close` calls: computes the card of the node that just closed, stores it
 /// and, when it has a verdict, leaves one `work_tree_context_fit` feed line. Fail-open.
 pub async fn record_close(pool: &SqlitePool, node: &Node) {
+    // The lines first: the card's o3 reads them.
+    record_changed_lines(pool, node).await;
     let card = match compute(pool, node).await {
         Ok(card) => card,
         Err(error) => {
@@ -385,6 +392,11 @@ pub async fn record_close(pool: &SqlitePool, node: &Node) {
     };
     // Learning reads the stored cards and is fail-open: it never changes the close.
     super::learn::run(pool, node).await;
+    // Cards of an older `rules_version` catch up a batch at a time, on the closes that happen.
+    let batch = thresholds().recompute_batch;
+    if batch > 0 {
+        recompute_outdated(pool, i64::from(batch)).await;
+    }
     if card.is_fit() {
         return;
     }
@@ -404,8 +416,10 @@ pub async fn record_close(pool: &SqlitePool, node: &Node) {
 }
 
 /// Recomputes up to `limit` closed nodes whose card is missing or older than [`RULES_VERSION`].
-/// Returns how many were recomputed. Not called on a timer; a caller that bumped the version
-/// (or an operator) runs it.
+/// Returns how many were recomputed. The upsert is keyed by node, so a recompute replaces the
+/// node's row: exactly one `node_context_fit` row per node, stamped with the current version.
+/// [`record_close`] calls it with `recompute_batch`, so a bumped `RULES_VERSION` recomputes the
+/// old cards a batch per close.
 pub async fn recompute_outdated(pool: &SqlitePool, limit: i64) -> usize {
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT n.id FROM work_nodes n \
@@ -429,6 +443,117 @@ pub async fn recompute_outdated(pool: &SqlitePool, limit: i64) -> usize {
         }
     }
     done
+}
+
+// ---------------------------------------------------------------------------------------------
+// Changed lines (the source of o3's tokens per line)
+// ---------------------------------------------------------------------------------------------
+
+/// How long the git calls of one measurement may take together.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Added plus deleted lines of a `git diff --numstat` output. A binary file (`-\t-\tpath`) counts
+/// nothing; a line that is not a numstat row is skipped.
+pub fn parse_numstat(text: &str) -> i64 {
+    text.lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let added = cols.next()?.trim().parse::<i64>().ok()?;
+            let deleted = cols.next()?.trim().parse::<i64>().ok()?;
+            Some(added + deleted)
+        })
+        .sum()
+}
+
+/// Trimmed stdout of a git call in `dir`; `None` when it fails.
+async fn git_out(dir: &std::path::Path, args: &[&str]) -> Option<String> {
+    let mut command = crate::execution::worktree::git();
+    command
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(var);
+    }
+    let output = command.output().await.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// The worktree and base of the branch `node` owns, from its tree job's manifest.
+async fn branch_of(pool: &SqlitePool, node: &Node) -> Option<(String, String)> {
+    let job_id: String =
+        sqlx::query_scalar::<_, Option<String>>("SELECT tree_job_id FROM work_nodes WHERE id = ?")
+            .bind(&node.id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .flatten()?;
+    let name = work_nodes::journal_branch(pool, &job_id, &node.id).await?;
+    let job = crate::tree_job::store::load(pool, &job_id)
+        .await
+        .ok()
+        .flatten()?;
+    let branch = job.manifest.branches.get(&name)?;
+    // Only the node that owns the branch is measured: an ancestor's number would be the sum of its
+    // children's work.
+    if branch.node_id.as_deref() != Some(node.id.as_str()) {
+        return None;
+    }
+    Some((branch.worktree.clone()?, branch.base.clone()?))
+}
+
+/// Changed lines of the node's branch against its base, or `None` when they cannot be measured.
+pub async fn measure_changed_lines(pool: &SqlitePool, node: &Node) -> Option<i64> {
+    let (worktree, base) = branch_of(pool, node).await?;
+    let dir = std::path::Path::new(&worktree);
+    if !dir.is_dir() {
+        return None;
+    }
+    let run = async {
+        let fork = git_out(dir, &["merge-base", &base, "HEAD"]).await?;
+        let stat = git_out(dir, &["diff", "--numstat", &fork]).await?;
+        Some(parse_numstat(&stat))
+    };
+    tokio::time::timeout(GIT_TIMEOUT, run).await.ok().flatten()
+}
+
+/// Measures the node's changed lines at close and stores them in `work_nodes.changed_lines`.
+/// Fail-open: no tree job, no worktree, a git failure or a timeout leave NULL and o3 abstains.
+/// A recompute reads the stored number and never touches git.
+pub async fn record_changed_lines(pool: &SqlitePool, node: &Node) {
+    let Some(lines) = measure_changed_lines(pool, node).await else {
+        return;
+    };
+    if let Err(error) = sqlx::query("UPDATE work_nodes SET changed_lines = ? WHERE id = ?")
+        .bind(lines)
+        .bind(&node.id)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(node = %node.id, %error, "could not store the changed lines");
+    }
+}
+
+/// The stored changed lines of a node; `None` when never measured.
+pub async fn stored_changed_lines(pool: &SqlitePool, node_id: &str) -> Option<i64> {
+    sqlx::query_scalar::<_, Option<i64>>("SELECT changed_lines FROM work_nodes WHERE id = ?")
+        .bind(node_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -855,5 +980,166 @@ mod tests {
 
         assert_eq!(inputs.layer_nodes, 10);
         assert_eq!(inputs.layer_p90, Some(9.0));
+    }
+
+    #[test]
+    fn numstat_sums_added_and_deleted_and_skips_binary() {
+        let text = "10\t2\tsrc/a.rs\n-\t-\tlogo.png\n0\t5\tsrc/b.rs\nnot a row\n";
+        assert_eq!(parse_numstat(text), 17);
+        assert_eq!(parse_numstat(""), 0);
+    }
+
+    /// A run of `tokens` output tokens attached to the node.
+    async fn give_tokens(pool: &SqlitePool, node: &str, tokens: i64) {
+        let run: i64 = sqlx::query_scalar(
+            "INSERT INTO runs (prompt, status, created_at, output_tokens) \
+             VALUES ('p', 'completed', '2026-11-20T00:00:00+00:00', ?) RETURNING id",
+        )
+        .bind(tokens)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO work_node_runs (node_id, run_id) VALUES (?, ?)")
+            .bind(node)
+            .bind(run)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn layer_cards(pool: &SqlitePool, count: i64, tokens_per_line: f64) {
+        for i in 0..count {
+            sqlx::query(
+                "INSERT INTO node_context_fit (node_id, tree_id, layer, used, rules_version, \
+                 computed_at) VALUES (?, 't', 'core', ?, 2, ?)",
+            )
+            .bind(format!("peer-{i}"))
+            .bind(format!("{{\"tokens_per_line\": {tokens_per_line}}}"))
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn recorded_changed_lines_make_o3_fire_and_unmeasured_nodes_abstain() {
+        let (pool, _root, leaf) = pool_with_leaf(&["core/src/a.rs"], &[]).await;
+        give_tokens(&pool, &leaf, 10_000).await;
+        let cfg = Thresholds::default();
+        layer_cards(&pool, i64::from(cfg.o3_min_nodes), 5.0).await;
+        let node = crate::work_nodes::get(&pool, &leaf).await.unwrap();
+
+        let unmeasured = gather(&pool, &node, &cfg).await;
+        assert_eq!(unmeasured.tokens_per_line, None);
+        assert!(
+            !assess(&unmeasured, &cfg)
+                .evidence
+                .iter()
+                .any(|e| e.signal == "o3")
+        );
+
+        sqlx::query("UPDATE work_nodes SET changed_lines = 100 WHERE id = ?")
+            .bind(&leaf)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored_changed_lines(&pool, &leaf).await, Some(100));
+        let measured = gather(&pool, &node, &cfg).await;
+        assert_eq!(measured.tokens_per_line, Some(100.0));
+        let card = assess(&measured, &cfg);
+        assert!(
+            card.evidence.iter().any(|e| e.signal == "o3"),
+            "{:?}",
+            card.evidence
+        );
+    }
+
+    #[tokio::test]
+    async fn the_o3_threshold_comes_from_the_config() {
+        let (pool, _root, leaf) = pool_with_leaf(&["core/src/a.rs"], &[]).await;
+        give_tokens(&pool, &leaf, 10_000).await;
+        sqlx::query("UPDATE work_nodes SET changed_lines = 100 WHERE id = ?")
+            .bind(&leaf)
+            .execute(&pool)
+            .await
+            .unwrap();
+        layer_cards(&pool, 5, 5.0).await;
+        let node = crate::work_nodes::get(&pool, &leaf).await.unwrap();
+
+        let mut strict = Thresholds::default();
+        strict.o3_min_nodes = 5;
+        let mut lax = strict.clone();
+        lax.o3_min_nodes = 6;
+
+        let fires = assess(&gather(&pool, &node, &strict).await, &strict);
+        let abstains = assess(&gather(&pool, &node, &lax).await, &lax);
+        assert!(fires.evidence.iter().any(|e| e.signal == "o3"));
+        assert!(!abstains.evidence.iter().any(|e| e.signal == "o3"));
+    }
+
+    #[tokio::test]
+    async fn a_node_outside_a_tree_job_keeps_changed_lines_null() {
+        let (pool, _root, leaf) = pool_with_leaf(&["core/src/a.rs"], &[]).await;
+        close_leaf(&pool, &leaf, "done").await;
+        assert_eq!(stored_changed_lines(&pool, &leaf).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_close_recomputes_cards_of_an_older_rules_version_one_row_per_node() {
+        let (pool, root, leaf) = pool_with_leaf(&["core/src/a.rs"], &[]).await;
+        close_leaf(&pool, &leaf, "done").await;
+        sqlx::query("UPDATE node_context_fit SET rules_version = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let other = crate::work_nodes::open(
+            &pool,
+            None,
+            &NodeLimits::default(),
+            &OpenArgs {
+                parent_id: Some(root.clone()),
+                kind: "leaf".into(),
+                title: "Other".into(),
+                goal: "g".into(),
+                owned_paths: owned(&["core/src/b.rs"]),
+                ..OpenArgs::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        close_leaf(&pool, &other.id, "done").await;
+
+        let rows = tree_rows(&pool, &root).await.unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().all(|r| r.rules_version == RULES_VERSION));
+    }
+
+    #[test]
+    fn computing_a_card_over_rows_already_read_takes_under_50_ms() {
+        let cfg = Thresholds::default();
+        let mut inputs = Inputs {
+            layer: "core".into(),
+            owned_paths: owned(&["core/src/a.rs", "core/src/b.rs"]),
+            pointers: owned(&["core/src/p.rs"]),
+            context_ceiling: Some(60_000),
+            context_peak: Some(40_000),
+            tokens: Some(50_000),
+            tokens_per_line: Some(12.0),
+            layer_p90: Some(10.0),
+            layer_nodes: 50,
+            ..Inputs::default()
+        };
+        inputs.outside_paths = (0..200).map(|i| format!("core/src/x{i}.rs")).collect();
+        inputs.pointers_unread_paths = (0..200).map(|i| format!("core/src/y{i}.rs")).collect();
+        let started = std::time::Instant::now();
+        let card = assess(&inputs, &cfg);
+        let elapsed = started.elapsed();
+        assert!(!card.evidence.is_empty());
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "assess took {elapsed:?}"
+        );
     }
 }

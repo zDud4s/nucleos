@@ -945,7 +945,7 @@ the contract, not a snapshot.
 | `spec_backlog/model.rs` | The spec backlog's closed vocabularies, the stable spec id and the registry's row types. |
 | `spec_backlog/prompts.rs` | The extraction prompts: how a large spec is cut into sections and what the agent is told to return. |
 | `spec_backlog/rekey.rs` | Temporary `.ai/specs` compatibility: moves a legacy spec row, its children and claims to the `<state_dir>` id, and records an incident instead of merging. |
-| `spec_backlog/rekey_tests.rs` | Tests of the legacy-spec re-key: move, collisions with and without children, idempotency and claims. |
+| `spec_backlog/rekey_tests.rs` | Tests of the legacy- move, collisions with and without children, idempotency and claims. |
 | `spec_backlog/review.rs` | The independent reviewer of a spec's criteria: the files it is shown under size caps, its prompt, and reading its JSON answer back. |
 | `spec_backlog/scan.rs` | Discovery of spec files, which are read-only inputs to the backlog. |
 | `spec_backlog/store.rs` | The spec backlog's storage: reads and writes over the registry tables and the owner's decisions. |
