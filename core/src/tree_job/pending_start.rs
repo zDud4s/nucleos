@@ -279,9 +279,9 @@ async fn retry_pending_start(
         // the branch fails with that reason instead of being replayed (and refused) forever. The
         // parent is not reopened: it closed with its own report, and reopening it would rerun
         // work the tree already counted as finished.
-        let parent_waits = record["parent"].as_str().is_some_and(|parent| {
-            super::engine::parent_waits_for_child(&job.manifest, parent, name)
-        });
+        let parent_waits = record["parent"]
+            .as_str()
+            .is_some_and(|parent| super::engine::parent_waits_for_child(&job.manifest, parent, name));
         if !parent_waits && parent_is_closed(&caller_node.status, caller == job.root_node_id) {
             let reason = format!(
                 "parent node {caller} is already {}; it cannot take new children",
@@ -1212,10 +1212,7 @@ mod tests {
         let child = &job.manifest.branches["api-x"];
         assert_eq!(child.parent.as_deref(), Some("api"));
         assert!(child.node_id.is_some(), "the child has its node");
-        let refused = job
-            .manifest
-            .extra
-            .get(super::super::start_log::REFUSALS_KEY);
+        let refused = job.manifest.extra.get(super::super::start_log::REFUSALS_KEY);
         let refused: Vec<&Value> = refused
             .and_then(Value::as_array)
             .map(|rows| rows.iter().filter(|row| row["branch"] == "api-x").collect())
