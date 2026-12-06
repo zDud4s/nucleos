@@ -558,7 +558,11 @@ mod tests {
 
         assert_eq!(fx.launches(&root, RESOLVE_PREFIX).await, 0);
         assert_eq!(land_attempts(&fx, JOB).await.unwrap_or(0), 0);
-        assert_eq!(land_id(&fx.job(JOB).await), Some(id), "still the resolver's");
+        assert_eq!(
+            land_id(&fx.job(JOB).await),
+            Some(id),
+            "still the resolver's"
+        );
 
         // The loop gave up: attempts exhausted.
         resolver_worked(
@@ -633,9 +637,17 @@ mod tests {
 
         let questions = fx.open_questions(JOB, &root).await;
         assert_eq!(questions.len(), 1, "{questions:?}");
-        assert!(questions[0].contains("ran 1 time(s) (run 7003)"), "{}", questions[0]);
+        assert!(
+            questions[0].contains("ran 1 time(s) (run 7003)"),
+            "{}",
+            questions[0]
+        );
         assert!(questions[0].contains("cancelled"), "{}", questions[0]);
-        assert!(!questions[0].contains("no resolver started"), "{}", questions[0]);
+        assert!(
+            !questions[0].contains("no resolver started"),
+            "{}",
+            questions[0]
+        );
     }
 
     /// With no resolver run on record the park says so.
@@ -654,7 +666,11 @@ mod tests {
 
         let questions = fx.open_questions(JOB, &root).await;
         assert_eq!(questions.len(), 1, "{questions:?}");
-        assert!(questions[0].contains("no resolver started"), "{}", questions[0]);
+        assert!(
+            questions[0].contains("no resolver started"),
+            "{}",
+            questions[0]
+        );
     }
 
     /// Queues a successful merge of `source` into master, as another tree landing would.
@@ -688,11 +704,12 @@ mod tests {
     async fn fail_a_landable_job_after_master_moved(fx: &Fixture, job: &str, gate: &FakeGate) {
         fx.tick(job, gate).await;
         let id = land_id(&fx.job(job).await).expect("queued");
-        let project: String = sqlx::query_scalar("SELECT project_id FROM vcs_requests WHERE id = ?")
-            .bind(id)
-            .fetch_one(&fx.state.pool)
-            .await
-            .unwrap();
+        let project: String =
+            sqlx::query_scalar("SELECT project_id FROM vcs_requests WHERE id = ?")
+                .bind(id)
+                .fetch_one(&fx.state.pool)
+                .await
+                .unwrap();
         land_another(fx, &project, "feat/other").await;
         end_the_landing(fx, job, "failed", "merge conflict in a.rs").await;
         fx.tick(job, gate).await;

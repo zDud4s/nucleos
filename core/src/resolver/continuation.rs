@@ -100,11 +100,13 @@ pub(super) async fn find(pool: &SqlitePool, project_id: &str, args: &str) -> Opt
     .fetch_optional(pool)
     .await
     .ok()??;
-    tree_is_usable(Path::new(&cwd)).await.then_some(Continuation {
-        run_id,
-        session_id,
-        branch,
-    })
+    tree_is_usable(Path::new(&cwd))
+        .await
+        .then_some(Continuation {
+            run_id,
+            session_id,
+            branch,
+        })
 }
 
 /// Whether the earlier worktree can take the new target commits: it exists, no merge is half
@@ -120,7 +122,9 @@ async fn tree_is_usable(path: &Path) -> bool {
         command
     };
     let clean = git(&["status", "--porcelain", "-uno"]).output().await;
-    let merging = git(&["rev-parse", "-q", "--verify", "MERGE_HEAD"]).output().await;
+    let merging = git(&["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        .output()
+        .await;
     matches!(clean, Ok(out) if out.status.success() && out.stdout.is_empty())
         && matches!(merging, Ok(out) if !out.status.success())
 }
@@ -163,14 +167,10 @@ mod tests {
             source: ARGS_SOURCE.into(),
             target: "master".into(),
         };
-        let id = crate::execution::vcs::submit(
-            pool,
-            &repo,
-            &op,
-            crate::execution::vcs::Origin::Shell,
-        )
-        .await
-        .expect("admit the merge");
+        let id =
+            crate::execution::vcs::submit(pool, &repo, &op, crate::execution::vcs::Origin::Shell)
+                .await
+                .expect("admit the merge");
         sqlx::query("UPDATE vcs_requests SET status = 'escalated' WHERE id = ?")
             .bind(id)
             .execute(pool)
@@ -243,8 +243,16 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         let tree = clean_tree();
         let (first, args) = escalated(&pool).await;
-        earlier_run(&pool, first, 11, "completed", 10_000, "claude", &tree.path().join("repo"))
-            .await;
+        earlier_run(
+            &pool,
+            first,
+            11,
+            "completed",
+            10_000,
+            "claude",
+            &tree.path().join("repo"),
+        )
+        .await;
         // The conflict comes back as a row of its own.
         let (_again, same_args) = escalated(&pool).await;
         assert_eq!(args, same_args);
@@ -273,8 +281,16 @@ mod tests {
         let tree = clean_tree();
         let (first, args) = escalated(&pool).await;
         // At or past half the default 100k leaf budget.
-        earlier_run(&pool, first, 11, "completed", 60_000, "claude", &tree.path().join("repo"))
-            .await;
+        earlier_run(
+            &pool,
+            first,
+            11,
+            "completed",
+            60_000,
+            "claude",
+            &tree.path().join("repo"),
+        )
+        .await;
 
         assert_eq!(find(&pool, "proj", &args).await, None);
     }
@@ -284,7 +300,16 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         let tree = clean_tree();
         let (first, args) = escalated(&pool).await;
-        earlier_run(&pool, first, 11, "completed", 10_000, "agy", &tree.path().join("repo")).await;
+        earlier_run(
+            &pool,
+            first,
+            11,
+            "completed",
+            10_000,
+            "agy",
+            &tree.path().join("repo"),
+        )
+        .await;
 
         assert_eq!(find(&pool, "proj", &args).await, None);
     }
@@ -294,8 +319,16 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         let tree = clean_tree();
         let (first, args) = escalated(&pool).await;
-        earlier_run(&pool, first, 11, "completed", 10_000, "claude", &tree.path().join("repo"))
-            .await;
+        earlier_run(
+            &pool,
+            first,
+            11,
+            "completed",
+            10_000,
+            "claude",
+            &tree.path().join("repo"),
+        )
+        .await;
         assert!(find(&pool, "proj", &args).await.is_some());
 
         // Each continuation is a run of its own whose claim counts one attempt like any other.
@@ -354,8 +387,14 @@ mod tests {
         .await;
         let text = super::super::prompt::continuation_prompt("master", &work);
 
-        assert!(text.contains("new commit one") && text.contains("new commit two"), "{text}");
-        assert!(text.contains("one.txt") && text.contains("two.txt"), "{text}");
+        assert!(
+            text.contains("new commit one") && text.contains("new commit two"),
+            "{text}"
+        );
+        assert!(
+            text.contains("one.txt") && text.contains("two.txt"),
+            "{text}"
+        );
         assert!(!text.contains("old commit the resolution saw"), "{text}");
         assert!(!text.contains("old.txt"), "{text}");
         assert_eq!(work.commits.len(), 2);

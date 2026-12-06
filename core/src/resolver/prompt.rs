@@ -238,7 +238,14 @@ pub(super) async fn gather_new_work(project_root: &str, branch: &str, target: &s
     let files = lines(git(root, &["diff", "--name-only", &old, target]).await);
     let merged = git(
         root,
-        &["merge-tree", "--write-tree", "--name-only", "--no-messages", target, branch],
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            target,
+            branch,
+        ],
     )
     .await;
     NewWork {
@@ -365,7 +372,10 @@ mod tests {
     #[test]
     fn the_prompt_forbids_chaining_the_commit() {
         let prompt = resolution_prompt("feat/x", "master", &facts(), None);
-        assert!(prompt.contains("as its own command, never chained"), "{prompt}");
+        assert!(
+            prompt.contains("as its own command, never chained"),
+            "{prompt}"
+        );
     }
 
     #[test]

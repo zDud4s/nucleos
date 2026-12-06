@@ -87,17 +87,20 @@ pub(super) async fn master_moved(pool: &SqlitePool, failed: i64, reason: &str) -
     };
     // A landing of a resolution's own branch was made against the master the resolution started
     // from, so what counts is what landed since the conflict it resolved, not since this request.
-    let resolved: Option<Option<i64>> = match crate::execution::worktree::run_behind_branch(
-        source.as_str(),
-    ) {
-        Some(run) => sqlx::query_scalar("SELECT MIN(id) FROM vcs_requests WHERE resolution_run_id = ?")
-            .bind(run)
-            .fetch_optional(pool)
-            .await
-            .unwrap_or_default(),
-        None => None,
-    };
-    let since = resolved.flatten().map_or(failed, |origin| origin.min(failed));
+    let resolved: Option<Option<i64>> =
+        match crate::execution::worktree::run_behind_branch(source.as_str()) {
+            Some(run) => {
+                sqlx::query_scalar("SELECT MIN(id) FROM vcs_requests WHERE resolution_run_id = ?")
+                    .bind(run)
+                    .fetch_optional(pool)
+                    .await
+                    .unwrap_or_default()
+            }
+            None => None,
+        };
+    let since = resolved
+        .flatten()
+        .map_or(failed, |origin| origin.min(failed));
     let later: sqlx::Result<Vec<(String, String)>> = sqlx::query_as(
         "SELECT op, args FROM vcs_requests
           WHERE project_id = ? AND status = 'succeeded' AND op = 'merge' AND id > ? AND args <> ?

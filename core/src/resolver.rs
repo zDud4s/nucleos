@@ -809,12 +809,9 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
     let prior = continuation::find(&state.pool, &candidate.project_id, &candidate.args).await;
     let prompt = match &prior {
         Some(prior) => {
-            let work = prompt::gather_new_work(
-                &candidate.project_root,
-                &prior.branch,
-                target.as_str(),
-            )
-            .await;
+            let work =
+                prompt::gather_new_work(&candidate.project_root, &prior.branch, target.as_str())
+                    .await;
             prompt::continuation_prompt(target.as_str(), &work)
         }
         None => {
@@ -889,8 +886,13 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
             )
             .await;
             if prior.is_some() {
-                continuation::note_continued(&state.pool, &candidate.project_id, candidate.id, run_id)
-                    .await;
+                continuation::note_continued(
+                    &state.pool,
+                    &candidate.project_id,
+                    candidate.id,
+                    run_id,
+                )
+                .await;
             }
             ControlFlow::Break(Some(run_id))
         }
