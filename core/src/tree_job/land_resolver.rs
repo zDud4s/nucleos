@@ -19,11 +19,6 @@ pub(super) const MASTER_MOVED_KEY: &str = "land_master_moved";
 /// counter of the failure can compare it with what landed since.
 pub(super) const FAILED_REQUEST_KEY: &str = "land_failed_id";
 
-/// `status, settled_at, from_resolution, resolution_run_id, resolution_attempts` of a request.
-type RequestRow = (String, Option<String>, i64, Option<i64>, i64);
-/// `status, gate_status, successor_run_id` of a run.
-type RunRow = (String, Option<String>, Option<i64>);
-
 /// Whether the resolver loop still owns the request: a resolution run is live, or the loop will
 /// mint (or release for) another attempt. The tree driver then keeps waiting and neither starts
 /// its own resolve run nor spends a land attempt.
@@ -35,13 +30,14 @@ type RunRow = (String, Option<String>, Option<i64>);
 /// Not owned: attempts exhausted, a run that failed or gave up (stays a person's), a settled
 /// request, and a request the loop never touched (the resolver is down: the grace is for that).
 pub(super) async fn resolver_owns(pool: &SqlitePool, request: i64) -> bool {
-    let row: sqlx::Result<Option<RequestRow>> = sqlx::query_as(
-        "SELECT status, settled_at, from_resolution, resolution_run_id, resolution_attempts
+    let row: sqlx::Result<Option<(String, Option<String>, i64, Option<i64>, i64)>> =
+        sqlx::query_as(
+            "SELECT status, settled_at, from_resolution, resolution_run_id, resolution_attempts
                FROM vcs_requests WHERE id = ?",
-    )
-    .bind(request)
-    .fetch_optional(pool)
-    .await;
+        )
+        .bind(request)
+        .fetch_optional(pool)
+        .await;
     let Ok(Some((status, settled_at, from_resolution, run, attempts))) = row else {
         return false;
     };
@@ -51,7 +47,7 @@ pub(super) async fn resolver_owns(pool: &SqlitePool, request: i64) -> bool {
     let Some(run) = run else {
         return attempts > 0 && attempts < MAX_RESOLUTION_ATTEMPTS;
     };
-    let ended: sqlx::Result<Option<RunRow>> =
+    let ended: sqlx::Result<Option<(String, Option<String>, Option<i64>)>> =
         sqlx::query_as("SELECT status, gate_status, successor_run_id FROM runs WHERE id = ?")
             .bind(run)
             .fetch_optional(pool)

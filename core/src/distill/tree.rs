@@ -1197,10 +1197,8 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        let text = rows.iter().map(|r| r.3.as_str()).collect::<Vec<_>>().join(
-            "
-",
-        );
+        let text = rows.iter().map(|r| r.3.as_str()).collect::<Vec<_>>().join("
+");
         assert!(text.contains("tree_jobs_by_state_updated"), "{text}");
         assert!(text.contains("distill_queue_by_tree"), "{text}");
     }
