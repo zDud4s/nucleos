@@ -1032,11 +1032,10 @@ def dynamic_probe() -> dict | None:
         return None
 
 
-# Seen 2026-11-30 01:10: 9 full suites queued up to 55 min behind cap 3 with CPU at 20% and 28 GB
-# free, so the cap went to 4. Measured 2026-12-05 over 665 suites (log.jsonl, 11-28..12-05):
-# throughput is flat from 3 to 4 concurrent suites (3.0 vs 2.9 suites per 1000 s) while the median
-# run is 36% slower, p90 50% worse and the test phase 1.7x longer (SQLite pool timeouts in tests).
-# Back to 3; NUCLEOS_HEAVY_SUITE_CAP still raises it for a one-off burst.
+# Measured over 909 nextest suites (log.jsonl, 2026-11-28..12-06): throughput rises 6.8 -> 8.3 -> 10.9
+# suites/h from 1 to 3 concurrent, then is flat at 4 (11.0/h) while p90 grows 1.6x and the test phase 2x.
+# Peak RAM is ~13.5 GB per suite. NUCLEOS_HEAVY_SUITE_CAP overrides it for a one-off burst.
+SUITE_RAM_MB = 13824
 DEFAULT_SUITE_CAP = 3
 
 
@@ -1063,27 +1062,31 @@ def logical_of(p=None) -> int:
     return os.cpu_count() or 1
 
 
-def suite_cap(p=None) -> int:
-    """Max concurrent full suites held. NUCLEOS_HEAVY_SUITE_CAP verbatim when an int >= 0 (0 =
-    off); otherwise derived: max(2, logical // 8), doubled while the CPU is quiet (busy_cores <=
-    half of logical) and RAM is free (avail - floor >= two job budgets). No probe: the base."""
+def suite_cap_source(p=None) -> tuple[int, str]:
+    """(cap, source) with source "env", "default" or "ram-limited"."""
     try:
         v = int(os.environ.get("NUCLEOS_HEAVY_SUITE_CAP", ""))
         if v >= 0:
-            return v
+            return v, "env"
     except ValueError:
         pass
-    logical = logical_of(p)
-    base = max(2, logical // 8)
     try:
         if isinstance(p, dict):
-            busy, avail = p.get("busy_cores"), p.get("avail_mb")
-            if (_num(busy) and _num(avail) and busy <= 0.5 * logical
-                    and avail - min_avail_mb(p) >= 2 * CEILING_JOB_BUDGET_MB):
-                return base * 2
+            avail = p.get("avail_mb")
+            if _num(avail):
+                fit = max(1, int((avail - min_avail_mb(p)) // SUITE_RAM_MB))
+                if fit < DEFAULT_SUITE_CAP:
+                    return fit, "ram-limited"
     except Exception:
         pass
-    return base
+    return DEFAULT_SUITE_CAP, "default"
+
+
+def suite_cap(p=None) -> int:
+    """Max concurrent full suites held. NUCLEOS_HEAVY_SUITE_CAP verbatim when an int >= 0 (0 =
+    off); otherwise DEFAULT_SUITE_CAP, lowered only by the RAM guard when the probe carries free
+    RAM: max(1, (avail - floor) // SUITE_RAM_MB). No probe: the default."""
+    return suite_cap_source(p)[0]
 
 
 def cpu_share(logical, suites_held) -> int:
