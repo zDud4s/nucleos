@@ -681,6 +681,11 @@ mod tests {
 
     async fn fail_the_landing_after_master_moved(fx: &Fixture, job: &str, gate: &FakeGate) {
         landable_job(fx, job).await;
+        fail_a_landable_job_after_master_moved(fx, job, gate).await;
+    }
+
+    /// Same, for a job that `landable_job` already inserted (and the test may have edited).
+    async fn fail_a_landable_job_after_master_moved(fx: &Fixture, job: &str, gate: &FakeGate) {
         fx.tick(job, gate).await;
         let id = land_id(&fx.job(job).await).expect("queued");
         let project: String = sqlx::query_scalar("SELECT project_id FROM vcs_requests WHERE id = ?")
@@ -724,7 +729,7 @@ mod tests {
         );
         store::update(&fx.state.pool, &stored).await.unwrap();
 
-        fail_the_landing_after_master_moved(&fx, JOB, &gate).await;
+        fail_a_landable_job_after_master_moved(&fx, JOB, &gate).await;
 
         assert_eq!(land_attempts(&fx, JOB).await, Some(1));
     }
