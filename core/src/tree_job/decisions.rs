@@ -641,11 +641,12 @@ async fn recently_asked(
     question: &str,
 ) -> Result<bool, DecisionError> {
     let since = Utc::now() - chrono::Duration::minutes(ANNOUNCE_DEDUP_MINUTES);
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT question, at FROM decisions WHERE tree_id = ? ORDER BY at DESC LIMIT 200")
-            .bind(tree_id)
-            .fetch_all(pool)
-            .await?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT question, at FROM decisions WHERE tree_id = ? ORDER BY at DESC LIMIT 200",
+    )
+    .bind(tree_id)
+    .fetch_all(pool)
+    .await?;
     let key = cause_key(question);
     Ok(rows.into_iter().any(|(q, at)| {
         cause_key(&q) == key
