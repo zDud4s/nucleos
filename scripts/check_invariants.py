@@ -339,6 +339,37 @@ def begin_problems(root):
     return begin_problems_for(begin_counts(root), allowed)
 
 
+RETRY_RE = re.compile(r"\bstorage::retry_write\(")
+# Autocommit writes that fail with "database is locked" unretried: `{path: retried writes}`.
+RETRIED_WRITES = {
+    "core/src/devtime/account.rs": 1,
+    "core/src/execution/concurrency.rs": 1,
+    "core/src/execution/scheduler.rs": 2,
+    "core/src/integrations/web.rs": 1,
+    "core/src/tree_job/session_wake.rs": 1,
+}
+
+
+def retried_write_problems(root, required=RETRIED_WRITES):
+    """Each listed file keeps its `storage::retry_write(` calls (comment lines do not count)."""
+    problems = []
+    for name, floor in sorted(required.items()):
+        path = Path(root) / name
+        text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        found = sum(
+            1
+            for line in text.split("\n")
+            if not line.lstrip().startswith("//") and RETRY_RE.search(line)
+        )
+        if found < floor:
+            problems.append(
+                f"{name}: {found} `storage::retry_write(` (needs {floor}): its autocommit writes "
+                f"fail with 'database is locked' without it; if a write moved, move its entry in "
+                f"RETRIED_WRITES (scripts/check_invariants.py)"
+            )
+    return problems
+
+
 DDL_ONLY_FROM = 359  # migrations numbered above 358 carry DDL only (G13)
 # New migrations allowed a data statement, with the reason; keep empty unless the owner agrees.
 DATA_MIGRATION_ALLOWLIST = {
@@ -388,6 +419,7 @@ def main(root=ROOT):
         module_map_problems(core)
         + file_size_problems(core)
         + begin_problems(root)
+        + retried_write_problems(root)
         + data_migration_problems(root)
     )
     for problem in problems:

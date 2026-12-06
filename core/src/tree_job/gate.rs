@@ -796,7 +796,29 @@ pub(super) fn progress_signature(view: &serde_json::Value) -> String {
     format!("{}:{}:{}", view["ticket"], view["done"], view["units"])
 }
 
-/// The gate tickets a branch in play holds, read-only (`classify: false`), as [`describe_ticket`].
+/// When `ticket` last moved: the latest of its submission and its units' starts and ends. All are
+/// UTC RFC 3339 text, which sorts by time.
+async fn last_progress_at(
+    pool: &sqlx::SqlitePool,
+    ticket: &Ticket,
+) -> sqlx::Result<Option<String>> {
+    let runs: Vec<i64> = ticket.units.iter().filter_map(|unit| unit.run_id).collect();
+    sqlx::query_scalar(
+        "SELECT MAX(at) FROM ( \
+           SELECT created_at AS at FROM verify_requests WHERE id = ?1 \
+           UNION ALL SELECT started_at FROM verify_runs \
+             WHERE id IN (SELECT value FROM json_each(?2)) \
+           UNION ALL SELECT finished_at FROM verify_runs \
+             WHERE id IN (SELECT value FROM json_each(?2)))",
+    )
+    .bind(ticket.ticket)
+    .bind(json!(runs).to_string())
+    .fetch_one(pool)
+    .await
+}
+
+/// The gate tickets a branch in play holds, read-only (`classify: false`), as [`describe_ticket`]
+/// plus `last_progress_at`. Unfinished tickets come first, so a size-bounded view cuts them last.
 pub(super) async fn branch_progress(
     pool: &sqlx::SqlitePool,
     branch: &super::model::Branch,
@@ -815,9 +837,16 @@ pub(super) async fn branch_progress(
             .await
             .map_err(|e| e.to_string())?;
         if let Some((ticket, _)) = read {
-            out.push(describe_ticket(key, &ticket));
+            let mut view = describe_ticket(key, &ticket);
+            view["last_progress_at"] = json!(
+                last_progress_at(pool, &ticket)
+                    .await
+                    .map_err(|e| e.to_string())?
+            );
+            out.push(view);
         }
     }
+    out.sort_by_key(|view| view["done"] == json!(true));
     Ok(out)
 }
 

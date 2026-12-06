@@ -89,6 +89,7 @@ const LANE_OF: Record<string, FeedLane> = {
   work_tree_context_fit: "jobs",
   work_tree_finished: "jobs",
   work_tree_pending: "jobs",
+  work_tree_pending_stale: "jobs",
   work_tree_conflict: "jobs",
   work_tree_corrupt: "jobs",
   work_tree_root_start_failed: "jobs",
@@ -175,6 +176,7 @@ const LANE_OF: Record<string, FeedLane> = {
   email_fetch_skipped: "mail",
   email_sent_mailbox_foreign: "mail",
   "web.read": "mail",
+  "voice.memo": "machine",
 
   config_written: "machine",
   config_migrated: "machine",
