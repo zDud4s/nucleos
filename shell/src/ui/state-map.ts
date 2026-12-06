@@ -303,7 +303,10 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     // as still going.
     vcs_request_settled: { tone: "info", label: "git request no longer needs you" },
     vcs_resolution_started: { tone: "info", label: "conflict resolution started" },
+    // A stopped resolution was continued from its saved work (`resolver/continuation.rs`): a fact.
+    vcs_resolution_continued: { tone: "info", label: "conflict resolution continued" },
     vcs_resolution_cancelled: { tone: "off", label: "conflict resolution stopped" },
+    vcs_resolution_continued: { tone: "info", label: "conflict resolution continued" },
     // The resolver set a head-of-line row aside for an hour (`resolver/skips.rs`): it cannot start it and needs a person.
     vcs_resolution_skipped: { tone: "pending", label: "conflict resolution skipped" },
     // `Op::Discard` (`execution/git_exec/discard.rs`): a refusal touched nothing; a discard saved the work under

@@ -8,7 +8,8 @@ use super::{
 };
 
 /// Most titles listed in the titles-only index. Team agents have no tool to recall a full text,
-/// so the index is a pointer for the reader and is kept short.
+/// so this index is how they learn what else the area holds (spec F2 R2.3); it is bounded so a
+/// large area cannot grow the prompt without end.
 const AREA_INDEX_TITLES: usize = 50;
 
 #[derive(Debug, Clone, Default, PartialEq)]
