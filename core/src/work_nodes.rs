@@ -2832,6 +2832,25 @@ mod tests {
         get(pool, &leaf.id).await.unwrap()
     }
 
+    #[tokio::test]
+    async fn a_dropped_branchs_running_node_is_no_sibling_for_overlap() {
+        use crate::tree_job::store;
+        let pool = test_pool().await;
+        let limits = NodeLimits::default();
+        let leaf = tree_leaf(&pool).await;
+        let root = leaf.parent_id.clone().unwrap();
+        let again = child_args(&root, "leaf", "A-again", &["a/**"]);
+
+        let refused = open(&pool, None, &limits, &again).await;
+        assert!(matches!(refused, Err(NodeError::Conflict(_))), "{refused:?}");
+
+        let mut job = store::load(&pool, JOB).await.unwrap().unwrap();
+        job.manifest.branches.get_mut("b").unwrap().state = "dropped".to_owned();
+        store::update(&pool, &job).await.unwrap();
+
+        open(&pool, None, &limits, &again).await.unwrap();
+    }
+
     fn owner(purpose: &str, did: &str, changes: &str) -> OwnerFields {
         OwnerFields {
             purpose: Some(purpose.to_owned()),
