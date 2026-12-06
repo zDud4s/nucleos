@@ -257,9 +257,6 @@ tests:
     - scripts/leaf_initial_context.py
     - scripts/tree_autonomy_rate.py
     - scripts/metrics_tests/test_metrics_scripts.py
-    # A landing-branch literal scanner run by hand; no gate calls it or its test yet.
-    - scripts/check-landing-branch-literal.py
-    - scripts/test-check-landing-branch-literal.py
     - scripts/stage-bundle-bins.sh
     # Ticket queue helper run by hand; no gate calls it.
     - scripts/queues.py
