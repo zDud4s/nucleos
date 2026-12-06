@@ -15,6 +15,12 @@ use sha2::{Digest, Sha256};
 
 use crate::tests_map::{Seed, Warm};
 
+/// Present in a worktree's warm dir while a verification unit holds it; its content is the
+/// holding daemon's PID in decimal. The Python evictor reads it (and checks the PID is alive).
+pub const MARKER_HELD: &str = ".held";
+/// Infix of the name the evictor renames a dir to before deleting it (`<wt-id>.evicting-<pid>`).
+const EVICTING: &str = ".evicting-";
+
 pub const MARKER_WORKTREE: &str = ".worktree";
 pub const MARKER_USED: &str = ".last_used";
 const SHARED: &str = "shared";
@@ -141,7 +147,24 @@ pub fn prepare(
     // Case is kept: the sweep checks this path exists, and Linux paths are case-sensitive.
     std::fs::write(wt_dir.join(MARKER_WORKTREE), lexical(worktree))?;
     std::fs::write(wt_dir.join(MARKER_USED), now_ms().to_string())?;
+    std::fs::write(wt_dir.join(MARKER_HELD), std::process::id().to_string())?;
     Ok(env)
+}
+
+/// The last holder lets go of `dir`: drops `.held` and restarts the idle clock (`.last_used`).
+/// A dir that is gone (evicted, forgotten) stays gone: nothing is recreated.
+pub fn release(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(dir.join(MARKER_HELD))
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(dir = %dir.display(), error = %e, "warm: cannot remove .held");
+    }
+    if let Err(e) = std::fs::write(dir.join(MARKER_USED), now_ms().to_string()) {
+        tracing::warn!(dir = %dir.display(), error = %e, "warm: cannot refresh .last_used");
+    }
 }
 
 /// Deletes one worktree's state. Missing is fine.
@@ -282,6 +305,9 @@ pub fn sweep(
             }
             if c.file_name() == SHARED {
                 shared = dir_size(&cpath);
+                continue;
+            }
+            if c.file_name().to_string_lossy().contains(EVICTING) {
                 continue;
             }
             let orphan = std::fs::read_to_string(cpath.join(MARKER_WORKTREE))
@@ -489,6 +515,46 @@ mod tests {
             .parse()
             .unwrap();
         assert!(used > 0);
+    }
+
+    #[test]
+    fn prepare_writes_held_with_the_daemon_pid_and_recreates_a_gone_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let mut w = BTreeMap::new();
+        w.insert("X".to_string(), warm("target"));
+        prepare(root.path(), "proj", wt.path(), &w).unwrap();
+        let d = worktree_dir(root.path(), "proj", wt.path()).unwrap();
+        let pid = std::fs::read_to_string(d.join(MARKER_HELD)).unwrap();
+        assert_eq!(pid, std::process::id().to_string());
+        // The evictor removed the dir meanwhile: prepare brings it back, marker included.
+        std::fs::remove_dir_all(&d).unwrap();
+        prepare(root.path(), "proj", wt.path(), &w).unwrap();
+        assert!(d.join(MARKER_HELD).is_file() && d.join("target").is_dir());
+    }
+
+    #[test]
+    fn release_drops_held_and_refreshes_last_used() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let d = mk(root.path(), "p", "d1", wt.path(), Some("10"), 1);
+        std::fs::write(d.join(MARKER_HELD), "1").unwrap();
+        release(&d);
+        assert!(!d.join(MARKER_HELD).exists());
+        assert!(last_used(&d) > 10);
+        release(&d); // no .held any more: fine
+        let gone = root.path().join("warm/p/nope");
+        release(&gone);
+        assert!(!gone.exists());
+    }
+
+    #[test]
+    fn a_sweep_ignores_a_dir_being_evicted() {
+        let root = tempfile::tempdir().unwrap();
+        let gone = root.path().join("no-such-worktree");
+        let d = mk(root.path(), "p", "d1.evicting-42", &gone, Some("5"), 1000);
+        assert!(sweep_all(root.path(), &caps(0, 0)).is_empty());
+        assert!(d.exists());
     }
 
     #[test]
