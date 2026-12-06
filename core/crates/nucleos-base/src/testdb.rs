@@ -201,6 +201,62 @@ fn remove_stale_templates(
     }
 }
 
+const LEFTOVER_STAMP: &str = "nucleos-testdb-leftover.stamp";
+/// A leftover test database idle this long (no write, so no live test) is taken.
+const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Removes test-only database leftovers older than `age` from the temp directory `temp`: files
+/// named `nucleos-testdb-*` or `nucleos-test-*.db*` directly in it (never `keep`, the current
+/// template), and the contents of its `nucleos-testdb-*` subdirectories (pool files, `TempDb`
+/// directories). Nothing else is looked at, so `nucleos.db` and other programs' files are safe.
+/// Looks at no more than `max_entries` entries per directory.
+fn sweep_leftovers(
+    temp: &std::path::Path,
+    keep: &std::path::Path,
+    age: std::time::Duration,
+    max_entries: usize,
+) {
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return;
+    };
+    for entry in entries.flatten().take(max_entries) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            if name.starts_with("nucleos-testdb-") {
+                sweep_older_than(&entry.path(), age, max_entries);
+                sweep_dirs_older_than(&entry.path(), age);
+            }
+            continue;
+        }
+        let test_db = name.starts_with("nucleos-testdb-")
+            || (name.starts_with("nucleos-test-") && name.contains(".db"));
+        if !test_db || name == LEFTOVER_STAMP || entry.path() == keep {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|elapsed| elapsed > age);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The once-per-process harness-start sweep, gated by a stamp in the temp directory so that under
+/// nextest (a process per test) it costs one `stat` and runs at most once an hour machine-wide.
+fn sweep_leftovers_if_due(keep: &std::path::Path) {
+    let temp = std::env::temp_dir();
+    if sweep_due(&temp.join(LEFTOVER_STAMP), LEFTOVER_AGE) {
+        sweep_leftovers(&temp, keep, LEFTOVER_AGE, TEMPLATE_MAX_ENTRIES);
+    }
+}
+
 fn has_sqlite_header(path: &std::path::Path) -> bool {
     use std::io::Read;
     let mut head = [0u8; 16];
@@ -260,6 +316,7 @@ pub async fn migrated_image() -> &'static [u8] {
 /// file is ignored and rebuilt.
 async fn cached_schema() -> Vec<u8> {
     let path = schema_cache_path();
+    sweep_leftovers_if_due(&path);
     if let Ok(bytes) = std::fs::read(&path)
         && bytes.starts_with(b"SQLite format 3\0")
     {
@@ -472,6 +529,45 @@ mod fresh_pool_tests {
         assert!(!super::sweep_due(&stamp, hour), "fresh stamp: not due");
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(super::sweep_due(&stamp, std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn the_leftover_sweep_takes_only_old_test_db_names_and_spares_the_rest() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let keep = root.join("nucleos-testdb-aaaa.sqlite");
+        let gone = [
+            "nucleos-testdb-bbbb.sqlite",
+            "nucleos-testdb-bbbb.9.tmp",
+            "nucleos-test-1234.db",
+            "nucleos-test-1234.db-wal",
+        ];
+        let spared = ["nucleos.db", "unrelated.sqlite", "nucleos-test-notes.txt"];
+        for name in gone.iter().chain(&spared) {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        std::fs::write(&keep, b"x").unwrap();
+        let pools = root.join("nucleos-testdb-pools");
+        std::fs::create_dir_all(&pools).unwrap();
+        std::fs::write(pools.join("1-2-3.sqlite"), b"x").unwrap();
+        let dirs = root.join("nucleos-testdb-dirs");
+        std::fs::create_dir_all(dirs.join("leaked")).unwrap();
+        let other_dir = root.join("someone-else");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(other_dir.join("x.sqlite"), b"x").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Nothing is old enough yet: a live test's files all survive.
+        super::sweep_leftovers(root, &keep, std::time::Duration::from_secs(3600), 100);
+        assert!(gone.iter().all(|name| root.join(name).exists()));
+
+        super::sweep_leftovers(root, &keep, std::time::Duration::ZERO, 100);
+        assert!(keep.exists(), "the current template is never taken");
+        assert!(gone.iter().all(|name| !root.join(name).exists()));
+        assert!(spared.iter().all(|name| root.join(name).exists()));
+        assert!(!pools.join("1-2-3.sqlite").exists());
+        assert!(!dirs.join("leaked").exists());
+        assert!(other_dir.join("x.sqlite").exists());
     }
 
     #[test]
