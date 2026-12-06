@@ -5,14 +5,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -123,15 +126,33 @@ class ToolchainTests(unittest.TestCase):
 
     def test_fingerprint_cost_is_small(self) -> None:
         argv = [str(self.exe("cargo")), "test"]
+        # The guard is against spawning a process per fingerprint. Assert that deterministically:
+        # toolchain_fp swallows exceptions, so a raising stub would be hidden; record calls instead.
+        spawned: list[str] = []
+
+        def recorder(name):
+            def _spawn(*a, **k):
+                spawned.append(name)
+                raise OSError(f"spawn blocked by test: {name}")
+            return _spawn
+
+        targets = [(subprocess, "Popen"), (os, "system"), (os, "popen")]
+        targets += [(os, n) for n in ("spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv",
+                                      "spawnve", "spawnvp", "spawnvpe", "posix_spawn",
+                                      "posix_spawnp", "startfile")
+                    if hasattr(os, n)]
         times = []
-        for _ in range(50):
-            hc._TC_MEMO.clear()
-            t = time.perf_counter()
-            hc.toolchain_fp(argv, str(self.repo))
-            times.append((time.perf_counter() - t) * 1000)
-        # Median, with headroom for loaded CI runners (a Windows runner measured a 11.7 ms mean):
-        # the guard is against spawning a process per fingerprint (tens of ms), not stat noise.
-        self.assertLess(statistics.median(times), 20.0, f"median {statistics.median(times):.2f} ms")
+        with contextlib.ExitStack() as stack:
+            for obj, name in targets:
+                stack.enter_context(mock.patch.object(obj, name, recorder(f"{obj.__name__}.{name}")))
+            for _ in range(50):
+                hc._TC_MEMO.clear()
+                t = time.perf_counter()
+                hc.toolchain_fp(argv, str(self.repo))
+                times.append((time.perf_counter() - t) * 1000)
+        self.assertEqual(spawned, [], "toolchain_fp must not spawn a process")
+        # Wall clock only catches pathological cost; it is load-sensitive, so no tight bound.
+        self.assertLess(statistics.median(times), 200.0, f"median {statistics.median(times):.2f} ms")
         print(f"toolchain_fp mean {statistics.mean(times):.3f} ms", file=sys.stderr)
 
 
