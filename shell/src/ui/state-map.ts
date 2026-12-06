@@ -303,6 +303,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     // as still going.
     vcs_request_settled: { tone: "info", label: "git request no longer needs you" },
     vcs_resolution_started: { tone: "info", label: "conflict resolution started" },
+    // A stopped resolution was continued from its saved work (`resolver/continuation.rs`): a fact.
     vcs_resolution_continued: { tone: "info", label: "conflict resolution continued" },
     vcs_resolution_cancelled: { tone: "off", label: "conflict resolution stopped" },
     // The resolver continued a resolution run onto a successor (`resolver/continuation.rs`): a fact.

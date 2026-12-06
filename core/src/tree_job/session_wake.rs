@@ -667,6 +667,7 @@ mod tests {
 
         scan(&pool, at()).await.unwrap();
 
+        // scan order between trees with equal `updated_at` is unspecified
         let mut keys: Vec<String> = rows(&pool).await.into_iter().map(|r| r.1).collect();
         keys.sort();
         assert_eq!(keys, ["abandoned", "held"]);
