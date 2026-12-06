@@ -8098,6 +8098,113 @@ mod tests {
         assert_eq!(status, "awaiting_approval");
     }
 
+    /// The git branch of the sibling `tree_leaf_on` puts in its tree's manifest.
+    const SIBLING_BRANCH: &str = "tree/sibling-job/sib";
+
+    /// A ticket held by the tree of a leaf made by `tree_leaf_on(prefix)`, on which the owner
+    /// approved merging `branch`. `approve` false leaves the approval out.
+    async fn tree_ticket_approving(state: &AppState, prefix: &str, branch: &str, approve: bool) {
+        use crate::task_claims::{Holder, HolderKind, NewTask, TaskKind, keys};
+        let new = NewTask {
+            key: keys::normalize("topic:sibling-merge", Path::new("/repo")).unwrap(),
+            kind: TaskKind::Declared,
+            title: "merge a sibling".to_owned(),
+            detail: serde_json::json!({}),
+            guard_paths: vec![],
+            hint_paths: vec![],
+        };
+        let holder = Holder {
+            kind: HolderKind::Job,
+            id: format!("{prefix}-tree"),
+            worktree: "/repo".to_owned(),
+        };
+        let outcome =
+            crate::task_claims::store::claim(&state.pool, "p", new, &holder, chrono::Utc::now())
+                .await
+                .unwrap();
+        assert!(outcome.is_won());
+        if approve {
+            let ticket: i64 = sqlx::query_scalar("SELECT MAX(id) FROM task_claims")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+            assert!(
+                crate::task_claims::approved_merges::replace(
+                    &state.pool,
+                    "p",
+                    ticket,
+                    &[branch.to_owned()],
+                    chrono::Utc::now(),
+                )
+                .await
+                .unwrap()
+            );
+        }
+    }
+
+    /// The owner approved a sibling of the leaf's own tree on a ticket the tree holds: the merge
+    /// goes to the queue like the base sync. Without that record, or for an approved branch that is
+    /// not a branch of this tree, it does not.
+    #[tokio::test]
+    async fn a_tree_leaf_merging_an_approved_sibling_is_queued_and_only_that() {
+        // Approved sibling of the same tree.
+        let state = test_state().await;
+        let (_repo, run_id) = tree_leaf_on(&state, "sib-approved", "tree/job/leaf").await;
+        tree_ticket_approving(&state, "sib-approved", SIBLING_BRANCH, true).await;
+        let app = test_router(state.clone());
+        let decision = run_git_decision(
+            &app,
+            run_id,
+            &format!("git -C . merge --no-ff {SIBLING_BRANCH}"),
+        )
+        .await;
+        assert_eq!(decision.decision, "deny", "{}", decision.reason);
+        assert!(decision.reason.contains("request 1"), "{}", decision.reason);
+        assert_eq!(
+            queued_run_rows(&state).await,
+            vec![(
+                1,
+                "merge".to_owned(),
+                "run".to_owned(),
+                "queued".to_owned(),
+                Some(run_id),
+            )]
+        );
+
+        // A sibling nobody approved.
+        let state = test_state().await;
+        let (_repo, run_id) = tree_leaf_on(&state, "sib-unapproved", "tree/job/leaf").await;
+        tree_ticket_approving(&state, "sib-unapproved", SIBLING_BRANCH, false).await;
+        let app = test_router(state.clone());
+        let decision = run_git_decision(
+            &app,
+            run_id,
+            &format!("git -C . merge --no-ff {SIBLING_BRANCH}"),
+        )
+        .await;
+        assert!(
+            decision.reason.contains("autonomous tree job"),
+            "{}",
+            decision.reason
+        );
+        assert!(queued_run_rows(&state).await.is_empty());
+
+        // An approved branch of ANOTHER tree is not a sibling.
+        let state = test_state().await;
+        let (_repo, run_id) = tree_leaf_on(&state, "sib-foreign", "tree/job/leaf").await;
+        tree_ticket_approving(&state, "sib-foreign", "tree/other-job/x", true).await;
+        let app = test_router(state.clone());
+        let decision =
+            run_git_decision(&app, run_id, "git -C . merge --no-ff tree/other-job/x").await;
+        assert_eq!(decision.decision, "deny", "{}", decision.reason);
+        assert!(
+            decision.reason.contains("autonomous tree job"),
+            "{}",
+            decision.reason
+        );
+        assert!(queued_run_rows(&state).await.is_empty());
+    }
+
     /// A rostered repo whose checkout is on `branch` (the integration branch is `master`), and a
     /// running `worktree` run standing in it that is a node of a tree job whose feature branch is
     /// `feat/tree`. No git operation is declared.
@@ -8144,6 +8251,16 @@ mod tests {
         .await
         .unwrap();
         let tree_id = format!("{prefix}-tree");
+        let mut manifest = crate::tree_job::model::Manifest::new(
+            &tree_id,
+            "feat/tree",
+            "g",
+            repo.path().to_str().unwrap(),
+            &[],
+        );
+        let mut sibling = crate::tree_job::model::Branch::new("sib", &[], "code", None);
+        sibling.git_branch = Some(SIBLING_BRANCH.to_owned());
+        manifest.branches.insert("sib".to_owned(), sibling);
         crate::tree_job::store::save(
             &state.pool,
             &crate::tree_job::store::TreeJob {
@@ -8153,13 +8270,7 @@ mod tests {
                 feature_branch: Some("feat/tree".to_owned()),
                 goal: "g".to_owned(),
                 state: "open".to_owned(),
-                manifest: crate::tree_job::model::Manifest::new(
-                    &tree_id,
-                    "feat/tree",
-                    "g",
-                    repo.path().to_str().unwrap(),
-                    &[],
-                ),
+                manifest,
                 contract: None,
                 created_at: "2026-11-14T00:00:00Z".to_owned(),
                 updated_at: "2026-11-14T00:00:00Z".to_owned(),
