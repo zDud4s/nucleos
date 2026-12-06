@@ -588,6 +588,12 @@ pub(super) async fn count_land_attempt(
     reason: &str,
     parks: &mut Vec<Park>,
 ) -> Result<(), String> {
+    // The request this failure belongs to, read once so a stale id never outlives its failure.
+    let failed = job
+        .manifest
+        .extra
+        .remove(super::land_resolver::FAILED_REQUEST_KEY)
+        .and_then(|id| id.as_i64());
     // A red final verify is about a tip that has not changed: trying again repeats it, so the
     // landing is not counted. A fix run of the integrated tip is asked for instead, and the owner
     // only once the ladder's rungs for it are spent (`final_verify::step`).
@@ -611,6 +617,14 @@ pub(super) async fn count_land_attempt(
                 .insert(LAND_GONE_FREE_KEY.to_owned(), json!(free + 1));
             return persist(pool, job).await;
         }
+    }
+    // A conflict that came back only because the integration branch moved since the last
+    // resolution is not a failure of the tree's: bounded by `MASTER_MOVED_FREE`.
+    if let Some(failed) = failed
+        && super::land_resolver::master_moved(pool, failed, reason).await
+        && super::land_resolver::take_free_move(job, failed)
+    {
+        return persist(pool, job).await;
     }
     let mut count = land_record(job)
         .get("count")
@@ -673,6 +687,9 @@ pub(super) async fn land_allowed(
             Some(_) if super::decisions::owner_answered(pool, &asked).await? => {
                 job.manifest.extra.remove(LAND_ATTEMPTS_KEY);
                 job.manifest.extra.remove(LAND_GONE_FREE_KEY);
+                job.manifest
+                    .extra
+                    .remove(super::land_resolver::MASTER_MOVED_KEY);
                 // The answer is a fresh allowance for the fix of the integrated tip too.
                 job.manifest.extra.remove(FINAL_FIX_KEY);
                 // ... and for the grace of the next escalated landing: the grace of the answered
