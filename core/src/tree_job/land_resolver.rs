@@ -31,14 +31,13 @@ pub(super) const FAILED_REQUEST_KEY: &str = "land_failed_id";
 /// request, and a request the loop never touched (the resolver is down: the grace is for that).
 pub(super) async fn resolver_owns(pool: &SqlitePool, request: i64) -> bool {
     type RequestRow = (String, Option<String>, i64, Option<i64>, i64);
-    let row: sqlx::Result<Option<RequestRow>> =
-        sqlx::query_as(
-            "SELECT status, settled_at, from_resolution, resolution_run_id, resolution_attempts
+    let row: sqlx::Result<Option<RequestRow>> = sqlx::query_as(
+        "SELECT status, settled_at, from_resolution, resolution_run_id, resolution_attempts
                FROM vcs_requests WHERE id = ?",
-        )
-        .bind(request)
-        .fetch_optional(pool)
-        .await;
+    )
+    .bind(request)
+    .fetch_optional(pool)
+    .await;
     let Ok(Some((status, settled_at, from_resolution, run, attempts))) = row else {
         return false;
     };
