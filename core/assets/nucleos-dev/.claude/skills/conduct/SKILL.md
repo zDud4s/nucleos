@@ -35,8 +35,9 @@ until the spec is done. Do not ask "the branch finished, how should I proceed?":
 the next branch, land, take the next spec item. Answer state-determined tree decisions yourself
 (retry, re-run a transient red gate, merge the base, drop a branch already merged or with no
 change). Escalate only: edits to governance files (`nucleos.tests.yaml`, `scripts/gates.sh`,
-skills), widening a branch's declared paths, raising a budget, ticket ownership, and a tree still
-stalled after its own decision run.
+skills), widening a branch's declared paths, raising a budget, parked tickets (decision
+`ticket-<id>`), and a tree still stalled after its own decision run. Ticket assignment belongs to
+the dispatcher: do not assign tickets or ask the owner who takes one.
 
 ## Escape
 

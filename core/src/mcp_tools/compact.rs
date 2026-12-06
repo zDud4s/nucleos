@@ -629,6 +629,23 @@ mod tests {
     }
 
     #[test]
+    fn tree_brief_with_spend_stays_under_16000_even_for_a_huge_tree() {
+        let mut tree = big_tree();
+        for i in 0..400 {
+            tree["manifest"]["branches"][format!("live-{i}")] = json!({
+                "state": "running", "node_id": format!("l{i}"),
+                "park": {"question": "q".repeat(3000)},
+            });
+        }
+        let brief = with_spent_usd(
+            summarize_tree(tree, None),
+            Some(&json!({"spent_usd": 12.25})),
+        );
+        assert!(size(&brief) <= 16_000, "{}", size(&brief));
+        assert_eq!(brief["spent_usd"], json!(12.25));
+    }
+
+    #[test]
     fn tree_summary_carries_pending_starts_clipped_and_omits_them_when_empty() {
         assert!(
             summarize_tree(big_tree(), None)
