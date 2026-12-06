@@ -1067,8 +1067,10 @@ mod tests {
         layer_cards(&pool, 5, 5.0).await;
         let node = crate::work_nodes::get(&pool, &leaf).await.unwrap();
 
-        let mut strict = Thresholds::default();
-        strict.o3_min_nodes = 5;
+        let strict = Thresholds {
+            o3_min_nodes: 5,
+            ..Thresholds::default()
+        };
         let mut lax = strict.clone();
         lax.o3_min_nodes = 6;
 
