@@ -1056,6 +1056,14 @@ async fn landing_step(
         let settled = super::final_verify::with_failing_tests(pool, job, request, settled).await;
         if let landing::LandSettlement::NotLanded { reason } = &settled {
             tracing::warn!(job = %job.id, %reason, "the queue did not land the job");
+            // The request is dropped from the manifest when the landing failed for good: keep its
+            // id for the attempt counter, which asks whether the integration branch moved.
+            if !job.manifest.extra.contains_key("land_id") {
+                job.manifest.extra.insert(
+                    super::land_resolver::FAILED_REQUEST_KEY.to_owned(),
+                    Value::from(request),
+                );
+            }
         }
         return super::retry::after_settle(state, job, settled, parks).await;
     }
