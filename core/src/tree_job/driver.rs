@@ -957,6 +957,12 @@ async fn merge(
     if super::path_fence::parked_by_fence(pool, job, name, node.clone(), parks).await? {
         return Ok(());
     }
+    if let Err(reason) = super::feature_ref::ensure(job).await {
+        if let Some(node) = node {
+            parks.push((node, reason));
+        }
+        return Ok(());
+    }
     let repo = repo_of(pool, job).await?;
     if matches!(
         super::merge_gate::before_submit(state, job, name, node.as_deref(), &repo, parks).await?,
@@ -1164,7 +1170,7 @@ pub(super) async fn finish_held(pool: &SqlitePool, job: &mut TreeJob) -> Result<
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     // The process-wide env guard is held across awaits on purpose, as in `landing::tests`.
     #![allow(clippy::await_holding_lock)]
 
@@ -1337,7 +1343,7 @@ pub(super) mod tests {
         format!("root-{job}")
     }
 
-    pub(crate) fn red(summary: &str) -> GateVerdict {
+    pub(in crate::tree_job) fn red(summary: &str) -> GateVerdict {
         GateVerdict::Red {
             summary: summary.to_owned(),
         }
@@ -1355,13 +1361,15 @@ pub(super) mod tests {
     }
 
     impl FakeGate {
-        pub(crate) fn answering(script: Vec<GateVerdict>) -> FakeGate {
+        pub(in crate::tree_job) fn answering(script: Vec<GateVerdict>) -> FakeGate {
             FakeGate::scripted(script.into_iter().map(Ok).collect())
         }
 
         /// A gate that also answers "nothing measured". Once the script runs out it answers that
         /// its ticket is still running, which the driver only waits on.
-        pub(crate) fn scripted(script: Vec<Result<GateVerdict, NotMeasured>>) -> FakeGate {
+        pub(in crate::tree_job) fn scripted(
+            script: Vec<Result<GateVerdict, NotMeasured>>,
+        ) -> FakeGate {
             FakeGate {
                 calls: Arc::default(),
                 script: Arc::new(Mutex::new(script.into())),
@@ -1369,7 +1377,7 @@ pub(super) mod tests {
             }
         }
 
-        pub(crate) fn held(verdict: GateVerdict) -> (FakeGate, Arc<Notify>) {
+        pub(in crate::tree_job) fn held(verdict: GateVerdict) -> (FakeGate, Arc<Notify>) {
             let release = Arc::new(Notify::new());
             let mut gate = FakeGate::answering(vec![verdict]);
             gate.release = Some(release.clone());
@@ -1380,7 +1388,7 @@ pub(super) mod tests {
             self.calls.lock().unwrap().clone()
         }
 
-        pub(crate) fn gate(&self) -> GateFn {
+        pub(in crate::tree_job) fn gate(&self) -> GateFn {
             let fake = self.clone();
             Arc::new(move |job: String, branch: String| -> GateFuture {
                 let fake = fake.clone();

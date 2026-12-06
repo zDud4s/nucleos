@@ -246,6 +246,11 @@ def _alive_c(pid, ctime=None) -> bool:
 # The mutex dirs this process holds right now; an owner record naming this process for a dir
 # not in here is a leftover of its own (see Mutex._stale).
 _MUTEX_HELD: set[str] = set()
+# Makes "the dir changes" and "_MUTEX_HELD changes" one step for the threads of this process:
+# mkdir+add (acquire), remove+discard (release), and _stale's owner read + set test (with the
+# stale rmtree). Without it a thread could mkdir between another's remove and discard, lose its
+# entry to that discard, and a third thread would call the live mutex its own leftover.
+_HELD_LOCK = threading.RLock()
 
 
 class _NoMutex:
@@ -362,6 +367,10 @@ class Mutex:
         self._trace(row)
 
     def _stale(self) -> bool:
+        with _HELD_LOCK:
+            return self._stale_locked()
+
+    def _stale_locked(self) -> bool:
         try:
             age = time.time() - self.path.stat().st_mtime
         except OSError:
@@ -394,8 +403,9 @@ class Mutex:
                 pass
             return False
         try:
-            if self._stale():
-                shutil.rmtree(self.path, ignore_errors=True)
+            with _HELD_LOCK:  # verdict and removal as one step against this process's threads
+                if self._stale():
+                    shutil.rmtree(self.path, ignore_errors=True)
             return True
         finally:
             shutil.rmtree(brk, ignore_errors=True)
@@ -409,7 +419,9 @@ class Mutex:
         perm_streak = 0
         while True:
             try:
-                self.path.mkdir()
+                with _HELD_LOCK:
+                    self.path.mkdir()
+                    _MUTEX_HELD.add(str(self.path))
                 break
             except (FileExistsError, PermissionError) as exc:
                 # Windows answers a mkdir on a directory whose delete is still pending
@@ -443,7 +455,6 @@ class Mutex:
         self.held = True
         global MUTEX_ACQUIRES
         MUTEX_ACQUIRES += 1
-        _MUTEX_HELD.add(str(self.path))
         hw = _wait_mod()
         if hw is not None:
             try:
@@ -467,8 +478,9 @@ class Mutex:
             self.held = False
             held = time.time() - self.t_held
             self.mark("release")
-            self._remove()
-            _MUTEX_HELD.discard(str(self.path))
+            with _HELD_LOCK:  # no thread may mkdir between the removal and the discard
+                self._remove()
+                _MUTEX_HELD.discard(str(self.path))
             if self._boost is not None:
                 hw = _wait_mod()
                 if hw is not None:
@@ -2074,12 +2086,17 @@ def release_lock(directory: Path, h: str):
         return wrec["pid"], wrec.get("ctime"), not wrec.get("hold")
 
 
-def await_successor(directory: Path, succ, limit: float = 2.0) -> None:
+def await_successor(directory: Path, succ, limit: float | None = None) -> None:
     """Keep the token until the lock's new owner is in the machine queue (or holds a token),
-    so a request that was already queued cannot slip in between the two."""
+    so a request that was already queued cannot slip in between the two. The wait is bounded
+    (NUCLEOS_HEAVY_SUCCESSOR_WAIT_S, default 10 s): a successor on a loaded machine can need
+    more than the old 2 s to wake, poll and enqueue, and a shorter bound let an already-queued
+    lower-priority request take the token first (ticket #648)."""
     if not succ or not succ[2]:
         return
     pid, ctime, _ = succ
+    if limit is None:
+        limit = _env_float("NUCLEOS_HEAVY_SUCCESSOR_WAIT_S", 10.0)
     end = time.time() + limit
     queue_dir = directory / "queue"
     while time.time() < end:
@@ -3721,6 +3738,41 @@ def _own_target_dir_config(argv: list[str], root: str, cwd: str | None) -> bool:
             return False
 
 
+MIN_FREE_GB_DEFAULT = 20.0  # gate_seed.py seeds from 10 GB; a debug build needs more headroom
+
+
+def disk_floor_check(argv: list[str], root: str | None = None) -> str | None:
+    """Free-disk preflight (#680): a cargo build/test job whose target dir sits on a drive with
+    less than NUCLEOS_HEAVY_MIN_FREE_GB (default 20, 0 = off) free must not start: it died
+    half-way with os error 112 / Errno 28 and corrupted the broker's own writes. Returns the
+    one-line refusal, or None. NUCLEOS_HEAVY_FAKE_FREE_GB fakes the free space (tests). Fails
+    open: a drive that cannot be measured never blocks."""
+    try:
+        if not _is_cargo(argv) or _cargo_subcommand(argv) in _NO_TD_SUBCOMMANDS:
+            return None
+        raw = os.environ.get("NUCLEOS_HEAVY_MIN_FREE_GB")
+        floor = float(raw) if raw not in (None, "") else MIN_FREE_GB_DEFAULT
+        if floor <= 0:
+            return None
+        flagged = _flag_values(_cargo_args(argv), "--target-dir")
+        td = ((flagged[-1] if flagged else None) or os.environ.get("CARGO_TARGET_DIR")
+              or os.environ.get("CARGO_BUILD_TARGET_DIR")
+              or injected_target_dir(argv, root or os.getcwd()) or os.getcwd())
+        probe = Path(td).absolute()
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        fake = os.environ.get("NUCLEOS_HEAVY_FAKE_FREE_GB")
+        free = float(fake) if fake else shutil.disk_usage(str(probe)).free / 1024 ** 3
+        if free >= floor:
+            return None
+        drive = probe.drive or str(probe)
+        return (f"heavy: only {free:.1f} GB free on {drive} (target dir {td}), below the "
+                f"{floor:g} GB floor; nothing was compiled - free space or set "
+                "NUCLEOS_HEAVY_MIN_FREE_GB (0 = off)")
+    except Exception:
+        return None
+
+
 def injected_target_dir(argv: list[str], root: str, cwd: str | None = None) -> str | None:
     """Whether a cargo child that named no target dir gets one from the broker's pool: the
     root the pool dirs live in when it does, else None. WHICH pool dir is decided by a lease
@@ -4576,6 +4628,10 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     if not argv:
         sys.stderr.write("heavy: no command given\n")
         return 2
+    refusal = disk_floor_check(argv)
+    if refusal:
+        sys.stderr.write(refusal + "\n")
+        return EXIT_QUEUE_TIMEOUT  # transient: the gate requeues the unit instead of failing it
     env = None
     warm = os.environ.get("NUCLEOS_HEAVY_WARM") == "1"
 
@@ -5077,8 +5133,11 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         row.pop("cls", None)
     # Register and log BEFORE releasing: the lock's next owner reads the registry the moment
     # it holds the lock, and must see what this run just built.
-    if fp is not None:
-        _record_fingerprint(directory, fp, root, code, stats)
+    try:
+        if fp is not None:
+            _record_fingerprint(directory, fp, root, code, stats)
+    except Exception as exc:  # a full disk must never change the job's exit code
+        sys.stderr.write(f"heavy: could not record the fingerprint: {exc}\n")
     append_log(row, directory)
     _release_all(directory, lock_hash, holding, lease)
     try:
