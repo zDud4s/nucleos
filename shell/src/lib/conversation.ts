@@ -70,6 +70,18 @@ export interface Transition {
 }
 
 /**
+ * Default of the AEC switch: suppression stays ON (`speechEnded` is ignored while speaking), the
+ * behaviour before the switch existed. The phase-1 AEC measurement (task 11) is not available, so
+ * nothing justifies turning it off yet. Whoever owns the config reads it and passes `false`.
+ */
+export const DEFAULT_SUPPRESS_SPEECH_ENDED_WHILE_SPEAKING = true;
+
+export interface MachineOptions {
+  /** `false` only when AEC is known to hold; omitted means {@link DEFAULT_SUPPRESS_SPEECH_ENDED_WHILE_SPEAKING}. */
+  suppressSpeechEndedWhileSpeaking?: boolean;
+}
+
+/**
  * What one event means, given where the conversation already is.
  *
  * Four rules carry the design, and each exists against a specific way of getting it wrong:
@@ -93,7 +105,10 @@ export interface Transition {
 export function onConversationEvent(
   phase: ConversationPhase,
   event: ConversationEvent,
+  machine: MachineOptions = {},
 ): Transition {
+  const suppressSpeechEndedWhileSpeaking =
+    machine.suppressSpeechEndedWhileSpeaking ?? DEFAULT_SUPPRESS_SPEECH_ENDED_WHILE_SPEAKING;
   if (event.type === "toggled") {
     if (phase === "off") return { phase: "listening", action: "openMic" };
     return {
@@ -148,6 +163,13 @@ export function onConversationEvent(
           return { phase: "hearing", action: "stopPlaybackAndRecord" };
         case "answerEnded":
           return { phase: "listening", action: "nothing" };
+        case "speechEnded":
+          // Suppression ON (default): the only way here is an onset the self-guard swallowed, and
+          // transcribing it would feed the assistant's own voice to the transcriber. Suppression OFF
+          // (AEC holds): the tail is the person, so it is transcribed like any segment.
+          return suppressSpeechEndedWhileSpeaking
+            ? { phase: "speaking", action: "nothing" }
+            : { phase: "hearing", action: "transcribeSegment" };
         default:
           return { phase: "speaking", action: "nothing" };
       }
