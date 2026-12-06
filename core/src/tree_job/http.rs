@@ -712,6 +712,7 @@ async fn post_branch(
         match job.manifest.branches.get(parent) {
             Some(found) if super::engine::may_attach_child(found) => {}
             Some(found) if queued && found.state == "parked" => {}
+            Some(_) if super::engine::parent_waits_for_child(&job.manifest, parent, &name) => {}
             Some(found) => {
                 return Err(refuse(
                     StatusCode::UNPROCESSABLE_ENTITY,
