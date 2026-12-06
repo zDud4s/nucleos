@@ -54,13 +54,9 @@ class SuiteCapDerived(Base):
             self.assertEqual(hc.suite_cap(None), 3)
         self.assertEqual(hc.suite_cap_source(probe(avail=60000)), (3, "default"))
 
-    def test_ram_guard_lowers_it(self):
-        # floor 6144 MB, 13824 MB per suite.
-        self.assertEqual(hc.suite_cap(probe(avail=6144 + 2 * 13824)), 2)
-        self.assertEqual(hc.suite_cap_source(probe(avail=6144 + 2 * 13824)), (2, "ram-limited"))
-        self.assertEqual(hc.suite_cap(probe(avail=10000)), 1)
-        self.assertEqual(hc.suite_cap(probe(avail=1000)), 1)  # never below 1
-        self.assertEqual(hc.suite_cap(probe(avail=6144 + 3 * 13824)), 3)
+    def test_free_ram_never_lowers_it(self):
+        for avail in (60000, 10000, 1000):
+            self.assertEqual(hc.suite_cap_source(probe(avail=avail)), (3, "default"))
 
     def test_env_verbatim_and_zero_off_and_garbage_derives(self):
         p = probe(32, busy=2.0)

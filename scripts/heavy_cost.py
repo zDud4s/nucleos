@@ -1034,8 +1034,8 @@ def dynamic_probe() -> dict | None:
 
 # Measured over 909 nextest suites (log.jsonl, 2026-11-28..12-06): throughput rises 6.8 -> 8.3 -> 10.9
 # suites/h from 1 to 3 concurrent, then is flat at 4 (11.0/h) while p90 grows 1.6x and the test phase 2x.
-# Peak RAM is ~13.5 GB per suite. NUCLEOS_HEAVY_SUITE_CAP overrides it for a one-off burst.
-SUITE_RAM_MB = 13824
+# Peak RAM is ~13.5 GB per suite; admission's RAM floor (min_avail_mb) guards memory, not this cap.
+# NUCLEOS_HEAVY_SUITE_CAP overrides it for a one-off burst.
 DEFAULT_SUITE_CAP = 3
 
 
@@ -1063,29 +1063,19 @@ def logical_of(p=None) -> int:
 
 
 def suite_cap_source(p=None) -> tuple[int, str]:
-    """(cap, source) with source "env", "default" or "ram-limited"."""
+    """(cap, source) with source "env" or "default"."""
     try:
         v = int(os.environ.get("NUCLEOS_HEAVY_SUITE_CAP", ""))
         if v >= 0:
             return v, "env"
     except ValueError:
         pass
-    try:
-        if isinstance(p, dict):
-            avail = p.get("avail_mb")
-            if _num(avail):
-                fit = max(1, int((avail - min_avail_mb(p)) // SUITE_RAM_MB))
-                if fit < DEFAULT_SUITE_CAP:
-                    return fit, "ram-limited"
-    except Exception:
-        pass
     return DEFAULT_SUITE_CAP, "default"
 
 
 def suite_cap(p=None) -> int:
     """Max concurrent full suites held. NUCLEOS_HEAVY_SUITE_CAP verbatim when an int >= 0 (0 =
-    off); otherwise DEFAULT_SUITE_CAP, lowered only by the RAM guard when the probe carries free
-    RAM: max(1, (avail - floor) // SUITE_RAM_MB). No probe: the default."""
+    off); otherwise DEFAULT_SUITE_CAP, whatever the probe says."""
     return suite_cap_source(p)[0]
 
 
