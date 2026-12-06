@@ -4,7 +4,7 @@ use super::*;
 
 /// Inserts a team with its own director, one run in `state` (terminal states get `finished_at`) and one
 /// item per `(ordinal, agent_id, area)`; the area lands in `agents.area`.
-pub(super) async fn seed_run(
+pub(crate) async fn seed_run(
     pool: &SqlitePool,
     team_run_id: &str,
     state: &str,
@@ -902,4 +902,78 @@ async fn a_row_with_less_than_two_calls_of_budget_asks_nothing_and_reports_over_
         .await
         .unwrap();
     assert_eq!((planned.len(), calls), (1, 1));
+}
+
+#[tokio::test]
+async fn two_actions_refused_by_the_owner_in_two_runs_are_a_repeat() {
+    let pool = crate::testdb::fresh_pool().await;
+    for (run, proposal) in [("tr-1", 31), ("tr-2", 32)] {
+        seed_run(&pool, run, "done", &[(1, "coder-1", Some("coding"))]).await;
+        finish_at(&pool, run, Utc::now()).await;
+        seed_action(&pool, run, Some(1), "send_email", proposal).await;
+        crate::team::refuse_action(&pool, proposal).await.unwrap();
+    }
+    let got = repeats(&gather_occurrences(&pool, Utc::now()).await.unwrap());
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].occurrences.len(), 2);
+}
+
+#[tokio::test]
+async fn evidence_is_capped_at_twenty_and_keeps_the_newest_cases() {
+    let pool = crate::testdb::fresh_pool().await;
+    let now = Utc::now();
+    for n in 0..25 {
+        let run = format!("tr-{n}");
+        let agent = format!("c{n}");
+        seed_run(&pool, &run, "failed", &[(1, &agent, Some("coding"))]).await;
+        finish_at(&pool, &run, now - chrono::Duration::minutes(n)).await;
+        set_item_run(&pool, &run, 1, "failed", "error: boom in run-12").await;
+    }
+    let got = repeats(&gather_occurrences(&pool, now).await.unwrap());
+    let evidence: Vec<serde_json::Value> = serde_json::from_str(&evidence_of(&got[0])).unwrap();
+    assert_eq!(evidence.len(), 20);
+    assert!(evidence.iter().all(|e| e["t"] == "run"));
+    let newest: i64 =
+        sqlx::query_scalar("SELECT run_id FROM team_items WHERE team_run_id = 'tr-0'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(evidence.iter().any(|e| e["id"] == newest));
+}
+
+#[tokio::test]
+async fn project_x_stores_sessions_in_y_is_rejected_from_the_area_and_goes_to_project_memory() {
+    let pool = crate::testdb::fresh_pool().await;
+    sqlx::query("INSERT INTO autopilot_state (project_id, mode) VALUES ('acme-billing', 'off')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    seed_two_run_repeat(&pool).await;
+    sqlx::query("UPDATE runs SET project_id = 'acme-billing'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // No files and no path: the project's name alone makes it a project fact.
+    let fact = r#"[{"layer":"semantic","title":"Where sessions live","body":"The project acme-billing stores sessions in Redis.","files":[]}]"#;
+    let planned = plan_candidates(&pool, Extractor::Cli(&answering(fact)), "tr-2", Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(planned[0].1.disposition, Disposition::ProjectFact);
+    let rows = vec![(planned[0].0.clone(), planned[0].1.clone(), Verdict::Admit)];
+    assert_eq!(write_admitted(&pool, rows).await.unwrap(), 0);
+    reject_project_facts(&pool, &planned).await.unwrap();
+
+    let area: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM knowledge WHERE scope_kind = 'area'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(area, ["rejected"]);
+    let project: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge WHERE scope_kind = 'project' AND scope_id = 'acme-billing'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(project, 1);
 }
