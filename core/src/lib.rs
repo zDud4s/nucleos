@@ -123,6 +123,7 @@ pub mod tree_cost;
 pub mod tree_job;
 pub use nucleos_base::trust;
 pub mod verify;
+pub mod voice_supervisor;
 pub use nucleos_base::verify_sched;
 pub use nucleos_base::wake;
 pub use nucleos_base::warm;

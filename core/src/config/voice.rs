@@ -128,6 +128,10 @@ pub struct VoiceConfig {
     /// the expensive mistake in this pair, so it takes two utterances and not one.
     pub confirm_words: Vec<String>,
     pub cleanup_prompt: String,
+    /// PROVISIONAL: the router's minimum confidence, in percent, to act without asking. Below it the
+    /// router asks aloud; asking is cheap and a silent mistake is not. High on purpose until a real
+    /// session sets a number.
+    pub router_confidence_percent: u8,
 }
 
 impl Default for VoiceConfig {
@@ -148,6 +152,7 @@ impl Default for VoiceConfig {
             discard_phrase: "risca isso".into(),
             confirm_words: vec!["sim".into()],
             cleanup_prompt: DEFAULT_CLEANUP_PROMPT.to_string(),
+            router_confidence_percent: 90,
         }
     }
 }
@@ -192,6 +197,7 @@ impl VoiceConfig {
         if self.cleanup_prompt.trim().is_empty() {
             self.cleanup_prompt = DEFAULT_CLEANUP_PROMPT.to_string();
         }
+        self.router_confidence_percent = self.router_confidence_percent.min(100);
         self
     }
 }
