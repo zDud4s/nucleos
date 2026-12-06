@@ -203,6 +203,10 @@ fn write_one(
     stored: &str,
     value: &str,
 ) -> Result<(), String> {
+    // A legacy `.ai/specs/` path is read-only, whatever the roots below would resolve.
+    if stored.starts_with(".ai/") {
+        return Err("a spec under `.ai/` is never written".to_owned());
+    }
     let state_dir = machine_root
         .zip(project_id)
         .and_then(|(root, project)| crate::project::state::dir(root, project));
@@ -347,6 +351,19 @@ mod tests {
             landed_value(None, "2026-11-12T10:00:00Z"),
             "implementado em master (2026-11-12)"
         );
+    }
+
+    #[test]
+    fn a_legacy_ai_spec_is_never_written() {
+        let machine = tempfile::tempdir().unwrap();
+        let error = write_one(
+            Some(machine.path()),
+            Some("proj-1"),
+            ".ai/specs/a.md",
+            VALUE,
+        )
+        .unwrap_err();
+        assert!(error.contains("never written"), "{error}");
     }
 
     async fn spec_on_tree(pool: &SqlitePool, id: &str, path: &str, tree: &str) {

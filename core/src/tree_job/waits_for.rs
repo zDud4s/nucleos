@@ -270,7 +270,7 @@ pub(super) async fn try_wait(
             &landing,
         )
         .await
-            .map(|pending| format!("git branch {}", pending.join(", ")))
+        .map(|pending| format!("git branch {}", pending.join(", ")))
     };
     let Some(waited) = waited else {
         return Ok(false);
@@ -606,7 +606,10 @@ pub(super) async fn release_git(state: &AppState, job_id: &str) -> Result<(), St
                     .iter()
                     .filter_map(|t| t.as_str().map(str::to_owned))
                     .collect();
-                let seen = park.get(SEEN_KEY).and_then(Value::as_str).map(str::to_owned);
+                let seen = park
+                    .get(SEEN_KEY)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 Some((branch.name.clone(), targets, seen))
             })
             .collect();
@@ -644,9 +647,12 @@ pub(super) async fn release_git(state: &AppState, job_id: &str) -> Result<(), St
                          depended on it, close as moot"
                     ));
                 } else if is_landed(&root, target, &landing).await {
-                    let sha = git(&root, &["rev-parse", "--short", &format!("refs/heads/{target}")])
-                        .await
-                        .unwrap_or_else(|_| tip.clone());
+                    let sha = git(
+                        &root,
+                        &["rev-parse", "--short", &format!("refs/heads/{target}")],
+                    )
+                    .await
+                    .unwrap_or_else(|_| tip.clone());
                     facts.push(format!("`{target}` landed at {sha}"));
                 } else {
                     pending = true;
@@ -990,8 +996,7 @@ mod tests {
         takes_the_normal_path("wf-gone", code_branch("other", "building", Some("db-node"))).await;
     }
 
-    const GIT_HANDOFF: &str =
-        "# Handoff
+    const GIT_HANDOFF: &str = "# Handoff
 
 Status: blocked
 
@@ -1002,12 +1007,20 @@ waits-for: tree/web
     /// A node of `api` blocked on `tree/web`, a git branch the manifest does not know. Its one
     /// rescue is NOT spent, so a rescue would show as a `rescue-` launch.
     async fn blocked_on_git(fx: &Fixture, job: &str) {
-        fx.seed_job(job, vec![code_branch("api", "building", Some("api-node"))], None)
-            .await;
+        fx.seed_job(
+            job,
+            vec![code_branch("api", "building", Some("api-node"))],
+            None,
+        )
+        .await;
         fx.add_node(job, "api-node", "orchestrator").await;
         fx.save_launch("api-node").await;
         fx.run_ended("api-node", Some("blocked")).await;
-        let path = fx.node("api-node").await.handoff_path.expect("a handoff file");
+        let path = fx
+            .node("api-node")
+            .await
+            .handoff_path
+            .expect("a handoff file");
         std::fs::write(path, GIT_HANDOFF).expect("write the handoff");
     }
 
@@ -1048,7 +1061,10 @@ waits-for: tree/web
         assert_eq!(fx.branch(JOB, "api").await.state, "parked");
 
         assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
-        assert!(git_in(&fx.repo, &["merge", "-q", "--no-ff", "-m", "land web", "tree/web"]));
+        assert!(git_in(
+            &fx.repo,
+            &["merge", "-q", "--no-ff", "-m", "land web", "tree/web"]
+        ));
         assert!(git_in(&fx.repo, &["checkout", "-q", "feat/tree"]));
         fx.tick(JOB, &gate).await;
 
@@ -1056,7 +1072,10 @@ waits-for: tree/web
         assert_eq!(fx.launches("api-node", "waits-for-").await, 1);
         let prompt = fx.prompt_of(fx.current_run("api-node").await).await;
         assert!(prompt.contains("`tree/web` landed at"), "{prompt:?}");
-        assert!(prompt.contains("continue with your open items"), "{prompt:?}");
+        assert!(
+            prompt.contains("continue with your open items"),
+            "{prompt:?}"
+        );
         assert_eq!(decisions_count(&fx).await, 0);
     }
 

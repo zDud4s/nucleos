@@ -300,6 +300,36 @@ async fn a_package_install_sets_the_area_only_when_unset() {
 
 use super::classify::{classify_speciality, classify_user_agents};
 
+/// F2 R2.4: the startup step copies the craft principles as permanent seed rows, once, and a row
+/// the owner removed stays removed.
+#[tokio::test]
+async fn the_startup_step_seeds_each_area_once_and_a_removed_principle_stays_removed() {
+    let pool = pool().await;
+    classify_user_agents(&pool).await.unwrap();
+
+    for slug in ["coding", "review", "research"] {
+        assert!(permanent_count(&pool, slug).await.unwrap() > 0, "{slug}");
+    }
+    let wrong: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge
+         WHERE scope_kind = 'area' AND (trial <> 0 OR source <> 'seed' OR status <> 'active'
+               OR length(body) > 280)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(wrong, 0);
+
+    sqlx::query(
+        "UPDATE knowledge SET status = 'reverted'
+         WHERE id = (SELECT MIN(id) FROM knowledge WHERE scope_kind = 'area')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(seed_craft_principles(&pool).await.unwrap(), 0);
+}
+
 #[test]
 fn speciality_keywords_pick_an_area() {
     assert_eq!(classify_speciality("programador Rust"), Some("coding"));
@@ -499,8 +529,7 @@ async fn thirty_long_principles_are_capped_by_the_budget_with_an_index_for_the_r
         assert!(line.split_once(": ").unwrap().1.chars().count() <= AREA_PRINCIPLE_CHARS);
     }
     assert!(permanent_part(&block.text).chars().count() <= AREA_TOP_CHARS);
-    // Shown bodies plus the title index (AREA_INDEX_TITLES = 50 covers the 30 - shown rest), so
-    // every principle appears once and no promise of a full-text lookup is made.
+    // Shown bodies plus the title of every other one; no promise of a full-text lookup is made.
     assert_eq!(block.text.matches("\n- p").count(), 30);
     assert!(block.text.contains("p09") && block.text.contains("p30"));
     assert!(!block.text.contains("Ask for the full text"));
@@ -530,8 +559,8 @@ async fn short_principles_stop_at_the_top_eight() {
     }
     let block = build_block(&pool, "coding", "anything").await.unwrap();
     assert_eq!(block.shown_ids.len(), AREA_TOP_N);
-    // 8 bodies plus the title index listing all 22 remaining (under AREA_INDEX_TITLES = 50).
-    assert_eq!(block.text.matches("\n- p").count(), AREA_TOP_N + 22);
+    // 8 bodies plus the titles of the 22 remaining.
+    assert_eq!(block.text.matches("\n- p").count(), 30);
     assert_eq!(block.text.matches(": short body").count(), AREA_TOP_N);
     let index = block
         .text
@@ -540,6 +569,98 @@ async fn short_principles_stop_at_the_top_eight() {
         .1;
     assert_eq!(index.matches("\n- p").count(), 22);
     assert!(!index.contains(':'));
+}
+
+/// F2 acceptance: 30 permanent give exactly the 8 strongest, an index of 22 and at most 3 trial
+/// lines, and the run records what was shown.
+#[tokio::test]
+async fn thirty_permanent_give_the_eight_strongest_an_index_of_22_and_three_trial_lines() {
+    let pool = pool().await;
+    let at = "2026-11-30T00:00:00+00:00";
+    let mut strongest = Vec::new();
+    for i in 1..=30 {
+        let id = seed_area_row(&pool, "coding", &format!("p{i:02}"), "short", false, at).await;
+        // The strongest are the LAST eight inserted, so neither id nor insert order explains it.
+        let gain = if i > 22 { 0.9 } else { 0.5 };
+        exam(&pool, id, gain, 0.4).await;
+        if i > 22 {
+            strongest.push(id);
+        }
+    }
+    let mut trial = Vec::new();
+    for day in 1..=5 {
+        let at = format!("2026-11-0{day}T00:00:00+00:00");
+        trial.push(seed_area_row(&pool, "coding", &format!("t{day}"), "new", true, &at).await);
+    }
+
+    let block = build_block_with(&pool, "coding", "x", true).await.unwrap();
+
+    assert_eq!(&block.shown_ids[..AREA_TOP_N], &strongest[..]);
+    assert_eq!(&block.shown_ids[AREA_TOP_N..], &trial[..AREA_TRIAL_LINES]);
+    assert!(permanent_part(&block.text).chars().count() <= AREA_TOP_CHARS);
+    let index = block.text.split("(titles only):").nth(1).unwrap();
+    assert_eq!(index.matches("\n- p").count(), 22);
+
+    let run_id = sqlx::query(
+        "INSERT INTO runs (prompt, status, mode, created_at) VALUES ('p', 'running', 'worktree', 't')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    record_shown(&pool, run_id, &block.shown_ids).await.unwrap();
+    let mut got: Vec<i64> =
+        sqlx::query_scalar("SELECT knowledge_id FROM run_knowledge WHERE run_id = ? AND shown = 1")
+            .bind(run_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    got.sort_unstable();
+    let mut want = block.shown_ids.clone();
+    want.sort_unstable();
+    assert_eq!(got, want);
+}
+
+/// F1: the registry's columns, and no CHECK that would refuse the `area` scope of `knowledge`.
+#[tokio::test]
+async fn the_areas_table_has_its_columns_and_knowledge_scope_kind_has_no_check() {
+    let pool = pool().await;
+    let columns: Vec<(String, i64)> =
+        sqlx::query_as("SELECT name, pk FROM pragma_table_info('areas')")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    for name in [
+        "slug",
+        "display_name",
+        "last_study_at",
+        "study_in_flight",
+        "created_at",
+    ] {
+        assert!(columns.iter().any(|c| c.0 == name), "{name} is missing");
+    }
+    assert!(columns.iter().any(|c| c.0 == "slug" && c.1 == 1));
+
+    let nullable: i64 = sqlx::query_scalar(
+        "SELECT \"notnull\" FROM pragma_table_info('agents') WHERE name = 'area'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(nullable, 0);
+
+    let sql: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE name = 'knowledge' AND type = 'table'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let squeezed: String = sql
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert!(!squeezed.contains("check(scope_kind"), "{sql}");
 }
 
 #[tokio::test]
