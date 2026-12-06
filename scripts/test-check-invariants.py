@@ -48,6 +48,13 @@ class Ceilings(unittest.TestCase):
         found = ci.size_problems_for({"src/new.rs": ci.LIMIT + 1}, {"src/gone.rs": 2000})
         self.assertEqual(len(found), 2, found)
 
+    def test_between_the_soft_and_hard_limit_only_warns(self):
+        counts = {"src/mid.rs": ci.WARN + 1, "src/top.rs": ci.LIMIT, "src/ok.rs": ci.WARN}
+        self.assertEqual(ci.size_problems_for(counts, {}), [])
+        warned = ci.size_warnings_for(counts, {})
+        self.assertEqual(len(warned), 2, warned)
+        self.assertEqual(ci.size_warnings_for({"src/big.rs": ci.LIMIT + 1}, {}), [])
+
     def test_baseline_skips_comments_and_blank_lines(self):
         self.assertEqual(ci.baseline("# c\n\nsrc/a.rs 1200\n"), {"src/a.rs": 1200})
 
