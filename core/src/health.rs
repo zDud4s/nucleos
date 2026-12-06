@@ -107,8 +107,8 @@ pub const BREACH_INTENT_KIND: &str = "health_breach_intent";
 /// rules, and wiring this recorder into a trigger is an owner-approved follow-up. When enabled by
 /// the caller, one line is written to that project's feed, under [`BREACH_INTENT_KIND`].
 ///
-/// Written to the feed, never to `.ai/local/ledgers/intents.jsonl`: that ledger is the AI dev
-/// workflow's, in the project's own `.ai/` folder, and the product must not write into it — the
+/// Written to the feed, never to the workflow ledger `local/ledgers/intents.jsonl` (legacy
+/// `.ai/local/ledgers/`): that ledger is the AI dev workflow's, in the project's own workflow state dir, and the product must not write into it — the
 /// same line `project/state.rs` draws for the rules file.
 #[cfg_attr(not(test), allow(dead_code))]
 pub async fn record_breach_intent(
