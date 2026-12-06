@@ -957,6 +957,12 @@ async fn merge(
     if super::path_fence::parked_by_fence(pool, job, name, node.clone(), parks).await? {
         return Ok(());
     }
+    if let Err(reason) = super::feature_ref::ensure(job).await {
+        if let Some(node) = node {
+            parks.push((node, reason));
+        }
+        return Ok(());
+    }
     let repo = repo_of(pool, job).await?;
     if matches!(
         super::merge_gate::before_submit(state, job, name, node.as_deref(), &repo, parks).await?,
