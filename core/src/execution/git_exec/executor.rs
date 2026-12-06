@@ -371,6 +371,20 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                 fetch(project_root, remote.as_str(), deadline).await
             }
             crate::execution::vcs::Op::BranchDelete { branch } => {
+                if let Some(pool) = self.pool.as_ref()
+                    && let Some(reason) = crate::execution::land::delete_refusal(
+                        pool,
+                        &request.project_id,
+                        branch.as_str(),
+                    )
+                    .await
+                {
+                    return Outcome::Failed {
+                        reason,
+                        exit_code: None,
+                        output_tail: String::new(),
+                    };
+                }
                 let judged_against = request
                     .integration_branch
                     .as_ref()
