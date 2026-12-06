@@ -793,14 +793,15 @@ def capacity() -> int:
 
 
 def wait_max_s(opt, agent) -> float:
-    """--wait-max > NUCLEOS_HEAVY_WAIT_MAX > 540 s with an agent, 3600 s without."""
+    """--wait-max > NUCLEOS_HEAVY_WAIT_MAX > unbounded (inf). AGENT_WAIT_MAX_S and
+    CALLER_WAIT_MAX_S stay as constants for importers; they are no longer the default cap."""
     for raw in (opt, os.environ.get("NUCLEOS_HEAVY_WAIT_MAX")):
         try:
             if raw not in (None, "") and float(raw) > 0:
                 return float(raw)
         except ValueError:
             pass
-    return AGENT_WAIT_MAX_S if agent else CALLER_WAIT_MAX_S
+    return float("inf")
 
 
 def _unlink(path: Path) -> None:
@@ -941,7 +942,7 @@ def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, aliv
         step = QUEUE_AGE_STEP_S
     now = time.time_ns()  # once per call, so every entry is aged against the same instant
 
-    def key(it: tuple[Path, dict]) -> tuple[int, int]:
+    def base(it: tuple[Path, dict]) -> tuple[int, int]:
         prio = eff.get(it[0].name, _int_prio(it[1].get("prio")))
         arrival = _epoch_ns(it[0])
         # Aging comes after priority inheritance: the lifted priority is what ages.
@@ -949,7 +950,34 @@ def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, aliv
             prio = max(0, prio - int(max(0, now - arrival) / 1e9 // step))
         return prio, arrival
 
-    return sorted(items, key=key)
+    # Round-robin across trees: inside one effective priority, an entry's rank is its position
+    # among its own tree's entries (by arrival), so trees alternate and none can monopolise.
+    keyed = {id(it): base(it) for it in items}
+    rank: dict[int, int] = {}
+    seen: dict[tuple, int] = {}
+    for it in sorted(items, key=lambda i: (keyed[id(i)], i[0].name)):
+        grp = (keyed[id(it)][0], _tree_key(it[1]))
+        rank[id(it)] = seen.get(grp, 0)
+        seen[grp] = rank[id(it)] + 1
+    return sorted(items, key=lambda it: (keyed[id(it)][0], rank[id(it)], keyed[id(it)][1]))
+
+
+def _tree_key(rec: dict) -> str | None:
+    """The tree a queue record belongs to: its tree id when it has one, else its worktree
+    path cut at `.claude/worktrees/<name>`, else None (one shared group)."""
+    tree = rec.get("tree")
+    if tree:
+        return str(tree)
+    wt = rec.get("worktree")
+    if not wt:
+        return None
+    norm = str(wt).replace("\\", "/").rstrip("/")
+    marker = "/.claude/worktrees/"
+    i = norm.find(marker)
+    if i >= 0:
+        rest = norm[i + len(marker):].split("/", 1)[0]
+        return "wt:" + norm[: i + len(marker)] + rest
+    return "wt:" + norm
 
 
 def _disk_sample(hc, directory: Path, force: bool = False) -> dict | None:
@@ -3316,6 +3344,29 @@ def apply_cargo_jobs(env: dict | None, argv: list[str], pred_cores,
         return None
 
 
+def apply_test_threads(env: dict | None, cls, logical: int, suites_held: int) -> int | None:
+    """Give a full-suite child its share of the CPUs through the environment: NEXTEST_TEST_THREADS
+    and RUST_TEST_THREADS = max(2, logical // suites_held), plus NUCLEOS_HEAVY_CPU_SHARE for the
+    record. A variable already in `env` is never overridden; NUCLEOS_HEAVY_CPU_SHARE=0 turns the
+    whole thing off. Returns the share, or None when nothing was set. Never raises."""
+    try:
+        if env is None:
+            return None
+        hc = _cost_mod()
+        if hc is None or not hc.is_suite_class(cls):
+            return None
+        if env.get("NUCLEOS_HEAVY_CPU_SHARE") == "0" or os.environ.get("NUCLEOS_HEAVY_CPU_SHARE") == "0":
+            return None
+        n = int(hc.cpu_share(logical, suites_held))
+        for k in ("NEXTEST_TEST_THREADS", "RUST_TEST_THREADS"):
+            if not env.get(k):
+                env[k] = str(n)
+        env.setdefault("NUCLEOS_HEAVY_CPU_SHARE", str(n))
+        return n
+    except Exception:
+        return None
+
+
 SCCACHE_DEFAULT_PORT = "4226"  # sccache's own default, pinned so every job meets one server
 
 
@@ -3802,17 +3853,31 @@ def injected_target_dir(argv: list[str], root: str, cwd: str | None = None) -> s
 # in the broker's state dir, never under the td root.
 
 
-def target_slots() -> int:
+def _derived_slots() -> int:
     try:
-        return max(1, int(os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS") or 4))
-    except ValueError:
+        return int(_cost_mod().derived_target_slots(os.cpu_count() or 1))
+    except Exception:
         return 4
 
 
+def target_slots() -> int:
+    try:
+        return max(1, int(os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS") or _derived_slots()))
+    except ValueError:
+        return _derived_slots()
+
+
 def target_slots_source() -> str:
-    """Where `target_slots()` read its value: `default` or `env NUCLEOS_HEAVY_TARGET_SLOTS=<raw>`."""
+    """Where `target_slots()` read its value: `derived` (from the CPU count) or
+    `env NUCLEOS_HEAVY_TARGET_SLOTS=<raw>`."""
     raw = os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS")
-    return f"env NUCLEOS_HEAVY_TARGET_SLOTS={raw}" if raw else "default"
+    if raw:
+        try:
+            int(raw)
+            return f"env NUCLEOS_HEAVY_TARGET_SLOTS={raw}"
+        except ValueError:
+            pass
+    return "derived"
 
 
 def _wait_split(wait_token: float, wait_slot: float) -> dict:
@@ -4696,6 +4761,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         rec = {
             "pid": os.getpid(), "ctime": ctime, "weight": weight, "prio": prio,
             "agent": agent, "worktree": os.getcwd(), "argv": argv,
+            "tree": os.environ.get("NUCLEOS_TREE_ID") or None,
         }
         # Claude Code exports its session id to every command it runs; heavy_watch turns it
         # into the session's title. Absent for a terminal, the daemon's own gates, CI.
@@ -5070,6 +5136,16 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             if cj is not None:
                 held_extra = {"cargo_jobs": cj}
                 row["cargo_jobs"] = cj
+            try:
+                hc_t = _cost_mod()
+                if hc_t is not None and hc_t.is_suite_class(rec.get("cls")):
+                    n_suites = hc_t.held_suites(_entries(directory / "held", reap=False))
+                    share = apply_test_threads(env, rec.get("cls"), hc_t.logical_of(None),
+                                               n_suites)
+                    if share is not None:
+                        row["cpu_share"] = share
+            except Exception:
+                pass  # fail-open: no share, the child runs as before
         sc_before = sccache_counters(env) if env is not None and _is_cargo(argv) else None
         code, stats = run_child(run_argv, env, job, low=warm,
                                 progress=directory / "progress" / str(os.getpid()),
@@ -5443,8 +5519,29 @@ def cmd_status() -> int:
     try:
         hc = _cost_mod()
         cap_n = hc.suite_cap()
-        state = "off" if cap_n <= 0 else f"rule suite_cap, max {cap_n}"
-        print(f"suites: {hc.held_suites(held)} held  ({state})")
+
+        def _int_env(name: str, lo: int) -> bool:
+            try:
+                return int(os.environ.get(name, "")) >= lo
+            except ValueError:
+                return False
+
+        cap_src = "env" if _int_env("NUCLEOS_HEAVY_SUITE_CAP", 0) else "derived"
+        state = f"cap {cap_n}: {cap_src}" if cap_n > 0 else f"off, {cap_src}"
+        n_suites = hc.held_suites(held)
+        print(f"suites: {n_suites} held  ({state})")
+        if hc.config_max_jobs(d) is not None:
+            ceil_src = "file"
+        elif _int_env("NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS", 1):
+            ceil_src = "env"
+        else:
+            ceil_src = "derived"
+        print(f"ceiling: {hc.dynamic_max_jobs()} ({ceil_src})")
+        print(f"settle: {hc.settle_window(None, None):g}s")
+        if os.environ.get("NUCLEOS_HEAVY_CPU_SHARE") == "0":
+            print("cpu share: off")
+        else:
+            print(f"cpu share: {hc.cpu_share(hc.logical_of(None), max(1, n_suites))}")
     except Exception as exc:
         print(f"suites: unreadable ({exc})")
     light_runs = _entries(d / "light", reap=False)
