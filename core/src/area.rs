@@ -266,6 +266,125 @@ pub async fn trial_rows(pool: &SqlitePool, slug: &str) -> sqlx::Result<i64> {
     .await
 }
 
+/// Craft principles reviewed out of the shipped package knowledge (spec F2 R2.4): `(area, title,
+/// body)`. Only what holds in any project; the package files themselves stay as they are.
+const SEED_PRINCIPLES: &[(&str, &str, &str)] = &[
+    (
+        "coding",
+        "Make the smallest correct change",
+        "Satisfy the task fully and no more: no unasked refactors, renames, reformatting, \
+         speculative features or unrelated fixes. Mention other bugs instead of fixing them.",
+    ),
+    (
+        "coding",
+        "Verify names before using them",
+        "Confirm every function, signature, import, path, flag and config key by search or read, \
+         not memory. If it cannot be found, it does not exist.",
+    ),
+    (
+        "coding",
+        "Copy the closest existing pattern",
+        "Before writing, find the nearest analogue and reproduce its structure, naming, error \
+         handling, comments and test shape.",
+    ),
+    (
+        "coding",
+        "Never weaken a test to pass",
+        "Do not delete, skip or loosen an assertion to get green. Change an expectation only when \
+         the task makes the old one wrong, and say so.",
+    ),
+    (
+        "coding",
+        "Re-read the whole diff",
+        "Before handing back, check each hunk serves the task, no debug leftovers or stray files \
+         remain, and the report matches the diff exactly.",
+    ),
+    (
+        "review",
+        "Verify before reporting",
+        "Open the real file and line, check callers and existing guards, and try once to disprove \
+         the finding. Drop what you cannot confirm or mark it low and say why.",
+    ),
+    (
+        "review",
+        "Check correctness before the rest",
+        "Read the whole changed function, then callers of changed symbols, boundaries, error \
+         paths, concurrency, contracts, security and tests.",
+    ),
+    (
+        "review",
+        "Report few findings, each real",
+        "One line per root cause. No style or taste. If everything checks out, say there is \
+         nothing rather than inventing a finding.",
+    ),
+    (
+        "research",
+        "State what would count as an answer",
+        "Restate the question in one line and name the decision, version or comparison that \
+         would settle it. Stop once it is supported well enough.",
+    ),
+    (
+        "research",
+        "Prefer primary sources",
+        "Rank source code, specs, official docs and release notes above blogs and answers, and \
+         match them to the version actually in use.",
+    ),
+    (
+        "research",
+        "Separate fact, inference and unknown",
+        "Quote or link facts, label your own reasoning as inference, and say plainly what is not \
+         known.",
+    ),
+    (
+        "research",
+        "Date claims and corroborate",
+        "Give each source's date and your retrieval date. A claim that drives a decision needs two \
+         independent sources, or is flagged as single-source.",
+    ),
+];
+
+/// Writes the seed principles as permanent rows (`trial = 0`, `source = 'seed'`) of their area;
+/// returns how many were written. A title already in the area in ANY status is left alone, so a
+/// principle the owner removed does not come back and a second run writes nothing.
+pub async fn seed_craft_principles(pool: &SqlitePool) -> sqlx::Result<usize> {
+    let mut written = 0;
+    for &(slug, title, body) in SEED_PRINCIPLES {
+        let at = chrono::Utc::now().to_rfc3339();
+        let mut tx = crate::storage::begin_write(pool).await?;
+        let done = sqlx::query(
+            "INSERT INTO knowledge
+                (layer, scope_kind, scope_id, source, kind, title, body, fingerprint,
+                 status, trial, created_at, activated_at, observations)
+             SELECT 'procedural', 'area', ?1, ?2, 'memory', ?3, ?4, ?5, 'active', 0, ?6, ?6, 1
+             WHERE EXISTS (SELECT 1 FROM areas WHERE slug = ?1)
+               AND NOT EXISTS (SELECT 1 FROM knowledge
+                               WHERE scope_kind = 'area' AND scope_id = ?1
+                                 AND (title = ?3 OR fingerprint = ?5))",
+        )
+        .bind(slug)
+        .bind(SEED_SOURCE)
+        .bind(title)
+        .bind(body)
+        .bind(crate::knowledge::title_fingerprint(title))
+        .bind(&at)
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() == 1 {
+            sqlx::query(
+                "INSERT INTO knowledge_events (knowledge_id, from_status, to_status, note, at)
+                 VALUES (?, NULL, 'active', 'created', ?)",
+            )
+            .bind(done.last_insert_rowid())
+            .bind(&at)
+            .execute(&mut *tx)
+            .await?;
+            written += 1;
+        }
+        tx.commit().await?;
+    }
+    Ok(written)
+}
+
 /// The area a shipped package's agents start in.
 pub fn package_area(package_name: &str) -> Option<&'static str> {
     match package_name {

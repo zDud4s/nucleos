@@ -16,6 +16,7 @@ mod history;
 mod kit;
 mod launch;
 mod launch_config;
+mod notices;
 mod pairs;
 mod protocol_v3;
 mod recurrence;

@@ -33,6 +33,36 @@ pub struct AccountsBlock {
     pub devtime: Vec<AccountTotal>,
 }
 
+// The two arms of `unified_runs` spelled out, as in `sessions::FINISHED_RUNS_SQL`, so each one is
+// bounded by its own index.
+const RUN_TOTALS_SQL: &str = "SELECT account_id,
+        COALESCE(SUM(input_tokens), 0) AS input,
+        COALESCE(SUM(cache_read_tokens), 0) AS cache_read,
+        COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation,
+        COALESCE(SUM(output_tokens), 0) AS output,
+        COUNT(*) AS items,
+        COALESCE(SUM(cost_usd), 0.0) AS cost
+   FROM (SELECT account_id, input_tokens, cache_read_tokens, cache_creation_tokens,
+                output_tokens, cost_usd
+           FROM runs
+          WHERE completed_at IS NOT NULL AND completed_at >= ?1 AND completed_at < ?2
+            AND (?3 IS NULL OR project_id = ?3)
+            AND imported_at IS NULL
+            AND (?4 IS NULL OR COALESCE(machine_id,
+                    (SELECT value FROM schema_meta WHERE key = 'machine.id'), '') = ?4)
+          UNION ALL
+         SELECT account_id, input_tokens, cache_read_tokens, cache_creation_tokens,
+                output_tokens, cost_usd
+           FROM replica_rows
+          WHERE kind = 'runs'
+            AND completed_at IS NOT NULL AND completed_at >= ?1 AND completed_at < ?2
+            AND (?3 IS NULL OR project_id = ?3)
+            AND imported_at IS NULL
+            AND (?4 IS NULL OR COALESCE(machine_id,
+                    (SELECT value FROM schema_meta WHERE key = 'machine.id'), '') = ?4))
+  GROUP BY account_id
+  ORDER BY account_id IS NULL, account_id";
+
 /// `GROUP BY account_id` totals of finished runs completed in `window`, imported rows excluded
 /// (as `sessions::finished_runs`), over every machine's runs or the one `machine` names. An account
 /// id is only a label, so one account used on two machines is one group. Measured cost only: no
@@ -43,29 +73,13 @@ pub async fn run_totals(
     window: Window,
     machine: Option<&str>,
 ) -> sqlx::Result<Vec<AccountTotal>> {
-    let rows = sqlx::query(
-        "SELECT account_id,
-                COALESCE(SUM(input_tokens), 0) AS input,
-                COALESCE(SUM(cache_read_tokens), 0) AS cache_read,
-                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation,
-                COALESCE(SUM(output_tokens), 0) AS output,
-                COUNT(*) AS items,
-                COALESCE(SUM(cost_usd), 0.0) AS cost
-           FROM unified_runs
-          WHERE completed_at IS NOT NULL AND completed_at >= ?1 AND completed_at < ?2
-            AND (?3 IS NULL OR project_id = ?3)
-            AND imported_at IS NULL
-            AND (?4 IS NULL OR COALESCE(machine_id,
-                    (SELECT value FROM schema_meta WHERE key = 'machine.id'), '') = ?4)
-          GROUP BY account_id
-          ORDER BY account_id IS NULL, account_id",
-    )
-    .bind(window.from_bound())
-    .bind(window.to_bound())
-    .bind(scope.project())
-    .bind(machine)
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query(RUN_TOTALS_SQL)
+        .bind(window.from_bound())
+        .bind(window.to_bound())
+        .bind(scope.project())
+        .bind(machine)
+        .fetch_all(pool)
+        .await?;
     rows.iter()
         .map(|row| {
             Ok(AccountTotal {
@@ -198,6 +212,25 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_run_totals_read_never_touches_the_runs_table() {
+        let pool = crate::testdb::fresh_pool().await;
+        let sql = format!("EXPLAIN QUERY PLAN {RUN_TOTALS_SQL}");
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind("2026-10-01")
+            .bind("2026-10-08")
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.3.contains("COVERING INDEX runs_analytics_cover")),
+            "{plan:?}"
+        );
     }
 
     #[tokio::test]

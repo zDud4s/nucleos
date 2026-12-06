@@ -588,6 +588,12 @@ pub(super) async fn count_land_attempt(
     reason: &str,
     parks: &mut Vec<Park>,
 ) -> Result<(), String> {
+    // The request this failure belongs to, read once so a stale id never outlives its failure.
+    let failed = job
+        .manifest
+        .extra
+        .remove(super::land_resolver::FAILED_REQUEST_KEY)
+        .and_then(|id| id.as_i64());
     // A red final verify is about a tip that has not changed: trying again repeats it, so the
     // landing is not counted. A fix run of the integrated tip is asked for instead, and the owner
     // only once the ladder's rungs for it are spent (`final_verify::step`).
@@ -611,6 +617,14 @@ pub(super) async fn count_land_attempt(
                 .insert(LAND_GONE_FREE_KEY.to_owned(), json!(free + 1));
             return persist(pool, job).await;
         }
+    }
+    // A conflict that came back only because the integration branch moved since the last
+    // resolution is not a failure of the tree's: bounded by `MASTER_MOVED_FREE`.
+    if let Some(failed) = failed
+        && super::land_resolver::master_moved(pool, failed, reason).await
+        && super::land_resolver::take_free_move(job, failed)
+    {
+        return persist(pool, job).await;
     }
     let mut count = land_record(job)
         .get("count")
@@ -644,6 +658,17 @@ async fn decision_status(pool: &SqlitePool, id: &str) -> Result<Option<String>, 
         .map_err(|e| e.to_string())
 }
 
+/// Whether the job's root node has branches and every one of them is `dropped`.
+fn root_branch_dropped(job: &TreeJob) -> bool {
+    let mut mine = job
+        .manifest
+        .branches
+        .values()
+        .filter(|branch| branch.node_id.as_deref() == Some(job.root_node_id.as_str()))
+        .peekable();
+    mine.peek().is_some() && mine.all(|branch| branch.state == "dropped")
+}
+
 /// Whether the job may submit a landing now. Past the cap it waits for the owner: the decision the
 /// root was asked on is remembered in the record, and once it is answered the record is dropped,
 /// which is a fresh allowance. Until then the park is asked again (a no-op while it is open).
@@ -673,6 +698,9 @@ pub(super) async fn land_allowed(
             Some(_) if super::decisions::owner_answered(pool, &asked).await? => {
                 job.manifest.extra.remove(LAND_ATTEMPTS_KEY);
                 job.manifest.extra.remove(LAND_GONE_FREE_KEY);
+                job.manifest
+                    .extra
+                    .remove(super::land_resolver::MASTER_MOVED_KEY);
                 // The answer is a fresh allowance for the fix of the integrated tip too.
                 job.manifest.extra.remove(FINAL_FIX_KEY);
                 // ... and for the grace of the next escalated landing: the grace of the answered
@@ -680,6 +708,12 @@ pub(super) async fn land_allowed(
                 land_conflict::clear_grace(job);
                 persist(pool, job).await?;
                 return Ok(true);
+            }
+            // Closed by a rule because the root's branch was dropped: there is nothing left to
+            // land, and asking again would only be closed the same way a minute later.
+            Some("closed") if root_branch_dropped(job) => {
+                tracing::info!(job = %job.id, "root branch dropped: ending the landing");
+                super::driver::finish_held(pool, job).await?;
             }
             // Gone, stale or answered automatically: no owner answered, so the counters stay.
             Some(_) | None => {
@@ -1311,6 +1345,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(land_record(&job)["count"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn a_land_decision_closed_by_a_dropped_root_ends_the_landing_instead_of_asking_again() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut job = spent_land_job(&pool, Some(("closed", "agent"))).await;
+        let mut root = super::super::model::Branch::new("root", &[], "backend", None);
+        root.state = "dropped".to_owned();
+        root.node_id = Some("root-1".to_owned());
+        job.manifest.branches.insert("root".to_owned(), root);
+        let mut parks = Vec::new();
+
+        // Several ticks: the first ends the job, none mints a park.
+        for _ in 0..3 {
+            assert!(!land_allowed(&pool, &mut job, &mut parks).await.unwrap());
+        }
+
+        assert!(parks.is_empty(), "no new question: {parks:?}");
+        assert_eq!(job.state, JOB_TERMINAL_STATE);
     }
 
     #[tokio::test]

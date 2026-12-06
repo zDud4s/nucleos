@@ -200,6 +200,7 @@ impl Driver {
                 run_id,
                 None,
                 crate::speed::Capacity::solo(),
+                false,
             ),
             // An empty folder of the council's own, so a seat never inherits the daemon's checkout.
             cwd: seat_cwd(&self.id),

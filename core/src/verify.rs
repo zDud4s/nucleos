@@ -11,6 +11,7 @@ pub mod batch;
 pub mod bisect;
 pub mod broker;
 pub mod cancel;
+pub mod doomed;
 pub mod exec;
 pub mod exit_status;
 pub mod failures;
@@ -88,6 +89,21 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How often `wait_ticket` re-reads a ticket that is not done yet.
 const WAIT_POLL: Duration = Duration::from_millis(250);
+
+/// The delay before the next poll of a waiter that has waited `waited` so far: `base` for the first
+/// ten seconds, so a short run is seen at once, then slower. Every unit and ticket has a detached
+/// waiter that lives until it finishes (up to `SETTLE_LIMIT`), and each poll is several queries;
+/// at a flat 500 ms a few hundred queued units kept the whole 12-connection pool busy and starved
+/// every other caller ("pool timed out", 14k log lines in one night).
+fn poll_delay(base: Duration, waited: Duration) -> Duration {
+    if waited < Duration::from_secs(10) {
+        base
+    } else if waited < Duration::from_secs(120) {
+        base * 4
+    } else {
+        base * 10
+    }
+}
 
 /// How long `POST /verify` and `POST /verify/status` hold a caller that asked to wait.
 ///
@@ -913,7 +929,7 @@ pub async fn confirm_measured_tree(
             tracing::info!(ticket = id, "verify: gave up waiting to record a tree");
             return;
         }
-        tokio::time::sleep(SETTLE_POLL).await;
+        tokio::time::sleep(poll_delay(SETTLE_POLL, started.elapsed())).await;
     };
 
     let deadline = Instant::now() + OPERATION_TIMEOUT;
@@ -1002,7 +1018,7 @@ async fn settle(
             );
             return;
         }
-        tokio::time::sleep(SETTLE_POLL).await;
+        tokio::time::sleep(poll_delay(SETTLE_POLL, started.elapsed())).await;
     };
     if state.status != verify_runs::STATUS_PASSED {
         return;
@@ -1100,7 +1116,7 @@ pub async fn wait_ticket_with(
         if ticket.done || started.elapsed() >= deadline {
             return Ok(Some((ticket, caller)));
         }
-        tokio::time::sleep(WAIT_POLL).await;
+        tokio::time::sleep(poll_delay(WAIT_POLL, started.elapsed())).await;
     }
 }
 
@@ -1336,6 +1352,17 @@ tests:
             assert!(started.elapsed() < WAIT, "no green was cached in time");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    #[test]
+    fn poll_delay_is_fast_at_first_then_backs_off() {
+        let base = Duration::from_millis(500);
+        assert_eq!(poll_delay(base, Duration::from_secs(0)), base);
+        assert_eq!(poll_delay(base, Duration::from_secs(9)), base);
+        assert_eq!(poll_delay(base, Duration::from_secs(10)), base * 4);
+        assert_eq!(poll_delay(base, Duration::from_secs(119)), base * 4);
+        assert_eq!(poll_delay(base, Duration::from_secs(120)), base * 10);
+        assert_eq!(poll_delay(base, Duration::from_secs(86_000)), base * 10);
     }
 
     /// Long enough for `settle` (polling every 500 ms) to have seen a finished unit and decided.
@@ -2153,6 +2180,47 @@ tests:
 
         assert_eq!(ticket.base.as_deref(), Some(f.c1.as_str()));
         assert_eq!(groups(&ticket), vec![Some("core".to_owned())]);
+    }
+
+    /// `gate_scope_with_files` measures the base diff AND the extra files; an empty slice is the
+    /// plain scope gate. The recorded base is c1, so the diff alone is `core/a.rs` (group `core`).
+    #[tokio::test]
+    async fn gate_scope_with_files_unions_with_the_base_diff() {
+        let f = fixture(Some(&plain_map()), Some("git --version"), true).await;
+        sqlx::query(
+            "INSERT INTO worktrees (owner_kind, owner_id, project_id, project_root, path, branch, \
+             created_at, base_sha) \
+             VALUES ('run', 1, 'alpha', ?, ?, 'main', '2026-10-06T00:00:00Z', ?)",
+        )
+        .bind(path_arg(f.repo.path()))
+        .bind(path_arg(f.repo.path()))
+        .bind(&f.c1)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+        let (id, _) = gate_scope_with_files(&f.ex, Caller::Owner, f.repo.path(), WAIT, &[]).await;
+        let (ticket, _) = finished(&f.pool, id.expect("the scope was submitted")).await;
+        assert_eq!(groups(&ticket), vec![Some("core".to_owned())]);
+
+        let extra = ["py/b.py".to_owned()];
+        let (id, verdict) =
+            gate_scope_with_files(&f.ex, Caller::Owner, f.repo.path(), WAIT, &extra).await;
+        let (ticket, _) = finished(&f.pool, id.expect("the scope was submitted")).await;
+        let mut named = groups(&ticket);
+        named.sort();
+        assert_eq!(
+            named,
+            vec![Some("core".to_owned()), Some("py".to_owned())],
+            "{ticket:?}"
+        );
+        assert!(
+            matches!(
+                verdict,
+                ScopeVerdict::Measured(crate::gate::GateOutcome::Passed)
+            ),
+            "{verdict:?}"
+        );
     }
 
     #[tokio::test]

@@ -20,8 +20,8 @@ use crate::workflow_records::{self, RecordArgs};
 
 mod journal;
 mod paths;
-use journal::{append_log, check_log, tree_job_id_of};
 pub use journal::{LogArgs, journal_branch, store_owner};
+use journal::{append_log, check_log, tree_job_id_of};
 pub(crate) use paths::check_containment;
 pub use paths::{globs_overlap, normalise_glob, path_contained, sets_overlap};
 
@@ -338,6 +338,37 @@ pub async fn get(pool: &SqlitePool, id: &str) -> Result<Node, NodeError> {
         .fetch_optional(pool)
         .await?;
     row.map(Node::from).ok_or(NodeError::NotFound)
+}
+
+/// Moves every node bound to run `from` onto run `to`, the run that continues it: `run_id`,
+/// `session_id` and a `work_node_runs` row, as a launch binds a node. The history row of `from`
+/// stays. On the caller's connection, so it lands with the rest of a hand-over.
+pub(crate) async fn rebind_run(
+    conn: &mut SqliteConnection,
+    from: i64,
+    to: i64,
+) -> sqlx::Result<()> {
+    // The history first: after the update no node names `from` any more.
+    sqlx::query(
+        "INSERT OR IGNORE INTO work_node_runs (node_id, run_id)
+         SELECT id, ? FROM work_nodes WHERE run_id = ?",
+    )
+    .bind(to)
+    .bind(from.to_string())
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE work_nodes SET run_id = ?, session_id = (SELECT session_id FROM runs WHERE id = ?),
+                updated_at = ?
+         WHERE run_id = ?",
+    )
+    .bind(to.to_string())
+    .bind(to)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(from.to_string())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// [`get`] on a connection the caller holds, so a write transaction reads what it will change.
@@ -966,9 +997,15 @@ async fn close_with(
         )));
     }
     // A node of a tree job answers the three owner questions on every close; the `tree.py` route
-    // (no tree job) is exempt.
+    // (no tree job) is exempt. Read on the open write transaction: a second pool connection here
+    // waits on the one this close holds, and a single-connection pool times out.
+    let tree_job: Option<Option<String>> =
+        sqlx::query_scalar("SELECT tree_job_id FROM work_nodes WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let checked = match owner {
-        Some(fields) if tree_job_id_of(pool, id).await?.is_some() => Some(fields.check(limits)?),
+        Some(fields) if tree_job.flatten().is_some() => Some(fields.check(limits)?),
         _ => None,
     };
     let now = chrono::Utc::now().to_rfc3339();
