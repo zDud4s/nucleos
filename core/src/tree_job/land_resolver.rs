@@ -22,6 +22,11 @@ pub(super) const MASTER_MOVED_KEY: &str = "land_master_moved";
 /// counter of the failure can compare it with what landed since.
 pub(super) const FAILED_REQUEST_KEY: &str = "land_failed_id";
 
+/// `status, settled_at, from_resolution, resolution_run_id, resolution_attempts` of a vcs request.
+type RequestRow = (String, Option<String>, i64, Option<i64>, i64);
+/// `status, gate_status, successor_run_id` of a run.
+type RunRow = (String, Option<String>, Option<i64>);
+
 /// Whether the resolver loop still owns the request: a resolution run is live, or the loop will
 /// mint (or release for) another attempt. The tree driver then keeps waiting and neither starts
 /// its own resolve run nor spends a land attempt.
