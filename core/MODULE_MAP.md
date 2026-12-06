@@ -94,6 +94,7 @@ the contract, not a snapshot.
 | `area/exam/tests/kit.rs` | Fixtures of the v3 exam: a scripted runner with checkable replies, and seeders for probe tasks, candidates, v3 pairs and A/A pairs. |
 | `area/exam/tests/launch.rs` | The real `RunExamRunner` against a fake CLI: what the two conditions hand the runner (the principle reaches the prompt, and only it differs). |
 | `area/exam/tests/launch_config.rs` | The two conditions of a pair run on one recorded engine/model/effort/tool configuration, with no machine knowledge, and the result rows carry that audit. |
+| `area/exam/tests/notices.rs` | Where the owner's exam notices go: the Other topic, and nowhere for one that changes no decision. |
 | `area/exam/tests/pairs.rs` | The pair loop over probe tasks: graded rows, reuse cap, exhaustion, infra failures and the SPRT verdict. |
 | `area/exam/tests/protocol_v3.rs` | Exam protocol v3 schema (migrations 0381, 0382): the pair identity a valid result row must carry, the probe-task tables, and v2 rows staying readable without counting. |
 | `area/exam/tests/recurrence.rs` | Demotion of an area row by real use: the target failure recurring in runs that showed it. |
@@ -239,6 +240,7 @@ the contract, not a snapshot.
 | `channels/routing/alerts.rs` | Kill switch and budget pause/resume announcements to the primary channel, and the gate that spaces spend-driven budget evaluations. |
 | `channels/routing/announce.rs` | Feed lines to the primary channel's outbox (policy, category topic, project prefix, 24 h TTL). |
 | `channels/routing/category.rs` | Which topic category a feed kind belongs to (`category_of`, pure). |
+| `channels/routing/digest.rs` | The hourly digest of refused actions to the home conversation, and its marker. |
 | `channels/routing/policy.rs` | Per-channel notification policy: resolving, merging and storing it. |
 | `channels/routing/seed.rs` | Routing cursors per channel (seed, reseed, turn watermark) and the routing state readout. |
 | `channels/schema.rs` | Test-only: checks that migrations 0220-0227, 0230 and 0237 create the channel tables, indexes and CHECKs. |
