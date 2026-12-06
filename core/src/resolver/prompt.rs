@@ -159,6 +159,8 @@ pub(super) fn resolution_prompt(
          resolution's whole job is that neither side's work is lost.\n\
          2. `git add` what you resolved and `git commit`. Committing on top of what is staged \
          produces the merge commit by itself; you do not have to do anything special to get it.\n\
+         Run `git commit` (and any `git merge`) as its own command, never chained with `&&`, `;` or \
+         a pipe: the queue guard refuses a merge inside a compound line and nothing on it runs.\n\
          3. Stop. You do not land anything: once this run has finished, the daemon hands your merge \
          commit to the queue itself, and the queue decides when it is published.\n\
          \n\
@@ -266,6 +268,12 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("(unknown)"), "{prompt}");
+    }
+
+    #[test]
+    fn the_prompt_forbids_chaining_the_commit() {
+        let prompt = resolution_prompt("feat/x", "master", &facts(), None);
+        assert!(prompt.contains("as its own command, never chained"), "{prompt}");
     }
 
     #[test]
