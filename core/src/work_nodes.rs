@@ -441,6 +441,9 @@ pub struct OpenLinks<'a> {
     /// `done`, because the root closes when its dispatch report arrives while the start still waits.
     /// Only `done` is waived; a failed, blocked or handed-off parent still refuses.
     pub parent_may_be_done: bool,
+    /// The parent is a branch parked waiting for this very child, so its node reads `blocked`:
+    /// that status is waived too, or the wait could never end.
+    pub parent_may_be_blocked: bool,
 }
 
 /// [`open`], with its limits and guards, for a node that also carries `links`.
@@ -494,7 +497,8 @@ pub async fn open_linked(
                     ));
                 }
                 let parent = get_on(&mut tx, parent_id).await?;
-                let waived = links.parent_may_be_done && parent.status == "done";
+                let waived = (links.parent_may_be_done && parent.status == "done")
+                    || (links.parent_may_be_blocked && parent.status == "blocked");
                 if !waived && CLOSED_STATUSES.contains(&parent.status.as_str()) {
                     return Err(NodeError::Conflict(format!(
                         "parent node is already {}; it cannot take new children",
@@ -516,6 +520,7 @@ pub async fn open_linked(
                 .bind(&parent.id)
                 .fetch_all(&mut *tx)
                 .await?;
+                let siblings = without_released(&mut tx, siblings).await?;
                 if i64::try_from(siblings.len()).unwrap_or(i64::MAX) >= limits.max_width {
                     return Err(NodeError::Conflict(format!(
                         "the parent already has {} open children; the limit is {}",
@@ -693,6 +698,27 @@ pub const TREE_WIDEN_NOTICE: &str = "owned_paths was updated, but the tree's pat
      the fence is unchanged. Your parent or the owner must widen the branch through the decision \
      (decision_answer with a `widen` list).";
 
+/// Drops the nodes of branches the tree has released (`merged` or `dropped`): a node that stayed
+/// `running` after its branch ended is no sibling that holds paths or a width slot.
+async fn without_released(
+    conn: &mut SqliteConnection,
+    siblings: Vec<NodeRow>,
+) -> Result<Vec<NodeRow>, NodeError> {
+    let mut live = Vec::with_capacity(siblings.len());
+    for sibling in siblings {
+        let released: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM work_nodes n, tree_jobs t, json_each(t.manifest, '$.branches') b              WHERE n.id = ? AND t.id = n.tree_job_id              AND json_extract(b.value, '$.node_id') = n.id              AND json_extract(b.value, '$.state') IN ('merged', 'dropped') LIMIT 1",
+        )
+        .bind(&sibling.id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if released.is_none() {
+            live.push(sibling);
+        }
+    }
+    Ok(live)
+}
+
 /// The sentence a widen refused for a running sibling's path ends with.
 const WIDEN_SIBLING_TAIL: &str =
     "Report it instead with mcp__nucleos__task_report; the ticket goes to that sibling.";
@@ -746,8 +772,9 @@ async fn widen_additions(
     ))
     .bind(parent_id)
     .bind(&node.id)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
+    let siblings = without_released(conn, siblings).await?;
     for sibling in siblings.into_iter().map(Node::from) {
         if let Some((mine, theirs)) = sets_overlap(&added, &sibling.owned_paths) {
             return Err(NodeError::Conflict(format!(
@@ -2830,6 +2857,25 @@ mod tests {
                 .unwrap();
         }
         get(pool, &leaf.id).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_dropped_branchs_running_node_is_no_sibling_for_overlap() {
+        use crate::tree_job::store;
+        let pool = test_pool().await;
+        let limits = NodeLimits::default();
+        let leaf = tree_leaf(&pool).await;
+        let root = leaf.parent_id.clone().unwrap();
+        let again = child_args(&root, "leaf", "A-again", &["a/**"]);
+
+        let refused = open(&pool, None, &limits, &again).await;
+        assert!(matches!(refused, Err(NodeError::Conflict(_))), "{refused:?}");
+
+        let mut job = store::load(&pool, JOB).await.unwrap().unwrap();
+        job.manifest.branches.get_mut("b").unwrap().state = "dropped".to_owned();
+        store::update(&pool, &job).await.unwrap();
+
+        open(&pool, None, &limits, &again).await.unwrap();
     }
 
     fn owner(purpose: &str, did: &str, changes: &str) -> OwnerFields {
