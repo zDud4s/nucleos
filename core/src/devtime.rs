@@ -55,6 +55,13 @@ const CHUNK_BYTES: u64 = 1024 * 1024;
 /// behind it for up to the shared pool's `storage::BUSY_TIMEOUT` (3s), so this is the number that
 /// says whether CHUNK_BYTES needs to shrink.
 const SLOW_CHUNK: Duration = Duration::from_secs(1);
+/// The most items one write transaction applies. A chunk is read and parsed with no transaction
+/// open, then written in batches of at most this many items (and `BATCH_BYTES`), each its own short
+/// transaction, so the write lock is never held for a whole chunk (a 5.7 GB database once held it
+/// 5 s for 22 items).
+const BATCH_ITEMS: usize = 8;
+/// The most source bytes one write transaction covers.
+const BATCH_BYTES: u64 = 64 * 1024;
 /// How far into a transcript the first record carrying a `cwd` is looked for.
 const CWD_SCAN_BYTES: u64 = 1024 * 1024;
 /// A tool input string longer than this cannot be a task id and is not kept for comparison.
@@ -299,6 +306,8 @@ struct Item {
     event: Event,
     /// Per `tool_use` of an assistant record: its id and the short string values of its input.
     inputs: Vec<(String, Vec<String>)>,
+    /// Bytes of the chunk consumed up to and including this record's line.
+    end: u64,
 }
 
 struct Chunk {
@@ -380,7 +389,11 @@ fn read_chunk(path: &Path, offset: u64, vocab: Arc<ParseVocab>) -> std::io::Resu
         match devtime_parse::parse_line_with(line, &vocab) {
             Parsed::Event(event) => {
                 let inputs = tool_inputs(&event, line);
-                chunk.items.push(Item { event, inputs });
+                chunk.items.push(Item {
+                    event,
+                    inputs,
+                    end: chunk.consumed,
+                });
             }
             Parsed::Skipped => {}
             Parsed::Unknown => chunk.unknown += 1,
@@ -666,6 +679,27 @@ async fn apply_event(
     Ok(())
 }
 
+/// Splits `items` into consecutive batches of at most `max_items` items and, past the first item of
+/// a batch, at most `max_bytes` of source lines (a single large item is its own batch). The ends
+/// are cumulative byte offsets, as `Item::end`.
+fn batch_bounds(ends: &[u64], max_items: usize, max_bytes: u64) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut start_end = 0u64;
+    for (i, end) in ends.iter().enumerate() {
+        let full = i - start >= max_items || (i > start && end - start_end > max_bytes);
+        if full {
+            out.push(start..i);
+            start = i;
+            start_end = ends[i - 1];
+        }
+    }
+    if start < ends.len() {
+        out.push(start..ends.len());
+    }
+    out
+}
+
 async fn apply_chunk(
     conn: &mut SqliteConnection,
     ctx: &Ctx<'_>,
@@ -796,33 +830,57 @@ async fn ingest_file(
             .await
             .map_err(|error| Fail::Io(std::io::Error::other(error)))??;
 
-        let started = std::time::Instant::now();
-        let mut tx = devtime_store::begin_chunk(pool).await?;
-        if !turn_loaded {
-            turn = devtime_store::last_turn(&mut tx, &file.session).await?;
-            turn_loaded = true;
+        // The chunk is already read and parsed: from here on only the database is awaited. It is
+        // written in short batches, each its own transaction.
+        let ends: Vec<u64> = chunk.items.iter().map(|i| i.end).collect();
+        let mut bounds = batch_bounds(&ends, BATCH_ITEMS, BATCH_BYTES);
+        if bounds.is_empty() {
+            bounds.push(0..0);
         }
-        apply_chunk(&mut tx, &ctx, &chunk.items, &mut turn).await?;
-        offset += i64::try_from(chunk.consumed).unwrap_or(0);
-        counters.lines_read += chunk.lines_read;
-        counters.lines_failed += chunk.lines_failed;
-        counters.unknown_records += chunk.unknown;
-        devtime_store::save_offset(&mut tx, &key, offset, size, Some(&mtime), &counters).await?;
-        devtime_store::set_file_identity(&mut tx, &key, &file.session, &file.lane, account_id)
-            .await?;
-        if needs_ok {
-            devtime_store::mark_file_status(&mut tx, &key, "ok").await?;
-        }
-        tx.commit().await?;
-        let held = started.elapsed();
-        if held >= SLOW_CHUNK {
-            tracing::info!(
-                held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
-                items = chunk.items.len(),
-                bytes = chunk.consumed,
-                file = %key,
-                "devtime: slow chunk transaction"
-            );
+        let chunk_start = offset;
+        let last = bounds.len() - 1;
+        for (n, range) in bounds.into_iter().enumerate() {
+            let batch = &chunk.items[range.clone()];
+            let is_last = n == last;
+            let started = std::time::Instant::now();
+            let mut tx = devtime_store::begin_chunk(pool).await?;
+            if !turn_loaded {
+                turn = devtime_store::last_turn(&mut tx, &file.session).await?;
+                turn_loaded = true;
+            }
+            apply_chunk(&mut tx, &ctx, batch, &mut turn).await?;
+            // Only the last batch carries the chunk's line counters and its full offset (it also
+            // covers the skipped lines after the final item); an earlier batch stops at its last
+            // item, so a crash between batches replays from there and counts nothing twice.
+            let batch_end = if is_last {
+                chunk.consumed
+            } else {
+                batch.last().map_or(0, |i| i.end)
+            };
+            offset = chunk_start + i64::try_from(batch_end).unwrap_or(0);
+            if is_last {
+                counters.lines_read += chunk.lines_read;
+                counters.lines_failed += chunk.lines_failed;
+                counters.unknown_records += chunk.unknown;
+            }
+            devtime_store::save_offset(&mut tx, &key, offset, size, Some(&mtime), &counters)
+                .await?;
+            devtime_store::set_file_identity(&mut tx, &key, &file.session, &file.lane, account_id)
+                .await?;
+            if needs_ok {
+                devtime_store::mark_file_status(&mut tx, &key, "ok").await?;
+            }
+            tx.commit().await?;
+            let held = started.elapsed();
+            if held >= SLOW_CHUNK {
+                tracing::info!(
+                    held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
+                    items = batch.len(),
+                    bytes = batch_end,
+                    file = %key,
+                    "devtime: slow chunk transaction"
+                );
+            }
         }
 
         stats.lines_read += chunk.lines_read;
@@ -1205,6 +1263,23 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     const ROOT: &str = "C:/fixture/proj";
+
+    #[test]
+    fn batches_hold_at_most_k_items_and_cover_every_item_once() {
+        let ends: Vec<u64> = (1..=22).map(|n| n * 100).collect();
+        let bounds = batch_bounds(&ends, 8, u64::MAX);
+        assert_eq!(bounds, vec![0..8, 8..16, 16..22]);
+        assert!(batch_bounds(&[], 8, 1000).is_empty());
+    }
+
+    #[test]
+    fn batches_respect_the_byte_bound_but_never_split_an_item() {
+        // Items of 400 bytes each, 1000-byte bound: two per batch (800), a third would be 1200.
+        let ends = [400, 800, 1200, 1600, 2000];
+        assert_eq!(batch_bounds(&ends, 100, 1000), vec![0..2, 2..4, 4..5]);
+        // One item larger than the bound is a batch of its own.
+        assert_eq!(batch_bounds(&[5000, 5100], 100, 1000), vec![0..1, 1..2]);
+    }
 
     #[test]
     fn a_chunk_is_at_most_one_mebibyte() {
