@@ -13,6 +13,7 @@ use crate::state::AppState;
 mod alerts;
 mod announce;
 mod category;
+mod digest;
 mod policy;
 mod seed;
 pub use crate::channels::outbox::NOTIFICATION_TTL;
