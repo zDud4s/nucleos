@@ -246,6 +246,11 @@ def _alive_c(pid, ctime=None) -> bool:
 # The mutex dirs this process holds right now; an owner record naming this process for a dir
 # not in here is a leftover of its own (see Mutex._stale).
 _MUTEX_HELD: set[str] = set()
+# Makes "the dir changes" and "_MUTEX_HELD changes" one step for the threads of this process:
+# mkdir+add (acquire), remove+discard (release), and _stale's owner read + set test (with the
+# stale rmtree). Without it a thread could mkdir between another's remove and discard, lose its
+# entry to that discard, and a third thread would call the live mutex its own leftover.
+_HELD_LOCK = threading.RLock()
 
 
 class _NoMutex:
@@ -362,6 +367,10 @@ class Mutex:
         self._trace(row)
 
     def _stale(self) -> bool:
+        with _HELD_LOCK:
+            return self._stale_locked()
+
+    def _stale_locked(self) -> bool:
         try:
             age = time.time() - self.path.stat().st_mtime
         except OSError:
@@ -394,8 +403,9 @@ class Mutex:
                 pass
             return False
         try:
-            if self._stale():
-                shutil.rmtree(self.path, ignore_errors=True)
+            with _HELD_LOCK:  # verdict and removal as one step against this process's threads
+                if self._stale():
+                    shutil.rmtree(self.path, ignore_errors=True)
             return True
         finally:
             shutil.rmtree(brk, ignore_errors=True)
@@ -409,7 +419,9 @@ class Mutex:
         perm_streak = 0
         while True:
             try:
-                self.path.mkdir()
+                with _HELD_LOCK:
+                    self.path.mkdir()
+                    _MUTEX_HELD.add(str(self.path))
                 break
             except (FileExistsError, PermissionError) as exc:
                 # Windows answers a mkdir on a directory whose delete is still pending
@@ -443,7 +455,6 @@ class Mutex:
         self.held = True
         global MUTEX_ACQUIRES
         MUTEX_ACQUIRES += 1
-        _MUTEX_HELD.add(str(self.path))
         hw = _wait_mod()
         if hw is not None:
             try:
@@ -467,8 +478,9 @@ class Mutex:
             self.held = False
             held = time.time() - self.t_held
             self.mark("release")
-            self._remove()
-            _MUTEX_HELD.discard(str(self.path))
+            with _HELD_LOCK:  # no thread may mkdir between the removal and the discard
+                self._remove()
+                _MUTEX_HELD.discard(str(self.path))
             if self._boost is not None:
                 hw = _wait_mod()
                 if hw is not None:

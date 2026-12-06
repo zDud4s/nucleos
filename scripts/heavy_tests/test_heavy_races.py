@@ -80,6 +80,32 @@ class StaleMutexBreakTest(unittest.TestCase):
         os.utime(self.dir / ".mutex", (old, old))
         self.assertTrue(heavy.Mutex(self.dir, timeout=5)._stale())
 
+    def test_a_mkdir_between_remove_and_discard_keeps_the_new_holders_entry(self):
+        # Forced interleaving: right after A removes the dir (before it forgets the path), B
+        # acquires. A's discard must not drop B's entry, or a waiter sees B's owner record
+        # (this pid, path not held) as its own leftover and breaks B's live mutex.
+        a = heavy.Mutex(self.dir, timeout=5)
+        a.acquire()
+        b = heavy.Mutex(self.dir, timeout=5)
+        started = []
+        real_remove = a._remove
+
+        def remove_then_let_b_in():
+            real_remove()
+            t = threading.Thread(target=b.acquire)
+            t.start()
+            started.append(t)
+            t.join(0.3)  # fixed code: B waits for A's discard; old code: B is in by now
+
+        a._remove = remove_then_let_b_in
+        a.release()
+        started[0].join()
+        try:
+            self.assertIn(str(self.dir / ".mutex"), heavy._MUTEX_HELD)
+            self.assertFalse(heavy.Mutex(self.dir, timeout=5)._stale())
+        finally:
+            b.release()
+
     def test_concurrent_waiters_never_both_hold(self):
         self.leave_dead()
         lock = threading.Lock()
