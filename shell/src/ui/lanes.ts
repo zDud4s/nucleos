@@ -142,6 +142,7 @@ const LANE_OF: Record<string, FeedLane> = {
   vcs_request_settled: "git",
   vcs_resolution_started: "git",
   vcs_resolution_cancelled: "git",
+  vcs_resolution_continued: "git",
   vcs_resolution_skipped: "git",
   vcs_resolution_discarded: "git",
   land_resolution_failed: "git",
