@@ -667,7 +667,8 @@ mod tests {
 
         scan(&pool, at()).await.unwrap();
 
-        let keys: Vec<String> = rows(&pool).await.into_iter().map(|r| r.1).collect();
+        let mut keys: Vec<String> = rows(&pool).await.into_iter().map(|r| r.1).collect();
+        keys.sort();
         assert_eq!(keys, ["abandoned", "held"]);
     }
 
