@@ -430,19 +430,24 @@ async fn settle_row(
     count_attempt: bool,
     next_at: &str,
 ) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE session_wakes
-            SET state = ?, last_error = COALESCE(?, last_error), attempts = attempts + ?,
-                next_at = ?, updated_at = ?
-          WHERE id = ?",
-    )
-    .bind(state)
-    .bind(error)
-    .bind(i64::from(count_attempt))
-    .bind(next_at)
-    .bind(stamp(Utc::now()))
-    .bind(id)
-    .execute(pool)
+    // A lost outcome leaves the row `pending`, and a delivered message is then sent again. Safe to
+    // retry: one statement, and a busy one was not applied, so the attempt is counted once.
+    use crate::storage::{SETTLE_ATTEMPTS, SETTLE_PAUSE, is_busy, retry_busy};
+    retry_busy(SETTLE_ATTEMPTS, SETTLE_PAUSE, is_busy, || {
+        sqlx::query(
+            "UPDATE session_wakes
+                SET state = ?, last_error = COALESCE(?, last_error), attempts = attempts + ?,
+                    next_at = ?, updated_at = ?
+              WHERE id = ?",
+        )
+        .bind(state)
+        .bind(error)
+        .bind(i64::from(count_attempt))
+        .bind(next_at)
+        .bind(stamp(Utc::now()))
+        .bind(id)
+        .execute(pool)
+    })
     .await?;
     Ok(())
 }
