@@ -253,19 +253,40 @@ kept_lines() {
   # label. Blank lines go before counting, so twelve lines are twelve lines of evidence. Counted in
   # bytes (LC_ALL=C) because the budget is the daemon's and it counts bytes; a character cut in half
   # at the width comes out as one U+FFFD from the daemon's lossy decoding, not as an error.
-  LC_ALL=C tail -n 200 "$1" 2>/dev/null | LC_ALL=C awk \
+  # Ticket #667: `node --test` prints the failing test names far above the tail, so the whole
+  # capture is scanned for `✖ name` (spec reporter) and `not ok N - name` (TAP) lines. At most
+  # five of them go first, inside the same line and byte budget; the tail takes what is left.
+  # Output with no such lines (cargo, rustfmt, vitest...) is summarised exactly as before.
+  LC_ALL=C awk \
     -v lines="$summary_lines" -v width="$summary_width" -v budget="$summary_bytes" '
       { gsub(/\r/, ""); if ($0 !~ /[^[:space:]]/) next; kept[++n] = substr($0, 1, width) }
+      { plain = $0; gsub(/\033\[[0-9;]*m/, "", plain); name = ""
+        if (plain ~ /^[ \t]*\342\234\226 /) {
+          name = plain; sub(/^[ \t]*\342\234\226 +/, "", name); mark = "\342\234\226 "
+        } else if (plain ~ /^[ \t]*not ok [0-9]+/) {
+          name = plain; sub(/^[ \t]*not ok [0-9]+ *-? */, "", name); mark = "not ok "
+        }
+        sub(/ +\([0-9.]+m?s\)$/, "", name)
+        if (name != "" && name != "failing tests:" && !(name in seen) && nn < 5) {
+          seen[name] = 1; names[++nn] = substr(mark name, 1, width)
+        }
+      }
       END {
         if (n == 0) { print "      (no output)"; exit }
+        for (i = 1; i <= nn; i++) {
+          used += length(names[i]) + 7
+          if (used > budget / 2) { nn = i - 1; used -= length(names[i]) + 7; break }
+        }
+        room = lines - nn
         first = n + 1
-        for (i = n; i >= 1 && n - i < lines; i--) {
+        for (i = n; i >= 1 && n - i < room; i--) {
           used += length(kept[i]) + 7
           if (used > budget) break
           first = i
         }
+        for (i = 1; i <= nn; i++) print "      " names[i]
         for (i = first; i <= n; i++) print "      " kept[i]
-      }'
+      }' "$1" 2>/dev/null
 }
 
 print_summary() {
