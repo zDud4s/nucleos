@@ -599,6 +599,8 @@ pub async fn open_branch(
         config.max_live_branches,
         &sizes,
     );
+    // Held to the end: the write below is what makes this branch count for the next tree.
+    let _admission = super::slots::ADMISSION.lock().await;
     let project_live = super::http::project_live_branches(pool, &job.manifest.project_root).await;
     let admission = super::http::apply_global_cap(
         admission,
@@ -742,6 +744,10 @@ pub async fn open_branch(
     code.worktree = Some(path_text(&worktree));
     code.git_branch = Some(git_branch.clone());
     code.target_dir = Some(target);
+    code.extra.insert(
+        super::slots::SLOT_RESERVED_KEY.to_owned(),
+        json!(chrono::Utc::now().to_rfc3339()),
+    );
     let opened = opened_from(code, false, skipped_links);
     if let Err(error) = write_job(pool, &mut job).await {
         roll_back(
@@ -2138,6 +2144,45 @@ mod tests {
         checkout.assert_nothing_made();
         assert!(!checkout.has_ref(FEATURE));
         assert_still_queued(&pool, BRANCH).await;
+    }
+
+    #[tokio::test]
+    async fn two_trees_opening_at_once_cannot_both_pass_a_cap_of_one() {
+        let pool = crate::testdb::fresh_pool().await;
+        let checkout = Checkout::new();
+        let workflow = checkout.repo.join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "tree:\n  max_live_branches_global: 1\n",
+        )
+        .unwrap();
+        let trees = ["cap-race-a", "cap-race-b"];
+        for tree in trees {
+            let feature = format!("feat/{tree}");
+            let job = job_of(
+                tree,
+                &checkout.root(),
+                &feature,
+                vec![code(BRANCH, "queued")],
+            );
+            store::save(&pool, &job).await.unwrap();
+        }
+        let config = checkout.config();
+
+        let (first, second) = tokio::join!(
+            open_branch(&pool, trees[0], BRANCH, &config),
+            open_branch(&pool, trees[1], BRANCH, &config),
+        );
+
+        let results = [first, second];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(
+            results
+                .iter()
+                .any(|result| matches!(result, Err(OpenError::NotAdmitted(_)))),
+            "{results:?}"
+        );
     }
 
     #[tokio::test]
