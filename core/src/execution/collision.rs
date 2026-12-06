@@ -240,6 +240,29 @@ fn needs_measure(
     }
 }
 
+/// Trees measured at once. A pass runs a `git` per tree, and right after a restart every tree is
+/// due, so they take turns instead of starting together.
+const MEASURE_CONCURRENCY: usize = 4;
+
+/// [`tokio::task::spawn_blocking`] that waits for a turn on `gate` before it starts.
+fn spawn_gated<R: Send + 'static>(
+    gate: &std::sync::Arc<tokio::sync::Semaphore>,
+    work: impl FnOnce() -> R + Send + 'static,
+) -> tokio::task::JoinHandle<R> {
+    let gate = gate.clone();
+    tokio::spawn(async move {
+        let turn = gate.acquire_owned().await;
+        let running = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            work()
+        });
+        match running.await {
+            Ok(output) => output,
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        }
+    })
+}
+
 /// Measures every live worktree and stores the result. Called by the job tick.
 ///
 /// A tree with an unchanged fingerprint keeps its row and spawns no `git`. Nothing propagates an
@@ -293,9 +316,10 @@ pub async fn measure(pool: &sqlx::SqlitePool) {
         );
     }
 
-    // All spawned first, drained after: `spawn_blocking` starts at the moment of the call, so this
-    // overlaps the `git` invocations without needing `futures` — which is not a dependency of this
+    // All spawned first, drained after: this overlaps the `git` invocations, up to
+    // `MEASURE_CONCURRENCY` at once, without needing `futures`, which is not a dependency of this
     // crate.
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(MEASURE_CONCURRENCY));
     let mut pending = Vec::with_capacity(measurable.len());
     for tree in measurable {
         let path = std::path::PathBuf::from(&tree.path);
@@ -305,7 +329,7 @@ pub async fn measure(pool: &sqlx::SqlitePool) {
         // The fingerprint stats files, so it runs in the blocking pool with the `git` calls and
         // never on the async thread. The closure answers `(fingerprint, None)` when the tree is
         // unchanged and its stored row stands.
-        let handle = tokio::task::spawn_blocking(move || {
+        let handle = spawn_gated(&gate, move || {
             let now_fp = fingerprint(&path, &base);
             // The terminal statuses are the ones `worktree::gc` collects on, so a tree skipped here
             // is one nobody is writing to: what it touched can only change by hand.
@@ -620,6 +644,28 @@ const DECLARED_SETS_SQL: &str = "SELECT worktrees.owner_id, job_nodes.id, jobs.t
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gated_work_never_runs_more_at_once_than_the_gate_allows() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let running = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (running, peak) = (running.clone(), peak.clone());
+                spawn_gated(&gate, move || {
+                    peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+    }
 
     fn owner(kind: &str, id: i64) -> OwnerRef {
         OwnerRef {

@@ -196,7 +196,8 @@ run() {
 #   NUCLEOS_GATE_SKIP_CLIPPY    `1` skips the `core: clippy` step. Only the verify executor sets it,
 #                               on a test unit whose check unit passed for the same tree
 #                               (core/src/verify/skip_clippy.rs); every other caller keeps clippy.
-# gate_build_args sets `gate_args` (flags for a compiling subcommand), gate_threads sets `gate_tt`.
+# gate_build_args [kinds] (comma list of check|build|test, default check) picks the seed donor's kind;
+# it sets `gate_args` (flags for a compiling subcommand), gate_threads sets `gate_tt`.
 # gate_seed_target: a cold warm target dir (no `debug/` yet) gets the registry crates' fingerprints
 # and artifacts from a recent sibling (scripts/gate_seed.py), so ~290 dependencies do not recompile
 # in every new worktree. Once per gate, fail-open, NUCLEOS_GATE_SEED=0 turns it off.
@@ -207,16 +208,33 @@ gate_seed_target() {
   [ "${NUCLEOS_GATE_SEED:-}" != 0 ] || return 0
   local seed_py
   if [ "${OS:-}" = Windows_NT ]; then seed_py="${NUCLEOS_HEAVY_PYTHON:-python}"; else seed_py="${NUCLEOS_HEAVY_PYTHON:-python3}"; fi
-  "$seed_py" "$repo_root/scripts/gate_seed.py" "$NUCLEOS_TARGET_DIR" || true
+  "$seed_py" "$repo_root/scripts/gate_seed.py" "$NUCLEOS_TARGET_DIR" "${1:-check}" || true
   return 0
 }
 
 gate_build_args() {
   gate_args=()
-  gate_seed_target
+  gate_seed_target "${1:-}"
   [ -n "${NUCLEOS_TARGET_DIR:-}" ] && gate_args+=(--target-dir "$NUCLEOS_TARGET_DIR")
   [ -n "${NUCLEOS_GATE_JOBS:-}" ] && gate_args+=(-j "$NUCLEOS_GATE_JOBS")
   return 0
+}
+
+# gate_tauri_target sets `tauri_td` (flags) so the shell/src-tauri steps build into ONE shared
+# directory outside every worktree, not each worktree's own ~4.5 GB `shell/src-tauri/target`
+# (measured 2026-12-05: ~20 worktrees held ~90 GB). `--target-dir` beats the crate's own
+# `.cargo/config.toml` target-dir. Concurrent builds are safe: the toolchain takes its file lock on
+# the target dir ("Blocking waiting for file lock on build directory"), so two gates queue instead
+# of corrupting each other, and the crate's own artifacts are keyed by its path, so worktrees do not
+# reuse each other's. NUCLEOS_SHELL_TARGET_DIR overrides the location; NUCLEOS_DEV_HOME is the dev home.
+gate_tauri_target() {
+  local d="${NUCLEOS_SHELL_TARGET_DIR:-}"
+  if [ -z "$d" ]; then
+    if [ -n "${NUCLEOS_DEV_HOME:-}" ]; then d="$NUCLEOS_DEV_HOME/cargo-target-shell"
+    elif [ "${OS:-}" = Windows_NT ]; then d="C:/nucleos-dev/cargo-target-shell"
+    else d="${TMPDIR:-/tmp}/nucleos-cargo-target-shell"; fi
+  fi
+  tauri_td=(--target-dir "$d")
 }
 
 gate_threads() {
@@ -585,7 +603,7 @@ if [ "$target" = core ] || [ "$target" = all ]; then
 
   run "core: fmt"    . cargo fmt --all -- --check
   # `cargo fmt` compiles nothing and takes no --target-dir, so it needs no flag.
-  gate_build_args
+  gate_build_args check,test
   # NUCLEOS_GATE_SKIP_CLIPPY=1: the verify executor sets it on a test unit whose group's check unit
   # (the same clippy) already passed for this very tree; running it again costs ~6.5 minutes twice.
   if [ "${NUCLEOS_GATE_SKIP_CLIPPY:-}" = 1 ]; then
@@ -750,10 +768,11 @@ if [ "$target" = tauri ] || [ "$target" = all ]; then
       failures="$failures  shell/src-tauri: frontend build failed"$'\n'
     fi
   fi
+  gate_tauri_target
   if [ -d shell/dist ]; then
     run "shell/src-tauri: fmt"    shell/src-tauri cargo fmt --all -- --check
-    run "shell/src-tauri: clippy" shell/src-tauri cargo clippy --all-targets -- -D warnings
-    run "shell/src-tauri: test"   shell/src-tauri cargo test
+    run "shell/src-tauri: clippy" shell/src-tauri cargo clippy "${tauri_td[@]}" --all-targets -- -D warnings
+    run "shell/src-tauri: test"   shell/src-tauri cargo test "${tauri_td[@]}"
   fi
   # The voice pillar's Rust side (voice.rs, voice_capture.rs, dictation.rs): its decisions are pure
   # and tested, so this one has to run wherever the crate can compile -- including a checkout with
@@ -761,10 +780,10 @@ if [ "$target" = tauri ] || [ "$target" = all ]; then
   # be a directory, so without a built frontend it is pointed at the tracked icons folder for this
   # run alone (tauri-build reads TAURI_CONFIG as a merge patch); a built one is used as it is.
   if [ -d shell/dist ]; then
-    run "shell/src-tauri: voice test" . cargo test --manifest-path shell/src-tauri/Cargo.toml
+    run "shell/src-tauri: voice test" . cargo test "${tauri_td[@]}" --manifest-path shell/src-tauri/Cargo.toml
   else
     TAURI_CONFIG='{"build":{"frontendDist":"icons"}}' \
-      run "shell/src-tauri: voice test" . cargo test --manifest-path shell/src-tauri/Cargo.toml
+      run "shell/src-tauri: voice test" . cargo test "${tauri_td[@]}" --manifest-path shell/src-tauri/Cargo.toml
   fi
 fi
 
@@ -906,9 +925,9 @@ if [ "$target" = security ]; then
   fi
 fi
 
-# The build broker's own tests (scripts/heavy.py and its hook). Not in `all`: they take about six
-# minutes, almost all of it real waiting on queues, locks and child processes, and they cover a
-# tool only the owner's machine runs; CI runs this target on its own Windows leg.
+# The build broker's own tests (scripts/heavy.py, its hook and its watch screens). Not in `all`:
+# they take about six minutes, almost all of it real waiting on queues, locks and child processes,
+# and they cover a tool only the owner's machine runs; CI runs this target on its own Windows leg.
 if [ "$target" = broker ]; then
   py=""
   for candidate in python3 python; do
@@ -922,7 +941,7 @@ if [ "$target" = broker ]; then
     failures="$failures  broker: python not installed"$'\n'
   else
     # NUCLEOS_HEAVY_LOCAL: the code under test is this checkout's broker, not master's staged one.
-    NUCLEOS_HEAVY_LOCAL=1 run "broker: tests" . "$py" -m unittest discover -s scripts/heavy_tests -p 'test_heavy_*.py'
+    NUCLEOS_HEAVY_LOCAL=1 run "broker: tests" . "$py" -m unittest discover -s scripts/heavy_tests -p 'test_*.py'
   fi
 fi
 
@@ -945,7 +964,7 @@ if [ "$target" = sandbox ]; then
       print_summary
       exit "$?" ;;
   esac
-  gate_build_args
+  gate_build_args build
   run "sandbox: probe" . cargo run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon --bin nucleos-core -- --sandbox-probe
   if [ -n "$failures" ] || [ -n "$unadmitted" ]; then
     # Not left to `run`: its keep-going mode would still start them.

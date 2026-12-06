@@ -56,5 +56,23 @@ class PlainBegin(unittest.TestCase):
         self.assertEqual(counts["core/src/verify/postgate.rs"], 2)
 
 
+class RetriedWrites(unittest.TestCase):
+    def test_a_site_without_the_retry_is_refused_and_a_comment_does_not_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "core" / "src"
+            src.mkdir(parents=True)
+            (src / "x.rs").write_text(
+                "// storage::retry_write(\nfn a() { crate::storage::retry_write(|| q()); }\n",
+                encoding="utf-8",
+            )
+            check = ci.retried_write_problems
+            self.assertEqual(check(Path(tmp), {"core/src/x.rs": 1}), [])
+            self.assertEqual(len(check(Path(tmp), {"core/src/x.rs": 2})), 1)
+            self.assertEqual(len(check(Path(tmp), {"core/src/gone.rs": 1})), 1)
+
+    def test_the_real_tree_keeps_its_retried_writes(self):
+        self.assertEqual(ci.retried_write_problems(ci.ROOT), [])
+
+
 if __name__ == "__main__":
     unittest.main()
