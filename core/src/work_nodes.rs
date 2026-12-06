@@ -2869,7 +2869,10 @@ mod tests {
         let again = child_args(&root, "leaf", "A-again", &["a/**"]);
 
         let refused = open(&pool, None, &limits, &again).await;
-        assert!(matches!(refused, Err(NodeError::Conflict(_))), "{refused:?}");
+        assert!(
+            matches!(refused, Err(NodeError::Conflict(_))),
+            "{refused:?}"
+        );
 
         let mut job = store::load(&pool, JOB).await.unwrap().unwrap();
         job.manifest.branches.get_mut("b").unwrap().state = "dropped".to_owned();
