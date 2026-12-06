@@ -2408,9 +2408,9 @@ mod tests {
     /// The roster is the product's file, so it sits where the workflow library sits.
     ///
     /// This asserts the absence as hard as the presence. The workflow state dir (and the
-    /// legacy `.ai/`) is inside one checkout, and a daemon that reads its roster from there has a different council
-    /// per working copy and none at all when started from anywhere else. A refactor that reaches
-    /// for a repo-relative path fails here.
+    /// legacy `.ai/`) is inside one checkout, and a daemon that reads its roster from there has a
+    /// different council per working copy and none at all when started from anywhere else. A
+    /// refactor that reaches for a repo-relative path fails here.
     #[test]
     fn the_roster_lives_beside_the_workflow_library_and_not_in_ai() {
         let Some(path) = config_path() else {

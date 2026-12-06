@@ -33,8 +33,8 @@ pub(super) async fn announce_park(pool: &SqlitePool, tree_id: &str, question: &s
 /// the feed from the last hour. Read from the feed, so a restart does not forget it. A failed read
 /// says no: a repeated notice is better than a lost one.
 async fn announced_recently(pool: &SqlitePool, tree_id: &str, summary: &str) -> bool {
-    let since =
-        chrono::Utc::now() - chrono::Duration::minutes(super::decisions::ANNOUNCE_DEDUP_MINUTES);
+    let since = chrono::Utc::now()
+        - chrono::Duration::minutes(super::decisions::ANNOUNCE_DEDUP_MINUTES);
     let rows: Result<Vec<(String, String)>, _> = sqlx::query_as(
         "SELECT summary, created_at FROM feed WHERE kind = ? AND summary LIKE ?          ORDER BY id DESC LIMIT 200",
     )
