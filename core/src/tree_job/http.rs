@@ -1801,32 +1801,37 @@ mod tests {
         assert_eq!(live, 1);
     }
 
-    /// What the project counts for `count` gating leaves with no live run, all on one gate ticket.
-    async fn live_with_gate_only(count: usize) -> usize {
+    #[tokio::test]
+    async fn a_gating_branch_with_a_queued_only_gate_holds_no_global_slot() {
+        // The enqueued gate run has not started: it waits in the broker and consumes nothing.
+        assert_eq!(live_with_gate_unit("queued").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_gating_branch_with_a_running_gate_holds_a_global_slot() {
+        assert_eq!(live_with_gate_unit("running").await, 1);
+    }
+
+    /// What the project counts for one gating leaf with no live run whose gate ticket's only unit
+    /// has the `verify_runs` status `status`.
+    async fn live_with_gate_unit(status: &str) -> usize {
         let state = test_state().await;
         let ticket = in_flight_ticket(&state.pool).await;
-        let mut branches = live_branches(count, "gating", CORE);
-        for (index, gating) in branches.iter_mut().enumerate() {
-            // A node id with no live run: without one the leaf would be mid-open.
-            gating.node_id = Some(format!("gate-only-{index}"));
-            gating.extra.insert(
-                "gate_ticket".to_owned(),
-                json!({ "ticket": ticket, "head": "h" }),
-            );
-        }
-        seed_job(&state.pool, JOB, "open", branches, &[]).await;
+        sqlx::query("UPDATE verify_runs SET status = ?")
+            .bind(status)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let mut gating = with_node(branch(BRANCH, "gating", CORE, &[CODE_PATH], None), NODE);
+        gating.extra.insert(
+            "gate_ticket".to_owned(),
+            json!({ "ticket": ticket, "head": "h" }),
+        );
+        seed_job(&state.pool, JOB, "open", vec![gating], &[]).await;
+        // Its run ended, the gate is what still consumes capacity.
+        give_node_a_run(&state.pool, NODE, "completed").await;
 
         project_live_branches(&state.pool, &project_root()).await
-    }
-
-    #[tokio::test]
-    async fn a_gating_branch_with_only_a_ticket_in_flight_holds_no_global_slot() {
-        assert_eq!(live_with_gate_only(1).await, 0);
-    }
-
-    #[tokio::test]
-    async fn gate_only_branches_beyond_the_global_cap_hold_slots_again() {
-        assert_eq!(live_with_gate_only(5).await, 1);
     }
 
     #[test]
