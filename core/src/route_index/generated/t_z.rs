@@ -480,6 +480,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_memo",
     },
     RouteEntry {
+        method: "POST",
+        path: "/voice/turns/synthetic",
+        purpose: "Text the core says itself (discard question, `create` confirmation, degradation notice) becomes a turn with no owner question; the speech route above then speaks it.",
+        body: Body::Shapeless("SyntheticTurnRequest"),
+        handler: "post_synthetic_turn",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/voice/turns/{turn_id}/detail/{index}",
+        purpose: "The long half of a two-field answer, synthesized only on an explicit \"read me that\".",
+        body: Body::None,
+        handler: "get_turn_detail_speech",
+    },
+    RouteEntry {
         method: "GET",
         path: "/voice/turns/{turn_id}/speech/{index}",
         purpose: "One unit of a turn's answer, as audio.",
