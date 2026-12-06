@@ -21,6 +21,7 @@ use sqlx::SqlitePool;
 
 use super::dep_path;
 use super::model::SpecStatus;
+use super::stale_park_landed;
 use super::store::{StoreError, normalize_question};
 use crate::tree_job::branch_dropped;
 
@@ -36,6 +37,7 @@ pub enum Reason {
     WaitsForSibling,
     DependencyResolved,
     BranchDropped,
+    TreeWorkLanded,
 }
 
 impl Reason {
@@ -50,14 +52,16 @@ impl Reason {
             Reason::WaitsForSibling => "waits_for_sibling",
             Reason::DependencyResolved => "dependency_resolved",
             Reason::BranchDropped => "branch_dropped",
+            Reason::TreeWorkLanded => "tree_work_landed",
         }
     }
 
     /// The name a close is attributed to: `rule:<name>`. The name is the reason's own spelling,
-    /// except for the `dep_path_form` rule.
+    /// except for the `dep_path_form` and `stale_park_landed` rules.
     fn actor(self) -> String {
         let name = match self {
             Reason::DependencyResolved => "dep_path_form",
+            Reason::TreeWorkLanded => "stale_park_landed",
             other => other.as_str(),
         };
         format!("rule:{name}")
@@ -283,6 +287,10 @@ pub async fn run_rules(pool: &SqlitePool, backlog_cleanup: bool) -> Result<RunRe
     if has_decisions(pool).await? {
         for _ in 0..branch_dropped::close_dropped(pool, &report.run_id).await? {
             report.closed(Reason::BranchDropped);
+        }
+        // Before the stale park dedup, so no copy is closed pointing at a keeper closed here.
+        for _ in 0..stale_park_landed::close_landed(pool, &report.run_id).await? {
+            report.closed(Reason::TreeWorkLanded);
         }
         triage_decisions(pool, backlog_cleanup, &mut report).await?;
     }

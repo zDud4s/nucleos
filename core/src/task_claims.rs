@@ -14,6 +14,8 @@
 
 use serde::Serialize;
 
+pub mod approve_merges_route;
+pub mod approved_merges;
 pub mod approved_paths;
 pub mod autoclose;
 pub mod branch_gc;
