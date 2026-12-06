@@ -2788,8 +2788,15 @@ mod tests {
     /// An open branch with no node and no refusal may be a start still in flight.
     #[tokio::test]
     async fn an_open_branch_not_refused_keeps_its_slot() {
-        let (state, app, caller, _repo) = one_slot_tree().await;
+        let (state, app, caller, repo) = one_slot_tree().await;
         ghost(&state, &app, Some(&caller), "first", &["core/first/**"]).await;
+        // Once "first" exists the root only waits on its children and holds no slot, so the ghost
+        // alone must fill the cap: narrow it to one now (before, the root alone would fill it).
+        std::fs::write(
+            repo.path.join(".nucleos/workflow/speed.yaml"),
+            "tree:\n  floor_gb: 0\n  max_live_branches: 1\n  max_live_leaves: 12\n",
+        )
+        .unwrap();
 
         let (status, refused) = post(
             &app,
