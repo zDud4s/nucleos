@@ -2321,11 +2321,7 @@ mod tests {
         let (dir, first) = hold_queued(&ex, root.path(), 1);
         let second = warm::StartMarker::new(root.path(), "proj", 2).unwrap();
         second.reset().unwrap();
-        ex.lock()
-            .queued
-            .get_mut(&dir)
-            .unwrap()
-            .push(second.clone());
+        ex.lock().queued.get_mut(&dir).unwrap().push(second.clone());
         touch(&first, ".seen");
         touch(&second, ".seen");
         touch(&second, ".started");
@@ -2456,7 +2452,10 @@ mod tests {
 
         assert_eq!(ex.lock().queued[&dir], vec![new.clone()]);
         assert!(new.has_started(), "the new claim's files survive");
-        assert!(!ex.try_reserve_removal(&dir), "the new claim still pins the dir");
+        assert!(
+            !ex.try_reserve_removal(&dir),
+            "the new claim still pins the dir"
+        );
     }
 
     #[tokio::test]
@@ -2501,8 +2500,11 @@ mod tests {
         let make = |id: &str| {
             let dir = root.path().join("warm/proj").join(id);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(warm::MARKER_WORKTREE), wt.path().to_string_lossy().as_ref())
-                .unwrap();
+            std::fs::write(
+                dir.join(warm::MARKER_WORKTREE),
+                wt.path().to_string_lossy().as_ref(),
+            )
+            .unwrap();
             std::fs::write(dir.join(warm::MARKER_USED), "10").unwrap();
             std::fs::write(dir.join("data"), vec![0u8; 100]).unwrap();
             dir

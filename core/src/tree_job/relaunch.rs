@@ -290,7 +290,7 @@ const SESSION_KEPT_PROMPT: &str = "Your session is continued as it was: the node
 
 /// Whether a transcript of `fill` tokens is small enough to continue: strictly below half of the
 /// leaf budget, so the continued session keeps room to finish. The rest restarts cold.
-pub(super) fn fits_for_resume(fill: i64, leaf_budget: i64) -> bool {
+pub(crate) fn fits_for_resume(fill: i64, leaf_budget: i64) -> bool {
     fill > 0 && fill * 2 < leaf_budget
 }
 
@@ -347,7 +347,7 @@ async fn resumable_session(
 /// tree runs: the engine must declare `resume` and the launch path must be able to hold the run to
 /// that engine (`node_run::keep_engine`), since an id only the engine that wrote it can read. A run
 /// with no recorded runner ran on the default one.
-fn session_resumes_here(runner: Option<&str>) -> bool {
+pub(crate) fn session_resumes_here(runner: Option<&str>) -> bool {
     let engine = runner.unwrap_or(crate::engines::CLAUDE);
     crate::engines::adapters::engine_facts::node_resume_supported(engine)
         && crate::agents::capabilities::can_resume(engine)
