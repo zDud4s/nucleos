@@ -1924,7 +1924,9 @@ integration_steps:
     /// A map with two groups, `feature` (the branch's file) and `other` (what master changes).
     fn commit_two_group_map(repo: &Path, command: &str) {
         let group = |name: &str, path: &str| {
-            format!("    {name}:\n      paths: [{path}]\n      check: {command}\n      command: {command}\n")
+            format!(
+                "    {name}:\n      paths: [{path}]\n      check: {command}\n      command: {command}\n"
+            )
         };
         std::fs::write(
             repo.join(crate::tests_map::MAP_FILE),
@@ -1973,8 +1975,10 @@ integration_steps:
         let _env = WorktreeRootEnv::set(roots.path());
         commit_two_group_map(&repo, GREEN_GATE);
         master_moves(&repo);
-        write_autopilot_rules(&format!("{BOTH_SWITCHES}gate_command: {gate_command}
-"));
+        write_autopilot_rules(&format!(
+            "{BOTH_SWITCHES}gate_command: {gate_command}
+"
+        ));
         let pool = crate::testdb::fresh_pool().await;
         roster(&pool, &repo).await;
         let executor = if drained {

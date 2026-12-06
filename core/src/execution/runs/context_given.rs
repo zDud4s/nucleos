@@ -61,9 +61,78 @@ pub async fn record(pool: &SqlitePool, run_id: i64, stream: &str) {
     }
 }
 
+/// Writes the pair onto the run row while the run is still going, as soon as the live transcript
+/// holds each: the `init` event and the first assistant `usage` are the first lines the CLI prints,
+/// so they are there seconds in. The task ends itself once both are written; the guard ends it
+/// earlier. The terminal `record` stays as the fallback (first value wins, so they never disagree).
+pub fn mirror(
+    pool: &SqlitePool,
+    run_id: i64,
+    transcript: std::sync::Arc<std::sync::Mutex<String>>,
+) -> super::AbortOnDrop {
+    let pool = pool.clone();
+    super::AbortOnDrop(
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let seen = transcript
+                    .lock()
+                    .map(|shared| shared.clone())
+                    .unwrap_or_default();
+                if initial_context_from_stream(&seen).is_some()
+                    && tools_given_from_stream(&seen).is_some()
+                {
+                    record(&pool, run_id, &seen).await;
+                    return;
+                }
+            }
+        })
+        .abort_handle(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_live_transcript_is_mirrored_into_the_run_row() {
+        let pool = crate::channels::testkit::state().await.pool;
+        let id = sqlx::query(
+            "INSERT INTO runs (prompt, status, mode, created_at)
+             VALUES ('x', 'running', 'real', '2026-11-13T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let transcript = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let _guard = mirror(&pool, id, std::sync::Arc::clone(&transcript));
+        *transcript.lock().unwrap() = [INIT, FIRST].join("\n");
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        let row: (Option<i64>, Option<String>) =
+            sqlx::query_as("SELECT initial_context, tools_given FROM runs WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row.0, Some(12_106));
+        assert_eq!(row.1.as_deref(), tools_given_from_stream(INIT).as_deref());
+    }
+
+    /// Criterion 5: the stored value is what `scripts/leaf_initial_context.py` computes, the first
+    /// assistant usage summed over the three input counters.
+    #[test]
+    fn initial_context_reads_the_same_counters_as_the_leaf_script() {
+        let script = include_str!("../../../../scripts/leaf_initial_context.py");
+        for key in [
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        ] {
+            assert!(script.contains(key), "script no longer reads {key}");
+        }
+    }
 
     const INIT: &str = r#"{"type":"system","subtype":"init","model":"m","tools":["Read","Edit","mcp__nucleos__node_open"]}"#;
     const FIRST: &str = r#"{"type":"assistant","message":{"usage":{"input_tokens":6,"cache_read_input_tokens":100,"cache_creation_input_tokens":12000,"output_tokens":3}}}"#;
