@@ -3721,6 +3721,41 @@ def _own_target_dir_config(argv: list[str], root: str, cwd: str | None) -> bool:
             return False
 
 
+MIN_FREE_GB_DEFAULT = 20.0  # gate_seed.py seeds from 10 GB; a debug build needs more headroom
+
+
+def disk_floor_check(argv: list[str], root: str | None = None) -> str | None:
+    """Free-disk preflight (#680): a cargo build/test job whose target dir sits on a drive with
+    less than NUCLEOS_HEAVY_MIN_FREE_GB (default 20, 0 = off) free must not start: it died
+    half-way with os error 112 / Errno 28 and corrupted the broker's own writes. Returns the
+    one-line refusal, or None. NUCLEOS_HEAVY_FAKE_FREE_GB fakes the free space (tests). Fails
+    open: a drive that cannot be measured never blocks."""
+    try:
+        if not _is_cargo(argv) or _cargo_subcommand(argv) in _NO_TD_SUBCOMMANDS:
+            return None
+        raw = os.environ.get("NUCLEOS_HEAVY_MIN_FREE_GB")
+        floor = float(raw) if raw not in (None, "") else MIN_FREE_GB_DEFAULT
+        if floor <= 0:
+            return None
+        flagged = _flag_values(_cargo_args(argv), "--target-dir")
+        td = ((flagged[-1] if flagged else None) or os.environ.get("CARGO_TARGET_DIR")
+              or os.environ.get("CARGO_BUILD_TARGET_DIR")
+              or injected_target_dir(argv, root or os.getcwd()) or os.getcwd())
+        probe = Path(td).absolute()
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        fake = os.environ.get("NUCLEOS_HEAVY_FAKE_FREE_GB")
+        free = float(fake) if fake else shutil.disk_usage(str(probe)).free / 1024 ** 3
+        if free >= floor:
+            return None
+        drive = probe.drive or str(probe)
+        return (f"heavy: only {free:.1f} GB free on {drive} (target dir {td}), below the "
+                f"{floor:g} GB floor; nothing was compiled - free space or set "
+                "NUCLEOS_HEAVY_MIN_FREE_GB (0 = off)")
+    except Exception:
+        return None
+
+
 def injected_target_dir(argv: list[str], root: str, cwd: str | None = None) -> str | None:
     """Whether a cargo child that named no target dir gets one from the broker's pool: the
     root the pool dirs live in when it does, else None. WHICH pool dir is decided by a lease
@@ -4576,6 +4611,10 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     if not argv:
         sys.stderr.write("heavy: no command given\n")
         return 2
+    refusal = disk_floor_check(argv)
+    if refusal:
+        sys.stderr.write(refusal + "\n")
+        return EXIT_QUEUE_TIMEOUT  # transient: the gate requeues the unit instead of failing it
     env = None
     warm = os.environ.get("NUCLEOS_HEAVY_WARM") == "1"
 
@@ -5077,8 +5116,11 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         row.pop("cls", None)
     # Register and log BEFORE releasing: the lock's next owner reads the registry the moment
     # it holds the lock, and must see what this run just built.
-    if fp is not None:
-        _record_fingerprint(directory, fp, root, code, stats)
+    try:
+        if fp is not None:
+            _record_fingerprint(directory, fp, root, code, stats)
+    except Exception as exc:  # a full disk must never change the job's exit code
+        sys.stderr.write(f"heavy: could not record the fingerprint: {exc}\n")
     append_log(row, directory)
     _release_all(directory, lock_hash, holding, lease)
     try:
