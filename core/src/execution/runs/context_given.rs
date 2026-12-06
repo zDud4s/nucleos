@@ -61,6 +61,15 @@ pub async fn record(pool: &SqlitePool, run_id: i64, stream: &str) {
     }
 }
 
+/// Aborts the mirror task when the run body that holds it is left by any path.
+pub struct MirrorGuard(tokio::task::AbortHandle);
+
+impl Drop for MirrorGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Writes the pair onto the run row while the run is still going, as soon as the live transcript
 /// holds each: the `init` event and the first assistant `usage` are the first lines the CLI prints,
 /// so they are there seconds in. The task ends itself once both are written; the guard ends it
@@ -69,9 +78,9 @@ pub fn mirror(
     pool: &SqlitePool,
     run_id: i64,
     transcript: std::sync::Arc<std::sync::Mutex<String>>,
-) -> super::AbortOnDrop {
+) -> MirrorGuard {
     let pool = pool.clone();
-    super::AbortOnDrop(
+    MirrorGuard(
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
