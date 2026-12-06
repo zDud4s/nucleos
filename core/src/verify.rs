@@ -3995,7 +3995,11 @@ tests:
         assert_eq!(narrow.verdict.as_deref(), Some("passed"), "{narrow:?}");
         let unit = &narrow.units[0];
         assert_eq!(unit.argv, ["git", "--version", "test(/^a::/)"]);
-        assert_eq!(unit.status, verify_runs::STATUS_SKIPPED_CACHED, "{narrow:?}");
+        assert_eq!(
+            unit.status,
+            verify_runs::STATUS_SKIPPED_CACHED,
+            "{narrow:?}"
+        );
         assert_eq!(unit.cached_from, Some(ran), "{narrow:?}");
     }
 
@@ -4031,7 +4035,11 @@ tests:
             ["git", "version", "--build-options", "test(/^a::/)"]
         );
         assert_eq!(unit.cached_from, None, "{narrow:?}");
-        assert_ne!(unit.status, verify_runs::STATUS_SKIPPED_CACHED, "{narrow:?}");
+        assert_ne!(
+            unit.status,
+            verify_runs::STATUS_SKIPPED_CACHED,
+            "{narrow:?}"
+        );
     }
 
     #[tokio::test]

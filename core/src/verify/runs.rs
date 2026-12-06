@@ -359,7 +359,8 @@ pub async fn enqueue(pool: &SqlitePool, request: &Request, now_ms: i64) -> sqlx:
     // Cross-worktree join candidates are resolved here, before the write lock: `clean_tree_id`
     // shells out to git, and nothing inside the transaction may spawn a process.
     let mut verified_ids: Vec<i64> = Vec::new();
-    if let (Some(own_tree), Some(fingerprint)) = (own_tree.as_deref(), request.fingerprint.as_ref()) {
+    if let (Some(own_tree), Some(fingerprint)) = (own_tree.as_deref(), request.fingerprint.as_ref())
+    {
         let candidates: Vec<(i64, String)> = sqlx::query_as(
             "SELECT id, worktree FROM verify_runs WHERE status = 'running' \
              AND project_id IS ? AND worktree <> ? AND group_name IS ? AND kind IS ? \
