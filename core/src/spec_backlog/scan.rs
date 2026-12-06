@@ -1,4 +1,5 @@
-//! Discovery of spec files under `<state_dir>/specs/`. Specs are read-only inputs to the backlog.
+//! Discovery of spec files under `<state_dir>/specs/` and, until its removal is decided, a project's
+//! legacy `.ai/specs/`. Specs are read-only inputs to the backlog, and `.ai/` is never written.
 
 use std::fs;
 use std::path::PathBuf;
@@ -7,6 +8,7 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use super::model::{Spec, SpecStatus};
+use super::rekey::{LEGACY_SPECS_PREFIX, STATE_SPECS_PREFIX, rekey_legacy_specs};
 use super::store::{StoreError, upsert_by_path};
 
 /// Start of the reason a scan gives a spec whose file is gone; a spec carrying it is found again
@@ -62,10 +64,17 @@ fn hex_sha(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Maps a stored `<state_dir>/specs/X` path to its file under the state dir. Any other stored
-/// path, or a scan without a state dir, maps to `None`.
+/// The file behind a stored path: `<state_dir>/specs/X` under the state dir, a legacy
+/// `.ai/specs/X` (for reading only) under the project root. Any other path, or a missing root,
+/// maps to `None`.
 pub fn resolve_stored_path(roots: &ScanRoots, stored: &str) -> Option<PathBuf> {
-    stored.strip_prefix("<state_dir>/specs/").and_then(|path| {
+    if let Some(path) = stored.strip_prefix(LEGACY_SPECS_PREFIX) {
+        return roots
+            .project_root
+            .as_ref()
+            .map(|root| root.join(".ai").join("specs").join(path));
+    }
+    stored.strip_prefix(STATE_SPECS_PREFIX).and_then(|path| {
         roots
             .state_dir
             .as_ref()
@@ -88,12 +97,20 @@ pub async fn scan(
     project_id: Option<&str>,
     roots: &ScanRoots,
 ) -> Result<ScanReport, ScanError> {
-    // Specs live only under `<state_dir>/specs/`; a project's `.ai/specs` is not read.
+    // Ahead of discovery and of the abandon pass, so a moved spec keeps its row instead of being
+    // abandoned under the old path and registered afresh under the new one.
+    rekey_legacy_specs(pool, project_id, roots).await?;
+    // The state dir first: a legacy file with a twin there is shadowed by it.
     let mut files = Vec::new();
     if let Some(root) = &roots.state_dir {
-        files.push((root.join("specs"), "<state_dir>/specs/".to_owned()));
+        files.push((root.join("specs"), STATE_SPECS_PREFIX.to_owned()));
     }
-    let mut discovered = Vec::new();
+    if let Some(root) = &roots.project_root {
+        let legacy = root.join(".ai").join("specs");
+        files.push((legacy, LEGACY_SPECS_PREFIX.to_owned()));
+    }
+    let mut discovered: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut shadowed = std::collections::HashSet::new();
     // Prefixes whose directory was read, including empty directories: only specs under these can
     // be told to be gone.
     let mut read_prefixes: Vec<String> = Vec::new();
@@ -111,6 +128,11 @@ pub async fn scan(
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
+            let twin = format!("{STATE_SPECS_PREFIX}{name}");
+            if prefix == LEGACY_SPECS_PREFIX && discovered.iter().any(|(s, _, _)| *s == twin) {
+                shadowed.insert(format!("{prefix}{name}"));
+                continue;
+            }
             discovered.push((format!("{prefix}{name}"), path, name));
         }
     }
@@ -174,6 +196,12 @@ pub async fn scan(
                 .any(|prefix| spec.path.starts_with(prefix.as_str()));
             if read
                 && !found.contains(&spec.path)
+                && !shadowed.contains(&spec.path)
+                // A legacy row a re-key conflict left behind waits for its owner.
+                && !spec
+                    .path
+                    .strip_prefix(LEGACY_SPECS_PREFIX)
+                    .is_some_and(|name| found.contains(&format!("{STATE_SPECS_PREFIX}{name}")))
                 && !matches!(spec.status, SpecStatus::Done | SpecStatus::Abandoned)
             {
                 let reason = format!("{GONE_REASON_PREFIX}{}", spec.path);
@@ -565,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_stored_path_maps_only_the_state_dir() {
+    fn resolve_stored_path_maps_both_roots() {
         let legacy_path = ".ai/specs/x.md";
         let state_path = "<state_dir>/specs/x.md";
         let state_file = Path::new("state").join("specs").join("x.md");
@@ -575,8 +603,11 @@ mod tests {
             resolve_stored_path(&both, state_path),
             Some(state_file.clone())
         );
-        // A legacy `.ai/specs` path maps nowhere, even with a project root.
-        assert_eq!(resolve_stored_path(&both, legacy_path), None);
+        let legacy_file = Path::new("proj").join(".ai").join("specs").join("x.md");
+        assert_eq!(
+            resolve_stored_path(&both, legacy_path),
+            Some(legacy_file.clone())
+        );
 
         let no_project = ScanRoots {
             project_root: None,
@@ -592,7 +623,11 @@ mod tests {
             state_dir: None,
         };
         assert_eq!(resolve_stored_path(&no_state, state_path), None);
-        assert_eq!(resolve_stored_path(&no_state, legacy_path), None);
+        assert_eq!(
+            resolve_stored_path(&no_state, legacy_path),
+            Some(legacy_file)
+        );
+        assert_eq!(resolve_stored_path(&no_project, legacy_path), None);
     }
 
     #[tokio::test]
@@ -723,30 +758,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_scan_ignores_a_legacy_ai_specs_directory() {
+    async fn the_scan_reads_a_legacy_ai_specs_directory_without_writing_it() {
         let pool = crate::testdb::fresh_pool().await;
         let project = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
-        write_file(&project_specs(project.path()), "x.md", b"# Legacy\n");
-        fs::create_dir_all(state_specs(state.path())).unwrap();
+        let body: &[u8] = b"# Legacy\nEstado: por fazer\n";
+        write_file(&project_specs(project.path()), "x.md", body);
+        write_file(&project_specs(project.path()), "twin.md", b"# Old\n");
+        write_file(&state_specs(state.path()), "twin.md", b"# New\n");
 
         let report = scan(&pool, PROJECT, &roots_at(project.path(), state.path()))
             .await
             .unwrap();
 
-        assert!(report.specs.is_empty());
-        assert_eq!(report.new, 0);
-        assert!(
-            get_spec(&pool, &spec_id(PROJECT, ".ai/specs/x.md"))
-                .await
-                .unwrap()
-                .is_none()
+        let mut paths: Vec<&str> = report.specs.iter().map(|s| s.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, [".ai/specs/x.md", "<state_dir>/specs/twin.md"]);
+        assert_eq!(
+            fs::read(project_specs(project.path()).join("x.md")).unwrap(),
+            body
         );
         let rows = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM specs")
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(rows, 0);
+        assert_eq!(rows, 2);
     }
 
     #[tokio::test]
