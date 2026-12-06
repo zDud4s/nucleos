@@ -2710,7 +2710,7 @@ mod tests {
         assert!(job.manifest.branches["notes"].node_id.is_some());
     }
 
-    /// A tree with room for one branch beside its root, so a single leftover fills it.
+    /// A tree with room for one leaf (the root is no leaf and takes no slot), so a single leftover fills it.
     async fn one_slot_tree() -> (AppState, Router, String, Repo) {
         let (state, app, caller, repo) = tree().await;
         std::fs::write(
@@ -2798,9 +2798,13 @@ mod tests {
         )
         .await;
 
-        assert_eq!(status, StatusCode::CONFLICT, "{refused:?}");
+        // The per-tree cap is a wait: the start is queued, not refused, and the slot stays held.
+        assert_eq!(status, StatusCode::OK, "{refused:?}");
+        assert_eq!(refused["pending"], true, "{refused:?}");
         assert!(refused.to_string().contains("max_live_branches"));
-        assert!(job_of(&state).await.manifest.branches.contains_key("first"));
+        let job = job_of(&state).await;
+        assert!(job.manifest.branches.contains_key("first"));
+        assert!(!job.manifest.branches.contains_key("second"));
     }
 
     #[tokio::test]

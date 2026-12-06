@@ -265,7 +265,6 @@ pub(crate) fn slot_candidates(manifest: &Manifest) -> Vec<&Branch> {
 }
 
 /// [`slot_candidates`] counted, with no look at the database.
-#[cfg(test)]
 pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
     slot_candidates(manifest).len()
 }
