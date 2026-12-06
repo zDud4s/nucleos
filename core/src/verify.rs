@@ -90,6 +90,21 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often `wait_ticket` re-reads a ticket that is not done yet.
 const WAIT_POLL: Duration = Duration::from_millis(250);
 
+/// The delay before the next poll of a waiter that has waited `waited` so far: `base` for the first
+/// ten seconds, so a short run is seen at once, then slower. Every unit and ticket has a detached
+/// waiter that lives until it finishes (up to `SETTLE_LIMIT`), and each poll is several queries;
+/// at a flat 500 ms a few hundred queued units kept the whole 12-connection pool busy and starved
+/// every other caller ("pool timed out", 14k log lines in one night).
+fn poll_delay(base: Duration, waited: Duration) -> Duration {
+    if waited < Duration::from_secs(10) {
+        base
+    } else if waited < Duration::from_secs(120) {
+        base * 4
+    } else {
+        base * 10
+    }
+}
+
 /// How long `POST /verify` and `POST /verify/status` hold a caller that asked to wait.
 ///
 /// Short on purpose: the verdict of a ticket is pushed when it is done (see `wake.rs`), so a
@@ -841,7 +856,7 @@ pub async fn confirm_measured_tree(
             tracing::info!(ticket = id, "verify: gave up waiting to record a tree");
             return;
         }
-        tokio::time::sleep(SETTLE_POLL).await;
+        tokio::time::sleep(poll_delay(SETTLE_POLL, started.elapsed())).await;
     };
 
     let deadline = Instant::now() + OPERATION_TIMEOUT;
@@ -930,7 +945,7 @@ async fn settle(
             );
             return;
         }
-        tokio::time::sleep(SETTLE_POLL).await;
+        tokio::time::sleep(poll_delay(SETTLE_POLL, started.elapsed())).await;
     };
     if state.status != verify_runs::STATUS_PASSED {
         return;
@@ -1028,7 +1043,7 @@ pub async fn wait_ticket_with(
         if ticket.done || started.elapsed() >= deadline {
             return Ok(Some((ticket, caller)));
         }
-        tokio::time::sleep(WAIT_POLL).await;
+        tokio::time::sleep(poll_delay(WAIT_POLL, started.elapsed())).await;
     }
 }
 
@@ -1264,6 +1279,17 @@ tests:
             assert!(started.elapsed() < WAIT, "no green was cached in time");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    #[test]
+    fn poll_delay_is_fast_at_first_then_backs_off() {
+        let base = Duration::from_millis(500);
+        assert_eq!(poll_delay(base, Duration::from_secs(0)), base);
+        assert_eq!(poll_delay(base, Duration::from_secs(9)), base);
+        assert_eq!(poll_delay(base, Duration::from_secs(10)), base * 4);
+        assert_eq!(poll_delay(base, Duration::from_secs(119)), base * 4);
+        assert_eq!(poll_delay(base, Duration::from_secs(120)), base * 10);
+        assert_eq!(poll_delay(base, Duration::from_secs(86_000)), base * 10);
     }
 
     /// Long enough for `settle` (polling every 500 ms) to have seen a finished unit and decided.
