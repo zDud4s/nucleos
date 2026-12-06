@@ -621,8 +621,19 @@ pub(super) async fn release_git(state: &AppState, job_id: &str) -> Result<(), St
         let mut changed = false;
         let mut resumed = Vec::new();
         for (name, targets, seen) in waiting {
+            // A deletion does not move the landing branch, so an unchanged tip skips the full look
+            // only while every named branch still exists.
             if seen.as_deref() == Some(tip.as_str()) {
-                continue;
+                let mut all_exist = true;
+                for target in &targets {
+                    if !branch_exists(&root, target).await {
+                        all_exist = false;
+                        break;
+                    }
+                }
+                if all_exist {
+                    continue;
+                }
             }
             let mut facts = Vec::new();
             let mut pending = false;
