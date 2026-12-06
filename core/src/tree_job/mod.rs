@@ -66,6 +66,7 @@ mod pending_order;
 mod pending_start;
 mod registry_wait;
 mod relaunch;
+pub(crate) use relaunch::{fits_for_resume, session_resumes_here};
 pub mod report;
 mod rescue;
 mod retry;
