@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::ghosts::{clear_ghosts, is_ghost_of, same_shape};
+use super::ghosts::{clear_ghosts, is_ghost_of, mark_refused, same_shape};
 use super::http::{job_lock, refuse};
 use super::model::JOB_TERMINAL_STATE;
 use super::nested_prompt;
@@ -919,13 +919,21 @@ async fn start_branch(
 
     // 1. The branch, through the route that adds one: its replay, overlap and admission checks
     // are the ones a direct call gets, and nothing is stored when it refuses.
+    // A start already accepted as queued (its record is stored) keeps its right to the parent it was
+    // accepted under, even if that parent has parked waiting for it since.
+    let accepted_queued = job
+        .manifest
+        .extra
+        .get("pending_starts")
+        .and_then(|held| held.get(&name))
+        .is_some_and(|record| record["caller"].as_str() == Some(caller.as_str()));
     let added = match call(
         super::http::routes(),
         &state,
         format!("/trees/{id}/branches"),
         json!({
             "name": name, "paths": paths, "layer": layer, "base": base, "parent": parent,
-            "caller": caller,
+            "caller": caller, "queued": accepted_queued,
         }),
     )
     .await
@@ -1072,7 +1080,7 @@ async fn start_branch(
     let node_id = match &branch.node_id {
         Some(bound) => bound.clone(),
         None => {
-            let (node_id, found) = find_or_open_node(
+            let opened = find_or_open_node(
                 &state,
                 &id,
                 &job.root_node_id,
@@ -1084,16 +1092,22 @@ async fn start_branch(
                 &pointers,
                 kind,
             )
-            .await?;
+            .await;
+            if opened.is_err() {
+                mark_refused(&state, &id, &name).await;
+            }
+            let (node_id, found) = opened?;
             replayed &= found;
             node_id
         }
     };
 
     // 4. The binding. It takes the job lock itself.
-    let bound = open::bind_branch(&state.pool, &id, &name, &node_id)
-        .await
-        .map_err(open_refusal)?;
+    let bound = open::bind_branch(&state.pool, &id, &name, &node_id).await;
+    if bound.is_err() {
+        mark_refused(&state, &id, &name).await;
+    }
+    let bound = bound.map_err(open_refusal)?;
     replayed &= bound.replayed;
 
     // 5. The agent, once per branch name.
@@ -2623,6 +2637,99 @@ mod tests {
                 .contains("notes")
         );
         assert!(job.manifest.branches["notes"].node_id.is_some());
+    }
+
+    /// A tree with room for one branch beside its root, so a single leftover fills it.
+    async fn one_slot_tree() -> (AppState, Router, String, Repo) {
+        let (state, app, caller, repo) = tree().await;
+        std::fs::write(
+            repo.path.join(".nucleos/workflow/speed.yaml"),
+            "tree:\n  floor_gb: 0\n  max_live_branches: 2\n  max_live_leaves: 12\n",
+        )
+        .unwrap();
+        (state, app, caller, repo)
+    }
+
+    /// A start of `name` refused at its node, after its branch was opened.
+    async fn refused_after_open(state: &AppState, app: &Router, caller: &str, name: &str) {
+        sqlx::query(
+            "CREATE TRIGGER refuse_nodes BEFORE INSERT ON work_nodes \
+             BEGIN SELECT RAISE(ABORT, 'no node'); END",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let (status, refused) = post(
+            app,
+            &uri(),
+            code_body(caller, name, "Build it", &["core/first/**"]),
+        )
+        .await;
+        assert!(!status.is_success(), "{refused:?}");
+        sqlx::query("DROP TRIGGER refuse_nodes")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let branch = job_of(state).await.manifest.branches[name].clone();
+        assert_eq!(branch.state, "open");
+        assert!(branch.node_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_refused_start_does_not_fill_the_tree_cap() {
+        let (state, app, caller, repo) = one_slot_tree().await;
+        refused_after_open(&state, &app, &caller, "first").await;
+
+        let (status, started) = post(
+            &app,
+            &uri(),
+            code_body(&caller, "second", "Build it", &["core/second/**"]),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{started:?}");
+        assert!(started["node_id"].is_string(), "{started:?}");
+        let job = job_of(&state).await;
+        assert!(!job.manifest.branches.contains_key("first"));
+        assert!(
+            open::worktree_path(&repo.path, TREE, "first")
+                .symlink_metadata()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_start_replays_under_a_full_tree_cap() {
+        let (state, app, caller, _repo) = one_slot_tree().await;
+        refused_after_open(&state, &app, &caller, "first").await;
+
+        let (status, started) = post(
+            &app,
+            &uri(),
+            code_body(&caller, "first", "Build it", &["core/first/**"]),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{started:?}");
+        assert!(started["node_id"].is_string(), "{started:?}");
+    }
+
+    /// An open branch with no node and no refusal may be a start still in flight.
+    #[tokio::test]
+    async fn an_open_branch_not_refused_keeps_its_slot() {
+        let (state, app, caller, _repo) = one_slot_tree().await;
+        ghost(&state, &app, Some(&caller), "first", &["core/first/**"]).await;
+
+        let (status, refused) = post(
+            &app,
+            &uri(),
+            code_body(&caller, "second", "Build it", &["core/second/**"]),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{refused:?}");
+        assert!(refused.to_string().contains("max_live_branches"));
+        assert!(job_of(&state).await.manifest.branches.contains_key("first"));
     }
 
     #[tokio::test]

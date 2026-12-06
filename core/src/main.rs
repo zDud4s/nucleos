@@ -259,35 +259,54 @@ async fn daemon_main() -> std::process::ExitCode {
     // After the runs were reconciled and before the server or any loop can call `launch`: it clears
     // the empty launch reservations of unfinished tree jobs. It relaunches below, after AppState exists.
     // The result is kept for `open::relaunch_resumed`, which needs an `AppState` and so runs below.
-    let resumed_trees = match tree_job::store::resume_all(&pool).await {
-        Ok(resumed) => {
-            tracing::info!(
-                jobs = resumed.jobs.len(),
-                failed_nodes = resumed.failed_nodes.len(),
-                cleared_launches = resumed.cleared_launches.len(),
-                "resumed tree jobs"
-            );
-            Some(resumed)
-        }
-        Err(error) => {
-            tracing::error!(%error, "could not resume tree jobs; continuing startup");
-            None
-        }
-    };
+    let resumed_trees =
+        match startup::step("resume_trees", tree_job::store::resume_all(&pool)).await {
+            Ok(resumed) => {
+                tracing::info!(
+                    jobs = resumed.jobs.len(),
+                    failed_nodes = resumed.failed_nodes.len(),
+                    cleared_launches = resumed.cleared_launches.len(),
+                    "resumed tree jobs"
+                );
+                Some(resumed)
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not resume tree jobs; continuing startup");
+                None
+            }
+        };
     // Decisions orphaned while the daemon was down (tree ended, branch moved on) close now.
-    tree_job::obsolete::sweep_logged(&pool).await;
+    startup::step(
+        "obsolete_decisions",
+        tree_job::obsolete::sweep_logged(&pool),
+    )
+    .await;
     // Projects wired by an older daemon keep its hook script and its timeout until rewritten.
-    match governance::autopilot::rewire_wired_projects(&pool).await {
+    match startup::step(
+        "rewire_projects",
+        governance::autopilot::rewire_wired_projects(&pool),
+    )
+    .await
+    {
         Ok(count) => tracing::info!("rewired the classifier hook in {count} project(s)"),
         Err(error) => tracing::warn!("could not rewire the wired projects: {error}"),
     }
-    startup::install_agents(&pool, is_primary).await;
-    match area::classify::classify_user_agents(&pool).await {
+    startup::step("install_agents", startup::install_agents(&pool, is_primary)).await;
+    match startup::step(
+        "classify_agents",
+        area::classify::classify_user_agents(&pool),
+    )
+    .await
+    {
         Ok(0) => {}
         Ok(count) => tracing::info!("classified {count} agent(s) into an area"),
         Err(error) => tracing::warn!("could not classify the agents into areas: {error}"),
     }
-    startup::refresh_wired_hooks(&pool, is_primary).await;
+    startup::step(
+        "refresh_hooks",
+        startup::refresh_wired_hooks(&pool, is_primary),
+    )
+    .await;
 
     // Before anything can launch a Claude run, so the first run's credential is already watched.
     execution::runner::watch_claude_auth(pool.clone());
@@ -1178,6 +1197,11 @@ async fn daemon_main() -> std::process::ExitCode {
     // with: the worker holds a pool and a repository lock, and starting an agent needs an
     // `AppState` and the time an agent takes. The queue escalates and lets go; this picks the
     // conflict up afterwards.
+    // The resolution loop starts with this pass; without the loop it still runs once.
+    if !scheduled_routines_wanted {
+        let pool = state.pool.clone();
+        tokio::spawn(async move { resolver::legacy_cleanup(&pool).await });
+    }
     if scheduled_routines_wanted {
         tokio::spawn(resolver::run_resolution_loop(state.clone()));
         // A ticket nobody took gets a run after ten minutes, at most twice per key, then a decision.

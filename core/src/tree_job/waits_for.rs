@@ -14,6 +14,11 @@
 //!   sibling that is dropped or gone resumes the branch without a relaunch, so the next pass takes
 //!   the normal path.
 //!
+//! A `waits-for:` that names no sibling but git branches that exist and are not in the landing
+//! branch yet parks the same way, with `waits_for_git: [..]` in the record ([`begin_git`]). Nothing
+//! rescues it and no decision opens; [`release_git`] looks again only when the landing branch tip
+//! moved, and resumes the node once every named branch is landed or deleted.
+//!
 //! The park record is `{prev_state, waits_for}` with no `decision_id`: `park_heal` leaves such a park
 //! alone and no answer can resume it.
 
@@ -21,7 +26,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use super::autonomy_rules::WAITS_FOR_PREFIX;
-use super::driver::persist;
+use super::driver::{git, persist};
 use super::engine::apply_transition;
 use super::http::job_lock;
 use super::model::{Branch, JOB_TERMINAL_STATE, Manifest};
@@ -33,6 +38,10 @@ use crate::state::AppState;
 const PARKED: &str = "parked";
 /// The key in the park record naming the sibling.
 pub(super) const PARK_KEY: &str = "waits_for";
+/// The key in the park record naming git branches (not manifest siblings) the branch waits for.
+pub(super) const GIT_KEY: &str = "waits_for_git";
+/// The landing branch tip the last look at a git wait saw: no look again until it moves.
+const SEEN_KEY: &str = "master_seen";
 /// The key in the park record holding when the wait began (RFC 3339).
 const SINCE_KEY: &str = "since";
 /// A wait older than this is counted as the owner's by the stale rollup.
@@ -250,12 +259,25 @@ pub(super) async fn try_wait(
     let Some(target) = handoff.and_then(target_of) else {
         return Ok(false);
     };
-    if !begin(&mut job.manifest, name, &target) {
+    let waited = if begin(&mut job.manifest, name, &target) {
+        Some(format!("sibling {target}"))
+    } else {
+        let landing = landing_branch(state, job).await;
+        begin_git(
+            job,
+            name,
+            &handoff.map(targets_of).unwrap_or_default(),
+            &landing,
+        )
+        .await
+        .map(|pending| format!("git branch {}", pending.join(", ")))
+    };
+    let Some(waited) = waited else {
         return Ok(false);
-    }
+    };
     persist(&state.pool, job).await?;
     let line = format!(
-        "{}: branch {name} waits for sibling {target} to land; it starts again when it has",
+        "{}: branch {name} waits for {waited} to land; it starts again when it has",
         job.goal
     );
     if let Err(error) = crate::feed::append(
@@ -278,6 +300,9 @@ pub(super) async fn try_wait(
 pub(super) async fn release(state: &AppState, job_id: &str) -> Result<(), String> {
     if let Err(error) = close_decided(state, job_id).await {
         tracing::warn!(job = job_id, %error, "could not close the waits-for decisions");
+    }
+    if let Err(error) = release_git(state, job_id).await {
+        tracing::warn!(job = job_id, %error, "could not release the git waits-for branches");
     }
     let pool = &state.pool;
     let (resumed, feature_branch) = {
@@ -312,9 +337,8 @@ pub(super) async fn release(state: &AppState, job_id: &str) -> Result<(), String
     };
     for item in resumed.into_iter().filter(|item| item.landed) {
         let Some(node) = item.node else { continue };
-        if let Err(error) =
-            start_node_again(state, &node, &item.sibling, feature_branch.as_deref()).await
-        {
+        let suffix = relaunch_suffix(&item.sibling, feature_branch.as_deref());
+        if let Err(error) = start_node_again(state, &node, &item.sibling, &suffix).await {
             tracing::warn!(job = job_id, %node, %error, "could not start a node again after its sibling landed");
         }
     }
@@ -450,9 +474,8 @@ pub(super) async fn close_decided(state: &AppState, job_id: &str) -> Result<(), 
             }
             job.feature_branch.clone()
         };
-        if let Err(error) =
-            start_node_again(state, &node_id, &target, feature_branch.as_deref()).await
-        {
+        let suffix = relaunch_suffix(&target, feature_branch.as_deref());
+        if let Err(error) = start_node_again(state, &node_id, &target, &suffix).await {
             tracing::warn!(job = job_id, node = %node_id, %error, "could not start a node again after its waits-for decision closed");
         }
         crate::conductor::sweep::wake();
@@ -460,11 +483,234 @@ pub(super) async fn close_decided(state: &AppState, job_id: &str) -> Result<(), 
     Ok(())
 }
 
+/// Every branch a blocked handoff names after `waits-for:` (the first line of its `## Blocked
+/// reason`), split on whitespace and commas.
+pub(super) fn targets_of(handoff: &str) -> Vec<String> {
+    let reason = super::report::parse_report(handoff).blocked_reason;
+    let Some(first) = reason.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return Vec::new();
+    };
+    let Some(rest) = first.strip_prefix(WAITS_FOR_PREFIX.trim_end()) else {
+        return Vec::new();
+    };
+    rest.split(|c: char| c.is_whitespace() || c == ',')
+        .map(|name| name.trim_matches(|c: char| matches!(c, '`' | '"' | '\'')))
+        .filter(|name| !name.is_empty() && !matches!(*name, "and" | "&"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The branch the work lands in: the project's integration branch, `master` when it is unknown.
+async fn landing_branch(state: &AppState, job: &store::TreeJob) -> String {
+    let Some(project) = job.project_id.as_deref() else {
+        return "master".to_owned();
+    };
+    crate::execution::land::integration_branch(
+        &state.pool,
+        project,
+        std::path::Path::new(&job.manifest.project_root),
+        std::time::Instant::now() + crate::execution::git_exec::OPERATION_TIMEOUT,
+    )
+    .await
+    .map(|branch| branch.as_str().to_owned())
+    .unwrap_or_else(|_| "master".to_owned())
+}
+
+async fn branch_exists(root: &str, branch: &str) -> bool {
+    let reference = format!("refs/heads/{branch}");
+    git(root, &["show-ref", "--verify", "--quiet", &reference])
+        .await
+        .is_ok()
+}
+
+async fn is_landed(root: &str, branch: &str, target: &str) -> bool {
+    git(
+        root,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            &format!("refs/heads/{branch}"),
+            &format!("refs/heads/{target}"),
+        ],
+    )
+    .await
+    .is_ok()
+}
+
+/// Parks `name` on git branches that exist but are not in the landing branch yet and are not
+/// siblings of the manifest. Returns the branches waited for; `None` (nothing changed) when the
+/// branch is not at work or nothing is left to wait for, so the blocked report takes the normal path.
+async fn begin_git(
+    job: &mut store::TreeJob,
+    name: &str,
+    targets: &[String],
+    landing: &str,
+) -> Option<Vec<String>> {
+    // Not here: a name the manifest knows is the sibling wait's.
+    if targets.is_empty()
+        || targets
+            .iter()
+            .any(|target| sibling(&job.manifest, name, target).is_some())
+    {
+        return None;
+    }
+    let root = job.manifest.project_root.clone();
+    let mut pending = Vec::new();
+    for target in targets {
+        if branch_exists(&root, target).await && !is_landed(&root, target, landing).await {
+            pending.push(target.clone());
+        }
+    }
+    if pending.is_empty() {
+        return None;
+    }
+    let branch = job.manifest.branches.get_mut(name)?;
+    if !AT_WORK.contains(&branch.state.as_str()) {
+        return None;
+    }
+    let prev_state = branch.state.clone();
+    apply_transition(branch, PARKED).ok()?;
+    branch.park = Some(json!({
+        "prev_state": prev_state,
+        (GIT_KEY): pending,
+        (SINCE_KEY): Utc::now().to_rfc3339(),
+    }));
+    Some(pending)
+}
+
+/// One step for one job: a branch parked on git branches (`waits-for: <branch>` naming no sibling)
+/// is looked at only when the landing branch moved since the last look. When every named branch is
+/// in it, or deleted, the branch goes back to work and its node starts again with that fact.
+/// Takes the job lock itself: the caller must not hold it.
+pub(super) async fn release_git(state: &AppState, job_id: &str) -> Result<(), String> {
+    let pool = &state.pool;
+    let resumed: Vec<(String, String, String)> = {
+        let lock = job_lock(job_id);
+        let _held = lock.lock().await;
+        let Some(mut job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        if job.state == JOB_TERMINAL_STATE || super::after::is_waiting(&job) {
+            return Ok(());
+        }
+        let waiting: Vec<(String, Vec<String>, Option<String>)> = job
+            .manifest
+            .branches
+            .values()
+            .filter(|branch| branch.state == PARKED)
+            .filter_map(|branch| {
+                let park = branch.park.as_ref()?;
+                let targets = park
+                    .get(GIT_KEY)?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|t| t.as_str().map(str::to_owned))
+                    .collect();
+                let seen = park
+                    .get(SEEN_KEY)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                Some((branch.name.clone(), targets, seen))
+            })
+            .collect();
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let root = job.manifest.project_root.clone();
+        let landing = landing_branch(state, &job).await;
+        let Ok(tip) = git(&root, &["rev-parse", &format!("refs/heads/{landing}")]).await else {
+            return Ok(());
+        };
+        let mut changed = false;
+        let mut resumed = Vec::new();
+        for (name, targets, seen) in waiting {
+            // A deletion does not move the landing branch, so an unchanged tip skips the full look
+            // only while every named branch still exists.
+            if seen.as_deref() == Some(tip.as_str()) {
+                let mut all_exist = true;
+                for target in &targets {
+                    if !branch_exists(&root, target).await {
+                        all_exist = false;
+                        break;
+                    }
+                }
+                if all_exist {
+                    continue;
+                }
+            }
+            let mut facts = Vec::new();
+            let mut pending = false;
+            for target in &targets {
+                if !branch_exists(&root, target).await {
+                    facts.push(format!(
+                        "`{target}` was deleted without landing in `{landing}`; if your open items \
+                         depended on it, close as moot"
+                    ));
+                } else if is_landed(&root, target, &landing).await {
+                    let sha = git(
+                        &root,
+                        &["rev-parse", "--short", &format!("refs/heads/{target}")],
+                    )
+                    .await
+                    .unwrap_or_else(|_| tip.clone());
+                    facts.push(format!("`{target}` landed at {sha}"));
+                } else {
+                    pending = true;
+                }
+            }
+            let Some(branch) = job.manifest.branches.get_mut(&name) else {
+                continue;
+            };
+            if pending {
+                if let Some(park) = branch.park.as_mut().and_then(Value::as_object_mut) {
+                    park.insert(SEEN_KEY.to_owned(), json!(tip));
+                    changed = true;
+                }
+                continue;
+            }
+            let Some(node) = branch.node_id.clone() else {
+                continue;
+            };
+            if budget_refusal(pool, &node).await.is_some() {
+                continue;
+            }
+            let prev_state = branch
+                .park
+                .as_ref()
+                .and_then(|park| park.get("prev_state"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if apply_transition(branch, &prev_state).is_err() {
+                continue;
+            }
+            branch.park = None;
+            changed = true;
+            let suffix = format!(
+                "\n\n{}; continue with your open items. Do not close `blocked` on that \
+                 prerequisite again.",
+                facts.join("; ")
+            );
+            resumed.push((node, tip.chars().take(12).collect(), suffix));
+        }
+        if changed {
+            persist(pool, &mut job).await?;
+        }
+        resumed
+    };
+    for (node, tip, suffix) in resumed {
+        if let Err(error) = start_node_again(state, &node, &format!("git-{tip}"), &suffix).await {
+            tracing::warn!(job = job_id, %node, %error, "could not start a node again after its git waits-for landed");
+        }
+    }
+    Ok(())
+}
+
 async fn start_node_again(
     state: &AppState,
     node: &str,
-    sibling: &str,
-    feature_branch: Option<&str>,
+    label: &str,
+    suffix: &str,
 ) -> Result<(), String> {
     let pool = &state.pool;
     let run: Option<Option<String>> =
@@ -482,21 +728,15 @@ async fn start_node_again(
     {
         return Ok(());
     }
-    let key = format!("{KEY_PREFIX}{sibling}-{dead_run}");
-    relaunch_node(
-        state,
-        node,
-        &dead_run,
-        &key,
-        Some(&relaunch_suffix(sibling, feature_branch)),
-    )
-    .await
-    .map(|_| ())
+    let key = format!("{KEY_PREFIX}{label}-{dead_run}");
+    relaunch_node(state, node, &dead_run, &key, Some(suffix))
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::driver::tests::{FakeGate, Fixture, code_branch};
+    use super::super::driver::tests::{FakeGate, Fixture, code_branch, git_in};
     use super::*;
 
     const HANDOFF: &str = "# Handoff\n\nStatus: blocked\n\n## Blocked reason\nwaits-for: db\n";
@@ -754,5 +994,115 @@ mod tests {
     #[tokio::test]
     async fn a_waits_for_report_naming_an_unknown_sibling_takes_the_normal_path() {
         takes_the_normal_path("wf-gone", code_branch("other", "building", Some("db-node"))).await;
+    }
+
+    const GIT_HANDOFF: &str = "# Handoff
+
+Status: blocked
+
+## Blocked reason
+waits-for: tree/web
+";
+
+    /// A node of `api` blocked on `tree/web`, a git branch the manifest does not know. Its one
+    /// rescue is NOT spent, so a rescue would show as a `rescue-` launch.
+    async fn blocked_on_git(fx: &Fixture, job: &str) {
+        fx.seed_job(
+            job,
+            vec![code_branch("api", "building", Some("api-node"))],
+            None,
+        )
+        .await;
+        fx.add_node(job, "api-node", "orchestrator").await;
+        fx.save_launch("api-node").await;
+        fx.run_ended("api-node", Some("blocked")).await;
+        let path = fx
+            .node("api-node")
+            .await
+            .handoff_path
+            .expect("a handoff file");
+        std::fs::write(path, GIT_HANDOFF).expect("write the handoff");
+    }
+
+    async fn decisions_count(fx: &Fixture) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM decisions")
+            .fetch_one(&fx.state.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_git_waits_for_node_is_not_rescued_while_the_branch_is_unlanded() {
+        const JOB: &str = "wf-git-quiet";
+        let fx = Fixture::new().await;
+        blocked_on_git(&fx, JOB).await;
+        let gate = FakeGate::answering(vec![]);
+
+        for _ in 0..4 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        assert_eq!(fx.launches("api-node", "rescue-").await, 0, "no rescue run");
+        assert_eq!(decisions_count(&fx).await, 0, "no decision");
+        let api = fx.branch(JOB, "api").await;
+        assert_eq!(api.state, "parked");
+        assert_eq!(api.park.as_ref().unwrap()[GIT_KEY][0], "tree/web");
+        assert_eq!(fx.launches("api-node", "waits-for-").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_git_waits_for_node_resumes_once_the_branch_is_an_ancestor_of_master() {
+        const JOB: &str = "wf-git-land";
+        let fx = Fixture::new().await;
+        blocked_on_git(&fx, JOB).await;
+        let gate = FakeGate::answering(vec![]);
+        fx.tick(JOB, &gate).await;
+        fx.tick(JOB, &gate).await;
+        assert_eq!(fx.branch(JOB, "api").await.state, "parked");
+
+        assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
+        assert!(git_in(
+            &fx.repo,
+            &["merge", "-q", "--no-ff", "-m", "land web", "tree/web"]
+        ));
+        assert!(git_in(&fx.repo, &["checkout", "-q", "feat/tree"]));
+        fx.tick(JOB, &gate).await;
+
+        assert_eq!(fx.branch(JOB, "api").await.state, "building");
+        assert_eq!(fx.launches("api-node", "waits-for-").await, 1);
+        let prompt = fx.prompt_of(fx.current_run("api-node").await).await;
+        assert!(prompt.contains("`tree/web` landed at"), "{prompt:?}");
+        assert!(
+            prompt.contains("continue with your open items"),
+            "{prompt:?}"
+        );
+        assert_eq!(decisions_count(&fx).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_git_waits_for_node_resumes_with_the_fact_when_the_branch_is_deleted() {
+        const JOB: &str = "wf-git-gone";
+        let fx = Fixture::new().await;
+        blocked_on_git(&fx, JOB).await;
+        let gate = FakeGate::answering(vec![]);
+        fx.tick(JOB, &gate).await;
+        assert_eq!(fx.branch(JOB, "api").await.state, "parked");
+
+        assert!(git_in(&fx.repo, &["branch", "-D", "tree/web"]));
+        fx.tick(JOB, &gate).await;
+
+        assert_eq!(fx.branch(JOB, "api").await.state, "building");
+        let prompt = fx.prompt_of(fx.current_run("api-node").await).await;
+        assert!(prompt.contains("was deleted"), "{prompt:?}");
+    }
+
+    #[test]
+    fn every_named_branch_is_a_target() {
+        let handoff = "# H
+
+## Blocked reason
+waits-for: `a/b`, c/d and e
+";
+        assert_eq!(targets_of(handoff), vec!["a/b", "c/d", "e"]);
     }
 }

@@ -77,6 +77,18 @@ pub(super) async fn park_if_unclaimed(
         }
         return Ok(());
     }
+    // One owner per conflict: the resolver loop still has a live run or attempts on the request.
+    let requested = job
+        .manifest
+        .branches
+        .get(name)
+        .and_then(|branch| branch.extra.get("conflict_request_id"))
+        .and_then(Value::as_i64);
+    if let Some(requested) = requested
+        && crate::tree_job::land_resolver::resolver_owns(pool, requested).await
+    {
+        return Ok(());
+    }
     if let Some(branch) = job.manifest.branches.get_mut(name) {
         branch.extra.remove("conflict_since");
         branch.extra.remove("conflict_since_request");
@@ -92,13 +104,18 @@ pub(super) async fn park_if_unclaimed(
         if merge_recovery::resolve_in_tree(state, job, name, node, queue_said).await? {
             return Ok(());
         }
-        parks.push((
-            node.to_owned(),
-            format!(
-                "The merge of branch {name} conflicts and no conflict resolver picked it up within {} minutes: {reason}",
+        let ran = match requested {
+            Some(requested) => crate::tree_job::land_resolver::history(pool, requested).await,
+            None => None,
+        };
+        let said = match ran {
+            Some(ran) => format!("The merge of branch {name} conflicts and {ran}: {reason}"),
+            None => format!(
+                "The merge of branch {name} conflicts and no resolver started within {} minutes: {reason}",
                 RESOLVER_GRACE.as_secs() / 60
             ),
-        ));
+        };
+        parks.push((node.to_owned(), said));
     }
     Ok(())
 }

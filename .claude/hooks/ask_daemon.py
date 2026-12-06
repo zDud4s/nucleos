@@ -2842,8 +2842,8 @@ def main() -> None:
     if payload is not None and claimed_land_override(payload):
         deny(
             "this variable is for the project's owner at their own terminal, not for an agent. "
-            "A branch that touches a claimed task waits for the task to close; task_list shows "
-            "who holds it."
+            "A branch that touches a claimed task waits for the task to close; task_list with "
+            "include=[\"tasks\"] shows who holds it."
         )
 
     run_id_raw = os.environ.get("NUCLEOS_RUN_ID")

@@ -727,13 +727,13 @@ mod tests {
 
     #[test]
     fn docs_run_case_insensitive_absolute_path_preserves_declared_file_case() {
-        let path = "C:/PROJ/.ai/specs/README.md";
-        let relative = strip_root_prefix(path, "c:/proj", true).expect("path below root");
+        let path = "C:/STATE/specs/README.md";
+        let relative = strip_root_prefix(path, "c:/state", true).expect("path below root");
 
-        assert_eq!(relative, ".ai/specs/README.md");
+        assert_eq!(relative, "specs/README.md");
         assert!(crate::tree_job::docs_paths::owned_glob_matches(
-            ".ai/specs/README.md",
-            relative,
+            "<state_dir>/specs/README.md",
+            &format!("{STATE_DIR_PREFIX}{relative}"),
         ));
     }
 

@@ -160,7 +160,12 @@ in `core/crates/nucleos-base/src/verify_sched.rs` picks the next unit from the f
 and each project's last start. Lower priority numbers go first: the owner, then a fix's re-gate,
 then a new branch's gate, then the post-merge gate's background work. A head that does not fit
 blocks the queue, so heavy units are not starved. A cargo unit runs behind the heavy-command
-broker (`scripts/heavy.py`) even when the machine configured no broker prefix.
+broker (`scripts/heavy.py`) even when the machine configured no broker prefix. A brokered unit's
+warm dir is pinned against the disk-cap sweep only once the broker reports the job started: the
+broker writes `$NUCLEOS_START_MARKER.seen` when it queues the command and `.started` when it admits
+it, then waits for the sweep's removal guard (`$NUCLEOS_START_GUARD`) to be gone before it spawns,
+so a queued job's dir can be reclaimed and an admitted job's never is. A unit whose broker writes
+no `.seen` mark keeps its dir pinned from the claim.
 
 Callers are a closed set (`core/src/verify/caller.rs`): the owner, a run, a job, the merge queue,
 the post-merge gate and its helper probes. A run key can only verify as that run. The owner's view of
