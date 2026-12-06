@@ -1830,7 +1830,7 @@ mod tests {
         let state = test_state().await;
         let fixing = with_node(branch(BRANCH, "fixing", CORE, &[CODE_PATH], None), NODE);
         seed_job(&state.pool, JOB, "open", vec![fixing], &[]).await;
-        // Its run ended: the node still names it, but the run is not live.
+        // Its run ended: the node still names it, and that run is not live.
         give_node_a_run(&state.pool, NODE, "completed").await;
 
         let live = project_live_branches(&state.pool, &project_root()).await;
