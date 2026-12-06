@@ -26,6 +26,7 @@ mod decisions_view;
 pub mod docs_paths;
 pub mod driver;
 pub mod engine;
+mod feature_ref;
 mod fence_scope;
 mod final_verify;
 mod fix_prompt;
