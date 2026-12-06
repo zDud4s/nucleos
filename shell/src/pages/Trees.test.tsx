@@ -115,6 +115,20 @@ beforeEach(() => {
 });
 
 describe("the Trees page", () => {
+  it("shows the loading skeleton, never the empty text, while the read is pending", async () => {
+    daemon.apiFetch.mockImplementation(() => new Promise(() => {}));
+    await renderWithRouter(<Trees />, { initialPath: "/trees" });
+    expect(await screen.findByText("Loading trees")).toBeTruthy();
+    expect(screen.getByRole("status").getAttribute("aria-busy")).toBe("true");
+    expect(screen.queryByText("No trees yet.")).toBeNull();
+  });
+
+  it("says there are no trees when the list is empty", async () => {
+    serve([]);
+    await renderWithRouter(<Trees />, { initialPath: "/trees" });
+    expect(await screen.findByText("No trees yet.")).toBeTruthy();
+  });
+
   it("shows the title, the cost and the three owner sentences of a branch", async () => {
     serve([tree()]);
     await renderWithRouter(<Trees />, { initialPath: "/trees" });
