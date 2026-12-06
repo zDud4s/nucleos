@@ -5422,6 +5422,27 @@ mod tests {
         }
     }
 
+    /// Approving a sibling merge (#691) is the same grant shape: a run that could call this would
+    /// authorize its own merge.
+    #[test]
+    fn approving_a_tickets_merges_is_the_owners_alone() {
+        let route = "/projects/p/tasks/1/approve-merges";
+
+        for scope in [
+            Scope::Run(7),
+            Scope::ApiToken(ApiTokenLevel::ReadOnly),
+            Scope::ApiToken(ApiTokenLevel::RunCreating),
+            Scope::Service(Service::Email),
+            Scope::Service(Service::Council),
+            Scope::TeamRun("team-1".to_owned()),
+        ] {
+            assert!(!permits(&scope, &Method::POST, route), "{scope:?}");
+        }
+        for scope in [Scope::ApiToken(ApiTokenLevel::Admin), Scope::Control] {
+            assert!(permits(&scope, &Method::POST, route), "{scope:?}");
+        }
+    }
+
     /// This route is owner-only by omission from every scoped route table; this test holds that
     /// omission in place.
     #[test]
