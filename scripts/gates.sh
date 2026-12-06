@@ -925,9 +925,9 @@ if [ "$target" = security ]; then
   fi
 fi
 
-# The build broker's own tests (scripts/heavy.py and its hook). Not in `all`: they take about six
-# minutes, almost all of it real waiting on queues, locks and child processes, and they cover a
-# tool only the owner's machine runs; CI runs this target on its own Windows leg.
+# The build broker's own tests (scripts/heavy.py, its hook and its watch screens). Not in `all`:
+# they take about six minutes, almost all of it real waiting on queues, locks and child processes,
+# and they cover a tool only the owner's machine runs; CI runs this target on its own Windows leg.
 if [ "$target" = broker ]; then
   py=""
   for candidate in python3 python; do
@@ -941,7 +941,7 @@ if [ "$target" = broker ]; then
     failures="$failures  broker: python not installed"$'\n'
   else
     # NUCLEOS_HEAVY_LOCAL: the code under test is this checkout's broker, not master's staged one.
-    NUCLEOS_HEAVY_LOCAL=1 run "broker: tests" . "$py" -m unittest discover -s scripts/heavy_tests -p 'test_heavy_*.py'
+    NUCLEOS_HEAVY_LOCAL=1 run "broker: tests" . "$py" -m unittest discover -s scripts/heavy_tests -p 'test_*.py'
   fi
 fi
 
