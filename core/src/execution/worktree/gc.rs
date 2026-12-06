@@ -196,7 +196,7 @@ async fn prune_discarded_for_projects(
     }
 }
 
-/// Build output a finished tree no longer needs, relative to its root. `shell/src-tauri/target` is
+/// Build output is dead weight in a finished tree, relative to its root. `shell/src-tauri/target` is
 /// ~4.5 GB per worktree and `site/node_modules` is large too; neither is source.
 const HEAVY_DIRS: [&str; 2] = ["shell/src-tauri/target", "site/node_modules"];
 

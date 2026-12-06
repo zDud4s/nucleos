@@ -93,14 +93,14 @@ pub async fn fresh_shared_pool() -> sqlx::SqlitePool {
 
 const SWEEP_STAMP: &str = ".sweep-stamp";
 /// Sweep at most this often. Test processes killed by nextest (timeout or cancel) never run
-/// `Drop`, so their pool files are orphans; measured at 29 GB/day on 2026-12-05 with an hourly
+/// `Drop`, so their pool files are orphans; measured at 29 GB/day with an hourly
 /// sweep.
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 /// Idle this long (no write, so no live test) before a pool file counts as leaked. A test process
 /// never lives an hour. Applied to each file, so a `-wal`/`-shm` sibling goes by its own age.
 const SWEEP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// Upper bound on entries one sweep looks at. High enough to clear the ~30k orphans a day of
-/// killed nextest runs leaves (29 GB measured on 2026-12-05); the old 512 never caught up.
+/// killed nextest runs leaves (29 GB measured); the old 512 never caught up.
 const SWEEP_MAX_ENTRIES: usize = 20_000;
 /// A template image of another migration hash is kept this long before it is removed.
 const TEMPLATE_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
