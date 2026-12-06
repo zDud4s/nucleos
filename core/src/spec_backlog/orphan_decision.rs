@@ -43,7 +43,7 @@ pub(super) async fn close_orphans(pool: &SqlitePool, run_id: &str) -> Result<usi
     Ok(closed)
 }
 
-/// Whether the branch of `node_id` exists and is no longer waiting on decision `id`.
+/// Whether the branch of `node_id` exists and does not wait on decision `id`.
 fn branch_left(manifest: &Manifest, node_id: &str, id: &str) -> bool {
     let Some(branch) = manifest
         .branches
