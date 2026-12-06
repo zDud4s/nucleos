@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use crate::state::AppState;
 
+pub mod synthetic;
 pub mod turn;
 
 /// Longest capture accepted, and therefore the size of the biggest request body.
@@ -1249,7 +1250,7 @@ async fn answer_so_far(state: &AppState, turn_id: i64) -> Option<(String, bool)>
     // A turn that stores its answer as two fields speaks `voice_speech` and nothing else; `detail`
     // is never read on this path (see `voice_turn`). Checked before the tail, which would otherwise
     // stream the raw, undivided text.
-    if let Some(stored) = turn::stored_speech(&state.pool, turn_id).await {
+    if let Some(stored) = synthetic::stored_speech(&state.pool, turn_id).await {
         return Some(stored);
     }
     if let Some(stream) = crate::execution::runs::read_tail(&state.run_tails, turn_id, 0) {
