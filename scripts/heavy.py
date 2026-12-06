@@ -42,6 +42,15 @@ length of NUCLEOS_HEAVY_DISK_QUEUE (default off). A sample takes NUCLEOS_HEAVY_D
 still admitted when nothing is held; the light lane is not gated. NUCLEOS_HEAVY_FAKE_DISK is a
 JSON test hook (e.g. {"busy_pct": 97}). Each run's telemetry also records `write_mb`.
 
+Start marker: the verify executor sets NUCLEOS_START_MARKER (a base path) and NUCLEOS_START_GUARD
+for a unit it runs behind this broker. Each real command (never `hold-worktree`) writes
+`<base>.seen` when it enters the queue and `<base>.started` when it is admitted, just before it
+spawns the command; `.started` is then followed by a wait for the guard file to be gone (the
+executor's warm sweep raises it while it decides about, and removes, the unit's warm dir). Until
+`.started` exists the executor may remove that dir, since nothing of this unit uses it yet. Both
+steps are fail-open: without the variables, or when a file cannot be written, the command runs as
+it always did. See `mark_seen` and `mark_started`.
+
 VIP lane: priority -1 (`--prio -1` or NUCLEOS_HEAVY_PRIO=-1) orders before every other request and
 is never overtaken (aging only lifts down to 0). Its queue file is named `v-<epoch_ns>-<pid>`. At
 the head it gets ONE reserved slot above the ceiling (NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS + 1, never
@@ -4477,6 +4486,84 @@ def _broker_run(args: list[str], held: bool = False) -> int:
         time.sleep(_env_float("NUCLEOS_HEAVY_POLL_S", 0.5))
 
 
+START_MARKER_ENV = "NUCLEOS_START_MARKER"
+START_GUARD_ENV = "NUCLEOS_START_GUARD"
+# How long an admitted command waits for the executor's removal guard to drop before it spawns
+# anyway (NUCLEOS_START_GUARD_WAIT_S). The guard only outlives a removal that is still running.
+START_GUARD_WAIT_S = 1800.0
+
+
+def _touch(path: str) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o644))
+
+
+def mark_seen(held: bool = False) -> None:
+    """Tell the verify executor this command is queued: `<NUCLEOS_START_MARKER>.seen`. Until the
+    command is admitted nothing of it uses the unit's warm dir, so the executor may remove it. A
+    session that only holds the worktree (`hold-worktree`) is not a command and writes nothing.
+    Fail-open: no variable or no write means the executor keeps the dir pinned, as before."""
+    base = os.environ.get(START_MARKER_ENV)
+    if held or not base:
+        return
+    try:
+        _touch(base + ".seen")
+    except Exception:
+        pass
+
+
+def _guard_up(guard: str) -> bool:
+    """The executor's sweep is still deciding about, or removing, the warm dir: the guard file
+    exists and the process that raised it is alive. The content is `<pid>` or `<pid> <creation
+    time>`; with a creation time a reused pid is not the daemon. A guard a dead daemon left behind
+    does not count."""
+    if not os.path.exists(guard):
+        return False
+    try:
+        parts = Path(guard).read_text().split()
+        pid = int(parts[0])
+        ctime = int(parts[1]) if len(parts) > 1 else None
+    except (OSError, ValueError, IndexError):
+        return True  # being written or deleted right now: assume it is up
+    return is_alive(pid, ctime)
+
+
+def mark_started(held: bool = False) -> int | None:
+    """Tell the verify executor this command is admitted, before it spawns anything: create
+    `<NUCLEOS_START_MARKER>.started`, THEN wait while the removal guard exists. The sweep creates
+    the guard and THEN looks for `.started`, so whichever file is created second sees the other:
+    either the sweep keeps the dir, or this call returns only after the sweep finished with it
+    (the command then recreates what it needs). Fail-open: when `.started` cannot be written the
+    `.seen` mark is withdrawn, so the executor keeps the dir pinned rather than think it queued.
+    Returns None to go on and spawn, or EXIT_QUEUE_TIMEOUT (retry) when the command must not run:
+    the guard is still up at the deadline, or neither marker could be written or withdrawn."""
+    base = os.environ.get(START_MARKER_ENV)
+    if held or not base:
+        return None
+    try:
+        _touch(base + ".started")
+    except Exception:
+        try:
+            os.unlink(base + ".seen")
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return EXIT_QUEUE_TIMEOUT  # still looks queued, and would run under a removal
+        return None
+    guard = os.environ.get(START_GUARD_ENV)
+    if not guard:
+        return None
+    try:
+        deadline = time.time() + _env_float("NUCLEOS_START_GUARD_WAIT_S", START_GUARD_WAIT_S)
+        while time.time() < deadline and _guard_up(guard):
+            time.sleep(0.05)
+        if _guard_up(guard):
+            return EXIT_QUEUE_TIMEOUT
+    except Exception:
+        pass
+    return None
+
+
 def _spawn_failed(argv: list[str], exc: BaseException) -> int:
     """Report that the wrapped program could not be started; the caller returns the code."""
     sys.stderr.write(f"{SPAWN_FAILED_MARKER}{argv[0]}: {exc}\n")
@@ -4493,6 +4580,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     warm = os.environ.get("NUCLEOS_HEAVY_WARM") == "1"
 
     if os.environ.get("NUCLEOS_HEAVY") == "0":
+        stop = mark_started(held)
+        if stop is not None:
+            return stop
         try:
             code, _ = run_child(argv, env, None)
         except OSError as exc:
@@ -4515,6 +4605,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     light = False  # admitted through the light lane (light/<pid>, no token)
     lease = None  # (k, slot dir, previous owner) of a leased target-dir pool slot
     root = None
+    mark_seen(held)
     try:
         if held:
             # hold-worktree: the session's priority is --prio, default 0 (never the env's).
@@ -4879,6 +4970,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             env.update(stripped)  # the fallback re-runs the original argv: give back the dirs
         had_token = bool(holding)  # _release_all hands it back; the row says what it WAS
         _release_all(directory, lock_hash, holding, lease)
+        stop = mark_started(held)
+        if stop is not None:
+            return stop
         try:
             code, stats = run_child(argv, env, None)
         except OSError as exc2:
@@ -4895,6 +4989,10 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         }, _safe_state_dir())
         return code
 
+    stop = mark_started(held)  # admitted: the unit's warm dir is in use from here on
+    if stop is not None:
+        _release_all(directory, lock_hash, holding, lease)
+        return stop
     t_run = time.time()
     drop_at: list[float] = []
     try:
