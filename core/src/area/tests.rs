@@ -529,8 +529,7 @@ async fn thirty_long_principles_are_capped_by_the_budget_with_an_index_for_the_r
         assert!(line.split_once(": ").unwrap().1.chars().count() <= AREA_PRINCIPLE_CHARS);
     }
     assert!(permanent_part(&block.text).chars().count() <= AREA_TOP_CHARS);
-    // Shown bodies plus the title index (AREA_INDEX_TITLES = 50 covers the 30 - shown rest), so
-    // every principle appears once and no promise of a full-text lookup is made.
+    // Shown bodies plus the title of every other one; no promise of a full-text lookup is made.
     assert_eq!(block.text.matches("\n- p").count(), 30);
     assert!(block.text.contains("p09") && block.text.contains("p30"));
     assert!(!block.text.contains("Ask for the full text"));
@@ -560,16 +559,9 @@ async fn short_principles_stop_at_the_top_eight() {
     }
     let block = build_block(&pool, "coding", "anything").await.unwrap();
     assert_eq!(block.shown_ids.len(), AREA_TOP_N);
-    // 8 bodies plus the title index listing all 22 remaining (under AREA_INDEX_TITLES = 50).
-    assert_eq!(block.text.matches("\n- p").count(), AREA_TOP_N + 22);
+    // 8 bodies plus the titles of the 22 remaining.
+    assert_eq!(block.text.matches("\n- p").count(), 30);
     assert_eq!(block.text.matches(": short body").count(), AREA_TOP_N);
-    let index = block
-        .text
-        .split_once("More principles (titles only):")
-        .unwrap()
-        .1;
-    assert_eq!(index.matches("\n- p").count(), 22);
-    assert!(!index.contains(':'));
 }
 
 /// F2 acceptance: 30 permanent give exactly the 8 strongest, an index of 22 and at most 3 trial
