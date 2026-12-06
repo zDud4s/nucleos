@@ -187,6 +187,32 @@ run "fake: {name}" . step_{name}"""
         assert f"      {name} final y" in tail, f"fake: {name}'s last line is not in the last {TAIL} bytes"
 
 
+def test_failing_test_names_survive_a_long_tail() -> None:
+    # Ticket #667: `node --test` prints the failing names far above the kept tail.
+    steps = r"""
+nodetest() {
+  echo "✖ parses refs (1.2ms)"
+  echo "not ok 2 - TAP style failure"
+  for ((i = 1; i <= 300; i++)); do echo "ok filler $i"; done
+  echo "✖ failing tests:"
+  echo "✖ parses refs (1.2ms)"
+  echo "fail 2"
+  return 1
+}
+run "site: test" . nodetest
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        status, output = drive(steps, Path(tmp))
+    assert status == 1, (status, output[-2000:])
+    evidence = summary_blocks(output)["site: test"]
+    assert evidence[0] == "✖ parses refs", evidence
+    assert evidence[1] == "not ok TAP style failure", evidence
+    assert evidence.count("✖ parses refs") == 1 and "✖ failing tests:" in evidence[2:], evidence
+    assert "✖ parses refs (1.2ms)" in evidence[2:], evidence  # the tail itself is untouched
+    assert evidence[-1] == "fail 2" and len(evidence) <= 12, evidence
+    assert sum(len(line) + 7 for line in evidence) <= 800, evidence
+
+
 def test_a_green_run_says_so_and_exits_zero() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         status, output = drive('run "fake: fine" . true', Path(tmp))
@@ -354,5 +380,6 @@ test_old_logs_are_pruned_to_forty()
 test_a_red_steps_own_lines_follow_its_name()
 test_the_gate_stops_at_its_first_red_step()
 test_three_red_steps_fit_well_inside_the_daemons_tail()
+test_failing_test_names_survive_a_long_tail()
 test_a_green_run_says_so_and_exits_zero()
 print("gates summary: ok")
