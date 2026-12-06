@@ -12,7 +12,7 @@ use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 
 use super::plan::Ticket;
-use super::read_access::{mark_seen, run_reads_tree_gate};
+use super::read_access::{is_tree_gate, mark_seen, run_reads_tree_gate};
 use super::runs as verify_runs;
 use super::{
     Caller, HOLD, StatusArgs, VerifyArgs, VerifyError, installed, may_read, read_ticket_with,
@@ -111,13 +111,20 @@ pub async fn post_verify_status(
             "this key cannot read verification".to_owned(),
         )
     })?;
-    let ticket = status_ticket(&state, caller, args).await?;
+    let (ticket, owner) = status_ticket(&state, caller, args).await?;
     let mut body = serde_json::to_value(&ticket).map_err(|error| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("could not render the ticket: {error}"),
         )
     })?;
+    // Said only by the daemon, from the request row's caller: the worktree box cannot tell a tree
+    // gate ticket from another worktree's ticket by anything else in the answer.
+    if is_tree_gate(&state.pool, &owner).await
+        && let Some(map) = body.as_object_mut()
+    {
+        map.insert("tree_gate".to_owned(), serde_json::Value::Bool(true));
+    }
     // Queue depth rides along so a reader can tell a slow queue from a stuck ticket. Best effort:
     // a failed read leaves the ticket as it was.
     match verify_runs::queue_depth(&state.pool, chrono::Utc::now().timestamp_millis()).await {
@@ -135,7 +142,7 @@ async fn status_ticket(
     state: &AppState,
     caller: Caller,
     args: StatusArgs,
-) -> Result<Ticket, (StatusCode, String)> {
+) -> Result<(Ticket, String), (StatusCode, String)> {
     // 404 rather than 403 for another run's ticket, so a run cannot learn which ids exist.
     let not_found = || (StatusCode::NOT_FOUND, format!("no ticket {}", args.ticket));
     // Access is checked before waiting, so a refused caller is not held for the whole wait first.
@@ -152,9 +159,9 @@ async fn status_ticket(
         .await
         .map_err(database_error)?
     {
-        Some((ticket, _)) => {
+        Some((ticket, owner)) => {
             mark_seen(&state.pool, caller, &ticket).await;
-            Ok(ticket)
+            Ok((ticket, owner))
         }
         None => Err(not_found()),
     }

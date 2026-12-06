@@ -1090,6 +1090,24 @@ pub(super) async fn pretooluse_decision_from(
         });
     }
 
+    // A path the owner approved on a ticket (#483): decided before the refusals below can preempt
+    // it, for the tree and resolver runs that cannot wait.
+    if classification.decision.decision == "pending_approval"
+        && classification.action_class == "self-governing-file"
+        && is_in_flight
+        && let Some(decision) = approved_ticket::gate(
+            &state,
+            &payload,
+            run_id,
+            cwd.as_deref(),
+            project_id.as_deref(),
+            &classification.reason,
+        )
+        .await
+    {
+        return Json(decision);
+    }
+
     // **A park that cannot be answered is a refusal that also destroys an item, so it is spelled as
     // a refusal.** See `a_park_here_would_only_destroy` for the whole argument; the short of it is
     // that a job node's park never becomes an `action-approval` — it becomes a `skipped-item` — so
@@ -1174,19 +1192,6 @@ pub(super) async fn pretooluse_decision_from(
             None
         };
         if let Some(sentence) = cannot_wait {
-            // The one lift such a run has: a path the owner approved on its ticket (#483).
-            if classification.action_class == "self-governing-file"
-                && let Some(allow) = approved_ticket::allow(
-                    &state,
-                    &payload,
-                    run_id,
-                    cwd.as_deref(),
-                    project_id.as_deref(),
-                )
-                .await
-            {
-                return Json(allow);
-            }
             tracing::info!(
                 run_id,
                 tool_name = %payload.tool_name,
@@ -1317,6 +1322,8 @@ pub(super) async fn pretooluse_decision_from(
 
 #[cfg(test)]
 mod tests {
+    mod approved_scope;
+
     use super::*;
     use crate::conductor::context::handoff_path;
     use crate::tree_job::{
@@ -1325,8 +1332,8 @@ mod tests {
     };
     use serde_json::json;
 
-    /// `limits("leaf")`: warn 96k, wrap 120k. `limits("orchestrator")`: wrap 150k. Block is 200k.
-    const LEAF_IN_WARN: i64 = 100_000;
+    /// `limits("leaf")`: warn 80k, wrap 100k. `limits("orchestrator")`: warn 100k, wrap 125k. Block is 200k.
+    const LEAF_IN_WARN: i64 = 90_000;
     const LEAF_OVER_WRAP: i64 = 125_000;
     const ORCHESTRATOR_OVER_WRAP: i64 = 155_000;
     const AT_BLOCK: i64 = 200_000;

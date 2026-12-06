@@ -544,6 +544,7 @@ impl NucleosTools {
             files,
             base,
             task_id,
+            force,
         }): Parameters<VerifyParams>,
     ) -> String {
         if let Some(refusal) = tree_leaf_verify_refusal(&self.served) {
@@ -562,6 +563,7 @@ impl NucleosTools {
                     files.as_deref(),
                     base.as_deref(),
                     task_id.as_deref(),
+                    force.unwrap_or(false),
                 )
                 .await
                 .map(|answer| with_wait_hint(&self.served, answer)),
