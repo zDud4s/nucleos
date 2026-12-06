@@ -541,11 +541,18 @@ pub(super) async fn prune_transcripts_in_batches(
 }
 
 /// The default window of the shorter pass over the modes that produce the bulk (see
-/// [`BULK_MODES`]). Measured on a 5.8 GiB live database:`runs.stdout` of
+/// [`BULK_MODES`]). Measured on a 5.8 GiB live database: `runs.stdout` of
 /// worktree and shadow runs was 1.48 of the 1.50 GB of stdout, and `run_events` payload 1.6 GB,
-/// against 2 KB for assistant runs and 2 MB for `real` ones. Nothing reads those transcripts after
-/// the run's gate and landing (minutes), so a week keeps every use of them at half the footprint.
-pub const DEFAULT_BULK_TRANSCRIPT_RETENTION_DAYS: i64 = 7;
+/// against 2 KB for assistant runs and 2 MB for `real` ones. A later measure, at a window of a
+/// week: worktree runs added about 900 MB of stdout per week (2661 runs, 906 MB inside the window;
+/// shadow 15 MB), so two days holds a steady state of about 260 MB.
+///
+/// What a run's gate and landing need, they read within minutes. The reader that can come days
+/// later is a tree node waiting out a quota reset on its dead run, which
+/// [`prune_bulk_transcripts`] leaves to the general window. The others only lose history past
+/// this window: distillation of a job that lands late, and the counting of repeated gate
+/// failures.
+pub const DEFAULT_BULK_TRANSCRIPT_RETENTION_DAYS: i64 = 2;
 
 /// The run modes whose transcript is bulk nobody rebuilds a conversation from. Assistant turns
 /// (their `stdout` is the chat's reply) and `real`/unset modes keep the general window.
@@ -569,6 +576,10 @@ pub(super) fn bulk_transcript_retention_days() -> i64 {
 
 /// [`prune_transcripts`] for the [`BULK_MODES`] only, on its own window. Same rules otherwise:
 /// terminal runs only, batched, the row and its metadata kept.
+///
+/// One exemption: a `failed` run that is still the current run of a `running` work node. The tree
+/// tick reads its `stdout` to tell an account or weekly limit from a death, and a weekly reset can
+/// be days away. The general pass still ends it.
 pub async fn prune_bulk_transcripts(
     pool: &sqlx::SqlitePool,
     retain_days: i64,
@@ -609,8 +620,13 @@ pub(super) async fn prune_scope_in_batches(
         if modes.is_empty() {
             String::new()
         } else {
+            // The subquery is uncorrelated on purpose: an empty alias would otherwise bind a bare
+            // `id` to `work_nodes.id`. See `prune_bulk_transcripts` for why these runs are kept.
             format!(
-                " AND {alias}mode IN ({})",
+                " AND NOT ({alias}status = 'failed' AND {alias}id IN \
+                 (SELECT CAST(run_id AS INTEGER) FROM work_nodes \
+                   WHERE status = 'running' AND run_id IS NOT NULL)) \
+                 AND {alias}mode IN ({})",
                 vec!["?"; modes.len()].join(", ")
             )
         }
@@ -1146,6 +1162,74 @@ mod prune_batch_tests {
             .unwrap();
         assert_eq!(general, PrunedTranscripts::default());
         assert_eq!(state_of(&pool, assistant).await, kept);
+    }
+
+    /// The default window is two days: a worktree run just past it is emptied, one just inside it
+    /// is kept.
+    #[tokio::test]
+    async fn the_default_bulk_window_is_two_days() {
+        assert_eq!(DEFAULT_BULK_TRANSCRIPT_RETENTION_DAYS, 2);
+        let pool = crate::testdb::fresh_pool().await;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-08-08T12:00:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let past = insert_run(
+            &pool,
+            "completed",
+            "2026-08-06T11:00:00+00:00",
+            Some("worktree"),
+        )
+        .await;
+        let inside = insert_run(
+            &pool,
+            "completed",
+            "2026-08-06T13:00:00+00:00",
+            Some("worktree"),
+        )
+        .await;
+
+        prune_bulk_transcripts(&pool, DEFAULT_BULK_TRANSCRIPT_RETENTION_DAYS, now)
+            .await
+            .unwrap();
+
+        assert_eq!(state_of(&pool, past).await, (None, 0));
+        assert_eq!(state_of(&pool, inside).await, (Some("out".into()), 1));
+    }
+
+    /// A running node's dead run keeps its transcript through the short pass; once the node is
+    /// closed the pass takes it.
+    #[tokio::test]
+    async fn the_bulk_pass_keeps_the_failed_run_a_running_node_still_waits_on() {
+        let pool = crate::testdb::fresh_pool().await;
+        let now = chrono::Utc::now();
+        let id = insert_run(
+            &pool,
+            "failed",
+            "2020-01-01T00:00:00+00:00",
+            Some("worktree"),
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, run_id,
+                                     created_at, updated_at)
+             VALUES ('node', 'node', 0, 'root', 't', 'g', 'running', ?,
+                     '2020-01-01T00:00:00+00:00', '2020-01-01T00:00:00+00:00')",
+        )
+        .bind(id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let pruned = prune_bulk_transcripts(&pool, 2, now).await.unwrap();
+        assert_eq!(pruned, PrunedTranscripts::default());
+        assert_eq!(state_of(&pool, id).await, (Some("out".into()), 1));
+
+        sqlx::query("UPDATE work_nodes SET status = 'done' WHERE id = 'node'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        prune_bulk_transcripts(&pool, 2, now).await.unwrap();
+        assert_eq!(state_of(&pool, id).await, (None, 0));
     }
 
     /// The bulk window never outlasts the general one, and zero disables rather than empties all.
