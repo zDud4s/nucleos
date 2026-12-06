@@ -1805,7 +1805,11 @@ mod tests {
         assert!(context.contains("contract_request"), "got {context:?}");
         assert!(context.contains("lib.rs"), "got {context:?}");
         assert!(first.additional_context.is_none());
-        assert_eq!(context_warning_rows(&state).await, 1, "live is recorded too");
+        assert_eq!(
+            context_warning_rows(&state).await,
+            1,
+            "live is recorded too"
+        );
         assert_eq!(legacy_context_warning_rows(&state).await, 0);
     }
 
