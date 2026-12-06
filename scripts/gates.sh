@@ -112,6 +112,53 @@ vitest_only_start_timeouts() {
     }' "$1" 2>/dev/null
 }
 
+nextest_only_spawn_enoent() {
+  # nextest_only_spawn_enoent <capture>: true only when a red nextest run's output shows nothing
+  # wrong but test executables that could not be spawned because the file was gone (os error 2,
+  # ticket #694: the exe existed at list time and not at spawn time): at least one such spawn
+  # error, no other os error, no test that failed, timed out or crashed, no compile error, and a
+  # summary line whose only red count is the exec failures. Anything it does not recognise, or a
+  # report cut short, answers false. It never decides a verdict: `run` only uses it to run the step
+  # a second time.
+  LC_ALL=C awk '
+    { gsub(/\r/, ""); gsub(/\033\[[0-9;]*m/, "") }
+    /error spawning child process/ { spawn++ }
+    /\(os error [0-9]+\)/ { if ($0 ~ /\(os error 2\)/) enoent++; else bad = 1 }
+    /^ *(error(\[E[0-9]+\])?: could not compile|error\[E[0-9]+\])/ { bad = 1 }
+    /^ *[A-Z][A-Z0-9 -]*[A-Z0-9] +\[ *[>0-9.:]+s\]/ {
+      tok = $0
+      sub(/^ */, "", tok); sub(/ *\[.*$/, "", tok)
+      if (tok !~ /^(START|PASS|SLOW|SKIP|LEAK|EXECFAIL|EXEC FAIL)$/) bad = 1
+    }
+    /^ *Summary +\[/ {
+      summaries++
+      line = $0
+      gsub(/[0-9]+ (exec failed|failed to start)/, "", line)
+      if (line ~ /[0-9]+ (failed|timed out|flaky|signaled|leaky)/) bad = 1
+      if ($0 !~ /[0-9]+ (exec failed|failed to start)/) bad = 1
+    }
+    END { exit !(!bad && spawn > 0 && enoent > 0 && summaries == 1) }' "$1" 2>/dev/null
+}
+
+spawn_enoent_diagnosis() {
+  # spawn_enoent_diagnosis <capture>: say which target dir and executables were involved and
+  # whether they exist now, so a recurrence of #694 can be traced. Never fails.
+  local capture="$1" tdir="${NUCLEOS_TARGET_DIR:-}" path n=0
+  printf 'diagnosis: target dir: %s\n' "${tdir:-unset (cargo default)}"
+  if [ -n "$tdir" ]; then
+    for path in "$tdir" "$tdir/debug" "$tdir/debug/deps"; do
+      if [ -e "$path" ]; then printf 'diagnosis:   exists:  %s\n' "$path"; else printf 'diagnosis:   MISSING: %s\n' "$path"; fi
+    done
+  fi
+  while IFS= read -r path; do
+    [ "$n" -ge 5 ] && break
+    n=$((n + 1))
+    if [ -e "$path" ]; then printf 'diagnosis:   executable exists now: %s\n' "$path"; else printf 'diagnosis:   executable MISSING now: %s\n' "$path"; fi
+  done < <(grep -Eo '[^ "'\''=]*[Dd]ebug[/\\]deps[/\\][^ "'\'']+\.exe|[^ "'\''=]*debug/deps/[^ "'\'']+' "$capture" 2>/dev/null | sort -u)
+  [ "$n" -eq 0 ] && printf 'diagnosis:   the output names no executable path\n'
+  return 0
+}
+
 run() {
   # run <label> <dir> <command...>
   local label="$1" dir="$2" capture=/dev/null status started retried="" workers
@@ -160,6 +207,18 @@ run() {
     save_log "$label first try" "$capture" "$status"
     printf '\nretry %s: %s; running the suite once more with VITEST_MAX_WORKERS=%s\n' "$label" "$retried" "$workers"
     ( cd "$dir" && export VITEST_MAX_WORKERS="$workers" NUCLEOS_HEAVY_FULL=1 && "$@" ) 2>&1 | tee "$capture"
+    status="${PIPESTATUS[0]}"
+  fi
+  # Ticket #694: a test executable that vanished between nextest's list and its spawn leaves the
+  # step red with no test failed. Then, and only then, say what was involved and run the step once
+  # more; that second status is the verdict.
+  if { [ "$label" = "core: test" ] || [ "$label" = "core: invariants" ]; } \
+      && [ "$status" -ne 0 ] && [ "$status" -ne 75 ] && nextest_only_spawn_enoent "$capture"; then
+    retried="the first run exited $status on test executables that could not be spawned (os error 2) only"
+    save_log "$label first try" "$capture" "$status"
+    spawn_enoent_diagnosis "$capture"
+    printf '\nretry %s: %s; running the step once more\n' "$label" "$retried"
+    ( cd "$dir" && NUCLEOS_HEAVY_FULL=1 && export NUCLEOS_HEAVY_FULL && "$@" ) 2>&1 | tee "$capture"
     status="${PIPESTATUS[0]}"
   fi
   save_log "$label" "$capture" "$status"
@@ -253,19 +312,40 @@ kept_lines() {
   # label. Blank lines go before counting, so twelve lines are twelve lines of evidence. Counted in
   # bytes (LC_ALL=C) because the budget is the daemon's and it counts bytes; a character cut in half
   # at the width comes out as one U+FFFD from the daemon's lossy decoding, not as an error.
-  LC_ALL=C tail -n 200 "$1" 2>/dev/null | LC_ALL=C awk \
+  # Ticket #667: `node --test` prints the failing test names far above the tail, so the whole
+  # capture is scanned for `✖ name` (spec reporter) and `not ok N - name` (TAP) lines. At most
+  # five of them go first, inside the same line and byte budget; the tail takes what is left.
+  # Output with no such lines (cargo, rustfmt, vitest...) is summarised exactly as before.
+  LC_ALL=C awk \
     -v lines="$summary_lines" -v width="$summary_width" -v budget="$summary_bytes" '
       { gsub(/\r/, ""); if ($0 !~ /[^[:space:]]/) next; kept[++n] = substr($0, 1, width) }
+      { plain = $0; gsub(/\033\[[0-9;]*m/, "", plain); name = ""
+        if (plain ~ /^[ \t]*\342\234\226 /) {
+          name = plain; sub(/^[ \t]*\342\234\226 +/, "", name); mark = "\342\234\226 "
+        } else if (plain ~ /^[ \t]*not ok [0-9]+/) {
+          name = plain; sub(/^[ \t]*not ok [0-9]+ *-? */, "", name); mark = "not ok "
+        }
+        sub(/ +\([0-9.]+m?s\)$/, "", name)
+        if (name != "" && name != "failing tests:" && !(name in seen) && nn < 5) {
+          seen[name] = 1; names[++nn] = substr(mark name, 1, width)
+        }
+      }
       END {
         if (n == 0) { print "      (no output)"; exit }
+        for (i = 1; i <= nn; i++) {
+          used += length(names[i]) + 7
+          if (used > budget / 2) { nn = i - 1; used -= length(names[i]) + 7; break }
+        }
+        room = lines - nn
         first = n + 1
-        for (i = n; i >= 1 && n - i < lines; i--) {
+        for (i = n; i >= 1 && n - i < room; i--) {
           used += length(kept[i]) + 7
           if (used > budget) break
           first = i
         }
+        for (i = 1; i <= nn; i++) print "      " names[i]
         for (i = first; i <= n; i++) print "      " kept[i]
-      }'
+      }' "$1" 2>/dev/null
 }
 
 print_summary() {
