@@ -210,13 +210,27 @@ pub async fn gate_scope_ticketed(
     worktree: &Path,
     wait: Duration,
 ) -> (Option<i64>, ScopeVerdict) {
+    gate_scope_with_files(executor, caller, worktree, wait, &[]).await
+}
+
+/// `gate_scope_ticketed` over the branch's own diff UNIONED with `extra_files`. The merge queue passes
+/// the files master changed while the branch waited (a clean merge onto a moved master), so a break
+/// the new master commits cause in what the branch touches is still measured. `ScopeArg::Scope`
+/// already unions `files` with the base diff, so an empty slice is exactly `gate_scope_ticketed`.
+pub async fn gate_scope_with_files(
+    executor: &Arc<Executor>,
+    caller: Caller,
+    worktree: &Path,
+    wait: Duration,
+    extra_files: &[String],
+) -> (Option<i64>, ScopeVerdict) {
     use crate::gate::GateOutcome;
 
     let args = VerifyArgs {
         kind: Kind::Test,
         scope: ScopeArg::Scope,
         worktree: Some(worktree.to_string_lossy().into_owned()),
-        files: None,
+        files: (!extra_files.is_empty()).then(|| extra_files.to_vec()),
         base: None,
         wait: false,
         cover: false,

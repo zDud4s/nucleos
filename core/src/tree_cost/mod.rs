@@ -123,4 +123,32 @@ mod tests {
 
         assert_eq!(row, (2, 1.5, 1, 300, 120, 20, 40));
     }
+
+    #[tokio::test]
+    async fn root_run_totals_resolves_the_root_then_filters_the_view() {
+        let pool = crate::testdb::fresh_pool().await;
+        let a = insert_run(&pool, Some(1.5), 1, 1).await;
+        let b = insert_run(&pool, None, 1, 1).await;
+        let other = insert_run(&pool, Some(9.0), 1, 1).await;
+        insert_node(&pool, "root-1", "root-1", Some(&a.to_string())).await;
+        insert_node(&pool, "n2", "root-1", Some(&b.to_string())).await;
+        insert_node(&pool, "root-2", "root-2", Some(&other.to_string())).await;
+        for id in ["root-1", "root-2", "root-3"] {
+            sqlx::query(
+                "INSERT INTO tree_jobs (id, root_node_id, goal, state, manifest, created_at, updated_at) \
+                 VALUES (?1, ?1, 'g', 'running', '{}', ?2, ?2)",
+            )
+            .bind(id)
+            .bind(NOW)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let got = super::ledger::root_run_totals(&pool, "root-1").await.unwrap();
+        assert_eq!(got, Some((2, Some(1.5), 1)));
+        // A tree with no run has no view row; an unknown job has no root.
+        assert_eq!(super::ledger::root_run_totals(&pool, "root-3").await.unwrap(), None);
+        assert_eq!(super::ledger::root_run_totals(&pool, "nope").await.unwrap(), None);
+    }
 }
