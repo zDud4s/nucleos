@@ -10,6 +10,9 @@ use sqlx::SqlitePool;
 use crate::execution::vcs::Op;
 use crate::resolver::MAX_RESOLUTION_ATTEMPTS;
 
+type RequestRow = (String, Option<String>, i64, Option<i64>, i64);
+type RunRow = (String, Option<String>, Option<i64>);
+
 /// How many conflicts of one tree that came back only because the integration branch moved are
 /// re-submitted without counting a land attempt. A hard bound: past it they count as any failure.
 pub(super) const MASTER_MOVED_FREE: i64 = 10;
