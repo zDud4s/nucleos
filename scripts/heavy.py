@@ -2102,12 +2102,17 @@ def release_lock(directory: Path, h: str):
         return wrec["pid"], wrec.get("ctime"), not wrec.get("hold")
 
 
-def await_successor(directory: Path, succ, limit: float = 2.0) -> None:
+def await_successor(directory: Path, succ, limit: float | None = None) -> None:
     """Keep the token until the lock's new owner is in the machine queue (or holds a token),
-    so a request that was already queued cannot slip in between the two."""
+    so a request that was already queued cannot slip in between the two. The wait is bounded
+    (NUCLEOS_HEAVY_SUCCESSOR_WAIT_S, default 10 s): a successor on a loaded machine can need
+    more than the old 2 s to wake, poll and enqueue, and a shorter bound let an already-queued
+    lower-priority request take the token first (ticket #648)."""
     if not succ or not succ[2]:
         return
     pid, ctime, _ = succ
+    if limit is None:
+        limit = _env_float("NUCLEOS_HEAVY_SUCCESSOR_WAIT_S", 10.0)
     end = time.time() + limit
     queue_dir = directory / "queue"
     while time.time() < end:
