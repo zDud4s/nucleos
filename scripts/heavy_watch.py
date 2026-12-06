@@ -147,9 +147,9 @@ def worktree_locks(d: Path) -> list[dict]:
 
 
 def waiter_cap(rec: dict) -> float:
-    """How long this waiter is assumed to wait before giving up with exit 75: an assumption,
-    the record does not carry the caller's own limit."""
-    return heavy.AGENT_WAIT_MAX_S if rec.get("agent") else heavy.CALLER_WAIT_MAX_S
+    """How long this waiter is assumed to wait before giving up with exit 75: inf (no cap)
+    unless NUCLEOS_HEAVY_WAIT_MAX is set; the record does not carry the caller's own flag."""
+    return heavy.wait_max_s(None, rec.get("agent"))
 
 
 def exit75_in(age: float, cap: float) -> float | None:

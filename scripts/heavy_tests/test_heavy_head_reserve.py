@@ -107,6 +107,7 @@ class HeadReserveAdmission(unittest.TestCase):
         self.state = self.tmp / "state"
         os.environ.update(NUCLEOS_HEAVY_DIR=str(self.state), NUCLEOS_HEAVY_SETTLE_S="0",
                           NUCLEOS_HEAVY_POLL_S="0.05", NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS="12",
+                          NUCLEOS_HEAVY_SUITE_CAP="4",  # the default cap is derived now
                           NUCLEOS_HEAVY_FAKE_PROBE=json.dumps(probe()))
         self.heavy = load_heavy()
         self.holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
