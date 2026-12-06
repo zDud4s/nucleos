@@ -509,7 +509,10 @@ mod tests {
         write(dir.path(), "shell/src/app.ts", "export const x = 1;\n");
         write(dir.path(), "shell/src/new.ts", "untracked shell\n");
         let after_outside = group_fingerprint(dir.path(), 1, &g).await.unwrap();
-        assert_eq!(before, after_outside, "docs/ or shell/ moved the core fingerprint");
+        assert_eq!(
+            before, after_outside,
+            "docs/ or shell/ moved the core fingerprint"
+        );
         write(dir.path(), "core/a.rs", "fn a() { changed(); }\n");
         let after_core = group_fingerprint(dir.path(), 1, &g).await.unwrap();
         assert_ne!(before, after_core);
@@ -519,15 +522,30 @@ mod tests {
     async fn the_toolchain_id_moves_the_fingerprint() {
         let dir = repo();
         let reads = reads(&["core/"]);
-        let one = content_hash_with(dir.path(), reads.as_deref(), false, "rustc 1.90.0\ncargo 1.90.0")
-            .await
-            .unwrap();
-        let same = content_hash_with(dir.path(), reads.as_deref(), false, "rustc 1.90.0\ncargo 1.90.0")
-            .await
-            .unwrap();
-        let other = content_hash_with(dir.path(), reads.as_deref(), false, "rustc 1.91.0\ncargo 1.91.0")
-            .await
-            .unwrap();
+        let one = content_hash_with(
+            dir.path(),
+            reads.as_deref(),
+            false,
+            "rustc 1.90.0\ncargo 1.90.0",
+        )
+        .await
+        .unwrap();
+        let same = content_hash_with(
+            dir.path(),
+            reads.as_deref(),
+            false,
+            "rustc 1.90.0\ncargo 1.90.0",
+        )
+        .await
+        .unwrap();
+        let other = content_hash_with(
+            dir.path(),
+            reads.as_deref(),
+            false,
+            "rustc 1.91.0\ncargo 1.91.0",
+        )
+        .await
+        .unwrap();
         assert_eq!(one, same);
         assert_ne!(one, other);
         // A toolchain that could not be resolved is still a part of the hash, not an omission.
@@ -553,8 +571,16 @@ mod tests {
         };
         assert_eq!(hash(&one).await, hash(&two).await);
         // The pin is untracked and outside `reads`: only the pin fold can tell the two apart.
-        write(one.path(), "rust-toolchain.toml", "[toolchain]\nchannel = \"1.90.0\"\n");
-        write(two.path(), "rust-toolchain.toml", "[toolchain]\nchannel = \"1.91.0\"\n");
+        write(
+            one.path(),
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = \"1.90.0\"\n",
+        );
+        write(
+            two.path(),
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = \"1.91.0\"\n",
+        );
         assert_ne!(hash(&one).await, hash(&two).await);
     }
 
