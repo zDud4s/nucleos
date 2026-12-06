@@ -373,7 +373,8 @@ fn evidence_of(repeat: &Repeat) -> String {
         .into_iter()
         .map(|r| serde_json::json!({"t": "team_run", "id": r}))
         .collect();
-    items.extend(repeat.occurrences.iter().map(|o| {
+    // Failures are gathered newest first and the cap keeps the tail, so append oldest first.
+    items.extend(repeat.occurrences.iter().rev().map(|o| {
         let t = match o.kind {
             OccurrenceKind::Failure => "run",
             OccurrenceKind::Refusal => "team_action",
@@ -623,6 +624,30 @@ pub async fn write_admitted(
     Ok(written)
 }
 
+/// A project fact is not an area principle: record its rejection from the area (an event, and the
+/// signature that stops the repeat being generalised again). Call after [`write_admitted`], which
+/// is what routes the fact to project memory.
+async fn reject_project_facts(
+    pool: &SqlitePool,
+    planned: &[(String, Proposed)],
+) -> sqlx::Result<()> {
+    for (area, p) in planned {
+        if p.disposition != Disposition::ProjectFact {
+            continue;
+        }
+        let signature = format!("{TEAM_FP_PREFIX}{}", p.repeat.fingerprint);
+        log_rejection_signed(
+            pool,
+            area,
+            &p.candidate,
+            &crate::area::admission::RejectReason::NotGeneral,
+            Some(&signature),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// [`process_team_end`] with the extractor given (the worker has it already).
 pub async fn process_team_end_with(
     state: &crate::state::AppState,
@@ -683,11 +708,13 @@ async fn process_within(
         }
     }
     let rows = planned
-        .into_iter()
+        .iter()
+        .cloned()
         .zip(verdicts)
         .map(|((a, p), v)| (a, p, v))
         .collect();
     let written = write_admitted(&state.pool, rows).await?;
+    reject_project_facts(&state.pool, &planned).await?;
     if retry {
         // What was judged is written and now skipped by its fingerprint; the rest waits for the judge.
         return Err(TeamError::JudgeUnavailable);
@@ -789,4 +816,4 @@ pub(crate) async fn drain(state: &crate::state::AppState, asked: Extractor<'_>) 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

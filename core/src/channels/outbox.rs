@@ -320,7 +320,8 @@ pub async fn release_all_and_wake(state: &AppState, channel: &str) -> sqlx::Resu
 /// `channel` addressed to a conversation that is no longer allowed becomes `failed` with reason
 /// `revoked`. Allowed = a remaining `channel_identities.conversation_ref`, a category topic of
 /// such a chat, or one of `project_conversations`. Conservative: the outbox row does not know its parent, so the caller
-/// lists the threads still covered by a surviving parent in `project_conversations`.
+/// lists the threads still covered by a surviving parent, and the configured and created topics of
+/// paired chats, in `project_conversations`.
 pub async fn revoke_unallowed(
     conn: &mut SqliteConnection,
     channel: &str,

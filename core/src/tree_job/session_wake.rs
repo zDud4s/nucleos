@@ -175,21 +175,25 @@ pub async fn enqueue(
         }
     };
     let at = stamp(now);
-    let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO session_wakes
-            (tree_id, event, event_key, session_id, project_id, message, state, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(tree_id)
-    .bind(event.as_str())
-    .bind(event_key)
-    .bind(session_id)
-    .bind(project_id)
-    .bind(text)
-    .bind(state)
-    .bind(&at)
-    .bind(&at)
-    .execute(pool)
+    // Safe to retry: one statement, and `OR IGNORE` keeps one row per `(tree, event key)`.
+    let inserted = crate::storage::retry_write(|| {
+        sqlx::query(
+            "INSERT OR IGNORE INTO session_wakes
+                (tree_id, event, event_key, session_id, project_id, message, state, created_at,
+                 updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(tree_id)
+        .bind(event.as_str())
+        .bind(event_key)
+        .bind(session_id)
+        .bind(project_id)
+        .bind(text)
+        .bind(state)
+        .bind(&at)
+        .bind(&at)
+        .execute(pool)
+    })
     .await?;
     if inserted.rows_affected() == 0 {
         return Ok(Enqueued::Duplicate);
@@ -426,19 +430,24 @@ async fn settle_row(
     count_attempt: bool,
     next_at: &str,
 ) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE session_wakes
-            SET state = ?, last_error = COALESCE(?, last_error), attempts = attempts + ?,
-                next_at = ?, updated_at = ?
-          WHERE id = ?",
-    )
-    .bind(state)
-    .bind(error)
-    .bind(i64::from(count_attempt))
-    .bind(next_at)
-    .bind(stamp(Utc::now()))
-    .bind(id)
-    .execute(pool)
+    // A lost outcome leaves the row `pending`, and a delivered message is then sent again. Safe to
+    // retry: one statement, and a busy one was not applied, so the attempt is counted once.
+    use crate::storage::{SETTLE_ATTEMPTS, SETTLE_PAUSE, is_busy, retry_busy};
+    retry_busy(SETTLE_ATTEMPTS, SETTLE_PAUSE, is_busy, || {
+        sqlx::query(
+            "UPDATE session_wakes
+                SET state = ?, last_error = COALESCE(?, last_error), attempts = attempts + ?,
+                    next_at = ?, updated_at = ?
+              WHERE id = ?",
+        )
+        .bind(state)
+        .bind(error)
+        .bind(i64::from(count_attempt))
+        .bind(next_at)
+        .bind(stamp(Utc::now()))
+        .bind(id)
+        .execute(pool)
+    })
     .await?;
     Ok(())
 }

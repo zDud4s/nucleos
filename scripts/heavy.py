@@ -2,7 +2,7 @@
 """Heavy-command broker: runs one build/test command under a per-machine admission
 scheme and appends one telemetry line per run.
 
-    heavy.py [--prio 0|1|2] [--agent ID] [--kind auto|cargo|node|go] [--] argv...
+    heavy.py [--prio -1|0|1|2] [--agent ID] [--kind auto|cargo|node|go] [--] argv...
     heavy.py status
     heavy.py report [--since YYYY-MM-DD]
     heavy.py hold-worktree [--prio N] [--] argv...
@@ -41,6 +41,21 @@ length of NUCLEOS_HEAVY_DISK_QUEUE (default off). A sample takes NUCLEOS_HEAVY_D
 (default 1.0) and is cached NUCLEOS_HEAVY_DISK_CACHE_S (default 3) in `disk.json`. The head is
 still admitted when nothing is held; the light lane is not gated. NUCLEOS_HEAVY_FAKE_DISK is a
 JSON test hook (e.g. {"busy_pct": 97}). Each run's telemetry also records `write_mb`.
+
+Start marker: the verify executor sets NUCLEOS_START_MARKER (a base path) and NUCLEOS_START_GUARD
+for a unit it runs behind this broker. Each real command (never `hold-worktree`) writes
+`<base>.seen` when it enters the queue and `<base>.started` when it is admitted, just before it
+spawns the command; `.started` is then followed by a wait for the guard file to be gone (the
+executor's warm sweep raises it while it decides about, and removes, the unit's warm dir). Until
+`.started` exists the executor may remove that dir, since nothing of this unit uses it yet. Both
+steps are fail-open: without the variables, or when a file cannot be written, the command runs as
+it always did. See `mark_seen` and `mark_started`.
+
+VIP lane: priority -1 (`--prio -1` or NUCLEOS_HEAVY_PRIO=-1) orders before every other request and
+is never overtaken (aging only lifts down to 0). Its queue file is named `v-<epoch_ns>-<pid>`. At
+the head it gets ONE reserved slot above the ceiling (NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS + 1, never
+more) and ignores the suite cap and the disk-busy rule; the RAM, idle-core and settle checks still
+apply, so a VIP never starves the machine. `status` marks its entries `VIP`.
 
 Standard library only. Never `os.kill(pid, 0)` on Windows: CPython maps it to
 TerminateProcess.
@@ -829,12 +844,30 @@ def _epoch_ns(path: Path) -> int:
         return 0
 
 
+VIP_PRIO = -1  # the VIP lane: orders before everything, never aged, see the module docs
+VIP_TAG = "v"  # its queue-file-name prefix: a bare "-1" would be eaten by the split on "-"
+
+
+def _prio_tag(prio) -> str:
+    """The `<prio>` part of a `<prio>-<epoch_ns>-<pid>` queue file name."""
+    return VIP_TAG if prio == VIP_PRIO else str(prio)
+
+
+def _prio_label(prio: int) -> str:
+    """`prio=N`, or `prio=VIP` for the VIP lane, as `status` shows it."""
+    return "prio=VIP" if prio == VIP_PRIO else f"prio={prio}"
+
+
 def _wkey(path: Path) -> tuple[int, int]:
     """(priority, arrival) encoded in a `<prio>-<epoch_ns>-<pid>` file name."""
-    try:
-        prio = int(path.name.split("-")[0])
-    except (IndexError, ValueError):
-        prio = 1
+    head = path.name.split("-")[0]
+    if head == VIP_TAG:
+        prio = VIP_PRIO
+    else:
+        try:
+            prio = int(head)
+        except ValueError:
+            prio = 1
     return prio, _epoch_ns(path)
 
 
@@ -1065,7 +1098,8 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
                                          suites_held=hc.held_suites(reserve),
                                          reserved_mb=hc.held_reserved_mb(reserve),
                                          head_pred_mem_mb=r.get("pred_mem_mb"),
-                                         head_pred_cores=r.get("pred_cores"))
+                                         head_pred_cores=r.get("pred_cores"),
+                                         vip=_int_prio(r.get("prio")) == VIP_PRIO)
             except Exception:
                 break
             if not ok:
@@ -1184,7 +1218,8 @@ def _bypass_head(hc, order: list, held_ents: list, pr: dict | None, dk: dict | N
             held_pred_cores=hc.held_pred_cores(held_ents), head_cls=head.get("cls"),
             reserved_mb=hc.held_reserved_mb(held_ents),
             head_pred_mem_mb=head.get("pred_mem_mb"), head_pred_cores=head.get("pred_cores"),
-            suspended=hc.any_suspended(held_ents))
+            suspended=hc.any_suspended(held_ents),
+            vip=_int_prio(head.get("prio")) == VIP_PRIO)
         ceiling = hc.dynamic_max_jobs(pr)
         ok, adm = hc.dynamic_fit(len(recs), pr, since, ceiling, static_fit, disk=dk,
                                  suites_held=hc.held_suites(held_ents), **common)
@@ -1305,7 +1340,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
     me = os.getpid()
     poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
     t0 = time.time()
-    qfile = queue_dir / f"{rec['prio']}-{arrival_ns or time.time_ns()}-{me}"
+    qfile = queue_dir / f"{_prio_tag(rec['prio'])}-{arrival_ns or time.time_ns()}-{me}"
     queued = False
     last_report = t0
     denials = DenialLog(directory)
@@ -1485,7 +1520,8 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                     reserved_mb=hc.held_reserved_mb(held_ents),
                                     head_pred_mem_mb=rec.get("pred_mem_mb"),
                                     head_pred_cores=rec.get("pred_cores"),
-                                    suspended=hc.any_suspended(held_ents))
+                                    suspended=hc.any_suspended(held_ents),
+                                    vip=_int_prio(rec.get("prio")) == VIP_PRIO)
                                 if bp is not None and isinstance(adm, dict):
                                     adm["bypass_of"] = bp  # the head this admission went ahead of
                                 if (not fit and position == 1 and isinstance(adm, dict)
@@ -1866,7 +1902,7 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
     poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
     t0 = time.time()
     arrival = time.time_ns()
-    wfile = wdir / f"{rec['prio']}-{arrival}-{me}"
+    wfile = wdir / f"{_prio_tag(rec['prio'])}-{arrival}-{me}"
     mine = (int(rec["prio"]), arrival)
     queued = False
     queued_reaped = False
@@ -3263,6 +3299,68 @@ def apply_cargo_jobs(env: dict | None, argv: list[str], pred_cores,
         return None
 
 
+SCCACHE_DEFAULT_PORT = "4226"  # sccache's own default, pinned so every job meets one server
+
+
+def pin_sccache_env(env: dict) -> dict:
+    """Make every cargo child talk to ONE sccache server with ONE cache. The server is per port
+    and takes its dir/size from whichever client starts it first, so jobs that differ in these
+    vars (or in the user env they inherit) split the cache. Existing values win (override).
+    Edits env in place and returns it."""
+    env.setdefault("SCCACHE_DIR", str(_dev_home() / "sccache"))
+    env.setdefault("SCCACHE_CACHE_SIZE", "10G")
+    env.setdefault("SCCACHE_SERVER_PORT", SCCACHE_DEFAULT_PORT)
+    return env
+
+
+def _sccache_exe(env: dict) -> str | None:
+    wrapper = env.get("RUSTC_WRAPPER") or ""
+    if wrapper and "sccache" in os.path.basename(wrapper).lower() and os.path.exists(wrapper):
+        return wrapper
+    return shutil.which("sccache", path=env.get("PATH"))
+
+
+def sccache_counters(env: dict, timeout: float = 5.0) -> dict | None:
+    """Server-wide hit/miss/non-cacheable totals from `sccache --show-stats`, or None on any
+    failure (no sccache, timeout, bad JSON). Best effort: it must never fail a job."""
+    try:
+        exe = _sccache_exe(env)
+        if not exe:
+            return None
+        out = subprocess.run([exe, "--show-stats", "--stats-format=json"], env=env,
+                             capture_output=True, timeout=timeout)
+        if out.returncode != 0:
+            return None
+        return parse_sccache_stats(out.stdout.decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def parse_sccache_stats(text: str) -> dict | None:
+    try:
+        st = json.loads(text)
+        st = st.get("stats", st)
+
+        def total(v) -> int:
+            if isinstance(v, dict):
+                return sum(int(x) for x in (v.get("counts") or {}).values())
+            return int(v or 0)
+
+        return {"hits": total(st.get("cache_hits")), "misses": total(st.get("cache_misses")),
+                "noncacheable": int(st.get("requests_not_cacheable") or 0)}
+    except Exception:
+        return None
+
+
+def sccache_delta(before: dict | None, after: dict | None) -> dict:
+    """Row fields for the counter change across one job. The server is shared, so with
+    concurrent jobs the delta also holds their requests: read it as a per-window aggregate."""
+    if not before or not after:
+        return {}
+    return {f"sccache_{k}": max(0, after[k] - before[k])
+            for k in ("hits", "misses", "noncacheable")}
+
+
 def sanitize_cargo_env(env: dict, home: str | None = None) -> dict:
     """Neutralise stale toolchain paths a cargo child would inherit: a `-B <dir>` link arg
     (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, or rustflags in $CARGO_HOME/config.toml) naming a
@@ -4233,7 +4331,7 @@ def _append_whole_nt(path: Path, data: bytes) -> bool:
 
 def _int_prio(value, default=1) -> int:
     try:
-        return max(0, min(WARM_PRIO, int(value)))
+        return max(VIP_PRIO, min(WARM_PRIO, int(value)))
     except (TypeError, ValueError):
         return default
 
@@ -4388,6 +4486,84 @@ def _broker_run(args: list[str], held: bool = False) -> int:
         time.sleep(_env_float("NUCLEOS_HEAVY_POLL_S", 0.5))
 
 
+START_MARKER_ENV = "NUCLEOS_START_MARKER"
+START_GUARD_ENV = "NUCLEOS_START_GUARD"
+# How long an admitted command waits for the executor's removal guard to drop before it spawns
+# anyway (NUCLEOS_START_GUARD_WAIT_S). The guard only outlives a removal that is still running.
+START_GUARD_WAIT_S = 1800.0
+
+
+def _touch(path: str) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o644))
+
+
+def mark_seen(held: bool = False) -> None:
+    """Tell the verify executor this command is queued: `<NUCLEOS_START_MARKER>.seen`. Until the
+    command is admitted nothing of it uses the unit's warm dir, so the executor may remove it. A
+    session that only holds the worktree (`hold-worktree`) is not a command and writes nothing.
+    Fail-open: no variable or no write means the executor keeps the dir pinned, as before."""
+    base = os.environ.get(START_MARKER_ENV)
+    if held or not base:
+        return
+    try:
+        _touch(base + ".seen")
+    except Exception:
+        pass
+
+
+def _guard_up(guard: str) -> bool:
+    """The executor's sweep is still deciding about, or removing, the warm dir: the guard file
+    exists and the process that raised it is alive. The content is `<pid>` or `<pid> <creation
+    time>`; with a creation time a reused pid is not the daemon. A guard a dead daemon left behind
+    does not count."""
+    if not os.path.exists(guard):
+        return False
+    try:
+        parts = Path(guard).read_text().split()
+        pid = int(parts[0])
+        ctime = int(parts[1]) if len(parts) > 1 else None
+    except (OSError, ValueError, IndexError):
+        return True  # being written or deleted right now: assume it is up
+    return is_alive(pid, ctime)
+
+
+def mark_started(held: bool = False) -> int | None:
+    """Tell the verify executor this command is admitted, before it spawns anything: create
+    `<NUCLEOS_START_MARKER>.started`, THEN wait while the removal guard exists. The sweep creates
+    the guard and THEN looks for `.started`, so whichever file is created second sees the other:
+    either the sweep keeps the dir, or this call returns only after the sweep finished with it
+    (the command then recreates what it needs). Fail-open: when `.started` cannot be written the
+    `.seen` mark is withdrawn, so the executor keeps the dir pinned rather than think it queued.
+    Returns None to go on and spawn, or EXIT_QUEUE_TIMEOUT (retry) when the command must not run:
+    the guard is still up at the deadline, or neither marker could be written or withdrawn."""
+    base = os.environ.get(START_MARKER_ENV)
+    if held or not base:
+        return None
+    try:
+        _touch(base + ".started")
+    except Exception:
+        try:
+            os.unlink(base + ".seen")
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return EXIT_QUEUE_TIMEOUT  # still looks queued, and would run under a removal
+        return None
+    guard = os.environ.get(START_GUARD_ENV)
+    if not guard:
+        return None
+    try:
+        deadline = time.time() + _env_float("NUCLEOS_START_GUARD_WAIT_S", START_GUARD_WAIT_S)
+        while time.time() < deadline and _guard_up(guard):
+            time.sleep(0.05)
+        if _guard_up(guard):
+            return EXIT_QUEUE_TIMEOUT
+    except Exception:
+        pass
+    return None
+
+
 def _spawn_failed(argv: list[str], exc: BaseException) -> int:
     """Report that the wrapped program could not be started; the caller returns the code."""
     sys.stderr.write(f"{SPAWN_FAILED_MARKER}{argv[0]}: {exc}\n")
@@ -4404,6 +4580,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     warm = os.environ.get("NUCLEOS_HEAVY_WARM") == "1"
 
     if os.environ.get("NUCLEOS_HEAVY") == "0":
+        stop = mark_started(held)
+        if stop is not None:
+            return stop
         try:
             code, _ = run_child(argv, env, None)
         except OSError as exc:
@@ -4426,6 +4605,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     light = False  # admitted through the light lane (light/<pid>, no token)
     lease = None  # (k, slot dir, previous owner) of a leased target-dir pool slot
     root = None
+    mark_seen(held)
     try:
         if held:
             # hold-worktree: the session's priority is --prio, default 0 (never the env's).
@@ -4734,6 +4914,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 run_argv = moved[0]
                 for k in moved[1]:
                     stripped[k] = env.pop(k)
+        if env is not None:
+            pin_sccache_env(env)  # one server, one cache for every job (also a wrapper's cargo)
         if env is not None and _is_cargo(argv):
             env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
         ff = _failfirst_plan(argv, run_argv, directory)
@@ -4788,6 +4970,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             env.update(stripped)  # the fallback re-runs the original argv: give back the dirs
         had_token = bool(holding)  # _release_all hands it back; the row says what it WAS
         _release_all(directory, lock_hash, holding, lease)
+        stop = mark_started(held)
+        if stop is not None:
+            return stop
         try:
             code, stats = run_child(argv, env, None)
         except OSError as exc2:
@@ -4804,6 +4989,10 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         }, _safe_state_dir())
         return code
 
+    stop = mark_started(held)  # admitted: the unit's warm dir is in use from here on
+    if stop is not None:
+        _release_all(directory, lock_hash, holding, lease)
+        return stop
     t_run = time.time()
     drop_at: list[float] = []
     try:
@@ -4825,6 +5014,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             if cj is not None:
                 held_extra = {"cargo_jobs": cj}
                 row["cargo_jobs"] = cj
+        sc_before = sccache_counters(env) if env is not None and _is_cargo(argv) else None
         code, stats = run_child(run_argv, env, job, low=warm,
                                 progress=directory / "progress" / str(os.getpid()),
                                 yield_check=yield_check, on_test_phase=on_test_phase,
@@ -4837,6 +5027,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     except BaseException:
         _release_all(directory, lock_hash, holding, lease)
         raise
+    if sc_before is not None:
+        row.update(sccache_delta(sc_before, sccache_counters(env)))
     stalled = bool(stats.get("stalled"))
     pressure = bool(stats.get("pressure")) and not stalled
     preempted = bool(stats.get("preempted")) and not stalled
@@ -5162,7 +5354,7 @@ def cmd_status() -> int:
     order = _queue_order(_entries(d / "queue", reap=False), d)
     print(f"queue: {len(order)}")
     for f, rec in order:
-        print(_line(rec, f"prio={_int_prio(rec.get('prio'))} age={_age(f)}"))
+        print(_line(rec, f"{_prio_label(_int_prio(rec.get('prio')))} age={_age(f)}"))
     held = _entries(d / "held", reap=False)
     print(f"held: {len(held)}  weight: {sum(int(r.get('weight') or 1) for _, r in held)}")
     for f, rec in held:
@@ -5218,7 +5410,7 @@ def cmd_status() -> int:
         lock_lines.append(_line(rec, f"lock={lock.name[: -len('.lock')]} age={_age(lock, rec)} "
                                      f"waiters={len(waiting)} state={'live' if alive else 'dead'}"))
         for f, wrec in waiting:
-            lock_lines.append(_line(wrec, f"  waiting prio={_wkey(f)[0]} age={_age(f)}"))
+            lock_lines.append(_line(wrec, f"  waiting {_prio_label(_wkey(f)[0])} age={_age(f)}"))
     print(f"worktree locks: {len(locks)} (dead: {dead})")
     if reaped:
         print(f"reaped dead locks: {len(reaped)} ({', '.join(reaped)})")

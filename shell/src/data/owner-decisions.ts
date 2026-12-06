@@ -31,6 +31,8 @@ export interface OwnerDecision {
   origin: string;
   /** Spec id for a spec question, tree id for a tree decision; empty when absent. */
   subject: string;
+  /** The spec file stem of `subject`, for display; `null` when the daemon does not send one. */
+  subject_title: string | null;
   /** Triage bookkeeping; `null` on a row never closed or proposed to. */
   closed_reason: string | null;
   /** `rule:<name>` or `triage`. */
@@ -62,6 +64,7 @@ interface WireDecision {
   obsolete_reason?: string | null;
   origin?: string | null;
   subject?: string | null;
+  subject_title?: string | null;
   closed_reason?: string | null;
   closed_by?: string | null;
   closed_at?: string | null;
@@ -101,6 +104,7 @@ export function parseOwnerDecision(row: WireDecision): OwnerDecision {
     obsolete_reason: row.obsolete_reason ?? null,
     origin: row.origin ?? "",
     subject: row.subject ?? "",
+    subject_title: row.subject_title || null,
     closed_reason: row.closed_reason ?? null,
     closed_by: row.closed_by ?? null,
     closed_at: row.closed_at ?? null,
@@ -199,6 +203,7 @@ export interface DecisionGroup {
   /** `spec:<id>` or `tree:<id>`. */
   key: string;
   kind: "spec" | "tree";
+  /** What the header shows: `subject_title`, else the subject or tree id. Never part of the key. */
   name: string;
   rows: OwnerDecision[];
 }
@@ -208,9 +213,11 @@ export function groupDecisions(rows: OwnerDecision[]): DecisionGroup[] {
   const groups = new Map<string, DecisionGroup>();
   for (const row of rows) {
     const isSpec = decisionKind(row) === "spec";
-    const name = isSpec ? row.subject || row.id : decisionTree(row);
-    const key = `${isSpec ? "spec" : "tree"}:${name}`;
-    const group = groups.get(key) ?? { key, kind: isSpec ? "spec" : "tree", name, rows: [] };
+    const id = isSpec ? row.subject || row.id : decisionTree(row);
+    const key = `${isSpec ? "spec" : "tree"}:${id}`;
+    const group = groups.get(key) ?? { key, kind: isSpec ? "spec" : "tree", name: id, rows: [] };
+    // Any row of the group may be the one that carries the title.
+    if (row.subject_title) group.name = row.subject_title;
     group.rows.push(row);
     groups.set(key, group);
   }
