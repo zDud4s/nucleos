@@ -54,14 +54,13 @@ fn branch_left(manifest: &Manifest, node_id: &str, id: &str) -> bool {
     };
     match branch.state.as_str() {
         "dropped" | "merged" => true,
-        "parked" => {
-            branch
-                .park
-                .as_ref()
-                .and_then(|park| park.get("decision_id"))
-                .and_then(Value::as_str)
-                != Some(id)
-        }
+        // A park record that names no decision proves nothing: only another decision's id does.
+        "parked" => branch
+            .park
+            .as_ref()
+            .and_then(|park| park.get("decision_id"))
+            .and_then(Value::as_str)
+            .is_some_and(|parked_on| parked_on != id),
         _ => false,
     }
 }
@@ -149,6 +148,23 @@ mod tests {
         run_rules(pool, false).await.unwrap();
 
         assert_eq!(row(pool).await.0, "closed");
+    }
+
+    #[tokio::test]
+    async fn a_parked_branch_with_no_recorded_decision_keeps_it_open() {
+        let fx = Fixture::new().await;
+        let pool = &fx.state.pool;
+        fx.seed_job(
+            "job-o6",
+            vec![code_branch("a", "parked", Some("node-a"))],
+            None,
+        )
+        .await;
+        decision(pool, "job-o6").await;
+
+        run_rules(pool, false).await.unwrap();
+
+        assert_eq!(row(pool).await.0, "open");
     }
 
     #[tokio::test]
