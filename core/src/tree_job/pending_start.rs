@@ -11,8 +11,7 @@ use super::budget::Admission;
 use super::decisions;
 use super::driver::{now, persist};
 use super::http::{
-    DOCS_LAYER, admission_book, apply_global_cap, branch_admission, global_cap, job_lock,
-    live_sizes_gb, project_live_branches, tree_limits,
+    DOCS_LAYER, admission_book, branch_admission, job_lock, live_sizes_gb, tree_limits,
 };
 use super::model::{JOB_TERMINAL_STATE, Manifest};
 use super::store::{self, TreeJob};
@@ -25,6 +24,10 @@ use crate::work_nodes;
 /// owner. The parent already closed: the branch fails with that reason. Any other failed replay
 /// backs off exponentially per branch.
 pub(super) async fn retry_pending_starts(state: &AppState, job_id: &str) -> Result<(), String> {
+    // Before any attempt: a start stuck in backoff or behind a base is surfaced too.
+    if let Err(error) = super::pending_order::note_stale(&state.pool, job_id).await {
+        tracing::warn!(job = job_id, %error, "could not surface a stale pending start");
+    }
     let Some(job) = store::load(&state.pool, job_id)
         .await
         .map_err(|e| e.to_string())?
@@ -44,6 +47,7 @@ pub(super) async fn retry_pending_starts(state: &AppState, job_id: &str) -> Resu
     };
     // First come, first served: the oldest record is tried first, and the first one the admission
     // still refuses ends the sweep, so a later (smaller or luckier) start never jumps the queue.
+    // Across the project's trees the same order is kept by `pending_order`.
     let names: Vec<String> = fifo_order(pending)
         .into_iter()
         .map(|(name, _)| name.clone())
@@ -102,7 +106,7 @@ pub(super) fn take_queue_seq(extra: &mut std::collections::BTreeMap<String, Valu
 
 /// PURE: the pending records oldest first: by `queued_at`, ties by `queue_seq`, then by name. A
 /// record written before the queue existed has neither and goes first.
-fn fifo_order(pending: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)> {
+pub(super) fn fifo_order(pending: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)> {
     let mut ordered: Vec<_> = pending.iter().collect();
     ordered.sort_by(|(a_name, a), (b_name, b)| {
         let key = |name: &String, record: &Value| {
@@ -121,8 +125,8 @@ fn fifo_order(pending: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)
 enum Replay {
     /// Started, failed for good, dropped or waiting on its base: the next record may be tried.
     Settled,
-    /// Admission still refuses it (a slot, the disk or a project-wide cap): the records behind it
-    /// wait too.
+    /// Admission still refuses it (a slot, the disk or a project-wide cap), or an older start of
+    /// another tree takes the slot: the records behind it wait too.
     Refused,
 }
 
@@ -134,6 +138,12 @@ async fn current_admission(
     manifest: &Manifest,
     layer: &str,
 ) -> Result<Admission, String> {
+    let admission = tree_admission(manifest, layer).await?;
+    Ok(super::http::apply_project_cap(pool, manifest, admission, layer).await)
+}
+
+/// [`current_admission`] without the project-wide caps: what the tree's own cap and disk say.
+pub(super) async fn tree_admission(manifest: &Manifest, layer: &str) -> Result<Admission, String> {
     let (floor_gb, max_live) = tree_limits(&manifest.project_root);
     let free_disk_gb = if layer == DOCS_LAYER {
         0.0
@@ -142,7 +152,7 @@ async fn current_admission(
             .map_err(|error| format!("could not read the free disk space: {error}"))?
     };
     let sizes = live_sizes_gb(manifest).await;
-    let admission = branch_admission(
+    Ok(branch_admission(
         &admission_book(),
         manifest,
         layer,
@@ -150,10 +160,7 @@ async fn current_admission(
         floor_gb,
         max_live,
         &sizes,
-    );
-    let project_live = project_live_branches(pool, &manifest.project_root).await;
-    let cap = global_cap(&manifest.project_root);
-    Ok(apply_global_cap(admission, layer, project_live, cap))
+    ))
 }
 
 /// The drains of different trees run in parallel: one replay at a time checks the project cap and
@@ -230,6 +237,10 @@ async fn retry_pending_start(
             // slot would strand the whole subtree behind it.
             return Ok(Replay::Refused);
         }
+    }
+    // The slot goes to the oldest start of the project that can take it: this one waits.
+    if super::pending_order::older_takes_the_slot(pool, job, name, record).await {
+        return Ok(Replay::Refused);
     }
     let body = match super::branch_start::start_pending_status(state, &job.id, name, record).await {
         Ok(body) => body,
@@ -346,7 +357,7 @@ async fn set_waits_for_base(
 
 /// PURE: whether `base` is a branch of the tree that has not merged. A base the tree does not know
 /// does not hold a start back (as in `open_branch`).
-fn base_still_unmerged(manifest: &Manifest, base: &str) -> bool {
+pub(super) fn base_still_unmerged(manifest: &Manifest, base: &str) -> bool {
     manifest
         .branches
         .get(base)
@@ -425,7 +436,7 @@ async fn note_waiting(
 }
 
 /// The base a pending start waits for was dropped, or is no longer in the tree.
-fn base_is_gone(manifest: &Manifest, base: &str) -> bool {
+pub(super) fn base_is_gone(manifest: &Manifest, base: &str) -> bool {
     manifest
         .branches
         .get(base)
@@ -434,7 +445,7 @@ fn base_is_gone(manifest: &Manifest, base: &str) -> bool {
 
 /// PURE: whether a node in `status` can no longer take children. The tree's own root is exempt (its
 /// dispatch report closes it as `done` while its starts may still wait), as in `find_or_open_node`.
-fn parent_is_closed(status: &str, is_tree_root: bool) -> bool {
+pub(super) fn parent_is_closed(status: &str, is_tree_root: bool) -> bool {
     !is_tree_root && ["done", "failed", "handoff", "blocked"].contains(&status)
 }
 
@@ -539,7 +550,7 @@ fn backoff_secs(attempts: u64) -> i64 {
 }
 
 /// PURE: whether the record's backoff window is over. No (or an unreadable) stamp is due.
-fn is_due(record: &Value) -> bool {
+pub(super) fn is_due(record: &Value) -> bool {
     record["next_attempt_at"]
         .as_str()
         .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
@@ -749,6 +760,8 @@ mod tests {
         let body = json!({
             "id": TREE,
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": "feat/pending-refused",
             "project_root": path.to_string_lossy().replace('\\', "/"),
             "project_id": "project-0",

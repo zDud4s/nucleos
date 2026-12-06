@@ -196,7 +196,8 @@ run() {
 #   NUCLEOS_GATE_SKIP_CLIPPY    `1` skips the `core: clippy` step. Only the verify executor sets it,
 #                               on a test unit whose check unit passed for the same tree
 #                               (core/src/verify/skip_clippy.rs); every other caller keeps clippy.
-# gate_build_args sets `gate_args` (flags for a compiling subcommand), gate_threads sets `gate_tt`.
+# gate_build_args [kinds] (comma list of check|build|test, default check) picks the seed donor's kind;
+# it sets `gate_args` (flags for a compiling subcommand), gate_threads sets `gate_tt`.
 # gate_seed_target: a cold warm target dir (no `debug/` yet) gets the registry crates' fingerprints
 # and artifacts from a recent sibling (scripts/gate_seed.py), so ~290 dependencies do not recompile
 # in every new worktree. Once per gate, fail-open, NUCLEOS_GATE_SEED=0 turns it off.
@@ -207,16 +208,33 @@ gate_seed_target() {
   [ "${NUCLEOS_GATE_SEED:-}" != 0 ] || return 0
   local seed_py
   if [ "${OS:-}" = Windows_NT ]; then seed_py="${NUCLEOS_HEAVY_PYTHON:-python}"; else seed_py="${NUCLEOS_HEAVY_PYTHON:-python3}"; fi
-  "$seed_py" "$repo_root/scripts/gate_seed.py" "$NUCLEOS_TARGET_DIR" || true
+  "$seed_py" "$repo_root/scripts/gate_seed.py" "$NUCLEOS_TARGET_DIR" "${1:-check}" || true
   return 0
 }
 
 gate_build_args() {
   gate_args=()
-  gate_seed_target
+  gate_seed_target "${1:-}"
   [ -n "${NUCLEOS_TARGET_DIR:-}" ] && gate_args+=(--target-dir "$NUCLEOS_TARGET_DIR")
   [ -n "${NUCLEOS_GATE_JOBS:-}" ] && gate_args+=(-j "$NUCLEOS_GATE_JOBS")
   return 0
+}
+
+# gate_tauri_target sets `tauri_td` (flags) so the shell/src-tauri steps build into ONE shared
+# directory outside every worktree, not each worktree's own ~4.5 GB `shell/src-tauri/target`
+# (measured 2026-12-05: ~20 worktrees held ~90 GB). `--target-dir` beats the crate's own
+# `.cargo/config.toml` target-dir. Concurrent builds are safe: the toolchain takes its file lock on
+# the target dir ("Blocking waiting for file lock on build directory"), so two gates queue instead
+# of corrupting each other, and the crate's own artifacts are keyed by its path, so worktrees do not
+# reuse each other's. NUCLEOS_SHELL_TARGET_DIR overrides the location; NUCLEOS_DEV_HOME is the dev home.
+gate_tauri_target() {
+  local d="${NUCLEOS_SHELL_TARGET_DIR:-}"
+  if [ -z "$d" ]; then
+    if [ -n "${NUCLEOS_DEV_HOME:-}" ]; then d="$NUCLEOS_DEV_HOME/cargo-target-shell"
+    elif [ "${OS:-}" = Windows_NT ]; then d="C:/nucleos-dev/cargo-target-shell"
+    else d="${TMPDIR:-/tmp}/nucleos-cargo-target-shell"; fi
+  fi
+  tauri_td=(--target-dir "$d")
 }
 
 gate_threads() {
@@ -585,7 +603,7 @@ if [ "$target" = core ] || [ "$target" = all ]; then
 
   run "core: fmt"    . cargo fmt --all -- --check
   # `cargo fmt` compiles nothing and takes no --target-dir, so it needs no flag.
-  gate_build_args
+  gate_build_args check,test
   # NUCLEOS_GATE_SKIP_CLIPPY=1: the verify executor sets it on a test unit whose group's check unit
   # (the same clippy) already passed for this very tree; running it again costs ~6.5 minutes twice.
   if [ "${NUCLEOS_GATE_SKIP_CLIPPY:-}" = 1 ]; then
@@ -750,10 +768,11 @@ if [ "$target" = tauri ] || [ "$target" = all ]; then
       failures="$failures  shell/src-tauri: frontend build failed"$'\n'
     fi
   fi
+  gate_tauri_target
   if [ -d shell/dist ]; then
     run "shell/src-tauri: fmt"    shell/src-tauri cargo fmt --all -- --check
-    run "shell/src-tauri: clippy" shell/src-tauri cargo clippy --all-targets -- -D warnings
-    run "shell/src-tauri: test"   shell/src-tauri cargo test
+    run "shell/src-tauri: clippy" shell/src-tauri cargo clippy "${tauri_td[@]}" --all-targets -- -D warnings
+    run "shell/src-tauri: test"   shell/src-tauri cargo test "${tauri_td[@]}"
   fi
   # The voice pillar's Rust side (voice.rs, voice_capture.rs, dictation.rs): its decisions are pure
   # and tested, so this one has to run wherever the crate can compile -- including a checkout with
@@ -761,10 +780,10 @@ if [ "$target" = tauri ] || [ "$target" = all ]; then
   # be a directory, so without a built frontend it is pointed at the tracked icons folder for this
   # run alone (tauri-build reads TAURI_CONFIG as a merge patch); a built one is used as it is.
   if [ -d shell/dist ]; then
-    run "shell/src-tauri: voice test" . cargo test --manifest-path shell/src-tauri/Cargo.toml
+    run "shell/src-tauri: voice test" . cargo test "${tauri_td[@]}" --manifest-path shell/src-tauri/Cargo.toml
   else
     TAURI_CONFIG='{"build":{"frontendDist":"icons"}}' \
-      run "shell/src-tauri: voice test" . cargo test --manifest-path shell/src-tauri/Cargo.toml
+      run "shell/src-tauri: voice test" . cargo test "${tauri_td[@]}" --manifest-path shell/src-tauri/Cargo.toml
   fi
 fi
 
@@ -809,6 +828,7 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     run "comments: history" . "$py" scripts/comment_history.py
     run "gates: warm seed" . "$py" scripts/test-gate-seed.py
     run "gates: build slot" . "$py" scripts/test-build-slot.py
+    run "gates: sandbox group" . "$py" scripts/tests/test_gates_sandbox_group.py
     run "daemon: from copy" . "$py" scripts/test-run-daemon.py
     # Hermetic like its neighbours: the network is behind one seam the test swaps out, so this
     # runs green on a machine with no route to OpenRouter at all.
@@ -925,10 +945,13 @@ if [ "$target" = broker ]; then
   fi
 fi
 
-# The sandbox group: the `#[ignore]` tests that need the installed Windows sandbox account (and, for
-# the install test, an elevated shell). Not in `all`: they log on as a real OS account. They run
-# ignored-only, so a machine without the account FAILS here ("not installed" / "not elevated" from
-# the tests' own panics, plus the line below): never a silent skip and never a pass. The selector
+# The sandbox group, opt-in (`bash scripts/gates.sh sandbox`): the daemon's `--sandbox-probe`, then
+# the `#[ignore]` tests that need the installed Windows sandbox account (and, for the install test,
+# an elevated shell). Not in `all`: both log on as a real OS account. A machine without the install
+# FAILS at the probe ("sandbox: not installed"): never a silent skip and never a pass. The account
+# tests run only after a green probe, even under NUCLEOS_GATE_KEEP_GOING=1, and the probe is never
+# retried: a bad logon is attempted once per run, or the account locks. The tests run
+# ignored-only. The selector
 # is by module, so win::install::tests::install_then_uninstall_leaves_no_account_group_or_filter
 # is picked up when it lands. Serial, fail-fast and `--retries 0` on the command line (the profile's
 # default of one retry would repeat a failed logon, which counts against the account's lockout).
@@ -941,15 +964,22 @@ if [ "$target" = sandbox ]; then
       print_summary
       exit "$?" ;;
   esac
-  if [ -z "${NUCLEOS_SANDBOX_TEST_USER:-}" ] || [ -z "${NUCLEOS_SANDBOX_TEST_PASSWORD:-}" ] || [ -z "${NUCLEOS_SANDBOX_TEST_SID:-}" ]; then
-    echo "sandbox: account not installed (NUCLEOS_SANDBOX_TEST_USER / _PASSWORD / _SID unset): the account tests will fail" >&2
-  fi
-  gate_build_args
-  sandbox_filter='test(/^sandbox::win::launch::tests::/) | test(/^sandbox::win::install::tests::/)'
-  if cargo nextest --version >/dev/null 2>&1; then
-    run "sandbox: test" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-core --run-ignored ignored-only --max-fail=1 --test-threads 1 --retries 0 -E "$sandbox_filter"
+  gate_build_args build
+  run "sandbox: probe" . cargo run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon --bin nucleos-core -- --sandbox-probe
+  if [ -n "$failures" ] || [ -n "$unadmitted" ]; then
+    # Not left to `run`: its keep-going mode would still start them.
+    printf 'skip sandbox: test (the probe did not pass)\n'
+    skipped="$skipped  sandbox: test"$'\n'
   else
-    run "sandbox: test" . cargo test ${gate_args[@]+"${gate_args[@]}"} -p nucleos-core --lib sandbox::win:: -- --ignored --test-threads 1
+    if [ -z "${NUCLEOS_SANDBOX_TEST_USER:-}" ] || [ -z "${NUCLEOS_SANDBOX_TEST_PASSWORD:-}" ] || [ -z "${NUCLEOS_SANDBOX_TEST_SID:-}" ]; then
+      echo "sandbox: account not installed (NUCLEOS_SANDBOX_TEST_USER / _PASSWORD / _SID unset): the account tests will fail" >&2
+    fi
+    sandbox_filter='test(/^sandbox::win::launch::tests::/) | test(/^sandbox::win::install::tests::/)'
+    if cargo nextest --version >/dev/null 2>&1; then
+      run "sandbox: test" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-core --run-ignored ignored-only --max-fail=1 --test-threads 1 --retries 0 -E "$sandbox_filter"
+    else
+      run "sandbox: test" . cargo test ${gate_args[@]+"${gate_args[@]}"} -p nucleos-core --lib sandbox::win:: -- --ignored --test-threads 1
+    fi
   fi
 fi
 

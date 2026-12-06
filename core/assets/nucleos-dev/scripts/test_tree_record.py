@@ -541,6 +541,47 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(out["verdict"], "accepted")
         self.assertEqual(out["accepted"], ["a/x.txt"])
 
+    def rec_flags(self, node_id, text, stdin=None, **flags):
+        """rec_from for --nodes-stdin / --nodes-from-daemon (no --nodes, no --nodes-from)."""
+        report_file = self.tmp / "report.txt"
+        report_file.write_text(text, encoding="utf-8")
+        args = argparse.Namespace(
+            node_id=node_id, branch="core", nodes=None, nodes_from=None,
+            report_file=str(report_file), owned=None, tree="R", **flags,
+        )
+        if stdin is None:
+            return tree_record.run_record(args)
+        wrapper = io.TextIOWrapper(io.BytesIO(stdin.encode("utf-8")), encoding="utf-8")
+        with mock.patch.object(sys, "stdin", wrapper):
+            return tree_record.run_record(args)
+
+    def test_nodes_stdin_flag_reads_the_node_tree_from_stdin(self):
+        write(self.repo, "a/x.txt", "x1\n")
+        payload = json.dumps({"root_id": "R", "nodes": self.nodes})
+        out = self.rec_flags("L1", self.report("L1", ["a/x.txt"]), stdin=payload, nodes_stdin=True)
+        self.assertEqual(out["verdict"], "accepted")
+        self.assertEqual(out["accepted"], ["a/x.txt"])
+
+    def test_nodes_from_daemon_fetches_the_tree_of_the_root(self):
+        write(self.repo, "a/x.txt", "x1\n")
+        payload = json.dumps({"root_id": "R", "nodes": self.nodes})
+        with mock.patch.object(tree_record, "_fetch_nodes_from_daemon", return_value=payload) as fetch:
+            out = self.rec_flags("L1", self.report("L1", ["a/x.txt"]), nodes_from_daemon=True)
+        fetch.assert_called_once_with("R")
+        self.assertEqual(out["verdict"], "accepted")
+
+    def test_nodes_from_daemon_unreachable_is_a_tree_error(self):
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("refused")), \
+                mock.patch("tree_doctor._real_token", return_value="tok"):
+            with self.assertRaises(TreeError) as ctx:
+                self.rec_flags("L1", self.report("L1", []), nodes_from_daemon=True)
+        self.assertIn("daemon", str(ctx.exception))
+
+    def test_record_without_any_nodes_source_is_a_tree_error(self):
+        with self.assertRaises(TreeError) as ctx:
+            self.rec_flags("L1", self.report("L1", []))
+        self.assertIn("--nodes-from-daemon", str(ctx.exception))
+
     def test_nodes_from_unreadable_file_is_a_tree_error(self):
         with self.assertRaises(TreeError):
             self.rec_from("L1", self.report("L1", []), str(self.tmp / "missing.json"))
@@ -593,6 +634,17 @@ class RegisterTests(unittest.TestCase):
         args = parser.parse_args(["L1", "--branch", "core", "--nodes", "n.json"])
         self.assertEqual(args.nodes, "n.json")
         self.assertIsNone(args.nodes_from)
+
+    def test_register_accepts_nodes_stdin_and_nodes_from_daemon(self):
+        verbs = {}
+        tree_record.register(verbs)
+        parser = argparse.ArgumentParser()
+        verbs["record"][0](parser)
+        args = parser.parse_args(["L1", "--branch", "core", "--nodes-stdin"])
+        self.assertTrue(args.nodes_stdin)
+        self.assertFalse(args.nodes_from_daemon)
+        args = parser.parse_args(["L1", "--branch", "core", "--nodes-from-daemon"])
+        self.assertTrue(args.nodes_from_daemon)
 
     def test_register_adds_the_record_verb_with_its_options(self):
         verbs = {}

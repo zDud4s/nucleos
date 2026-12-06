@@ -229,7 +229,7 @@ pub fn render_handoff(report: &Report) -> String {
 }
 
 /// Removes every closed `<!-- ... -->`, across lines. An unclosed `<!--` stays as text.
-fn strip_comments(text: &str) -> String {
+pub(super) fn strip_comments(text: &str) -> String {
     let mut kept = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("<!--") {
@@ -262,6 +262,24 @@ fn items(text: &str) -> Vec<String> {
         return Vec::new();
     }
     items
+}
+
+/// The findings a reviewer's report lists under `## Findings`, one per bullet or line, in order
+/// (R12). The section is optional and is not part of the handoff shape: a report without it, or
+/// with only `none`, has no findings. HTML comments count as absent.
+pub fn parse_findings(text: &str) -> Vec<String> {
+    let cleaned = strip_comments(text);
+    let mut body = String::new();
+    let mut inside = false;
+    for line in cleaned.lines() {
+        if let Some(name) = line.strip_prefix("## ") {
+            inside = name.trim().eq_ignore_ascii_case("findings");
+        } else if inside {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    items(&body)
 }
 
 /// Drops a leading `- ` or `* `. A bullet with no whitespace after it is ordinary text.
@@ -768,5 +786,35 @@ none
             "got {:?}",
             problems(&unknown)
         );
+    }
+
+    #[test]
+    fn findings_are_the_bullets_of_the_findings_section_in_order() {
+        let text = format!(
+            "{FILLED}\n## Findings\n- first thing\n* second thing\nthird, plain\n\n## Later\n- not one\n"
+        );
+
+        assert_eq!(
+            parse_findings(&text),
+            ["first thing", "second thing", "third, plain"]
+        );
+    }
+
+    #[test]
+    fn a_report_without_findings_none_or_only_a_comment_has_no_findings() {
+        assert!(parse_findings(FILLED).is_empty());
+        assert!(parse_findings("## Findings\nnone\n").is_empty());
+        assert!(parse_findings("## FINDINGS\n<!-- list them -->\n").is_empty());
+        assert!(parse_findings("").is_empty());
+    }
+
+    #[test]
+    fn the_findings_section_does_not_change_what_the_report_parses_to() {
+        let with = format!("{FILLED}\n## Findings\n- x\n");
+
+        let mut parsed = parse_report(&with);
+        parsed.line_count = parse_report(FILLED).line_count;
+
+        assert_eq!(parsed, parse_report(FILLED));
     }
 }

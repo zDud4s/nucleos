@@ -849,4 +849,71 @@ mod tests {
         let (next, _) = current(&pool, ts("2026-11-28T10:01:05Z")).await.unwrap();
         assert_ne!(next, id);
     }
+
+    #[tokio::test]
+    async fn an_open_decision_older_than_the_last_visit_is_still_in_the_shown_briefing() {
+        let pool = crate::testdb::fresh_pool().await;
+        // Old tree: no title, so the id plus a shortened goal stands in (no backfill).
+        job(
+            &pool,
+            "old-tree",
+            "running",
+            json!({}),
+            "2026-11-20T00:00:00Z",
+        )
+        .await;
+        ask(&pool, "d1", "old-tree", "2026-11-20T01:00:00Z", "open").await;
+        mark_seen(&pool, ts("2026-11-28T09:00:00Z")).await.unwrap();
+        let (_, body) = current(&pool, ts("2026-11-28T10:00:30Z")).await.unwrap();
+        assert_eq!(body["window"]["from"], "2026-11-28T09:00:00.000Z");
+        assert_eq!(body["counts"]["waiting"], 1);
+        let w = &body["waiting"][0];
+        assert_eq!(w["tree_id"], "old-tree");
+        assert_eq!(w["has_title"], false);
+        assert!(w["title"].as_str().unwrap().starts_with("old-tree - Make"));
+        // The wait runs from the decision's creation to the window end, not from the last visit.
+        let expected = (ts("2026-11-28T10:00:00Z") - ts("2026-11-20T01:00:00Z")).num_seconds();
+        assert_eq!(w["wait_secs"], expected);
+        assert_eq!(w["since"], "2026-11-20T01:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn building_a_briefing_starts_no_run_and_a_stored_snapshot_never_changes() {
+        let pool = crate::testdb::fresh_pool().await;
+        run(&pool, "2026-11-28T09:00:00Z", Some(1.0), Some("chat")).await;
+        let count = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM runs")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        let before = count().await;
+        let (id, body) = current(&pool, ts("2026-11-28T10:00:05Z")).await.unwrap();
+        assert_eq!(count().await, before, "a briefing must not start a run");
+        // Data that arrives after the briefing was shown does not alter its snapshot.
+        run(&pool, "2026-11-28T09:30:00Z", Some(5.0), Some("chat")).await;
+        let stored = crate::tree_journal::load_snapshot(&pool, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.body, body);
+        assert_eq!(stored.window_to, ts("2026-11-28T10:00:00Z"));
+        assert_eq!(stored.window_from, ts("2026-11-27T10:00:00Z"));
+    }
+
+    #[tokio::test]
+    async fn seen_marks_the_single_global_visit_and_the_next_window_starts_there() {
+        let pool = crate::testdb::fresh_pool().await;
+        let (id, _) = current(&pool, ts("2026-11-28T10:00:05Z")).await.unwrap();
+        let shown = crate::tree_journal::load_snapshot(&pool, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(mark_seen(&pool, shown.window_to).await.unwrap());
+        // A second shell dismissing an older briefing does not move the mark back.
+        assert!(!mark_seen(&pool, ts("2026-11-28T09:00:00Z")).await.unwrap());
+        let (_, body) = current(&pool, ts("2026-11-28T12:00:10Z")).await.unwrap();
+        assert_eq!(body["window"]["from"], "2026-11-28T10:00:00.000Z");
+        assert_eq!(body["window"]["defaulted"], false);
+    }
 }

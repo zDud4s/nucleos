@@ -20,7 +20,8 @@ use crate::workflow_records::{self, RecordArgs};
 
 mod journal;
 mod paths;
-pub use journal::{CheckedOwner, LOG_KINDS, LogArg, OwnerFields, store_owner};
+pub use journal::{LogArgs, journal_branch, store_owner};
+use journal::{append_log, check_log, tree_job_id_of};
 pub(crate) use paths::check_containment;
 pub use paths::{globs_overlap, normalise_glob, path_contained, sets_overlap};
 
@@ -62,6 +63,9 @@ pub use tree::{Tree, TreeNode, View, render, tree};
 // Limits
 // ---------------------------------------------------------------------------------------------
 
+/// The default longest owner sentence of a close and the longest journal log text, in characters.
+pub const OWNER_TEXT_MAX: usize = 300;
+
 /// The default `nodes.leaf_budget`, in tokens.
 pub const DEFAULT_LEAF_BUDGET: i64 = 120_000;
 
@@ -75,10 +79,13 @@ pub struct NodeLimits {
     pub max_width: i64,
     /// The longest `summary` accepted on close, in characters.
     pub summary_max: usize,
-    /// The longest each owner sentence (`para_que_serve`, `o_que_fez`, `o_que_muda_para_ti`) may
-    /// be on close, in characters.
-    pub owner_field_max: usize,
-    /// The longest `log` text a `node_update` may add, in characters.
+    /// The longest `purpose` a close may carry, in characters.
+    pub purpose_max: usize,
+    /// The longest `what_it_did` a close may carry, in characters.
+    pub what_it_did_max: usize,
+    /// The longest `what_changes_for_you` a close may carry, in characters.
+    pub what_changes_for_you_max: usize,
+    /// The longest text of one journal entry written through `node_update`'s `log`, in characters.
     pub log_text_max: usize,
     /// The most `log` entries one node may write.
     pub log_cap: i64,
@@ -96,8 +103,10 @@ impl Default for NodeLimits {
             max_depth: None,
             max_width: 6,
             summary_max: 1500,
-            owner_field_max: crate::tree_journal::TEXT_MAX,
-            log_text_max: crate::tree_journal::TEXT_MAX,
+            purpose_max: OWNER_TEXT_MAX,
+            what_it_did_max: OWNER_TEXT_MAX,
+            what_changes_for_you_max: OWNER_TEXT_MAX,
+            log_text_max: OWNER_TEXT_MAX,
             log_cap: crate::tree_journal::NODE_LOG_CAP,
             leaf_budget: DEFAULT_LEAF_BUDGET,
             shared_files: crate::node_scope::DEFAULT_SHARED_FILES
@@ -137,8 +146,21 @@ impl NodeLimits {
         if let Some(value) = pick("summary_max").and_then(|v| usize::try_from(v).ok()) {
             limits.summary_max = value;
         }
+        // `owner_field_max` sets the three owner limits at once; each one's own key wins.
         if let Some(value) = pick("owner_field_max").and_then(|v| usize::try_from(v).ok()) {
-            limits.owner_field_max = value;
+            limits.purpose_max = value;
+            limits.what_it_did_max = value;
+            limits.what_changes_for_you_max = value;
+        }
+        if let Some(value) = pick("purpose_max").and_then(|v| usize::try_from(v).ok()) {
+            limits.purpose_max = value;
+        }
+        if let Some(value) = pick("what_it_did_max").and_then(|v| usize::try_from(v).ok()) {
+            limits.what_it_did_max = value;
+        }
+        if let Some(value) = pick("what_changes_for_you_max").and_then(|v| usize::try_from(v).ok())
+        {
+            limits.what_changes_for_you_max = value;
         }
         if let Some(value) = pick("log_text_max").and_then(|v| usize::try_from(v).ok()) {
             limits.log_text_max = value;
@@ -316,6 +338,37 @@ pub async fn get(pool: &SqlitePool, id: &str) -> Result<Node, NodeError> {
         .fetch_optional(pool)
         .await?;
     row.map(Node::from).ok_or(NodeError::NotFound)
+}
+
+/// Moves every node bound to run `from` onto run `to`, the run that continues it: `run_id`,
+/// `session_id` and a `work_node_runs` row, as a launch binds a node. The history row of `from`
+/// stays. On the caller's connection, so it lands with the rest of a hand-over.
+pub(crate) async fn rebind_run(
+    conn: &mut SqliteConnection,
+    from: i64,
+    to: i64,
+) -> sqlx::Result<()> {
+    // The history first: after the update no node names `from` any more.
+    sqlx::query(
+        "INSERT OR IGNORE INTO work_node_runs (node_id, run_id)
+         SELECT id, ? FROM work_nodes WHERE run_id = ?",
+    )
+    .bind(to)
+    .bind(from.to_string())
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE work_nodes SET run_id = ?, session_id = (SELECT session_id FROM runs WHERE id = ?),
+                updated_at = ?
+         WHERE run_id = ?",
+    )
+    .bind(to.to_string())
+    .bind(to)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(from.to_string())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// [`get`] on a connection the caller holds, so a write transaction reads what it will change.
@@ -542,9 +595,9 @@ pub struct UpdateArgs {
     /// Replaces the node's pointers (files to start from) when present.
     #[serde(default)]
     pub pointers: Option<Vec<String>>,
-    /// One line for the journal of the node's branch: `{kind: tentei|falhou|decidi|nota, text}`.
+    /// One line for the tree's journal; see [`LogArgs`].
     #[serde(default)]
-    pub log: Option<LogArg>,
+    pub log: Option<LogArgs>,
 }
 
 /// Changes a node's status, appends a decision, raises its context peak (kept as the max), and/or
@@ -561,10 +614,10 @@ pub async fn update(
 ) -> Result<Node, NodeError> {
     // Checked before any write, so a refused log leaves the node untouched. It reads through the
     // pool, so it runs before the transaction takes a connection and the write lock.
-    let log = match args.log.as_ref() {
+    let log_kind = match args.log.as_ref() {
         Some(log) => {
             let node = get(pool, id).await?;
-            Some(journal::check_log(pool, &node, limits, log).await?)
+            Some(check_log(pool, &node, limits, log).await?)
         }
         None => None,
     };
@@ -592,6 +645,7 @@ pub async fn update(
     };
     let mut owned = node.owned_paths.clone();
     let mut decisions = node.decisions.clone();
+    let granted = added.clone();
     if !added.is_empty() {
         decisions.push(widen_decision(&added));
         owned.extend(added);
@@ -622,8 +676,9 @@ pub async fn update(
     let updated = get_on(&mut tx, id).await?;
     tx.commit().await?;
     // The journal writes through the pool, so it follows the commit.
-    if let Some(log) = &log {
-        journal::write_log(pool, id, log).await?;
+    crate::tree_journal::facts_runs::widen_paths(pool, id, &granted, "daemon").await;
+    if let (Some(kind), Some(log)) = (log_kind, &args.log) {
+        append_log(pool, &updated, kind, log.text.trim()).await?;
     }
     Ok(updated)
 }
@@ -751,23 +806,166 @@ pub struct CloseArgs {
     pub handoff_path: String,
 }
 
-/// Closes a node with a summary and the handoff file it wrote.
+/// The three plain-language answers a node gives when it closes, whatever the status: what it is
+/// for, what it did, and what changes for the owner. The Portuguese wire names are accepted too.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OwnerFields {
+    #[serde(default, alias = "para_que_serve")]
+    pub purpose: Option<String>,
+    #[serde(default, alias = "o_que_fez")]
+    pub what_it_did: Option<String>,
+    #[serde(default, alias = "o_que_muda_para_ti")]
+    pub what_changes_for_you: Option<String>,
+}
+
+/// The owner fields once checked: trimmed, present and within the limits.
+#[derive(Debug, Clone)]
+pub struct CheckedOwnerFields {
+    pub purpose: String,
+    pub what_it_did: String,
+    pub what_changes_for_you: String,
+}
+
+impl OwnerFields {
+    /// Checks all three fields and names every offender in one refusal: a field that is missing or
+    /// blank, or longer than its limit. Nothing is shortened.
+    pub fn check(&self, limits: &NodeLimits) -> Result<CheckedOwnerFields, NodeError> {
+        let mut problems = Vec::new();
+        let mut take = |name: &str, value: &Option<String>, max: usize| -> String {
+            let text = value.as_deref().unwrap_or_default().trim().to_owned();
+            let length = text.chars().count();
+            if text.is_empty() {
+                problems.push(format!("{name} is required"));
+            } else if length > max {
+                problems.push(format!("{name} is {length} characters; the limit is {max}"));
+            }
+            text
+        };
+        let purpose = take("purpose", &self.purpose, limits.purpose_max);
+        let what_it_did = take("what_it_did", &self.what_it_did, limits.what_it_did_max);
+        let what_changes_for_you = take(
+            "what_changes_for_you",
+            &self.what_changes_for_you,
+            limits.what_changes_for_you_max,
+        );
+        if problems.is_empty() {
+            Ok(CheckedOwnerFields {
+                purpose,
+                what_it_did,
+                what_changes_for_you,
+            })
+        } else {
+            Err(NodeError::Unprocessable(format!(
+                "close needs purpose, what_it_did and what_changes_for_you, each at most {OWNER_TEXT_MAX} characters: {}",
+                problems.join("; ")
+            )))
+        }
+    }
+}
+
+/// The journal `close` entry of a node that closed with its owner fields.
+pub async fn journal_close(
+    pool: &SqlitePool,
+    node: &Node,
+    fields: &CheckedOwnerFields,
+) -> Result<(), NodeError> {
+    let Some(job_id) = tree_job_id_of(pool, &node.id).await? else {
+        return Ok(());
+    };
+    let Some(branch) = journal_branch(pool, &job_id, &node.id).await else {
+        return Ok(());
+    };
+    let payload = serde_json::json!({
+        "status": node.status,
+        "purpose": fields.purpose,
+        "what_it_did": fields.what_it_did,
+        "what_changes_for_you": fields.what_changes_for_you,
+    });
+    crate::tree_journal::append(
+        pool,
+        crate::tree_journal::Fact {
+            tree_job_id: &job_id,
+            branch: &branch,
+            node_id: Some(&node.id),
+            kind: crate::tree_journal::Kind::Close,
+            author: &node.id,
+            text: &fields.what_it_did,
+            payload: Some(&payload),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// The journal `close` entry for a node the daemon ended because it never closed itself. It
+/// carries no owner fields. Best effort: a failure is logged and never undoes the close.
+pub async fn journal_daemon_close(pool: &SqlitePool, node_id: &str) {
+    let result: Result<(), NodeError> = async {
+        let Some(job_id) = tree_job_id_of(pool, node_id).await? else {
+            return Ok(());
+        };
+        let Some(branch) = journal_branch(pool, &job_id, node_id).await else {
+            return Ok(());
+        };
+        crate::tree_journal::append(
+            pool,
+            crate::tree_journal::Fact {
+                tree_job_id: &job_id,
+                branch: &branch,
+                node_id: Some(node_id),
+                kind: crate::tree_journal::Kind::Close,
+                author: "daemon",
+                text: "node ended without closing",
+                payload: None,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(node = %node_id, %error, "could not write the daemon close journal entry");
+    }
+}
+
+/// Closes a node with a summary and the handoff file it wrote, and no owner fields: the route of
+/// the daemon's own closes and of the driver closing a report it already recorded.
 ///
 /// Only an open node closes: of two concurrent closes one wins and the other is a `Conflict` that
 /// writes and files nothing.
-///
-/// The close is committed first and the `rework` record for a `handoff` is filed afterwards,
-/// best effort: a failure to file the record is logged and never undoes the close, because the
-/// node's state is the source of truth and the record is only an audit trail.
-///
-/// The owner sentences are not required here: the daemon's own closes have none, and the
-/// agent-facing routes require them through [`OwnerFields::check`] and store them first
-/// ([`store_owner`]). Whatever is stored on the node is copied to the journal as the "fecho" entry.
 pub async fn close(
     pool: &SqlitePool,
     id: &str,
     limits: &NodeLimits,
     args: &CloseArgs,
+) -> Result<Node, NodeError> {
+    close_with(pool, id, limits, args, None).await
+}
+
+/// Closes a node on behalf of its agent. A node of a tree job must give all three owner fields,
+/// whatever the status; a node of no tree job (the `tree.py` route) is exempt. The fields go to the
+/// node's columns and to the journal as a `close` entry.
+pub async fn close_owned(
+    pool: &SqlitePool,
+    id: &str,
+    limits: &NodeLimits,
+    args: &CloseArgs,
+    owner: &OwnerFields,
+) -> Result<Node, NodeError> {
+    close_with(pool, id, limits, args, Some(owner)).await
+}
+
+/// The close both entry points share.
+///
+/// The close is committed first and the `rework` record for a `handoff` is filed afterwards,
+/// best effort: a failure to file the record is logged and never undoes the close, because the
+/// node's state is the source of truth and the record is only an audit trail.
+async fn close_with(
+    pool: &SqlitePool,
+    id: &str,
+    limits: &NodeLimits,
+    args: &CloseArgs,
+    owner: Option<&OwnerFields>,
 ) -> Result<Node, NodeError> {
     let status = args.status.trim();
     if !CLOSE_STATUSES.contains(&status) {
@@ -798,22 +996,44 @@ pub async fn close(
             "handoff_path {handoff:?} is not an existing file"
         )));
     }
+    // A node of a tree job answers the three owner questions on every close; the `tree.py` route
+    // (no tree job) is exempt. Read on the open write transaction: a second pool connection here
+    // waits on the one this close holds, and a single-connection pool times out.
+    let tree_job: Option<Option<String>> =
+        sqlx::query_scalar("SELECT tree_job_id FROM work_nodes WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let checked = match owner {
+        Some(fields) if tree_job.flatten().is_some() => Some(fields.check(limits)?),
+        _ => None,
+    };
     let now = chrono::Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE work_nodes SET status = ?, summary = ?, handoff_path = ?, closed_at = ?, \
-         updated_at = ? WHERE id = ? AND closed_at IS NULL",
+         updated_at = ?, purpose = COALESCE(?, purpose), what_it_did = COALESCE(?, what_it_did), \
+         what_changes_for_you = COALESCE(?, what_changes_for_you) \
+         WHERE id = ? AND closed_at IS NULL",
     )
     .bind(status)
     .bind(summary)
     .bind(handoff)
     .bind(&now)
     .bind(&now)
+    .bind(checked.as_ref().map(|c| c.purpose.as_str()))
+    .bind(checked.as_ref().map(|c| c.what_it_did.as_str()))
+    .bind(checked.as_ref().map(|c| c.what_changes_for_you.as_str()))
     .bind(id)
     .execute(&mut *tx)
     .await?;
     let closed = get_on(&mut tx, id).await?;
     tx.commit().await?;
-    journal::write_close_entry(pool, &closed).await;
+    // The journal writes through the pool, so it follows the commit.
+    if let Some(fields) = &checked
+        && let Err(error) = journal_close(pool, &closed, fields).await
+    {
+        tracing::warn!(node = %closed.id, %error, "could not write the close journal entry");
+    }
     if status == "handoff"
         && let Err(error) = file_handoff_record(pool, &closed).await
     {
@@ -1037,9 +1257,9 @@ mod tests {
     /// The three owner sentences a valid close carries.
     fn owner_fields() -> OwnerFields {
         OwnerFields {
-            para_que_serve: Some("It lets the owner read a tree.".into()),
-            o_que_fez: Some("Added the owner fields.".into()),
-            o_que_muda_para_ti: Some("Nothing to do on your side.".into()),
+            purpose: Some("It lets the owner read a tree.".into()),
+            what_it_did: Some("Added the owner fields.".into()),
+            what_changes_for_you: Some("Nothing to do on your side.".into()),
         }
     }
 
@@ -1756,7 +1976,7 @@ mod tests {
         assert_eq!(checked.what_it_did, "Added the owner fields.");
         assert_eq!(checked.what_changes_for_you, "Nothing to do on your side.");
         let at_limit = OwnerFields {
-            para_que_serve: Some("a".repeat(300)),
+            purpose: Some("a".repeat(300)),
             ..owner_fields()
         };
         assert!(at_limit.check(&NodeLimits::default()).is_ok());
@@ -1769,21 +1989,34 @@ mod tests {
         let NodeError::Unprocessable(text) = none else {
             panic!("not unprocessable: {none:?}");
         };
-        for name in ["para_que_serve", "o_que_fez", "o_que_muda_para_ti"] {
+        for name in ["purpose", "what_it_did", "what_changes_for_you"] {
             assert!(text.contains(name), "{text}");
         }
         let mixed = OwnerFields {
-            para_que_serve: Some("   ".into()),
-            o_que_fez: Some("b".repeat(301)),
-            o_que_muda_para_ti: Some("ok".into()),
+            purpose: Some("   ".into()),
+            what_it_did: Some("b".repeat(301)),
+            what_changes_for_you: Some("ok".into()),
         };
         let NodeError::Unprocessable(text) = mixed.check(&limits).unwrap_err() else {
             panic!("not unprocessable");
         };
-        assert!(text.contains("missing or blank: para_que_serve"), "{text}");
-        assert!(text.contains("o_que_fez is 301 characters"), "{text}");
+        assert!(text.contains("purpose is required"), "{text}");
+        assert!(text.contains("what_it_did is 301 characters"), "{text}");
         assert!(text.contains("300"), "{text}");
-        assert!(!text.contains("o_que_muda_para_ti is"), "{text}");
+        assert!(!text.contains("what_changes_for_you is"), "{text}");
+    }
+
+    /// The Portuguese wire names are accepted for the same fields.
+    #[test]
+    fn owner_fields_accept_the_portuguese_wire_names() {
+        let fields: OwnerFields = serde_json::from_value(serde_json::json!({
+            "para_que_serve": "a", "o_que_fez": "b", "o_que_muda_para_ti": "c",
+        }))
+        .unwrap();
+        let checked = fields.check(&NodeLimits::default()).unwrap();
+        assert_eq!(checked.purpose, "a");
+        assert_eq!(checked.what_it_did, "b");
+        assert_eq!(checked.what_changes_for_you, "c");
     }
 
     /// A tree job whose branch `alpha` is led by `leaf_id`, and `leaf_id` linked to it.
@@ -1818,7 +2051,7 @@ mod tests {
 
     fn log_update(kind: &str, text: &str) -> UpdateArgs {
         UpdateArgs {
-            log: Some(LogArg {
+            log: Some(LogArgs {
                 kind: kind.into(),
                 text: text.into(),
             }),
@@ -1884,7 +2117,7 @@ mod tests {
         journal_job(&pool, "job-refuse", &leaf.id).await;
 
         for (kind, text, needle) in [
-            ("grito", "x".to_owned(), "tentei, falhou, decidi, nota"),
+            ("grito", "x".to_owned(), "tried, failed, decided, note"),
             ("nota", "y".repeat(301), "the limit is 300"),
             ("nota", "   ".to_owned(), "blank"),
         ] {
@@ -1943,13 +2176,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_log_from_a_node_outside_any_tree_job_is_a_conflict() {
+    async fn a_log_from_a_node_outside_any_tree_job_is_unprocessable() {
         let pool = test_pool().await;
         let limits = NodeLimits::default();
         let root = open(&pool, None, &limits, &root_args()).await.unwrap();
         let refused = update(&pool, &root.id, &limits, &log_update("nota", "hi")).await;
         assert!(
-            matches!(refused, Err(NodeError::Conflict(_))),
+            matches!(refused, Err(NodeError::Unprocessable(_))),
             "{refused:?}"
         );
     }
@@ -1971,7 +2204,8 @@ mod tests {
         let checked = owner_fields().check(&limits).unwrap();
         store_owner(&pool, &leaf.id, &checked).await.unwrap();
         let (_file, path) = handoff_file();
-        close(&pool, &leaf.id, &limits, &close_args("ok", &path, "done"))
+        let args = close_args("ok", &path, "done");
+        close_owned(&pool, &leaf.id, &limits, &args, &owner_fields())
             .await
             .unwrap();
 
@@ -1982,9 +2216,12 @@ mod tests {
         assert_eq!(entries[0].kind, crate::tree_journal::Kind::Close);
         assert_eq!(entries[0].author, leaf.id);
         let payload = entries[0].payload.as_ref().unwrap();
-        assert_eq!(payload["para_que_serve"], "It lets the owner read a tree.");
-        assert_eq!(payload["o_que_fez"], "Added the owner fields.");
-        assert_eq!(payload["o_que_muda_para_ti"], "Nothing to do on your side.");
+        assert_eq!(payload["purpose"], "It lets the owner read a tree.");
+        assert_eq!(payload["what_it_did"], "Added the owner fields.");
+        assert_eq!(
+            payload["what_changes_for_you"],
+            "Nothing to do on your side."
+        );
         let row: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
             "SELECT purpose, what_it_did, what_changes_for_you FROM work_nodes WHERE id = ?",
         )
@@ -2543,6 +2780,315 @@ mod tests {
         );
     }
 
+    // --- owner fields on close, and the journal `log` on update ---
+
+    const JOB: &str = "job-1";
+
+    /// A root and a leaf of tree job `JOB`, whose branch `b` is built by the leaf.
+    async fn tree_leaf(pool: &SqlitePool) -> Node {
+        use crate::tree_job::model::{Branch, Manifest};
+        use crate::tree_job::store::{self, TreeJob};
+        let limits = NodeLimits::default();
+        let root = open(pool, None, &limits, &root_args()).await.unwrap();
+        let leaf = open(
+            pool,
+            None,
+            &limits,
+            &child_args(&root.id, "leaf", "A", &["a/**"]),
+        )
+        .await
+        .unwrap();
+        let stamp = "2026-11-28T10:00:00+00:00";
+        let mut manifest = Manifest::new(JOB, "feat/tree", "Ship it", "C:/Projects/nucleos", &[]);
+        let mut branch = Branch::new("b", &[], "core", None);
+        branch.state = "building".to_owned();
+        branch.node_id = Some(leaf.id.clone());
+        manifest.branches.insert("b".to_owned(), branch);
+        store::save(
+            pool,
+            &TreeJob {
+                id: JOB.to_owned(),
+                root_node_id: root.id.clone(),
+                project_id: None,
+                feature_branch: Some("feat/tree".to_owned()),
+                goal: "Ship it".to_owned(),
+                state: "open".to_owned(),
+                manifest,
+                contract: None,
+                created_at: stamp.to_owned(),
+                updated_at: stamp.to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        for id in [&root.id, &leaf.id] {
+            sqlx::query("UPDATE work_nodes SET tree_job_id = ? WHERE id = ?")
+                .bind(JOB)
+                .bind(id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        get(pool, &leaf.id).await.unwrap()
+    }
+
+    fn owner(purpose: &str, did: &str, changes: &str) -> OwnerFields {
+        OwnerFields {
+            purpose: Some(purpose.to_owned()),
+            what_it_did: Some(did.to_owned()),
+            what_changes_for_you: Some(changes.to_owned()),
+        }
+    }
+
+    fn log(kind: &str, text: &str) -> UpdateArgs {
+        UpdateArgs {
+            log: Some(LogArgs {
+                kind: kind.to_owned(),
+                text: text.to_owned(),
+            }),
+            ..UpdateArgs::default()
+        }
+    }
+
+    #[test]
+    fn the_owner_text_limits_default_to_three_hundred() {
+        let limits = NodeLimits::default();
+        assert_eq!(limits.purpose_max, 300);
+        assert_eq!(limits.what_it_did_max, 300);
+        assert_eq!(limits.what_changes_for_you_max, 300);
+        assert_eq!(limits.log_text_max, 300);
+        assert_eq!(limits.summary_max, 1500);
+    }
+
+    #[test]
+    fn owner_fields_that_are_missing_or_too_long_are_all_named() {
+        let limits = NodeLimits::default();
+        let error = OwnerFields::default().check(&limits).unwrap_err();
+        let NodeError::Unprocessable(text) = error else {
+            panic!("expected Unprocessable");
+        };
+        for name in ["purpose", "what_it_did", "what_changes_for_you"] {
+            assert!(text.contains(&format!("{name} is required")), "{text}");
+        }
+
+        let long = "x".repeat(301);
+        let error = owner(&long, "fine", &long).check(&limits).unwrap_err();
+        let NodeError::Unprocessable(text) = error else {
+            panic!("expected Unprocessable");
+        };
+        assert!(text.contains("purpose is 301 characters"), "{text}");
+        assert!(
+            text.contains("what_changes_for_you is 301 characters"),
+            "{text}"
+        );
+        assert!(!text.contains("what_it_did is"), "{text}");
+
+        let edge = "x".repeat(300);
+        assert!(owner(&edge, &edge, &edge).check(&limits).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_tree_node_close_without_owner_fields_is_refused_in_every_state() {
+        let pool = test_pool().await;
+        let leaf = tree_leaf(&pool).await;
+        let (_file, path) = handoff_file();
+        for status in ["done", "failed", "blocked", "handoff"] {
+            let error = close_owned(
+                &pool,
+                &leaf.id,
+                &NodeLimits::default(),
+                &close_args("Done.", &path, status),
+                &OwnerFields::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(error, NodeError::Unprocessable(_)), "{status}");
+            assert_eq!(get(&pool, &leaf.id).await.unwrap().closed_at, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tree_node_close_with_an_owner_field_over_the_limit_is_refused() {
+        let pool = test_pool().await;
+        let leaf = tree_leaf(&pool).await;
+        let (_file, path) = handoff_file();
+        let error = close_owned(
+            &pool,
+            &leaf.id,
+            &NodeLimits::default(),
+            &close_args("Done.", &path, "done"),
+            &owner("ok", &"y".repeat(301), "ok"),
+        )
+        .await
+        .unwrap_err();
+        let NodeError::Unprocessable(text) = error else {
+            panic!("expected Unprocessable");
+        };
+        assert!(text.contains("what_it_did is 301 characters"), "{text}");
+        assert_eq!(get(&pool, &leaf.id).await.unwrap().closed_at, None);
+    }
+
+    #[tokio::test]
+    async fn a_tree_node_close_stores_the_owner_fields_and_journals_a_close_entry() {
+        let pool = test_pool().await;
+        let leaf = tree_leaf(&pool).await;
+        let (_file, path) = handoff_file();
+        let closed = close_owned(
+            &pool,
+            &leaf.id,
+            &NodeLimits::default(),
+            &close_args("Done.", &path, "failed"),
+            &owner("  Keeps the log.  ", "Wrote it.", "You can read it."),
+        )
+        .await
+        .unwrap();
+        assert_eq!(closed.status, "failed");
+        let row: (String, String, String) = sqlx::query_as(
+            "SELECT purpose, what_it_did, what_changes_for_you FROM work_nodes WHERE id = ?",
+        )
+        .bind(&leaf.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                "Keeps the log.".to_owned(),
+                "Wrote it.".to_owned(),
+                "You can read it.".to_owned()
+            )
+        );
+        let entries = crate::tree_journal::list_tree(&pool, JOB).await.unwrap();
+        let close: Vec<_> = entries
+            .iter()
+            .filter(|e| e.kind == crate::tree_journal::Kind::Close)
+            .collect();
+        assert_eq!(close.len(), 1);
+        assert_eq!(close[0].author, leaf.id);
+        assert_eq!(close[0].branch, "b");
+        assert_eq!(close[0].text, "Wrote it.");
+    }
+
+    #[tokio::test]
+    async fn a_node_of_no_tree_job_closes_without_owner_fields() {
+        let pool = test_pool().await;
+        let root = open(&pool, None, &NodeLimits::default(), &root_args())
+            .await
+            .unwrap();
+        let (_file, path) = handoff_file();
+        let closed = close_owned(
+            &pool,
+            &root.id,
+            &NodeLimits::default(),
+            &close_args("Done.", &path, "done"),
+            &OwnerFields::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(closed.status, "done");
+    }
+
+    #[tokio::test]
+    async fn a_daemon_close_journals_that_the_node_ended_without_closing() {
+        let pool = test_pool().await;
+        let leaf = tree_leaf(&pool).await;
+        journal_daemon_close(&pool, &leaf.id).await;
+        let entries = crate::tree_journal::list_tree(&pool, JOB).await.unwrap();
+        let close = entries
+            .iter()
+            .find(|e| e.kind == crate::tree_journal::Kind::Close)
+            .expect("a close entry");
+        assert_eq!(close.author, "daemon");
+        assert_eq!(close.text, "node ended without closing");
+        assert!(close.payload.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_log_entry_is_journalled_with_the_node_as_author_on_its_branch() {
+        let pool = test_pool().await;
+        let leaf = tree_leaf(&pool).await;
+        update(
+            &pool,
+            &leaf.id,
+            &NodeLimits::default(),
+            &log("tried", "  a plan  "),
+        )
+        .await
+        .unwrap();
+        let entries = crate::tree_journal::list_tree(&pool, JOB).await.unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| e.kind == crate::tree_journal::Kind::Tried)
+            .expect("a tried entry");
+        assert_eq!(entry.author, leaf.id);
+        assert_eq!(entry.node_id.as_deref(), Some(leaf.id.as_str()));
+        assert_eq!(entry.branch, "b");
+        assert_eq!(entry.text, "a plan");
+        for kind in ["failed", "decided", "note"] {
+            update(&pool, &leaf.id, &NodeLimits::default(), &log(kind, "x"))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_log_entry_with_an_invalid_kind_or_too_long_a_text_is_refused_not_cut() {
+        let pool = test_pool().await;
+        let leaf = tree_leaf(&pool).await;
+        let limits = NodeLimits::default();
+        let error = update(&pool, &leaf.id, &limits, &log("close", "x"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NodeError::Unprocessable(_)), "{error:?}");
+        let error = update(&pool, &leaf.id, &limits, &log("gossip", "x"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NodeError::Unprocessable(_)), "{error:?}");
+        let error = update(&pool, &leaf.id, &limits, &log("note", &"z".repeat(301)))
+            .await
+            .unwrap_err();
+        let NodeError::Unprocessable(text) = error else {
+            panic!("expected Unprocessable");
+        };
+        assert!(text.contains("300"), "{text}");
+        assert_eq!(
+            crate::tree_journal::count_node_agent_entries(&pool, &leaf.id)
+                .await
+                .unwrap(),
+            0
+        );
+        update(&pool, &leaf.id, &limits, &log("note", &"z".repeat(300)))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_node_may_log_fifty_entries_and_the_next_is_refused() {
+        let pool = test_pool().await;
+        let leaf = tree_leaf(&pool).await;
+        let limits = NodeLimits::default();
+        for i in 0..50 {
+            update(
+                &pool,
+                &leaf.id,
+                &limits,
+                &log("note", &format!("entry {i}")),
+            )
+            .await
+            .unwrap();
+        }
+        let error = update(&pool, &leaf.id, &limits, &log("note", "one more"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NodeError::Unprocessable(_)), "{error:?}");
+        assert_eq!(
+            crate::tree_journal::count_node_agent_entries(&pool, &leaf.id)
+                .await
+                .unwrap(),
+            50
+        );
+    }
+
     #[tokio::test]
     async fn concurrent_overlapping_opens_admit_exactly_one() {
         let db = crate::storage::TempDb::new().await;
@@ -2668,5 +3214,17 @@ mod tests {
             .unwrap();
         assert_eq!(records.len(), 1);
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_node_of_no_tree_job_cannot_log() {
+        let pool = test_pool().await;
+        let root = open(&pool, None, &NodeLimits::default(), &root_args())
+            .await
+            .unwrap();
+        let error = update(&pool, &root.id, &NodeLimits::default(), &log("note", "x"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NodeError::Unprocessable(_)), "{error:?}");
     }
 }

@@ -10,7 +10,13 @@ vi.mock("./client", async (original) => ({
   apiFetch: (...args: unknown[]) => apiFetch(...args),
 }));
 
-import { answerableCount, parseOwnerDecision, useOwnerDecisions, type OwnerDecision } from "./owner-decisions";
+import {
+  answerableCount,
+  groupDecisions,
+  parseOwnerDecision,
+  useOwnerDecisions,
+  type OwnerDecision,
+} from "./owner-decisions";
 
 const at = "2026-11-04T10:00:00+00:00";
 const open = { id: "d1", question: "Q1?", at, status: "open", answer: null, kind: "decision" };
@@ -57,5 +63,22 @@ describe("owner decisions: obsolete rows are never waiting", () => {
   it("accepts obsolete_reason on the wire type", () => {
     expect(parseOwnerDecision({ id: "o1", status: "obsolete", obsolete_reason: "gone" }).obsolete_reason).toBe("gone");
     expect(parseOwnerDecision({ id: "x" }).obsolete_reason).toBeNull();
+  });
+});
+
+describe("owner decisions: group label", () => {
+  const row = (extra: object) =>
+    parseOwnerDecision({ id: "sq-1", origin: "spec_question", subject: "abc123", ...extra });
+
+  it("shows subject_title and keeps the id as the key", () => {
+    const [group] = groupDecisions([row({ subject_title: "invoices" })]);
+    expect(group.name).toBe("invoices");
+    expect(group.key).toBe("spec:abc123");
+  });
+
+  it("falls back to the subject, then the id, when the title is absent or empty", () => {
+    expect(groupDecisions([row({})])[0].name).toBe("abc123");
+    expect(groupDecisions([row({ subject_title: "" })])[0].name).toBe("abc123");
+    expect(groupDecisions([row({ subject: "", subject_title: null })])[0].name).toBe("sq-1");
   });
 });

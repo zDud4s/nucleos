@@ -225,6 +225,21 @@ fn remove(path: &Path) -> bool {
     }
 }
 
+/// The dirs a sweep wanted to remove but could not, each counted once however many passes asked.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// A unit held the dir (`try_reserve` refused it).
+    pub in_use: usize,
+    /// The dir was stamped at or after the sweep's start.
+    pub fresh: usize,
+}
+
+#[derive(Default)]
+struct SkipLog {
+    in_use: std::cell::RefCell<std::collections::HashSet<PathBuf>>,
+    fresh: std::cell::RefCell<std::collections::HashSet<PathBuf>>,
+}
+
 /// Removes `path` only if `try_reserve` grants it and it was not used since the sweep started;
 /// `release` follows every granted reservation, whether the removal happened or not.
 fn try_remove(
@@ -232,12 +247,18 @@ fn try_remove(
     started_ms: u128,
     try_reserve: &dyn Fn(&Path) -> bool,
     release: &dyn Fn(&Path),
+    skips: &SkipLog,
 ) -> bool {
     if !try_reserve(path) {
+        skips.in_use.borrow_mut().insert(path.to_path_buf());
         return false;
     }
     // Read under the reservation, so a unit that touched it meanwhile is seen.
-    let removed = last_used(path) < started_ms && remove(path);
+    let stale = last_used(path) < started_ms;
+    if !stale {
+        skips.fresh.borrow_mut().insert(path.to_path_buf());
+    }
+    let removed = stale && remove(path);
     release(path);
     removed
 }
@@ -255,12 +276,24 @@ pub fn sweep(
     try_reserve: &dyn Fn(&Path) -> bool,
     release: &dyn Fn(&Path),
 ) -> Vec<PathBuf> {
+    sweep_counted(root, caps, try_reserve, release).0
+}
+
+/// [`sweep`], also counting the dirs it could not remove because a unit held them or they were
+/// freshly stamped. A dir later removed by another pass of the same sweep still counts as skipped.
+pub fn sweep_counted(
+    root: &Path,
+    caps: &Caps,
+    try_reserve: &dyn Fn(&Path) -> bool,
+    release: &dyn Fn(&Path),
+) -> (Vec<PathBuf>, Skipped) {
     let started_ms = now_ms();
-    let gone = |path: &Path| try_remove(path, started_ms, try_reserve, release);
+    let log = SkipLog::default();
+    let gone = |path: &Path| try_remove(path, started_ms, try_reserve, release, &log);
     let mut removed = Vec::new();
     let warm_root = root.join("warm");
     let Ok(projects) = std::fs::read_dir(&warm_root) else {
-        return removed;
+        return (removed, Skipped::default());
     };
     // (project id, shared bytes, live worktree entries)
     let mut kept: Vec<(String, u64, Vec<Entry>)> = Vec::new();
@@ -342,7 +375,11 @@ pub fn sweep(
             removed.push(e.path.clone());
         }
     }
-    removed
+    let skipped = Skipped {
+        in_use: log.in_use.borrow().len(),
+        fresh: log.fresh.borrow().len(),
+    };
+    (removed, skipped)
 }
 
 #[cfg(test)]
@@ -593,6 +630,24 @@ mod tests {
         let removed = sweep_all(root.path(), &caps(3500, u64::MAX));
         assert_eq!(removed, vec![a_old.clone()]);
         assert!(a_new.exists() && b_mid.exists() && b_new.exists());
+    }
+
+    #[test]
+    fn a_sweep_counts_the_dirs_it_skipped_once_each() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let held = mk(root.path(), "a", "d1", wt.path(), Some("10"), 1000);
+        let fresh = mk(root.path(), "a", "d2", wt.path(), Some("9999999999999999"), 1000);
+        let old = mk(root.path(), "a", "d3", wt.path(), Some("20"), 1000);
+        let (removed, skipped) = sweep_counted(
+            root.path(),
+            &caps(1, 1),
+            &|dir| dir != held.as_path(),
+            &|_| {},
+        );
+        assert_eq!(removed, vec![old.clone()]);
+        assert_eq!(skipped, Skipped { in_use: 1, fresh: 1 });
+        assert!(held.exists() && fresh.exists() && !old.exists());
     }
 
     #[test]

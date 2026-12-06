@@ -10,7 +10,7 @@ vi.mock("../../data/client", async (original) => ({
 }));
 
 import { parseOwnerDecision, useAutoHandledDecisions, useOwnerDecisions } from "../../data/owner-decisions";
-import { DecisionsSection } from "./Decisions";
+import { DecisionsSection, PAGE_SIZE } from "./Decisions";
 import { reading } from "./reading";
 
 const AT = "2026-11-04T10:00:00+00:00";
@@ -35,6 +35,11 @@ function Harness() {
   return <DecisionsSection view={reading(decisions)} handled={auto.data ?? []} />;
 }
 
+/** Open the group whose header starts with `name`; groups are closed until asked for. */
+async function openGroup(name: string) {
+  fireEvent.click(await screen.findByRole("button", { name: new RegExp(`^${name} \\(`) }));
+}
+
 function renderSection() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
@@ -55,26 +60,65 @@ beforeEach(() => {
 });
 
 describe("DecisionsSection", () => {
-  it("groups by spec and tree, and has no bulk action", async () => {
+  it("groups by spec and tree, offering a bulk accept only where there are proposals", async () => {
     renderSection();
-    await screen.findByTestId("owner-decision-d1");
-    expect(screen.queryAllByText(/spec-x/).length).toBeGreaterThan(0);
-    expect(screen.queryAllByText(/tree-a/).length).toBeGreaterThan(0);
-    expect(screen.queryByRole("button", { name: /accept all|answer all|every|bulk/i })).toBeNull();
+    await screen.findByRole("button", { name: "tree-a (2)" });
+    expect(screen.queryByRole("button", { name: "spec-x (1)" })).not.toBeNull();
+    // Closed by default: no row is drawn yet.
+    expect(screen.queryByTestId("owner-decision-d1")).toBeNull();
+    // Only spec-x has a proposal.
+    expect(screen.getAllByRole("button", { name: /^Accept \d+ proposals?$/ })).toHaveLength(1);
+    const accept = screen.getByRole("button", { name: "Accept 1 proposal" });
+    expect(accept.parentElement?.closest("button")).toBeNull();
+  });
+
+  it("sends nothing when the confirmation is cancelled", async () => {
+    renderSection();
+    fireEvent.click(await screen.findByRole("button", { name: "Accept 1 proposal" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).queryByText("Which one?")).not.toBeNull();
+    expect(within(dialog).queryByText("Option A")).not.toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(apiFetch).not.toHaveBeenCalledWith("/decisions/accept-proposals", expect.anything());
+  });
+
+  it("accepts the listed proposals and keeps the outcome after the group is gone", async () => {
+    let accepted = false;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === "/decisions/accept-proposals") {
+        accepted = true;
+        return { accepted: 1, skipped: 2, failed: [{ id: "sq-9", reason: "already answered" }] };
+      }
+      if (path.startsWith("/decisions?status=open")) return accepted ? [] : open;
+      return [];
+    });
+    renderSection();
+    await openGroup("spec-x");
+    fireEvent.click(screen.getByRole("button", { name: "Accept 1 proposal" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(screen.queryByTestId("owner-decision-sq-1")).toBeNull());
+    expect(apiFetch).toHaveBeenCalledWith("/decisions/accept-proposals", {
+      method: "POST",
+      body: JSON.stringify({ ids: ["sq-1"] }),
+    });
+    expect(screen.queryByText("Accepted 1 · Skipped 2 · Failed 1")).not.toBeNull();
+    expect(screen.queryByText("sq-9: already answered")).not.toBeNull();
   });
 
   it("filters by kind", async () => {
     renderSection();
-    await screen.findByTestId("owner-decision-d1");
+    await screen.findByRole("button", { name: "tree-a (2)" });
     fireEvent.click(screen.getByRole("button", { name: "Spec" }));
-    expect(screen.queryByTestId("owner-decision-d1")).toBeNull();
-    expect(screen.queryByTestId("owner-decision-sq-1")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "tree-a (2)" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "spec-x (1)" })).not.toBeNull();
   });
 
   it("accepts a proposal as the answer", async () => {
     renderSection();
-    const row = await screen.findByTestId("owner-decision-sq-1");
-    fireEvent.click(within(row).getByRole("button", { name: 'Accept: "Option A"' }));
+    await openGroup("spec-x");
+    const row = screen.getByTestId("owner-decision-sq-1");
+    fireEvent.click(within(row).getByRole("button", { name: "Accept" }));
     await waitFor(() =>
       expect(apiFetch).toHaveBeenCalledWith("/decisions/sq-1", {
         method: "POST",
@@ -85,17 +129,75 @@ describe("DecisionsSection", () => {
 
   it("shows no answer box on a notice, and Widen paths only on a fence park", async () => {
     renderSection();
-    const notice = await screen.findByTestId("owner-decision-pending-1");
-    expect(within(notice).queryByRole("textbox")).toBeNull();
+    await openGroup("tree-a");
+    await openGroup("tree-b");
+    const notice = screen.getByTestId("owner-decision-pending-1");
+    expect(within(notice).queryByRole("button", { name: "Answer" })).toBeNull();
     const fence = screen.getByTestId("owner-decision-f1");
     expect(within(fence).queryByRole("button", { name: "Widen paths" })).not.toBeNull();
     expect(within(screen.getByTestId("owner-decision-d1")).queryByRole("button", { name: "Widen paths" })).toBeNull();
   });
 
-  it("puts long text behind a disclosure", async () => {
+  it("shows one line of a long question until it is clicked", async () => {
     renderSection();
-    const row = await screen.findByTestId("owner-decision-long");
-    expect(within(row).queryByText("Full text")).not.toBeNull();
+    await openGroup("tree-c");
+    const row = screen.getByTestId("owner-decision-long");
+    expect(row.querySelector("pre")).toBeNull();
+    fireEvent.click(within(row).getByRole("button", { name: "a" }));
+    expect(row.querySelector("pre")?.textContent).toBe("a\nb\nc\nd\ne");
+  });
+
+  it("draws the answer box only after Answer, for that row only, and sends it", async () => {
+    renderSection();
+    await openGroup("tree-a");
+    await openGroup("tree-b");
+    expect(screen.queryByRole("textbox")).toBeNull();
+    const row = screen.getByTestId("owner-decision-d1");
+    fireEvent.click(within(row).getByRole("button", { name: "Answer" }));
+    expect(screen.getAllByRole("textbox")).toHaveLength(1);
+    fireEvent.change(within(row).getByRole("textbox"), { target: { value: " Yes " } });
+    fireEvent.click(within(row).getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(apiFetch).toHaveBeenCalledWith("/decisions/d1", {
+        method: "POST",
+        body: JSON.stringify({ answer: "Yes" }),
+      }),
+    );
+  });
+
+  it("caps a long group until Show more", async () => {
+    const many = Array.from({ length: PAGE_SIZE + 5 }, (_, i) => ({
+      id: `m${i}`,
+      tree_id: "tree-m",
+      question: `Question ${i}`,
+      at: AT,
+      status: "open",
+    }));
+    apiFetch.mockImplementation(async (path: string) =>
+      path.startsWith("/decisions?status=open") ? many : [],
+    );
+    renderSection();
+    await openGroup("tree-m");
+    expect(screen.getAllByTestId(/^owner-decision-/)).toHaveLength(PAGE_SIZE);
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+    expect(screen.getAllByTestId(/^owner-decision-/)).toHaveLength(PAGE_SIZE + 5);
+  });
+
+  it("labels a group by subject_title, falling back to the subject when absent or empty", async () => {
+    const base = { origin: "spec_question", question: "?", at: AT, status: "open" };
+    const titled = [
+      { ...base, id: "sq-a", subject: "hash-a", subject_title: "2026-12-01-invoices" },
+      { ...base, id: "sq-b", subject: "hash-b", subject_title: "" },
+      { ...base, id: "sq-c", subject: "hash-c" },
+    ];
+    apiFetch.mockImplementation(async (path: string) =>
+      path.startsWith("/decisions?status=open") ? titled : [],
+    );
+    renderSection();
+    await screen.findByRole("button", { name: "2026-12-01-invoices (1)" });
+    expect(screen.queryByRole("button", { name: "hash-b (1)" })).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "hash-c (1)" })).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "hash-a (1)" })).toBeNull();
   });
 
   it("lists auto-handled rows and reopens one", async () => {

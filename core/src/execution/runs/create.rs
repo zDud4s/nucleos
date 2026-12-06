@@ -1117,6 +1117,7 @@ async fn create_run_with_policy(
             id,
             node_artifacts.as_deref(),
             crate::speed::Capacity::solo(),
+            tree.is_some() && run_is_vip(&state.pool, id).await,
         ),
         steerable,
         run_timeout_for_mode(state.run_timeout, mode),

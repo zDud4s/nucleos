@@ -325,6 +325,8 @@ pub async fn park(
     )
     .await?;
     tx.commit().await?;
+    journal_asked(pool, &decision).await;
+    super::journal_facts::park(pool, node_id, &decision.id, question).await;
     Ok(decision)
 }
 
@@ -431,6 +433,7 @@ pub(super) async fn ask_pending_with_id(
     )
     .await?;
     tx.commit().await?;
+    journal_asked(pool, &decision).await;
     Ok(decision)
 }
 
@@ -619,7 +622,29 @@ async fn ask_root(
     )
     .await?;
     tx.commit().await?;
+    journal_asked(pool, &decision).await;
     Ok(Some(decision))
+}
+
+/// Journals that a decision was parked for an answer (a node's own, when it has one). Best effort.
+async fn journal_asked(pool: &SqlitePool, decision: &Decision) {
+    if let Some(node_id) = decision.node_id.as_deref() {
+        crate::tree_journal::facts_runs::decision_asked(
+            pool,
+            node_id,
+            &decision.id,
+            &decision.question,
+        )
+        .await;
+    }
+}
+
+/// Journals who answered a decision, by the origin the store recorded. Best effort.
+async fn journal_answered(pool: &SqlitePool, decision: &Decision, origin: &str, text: &str) {
+    if let Some(node_id) = decision.node_id.as_deref() {
+        let facts = crate::tree_journal::facts_runs::decision_answered;
+        facts(pool, node_id, &decision.id, origin, text).await;
+    }
 }
 
 /// Records the answer and, when the branch still waits on this very decision, puts it back in the
@@ -668,6 +693,8 @@ pub async fn answer_widening(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
+    // A paused landing's question: only the owner's `approve` or `reject` is written.
+    let land = super::land_owner::check_answer(pool, &decision, text, origin, widen).await?;
     let at = now();
     let (resumed, widened) = resumed_manifest(pool, &decision, text, origin, widen, &at).await?;
 
@@ -694,6 +721,26 @@ pub async fn answer_widening(
         write_manifest(&mut tx, tree_id, manifest, &at).await?;
     }
     tx.commit().await?;
+    journal_answered(pool, &decision, origin, text).await;
+    if resumed.is_some()
+        && let Some(node_id) = decision.node_id.as_deref()
+    {
+        super::journal_facts::unpark(pool, node_id, &decision.id, origin, text).await;
+    }
+    if let Some(paths) = widened.as_deref()
+        && let Some(node_id) = decision.node_id.as_deref()
+    {
+        crate::tree_journal::facts_runs::widen_paths(
+            pool,
+            node_id,
+            paths,
+            crate::tree_journal::facts_runs::author_for_origin(origin),
+        )
+        .await;
+    }
+    if let Some((request, approve)) = land {
+        super::land_owner::carry_out(pool, request, approve).await;
+    }
     // "Allow <origin> in this project": the owner's yes is what adds the origin to the project's
     // list. A refusal, or any other decision, does nothing here.
     crate::browser::local_origins::on_answered(pool, decision_id, text).await;
@@ -798,6 +845,14 @@ pub async fn answer_dropping(
             .await?;
     }
     tx.commit().await?;
+    journal_answered(pool, &decision, origin, text).await;
+    super::journal_facts::abandon_node(
+        pool,
+        &node_id,
+        text,
+        serde_json::json!({ "decision_id": decision_id, "origin": origin, "dropped": true }),
+    )
+    .await;
     // An earlier park of the same node may still be open: a dropped branch leaves none.
     super::obsolete::close_node_decisions_logged(pool, &tree_id, &node_id, "branch dropped").await;
     if finished {
@@ -1908,6 +1963,60 @@ mod tests {
                 .unwrap();
         assert_eq!(status, STATUS_ANSWERED);
         assert_eq!(reason, None);
+    }
+
+    #[tokio::test]
+    async fn park_then_answer_leaves_the_question_and_the_answer_in_the_tree_journal() {
+        use crate::tree_journal::{Kind, list_tree};
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        answer(&pool, &parked.id, ANSWER, CHANNEL).await.unwrap();
+
+        let entries = list_tree(&pool, TREE).await.unwrap();
+        let asked = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::DecisionAsked)
+            .expect("the park is journaled");
+        assert!(asked.text.contains(QUESTION), "{:?}", asked.text);
+        let answered = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::DecisionAnswered)
+            .expect("the answer is journaled");
+        assert!(answered.text.contains(ANSWER), "{:?}", answered.text);
+        assert!(asked.seq < answered.seq);
+    }
+
+    #[tokio::test]
+    async fn park_then_unpark_keeps_the_reason_in_the_journal() {
+        use crate::tree_journal::{Kind, list_tree};
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        answer(&pool, &parked.id, ANSWER, CHANNEL).await.unwrap();
+
+        // The branch is back at work, yet the journal still says why it was parked.
+        assert_eq!(branch_of(&pool, BRANCH).await.state, "building");
+        let entries = list_tree(&pool, TREE).await.unwrap();
+        let park_entry = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::Park)
+            .expect("the park is journaled");
+        assert!(park_entry.text.contains(QUESTION), "{:?}", park_entry.text);
+        let reason = park_entry
+            .payload
+            .as_ref()
+            .and_then(|payload| payload.get("reason"))
+            .and_then(Value::as_str)
+            .expect("the park keeps its reason");
+        assert!(reason.contains(QUESTION), "{reason:?}");
+        let unpark_entry = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::Unpark)
+            .expect("the unpark is journaled");
+        assert!(park_entry.seq < unpark_entry.seq);
     }
 
     #[tokio::test]

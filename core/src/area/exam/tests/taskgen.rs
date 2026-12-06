@@ -37,7 +37,7 @@ fn candidates(n: usize) -> String {
 fn kept_after(edit: impl Fn(&mut serde_json::Value)) -> usize {
     let mut c = candidate_json(0);
     edit(&mut c);
-    parse_candidates(&array(vec![c]), LINE).len()
+    parse_candidates(&array(vec![c]), LINE, TaskKind::Research).len()
 }
 
 async fn sets(pool: &sqlx::SqlitePool) -> Vec<(String, String, Option<String>, Option<String>)> {
@@ -92,12 +92,13 @@ fn generator_prompt_asks_for_twelve_and_forbids_naming_the_principle() {
 
 #[test]
 fn parse_candidates_keeps_valid_ones() {
-    assert_eq!(parse_candidates(&candidates(12), LINE).len(), 12);
+    let research = TaskKind::Research;
+    assert_eq!(parse_candidates(&candidates(12), LINE, research).len(), 12);
     let fenced = format!(
         "Here are the tasks [as asked]:\n```json\n{}\n```\nDone.",
         candidates(12)
     );
-    assert_eq!(parse_candidates(&fenced, LINE).len(), 12);
+    assert_eq!(parse_candidates(&fenced, LINE, research).len(), 12);
 }
 
 #[test]
@@ -147,15 +148,17 @@ fn an_empty_prompt_or_non_json_output_yields_no_candidates() {
     assert_eq!(kept_after(|c| c["prompt"] = json!(" ")), 0);
     let object = candidate_json(0).to_string();
     for output in ["", "sorry", "[]", object.as_str()] {
-        assert!(parse_candidates(output, LINE).is_empty(), "{output}");
+        let parsed = parse_candidates(output, LINE, TaskKind::Research);
+        assert!(parsed.is_empty(), "{output}");
     }
 }
 
 #[test]
 fn candidates_are_capped_at_twelve() {
-    let parsed = parse_candidates(&candidates(15), LINE);
+    let research = TaskKind::Research;
+    let parsed = parse_candidates(&candidates(15), LINE, research);
     assert_eq!(parsed.len(), GEN_CANDIDATES);
-    assert_eq!(parsed, parse_candidates(&candidates(12), LINE));
+    assert_eq!(parsed, parse_candidates(&candidates(12), LINE, research));
 }
 
 #[tokio::test]
@@ -352,5 +355,143 @@ async fn a_non_active_or_non_trial_principle_gets_no_set() {
         assert!(matches!(out, GenOutcome::NotNeeded), "{out:?}");
         assert_eq!(runner.calls(), 0);
         assert!(sets(&pool).await.is_empty());
+    }
+}
+
+fn with_tests(i: usize, n: usize) -> serde_json::Value {
+    let mut c = candidate_json(i);
+    let tests: Vec<_> = (0..n)
+        .map(|t| json!({"input": format!("{t}"), "expected": format!("{t}")}))
+        .collect();
+    c["tests"] = json!(tests);
+    c
+}
+
+fn parse_coding(c: serde_json::Value) -> usize {
+    parse_candidates(&array(vec![c]), LINE, TaskKind::Coding).len()
+}
+
+/// A coding area with one trial principle, and a generator that writes two tasks with tests.
+async fn coding_setup() -> (sqlx::SqlitePool, i64, KitRunner) {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_agent(&pool, "coder", Some("coding"), "package").await;
+    let k = trial_row(&pool, "coding", "Test first").await;
+    let reply = array(vec![with_tests(0, 2), with_tests(1, 2)]);
+    let runner = KitRunner::new(move |_| Reply::Text(reply.clone()));
+    (pool, k, runner)
+}
+
+async fn live_keys(pool: &sqlx::SqlitePool) -> Vec<String> {
+    sqlx::query_scalar("SELECT answer_key FROM area_exam_tasks WHERE retired_at IS NULL")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+fn mechanical(key: &str) -> bool {
+    key_is_mechanical(TaskKind::Coding, &serde_json::from_str(key).unwrap())
+}
+
+#[test]
+fn only_the_coding_generator_prompt_asks_for_tests() {
+    let coding = generator_prompt(TaskKind::Coding, LINE);
+    for word in [
+        "\"tests\"",
+        "\"expected\"",
+        "stdin",
+        "stdout",
+        "fenced code block",
+    ] {
+        assert!(coding.contains(word), "{word}");
+    }
+    for kind in [TaskKind::Review, TaskKind::Research] {
+        assert!(!generator_prompt(kind, LINE).contains("\"tests\""));
+    }
+}
+
+#[test]
+fn a_coding_candidate_carries_its_test_cases_as_the_answer_key() {
+    let output = array(vec![with_tests(0, 2)]);
+    let parsed = parse_candidates(&output, LINE, TaskKind::Coding);
+    assert_eq!(parsed.len(), 1);
+    let key = &parsed[0].answer_key;
+    assert_eq!(key["language"], "python");
+    assert_eq!(key["tests"].as_array().unwrap().len(), 2);
+    assert!(key_is_mechanical(TaskKind::Coding, key));
+}
+
+#[test]
+fn a_coding_candidate_without_usable_tests_is_dropped() {
+    assert_eq!(parse_coding(candidate_json(0)), 0);
+    for bad in [
+        json!([]),
+        json!("none"),
+        json!([{"input": "1"}]),
+        json!([{"input": 1, "expected": "1"}]),
+    ] {
+        let mut c = candidate_json(0);
+        c["tests"] = bad.clone();
+        assert_eq!(parse_coding(c), 0, "{bad}");
+    }
+}
+
+#[test]
+fn a_coding_candidate_needs_enough_gradable_items() {
+    let cases: Vec<_> = (1..=5)
+        .map(|i| json!({"kind": "test_case", "spec": format!("{i}")}))
+        .collect();
+    for (tests, kept) in [(4, 0), (5, 1)] {
+        let mut c = with_tests(0, tests);
+        c["checks"] = json!(cases);
+        assert_eq!(parse_coding(c), kept, "{tests} tests");
+    }
+}
+
+#[tokio::test]
+async fn a_coding_set_is_stored_with_mechanical_keys_and_stays() {
+    let (pool, k, runner) = coding_setup().await;
+    ensure_task_set(&pool, &runner, "coding", k).await.unwrap();
+    let keys = live_keys(&pool).await;
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().all(|key| mechanical(key)));
+    let again = ensure_task_set(&pool, &runner, "coding", k).await.unwrap();
+    assert!(matches!(again, GenOutcome::NotNeeded), "{again:?}");
+    assert_eq!(runner.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_coding_set_stored_without_tests_is_written_again() {
+    for stored in ["generated", "calibrating", "ready"] {
+        let (pool, k, runner) = coding_setup().await;
+        ensure_task_set(&pool, &runner, "coding", k).await.unwrap();
+        sqlx::query("UPDATE area_exam_tasks SET answer_key = '{}'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE area_exam_task_sets SET status = ?")
+            .bind(stored)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let status = set_status(&pool, k).await.unwrap();
+        assert_eq!(status, Some(SetStatus::Superseded), "{stored}");
+
+        let out = ensure_task_set(&pool, &runner, "coding", k).await.unwrap();
+        assert!(
+            matches!(out, GenOutcome::Generated { candidates: 2 }),
+            "{out:?}"
+        );
+        let status = set_status(&pool, k).await.unwrap();
+        assert_eq!(status, Some(SetStatus::Generated));
+        let keys = live_keys(&pool).await;
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|key| mechanical(key)));
+        let retired: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM area_exam_tasks WHERE retired_reason = 'unscorable'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(retired, 2);
     }
 }

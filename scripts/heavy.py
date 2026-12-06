@@ -2,7 +2,7 @@
 """Heavy-command broker: runs one build/test command under a per-machine admission
 scheme and appends one telemetry line per run.
 
-    heavy.py [--prio 0|1|2] [--agent ID] [--kind auto|cargo|node|go] [--] argv...
+    heavy.py [--prio -1|0|1|2] [--agent ID] [--kind auto|cargo|node|go] [--] argv...
     heavy.py status
     heavy.py report [--since YYYY-MM-DD]
     heavy.py hold-worktree [--prio N] [--] argv...
@@ -41,6 +41,12 @@ length of NUCLEOS_HEAVY_DISK_QUEUE (default off). A sample takes NUCLEOS_HEAVY_D
 (default 1.0) and is cached NUCLEOS_HEAVY_DISK_CACHE_S (default 3) in `disk.json`. The head is
 still admitted when nothing is held; the light lane is not gated. NUCLEOS_HEAVY_FAKE_DISK is a
 JSON test hook (e.g. {"busy_pct": 97}). Each run's telemetry also records `write_mb`.
+
+VIP lane: priority -1 (`--prio -1` or NUCLEOS_HEAVY_PRIO=-1) orders before every other request and
+is never overtaken (aging only lifts down to 0). Its queue file is named `v-<epoch_ns>-<pid>`. At
+the head it gets ONE reserved slot above the ceiling (NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS + 1, never
+more) and ignores the suite cap and the disk-busy rule; the RAM, idle-core and settle checks still
+apply, so a VIP never starves the machine. `status` marks its entries `VIP`.
 
 Standard library only. Never `os.kill(pid, 0)` on Windows: CPython maps it to
 TerminateProcess.
@@ -829,16 +835,37 @@ def _epoch_ns(path: Path) -> int:
         return 0
 
 
+VIP_PRIO = -1  # the VIP lane: orders before everything, never aged, see the module docs
+VIP_TAG = "v"  # its queue-file-name prefix: a bare "-1" would be eaten by the split on "-"
+
+
+def _prio_tag(prio) -> str:
+    """The `<prio>` part of a `<prio>-<epoch_ns>-<pid>` queue file name."""
+    return VIP_TAG if prio == VIP_PRIO else str(prio)
+
+
+def _prio_label(prio: int) -> str:
+    """`prio=N`, or `prio=VIP` for the VIP lane, as `status` shows it."""
+    return "prio=VIP" if prio == VIP_PRIO else f"prio={prio}"
+
+
 def _wkey(path: Path) -> tuple[int, int]:
     """(priority, arrival) encoded in a `<prio>-<epoch_ns>-<pid>` file name."""
-    try:
-        prio = int(path.name.split("-")[0])
-    except (IndexError, ValueError):
-        prio = 1
+    head = path.name.split("-")[0]
+    if head == VIP_TAG:
+        prio = VIP_PRIO
+    else:
+        try:
+            prio = int(head)
+        except ValueError:
+            prio = 1
     return prio, _epoch_ns(path)
 
 
 LOCK_AGE_STEP_S = 600.0  # a worktree-lock waiter gains one priority level per step waited
+
+
+QUEUE_AGE_STEP_S = 600.0  # an admission-queue waiter gains one priority level per step waited
 
 
 def _wkey_aged(path: Path, now_ns: int | None = None) -> tuple[int, int]:
@@ -887,8 +914,21 @@ def _effective_prios(state: Path, items: list[tuple[Path, dict]], alive=None
 def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, alive=None
                  ) -> list[tuple[Path, dict]]:
     eff = _effective_prios(state, items, alive) if state is not None else {}
-    return sorted(items, key=lambda it: (
-        eff.get(it[0].name, _int_prio(it[1].get("prio"))), _epoch_ns(it[0])))
+    try:  # not `_env_float`: it reads "0" as unset, and 0 must turn aging off
+        step = float(os.environ.get("NUCLEOS_HEAVY_QUEUE_AGE_S", ""))
+    except ValueError:
+        step = QUEUE_AGE_STEP_S
+    now = time.time_ns()  # once per call, so every entry is aged against the same instant
+
+    def key(it: tuple[Path, dict]) -> tuple[int, int]:
+        prio = eff.get(it[0].name, _int_prio(it[1].get("prio")))
+        arrival = _epoch_ns(it[0])
+        # Aging comes after priority inheritance: the lifted priority is what ages.
+        if step > 0 and arrival > 0 and prio > 0:
+            prio = max(0, prio - int(max(0, now - arrival) / 1e9 // step))
+        return prio, arrival
+
+    return sorted(items, key=key)
 
 
 def _disk_sample(hc, directory: Path, force: bool = False) -> dict | None:
@@ -1049,7 +1089,8 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
                                          suites_held=hc.held_suites(reserve),
                                          reserved_mb=hc.held_reserved_mb(reserve),
                                          head_pred_mem_mb=r.get("pred_mem_mb"),
-                                         head_pred_cores=r.get("pred_cores"))
+                                         head_pred_cores=r.get("pred_cores"),
+                                         vip=_int_prio(r.get("prio")) == VIP_PRIO)
             except Exception:
                 break
             if not ok:
@@ -1168,7 +1209,8 @@ def _bypass_head(hc, order: list, held_ents: list, pr: dict | None, dk: dict | N
             held_pred_cores=hc.held_pred_cores(held_ents), head_cls=head.get("cls"),
             reserved_mb=hc.held_reserved_mb(held_ents),
             head_pred_mem_mb=head.get("pred_mem_mb"), head_pred_cores=head.get("pred_cores"),
-            suspended=hc.any_suspended(held_ents))
+            suspended=hc.any_suspended(held_ents),
+            vip=_int_prio(head.get("prio")) == VIP_PRIO)
         ceiling = hc.dynamic_max_jobs(pr)
         ok, adm = hc.dynamic_fit(len(recs), pr, since, ceiling, static_fit, disk=dk,
                                  suites_held=hc.held_suites(held_ents), **common)
@@ -1289,7 +1331,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
     me = os.getpid()
     poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
     t0 = time.time()
-    qfile = queue_dir / f"{rec['prio']}-{arrival_ns or time.time_ns()}-{me}"
+    qfile = queue_dir / f"{_prio_tag(rec['prio'])}-{arrival_ns or time.time_ns()}-{me}"
     queued = False
     last_report = t0
     denials = DenialLog(directory)
@@ -1469,7 +1511,8 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                     reserved_mb=hc.held_reserved_mb(held_ents),
                                     head_pred_mem_mb=rec.get("pred_mem_mb"),
                                     head_pred_cores=rec.get("pred_cores"),
-                                    suspended=hc.any_suspended(held_ents))
+                                    suspended=hc.any_suspended(held_ents),
+                                    vip=_int_prio(rec.get("prio")) == VIP_PRIO)
                                 if bp is not None and isinstance(adm, dict):
                                     adm["bypass_of"] = bp  # the head this admission went ahead of
                                 if (not fit and position == 1 and isinstance(adm, dict)
@@ -1850,7 +1893,7 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
     poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
     t0 = time.time()
     arrival = time.time_ns()
-    wfile = wdir / f"{rec['prio']}-{arrival}-{me}"
+    wfile = wdir / f"{_prio_tag(rec['prio'])}-{arrival}-{me}"
     mine = (int(rec["prio"]), arrival)
     queued = False
     queued_reaped = False
@@ -3247,6 +3290,68 @@ def apply_cargo_jobs(env: dict | None, argv: list[str], pred_cores,
         return None
 
 
+SCCACHE_DEFAULT_PORT = "4226"  # sccache's own default, pinned so every job meets one server
+
+
+def pin_sccache_env(env: dict) -> dict:
+    """Make every cargo child talk to ONE sccache server with ONE cache. The server is per port
+    and takes its dir/size from whichever client starts it first, so jobs that differ in these
+    vars (or in the user env they inherit) split the cache. Existing values win (override).
+    Edits env in place and returns it."""
+    env.setdefault("SCCACHE_DIR", str(_dev_home() / "sccache"))
+    env.setdefault("SCCACHE_CACHE_SIZE", "10G")
+    env.setdefault("SCCACHE_SERVER_PORT", SCCACHE_DEFAULT_PORT)
+    return env
+
+
+def _sccache_exe(env: dict) -> str | None:
+    wrapper = env.get("RUSTC_WRAPPER") or ""
+    if wrapper and "sccache" in os.path.basename(wrapper).lower() and os.path.exists(wrapper):
+        return wrapper
+    return shutil.which("sccache", path=env.get("PATH"))
+
+
+def sccache_counters(env: dict, timeout: float = 5.0) -> dict | None:
+    """Server-wide hit/miss/non-cacheable totals from `sccache --show-stats`, or None on any
+    failure (no sccache, timeout, bad JSON). Best effort: it must never fail a job."""
+    try:
+        exe = _sccache_exe(env)
+        if not exe:
+            return None
+        out = subprocess.run([exe, "--show-stats", "--stats-format=json"], env=env,
+                             capture_output=True, timeout=timeout)
+        if out.returncode != 0:
+            return None
+        return parse_sccache_stats(out.stdout.decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def parse_sccache_stats(text: str) -> dict | None:
+    try:
+        st = json.loads(text)
+        st = st.get("stats", st)
+
+        def total(v) -> int:
+            if isinstance(v, dict):
+                return sum(int(x) for x in (v.get("counts") or {}).values())
+            return int(v or 0)
+
+        return {"hits": total(st.get("cache_hits")), "misses": total(st.get("cache_misses")),
+                "noncacheable": int(st.get("requests_not_cacheable") or 0)}
+    except Exception:
+        return None
+
+
+def sccache_delta(before: dict | None, after: dict | None) -> dict:
+    """Row fields for the counter change across one job. The server is shared, so with
+    concurrent jobs the delta also holds their requests: read it as a per-window aggregate."""
+    if not before or not after:
+        return {}
+    return {f"sccache_{k}": max(0, after[k] - before[k])
+            for k in ("hits", "misses", "noncacheable")}
+
+
 def sanitize_cargo_env(env: dict, home: str | None = None) -> dict:
     """Neutralise stale toolchain paths a cargo child would inherit: a `-B <dir>` link arg
     (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, or rustflags in $CARGO_HOME/config.toml) naming a
@@ -4217,7 +4322,7 @@ def _append_whole_nt(path: Path, data: bytes) -> bool:
 
 def _int_prio(value, default=1) -> int:
     try:
-        return max(0, min(WARM_PRIO, int(value)))
+        return max(VIP_PRIO, min(WARM_PRIO, int(value)))
     except (TypeError, ValueError):
         return default
 
@@ -4718,6 +4823,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 run_argv = moved[0]
                 for k in moved[1]:
                     stripped[k] = env.pop(k)
+        if env is not None:
+            pin_sccache_env(env)  # one server, one cache for every job (also a wrapper's cargo)
         if env is not None and _is_cargo(argv):
             env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
         ff = _failfirst_plan(argv, run_argv, directory)
@@ -4809,6 +4916,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             if cj is not None:
                 held_extra = {"cargo_jobs": cj}
                 row["cargo_jobs"] = cj
+        sc_before = sccache_counters(env) if env is not None and _is_cargo(argv) else None
         code, stats = run_child(run_argv, env, job, low=warm,
                                 progress=directory / "progress" / str(os.getpid()),
                                 yield_check=yield_check, on_test_phase=on_test_phase,
@@ -4821,6 +4929,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     except BaseException:
         _release_all(directory, lock_hash, holding, lease)
         raise
+    if sc_before is not None:
+        row.update(sccache_delta(sc_before, sccache_counters(env)))
     stalled = bool(stats.get("stalled"))
     pressure = bool(stats.get("pressure")) and not stalled
     preempted = bool(stats.get("preempted")) and not stalled
@@ -5146,7 +5256,7 @@ def cmd_status() -> int:
     order = _queue_order(_entries(d / "queue", reap=False), d)
     print(f"queue: {len(order)}")
     for f, rec in order:
-        print(_line(rec, f"prio={_int_prio(rec.get('prio'))} age={_age(f)}"))
+        print(_line(rec, f"{_prio_label(_int_prio(rec.get('prio')))} age={_age(f)}"))
     held = _entries(d / "held", reap=False)
     print(f"held: {len(held)}  weight: {sum(int(r.get('weight') or 1) for _, r in held)}")
     for f, rec in held:
@@ -5202,7 +5312,7 @@ def cmd_status() -> int:
         lock_lines.append(_line(rec, f"lock={lock.name[: -len('.lock')]} age={_age(lock, rec)} "
                                      f"waiters={len(waiting)} state={'live' if alive else 'dead'}"))
         for f, wrec in waiting:
-            lock_lines.append(_line(wrec, f"  waiting prio={_wkey(f)[0]} age={_age(f)}"))
+            lock_lines.append(_line(wrec, f"  waiting {_prio_label(_wkey(f)[0])} age={_age(f)}"))
     print(f"worktree locks: {len(locks)} (dead: {dead})")
     if reaped:
         print(f"reaped dead locks: {len(reaped)} ({', '.join(reaped)})")

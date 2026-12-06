@@ -68,19 +68,28 @@ def drive(steps: str, workdir: Path, keep_going: bool = True) -> tuple[int, str]
     scratch = workdir / "tmp"
     scratch.mkdir()
     script = 'source "$1"\n' + steps + "\nprint_summary\n"
-    done = subprocess.run(
-        [BASH, "-c", script, "test-gates-summary", GATES.as_posix()],
-        cwd=workdir,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=dict(os.environ, NUCLEOS_DEV_HOME=(workdir / "dev").as_posix(), TMPDIR=scratch.as_posix(),
-                 NUCLEOS_GATE_KEEP_GOING="1" if keep_going else "0"),
-        # Only a hung bash should hit this. Each drive forks bash, tee, tail and awk per step, and
-        # Git-for-Windows fork emulation under a loaded gate machine stretched 120s into a
-        # TimeoutExpired on steps that finish in a second when idle; there is no event to wait on
-        # for a subprocess, so the bound is wide rather than tight.
-        timeout=int(os.environ.get("GATES_SUMMARY_TIMEOUT", "600")),
-    )
+    try:
+        done = subprocess.run(
+            [BASH, "-c", script, "test-gates-summary", GATES.as_posix()],
+            cwd=workdir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=dict(os.environ, NUCLEOS_DEV_HOME=(workdir / "dev").as_posix(), TMPDIR=scratch.as_posix(),
+                     NUCLEOS_GATE_KEEP_GOING="1" if keep_going else "0"),
+            # Only a hung bash should hit this. Each drive forks bash, tee, tail and awk per step,
+            # and Git-for-Windows fork emulation is slow on a loaded gate machine; there is no event
+            # to wait on for a subprocess, so the bound is wide rather than tight. A fake step must
+            # not fork per line of its output: that cost grows with the load.
+            timeout=int(os.environ.get("GATES_SUMMARY_TIMEOUT", "600")),
+        )
+    except subprocess.TimeoutExpired as expired:
+        # The verdict line comes last: the gate's summary keeps only a red step's last lines.
+        partial = (expired.output or b"").decode("utf-8", errors="replace")[-600:]
+        labels = ", ".join(re.findall(r'run "([^"]+)"', steps))
+        raise AssertionError(
+            f"partial output of the hung drive:\n{partial}\n"
+            f"drive timed out after {expired.timeout}s, running: {labels}"
+        ) from None
     left = list(scratch.iterdir())
     assert not left, f"captures left behind in TMPDIR: {left}"
     return done.returncode, done.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
@@ -146,10 +155,12 @@ def test_a_red_steps_own_lines_follow_its_name() -> None:
 
 def test_three_red_steps_fit_well_inside_the_daemons_tail() -> None:
     # Long lines on purpose: 300 bytes each, so the width cut and the per-step budget both bind.
-    steps = "\n".join(
+    # The padding is built once, by the builtin: a `$(...)` per line is 900 forks.
+    padding = "printf -v xs 'x%.0s' {1..280}\nprintf -v ys 'y%.0s' {1..280}\n"
+    steps = padding + "\n".join(
         f"""step_{name}() {{
-  for ((i = 1; i <= 300; i++)); do printf '{name} line %04d %s\\n' "$i" "$(printf 'x%.0s' {{1..280}})"; done
-  printf '{name} final %s\\n' "$(printf 'y%.0s' {{1..280}})"
+  for ((i = 1; i <= 300; i++)); do printf '{name} line %04d %s\\n' "$i" "$xs"; done
+  printf '{name} final %s\\n' "$ys"
   return 1
 }}
 run "fake: {name}" . step_{name}"""
