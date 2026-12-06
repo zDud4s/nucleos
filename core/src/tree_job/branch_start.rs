@@ -304,6 +304,7 @@ async fn find_or_open_node(
     paths: &[String],
     pointers: &[String],
     kind: Kind,
+    parent_waits_for_it: bool,
 ) -> Result<(String, bool), Refusal> {
     let lock = job_lock(job_id);
     let _guard = lock.lock().await;
@@ -316,6 +317,8 @@ async fn find_or_open_node(
     // may still wait for its base: the driver's replay (and the owner's start) must still reach it.
     let links = work_nodes::OpenLinks {
         parent_may_be_done: caller == root_id,
+        // A parent branch parked waiting for this very child has closed its node `blocked`.
+        parent_may_be_blocked: parent_waits_for_it,
         ..work_nodes::OpenLinks::default()
     };
     // Same rule as `POST /nodes`: learned pointers join only when the pointer pair is live, and
@@ -1028,6 +1031,9 @@ async fn start_branch(
                 &paths,
                 &pointers,
                 kind,
+                parent.as_deref().is_some_and(|parent| {
+                    super::engine::parent_waits_for_child(&job.manifest, parent, &name)
+                }),
             )
             .await;
             if opened.is_err() {
