@@ -9,6 +9,7 @@
 //!
 //! The other half is `git_exec::verify_resolution`, which refuses a resolution that threw work away.
 
+mod continuation;
 mod discards;
 mod finished;
 mod gate_infra;
@@ -36,8 +37,8 @@ use prompt::resolution_prompt;
 pub(crate) use prompt::denied_tools as resolver_denied_tools;
 use std::ops::ControlFlow;
 
-/// The one-off startup pass of the tickets migration, best-effort and idempotent: it
-/// settles the moot `vcs_requests` rows by the resolver's own rules, then closes with the note
+/// The once-per-boot pass of the tickets migration, off the startup path (it makes git calls per
+/// row), best-effort and idempotent: it settles the moot `vcs_requests` rows by the resolver's own rules, then closes with the note
 /// `legacy_cleanup` the `conflict:` tickets left with no unsettled row and the `direct-write:` ones
 /// older than the TTL. A failure is logged and never stops the daemon.
 pub async fn legacy_cleanup(pool: &sqlx::SqlitePool) {
@@ -79,6 +80,11 @@ const LAUNCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 /// Stopping comes before starting: a tick that minted before it cancelled could spend on a project
 /// already at its ceiling because of work that is about to be cancelled.
 pub async fn run_resolution_loop(state: AppState) {
+    // Before the first tick: `launch_once` must not pick a row this pass is about to settle.
+    let started = std::time::Instant::now();
+    legacy_cleanup(&state.pool).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    tracing::info!(elapsed_ms, "legacy cleanup done");
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     let mut launch_interval = tokio::time::interval(LAUNCH_POLL_INTERVAL);
     let mut refused = Refusals::default();
@@ -247,10 +253,30 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
         .into_iter()
         .filter(|id| !spent.contains(id))
         .collect();
+    // A run a daemon restart interrupted never got a verdict either: it gives its attempt back
+    // under the same cap. Past the cap it is still released (no run is left to land), but spends
+    // its attempt. A cancelled run always spends it.
+    let interrupted: Vec<i64> = sqlx::query_scalar(
+        "SELECT c.id FROM vcs_requests AS c
+           JOIN runs AS r ON r.id = c.resolution_run_id
+          WHERE r.status = 'interrupted'
+            AND c.id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&ids_json)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut giving_back = errored.clone();
+    for id in interrupted {
+        if gate_retry::errored_releases(pool, id).await < MAX_ERRORED_RELEASES {
+            giving_back.push(id);
+        }
+    }
     let ids: Vec<i64> = ids
         .into_iter()
         .filter(|id| !spent.contains(id) && !infra.contains(id))
         .collect();
+    let errored = giving_back;
     if ids.is_empty() {
         return 0;
     }
@@ -798,26 +824,57 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
             }
         };
 
-    let facts = prompt::gather(&candidate.project_root, source.as_str(), target.as_str()).await;
-    let prompt = resolution_prompt(
-        source.as_str(),
-        target.as_str(),
-        &facts,
-        candidate.output_tail.as_deref(),
-    );
+    // An earlier resolution of this same conflict whose session still fits is continued with only
+    // what the target gained since; anything else starts cold, as it always did.
+    let prior = continuation::find(&state.pool, &candidate.project_id, &candidate.args).await;
+    let prompt = match &prior {
+        Some(prior) => {
+            let work =
+                prompt::gather_new_work(&candidate.project_root, &prior.branch, target.as_str())
+                    .await;
+            prompt::continuation_prompt(target.as_str(), &work)
+        }
+        None => {
+            let facts =
+                prompt::gather(&candidate.project_root, source.as_str(), target.as_str()).await;
+            resolution_prompt(
+                source.as_str(),
+                target.as_str(),
+                &facts,
+                candidate.output_tail.as_deref(),
+            )
+        }
+    };
     let attempts_before = candidate.resolution_attempts;
-    let started = crate::execution::runs::create_resolution_run(
-        state,
-        prompt,
-        candidate.project_id.clone(),
-        candidate.project_root.clone(),
-        crate::execution::runs::Resolution {
-            request_id: candidate.id,
-            source: source.as_str().to_owned(),
-            target: target.as_str().to_owned(),
-        },
-    )
-    .await;
+    let resolution = crate::execution::runs::Resolution {
+        request_id: candidate.id,
+        source: source.as_str().to_owned(),
+        target: target.as_str().to_owned(),
+    };
+    let (project_id, project_root) = (candidate.project_id.clone(), candidate.project_root.clone());
+    let started = match &prior {
+        Some(prior) => {
+            crate::execution::runs::create_resolution_run_resuming(
+                state,
+                prompt,
+                project_id,
+                project_root,
+                resolution,
+                prior.session_id.clone(),
+            )
+            .await
+        }
+        None => {
+            crate::execution::runs::create_resolution_run(
+                state,
+                prompt,
+                project_id,
+                project_root,
+                resolution,
+            )
+            .await
+        }
+    };
 
     note_account_limit(matches!(
         started,
@@ -848,6 +905,15 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
                 Some(&crate::feed::Subject::Vcs(candidate.id)),
             )
             .await;
+            if prior.is_some() {
+                continuation::note_continued(
+                    &state.pool,
+                    &candidate.project_id,
+                    candidate.id,
+                    run_id,
+                )
+                .await;
+            }
             ControlFlow::Break(Some(run_id))
         }
         // None of `Busy`, `NoRoomOnDisk` and `AccountLimit` is about the row, so none sets it
@@ -1610,6 +1676,42 @@ mod tests {
             .unwrap()
             .expect("a released conflict");
         assert_eq!(next.id, cancelled);
+    }
+
+    /// An interrupted run (a daemon restart) gives its attempt back, bounded by
+    /// `MAX_ERRORED_RELEASES`; a cancelled one keeps spending it.
+    #[tokio::test]
+    async fn an_interrupted_release_gives_the_attempt_back_and_is_bounded() {
+        let pool = test_pool().await;
+        let interrupted = escalated_merge_of(&pool, "feat/i", false).await;
+        let cancelled = escalated_merge_of(&pool, "feat/c", false).await;
+        insert_run(&pool, 1, "interrupted").await;
+        insert_run(&pool, 2, "cancelled").await;
+        for round in 0..MAX_ERRORED_RELEASES {
+            for (req, run) in [(interrupted, 1), (cancelled, 2)] {
+                sqlx::query(
+                    "UPDATE vcs_requests SET resolution_run_id = ?, resolution_attempts = 1 WHERE id = ?",
+                )
+                .bind(run)
+                .bind(req)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            assert_eq!(release_unfinished(&pool).await, 2, "round {round}");
+            assert_eq!(attempts_of(&pool, interrupted).await, 0, "round {round}");
+            assert_eq!(attempts_of(&pool, cancelled).await, 1, "round {round}");
+        }
+        sqlx::query(
+            "UPDATE vcs_requests SET resolution_run_id = 1, resolution_attempts = 1 WHERE id = ?",
+        )
+        .bind(interrupted)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Past the cap it is still released, but spends its attempt.
+        assert_eq!(release_unfinished(&pool).await, 1);
+        assert_eq!(attempts_of(&pool, interrupted).await, 1);
     }
 
     /// A completed run whose gate failed is freed only under the attempt cap, and the next attempt

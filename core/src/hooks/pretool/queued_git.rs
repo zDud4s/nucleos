@@ -127,7 +127,7 @@ pub(super) async fn queued_git_decision(
     }
 
     let rest = if segments.len() > 1 {
-        ". The other commands on that line did not run: run them separately"
+        ". The other commands on that line did not run: run `git merge` and `git commit` as their own command, never chained with other commands"
     } else {
         ""
     };

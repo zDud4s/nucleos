@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod changed;
+mod clean_move;
 mod compute;
 mod discard;
 mod executor;
@@ -32,6 +33,7 @@ mod transport;
 mod worktrees;
 
 pub use self::changed::*;
+use self::clean_move::*;
 pub use self::compute::*;
 pub use self::executor::*;
 use self::ops::*;
@@ -1914,6 +1916,174 @@ integration_steps:
             request_callers(&pool).await.is_empty(),
             "a changed script must not reach the verify queue"
         );
+        assert_eq!(merge_gate_rows(&pool).await, 1, "the full gate ran");
+    }
+
+    // ---- a clean merge onto a master that moved while the branch waited ------------------------
+
+    /// A map with two groups, `feature` (the branch's file) and `other` (what master changes).
+    fn commit_two_group_map(repo: &Path, command: &str) {
+        let group = |name: &str, path: &str| {
+            format!(
+                "    {name}:\n      paths: [{path}]\n      check: {command}\n      command: {command}\n"
+            )
+        };
+        std::fs::write(
+            repo.join(crate::tests_map::MAP_FILE),
+            format!(
+                "version: 1\ntests:\n  groups:\n{}{}",
+                group("feature", "feature.txt"),
+                group("other", "other.txt")
+            ),
+        )
+        .expect("write the map");
+        assert!(git_ok(repo, &[OsStr::new("add"), OsStr::new("-A")]));
+        assert!(git_ok(
+            repo,
+            &[
+                OsStr::new("commit"),
+                OsStr::new("-m"),
+                OsStr::new("add the map")
+            ]
+        ));
+    }
+
+    /// Master moves on with a commit of its own: the clean-move case.
+    fn master_moves(repo: &Path) {
+        std::fs::write(repo.join("other.txt"), "from master\n").expect("write");
+        assert!(git_ok(repo, &[OsStr::new("add"), OsStr::new("-A")]));
+        assert!(git_ok(
+            repo,
+            &[
+                OsStr::new("commit"),
+                OsStr::new("-m"),
+                OsStr::new("master moved")
+            ]
+        ));
+    }
+
+    /// Gates the clean merge of `feat/x` into the moved `master` with `moved` as the master delta.
+    /// `drained` is whether the verify queue has a worker. Returns the gate result and the groups the
+    /// scope ran, sorted.
+    async fn gate_a_clean_move(
+        gate_command: &str,
+        moved: &MasterDelta,
+        drained: bool,
+    ) -> (Result<MergeGate, Outcome>, Vec<String>, sqlx::SqlitePool) {
+        let (container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-clean-move-");
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        commit_two_group_map(&repo, GREEN_GATE);
+        master_moves(&repo);
+        write_autopilot_rules(&format!(
+            "{BOTH_SWITCHES}gate_command: {gate_command}
+"
+        ));
+        let pool = crate::testdb::fresh_pool().await;
+        roster(&pool, &repo).await;
+        let executor = if drained {
+            verify_executor(&pool, container.path())
+        } else {
+            crate::verify::exec::Executor::new(
+                pool.clone(),
+                crate::config::VerifyConfig::default(),
+                Some(container.path().to_path_buf()),
+            )
+        };
+        compute_merge(&repo, "feat/x", "master", deadline())
+            .await
+            .expect("compute the merge the gate measures");
+
+        let gate = gate_the_merge_into(
+            Some(&pool),
+            7,
+            "alpha",
+            &repo,
+            &integration_worktree(&repo),
+            Duration::from_secs(120),
+            Duration::from_millis(if drained { 60_000 } else { 300 }),
+            Some("master"),
+            Some(&executor),
+            true,
+            Some("master"),
+            moved,
+        )
+        .await;
+        let groups: Vec<String> = sqlx::query_scalar(
+            "SELECT group_name FROM verify_runs WHERE origin = ? AND group_name IS NOT NULL              ORDER BY group_name",
+        )
+        .bind(crate::verify::runs::ORIGIN_VERIFY)
+        .fetch_all(&pool)
+        .await
+        .expect("read the scope's units");
+        (gate, groups, pool)
+    }
+
+    fn files(paths: &[&str]) -> MasterDelta {
+        MasterDelta::Files(paths.iter().map(|path| (*path).to_owned()).collect())
+    }
+
+    /// The scope measures the branch's own diff AND the files master changed, so `other` runs although
+    /// the branch never touched it. The (red) `gate_command` never runs.
+    #[tokio::test]
+    async fn a_clean_move_gates_the_branch_plus_the_new_master_files() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, groups, _pool) = gate_a_clean_move(RED_GATE, &files(&["other.txt"]), true).await;
+
+        assert!(matches!(gate, Ok(MergeGate::Scope)), "{gate:?}");
+        assert_eq!(groups, ["feature", "other"]);
+    }
+
+    /// A master delta inside what the branch already touches adds no unit.
+    #[tokio::test]
+    async fn a_clean_move_touching_nothing_the_branch_does_runs_only_the_branch_units() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, groups, _pool) =
+            gate_a_clean_move(RED_GATE, &files(&["feature.txt"]), true).await;
+
+        assert!(matches!(gate, Ok(MergeGate::Scope)), "{gate:?}");
+        assert_eq!(groups, ["feature"]);
+    }
+
+    /// A path no group claims cannot be attributed, so every group runs.
+    #[tokio::test]
+    async fn an_unclaimed_path_in_the_delta_widens_to_every_group() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, groups, _pool) =
+            gate_a_clean_move(RED_GATE, &files(&["somewhere/else.md"]), true).await;
+
+        assert!(matches!(gate, Ok(MergeGate::Scope)), "{gate:?}");
+        assert_eq!(groups, ["feature", "other"]);
+    }
+
+    /// Over the cap the delta is `Wide`: no scope is asked, the full gate (red here) decides.
+    #[tokio::test]
+    async fn a_delta_over_the_cap_falls_back_to_the_full_gate() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let many: Vec<String> = (0..=clean_move::DELTA_CAP)
+            .map(|n| format!("gen/f{n}.txt"))
+            .collect();
+        let moved = MasterDelta::from_files(many);
+        assert_eq!(moved, MasterDelta::Wide);
+
+        let (gate, groups, pool) = gate_a_clean_move(RED_GATE, &moved, true).await;
+
+        assert!(matches!(gate, Err(Outcome::Failed { .. })), "{gate:?}");
+        assert!(groups.is_empty());
+        assert!(request_callers(&pool).await.is_empty(), "no verify request");
+        assert_eq!(merge_gate_rows(&pool).await, 1, "the full gate ran");
+    }
+
+    /// A scope over branch + delta that is accepted and never finishes is no refusal either: the
+    /// full gate measures the merge, exactly as without a moved master.
+    #[tokio::test]
+    async fn a_scope_that_reaches_no_verdict_still_falls_back_to_the_full_gate() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, _groups, pool) =
+            gate_a_clean_move(GREEN_GATE, &files(&["other.txt"]), false).await;
+
+        assert!(matches!(gate, Ok(MergeGate::FullCovering)), "{gate:?}");
+        assert_eq!(request_callers(&pool).await, vec!["merge:7".to_owned()]);
         assert_eq!(merge_gate_rows(&pool).await, 1, "the full gate ran");
     }
 
@@ -4304,6 +4474,83 @@ integration_steps:
         );
     }
 
+    /// A red integration is reverted on the integration branch through the queue while `master`
+    /// stays where it was; the green that follows the revert is what promotes.
+    #[tokio::test]
+    async fn a_revert_in_integration_leaves_master_intact_and_the_later_green_promotes() {
+        use crate::execution::vcs::{Branch, Op, VcsExecutor};
+
+        let _lock = crate::execution::worktree::test_env_lock();
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        let (_container, repo, _remote, pool) = gated_push_fixture(RELEASE_RULES).await;
+        let before = sha_of(&repo, "refs/heads/master");
+        git_stdout(&repo, &["branch", "integ"]);
+        git_must(&repo, &["checkout", "integ"]);
+        git_must(&repo, &["merge", "--no-ff", "-m", "red land", "feat/x"]);
+        git_must(&repo, &["checkout", "master"]);
+        let red = sha_of(&repo, "refs/heads/integ");
+        assert_ne!(red, before);
+
+        assert!(
+            crate::verify::postgate::start(&pool, "alpha", "integ", &red, None)
+                .await
+                .expect("start the gate on the red tip")
+        );
+        assert!(
+            crate::verify::postgate::finish_red(&pool, "alpha", &red, &["core".to_owned()])
+                .await
+                .expect("the gate judged the tip red")
+        );
+
+        let executor = GitExecutor {
+            pool: Some(pool.clone()),
+            timeout: LOADED_MACHINE_BUDGET,
+            ..GitExecutor::default()
+        };
+        let request = |op: Op| crate::execution::vcs::ClaimedRequest {
+            id: 1,
+            op,
+            project_id: "alpha".to_owned(),
+            project_root: repo.to_string_lossy().into_owned(),
+            from_resolution: false,
+            run_id: None,
+            approved_map_blob: None,
+            integration_branch: None,
+        };
+        let reverted = match executor
+            .execute(&request(Op::Revert {
+                merge_sha: crate::execution::vcs::CommitSha::from(red.as_str()),
+                target: "integ".into(),
+            }))
+            .await
+        {
+            Outcome::Succeeded { sha, .. } => sha.expect("a revert names what it published"),
+            other => panic!("the revert of the red merge must publish, got {other:?}"),
+        };
+        assert_eq!(sha_of(&repo, "refs/heads/integ"), reverted);
+        assert_eq!(
+            sha_of(&repo, "refs/heads/master"),
+            before,
+            "the revert lives in the integration branch; master is intact"
+        );
+
+        crate::verify::postgate::mark_covered(&pool, "alpha", "integ", &reverted)
+            .await
+            .expect("the gate judged the revert green");
+        let promoted = executor
+            .execute(&request(Op::Promote {
+                from: Branch::new("integ").expect("a branch"),
+                to: Branch::new("master").expect("a branch"),
+            }))
+            .await;
+        assert!(
+            matches!(&promoted, Outcome::Succeeded { .. }),
+            "the later green promotes, got {promoted:?}"
+        );
+        assert_eq!(sha_of(&repo, "refs/heads/master"), reverted);
+    }
+
     /// The claim gate guards the paths of a claimed task on the integration branch exactly as it did
     /// on `master`: setting `release_branch` changes who is guarded by nothing.
     #[tokio::test]
@@ -5959,6 +6206,30 @@ integration_steps:
             .await
             .expect("read the ticket");
         assert!(live.is_some(), "the release-diverged incident is open");
+    }
+
+    #[tokio::test]
+    async fn promote_never_moves_master_backwards_to_an_older_green_sha() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        let (_container, repo, pool) = promote_fixture().await;
+        // The green sha is the old tip both branches share; master has since moved ahead of it.
+        let green = sha_of(&repo, "refs/heads/integ");
+        crate::verify::postgate::mark_covered(&pool, "alpha", "integ", &green)
+            .await
+            .expect("integ is green");
+        commit_on(&repo, "master", &[("ahead.txt", "ahead\n")], "master ahead");
+        let master = sha_of(&repo, "refs/heads/master");
+        assert_ne!(master, green);
+
+        let outcome = execute_promote(&repo, &pool, "integ", "master").await;
+
+        assert!(
+            matches!(outcome, Outcome::Failed { .. }),
+            "master is never reset to an older sha, got {outcome:?}"
+        );
+        assert_eq!(sha_of(&repo, "refs/heads/master"), master, "master moved");
     }
 
     #[tokio::test]

@@ -866,6 +866,16 @@ def dynamic_max_jobs(p=None) -> int:
     except ValueError:
         pass
     total = p.get("total_mb") if isinstance(p, dict) else None
+    lg = p.get("logical") if isinstance(p, dict) else None
+    if _num(lg) and lg > 0:
+        # Derived from the machine, no fixed 12: half the logical CPUs, bounded by RAM.
+        cap = int(lg) // 2
+        if _num(total) and total > 0:
+            cap = min(cap, max(MIN_DYNAMIC_MAX_JOBS, round(total / CEILING_JOB_BUDGET_MB)))
+        else:
+            # RAM unknown: the old default stays the upper bound (only logical is known).
+            cap = min(cap, DEFAULT_DYNAMIC_MAX_JOBS)
+        return max(1, cap)
     if _num(total) and total > 0:
         return min(DEFAULT_DYNAMIC_MAX_JOBS,
                    max(MIN_DYNAMIC_MAX_JOBS, round(total / CEILING_JOB_BUDGET_MB)))
@@ -1023,8 +1033,11 @@ def dynamic_probe() -> dict | None:
 
 
 # Seen 2026-11-30 01:10: 9 full suites queued up to 55 min behind cap 3 with CPU at 20% and 28 GB
-# free. RAM admission (dynamic_fit) and the pressure guard still bound a 4th suite.
-DEFAULT_SUITE_CAP = 4
+# free, so the cap went to 4. Measured 2026-12-05 over 665 suites (log.jsonl, 11-28..12-05):
+# throughput is flat from 3 to 4 concurrent suites (3.0 vs 2.9 suites per 1000 s) while the median
+# run is 36% slower, p90 50% worse and the test phase 1.7x longer (SQLite pool timeouts in tests).
+# Back to 3; NUCLEOS_HEAVY_SUITE_CAP still raises it for a one-off burst.
+DEFAULT_SUITE_CAP = 3
 
 
 def is_suite_class(cls) -> bool:
@@ -1039,16 +1052,48 @@ def is_suite_class(cls) -> bool:
         return False
 
 
-def suite_cap() -> int:
-    """Max concurrent full suites held (NUCLEOS_HEAVY_SUITE_CAP, default 4; 0 = off). Garbage or
-    negative takes the default."""
+def logical_of(p=None) -> int:
+    """Logical CPUs of the probe `p`, else os.cpu_count(), else 1."""
+    try:
+        lg = p.get("logical") if isinstance(p, dict) else None
+        if _num(lg) and lg > 0:
+            return int(lg)
+    except Exception:
+        pass
+    return os.cpu_count() or 1
+
+
+def suite_cap(p=None) -> int:
+    """Max concurrent full suites held. NUCLEOS_HEAVY_SUITE_CAP verbatim when an int >= 0 (0 =
+    off); otherwise derived: max(2, logical // 8), doubled while the CPU is quiet (busy_cores <=
+    half of logical) and RAM is free (avail - floor >= two job budgets). No probe: the base."""
     try:
         v = int(os.environ.get("NUCLEOS_HEAVY_SUITE_CAP", ""))
         if v >= 0:
             return v
     except ValueError:
         pass
-    return DEFAULT_SUITE_CAP
+    logical = logical_of(p)
+    base = max(2, logical // 8)
+    try:
+        if isinstance(p, dict):
+            busy, avail = p.get("busy_cores"), p.get("avail_mb")
+            if (_num(busy) and _num(avail) and busy <= 0.5 * logical
+                    and avail - min_avail_mb(p) >= 2 * CEILING_JOB_BUDGET_MB):
+                return base * 2
+    except Exception:
+        pass
+    return base
+
+
+def cpu_share(logical, suites_held) -> int:
+    """Test threads for one full suite: the machine split by the suites held, floor 2."""
+    return max(2, int(logical) // max(1, int(suites_held or 0)))
+
+
+def derived_target_slots(logical) -> int:
+    """Default broker target slots: max(4, 2 * max(2, logical // 8))."""
+    return max(4, 2 * max(2, int(logical) // 8))
 
 
 def held_suites(held_recs) -> int:
@@ -1068,7 +1113,7 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
                 suites_held: int = 0, reserved_mb: float = 0.0,
                 head_pred_mem_mb: float | None = None,
                 head_pred_cores: float | None = None,
-                suspended: bool = False) -> tuple[bool, dict]:
+                suspended: bool = False, vip: bool = False) -> tuple[bool, dict]:
     """Dynamic admission decision for the head of the queue. Returns (ok, adm); `adm` is the
     record kept with the admission (it is meaningful on a denial too, the caller ignores it).
 
@@ -1086,7 +1131,8 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     "idle", "settle", "ceiling", "disk"), all evaluated, empty when admitted, alone or on the
     static fallback. While any held job is suspended by the pressure guard (`suspended`, the
     caller reads it off the held records) nothing is admitted, a bypass included: rule and
-    reason "suspended"."""
+    reason "suspended". A `vip` head (prio -1) gets one reserved slot above `ceiling` and skips
+    the disk and suite-cap rules; RAM, idle cores and settle still apply."""
     avail = None
     idle = None
     usable = isinstance(p, dict)
@@ -1126,7 +1172,7 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     if suspended:
         why.append("suspended")
         return False, adm("suspended")
-    busy = disk_saturated(disk)
+    busy = None if vip else disk_saturated(disk)
     if busy is not None:
         why.append("disk")
         return False, {**adm("disk"), "disk_busy_pct": busy}
@@ -1134,8 +1180,8 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     # fallback): a full suite's test phase is not CPU-bound and the idle probe cannot see it.
     # It never exceeds the held-jobs ceiling, so NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS still bounds it.
     try:
-        scap = min(suite_cap(), int(ceiling))
-        if scap > 0 and is_suite_class(head_cls) and suites_held >= scap:
+        scap = min(suite_cap(p), int(ceiling))
+        if not vip and scap > 0 and is_suite_class(head_cls) and suites_held >= scap:
             why.append("suite_cap")
             return False, {**adm("suite_cap"), "suites_held": suites_held, "suite_cap": scap}
     except Exception:
@@ -1151,9 +1197,9 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     # the pressure guard backs admission.
     if idle is not None and idle < need_idle:
         why.append("idle")
-    if settle_needed(avail, idle, p) and since_admit_s < settle_s():
+    if since_admit_s < settle_window(avail, idle, p, n_held):
         why.append("settle")
-    if n_held >= ceiling:
+    if n_held >= int(ceiling) + (1 if vip else 0):
         why.append("ceiling")
     return not why, adm("room")
 
@@ -1264,13 +1310,44 @@ def effective_idle(logical, busy, held_pred) -> float | None:
     return float(logical) - float(busy) - float(held_pred or 0.0)
 
 
+SETTLE_FULL_S = 8.0
+SETTLE_FLOOR_S = 3.0
+SETTLE_FULL_HEADROOM = 0.5   # headroom from which the window sits on its floor
+SETTLE_RAM_SPAN_JOBS = 4     # job budgets above the floor that count as full RAM headroom
+
+
+def settle_window(avail_mb, idle_cores, p=None, n_held: int = 0) -> float:
+    """The settle window in seconds. NUCLEOS_HEAVY_SETTLE_S, when a number >= 0, is used verbatim
+    (0 = off). Otherwise 8 s with no headroom, shrinking linearly to a 3 s floor at 0.5 headroom,
+    where headroom is the narrower of the idle-core share of the machine and the free RAM above
+    the floor over SETTLE_RAM_SPAN_JOBS job budgets. An unknown figure is no headroom. `n_held`
+    is accepted for callers that pass it. Never raises."""
+    try:
+        v = float(os.environ.get("NUCLEOS_HEAVY_SETTLE_S", ""))
+        if v >= 0:
+            return v
+    except ValueError:
+        pass
+    try:
+        heads = []
+        if _num(idle_cores):
+            heads.append(max(0.0, float(idle_cores)) / max(1, logical_of(p)))
+        if _num(avail_mb):
+            span = SETTLE_RAM_SPAN_JOBS * CEILING_JOB_BUDGET_MB
+            heads.append(max(0.0, float(avail_mb) - min_avail_mb(p)) / span)
+        h = min(heads) if heads else 0.0
+        frac = min(1.0, max(0.0, h) / SETTLE_FULL_HEADROOM)
+        return SETTLE_FULL_S - (SETTLE_FULL_S - SETTLE_FLOOR_S) * frac
+    except Exception:
+        return SETTLE_FULL_S
+
+
 def settle_needed(avail_mb: float, idle_cores: float | None, p: dict | None) -> bool:
-    """Whether the settle window applies: always. A job admitted a moment ago has not ramped up,
-    so the probe still shows the room it is about to take, however much is free (2026-11-29: 8
-    jobs admitted in 22 s emptied a 64 GB machine); the old waiver at 25 % free is gone. The
-    window itself is NUCLEOS_HEAVY_SETTLE_S, and 0 turns it off. The arguments are kept for
-    callers that still pass them."""
-    return True
+    """Whether the settle window applies: whenever it is above 0 (see settle_window). A job
+    admitted a moment ago has not ramped up, so the probe still shows the room it is about to
+    take, however much is free (2026-11-29: 8 jobs admitted in 22 s emptied a 64 GB machine);
+    NUCLEOS_HEAVY_SETTLE_S=0 turns it off."""
+    return settle_window(avail_mb, idle_cores, p) > 0
 
 
 def budget(p: dict) -> tuple[float, float, float]:

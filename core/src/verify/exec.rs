@@ -21,7 +21,7 @@ use crate::gate::ArgvOutcome;
 use crate::tests_map::{self, MapState};
 #[cfg(test)]
 use crate::verify::broker::broker_queue_wait_secs;
-use crate::verify::broker::{MAX_QUEUE_TIMEOUT_REQUEUES, unit_argv, unit_broker_wait};
+use crate::verify::broker::{MAX_QUEUE_TIMEOUT_REQUEUES, unit_argv_for, unit_broker_wait};
 #[cfg(test)]
 use crate::verify::exit_status::{
     BROKER_QUEUE_TIMEOUT_EXIT, BROKER_SPAWN_FAILED_EXIT, BROKER_STALLED_EXIT, is_infra_exit_code,
@@ -47,7 +47,9 @@ const POLL: Duration = Duration::from_millis(500);
 const IDLE_POLL: Duration = Duration::from_secs(30);
 /// How often the orphan reaper runs on its own, whatever `start_ready` is doing.
 const REAP_EVERY: Duration = Duration::from_secs(60);
-const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
+const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
+/// The first sweep after start, so a restart reclaims what piled up without waiting `SWEEP_EVERY`.
+const FIRST_SWEEP_AFTER: Duration = Duration::from_secs(2 * 60);
 /// How often a unit looks again at a warm dir the sweep is removing.
 const REMOVING_POLL: Duration = Duration::from_millis(100);
 /// How long past its ceiling a unit may hang before the executor gives up on it itself.
@@ -103,6 +105,11 @@ struct InFlight {
     counter: u64,
     /// Warm worktree dirs in use, with how many units hold each.
     in_use: HashMap<PathBuf, usize>,
+    /// Warm worktree dirs held by brokered units, with those units' start markers. Unlike
+    /// `in_use`, such a dir is pinned only once a marker says the unit's job started: a job
+    /// still queued in the broker is not using it, and the sweep may take it
+    /// ([`Executor::try_reserve_removal`]).
+    queued: HashMap<PathBuf, Vec<warm::StartMarker>>,
     /// How many units are reserved or running: held under the global cap
     /// (`VerifyConfig::max_concurrent_units`).
     units: usize,
@@ -157,6 +164,8 @@ struct Reservation {
     /// The unit runs behind a broker: it holds a `brokered_units` slot and no weight or cap slot.
     brokered: bool,
     dirs: Vec<PathBuf>,
+    /// Dirs held through a start marker instead of `dirs` ([`Self::hold_dir_queued`]).
+    queued: Vec<(PathBuf, warm::StartMarker)>,
     /// The unit's share of the runs' budget; returned when the reservation drops.
     _admission: Option<VerifyGrant>,
 }
@@ -175,6 +184,26 @@ impl Reservation {
             tokio::time::sleep(REMOVING_POLL).await;
         }
         self.dirs.push(dir);
+    }
+
+    /// [`Self::hold_dir`] for a brokered unit: `dir` stays removable while the broker has the
+    /// unit's job queued, and is pinned from the moment `marker` says it started.
+    async fn hold_dir_queued(&mut self, dir: PathBuf, marker: warm::StartMarker) {
+        loop {
+            {
+                let mut state = self.executor.lock();
+                if !state.removing.contains(&dir) {
+                    state
+                        .queued
+                        .entry(dir.clone())
+                        .or_default()
+                        .push(marker.clone());
+                    break;
+                }
+            }
+            tokio::time::sleep(REMOVING_POLL).await;
+        }
+        self.queued.push((dir, marker));
     }
 }
 
@@ -198,6 +227,17 @@ impl Drop for Reservation {
                     }
                 }
             }
+            for (dir, marker) in &self.queued {
+                if let Some(markers) = state.queued.get_mut(dir) {
+                    markers.retain(|held| held != marker);
+                    if markers.is_empty() {
+                        state.queued.remove(dir);
+                    }
+                }
+            }
+        }
+        for (_, marker) in self.queued.drain(..) {
+            marker.clear();
         }
         self.executor.wake.notify_one();
     }
@@ -302,10 +342,30 @@ impl Executor {
 
     /// The sweep's guard: grants `dir` for removal unless a unit holds it, and keeps units off it
     /// until [`Self::release_removal`].
+    ///
+    /// A dir held only by brokered units is granted while every one of them is provably queued
+    /// (its marker has `.seen` and no `.started`). The broker admits a job in another process, so
+    /// the sweep raises the dir's removal guard and only then looks for `.started` once more, while
+    /// `heavy.py` creates `.started` and only then looks for the guard: whichever file is created
+    /// second sees the other, so a job is either seen as started here (the dir stays) or waits for
+    /// `release_removal` before it spawns anything.
     fn try_reserve_removal(&self, dir: &Path) -> bool {
         let mut state = self.lock();
         if state.in_use.contains_key(dir) {
             return false;
+        }
+        if let Some(markers) = state.queued.get(dir) {
+            if !markers.iter().all(warm::StartMarker::is_queued) {
+                return false;
+            }
+            if warm::raise_guard(dir).is_err() {
+                warm::lower_guard(dir);
+                return false;
+            }
+            if markers.iter().any(warm::StartMarker::has_started) {
+                warm::lower_guard(dir);
+                return false;
+            }
         }
         state.removing.insert(dir.to_path_buf());
         true
@@ -313,6 +373,7 @@ impl Executor {
 
     fn release_removal(&self, dir: &Path) {
         self.lock().removing.remove(dir);
+        warm::lower_guard(dir);
     }
 
     /// Queues (or joins) a unit and wakes the worker.
@@ -367,6 +428,10 @@ impl Executor {
                 }
             }
             Err(error) => tracing::warn!(%error, "verify executor: cannot sweep orphaned units"),
+        }
+        // After the reap, so an interrupted unit of an already-red gate is not run again.
+        if let Err(error) = super::doomed::sweep(&self.writes()).await {
+            tracing::warn!(%error, "verify executor: cannot sweep the units of red gates");
         }
         // Units queued for a worktree that has been removed will never be wanted again.
         match verify_runs::expire_vanished_worktrees(&self.writes()).await {
@@ -531,6 +596,7 @@ impl Executor {
                 weight,
                 brokered,
                 dirs: Vec::new(),
+                queued: Vec::new(),
                 _admission: grant,
             };
             let claimed = match verify_runs::claim(&self.writes(), id).await {
@@ -650,34 +716,76 @@ impl Executor {
     }
 }
 
+/// The start marker of a brokered unit and the removal guard of its dir; `None` when either cannot
+/// be set up, and the unit then pins its dir at claim.
+fn start_marker(
+    root: &Path,
+    project: &str,
+    unit: i64,
+    dir: &Path,
+) -> Option<(warm::StartMarker, PathBuf)> {
+    let guard = warm::removal_guard(dir)?;
+    let marker = warm::StartMarker::new(root, project, unit).ok()?;
+    marker.reset().ok()?;
+    Some((marker, guard))
+}
+
 /// Runs one claimed unit to its terminal row. The reservation is released when it drops.
 async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Reservation) {
-    if let (Some(root), Some(project)) = (&executor.warm_home, &claimed.project_id) {
-        // Lexical, no filesystem access; an invalid project id has no warm state to hold.
-        if let Ok(dir) = warm::worktree_dir(root, project, Path::new(&claimed.worktree)) {
-            reservation.hold_dir(dir).await;
-        }
-    }
-    let mut env = executor.warm_env(&claimed).await;
-    env.extend(executor.gate_env(&claimed).await);
-    env.extend(crate::verify::skip_clippy::env(&executor.pool, claimed.id).await);
-    let (argv, via_broker) = unit_argv(
-        &executor.config.broker_prefix,
-        &claimed.argv,
-        Path::new(&claimed.worktree),
-        claimed.id,
-    );
-    let mut timeout_ms = if claimed.timeout_ms > 0 {
-        u64::try_from(claimed.timeout_ms).unwrap_or(u64::MAX)
-    } else {
-        executor.limits.unit_timeout_seconds().saturating_mul(1000)
-    };
     let broker_wait = unit_broker_wait(
         &executor.config.broker_prefix,
         &claimed.argv,
         Path::new(&claimed.worktree),
         claimed.id,
     );
+    let mut env = Vec::new();
+    if let (Some(root), Some(project)) = (&executor.warm_home, &claimed.project_id) {
+        // Lexical, no filesystem access; an invalid project id has no warm state to hold.
+        if let Ok(dir) = warm::worktree_dir(root, project, Path::new(&claimed.worktree)) {
+            // A brokered unit may sit in the broker's queue for up to an hour; its dir is pinned
+            // only once `heavy.py` reports the job started. Without a marker the dir is pinned at
+            // claim, as for any other unit.
+            let marker = broker_wait.and_then(|_| start_marker(root, project, claimed.id, &dir));
+            match marker {
+                Some((marker, guard)) => {
+                    env.push((
+                        warm::START_MARKER_ENV.to_owned(),
+                        marker.base().to_string_lossy().into_owned(),
+                    ));
+                    env.push((
+                        warm::START_GUARD_ENV.to_owned(),
+                        guard.to_string_lossy().into_owned(),
+                    ));
+                    reservation.hold_dir_queued(dir, marker).await;
+                }
+                None => reservation.hold_dir(dir).await,
+            }
+        }
+    }
+    env.extend(executor.warm_env(&claimed).await);
+    env.extend(executor.gate_env(&claimed).await);
+    env.extend(crate::verify::skip_clippy::env(&executor.pool, claimed.id).await);
+    // A unit of a VIP tree's branch queue-jumps in the broker: `--prio -1` on the default prefix,
+    // and the env var for a unit that reaches `heavy.py` through `gates.sh`.
+    let vip = crate::tree_job::slots::worktree_is_vip(&executor.pool, &claimed.worktree).await;
+    if vip {
+        env.push((
+            crate::execution::runs::HEAVY_PRIO_ENV.to_owned(),
+            "-1".to_owned(),
+        ));
+    }
+    let (argv, via_broker) = unit_argv_for(
+        &executor.config.broker_prefix,
+        &claimed.argv,
+        Path::new(&claimed.worktree),
+        claimed.id,
+        vip,
+    );
+    let mut timeout_ms = if claimed.timeout_ms > 0 {
+        u64::try_from(claimed.timeout_ms).unwrap_or(u64::MAX)
+    } else {
+        executor.limits.unit_timeout_seconds().saturating_mul(1000)
+    };
     if let Some(wait) = broker_wait {
         // Queue time inside the broker is not the unit's own run time (`broker_queue_wait_secs`).
         timeout_ms = timeout_ms.saturating_add(wait.saturating_mul(1000));
@@ -864,7 +972,7 @@ impl Executor {
 /// The worker: schedules on every wake and every poll interval, sweeps warm state every
 /// `SWEEP_EVERY`.
 pub async fn run_executor(executor: Arc<Executor>) {
-    let first_sweep = tokio::time::Instant::now() + SWEEP_EVERY;
+    let first_sweep = tokio::time::Instant::now() + FIRST_SWEEP_AFTER;
     let mut sweep = tokio::time::interval_at(first_sweep, SWEEP_EVERY);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reap = tokio::time::interval_at(tokio::time::Instant::now() + REAP_EVERY, REAP_EVERY);
@@ -894,7 +1002,7 @@ mod tests {
     use super::warm_sweep::sweep_caps;
     use super::*;
     use crate::execution::admission::{AdmissionBook, Poll};
-    use crate::verify::broker::final_argv;
+    use crate::verify::broker::{final_argv, unit_argv, unit_argv_for};
 
     async fn test_pool() -> SqlitePool {
         crate::testdb::fresh_pool().await
@@ -1519,9 +1627,9 @@ mod tests {
         assert_eq!(broker_ceiling_for(8), 16);
         assert_eq!(broker_ceiling_for(0), 1);
         let agent = strings(&["python", "heavy.py", "--agent", "x", "--"]);
-        assert_eq!(broker_queue_wait_secs(&agent), 540);
+        assert_eq!(broker_queue_wait_secs(&agent), 86_400);
         let caller = strings(&["python", "heavy.py", "--"]);
-        assert_eq!(broker_queue_wait_secs(&caller), 3600);
+        assert_eq!(broker_queue_wait_secs(&caller), 86_400);
         let with = |tail: &[&str]| {
             let mut words = vec!["python", "heavy.py", "--agent", "x"];
             words.extend_from_slice(tail);
@@ -1532,9 +1640,9 @@ mod tests {
         let inline = with(&["--wait-max=1200", "--"]);
         assert_eq!(broker_queue_wait_secs(&inline), 1200);
         let garbage = with(&["--wait-max", "soon", "--"]);
-        assert_eq!(broker_queue_wait_secs(&garbage), 540);
+        assert_eq!(broker_queue_wait_secs(&garbage), 86_400);
         let zero = strings(&["python", "heavy.py", "--wait-max=0", "--"]);
-        assert_eq!(broker_queue_wait_secs(&zero), 3600);
+        assert_eq!(broker_queue_wait_secs(&zero), 86_400);
         assert!(is_broker_queue_timeout(&outcome(Some(75), false, None)));
         assert!(!is_broker_queue_timeout(&outcome(Some(76), false, None)));
         assert!(!is_broker_queue_timeout(&outcome(Some(75), true, None)));
@@ -1565,16 +1673,16 @@ mod tests {
         // No broker script in the worktree: only the gate script reaches a broker.
         assert_eq!(unit_broker_wait(&none, &cargo, wt.path(), 1), None);
         assert_eq!(unit_broker_wait(&none, &git, wt.path(), 1), None);
-        assert_eq!(unit_broker_wait(&none, &gates, wt.path(), 1), Some(3600));
+        assert_eq!(unit_broker_wait(&none, &gates, wt.path(), 1), Some(86_400));
         let windows_gates = strings(&["bash", "C:\\work\\scripts\\gates.sh", "core"]);
         assert_eq!(
             unit_broker_wait(&none, &windows_gates, wt.path(), 1),
-            Some(3600)
+            Some(86_400)
         );
         // The worktree ships the broker: a cargo unit gets the default prefix (with `--agent`).
         std::fs::create_dir_all(wt.path().join("scripts")).unwrap();
         std::fs::write(wt.path().join("scripts").join("heavy.py"), "").unwrap();
-        assert_eq!(unit_broker_wait(&none, &cargo, wt.path(), 1), Some(3600));
+        assert_eq!(unit_broker_wait(&none, &cargo, wt.path(), 1), Some(86_400));
         assert_eq!(
             unit_broker_wait(&none, &git, wt.path(), 1),
             None,
@@ -1582,7 +1690,7 @@ mod tests {
         );
         // A configured prefix covers every unit.
         let prefix = strings(&["python", "heavy.py", "--"]);
-        assert_eq!(unit_broker_wait(&prefix, &git, wt.path(), 1), Some(3600));
+        assert_eq!(unit_broker_wait(&prefix, &git, wt.path(), 1), Some(86_400));
     }
 
     #[tokio::test]
@@ -2160,6 +2268,263 @@ mod tests {
         assert!(ex.lock().removing.is_empty());
     }
 
+    /// A brokered unit's dir with its start marker, held the way `hold_dir_queued` holds it.
+    fn hold_queued(ex: &Arc<Executor>, root: &Path, unit: i64) -> (PathBuf, warm::StartMarker) {
+        let dir = root.join("warm/proj/abc");
+        let marker = warm::StartMarker::new(root, "proj", unit).unwrap();
+        marker.reset().unwrap();
+        ex.lock()
+            .queued
+            .entry(dir.clone())
+            .or_default()
+            .push(marker.clone());
+        (dir, marker)
+    }
+
+    fn touch(marker: &warm::StartMarker, suffix: &str) {
+        let mut name = marker.base().as_os_str().to_os_string();
+        name.push(suffix);
+        std::fs::write(name, "").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_brokered_dir_is_removable_only_while_its_job_is_queued() {
+        let root = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        let (dir, marker) = hold_queued(&ex, root.path(), 1);
+        let guard = warm::removal_guard(&dir).unwrap();
+
+        // A broker that wrote nothing (an older heavy.py, none at all) pins the dir.
+        assert!(!ex.try_reserve_removal(&dir));
+        assert!(!ex.lock().removing.contains(&dir));
+        assert!(!guard.exists());
+
+        // Queued in the broker: the sweep may take it, and the guard is up until it lets go.
+        touch(&marker, ".seen");
+        assert!(ex.try_reserve_removal(&dir));
+        assert!(guard.exists());
+        ex.release_removal(&dir);
+        assert!(!guard.exists());
+        assert!(ex.lock().removing.is_empty());
+
+        // Admitted: pinned for good, and the refused attempt leaves no guard behind.
+        touch(&marker, ".started");
+        assert!(!ex.try_reserve_removal(&dir));
+        assert!(!guard.exists());
+        assert!(ex.lock().removing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_started_unit_pins_a_dir_its_queued_neighbour_shares() {
+        let root = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        let (dir, first) = hold_queued(&ex, root.path(), 1);
+        let second = warm::StartMarker::new(root.path(), "proj", 2).unwrap();
+        second.reset().unwrap();
+        ex.lock().queued.get_mut(&dir).unwrap().push(second.clone());
+        touch(&first, ".seen");
+        touch(&second, ".seen");
+        touch(&second, ".started");
+        assert!(!ex.try_reserve_removal(&dir));
+    }
+
+    /// The sweep and a broker admitting a job at the same moment: the job is either seen as
+    /// started (the sweep keeps the dir) or waits for the guard to drop before it spawns. This
+    /// plays `heavy.py`'s side (create `.started`, then wait out the guard) against the sweep's.
+    #[tokio::test]
+    async fn an_admission_and_a_removal_serialize() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Barrier, mpsc};
+
+        let root = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        let (dir, marker) = hold_queued(&ex, root.path(), 1);
+        let guard = warm::removal_guard(&dir).unwrap();
+        for _ in 0..200 {
+            marker.reset().unwrap();
+            touch(&marker, ".seen");
+            let spawned = Arc::new(AtomicBool::new(false));
+            let barrier = Arc::new(Barrier::new(2));
+            let (tx, rx) = mpsc::channel();
+            let broker = {
+                let (marker, guard) = (marker.clone(), guard.clone());
+                let (spawned, barrier) = (Arc::clone(&spawned), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut name = marker.base().as_os_str().to_os_string();
+                    name.push(".started");
+                    std::fs::write(name, "").unwrap();
+                    let give_up = Instant::now() + Duration::from_secs(10);
+                    while guard.exists() && Instant::now() < give_up {
+                        std::thread::yield_now();
+                    }
+                    spawned.store(true, Ordering::SeqCst);
+                    tx.send(()).unwrap();
+                })
+            };
+            barrier.wait();
+            if ex.try_reserve_removal(&dir) {
+                // Removing: the job must not have spawned its command yet.
+                std::thread::sleep(Duration::from_millis(1));
+                assert!(
+                    !spawned.load(Ordering::SeqCst),
+                    "a job spawned while its dir was being removed"
+                );
+                ex.release_removal(&dir);
+            }
+            rx.recv_timeout(Duration::from_secs(15)).unwrap();
+            broker.join().unwrap();
+            assert!(!guard.exists());
+            assert!(ex.lock().removing.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queued_hold_waits_out_a_removal_and_clears_its_marker_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        let dir = warm::worktree_dir(root.path(), "proj", wt.path()).unwrap();
+        let marker = warm::StartMarker::new(root.path(), "proj", 9).unwrap();
+        marker.reset().unwrap();
+        touch(&marker, ".seen");
+        let mut reservation = Reservation {
+            executor: Arc::clone(&ex),
+            id: 9,
+            cancel: Arc::new(Notify::new()),
+            weight: 0,
+            brokered: true,
+            dirs: Vec::new(),
+            queued: Vec::new(),
+            _admission: None,
+        };
+
+        assert!(ex.try_reserve_removal(&dir));
+        let held = tokio::time::timeout(
+            Duration::from_millis(300),
+            reservation.hold_dir_queued(dir.clone(), marker.clone()),
+        )
+        .await;
+        assert!(held.is_err(), "the hold must wait while the dir is removed");
+        ex.release_removal(&dir);
+
+        reservation
+            .hold_dir_queued(dir.clone(), marker.clone())
+            .await;
+        assert!(!ex.lock().in_use.contains_key(&dir), "queued, not pinned");
+        assert_eq!(ex.lock().queued[&dir], vec![marker.clone()]);
+        assert!(ex.try_reserve_removal(&dir));
+        ex.release_removal(&dir);
+
+        drop(reservation);
+        assert!(ex.lock().queued.is_empty());
+        assert!(!marker.is_queued(), "the unit's marker files are cleared");
+    }
+
+    #[tokio::test]
+    async fn an_old_reservation_dropping_leaves_the_reclaimed_units_marker_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        let dir = root.path().join("warm/proj/abc");
+        let reservation = |marker: &warm::StartMarker| Reservation {
+            executor: Arc::clone(&ex),
+            id: 9,
+            cancel: Arc::new(Notify::new()),
+            weight: 0,
+            brokered: true,
+            dirs: Vec::new(),
+            queued: vec![(dir.clone(), marker.clone())],
+            _admission: None,
+        };
+        let old = warm::StartMarker::new(root.path(), "proj", 9).unwrap();
+        let new = warm::StartMarker::new(root.path(), "proj", 9).unwrap();
+        old.reset().unwrap();
+        new.reset().unwrap();
+        touch(&new, ".seen");
+        touch(&new, ".started");
+        ex.lock()
+            .queued
+            .entry(dir.clone())
+            .or_default()
+            .extend([old.clone(), new.clone()]);
+
+        drop(reservation(&old));
+
+        assert_eq!(ex.lock().queued[&dir], vec![new.clone()]);
+        assert!(new.has_started(), "the new claim's files survive");
+        assert!(
+            !ex.try_reserve_removal(&dir),
+            "the new claim still pins the dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sweep_of_two_homes_removes_an_orphan_from_the_second() {
+        use super::warm_sweep::{sweep_all, sweep_homes};
+        let moved = tempfile::tempdir().unwrap();
+        let machine = tempfile::tempdir().unwrap();
+        let ex = executor(4, moved.path()).await;
+        let orphan = machine.path().join("warm/proj/abc");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(
+            orphan.join(warm::MARKER_WORKTREE),
+            machine
+                .path()
+                .join("no-such-worktree")
+                .to_string_lossy()
+                .as_ref(),
+        )
+        .unwrap();
+        std::fs::write(orphan.join(warm::MARKER_USED), "0").unwrap();
+
+        let homes = sweep_homes(moved.path(), machine.path());
+        assert_eq!(homes.len(), 2);
+        // The same home twice is swept once.
+        assert_eq!(sweep_homes(moved.path(), moved.path()).len(), 1);
+
+        let removed = sweep_all(&ex, &homes, machine.path(), &ex.config);
+        assert_eq!(removed, vec![orphan.clone()]);
+        assert!(!orphan.exists());
+    }
+
+    #[tokio::test]
+    async fn a_sweep_over_the_cap_skips_a_held_dir_and_reports_it() {
+        use super::warm_sweep::sweep_all_counted;
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let config = VerifyConfig {
+            disk_cap_gb: 0,
+            ..VerifyConfig::default()
+        };
+        let ex = Executor::new(test_pool().await, config, Some(root.path().to_path_buf()));
+        let make = |id: &str| {
+            let dir = root.path().join("warm/proj").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(warm::MARKER_WORKTREE),
+                wt.path().to_string_lossy().as_ref(),
+            )
+            .unwrap();
+            std::fs::write(dir.join(warm::MARKER_USED), "10").unwrap();
+            std::fs::write(dir.join("data"), vec![0u8; 100]).unwrap();
+            dir
+        };
+        let held = make("held");
+        let free = make("free");
+        ex.lock().in_use.insert(held.clone(), 1);
+
+        let homes = vec![root.path().to_path_buf()];
+        let (removed, skipped) = sweep_all_counted(&ex, &homes, root.path(), &ex.config);
+        assert_eq!(removed, vec![free.clone()]);
+        assert_eq!(skipped.in_use, 1);
+        assert!(held.exists() && !free.exists());
+
+        // Once the unit lets go, the next sweep reclaims the dir.
+        ex.lock().in_use.clear();
+        let (removed, _) = sweep_all_counted(&ex, &homes, root.path(), &ex.config);
+        assert_eq!(removed, vec![held.clone()]);
+    }
+
     #[tokio::test]
     async fn a_sweep_does_not_overlap_another() {
         let root = tempfile::tempdir().unwrap();
@@ -2491,24 +2856,45 @@ mod tests {
             let (argv, via) = unit_argv(&[], &unit, wt.path(), 7);
             assert!(via);
             assert_eq!(
-                argv[..7],
+                argv[..5],
                 strings(&[
                     "python",
                     "scripts/heavy.py",
                     "--agent",
                     "verify-unit-7",
-                    "--wait-max",
-                    "3600",
                     "--"
                 ])[..]
             );
-            assert_eq!(argv[7..], unit[..]);
+            assert_eq!(argv[5..], unit[..]);
             // A configured prefix wins.
             let prefix = strings(&["python", "heavy.py", "--"]);
             let (argv, via) = unit_argv(&prefix, &unit, wt.path(), 7);
             assert!(via);
             assert_eq!(argv[..3], prefix[..]);
         }
+        // A VIP unit's default broker also carries `--prio -1`, ahead of `--`.
+        let unit = strings(&["cargo", "test", "-p", "nucleos-core"]);
+        let (argv, via) = unit_argv_for(&[], &unit, wt.path(), 7, true);
+        assert!(via);
+        assert_eq!(
+            argv[..9],
+            strings(&[
+                "python",
+                "scripts/heavy.py",
+                "--agent",
+                "verify-unit-7",
+                "--wait-max",
+                "3600",
+                "--prio",
+                "-1",
+                "--"
+            ])[..]
+        );
+        assert_eq!(argv[9..], unit[..]);
+        // A configured prefix is the machine's own and stays as it is.
+        let prefix = strings(&["python", "heavy.py", "--"]);
+        let (argv, _) = unit_argv_for(&prefix, &unit, wt.path(), 7, true);
+        assert_eq!(argv[..3], prefix[..]);
         // Not cargo, or no broker in the worktree: unchanged.
         let other = strings(&["bash", "scripts/gates.sh", "core"]);
         assert_eq!(unit_argv(&[], &other, wt.path(), 1), (other.clone(), false));

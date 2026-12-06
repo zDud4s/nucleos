@@ -131,7 +131,9 @@ fn now() -> String {
 
 use super::slots::LIVE_STATES;
 pub use super::slots::{apply_global_cap, branch_admission, overlap_outside_base_chain};
-pub(crate) use super::slots::{global_cap, global_cap_reached, project_live_branches};
+pub(crate) use super::slots::{
+    apply_project_cap, global_cap, global_cap_reached, is_vip, project_live_branches,
+};
 #[cfg(test)]
 use super::slots::{global_cap_from_yaml, slot_holding_branches};
 pub(super) use super::slots::{live_code_branches, tree_limits};
@@ -197,6 +199,10 @@ struct TreeBody {
     /// Stored in the manifest (`extra["engine"]`) so a relaunch resolves the same pins.
     #[serde(default)]
     engine: Option<crate::engines::choice::EngineArg>,
+    /// Owner VIP lane: the tree starts now, ahead of every queue, and counts against
+    /// `tree.max_live_vip`. Stored in the manifest (`extra["priority"]`).
+    #[serde(default)]
+    priority: bool,
 }
 
 /// The manifest key the launch's engine map is stored under.
@@ -375,6 +381,11 @@ async fn post_tree(
     if let Some(engine) = &engine {
         manifest.extra.insert(ENGINE_KEY.to_owned(), json!(engine));
     }
+    if body.priority {
+        manifest
+            .extra
+            .insert(super::slots::PRIORITY_KEY.to_owned(), json!(true));
+    }
     if let Some((pred_id, reason)) = &waiting_reason {
         manifest.extra.insert(
             crate::tree_job::after::MARKER.to_owned(),
@@ -471,6 +482,9 @@ async fn get_tree(
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let open_decisions =
         super::decisions_view::decisions_view(&state.pool, &job, &mut manifest).await?;
+    super::stalled::refresh_gate_views(&state.pool, &job.manifest, &mut manifest)
+        .await
+        .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let nodes = crate::tree_job::nesting::describe_nodes(&state.pool, &job.manifest)
         .await
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
@@ -636,6 +650,10 @@ struct BranchBody {
     /// The node whose start adds the branch (`branch_start` sends it); kept on the branch so that
     /// a later start of the same caller may replace it if no node is ever bound to it.
     caller: Option<String>,
+    /// True when this is the replay of a start that was already accepted as queued: its parent may
+    /// have parked (waiting for these very children) since, and still takes the child.
+    #[serde(default)]
+    queued: bool,
 }
 
 /// `POST /trees/{id}/branches`: adds a `queued` branch. Checked in this order: replay, finished
@@ -646,6 +664,7 @@ async fn post_branch(
     body: Result<Json<BranchBody>, JsonRejection>,
 ) -> Result<Json<Value>, Refusal> {
     let Json(body) = body.map_err(bad_body)?;
+    let queued = body.queued;
     let name = required("name", body.name)?;
     let paths = body
         .paths
@@ -692,6 +711,7 @@ async fn post_branch(
     if let Some(parent) = parent.as_deref() {
         match job.manifest.branches.get(parent) {
             Some(found) if super::engine::may_attach_child(found) => {}
+            Some(found) if queued && found.state == "parked" => {}
             Some(found) => {
                 return Err(refuse(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -738,6 +758,8 @@ async fn post_branch(
         })?
     };
     let sizes = live_sizes_gb(&job.manifest).await;
+    // Held over the check and the insert, as at the open: one tree at a time reads the cap.
+    let _admission = super::slots::ADMISSION.lock().await;
     let admission = branch_admission(
         &admission_book(),
         &job.manifest,
@@ -747,13 +769,7 @@ async fn post_branch(
         max_live,
         &sizes,
     );
-    let project_live = project_live_branches(&state.pool, &job.manifest.project_root).await;
-    let admission = apply_global_cap(
-        admission,
-        &layer,
-        project_live,
-        global_cap(&job.manifest.project_root),
-    );
+    let admission = apply_project_cap(&state.pool, &job.manifest, admission, &layer).await;
     let admission = global_leaf_gate(&state.pool, &job.manifest, &name, &layer, admission).await;
     if !admission.admit {
         let error = format!("branch not admitted: {}", admission.reasons.join("; "));
@@ -1575,6 +1591,44 @@ mod tests {
     }
 
     #[test]
+    fn a_vip_tree_is_read_from_the_manifest_priority_flag() {
+        let mut manifest = manifest_of("tree-1", Vec::new(), &[]);
+        assert!(!super::is_vip(&manifest));
+        manifest
+            .extra
+            .insert("priority".to_owned(), serde_json::json!(true));
+        assert!(super::is_vip(&manifest));
+    }
+
+    #[test]
+    fn a_vip_branch_is_admitted_at_the_global_cap_and_refused_over_the_vip_cap() {
+        use crate::tree_job::slots::{apply_vip_cap, vip_cap_from_yaml};
+        let third = manifest_of("tree-3", Vec::new(), &[]);
+        // Nine shared leaves are live, but none is a VIP leaf: the shared cap is not consulted.
+        assert!(apply_vip_cap(admit(&third, PLENTY_GB, &[]), CORE, 0, 4).admit);
+        let refused = apply_vip_cap(admit(&third, PLENTY_GB, &[]), CORE, 4, 4);
+        assert!(!refused.admit);
+        assert!(refused.waitable);
+        assert!(refused.reasons[0].starts_with("max_live_vip:"));
+        assert_eq!(
+            vip_cap_from_yaml(
+                "tree:
+  max_live_vip: 2
+"
+            ),
+            2
+        );
+        assert_eq!(
+            vip_cap_from_yaml(
+                "tree:
+  floor_gb: 0
+"
+            ),
+            4
+        );
+    }
+
+    #[test]
     fn a_global_count_over_two_trees_blocks_a_third_trees_branch() {
         let one = manifest_of("tree-1", live_branches(2, "building", CORE), &[]);
         let two = manifest_of("tree-2", live_branches(2, "gating", CORE), &[]);
@@ -1587,19 +1641,73 @@ mod tests {
 
         assert_eq!(live, 4);
         assert_refused_naming(&admission, "max_live_branches_global");
-        // A wait, unlike the per-tree cap: a leaf of another tree that ends frees it.
+        // A wait: a leaf of another tree that ends frees it.
         assert!(admission.waitable);
         assert!(admission.reasons[0].starts_with("max_live_branches_global:"));
     }
 
     #[test]
-    fn the_global_cap_leaves_a_per_tree_refusal_non_waitable() {
+    fn a_per_tree_cap_refusal_is_a_wait_with_or_without_the_global_cap() {
         let full = manifest_of("tree-1", live_branches(CAP, "building", CORE), &[]);
 
-        let admission = apply_global_cap(admit(&full, PLENTY_GB, &[]), CORE, 9, 4);
+        let per_tree = admit(&full, PLENTY_GB, &[]);
+        assert!(!per_tree.admit);
+        assert!(per_tree.waitable);
+        let admission = apply_global_cap(per_tree, CORE, 9, 4);
 
         assert!(!admission.admit);
-        assert!(!admission.waitable);
+        assert!(admission.waitable);
+    }
+
+    /// An orchestrator that only waits on its children holds no slot of its own tree's cap, or at
+    /// a cap of 1 its queued child would wait on it for ever. The root's children name no parent.
+    #[test]
+    fn a_parent_waiting_on_its_children_leaves_the_per_tree_slot_free() {
+        let at_cap_one = |manifest: &Manifest| {
+            branch_admission(
+                &book(8),
+                manifest,
+                CORE,
+                PLENTY_GB,
+                FLOOR_GB,
+                1,
+                &BTreeMap::new(),
+            )
+        };
+        let root = || branch(ROOT_BRANCH, "building", CORE, &[], None);
+
+        let queued_child = manifest_of(
+            "tree-1",
+            vec![root(), branch("kid", "queued", CORE, &[], None)],
+            &[],
+        );
+        assert_admitted(&at_cap_one(&queued_child));
+
+        let mut pending_child = manifest_of("tree-1", vec![root()], &[]);
+        pending_child.extra.insert(
+            "pending_starts".to_owned(),
+            serde_json::json!({ "kid": {} }),
+        );
+        assert_admitted(&at_cap_one(&pending_child));
+
+        let mut nested = manifest_of(
+            "tree-1",
+            vec![root(), branch("orch", "building", CORE, &[], None)],
+            &[],
+        );
+        nested.extra.insert(
+            "pending_starts".to_owned(),
+            serde_json::json!({ "kid": { "parent": "orch" } }),
+        );
+        assert_admitted(&at_cap_one(&nested));
+
+        // A child that runs still takes the slot.
+        let running_child = manifest_of(
+            "tree-1",
+            vec![root(), branch("kid", "building", CORE, &[], None)],
+            &[],
+        );
+        assert_refused_naming(&at_cap_one(&running_child), "max_live_branches");
     }
 
     #[test]
@@ -1647,15 +1755,6 @@ mod tests {
         );
 
         assert_eq!(slot_holding_branches(&manifest), 0);
-    }
-
-    #[test]
-    fn the_global_cap_does_not_make_a_per_tree_refusal_waitable() {
-        let full = manifest_of("tree-1", live_branches(CAP, "building", CORE), &[]);
-        let admission = apply_global_cap(admit(&full, PLENTY_GB, &[]), CORE, 4, 4);
-
-        assert!(!admission.admit);
-        assert!(!admission.waitable);
     }
 
     #[test]
@@ -1778,7 +1877,7 @@ mod tests {
         let state = test_state().await;
         let fixing = with_node(branch(BRANCH, "fixing", CORE, &[CODE_PATH], None), NODE);
         seed_job(&state.pool, JOB, "open", vec![fixing], &[]).await;
-        // Its run ended: the node still names it, but the run is no longer live.
+        // Its run ended: the node still names it, but the run is not live.
         give_node_a_run(&state.pool, NODE, "completed").await;
 
         let live = project_live_branches(&state.pool, &project_root()).await;
@@ -1799,9 +1898,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_gating_branch_with_a_ticket_in_flight_holds_a_global_slot() {
+    async fn a_gating_branch_with_a_queued_only_gate_holds_no_global_slot() {
+        // The enqueued gate run has not started: it waits in the broker and consumes nothing.
+        assert_eq!(live_with_gate_unit("queued").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_gating_branch_with_a_running_gate_holds_a_global_slot() {
+        assert_eq!(live_with_gate_unit("running").await, 1);
+    }
+
+    /// What the project counts for one gating leaf with no live run whose gate ticket's only unit
+    /// has the `verify_runs` status `status`.
+    async fn live_with_gate_unit(status: &str) -> usize {
         let state = test_state().await;
         let ticket = in_flight_ticket(&state.pool).await;
+        sqlx::query("UPDATE verify_runs SET status = ?")
+            .bind(status)
+            .execute(&state.pool)
+            .await
+            .unwrap();
         let mut gating = with_node(branch(BRANCH, "gating", CORE, &[CODE_PATH], None), NODE);
         gating.extra.insert(
             "gate_ticket".to_owned(),
@@ -1811,9 +1927,7 @@ mod tests {
         // Its run ended, the gate is what still consumes capacity.
         give_node_a_run(&state.pool, NODE, "completed").await;
 
-        let live = project_live_branches(&state.pool, &project_root()).await;
-
-        assert_eq!(live, 1);
+        project_live_branches(&state.pool, &project_root()).await
     }
 
     #[test]
@@ -3048,6 +3162,94 @@ mod tests {
         assert_eq!(loaded(&state.pool, JOB).await.state, "open");
     }
 
+    /// A job waiting on an abandoned tree, already asked about it: the root node and the decision.
+    async fn asked_about_a_refused_wait(state: &AppState, repo: &Repo) -> (String, String) {
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        let mut body = repo_tree_body(JOB, repo);
+        body["after"] = json!("pred");
+        assert_first_call(&post(&app(state), "/trees", body).await);
+        end_job(
+            &state.pool,
+            "pred",
+            &[("finish", json!({"status": "abandoned", "reason": "x"}))],
+        )
+        .await;
+        crate::tree_job::driver::advance_job(state, JOB).await;
+        let root = loaded(&state.pool, JOB).await.root_node_id;
+        let decision = sqlx::query_scalar("SELECT id FROM decisions WHERE node_id = ?")
+            .bind(&root)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        (root, decision)
+    }
+
+    async fn assert_started_without_after(state: &AppState, root: &str) {
+        assert_eq!(run_rows(&state.pool).await, 1);
+        assert!(!is_waiting_after(&state.pool, JOB).await);
+        let job = loaded(&state.pool, JOB).await;
+        assert!(job.manifest.branches.contains_key("root"));
+        assert_eq!(decisions_on(&state.pool, root).await, 1);
+        let released = feed_lines_naming(&state.pool, "released").await;
+        assert_eq!(released.len(), 1, "{released:?}");
+        assert!(!released[0].contains("landed"), "{released:?}");
+    }
+
+    #[tokio::test]
+    async fn answering_to_launch_without_after_starts_the_root_and_asks_nothing_again() {
+        let state = test_state().await;
+        let repo = Repo::new();
+        let (root, decision) = asked_about_a_refused_wait(&state, &repo).await;
+
+        let answered = crate::tree_job::open::answer_and_relaunch(
+            &state,
+            &decision,
+            "Launch it again without `after`.",
+            "shell",
+        )
+        .await
+        .unwrap();
+
+        assert!(answered.relaunched.is_some());
+        crate::tree_job::after::release(&state, JOB).await.unwrap();
+        assert_started_without_after(&state, &root).await;
+    }
+
+    #[tokio::test]
+    async fn release_acts_on_a_recorded_answer_to_launch_without_after() {
+        let state = test_state().await;
+        let repo = Repo::new();
+        let (root, decision) = asked_about_a_refused_wait(&state, &repo).await;
+        // The answer alone, as after a crash before the start.
+        crate::tree_job::decisions::answer(&state.pool, &decision, "launch without after", "shell")
+            .await
+            .unwrap();
+
+        crate::tree_job::after::release(&state, JOB).await.unwrap();
+        crate::tree_job::after::release(&state, JOB).await.unwrap();
+
+        assert_started_without_after(&state, &root).await;
+    }
+
+    #[tokio::test]
+    async fn another_or_negated_answer_does_not_start_the_waiting_job() {
+        for text in ["Do not launch without after", "let me think"] {
+            let state = test_state().await;
+            let repo = Repo::new();
+            let (_, decision) = asked_about_a_refused_wait(&state, &repo).await;
+
+            let answered =
+                crate::tree_job::open::answer_and_relaunch(&state, &decision, text, "shell")
+                    .await
+                    .unwrap();
+            crate::tree_job::after::release(&state, JOB).await.unwrap();
+
+            assert_eq!(answered.relaunched, None, "{text}");
+            assert_eq!(run_rows(&state.pool).await, 0, "{text}");
+            assert!(is_waiting_after(&state.pool, JOB).await, "{text}");
+        }
+    }
+
     #[tokio::test]
     async fn an_unknown_predecessor_asks_the_owner_once() {
         let state = test_state().await;
@@ -3827,6 +4029,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn post_branch_under_a_parked_parent_is_422_unless_the_start_was_already_queued() {
+        let state = test_state().await;
+        seed_job(
+            &state.pool,
+            JOB,
+            "open",
+            vec![branch("api", "parked", DOCS, &[SHARED], None)],
+            &[],
+        )
+        .await;
+
+        // A brand-new start against a parked parent is still refused.
+        let response = post(
+            &app(&state),
+            &branches_uri(JOB),
+            json!({ "name": "notes", "paths": [SHARED], "layer": DOCS, "parent": "api" }),
+        )
+        .await;
+        assert_error_naming(&response, StatusCode::UNPROCESSABLE_ENTITY, "parked");
+
+        // A start accepted as queued while the parent was live is admitted when its slot frees.
+        let response = post(
+            &app(&state),
+            &branches_uri(JOB),
+            json!({
+                "name": "notes", "paths": [SHARED], "layer": DOCS, "parent": "api",
+                "queued": true,
+            }),
+        )
+        .await;
+        assert_first_call(&response);
+        let job = loaded(&state.pool, JOB).await;
+        assert_eq!(
+            job.manifest.branches["notes"].parent.as_deref(),
+            Some("api")
+        );
+    }
+
+    #[tokio::test]
     async fn post_branch_with_an_unknown_or_finished_parent_is_422() {
         let state = test_state().await;
         seed_job(
@@ -4219,9 +4460,9 @@ mod tests {
         assert_eq!(table_rows(&state.pool, "decisions").await, decisions_before);
     }
 
-    /// A refusal that is not the disk's alone stores nothing.
+    /// The per-tree cap is a wait: the start is stored, and nobody is asked.
     #[tokio::test]
-    async fn branch_start_refused_for_the_cap_records_nothing() {
+    async fn branch_start_refused_for_the_cap_is_queued() {
         let state = test_state().await;
         seed_job(
             &state.pool,
@@ -4232,7 +4473,6 @@ mod tests {
         )
         .await;
         let decisions_before = table_rows(&state.pool, "decisions").await;
-        let feed_before = table_rows(&state.pool, "feed").await;
 
         let response = post(
             &app(&state),
@@ -4241,11 +4481,12 @@ mod tests {
         )
         .await;
 
-        assert_error(&response, StatusCode::CONFLICT);
+        assert_eq!(response.0, StatusCode::OK, "{:?}", response.1);
+        assert_eq!(response.1["pending"], json!(true), "{:?}", response.1);
         let job = loaded(&state.pool, JOB).await;
-        assert!(!job.manifest.extra.contains_key("pending_starts"));
+        assert!(!job.manifest.branches.contains_key("api"));
+        assert!(job.manifest.extra["pending_starts"]["api"].is_object());
         assert_eq!(table_rows(&state.pool, "decisions").await, decisions_before);
-        assert_eq!(table_rows(&state.pool, "feed").await, feed_before);
     }
 
     /// Four live branches at no cost: the default cap refuses whatever the disk holds.

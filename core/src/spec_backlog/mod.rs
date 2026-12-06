@@ -6,6 +6,7 @@ mod backoff;
 mod cancel;
 pub mod criteria;
 mod daemon;
+mod dep_path;
 pub mod deps;
 pub mod estado;
 pub mod extract;
@@ -14,8 +15,10 @@ mod gate;
 pub mod http;
 pub mod model;
 pub mod prompts;
+mod rekey;
 mod review;
 pub mod scan;
+mod stale_park_landed;
 pub mod store;
 mod stuck_audit;
 pub mod triage;
@@ -118,6 +121,28 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(row, ("spec_question".into(), "q1".into(), "open".into()));
+
+        // The same view lists a tree decision (0263), so the owner has one list.
+        sqlx::query(
+            "INSERT INTO decisions (id, tree_id, node_id, question, at, status) \
+             VALUES ('d1', 't1', 'n1', 'Park?', '2026-10-30T11:00:00+00:00', 'open')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut origins: Vec<(String, String)> =
+            sqlx::query_as("SELECT origin, id FROM owner_decisions")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        origins.sort();
+        assert_eq!(
+            origins,
+            vec![
+                ("spec_question".to_owned(), "q1".to_owned()),
+                ("tree_decision".to_owned(), "d1".to_owned()),
+            ]
+        );
 
         // A dependency source outside the closed vocabulary is refused.
         let bad = sqlx::query(
