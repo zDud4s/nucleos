@@ -2218,8 +2218,11 @@ mod tests {
         let make = |id: &str| {
             let dir = root.path().join("warm/proj").join(id);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(warm::MARKER_WORKTREE), wt.path().to_string_lossy().as_ref())
-                .unwrap();
+            std::fs::write(
+                dir.join(warm::MARKER_WORKTREE),
+                wt.path().to_string_lossy().as_ref(),
+            )
+            .unwrap();
             std::fs::write(dir.join(warm::MARKER_USED), "10").unwrap();
             std::fs::write(dir.join("data"), vec![0u8; 100]).unwrap();
             dir
