@@ -42,7 +42,7 @@ pub(super) async fn turn_env(
         // `ASSISTANT_ROUTES`; approve and kill-switch tools need the owner's own key.
         _ => fresh_assistant_key(pool, chat_id).await,
     };
-    crate::execution::runs::run_env(&key, run_id, None, crate::speed::Capacity::solo())
+    crate::execution::runs::run_env(&key, run_id, None, crate::speed::Capacity::solo(), false)
 }
 
 /// Puts a freshly minted key for the conversation into `env`, replacing the one it carries.

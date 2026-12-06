@@ -10,9 +10,9 @@
 //! 6. the loadout block, as the caller resolved it;
 //! 7. the task.
 //!
-//! Layers 1 to 4 plus the output shape form [`build_prefix`], the part that is identical across
-//! runs of one package; the output shape sits before the loadout because the prefix must be
-//! contiguous for engines that cache it.
+//! The loadout block is the spec's layer 5 and the output shape its layer 6, in that order.
+//! [`build_prefix`] (layers 1 to 4 plus the output shape) is kept for engines that cache a stable
+//! head and do not take a loadout in it.
 
 use std::path::{Path, PathBuf};
 
@@ -196,9 +196,9 @@ fn context_refs(pkg: &Package, refs: &ContextRefs) -> String {
     format!("Read these files when you need them:\n{}", lines.join("\n"))
 }
 
-/// The stable head of the prompt: layers 1 to 4 and the output shape. Everything that varies per
-/// run (loadout, task) comes after it, so a provider's prompt cache keeps this whole prefix.
-pub fn build_prefix(pkg: &Package, ctx: &ContextRender, output: &str) -> String {
+/// Layers 1 to 4 (body, knowledge, reference index, project context): identical across runs of
+/// one package.
+fn build_head(pkg: &Package, ctx: &ContextRender) -> String {
     let project = match ctx {
         ContextRender::Inline(ctx) => project_context(pkg, ctx),
         ContextRender::Refs(refs) => context_refs(pkg, refs),
@@ -211,14 +211,29 @@ pub fn build_prefix(pkg: &Package, ctx: &ContextRender, output: &str) -> String 
             on_demand_index(&pkg.root, &pkg.on_demand),
         ),
         ("Project context", project),
-        ("Required output format", output.to_owned()),
     ])
 }
 
-/// The prompt of a package agent, stable to volatile: layers 1 to 4, the output shape, the loadout
-/// block, the task. `output` is the shape text sent to the model (`output.md`, or the caller's
-/// contract). The output shape sits before the loadout so that the prefix
-/// is contiguous; the loadout is per run, the output shape is per package.
+/// The stable head of the prompt for engines that cache it: layers 1 to 4 and the output shape.
+/// The loadout and the task are not part of it.
+pub fn build_prefix(pkg: &Package, ctx: &ContextRender, output: &str) -> String {
+    join_parts([
+        build_head(pkg, ctx),
+        assemble(&[("Required output format", output.to_owned())]),
+    ])
+}
+
+fn join_parts<const N: usize>(parts: [String; N]) -> String {
+    parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The prompt of a package agent in the spec's order (section 6): body, knowledge, reference
+/// index, project context, the loadout block, the output shape, the task. `output` is the shape
+/// text sent to the model (`output.md`, or the caller's contract).
 pub fn build_prompt(
     pkg: &Package,
     ctx: &ProjectContext,
@@ -226,13 +241,12 @@ pub fn build_prompt(
     output: &str,
     task: &str,
 ) -> String {
-    let prefix = build_prefix(pkg, &ContextRender::Inline(ctx.clone()), output);
-    let tail = assemble(&[("", loadout_block.to_owned()), ("Task", task.to_owned())]);
-    [prefix, tail]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    join_parts([
+        build_head(pkg, &ContextRender::Inline(ctx.clone())),
+        assemble(&[("", loadout_block.to_owned())]),
+        assemble(&[("Required output format", output.to_owned())]),
+        assemble(&[("Task", task.to_owned())]),
+    ])
 }
 
 #[cfg(test)]
@@ -300,8 +314,8 @@ mod tests {
             at("CHECKLIST"),
             at("REFHEAD"),
             at("INSTR"),
-            at("OUTPUT"),
             at("LOADOUT"),
+            at("OUTPUT"),
             at("TASK"),
         ];
         assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{prompt}");
@@ -318,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_is_the_prefix_then_loadout_then_task() {
+    fn the_prompt_is_head_then_loadout_then_output_then_task() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ProjectContext {
             instructions: Some("INSTR".into()),
@@ -328,10 +342,15 @@ mod tests {
         let pkg = package(dir.path());
         let prefix = build_prefix(&pkg, &ContextRender::Inline(ctx.clone()), "OUTPUT");
         let prompt = build_prompt(&pkg, &ctx, "LOADOUT", "OUTPUT", "TASK");
-        assert_eq!(prompt, format!("{prefix}\n\nLOADOUT\n\n# Task\nTASK"));
+        let head = prefix
+            .strip_suffix("\n\n# Required output format\nOUTPUT")
+            .expect("the prefix is the head plus the output shape");
+        assert_eq!(
+            prompt,
+            format!("{head}\n\nLOADOUT\n\n# Required output format\nOUTPUT\n\n# Task\nTASK")
+        );
         // The prefix does not depend on the per-run parts.
         assert!(!prefix.contains("LOADOUT") && !prefix.contains("TASK"));
-        assert!(prefix.ends_with("OUTPUT"));
     }
 
     #[test]

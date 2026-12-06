@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -152,6 +153,163 @@ pub fn forget_worktree(root: &Path, project_id: &str, worktree: &Path) -> io::Re
     }
 }
 
+/// Exported to a brokered unit: the base path of its start marker. `scripts/heavy.py` writes
+/// `<base>.seen` when it queues a command and `<base>.started` when it admits it, before it
+/// spawns the command.
+pub const START_MARKER_ENV: &str = "NUCLEOS_START_MARKER";
+
+/// Exported with [`START_MARKER_ENV`]: the removal guard of the unit's worktree dir. While that
+/// file exists the sweep is deciding about or removing the dir, and `heavy.py` waits for it to go
+/// before it starts the command.
+pub const START_GUARD_ENV: &str = "NUCLEOS_START_GUARD";
+
+/// Beside `warm/`, never inside it: the sweep walks `warm/` and would take these for worktree dirs.
+const START_DIR: &str = "warm-start";
+const SEEN_SUFFIX: &str = ".seen";
+const STARTED_SUFFIX: &str = ".started";
+const GUARD_SUFFIX: &str = ".removing";
+
+fn with_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// The removal guard of a worktree dir (`<root>/warm/<project>/<wt-id>`): `<root>/warm-start/
+/// <project>/<wt-id>.removing`. `None` for a path that is not laid out like that.
+pub fn removal_guard(dir: &Path) -> Option<PathBuf> {
+    let id = dir.file_name()?;
+    let project_dir = dir.parent()?;
+    let project = project_dir.file_name()?;
+    let warm_dir = project_dir.parent()?;
+    if warm_dir.file_name()? != "warm" {
+        return None;
+    }
+    let mut name = id.to_os_string();
+    name.push(GUARD_SUFFIX);
+    Some(warm_dir.parent()?.join(START_DIR).join(project).join(name))
+}
+
+/// Raises the removal guard of `dir`; the file names the sweeping process, so a guard a dead
+/// daemon left behind is told from a live one. Create-then-check against the start marker is what
+/// serializes a sweep with an admission: whichever of the two files is created second sees the other.
+pub fn raise_guard(dir: &Path) -> io::Result<()> {
+    let guard = removal_guard(dir).ok_or_else(|| invalid("not a warm worktree dir"))?;
+    if let Some(parent) = guard.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(guard, guard_content(std::process::id(), own_start_token()))
+}
+
+/// `<pid> <start token>`, or just `<pid>` where the token cannot be read. The token is what
+/// `scripts/heavy.py` compares with a process's creation time (`proc_identity`): the creation
+/// FILETIME on Windows, `starttime` of `/proc/<pid>/stat` on Linux.
+fn guard_content(pid: u32, token: Option<u64>) -> String {
+    match token {
+        Some(token) => format!("{pid} {token}"),
+        None => pid.to_string(),
+    }
+}
+
+#[cfg(windows)]
+fn own_start_token() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: the pseudo-handle of the current process needs no closing; the out-pointers are
+    // valid locals.
+    let timed = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } != 0;
+    timed.then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+#[cfg(target_os = "linux")]
+fn own_start_token() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // Field 22, counted after the parenthesised command name.
+    let rest = raw.get(raw.rfind(')')? + 2..)?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn own_start_token() -> Option<u64> {
+    None
+}
+
+/// Lowers the removal guard of `dir`; no guard is fine.
+pub fn lower_guard(dir: &Path) {
+    if let Some(guard) = removal_guard(dir) {
+        let _ = std::fs::remove_file(guard);
+    }
+}
+
+/// What one brokered unit tells the executor about its job: `<base>.seen` once `heavy.py` has
+/// queued it, `<base>.started` once `heavy.py` admits it. A unit that never writes `.seen` (an
+/// older broker, no broker at all) is never taken for queued, so its dir stays pinned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartMarker {
+    base: PathBuf,
+}
+
+impl StartMarker {
+    /// Every marker is unique (`unit-<id>-<claim>`): a reservation that outlives its unit's
+    /// requeue never touches the entry or files of the claim that follows. A crash leaves its
+    /// files behind (empty, tiny); a restarted counter reuses a name only after [`Self::reset`]
+    /// cleared it.
+    pub fn new(root: &Path, project_id: &str, unit: i64) -> io::Result<Self> {
+        static CLAIMS: AtomicU64 = AtomicU64::new(0);
+        check_project_id(project_id)?;
+        let claim = CLAIMS.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            base: root
+                .join(START_DIR)
+                .join(project_id)
+                .join(format!("unit-{unit}-{claim}")),
+        })
+    }
+
+    /// The path exported as [`START_MARKER_ENV`].
+    pub fn base(&self) -> &Path {
+        &self.base
+    }
+
+    /// Creates the marker's directory and drops what an earlier attempt of the unit left.
+    pub fn reset(&self) -> io::Result<()> {
+        if let Some(parent) = self.base.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        self.clear();
+        Ok(())
+    }
+
+    pub fn clear(&self) {
+        let _ = std::fs::remove_file(with_suffix(&self.base, SEEN_SUFFIX));
+        let _ = std::fs::remove_file(with_suffix(&self.base, STARTED_SUFFIX));
+    }
+
+    /// The broker has the command queued and has not admitted it.
+    pub fn is_queued(&self) -> bool {
+        with_suffix(&self.base, SEEN_SUFFIX).exists() && !self.has_started()
+    }
+
+    /// The broker admitted the command: its process may use the dir from here on.
+    pub fn has_started(&self) -> bool {
+        with_suffix(&self.base, STARTED_SUFFIX).exists()
+    }
+}
+
 pub struct Caps {
     pub machine_bytes: u64,
     pub project_bytes: HashMap<String, u64>,
@@ -225,6 +383,21 @@ fn remove(path: &Path) -> bool {
     }
 }
 
+/// The dirs a sweep wanted to remove but could not, each counted once however many passes asked.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// A unit held the dir (`try_reserve` refused it).
+    pub in_use: usize,
+    /// The dir was stamped at or after the sweep's start.
+    pub fresh: usize,
+}
+
+#[derive(Default)]
+struct SkipLog {
+    in_use: std::cell::RefCell<std::collections::HashSet<PathBuf>>,
+    fresh: std::cell::RefCell<std::collections::HashSet<PathBuf>>,
+}
+
 /// Removes `path` only if `try_reserve` grants it and it was not used since the sweep started;
 /// `release` follows every granted reservation, whether the removal happened or not.
 fn try_remove(
@@ -232,12 +405,18 @@ fn try_remove(
     started_ms: u128,
     try_reserve: &dyn Fn(&Path) -> bool,
     release: &dyn Fn(&Path),
+    skips: &SkipLog,
 ) -> bool {
     if !try_reserve(path) {
+        skips.in_use.borrow_mut().insert(path.to_path_buf());
         return false;
     }
     // Read under the reservation, so a unit that touched it meanwhile is seen.
-    let removed = last_used(path) < started_ms && remove(path);
+    let stale = last_used(path) < started_ms;
+    if !stale {
+        skips.fresh.borrow_mut().insert(path.to_path_buf());
+    }
+    let removed = stale && remove(path);
     release(path);
     removed
 }
@@ -255,12 +434,24 @@ pub fn sweep(
     try_reserve: &dyn Fn(&Path) -> bool,
     release: &dyn Fn(&Path),
 ) -> Vec<PathBuf> {
+    sweep_counted(root, caps, try_reserve, release).0
+}
+
+/// [`sweep`], also counting the dirs it could not remove because a unit held them or they were
+/// freshly stamped. A dir later removed by another pass of the same sweep still counts as skipped.
+pub fn sweep_counted(
+    root: &Path,
+    caps: &Caps,
+    try_reserve: &dyn Fn(&Path) -> bool,
+    release: &dyn Fn(&Path),
+) -> (Vec<PathBuf>, Skipped) {
     let started_ms = now_ms();
-    let gone = |path: &Path| try_remove(path, started_ms, try_reserve, release);
+    let log = SkipLog::default();
+    let gone = |path: &Path| try_remove(path, started_ms, try_reserve, release, &log);
     let mut removed = Vec::new();
     let warm_root = root.join("warm");
     let Ok(projects) = std::fs::read_dir(&warm_root) else {
-        return removed;
+        return (removed, Skipped::default());
     };
     // (project id, shared bytes, live worktree entries)
     let mut kept: Vec<(String, u64, Vec<Entry>)> = Vec::new();
@@ -342,7 +533,11 @@ pub fn sweep(
             removed.push(e.path.clone());
         }
     }
-    removed
+    let skipped = Skipped {
+        in_use: log.in_use.borrow().len(),
+        fresh: log.fresh.borrow().len(),
+    };
+    (removed, skipped)
 }
 
 #[cfg(test)]
@@ -596,6 +791,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_counts_the_dirs_it_skipped_once_each() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let held = mk(root.path(), "a", "d1", wt.path(), Some("10"), 1000);
+        let fresh = mk(root.path(), "a", "d2", wt.path(), Some("9999999999999999"), 1000);
+        let old = mk(root.path(), "a", "d3", wt.path(), Some("20"), 1000);
+        let (removed, skipped) = sweep_counted(
+            root.path(),
+            &caps(1, 1),
+            &|dir| dir != held.as_path(),
+            &|_| {},
+        );
+        assert_eq!(removed, vec![old.clone()]);
+        assert_eq!(skipped, Skipped { in_use: 1, fresh: 1 });
+        assert!(held.exists() && fresh.exists() && !old.exists());
+    }
+
+    #[test]
     fn shared_state_is_never_swept() {
         let root = tempfile::tempdir().unwrap();
         let wt = tempfile::tempdir().unwrap();
@@ -633,5 +846,79 @@ mod tests {
         w.insert("X".to_string(), warm("../out"));
         let e = prepare(root.path(), "p", wt.path(), &w).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn the_removal_guard_lives_beside_warm_not_inside_it() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let dir = worktree_dir(root.path(), "proj", wt.path()).unwrap();
+        let guard = removal_guard(&dir).unwrap();
+        assert_eq!(
+            guard,
+            root.path()
+                .join("warm-start/proj")
+                .join(format!("{}.removing", worktree_id(wt.path())))
+        );
+        assert!(!guard.starts_with(root.path().join("warm")));
+        assert_eq!(removal_guard(&root.path().join("elsewhere/proj/abc")), None);
+        assert_eq!(removal_guard(Path::new("abc")), None);
+    }
+
+    #[test]
+    fn a_guard_is_raised_and_lowered() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("warm/proj/abc");
+        let guard = removal_guard(&dir).unwrap();
+        raise_guard(&dir).unwrap();
+        let content = std::fs::read_to_string(&guard).unwrap();
+        assert_eq!(
+            content,
+            guard_content(std::process::id(), own_start_token())
+        );
+        assert!(content.starts_with(&std::process::id().to_string()));
+        lower_guard(&dir);
+        assert!(!guard.exists());
+        lower_guard(&dir);
+        assert!(raise_guard(&root.path().join("not/a/warm/dir")).is_err());
+    }
+
+    #[test]
+    fn a_guard_carries_the_start_token_when_there_is_one() {
+        assert_eq!(guard_content(7, Some(99)), "7 99");
+        assert_eq!(guard_content(7, None), "7");
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(own_start_token().is_some());
+    }
+
+    #[test]
+    fn two_markers_of_one_unit_never_share_files() {
+        let root = tempfile::tempdir().unwrap();
+        let first = StartMarker::new(root.path(), "proj", 7).unwrap();
+        let second = StartMarker::new(root.path(), "proj", 7).unwrap();
+        assert_ne!(first, second);
+        first.reset().unwrap();
+        second.reset().unwrap();
+        std::fs::write(with_suffix(second.base(), SEEN_SUFFIX), "").unwrap();
+        first.clear();
+        assert!(second.is_queued(), "clearing one claim leaves the next");
+    }
+
+    #[test]
+    fn a_start_marker_is_queued_only_between_seen_and_started() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = StartMarker::new(root.path(), "proj", 7).unwrap();
+        marker.reset().unwrap();
+        assert!(!marker.is_queued(), "a broker that wrote nothing is not queued");
+        assert!(!marker.has_started());
+        std::fs::write(with_suffix(marker.base(), SEEN_SUFFIX), "").unwrap();
+        assert!(marker.is_queued());
+        std::fs::write(with_suffix(marker.base(), STARTED_SUFFIX), "").unwrap();
+        assert!(marker.has_started());
+        assert!(!marker.is_queued());
+        // A retry of the unit starts clean.
+        marker.reset().unwrap();
+        assert!(!marker.is_queued() && !marker.has_started());
+        assert!(StartMarker::new(root.path(), "a/b", 1).is_err());
     }
 }

@@ -81,12 +81,35 @@ async fn seed_feed_line(pool: &sqlx::SqlitePool, summary: &str) {
     }
 }
 
+/// A startup step slower than this is logged as a warning.
+const SLOW_STEP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Runs one startup step and logs how long it took, so none is silent: `info` normally, `warn`
+/// past [`SLOW_STEP`].
+pub(super) async fn step<T>(name: &'static str, work: impl std::future::Future<Output = T>) -> T {
+    let started = std::time::Instant::now();
+    let output = work.await;
+    let elapsed = started.elapsed();
+    let elapsed_ms = elapsed.as_millis() as u64;
+    if elapsed >= SLOW_STEP {
+        tracing::warn!(step = name, elapsed_ms, "slow startup step");
+    } else {
+        tracing::info!(step = name, elapsed_ms, "startup step done");
+    }
+    output
+}
+
 pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
     // Beside the run sweep and for the same reason: a row saying `running` against a process that
     // has not existed since the last restart would refuse every future click with "already
     // running". Best-effort — a project command left unsettled is a button that will not press, not
     // a daemon that must not start.
-    match project::commands::reconcile_orphaned_commands(pool).await {
+    match step(
+        "project_commands",
+        project::commands::reconcile_orphaned_commands(pool),
+    )
+    .await
+    {
         Ok(0) => {}
         Ok(settled) => tracing::info!(
             settled,
@@ -95,9 +118,12 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
         Err(error) => tracing::warn!(%error, "could not settle project commands left running"),
     }
 
-    let interrupted = execution::runs::reconcile_orphaned_runs(pool)
-        .await
-        .expect("failed to reconcile orphaned runs on startup");
+    let interrupted = step(
+        "orphaned_runs",
+        execution::runs::reconcile_orphaned_runs(pool),
+    )
+    .await
+    .expect("failed to reconcile orphaned runs on startup");
     if interrupted > 0 {
         tracing::warn!(
             "reconciled {interrupted} run(s) left 'running' by a previous crash -> 'interrupted'"
@@ -106,7 +132,7 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
 
     // A task caught mid-flight by a restart is `orphaned`, beside the
     // turns marked `interrupted` above. Best effort: a stale task row must not stop the daemon.
-    match chats::tasks::orphan_running(pool).await {
+    match step("chat_tasks", chats::tasks::orphan_running(pool)).await {
         Ok(0) => {}
         Ok(orphaned) => tracing::warn!(
             orphaned,
@@ -115,9 +141,12 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
         Err(error) => tracing::warn!(%error, "could not mark chat tasks left running"),
     }
 
-    let stranded = execution::runs::reconcile_stranded_approvals(pool)
-        .await
-        .expect("failed to reconcile stranded approval pauses on startup");
+    let stranded = step(
+        "stranded_approvals",
+        execution::runs::reconcile_stranded_approvals(pool),
+    )
+    .await
+    .expect("failed to reconcile stranded approval pauses on startup");
     if stranded > 0 {
         tracing::warn!(
             "reconciled {stranded} run(s) left 'awaiting_approval' with no pending proposal -> 'interrupted'"
@@ -127,7 +156,12 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
     // Spec A D14: heals rows a release or a job cancel left before `expire_for_run` existed, and
     // does not `expect` — unlike the two reconciliations above, a pending approval holds no slot,
     // so the daemon must not refuse to start over one.
-    match proposals::expire_orphaned_approvals(pool).await {
+    match step(
+        "orphaned_approvals",
+        proposals::expire_orphaned_approvals(pool),
+    )
+    .await
+    {
         Ok(0) => {}
         Ok(expired) => tracing::warn!(
             "expired {expired} approval(s) whose run had already stopped (spec A D14)"
@@ -135,14 +169,16 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
         Err(error) => tracing::warn!(%error, "could not expire orphaned approvals at startup"),
     }
 
-    // Tickets-despacho S13: best-effort and idempotent, it never refuses a start.
-    crate::resolver::legacy_cleanup(pool).await;
-
     // After the run reconciliations, and for a reason worth stating: they mark every run left
     // `running` as `interrupted`, so by now no job has a live node under it — which means "has no
     // live run" is true of every job, including the ones that died in the gap between two nodes.
     // Those are exactly the recoverable ones, so the pass below discriminates on HEAD instead.
-    match execution::job::reconcile_orphaned_jobs(pool).await {
+    match step(
+        "orphaned_jobs",
+        execution::job::reconcile_orphaned_jobs(pool),
+    )
+    .await
+    {
         Ok(retired) if retired > 0 => {
             tracing::warn!(
                 "retired {retired} job(s) whose repository moved while the daemon was down -> 'interrupted'"
@@ -155,7 +191,12 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
     // After both owner reconciliations above, and that order is the whole correctness of this pass:
     // it frees a slot by asking whether its owner is still live, and before those two every dead
     // owner still reads live. Run earlier it would free nothing at all.
-    match execution::concurrency::reconcile_orphaned_slots(pool).await {
+    match step(
+        "orphaned_slots",
+        execution::concurrency::reconcile_orphaned_slots(pool),
+    )
+    .await
+    {
         Ok(freed) if freed > 0 => {
             tracing::warn!("freed {freed} concurrency slot(s) left held by a previous crash");
         }
@@ -167,7 +208,12 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
     // whether that run or job is still live, and before those two every dead one still reads live.
     // Best effort, like the slot sweep: a claim left stale is a task shown as taken, not a daemon that
     // must not start (and a lapsed one counts as free everywhere through `is_live` anyway).
-    match task_claims::store::reconcile_at_startup(pool, chrono::Utc::now()).await {
+    match step(
+        "task_claims",
+        task_claims::store::reconcile_at_startup(pool, chrono::Utc::now()),
+    )
+    .await
+    {
         Ok(()) => {}
         Err(error) => tracing::warn!(%error, "task claim reconciliation failed"),
     }
@@ -178,7 +224,7 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
     // A verification unit left `running` was cut off by the restart, and the agent holding its ticket
     // is still waiting: put it back in the queue. One that keeps taking the daemon down gives up
     // after `verify::runs::MAX_INTERRUPTIONS` instead of looping.
-    match verify::runs::requeue_interrupted(pool).await {
+    match step("verify_requeue", verify::runs::requeue_interrupted(pool)).await {
         Ok((requeued, given_up)) if requeued + given_up > 0 => tracing::warn!(
             "requeued {requeued} verification unit(s) interrupted by the restart (they wait their turn under the concurrent-unit cap); gave up on {given_up}"
         ),
@@ -191,7 +237,12 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
     // somebody notices. That is a jam, not untidiness, hence `error!`. But it is one pillar's queue:
     // refusing to boot mail, voice, calendar and runs over it would trade a stuck repository for a
     // stuck machine.
-    match execution::vcs::reconcile_interrupted(pool).await {
+    match step(
+        "vcs_interrupted",
+        execution::vcs::reconcile_interrupted(pool),
+    )
+    .await
+    {
         Ok(released) if released > 0 => {
             tracing::warn!(
                 "reconciled {released} vcs request(s) left 'running' by a previous crash -> 'interrupted'"
@@ -208,7 +259,7 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
     // mark every run left `running` as `interrupted`, so by now no council has a live seat and
     // "still running" needs no further test to mean "abandoned". A council left that way is stuck
     // at a phase that will never advance, with nothing to advance it.
-    match council::reconcile(pool).await {
+    match step("councils", council::reconcile(pool)).await {
         Ok(reconciled) if reconciled > 0 => {
             tracing::warn!(
                 "reconciled {reconciled} council(s) left deliberating by a previous crash -> 'error'"
@@ -219,10 +270,13 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
     }
 
     // After the run reconciliations above, so nothing from a previous life still counts as live.
-    match execution::worktree::reconcile_orphaned_worktrees(
-        pool,
-        execution::worktree::ORPHAN_MIN_AGE,
-        execution::worktree::GC_BACKOFF,
+    match step(
+        "orphaned_worktrees",
+        execution::worktree::reconcile_orphaned_worktrees(
+            pool,
+            execution::worktree::ORPHAN_MIN_AGE,
+            execution::worktree::GC_BACKOFF,
+        ),
     )
     .await
     {

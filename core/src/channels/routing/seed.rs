@@ -110,6 +110,7 @@ pub async fn reseed_at(
          ON CONFLICT(channel) DO UPDATE SET \
             feed_cursor = excluded.feed_cursor, \
             proposal_cursor = excluded.proposal_cursor, \
+            refused_digest_cursor = NULL, \
             last_kill = excluded.last_kill, \
             last_budget_paused = excluded.last_budget_paused",
     )

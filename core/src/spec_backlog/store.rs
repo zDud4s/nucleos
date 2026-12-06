@@ -512,6 +512,24 @@ struct QuestionRow {
     reopened_by: Option<String>,
 }
 
+/// A question row of the owner's list, with the path of its spec when that row still exists.
+#[derive(sqlx::FromRow)]
+struct ListedQuestionRow {
+    #[sqlx(flatten)]
+    row: QuestionRow,
+    spec_path: Option<String>,
+}
+
+/// The file name of a spec path without its extension; either separator may appear.
+fn file_stem(path: &str) -> Option<String> {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let stem = match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => name,
+    };
+    (!stem.is_empty()).then(|| stem.to_owned())
+}
+
 pub(super) fn new_question_id() -> String {
     let bytes = rand::rng().random::<[u8; 8]>();
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -919,9 +937,9 @@ struct DecisionRow {
 }
 
 /// The owner's single list: every spec question not closed and, when the tree-job `decisions` table
-/// exists, every tree decision, oldest first. The migration's view covers the questions, closed
-/// ones included, so they are filtered here; the union is here because that view cannot reference
-/// a table that may not exist.
+/// exists, every tree decision, oldest first. The `owner_decisions` view (0389) is the same
+/// union for SQL readers; this reads the two tables so the Rust-only columns (obsolete reason) stay
+/// here and a pool without `decisions` still answers.
 pub async fn list_owner_decisions(pool: &SqlitePool) -> Result<Vec<OwnerDecision>, StoreError> {
     list_owner_decisions_by_status(pool, None).await
 }
@@ -968,7 +986,7 @@ impl DecisionFilter {
     }
 }
 
-const QUESTION_COLUMNS: &str = "id, subject AS spec_id, question, answer, status, created_at, \
+const QUESTION_COLUMNS: &str = "id, spec_id, question, answer, status, created_at, \
      answered_at, closed_reason, closed_by, closed_at, duplicate_of, citation, proposed_answer, \
      triage_run_id, reopened_at, reopened_by";
 const DECISION_COLUMNS: &str = "id, tree_id, node_id, question, answer, status, at, answered_at, \
@@ -983,27 +1001,31 @@ pub async fn list_owner_decisions_filtered(
     filter: &DecisionFilter,
 ) -> Result<Vec<OwnerDecision>, StoreError> {
     let status = filter.status.as_deref();
-    let questions: Vec<QuestionRow> = match status {
+    // Wrapped rather than joined directly: `specs` shares column names with `spec_questions`.
+    let with_spec_path = |narrowing: &str| {
+        sqlx::AssertSqlSafe(format!(
+            "SELECT q.*, s.path AS spec_path \
+             FROM (SELECT {QUESTION_COLUMNS} FROM spec_questions WHERE {narrowing}) AS q \
+             LEFT JOIN specs AS s ON s.id = q.spec_id"
+        ))
+    };
+    let questions: Vec<ListedQuestionRow> = match status {
         Some(status) => {
-            sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT {QUESTION_COLUMNS} FROM owner_decisions WHERE status = ?"
-            )))
-            .bind(status)
-            .fetch_all(pool)
-            .await?
+            sqlx::query_as(with_spec_path("status = ?"))
+                .bind(status)
+                .fetch_all(pool)
+                .await?
         }
         None => {
-            sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT {QUESTION_COLUMNS} FROM owner_decisions \
-                 WHERE status NOT IN ('closed', 'triage')"
-            )))
-            .fetch_all(pool)
-            .await?
+            sqlx::query_as(with_spec_path("status NOT IN ('closed', 'triage')"))
+                .fetch_all(pool)
+                .await?
         }
     };
     let mut rows: Vec<OwnerDecision> = questions
         .into_iter()
-        .map(|row| OwnerDecision {
+        .map(|ListedQuestionRow { row, spec_path }| OwnerDecision {
+            subject_title: spec_path.as_deref().and_then(file_stem),
             origin: "spec_question".to_owned(),
             id: row.id,
             subject: row.spec_id,
@@ -1068,6 +1090,7 @@ pub async fn list_owner_decisions_filtered(
                 .to_owned(),
                 id: row.id,
                 subject: row.tree_id.clone().unwrap_or_default(),
+                subject_title: None,
                 tree_id: row.tree_id,
                 node_id: row.node_id,
                 question: row.question,
@@ -1996,6 +2019,38 @@ mod tests {
             .unwrap();
         assert_eq!(spec_row.kind, "decision");
         assert_eq!(spec_row.at, spec_row.created_at);
+    }
+
+    #[tokio::test]
+    async fn listing_titles_a_spec_question_with_the_spec_file_stem() {
+        let pool = crate::testdb::fresh_pool().await;
+        recreate_decisions(&pool).await;
+        let slashed = seed(&pool, None, PATH).await;
+        let backslashed = seed(&pool, None, r"C:\state\specs\2026-01-03-gamma-design.md").await;
+        let first = add_question(&pool, &slashed.id, "Slashed?").await.unwrap();
+        let second = add_question(&pool, &backslashed.id, "Backslashed?")
+            .await
+            .unwrap();
+        let orphan = add_question(&pool, &slashed.id, "Orphan?").await.unwrap();
+        exec(
+            &pool,
+            "UPDATE spec_questions SET spec_id = 'gone' WHERE id = ?",
+            &[orphan.as_str()],
+        )
+        .await;
+        seed_tree_decision(&pool, "d-1", "Tree?", None).await;
+
+        for status in [None, Some("open")] {
+            let rows = list_owner_decisions_by_status(&pool, status).await.unwrap();
+            let title = |id: &str| {
+                let row = rows.iter().find(|row| row.id == id).unwrap();
+                row.subject_title.as_deref()
+            };
+            assert_eq!(title(&first), Some("2026-01-01-alpha"));
+            assert_eq!(title(&second), Some("2026-01-03-gamma-design"));
+            assert_eq!(title(&orphan), None);
+            assert_eq!(title("d-1"), None);
+        }
     }
 
     #[tokio::test]
