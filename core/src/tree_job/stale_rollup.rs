@@ -81,6 +81,13 @@ async fn standing_of(
     branch: &Branch,
 ) -> Result<Standing, String> {
     let park = branch.park.as_ref();
+    // A wait on a git branch that has not landed is quiet for as long as it lasts.
+    if park
+        .and_then(|park| park.get(super::waits_for::GIT_KEY))
+        .is_some()
+    {
+        return Ok(Standing::Neutral);
+    }
     if park
         .and_then(|park| park.get(super::waits_for::PARK_KEY))
         .is_some()
