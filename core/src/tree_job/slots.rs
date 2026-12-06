@@ -1,7 +1,6 @@
 //! Whether a new branch may start: the branches that hold a slot, the per-tree and project-wide caps
 //! (`tree:` of `speed.yaml`), the disk the live branches still have to grow into and the overlap of
-//! its paths with other branches. The project-wide cap counts runs; leaves that only wait on a gate
-//! have a bound of their own, equal to the same cap.
+//! its paths with other branches.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path as FsPath;
@@ -179,8 +178,8 @@ pub(crate) fn global_cap(project_root: &str) -> usize {
 
 /// Live leaves of `manifest` that may hold a slot: the root only plans and delegates, so it is not a
 /// leaf, an orchestrator that only waits for its live children builds nothing (counting it would
-/// deadlock a nested tree), and a gate waiting out a load backoff runs nothing. What such a leaf
-/// weighs against the project cap is [`slot_use`].
+/// deadlock a nested tree), and a gate waiting out a load backoff runs nothing. Whether such a leaf
+/// really consumes anything is [`consumes_capacity`].
 pub(crate) fn slot_candidates(manifest: &Manifest) -> Vec<&Branch> {
     // A parent of any non-terminal branch (queued children included) or of a pending start is an
     // orchestrator, whatever its own state.
@@ -212,29 +211,16 @@ pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
     slot_candidates(manifest).len()
 }
 
-/// What a candidate leaf weighs against the project-wide cap.
-enum SlotUse {
-    /// Its node has a live run, or it has no node yet (mid-open).
-    Run,
-    /// No live run, but a gate ticket of it is still in flight (queued or running).
-    GateOnly,
-    /// Neither: its run ended and nothing relaunched it yet (e.g. after the run-rate cap refused a
-    /// relaunch). It counts as nothing, else a stuck tree would starve every other start.
-    Nothing,
-}
-
-/// Classifies a candidate leaf. A storage error counts as nothing, as the cap is a throttle.
-async fn slot_use(pool: &sqlx::SqlitePool, branch: &Branch) -> SlotUse {
+/// Whether a candidate leaf really consumes build/test capacity: its node has a live run, or a gate
+/// ticket of it is still in flight. A leaf in an active state with neither (its run ended and
+/// nothing relaunched it yet, e.g. after the run-rate cap refused a relaunch) takes no global slot,
+/// else a stuck tree would starve every other start. A leaf with no node yet is mid-open and
+/// counts; a storage error counts as nothing, as the cap is a throttle.
+async fn consumes_capacity(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
     let Some(node_id) = branch.node_id.as_deref() else {
-        return SlotUse::Run;
+        return true;
     };
-    if node_has_live_run(pool, node_id).await {
-        SlotUse::Run
-    } else if gate_in_flight(pool, branch).await {
-        SlotUse::GateOnly
-    } else {
-        SlotUse::Nothing
-    }
+    node_has_live_run(pool, node_id).await || gate_in_flight(pool, branch).await
 }
 
 /// Whether the current run of work node `node_id` is live (`running`, `awaiting_approval` or `queued`).
@@ -258,7 +244,9 @@ async fn node_has_live_run(pool: &sqlx::SqlitePool, node_id: &str) -> bool {
     status.is_some_and(|status| status == "queued" || LIVE_RUN_STATUSES.contains(&status.as_str()))
 }
 
-/// Whether any verify ticket the branch's gate holds exists and is not done yet.
+/// Whether any verify ticket the branch's gate holds exists, is not done yet and has begun: a
+/// ticket whose units are all still queued in the broker runs nothing, so it holds no slot (it
+/// may queue for hours and would fill the cap while nothing starts).
 async fn gate_in_flight(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
     for key in super::gate::TICKET_KEYS {
         let Some(id) = branch
@@ -272,6 +260,7 @@ async fn gate_in_flight(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
         // Read-only: classifying would let a mere count inherit results.
         if let Ok(Some((ticket, _))) = crate::verify::read_ticket_with(pool, None, id, false).await
             && !ticket.done
+            && !(ticket.progress.queued > 0 && ticket.progress.running.is_empty())
         {
             return true;
         }
@@ -290,44 +279,38 @@ pub(crate) fn normalize_root(root: &str) -> String {
     }
 }
 
-/// Slots held over every unfinished tree of `project_root`: every leaf with a run, plus the
-/// gate-only leaves beyond [`global_cap`]. Up to that many leaves of the whole project wait on a
-/// gate for free, since a gate may queue for hours; past it they take slots again, so new starts
-/// stop at twice the cap of both together and the gate backlog stays bounded. A job that cannot be
+/// Slot-holding live branches over every unfinished tree of `project_root`. A job that cannot be
 /// listed counts as 0: the global cap is a throttle, it must not turn a storage error into a
 /// refusal.
 pub(crate) async fn project_live_branches(pool: &sqlx::SqlitePool, project_root: &str) -> usize {
     // A manifest keeps its root with forward slashes (`Manifest::new`); a caller may hold a native
     // Windows path.
-    let wanted = normalize_root(project_root);
+    let project_root = normalize_root(project_root);
     let Ok(jobs) = store::list_non_terminal(pool).await else {
         return 0;
     };
-    let mut running = 0;
-    let mut gate_only: usize = 0;
+    let mut live = 0;
     for job in jobs
         .iter()
-        .filter(|job| normalize_root(&job.manifest.project_root) == wanted)
+        .filter(|job| normalize_root(&job.manifest.project_root) == project_root)
     {
         for branch in slot_candidates(&job.manifest) {
-            match slot_use(pool, branch).await {
-                SlotUse::Run => running += 1,
-                SlotUse::GateOnly => gate_only += 1,
-                SlotUse::Nothing => {}
+            if consumes_capacity(pool, branch).await {
+                live += 1;
             }
         }
     }
-    running + gate_only.saturating_sub(global_cap(project_root))
+    live
 }
 
-/// Whether the project already holds `cap` or more slots ([`project_live_branches`]).
+/// Whether the project already runs `cap` or more leaves.
 pub(crate) fn global_cap_reached(project_live: usize, cap: usize) -> bool {
     project_live >= cap
 }
 
 /// Adds the project-wide cap to an admission: at the cap a code branch is refused with a reason
-/// that starts with `max_live_branches_global`. Unlike the per-tree cap it is a wait: a run or gate of
-/// any tree that ends frees it, unless something else already refused it for good. A docs branch takes
+/// that starts with `max_live_branches_global`. Unlike the per-tree cap it is a wait: a leaf of any
+/// tree that ends frees it, unless something else already refused it for good. A docs branch takes
 /// no slot and is untouched.
 // Soft cap: two simultaneous interactive starts can both read the same count and overshoot by one.
 pub fn apply_global_cap(
@@ -346,7 +329,7 @@ pub fn apply_global_cap(
     admission.reasons.insert(
         0,
         format!(
-            "max_live_branches_global: {project_live} slots are held in the project (running leaves and gate backlog over the limit), the limit is {cap}"
+            "max_live_branches_global: {project_live} leaves are live in the project, the limit is {cap}"
         ),
     );
     admission
