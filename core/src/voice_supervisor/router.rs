@@ -176,7 +176,9 @@ pub fn route(
                     TargetRef::Id(id) => format!("run {id}"),
                 };
                 return decision(
-                    ask(format!("I can't find {what} among what's running. Which one do you mean?")),
+                    ask(format!(
+                        "I can't find {what} among what's running. Which one do you mean?"
+                    )),
                     Intent::Ask,
                     confidence,
                 );
@@ -187,10 +189,7 @@ pub fn route(
     let (intent, destination) = match output.intent {
         Intent::Steer => match ids.as_slice() {
             [only] => (Intent::Steer, Destination::Run(only.clone())),
-            [] => (
-                Intent::Ask,
-                ask("Which run should I send that to?"),
-            ),
+            [] => (Intent::Ask, ask("Which run should I send that to?")),
             _ => (
                 Intent::Ask,
                 ask("That could be more than one run. Which one do you mean?"),
