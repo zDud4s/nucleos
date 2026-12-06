@@ -7,6 +7,24 @@ tests:
     core:
       # .nucleos/flows.yaml: the declared flows map::flows checks against core/.
       paths: [core/, Cargo.toml, Cargo.lock, rust-toolchain.toml, .config/, .nucleos/flows.yaml, sidecars/lib/channelkit/contract/**, scripts/route_index_gate.py]
+      # What the group's tests read: its own paths plus the repo-root files the core tests pull in
+      # through include_str! or CARGO_MANIFEST_DIR/.. (docs/ and shell/ are deliberately not here, so
+      # an edit there keeps a cached core green).
+      reads:
+        - core/
+        - Cargo.toml
+        - Cargo.lock
+        - rust-toolchain.toml
+        - .config/
+        - .nucleos/flows.yaml
+        - sidecars/lib/channelkit/contract/**
+        - scripts/route_index_gate.py
+        - .github/workflows/ci.yml
+        - scripts/install-hooks.sh
+        - scripts/gates.sh
+        - scripts/gate-diff.sh
+        - VERSION
+        - sidecars/quota/claude/claude.go
       check: cargo clippy -p nucleos-base -p nucleos-core -p nucleos-app -p nucleos-daemon --all-targets -- -D warnings
       command: bash scripts/gates.sh core
       # An iteration run whose changes all sit in one module below: the same nextest invocation as
@@ -29,12 +47,15 @@ tests:
           expr: 'test(/^models::/)'
     sidecars:
       paths: [sidecars/, scripts/build-sidecars.sh]
+      reads: [sidecars/, scripts/build-sidecars.sh]
       command: bash scripts/gates.sh sidecars
     shell:
       paths: [shell/, scripts/csp-gate.mjs, site/, docs/use/, docs/develop/, docs/index.md, scripts/docs_refs.py, README.md, REMOTE_ACCESS.md, PLATFORM_SUPPORT.md, THREAT_MODEL.md, CONTRIBUTING.md, RELEASING.md, core/MODULE_MAP.md, core/AGENTS.md]
+      reads: [shell/, scripts/csp-gate.mjs, site/, docs/use/, docs/develop/, docs/index.md, scripts/docs_refs.py, README.md, REMOTE_ACCESS.md, PLATFORM_SUPPORT.md, THREAT_MODEL.md, CONTRIBUTING.md, RELEASING.md, core/MODULE_MAP.md, core/AGENTS.md]
       command: bash scripts/gates.sh shell
     tauri:
       paths: [shell/src-tauri/]
+      reads: [shell/src-tauri/]
       command: bash scripts/gates.sh tauri
     hooks:
       paths:
@@ -108,6 +129,72 @@ tests:
         - scripts/test_begin_invariants.py
         - scripts/check-landing-branch-literal.py
         - scripts/test-check-landing-branch-literal.py
+      reads:
+        - core/
+        - sidecars/
+        - shell/
+        - site/
+        - docs/use/
+        - docs/develop/
+        - docs/index.md
+        - README.md
+        - REMOTE_ACCESS.md
+        - PLATFORM_SUPPORT.md
+        - THREAT_MODEL.md
+        - CONTRIBUTING.md
+        - RELEASING.md
+        - .claude/hooks/ask_daemon.py
+        - scripts/test-hook-filter.py
+        - scripts/docs_refs.py
+        - scripts/test-docs-refs.py
+        - scripts/comment_history.py
+        - scripts/comment-history-baseline.json
+        - scripts/test-comment-history.py
+        - scripts/comment_only_diff.py
+        - scripts/test_comment_only_diff.py
+        - scripts/test-conductor-hook.py
+        - scripts/test-agent-model-hook.py
+        - scripts/test-generated-context-hook.py
+        - scripts/test-gates-summary.py
+        - scripts/own-cargo-target.sh
+        - scripts/test-own-cargo-target.py
+        - scripts/gate_seed.py
+        - scripts/test-gate-seed.py
+        - scripts/build-slot.sh
+        - scripts/test-build-slot.py
+        - scripts/tests/test_gates_sandbox_group.py
+        - scripts/run-daemon.ps1
+        - scripts/test-run-daemon.py
+        - scripts/refresh-models.py
+        - scripts/test-refresh-models.py
+        - scripts/install-hooks.sh
+        - scripts/test-post-checkout.py
+        - scripts/test-reference-transaction.py
+        - scripts/migrate-ai-layout.py
+        - scripts/test-migrate-ai-layout.py
+        - core/assets/nucleos-dev/scripts/
+        - scripts/route_index_gate.py
+        - scripts/test-route-index-gate.py
+        - core/src/http.rs
+        - core/src/http/
+        - core/src/route_index/
+        - VERSION
+        - scripts/bump-version.py
+        - scripts/test-bump-version.py
+        - scripts/release-manifest.py
+        - scripts/test-release-manifest.py
+        - scripts/install.ps1
+        - scripts/install.sh
+        - scripts/test-install-scripts.py
+        - scripts/check_invariants.py
+        - scripts/fix_module_map.py
+        - scripts/test-check-invariants.py
+        - scripts/merge_module_map.py
+        - scripts/test-fix-module-map.py
+        - scripts/begin_allowlist.txt
+        - scripts/test_begin_invariants.py
+        - scripts/check-landing-branch-literal.py
+        - scripts/test-check-landing-branch-literal.py
       command: bash scripts/gates.sh hooks
     broker:
       # The machine-wide build broker, its classifier and hook, and their tests.
@@ -126,6 +213,20 @@ tests:
         - scripts/broker_view.py
         - scripts/heavy_tests/
         # The gate script runs the broker's unittest line itself.
+        - scripts/gates.sh
+      reads:
+        - scripts/heavy.py
+        - scripts/heavy_classify.py
+        - scripts/heavy_guard.py
+        - scripts/heavy_cost.py
+        - scripts/heavy_wait.py
+        - scripts/heavy_cache.py
+        - scripts/heavy_cache_report.py
+        - scripts/heavy_failfirst.py
+        - scripts/heavy_watch.py
+        - scripts/tree_view.py
+        - scripts/broker_view.py
+        - scripts/heavy_tests/
         - scripts/gates.sh
       command: bash scripts/gates.sh broker
       # About 13 min, 47+ under load, and nothing outside the paths above can change its result:
