@@ -252,10 +252,30 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
         .into_iter()
         .filter(|id| !spent.contains(id))
         .collect();
+    // A run a daemon restart interrupted never got a verdict either: it gives its attempt back
+    // under the same cap. Past the cap it is still released (no run is left to land), but spends
+    // its attempt. A cancelled run always spends it.
+    let interrupted: Vec<i64> = sqlx::query_scalar(
+        "SELECT c.id FROM vcs_requests AS c
+           JOIN runs AS r ON r.id = c.resolution_run_id
+          WHERE r.status = 'interrupted'
+            AND c.id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&ids_json)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut giving_back = errored.clone();
+    for id in interrupted {
+        if gate_retry::errored_releases(pool, id).await < MAX_ERRORED_RELEASES {
+            giving_back.push(id);
+        }
+    }
     let ids: Vec<i64> = ids
         .into_iter()
         .filter(|id| !spent.contains(id) && !infra.contains(id))
         .collect();
+    let errored = giving_back;
     if ids.is_empty() {
         return 0;
     }
@@ -1615,6 +1635,42 @@ mod tests {
             .unwrap()
             .expect("a released conflict");
         assert_eq!(next.id, cancelled);
+    }
+
+    /// An interrupted run (a daemon restart) gives its attempt back, bounded by
+    /// `MAX_ERRORED_RELEASES`; a cancelled one keeps spending it.
+    #[tokio::test]
+    async fn an_interrupted_release_gives_the_attempt_back_and_is_bounded() {
+        let pool = test_pool().await;
+        let interrupted = escalated_merge_of(&pool, "feat/i", false).await;
+        let cancelled = escalated_merge_of(&pool, "feat/c", false).await;
+        insert_run(&pool, 1, "interrupted").await;
+        insert_run(&pool, 2, "cancelled").await;
+        for round in 0..MAX_ERRORED_RELEASES {
+            for (req, run) in [(interrupted, 1), (cancelled, 2)] {
+                sqlx::query(
+                    "UPDATE vcs_requests SET resolution_run_id = ?, resolution_attempts = 1 WHERE id = ?",
+                )
+                .bind(run)
+                .bind(req)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            assert_eq!(release_unfinished(&pool).await, 2, "round {round}");
+            assert_eq!(attempts_of(&pool, interrupted).await, 0, "round {round}");
+            assert_eq!(attempts_of(&pool, cancelled).await, 1, "round {round}");
+        }
+        sqlx::query(
+            "UPDATE vcs_requests SET resolution_run_id = 1, resolution_attempts = 1 WHERE id = ?",
+        )
+        .bind(interrupted)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Past the cap it is still released, but spends its attempt.
+        assert_eq!(release_unfinished(&pool).await, 1);
+        assert_eq!(attempts_of(&pool, interrupted).await, 1);
     }
 
     /// A completed run whose gate failed is freed only under the attempt cap, and the next attempt
