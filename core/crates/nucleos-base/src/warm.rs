@@ -795,7 +795,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let wt = tempfile::tempdir().unwrap();
         let held = mk(root.path(), "a", "d1", wt.path(), Some("10"), 1000);
-        let fresh = mk(root.path(), "a", "d2", wt.path(), Some("9999999999999999"), 1000);
+        let fresh = mk(
+            root.path(),
+            "a",
+            "d2",
+            wt.path(),
+            Some("9999999999999999"),
+            1000,
+        );
         let old = mk(root.path(), "a", "d3", wt.path(), Some("20"), 1000);
         let (removed, skipped) = sweep_counted(
             root.path(),
@@ -804,7 +811,13 @@ mod tests {
             &|_| {},
         );
         assert_eq!(removed, vec![old.clone()]);
-        assert_eq!(skipped, Skipped { in_use: 1, fresh: 1 });
+        assert_eq!(
+            skipped,
+            Skipped {
+                in_use: 1,
+                fresh: 1
+            }
+        );
         assert!(held.exists() && fresh.exists() && !old.exists());
     }
 
@@ -909,7 +922,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let marker = StartMarker::new(root.path(), "proj", 7).unwrap();
         marker.reset().unwrap();
-        assert!(!marker.is_queued(), "a broker that wrote nothing is not queued");
+        assert!(
+            !marker.is_queued(),
+            "a broker that wrote nothing is not queued"
+        );
         assert!(!marker.has_started());
         std::fs::write(with_suffix(marker.base(), SEEN_SUFFIX), "").unwrap();
         assert!(marker.is_queued());

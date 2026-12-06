@@ -145,10 +145,20 @@ mod tests {
             .unwrap();
         }
 
-        let got = super::ledger::root_run_totals(&pool, "root-1").await.unwrap();
+        let got = super::ledger::root_run_totals(&pool, "root-1")
+            .await
+            .unwrap();
         assert_eq!(got, Some((2, Some(1.5), 1)));
         // A tree with no run has no view row; an unknown job has no root.
-        assert_eq!(super::ledger::root_run_totals(&pool, "root-3").await.unwrap(), None);
-        assert_eq!(super::ledger::root_run_totals(&pool, "nope").await.unwrap(), None);
+        assert_eq!(
+            super::ledger::root_run_totals(&pool, "root-3")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            super::ledger::root_run_totals(&pool, "nope").await.unwrap(),
+            None
+        );
     }
 }
