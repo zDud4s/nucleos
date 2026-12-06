@@ -290,6 +290,9 @@ mod tests {
     #[test]
     fn the_resolve_suffix_forbids_chaining_the_merge() {
         let suffix = resolve_suffix("feat/tree", "CONFLICT in a.rs");
-        assert!(suffix.contains("each as its own command, never chained"), "{suffix}");
+        assert!(
+            suffix.contains("each as its own command, never chained"),
+            "{suffix}"
+        );
     }
 }
