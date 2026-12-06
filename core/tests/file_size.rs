@@ -111,7 +111,7 @@ fn baseline(text: &str) -> BTreeMap<String, usize> {
 fn warnings(counts: &BTreeMap<String, usize>, ceilings: &BTreeMap<String, usize>) -> Vec<String> {
     counts
         .iter()
-        .filter(|(path, &lines)| !ceilings.contains_key(*path) && lines > WARN && lines <= LIMIT)
+        .filter(|(path, lines)| !ceilings.contains_key(*path) && **lines > WARN && **lines <= LIMIT)
         .map(|(path, lines)| {
             format!(
                 "warning: core/{path}: {lines} lines of code, past the soft limit of {WARN} \
