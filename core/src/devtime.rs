@@ -2439,8 +2439,10 @@ mod tests {
     #[tokio::test]
     async fn context_waste_findings_of_a_node_session_carry_run_and_node() {
         let pool = crate::testdb::fresh_pool().await;
-        for (session, run, node) in [("s-node", Some(7_i64), Some("n-leaf")), ("s-own", None, None)]
-        {
+        for (session, run, node) in [
+            ("s-node", Some(7_i64), Some("n-leaf")),
+            ("s-own", None, None),
+        ] {
             sqlx::query(
                 "INSERT INTO devtime_sessions (session_id, project_id, parser_version, updated_at, run_id, node_id)
                  VALUES (?, 'p', 1, '2026-11-12T00:00:00.000Z', ?, ?)",
