@@ -87,17 +87,20 @@ pub(super) async fn master_moved(pool: &SqlitePool, failed: i64, reason: &str) -
     };
     // A landing of a resolution's own branch was made against the master the resolution started
     // from, so what counts is what landed since the conflict it resolved, not since this request.
-    let resolved: Option<Option<i64>> = match crate::execution::worktree::run_behind_branch(
-        source.as_str(),
-    ) {
-        Some(run) => sqlx::query_scalar("SELECT MIN(id) FROM vcs_requests WHERE resolution_run_id = ?")
-            .bind(run)
-            .fetch_optional(pool)
-            .await
-            .unwrap_or_default(),
-        None => None,
-    };
-    let since = resolved.flatten().map_or(failed, |origin| origin.min(failed));
+    let resolved: Option<Option<i64>> =
+        match crate::execution::worktree::run_behind_branch(source.as_str()) {
+            Some(run) => {
+                sqlx::query_scalar("SELECT MIN(id) FROM vcs_requests WHERE resolution_run_id = ?")
+                    .bind(run)
+                    .fetch_optional(pool)
+                    .await
+                    .unwrap_or_default()
+            }
+            None => None,
+        };
+    let since = resolved
+        .flatten()
+        .map_or(failed, |origin| origin.min(failed));
     let later: sqlx::Result<Vec<(String, String)>> = sqlx::query_as(
         "SELECT op, args FROM vcs_requests
           WHERE project_id = ? AND status = 'succeeded' AND op = 'merge' AND id > ? AND args <> ?
@@ -188,4 +191,62 @@ pub(super) fn take_free_move(job: &mut super::store::TreeJob, failed: i64) -> bo
         "the landing conflicted again because the integration branch moved: no attempt spent"
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A continued resolution is claimed like any other: its run id lands in `resolution_run_id`
+    /// and the attempt is counted, so the tree driver sees a live run and starts no `resolve-<id>`
+    /// run beside it.
+    #[tokio::test]
+    async fn resolver_owns_sees_a_live_continuation() {
+        let pool = crate::testdb::fresh_pool().await;
+        let repo = crate::execution::vcs::ResolvedRepo::synthetic("proj", "C:/repo", "proj");
+        let op = Op::Merge {
+            source: "feat/x".into(),
+            target: "master".into(),
+        };
+        let request =
+            crate::execution::vcs::submit(&pool, &repo, &op, crate::execution::vcs::Origin::Shell)
+                .await
+                .expect("admit the merge");
+        sqlx::query("UPDATE vcs_requests SET status = 'escalated' WHERE id = ?")
+            .bind(request)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The earlier resolution ended; the continuation (run 12) resumed its session.
+        for (run, status) in [(11, "completed"), (12, "running")] {
+            sqlx::query(
+                "INSERT INTO runs (id, project_id, prompt, status, mode, created_at, session_id)
+                 VALUES (?, 'proj', 'resolve it', ?, 'worktree', ?, 'sess-1')",
+            )
+            .bind(run)
+            .bind(status)
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "UPDATE vcs_requests SET resolution_run_id = 12, resolution_attempts = 2 WHERE id = ?",
+        )
+        .bind(request)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(resolver_owns(&pool, request).await);
+
+        sqlx::query("UPDATE runs SET status = 'completed', gate_status = 'passed' WHERE id = 12")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !resolver_owns(&pool, request).await,
+            "a continuation that ended with a verdict is no longer the resolver's to wait on"
+        );
+    }
 }

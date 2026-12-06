@@ -9,6 +9,7 @@
 //!
 //! The other half is `git_exec::verify_resolution`, which refuses a resolution that threw work away.
 
+mod continuation;
 mod discards;
 mod finished;
 mod gate_infra;
@@ -823,26 +824,57 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
             }
         };
 
-    let facts = prompt::gather(&candidate.project_root, source.as_str(), target.as_str()).await;
-    let prompt = resolution_prompt(
-        source.as_str(),
-        target.as_str(),
-        &facts,
-        candidate.output_tail.as_deref(),
-    );
+    // An earlier resolution of this same conflict whose session still fits is continued with only
+    // what the target gained since; anything else starts cold, as it always did.
+    let prior = continuation::find(&state.pool, &candidate.project_id, &candidate.args).await;
+    let prompt = match &prior {
+        Some(prior) => {
+            let work =
+                prompt::gather_new_work(&candidate.project_root, &prior.branch, target.as_str())
+                    .await;
+            prompt::continuation_prompt(target.as_str(), &work)
+        }
+        None => {
+            let facts =
+                prompt::gather(&candidate.project_root, source.as_str(), target.as_str()).await;
+            resolution_prompt(
+                source.as_str(),
+                target.as_str(),
+                &facts,
+                candidate.output_tail.as_deref(),
+            )
+        }
+    };
     let attempts_before = candidate.resolution_attempts;
-    let started = crate::execution::runs::create_resolution_run(
-        state,
-        prompt,
-        candidate.project_id.clone(),
-        candidate.project_root.clone(),
-        crate::execution::runs::Resolution {
-            request_id: candidate.id,
-            source: source.as_str().to_owned(),
-            target: target.as_str().to_owned(),
-        },
-    )
-    .await;
+    let resolution = crate::execution::runs::Resolution {
+        request_id: candidate.id,
+        source: source.as_str().to_owned(),
+        target: target.as_str().to_owned(),
+    };
+    let (project_id, project_root) = (candidate.project_id.clone(), candidate.project_root.clone());
+    let started = match &prior {
+        Some(prior) => {
+            crate::execution::runs::create_resolution_run_resuming(
+                state,
+                prompt,
+                project_id,
+                project_root,
+                resolution,
+                prior.session_id.clone(),
+            )
+            .await
+        }
+        None => {
+            crate::execution::runs::create_resolution_run(
+                state,
+                prompt,
+                project_id,
+                project_root,
+                resolution,
+            )
+            .await
+        }
+    };
 
     note_account_limit(matches!(
         started,
@@ -873,6 +905,15 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
                 Some(&crate::feed::Subject::Vcs(candidate.id)),
             )
             .await;
+            if prior.is_some() {
+                continuation::note_continued(
+                    &state.pool,
+                    &candidate.project_id,
+                    candidate.id,
+                    run_id,
+                )
+                .await;
+            }
             ControlFlow::Break(Some(run_id))
         }
         // None of `Busy`, `NoRoomOnDisk` and `AccountLimit` is about the row, so none sets it
