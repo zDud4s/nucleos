@@ -16,6 +16,9 @@ const SUMMARY_MAX_CHARS: usize = 300;
 /// decision itself is already stored and the notice must not undo the park.
 pub(super) async fn announce_park(pool: &SqlitePool, tree_id: &str, question: &str) {
     let summary = summary_of(tree_id, question);
+    if announced_recently(pool, tree_id, &summary).await {
+        return;
+    }
     if let Err(error) =
         crate::integrations::notify::deliver_or_defer(pool, TREE_PARKED_KIND, &summary).await
     {
@@ -24,6 +27,29 @@ pub(super) async fn announce_park(pool: &SqlitePool, tree_id: &str, question: &s
     // The session that launched the tree is told too; the scan picks the decision up once it has
     // stayed open past the settle delay (an auto-answered one is not an owner matter).
     super::session_wake::kick();
+}
+
+/// Whether a notice of the same cause (the summary with its digits removed) for this tree is on
+/// the feed from the last hour. Read from the feed, so a restart does not forget it. A failed read
+/// says no: a repeated notice is better than a lost one.
+async fn announced_recently(pool: &SqlitePool, tree_id: &str, summary: &str) -> bool {
+    let since = chrono::Utc::now()
+        - chrono::Duration::minutes(super::decisions::ANNOUNCE_DEDUP_MINUTES);
+    let rows: Result<Vec<(String, String)>, _> = sqlx::query_as(
+        "SELECT summary, created_at FROM feed WHERE kind = ? AND summary LIKE ?          ORDER BY id DESC LIMIT 200",
+    )
+    .bind(TREE_PARKED_KIND)
+    .bind(format!("tree {tree_id} is waiting for you: %"))
+    .fetch_all(pool)
+    .await;
+    let key = super::decisions::cause_key(summary);
+    rows.is_ok_and(|rows| {
+        rows.into_iter().any(|(old, at)| {
+            super::decisions::cause_key(&old) == key
+                && chrono::DateTime::parse_from_rfc3339(&at)
+                    .is_ok_and(|created| created.with_timezone(&chrono::Utc) > since)
+        })
+    })
 }
 
 /// `tree <id> is waiting for you: <question>`, cut on a char boundary.
@@ -58,6 +84,42 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert!(rows[0].contains("t1"), "{rows:?}");
         assert!(rows[0].contains("land failed 5 times"), "{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn the_same_cause_is_announced_once_an_hour_per_tree() {
+        let pool = crate::testdb::fresh_pool().await;
+
+        announce_park(&pool, "t1", "land failed 5 times").await;
+        // Only a number differs: the same cause.
+        announce_park(&pool, "t1", "land failed 6 times").await;
+        // Another tree and another cause are new.
+        announce_park(&pool, "t2", "land failed 5 times").await;
+        announce_park(&pool, "t1", "gate is red").await;
+
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM feed WHERE kind = 'tree_needs_owner'"
+            )
+            .await,
+            3
+        );
+        // Past the hour the cause is announced again.
+        sqlx::query("UPDATE feed SET created_at = ?")
+            .bind((Utc::now() - Duration::minutes(61)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        announce_park(&pool, "t1", "land failed 5 times").await;
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM feed WHERE kind = 'tree_needs_owner'"
+            )
+            .await,
+            4
+        );
     }
 
     #[tokio::test]
