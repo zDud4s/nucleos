@@ -209,6 +209,7 @@ tests:
         - scripts/heavy_failfirst.py
         # Its test, heavy_tests/test_heavy_watch.py, is picked up by the same unittest discovery.
         - scripts/heavy_watch.py
+        - scripts/heavy_warm_evict.py
         - scripts/tree_view.py
         - scripts/broker_view.py
         - scripts/heavy_tests/
@@ -224,6 +225,7 @@ tests:
         - scripts/heavy_cache_report.py
         - scripts/heavy_failfirst.py
         - scripts/heavy_watch.py
+        - scripts/heavy_warm_evict.py
         - scripts/tree_view.py
         - scripts/broker_view.py
         - scripts/heavy_tests/
@@ -244,6 +246,7 @@ tests:
   warm:
     NUCLEOS_TARGET_DIR: { dir: target }
     GOCACHE: { dir: 'shared:gocache' }
+    GOTMPDIR: { dir: 'shared:gotmp' }
   full_sweep: [scripts/gates.sh, scripts/gate-diff.sh, .github/workflows/]
   no_test:
     # A measuring tool run by hand before and after a refactor; no gate calls it.
