@@ -228,7 +228,7 @@ async fn retry_pending_start(
         .get(name)
         .is_none_or(|branch| branch.node_id.is_none());
     if let Some(parent) = record["parent"].as_str().filter(|_| unbound) {
-        match parent_gate(&job.manifest, parent) {
+        match parent_gate(&job.manifest, parent, name) {
             ParentGate::Open => {}
             ParentGate::Waits(parent_state) => {
                 // As for a base: it does not hold the queue back, and it is noted once.
@@ -279,7 +279,10 @@ async fn retry_pending_start(
         // the branch fails with that reason instead of being replayed (and refused) forever. The
         // parent is not reopened: it closed with its own report, and reopening it would rerun
         // work the tree already counted as finished.
-        if parent_is_closed(&caller_node.status, caller == job.root_node_id) {
+        let parent_waits = record["parent"]
+            .as_str()
+            .is_some_and(|parent| super::engine::parent_waits_for_child(&job.manifest, parent, name));
+        if !parent_waits && parent_is_closed(&caller_node.status, caller == job.root_node_id) {
             let reason = format!(
                 "parent node {caller} is already {}; it cannot take new children",
                 caller_node.status
@@ -434,11 +437,15 @@ enum ParentGate {
 
 /// PURE: the gate of the parent branch `parent`. A parked branch resumes, possibly to `queued`,
 /// and a queued one opens; a merged, dropped or missing one never takes a child.
-fn parent_gate(manifest: &Manifest, parent: &str) -> ParentGate {
+fn parent_gate(manifest: &Manifest, parent: &str, child: &str) -> ParentGate {
     let Some(branch) = manifest.branches.get(parent) else {
         return ParentGate::Never(format!("parent branch {parent} is not in this tree"));
     };
     match branch.state.as_str() {
+        // Parked waiting for this very child: the child is what ends the wait, so it starts now.
+        "parked" if super::engine::parent_waits_for_child(manifest, parent, child) => {
+            ParentGate::Open
+        }
         "parked" => ParentGate::Waits("parked"),
         "queued" => ParentGate::Waits("queued"),
         gone @ ("merged" | "dropped") => ParentGate::Never(format!(
@@ -1249,7 +1256,7 @@ mod tests {
         for state in ["parked", "queued", "merged", "dropped", "building"] {
             parent.state = state.to_owned();
             manifest.branches.insert("api".to_owned(), parent.clone());
-            let gate = parent_gate(&manifest, "api");
+            let gate = parent_gate(&manifest, "api", "kid");
             match state {
                 "parked" | "queued" => assert_eq!(gate, ParentGate::Waits(state)),
                 "merged" | "dropped" => assert!(matches!(gate, ParentGate::Never(_))),
@@ -1257,7 +1264,7 @@ mod tests {
             }
         }
         assert!(matches!(
-            parent_gate(&manifest, "gone"),
+            parent_gate(&manifest, "gone", "kid"),
             ParentGate::Never(_)
         ));
     }
