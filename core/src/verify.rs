@@ -2109,6 +2109,47 @@ tests:
         assert_eq!(groups(&ticket), vec![Some("core".to_owned())]);
     }
 
+    /// `gate_scope_with_files` measures the base diff AND the extra files; an empty slice is the
+    /// plain scope gate. The recorded base is c1, so the diff alone is `core/a.rs` (group `core`).
+    #[tokio::test]
+    async fn gate_scope_with_files_unions_with_the_base_diff() {
+        let f = fixture(Some(&plain_map()), Some("git --version"), true).await;
+        sqlx::query(
+            "INSERT INTO worktrees (owner_kind, owner_id, project_id, project_root, path, branch, \
+             created_at, base_sha) \
+             VALUES ('run', 1, 'alpha', ?, ?, 'main', '2026-10-06T00:00:00Z', ?)",
+        )
+        .bind(path_arg(f.repo.path()))
+        .bind(path_arg(f.repo.path()))
+        .bind(&f.c1)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+        let (id, _) = gate_scope_with_files(&f.ex, Caller::Owner, f.repo.path(), WAIT, &[]).await;
+        let (ticket, _) = finished(&f.pool, id.expect("the scope was submitted")).await;
+        assert_eq!(groups(&ticket), vec![Some("core".to_owned())]);
+
+        let extra = ["py/b.py".to_owned()];
+        let (id, verdict) =
+            gate_scope_with_files(&f.ex, Caller::Owner, f.repo.path(), WAIT, &extra).await;
+        let (ticket, _) = finished(&f.pool, id.expect("the scope was submitted")).await;
+        let mut named = groups(&ticket);
+        named.sort();
+        assert_eq!(
+            named,
+            vec![Some("core".to_owned()), Some("py".to_owned())],
+            "{ticket:?}"
+        );
+        assert!(
+            matches!(
+                verdict,
+                ScopeVerdict::Measured(crate::gate::GateOutcome::Passed)
+            ),
+            "{verdict:?}"
+        );
+    }
+
     #[tokio::test]
     async fn the_base_falls_back_to_the_merge_base_with_the_integration_branch() {
         let f = fixture(Some(&plain_map()), None, true).await;
