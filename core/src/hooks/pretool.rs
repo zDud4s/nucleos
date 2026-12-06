@@ -1732,6 +1732,15 @@ mod tests {
     }
 
     async fn context_warning_rows(state: &AppState) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM devtime_shadow WHERE action = 'inject' AND rule_id = 'CTX'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn legacy_context_warning_rows(state: &AppState) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM shadow_decisions WHERE reason = 'context_warning'")
             .fetch_one(&state.pool)
             .await
@@ -1767,6 +1776,14 @@ mod tests {
             last.additional_context
         );
         assert_eq!(context_warning_rows(&state).await, 1);
+        assert_eq!(legacy_context_warning_rows(&state).await, 0);
+        let mode: String = sqlx::query_scalar(
+            "SELECT mode FROM devtime_shadow WHERE action = 'inject' AND rule_id = 'CTX'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(mode, "shadow");
         let again = answer(&state, run_id, "Read", read_input()).await;
         assert!(again.additional_context.is_none());
         assert_eq!(context_warning_rows(&state).await, 1, "said once");
@@ -1788,7 +1805,8 @@ mod tests {
         assert!(context.contains("contract_request"), "got {context:?}");
         assert!(context.contains("lib.rs"), "got {context:?}");
         assert!(first.additional_context.is_none());
-        assert_eq!(context_warning_rows(&state).await, 0);
+        assert_eq!(context_warning_rows(&state).await, 1, "live is recorded too");
+        assert_eq!(legacy_context_warning_rows(&state).await, 0);
     }
 
     #[tokio::test]
