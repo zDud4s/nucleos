@@ -4,7 +4,7 @@ use std::fmt;
 
 use sqlx::SqlitePool;
 
-use super::model::{JOB_TERMINAL_STATE, Manifest};
+use super::model::{JOB_TERMINAL_STATE, Manifest, TERMINAL_STATES};
 
 /// One tree job. `state`, `goal` and `feature_branch` repeat fields of `manifest`; the caller keeps
 /// them in step, because this module stores what it is given.
@@ -151,6 +151,8 @@ pub(super) async fn read_row_with_rev(
 /// does not exist is an error, since otherwise the caller's state would be lost without a word.
 pub async fn update(pool: &SqlitePool, job: &TreeJob) -> Result<(), StoreError> {
     let manifest = serde_json::to_string(&job.manifest)?;
+    // What the row held, to tell whether this write frees room. Unreadable: the sweep covers it.
+    let before = load(pool, &job.id).await.ok().flatten();
     let updated =
         sqlx::query("UPDATE tree_jobs SET state = ?, manifest = ?, updated_at = ? WHERE id = ?")
             .bind(&job.state)
@@ -163,7 +165,29 @@ pub async fn update(pool: &SqlitePool, job: &TreeJob) -> Result<(), StoreError> 
         return Err(StoreError::NotFound(job.id.clone()));
     }
     JOB_CHANGED.notify_waiters();
+    let finished = |state: &str| state == JOB_TERMINAL_STATE;
+    if before.is_some_and(|before| {
+        (finished(&job.state) && !finished(&before.state))
+            || releases_room(&before.manifest, &job.manifest)
+    }) {
+        // A queued start can take the room at once instead of on the next periodic sweep.
+        crate::conductor::sweep::wake();
+    }
     Ok(())
+}
+
+/// PURE: whether going from `before` to `after` frees room a queued start may take: a branch
+/// reached a terminal or parked state, or fewer branches hold a leaf slot.
+fn releases_room(before: &Manifest, after: &Manifest) -> bool {
+    let ended = after.branches.iter().any(|(name, branch)| {
+        TERMINAL_STATES.contains(&branch.state.as_str())
+            && before
+                .branches
+                .get(name)
+                .is_some_and(|old| old.state != branch.state)
+    });
+    ended
+        || super::slots::slot_holding_branches(after) < super::slots::slot_holding_branches(before)
 }
 
 /// Woken, process-wide, each time a job's state is written. A waiter takes `notified()` before it
@@ -562,6 +586,51 @@ mod tests {
         assert_eq!(loaded.created_at, job.created_at);
         assert_eq!(loaded, changed);
         assert_ne!(loaded.manifest, job.manifest);
+    }
+
+    fn with_branch(state: &str) -> TreeJob {
+        let mut job = sample_job("job-room", "root-room", "open");
+        let mut branch = Branch::new("work", &[], "code", None);
+        branch.state = state.to_owned();
+        job.manifest.branches.insert("work".to_owned(), branch);
+        job
+    }
+
+    #[test]
+    fn a_write_releases_room_when_a_branch_ends_parks_or_stops_building() {
+        let releases = |before, after| {
+            releases_room(&with_branch(before).manifest, &with_branch(after).manifest)
+        };
+        for (before, after) in [
+            ("building", "merged"),
+            ("building", "parked"),
+            ("queued", "dropped"),
+            ("gating", "green"),
+        ] {
+            assert!(releases(before, after), "{before} {after}");
+        }
+        for (before, after) in [
+            ("queued", "open"),
+            ("building", "gating"),
+            ("merged", "merged"),
+            ("parked", "parked"),
+        ] {
+            assert!(!releases(before, after), "{before} {after}");
+        }
+    }
+
+    #[tokio::test]
+    async fn update_that_parks_a_branch_wakes_the_sweep() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut job = with_branch("building");
+        save(&pool, &job).await.unwrap();
+        job.manifest.branches.get_mut("work").unwrap().state = "parked".to_owned();
+
+        update(&pool, &job).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), crate::conductor::sweep::woken())
+            .await
+            .expect("the release woke the sweep");
     }
 
     #[tokio::test]

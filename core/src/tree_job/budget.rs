@@ -1,7 +1,7 @@
 //! The daemon-side branch budget: the admission book's slots and the measured cost per layer.
 
 use crate::execution::admission::AdmissionBook;
-use crate::tree_job::model::{Manifest, TERMINAL_STATES};
+use crate::tree_job::model::Manifest;
 use serde_json::Value;
 
 /// What an unmeasured layer is assumed to cost, in GB (`seed_gb_per_layer` in the python).
@@ -127,29 +127,10 @@ fn same_root(a: &str, b: &str) -> bool {
     !a.is_empty() && norm(a) == norm(b)
 }
 
-/// The live leaves of one tree for the project-wide leaf limit: code branches in a live state,
-/// without a gate waiting on load, the root, or a parent of an unfinished or queued child. Those
-/// two only wait on children, so counting them could fill the limit for good.
+/// The live leaves of one tree for the project-wide leaf limit. It is the same count as the one of
+/// `max_live_branches_global`.
 pub fn live_leaves_in(manifest: &Manifest) -> usize {
-    let queued = manifest
-        .extra
-        .get("pending_starts")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|starts| starts.values())
-        .filter_map(|record| record["parent"].as_str());
-    let waiting: std::collections::BTreeSet<&str> = manifest
-        .branches
-        .values()
-        .filter(|branch| !TERMINAL_STATES.contains(&branch.state.as_str()))
-        .filter_map(|branch| branch.parent.as_deref())
-        .chain(queued)
-        .collect();
-    super::http::live_code_branches(manifest)
-        .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
-        .filter(|branch| branch.name != super::root::ROOT_BRANCH)
-        .filter(|branch| !waiting.contains(branch.name.as_str()))
-        .count()
+    super::slots::slot_holding_branches(manifest)
 }
 
 /// Live leaves of every tree of `project_root` in `manifests`, except the tree `skip_tree`.
@@ -166,17 +147,25 @@ pub fn live_leaves_elsewhere<'a>(
         .sum()
 }
 
-/// Live leaves across the project's other trees, read from the store. Fails open: an unreadable
-/// store counts as nothing live, so the limit never blocks on a fault.
+/// Live leaves across the project's other trees, read from the store. An unreadable store counts
+/// as the whole limit taken, so a fault never lets leaves past it.
 async fn stored_live_leaves(
     pool: &sqlx::SqlitePool,
     project_root: &str,
     skip_tree: Option<&str>,
     only_vip: bool,
 ) -> usize {
-    let jobs = super::store::list_non_terminal(pool)
-        .await
-        .unwrap_or_default();
+    let jobs = match super::store::list_non_terminal(pool).await {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            tracing::warn!(%error, "cannot count live leaves; the project counts as full");
+            return if only_vip {
+                super::slots::vip_cap(project_root)
+            } else {
+                max_live_leaves(project_root)
+            };
+        }
+    };
     live_leaves_elsewhere(
         jobs.iter()
             .map(|job| &job.manifest)
@@ -249,7 +238,7 @@ fn limit_verdict(
         ),
     );
     // A leaf that ends frees the limit, so it alone is a wait; a refusal that was already not
-    // waitable (the per-tree cap) stays so.
+    // waitable stays so.
     admission.waitable = admission.admit || admission.waitable;
     admission.admit = false;
     admission.disk_only = false;
@@ -271,7 +260,7 @@ pub async fn global_leaf_gate(
     let vip = super::slots::is_vip(manifest);
     let others =
         stored_live_leaves(pool, &manifest.project_root, Some(&manifest.tree_id), vip).await;
-    let live = others + live_leaves_in(manifest);
+    let live = others.saturating_add(live_leaves_in(manifest));
     if vip {
         let limit = super::slots::vip_cap(&manifest.project_root);
         return vip_leaf_limit_verdict(admission, branch_name, layer, live, limit);
@@ -634,6 +623,39 @@ mod tests {
 
         // `leaf-0` and `child` work; the root, `splitter` and `queuer` only wait.
         assert_eq!(live_leaves_in(&tree), 2);
+    }
+
+    #[test]
+    fn only_working_states_hold_a_leaf() {
+        let mut tree = tree_with_leaves("t1", PROJECT, 0);
+        for state in [
+            "open",
+            "green",
+            "red",
+            "reviewing",
+            "queued",
+            "parked",
+            "building",
+            "gating",
+            "fixing",
+        ] {
+            let mut branch = crate::tree_job::model::Branch::new(state, &[], LAYER, None);
+            branch.state = state.to_owned();
+            tree.branches.insert(state.to_owned(), branch);
+        }
+
+        assert_eq!(live_leaves_in(&tree), 3);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_store_counts_the_project_as_full() {
+        let pool = crate::testdb::fresh_pool().await;
+        pool.close().await;
+        let root = "C:/Projects/unreadable-store";
+
+        assert!(global_leaves_full(&pool, root).await);
+        let live = crate::tree_job::slots::project_live_branches(&pool, root).await;
+        assert!(live >= crate::tree_job::slots::global_cap(root));
     }
 
     #[test]

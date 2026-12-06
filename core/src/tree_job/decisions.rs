@@ -325,6 +325,8 @@ pub async fn park(
     )
     .await?;
     tx.commit().await?;
+    // The parked branch gave up its slot, and this write did not go through `store::update`.
+    crate::conductor::sweep::wake();
     journal_asked(pool, &decision).await;
     super::journal_facts::park(pool, node_id, &decision.id, question).await;
     Ok(decision)
@@ -873,6 +875,8 @@ pub async fn answer_dropping(
             .await?;
     }
     tx.commit().await?;
+    // The dropped branch freed its room, and this write did not go through `store::update`.
+    crate::conductor::sweep::wake();
     journal_answered(pool, &decision, origin, text).await;
     super::journal_facts::abandon_node(
         pool,
