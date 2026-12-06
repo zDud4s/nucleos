@@ -5,8 +5,10 @@ exited 0 both times, with the source untouched in between (4.8 h of machine time
 cargo fingerprint only made the second run cheaper (weight 0); this module skips it.
 
 A command that exited 0 in a FULL run is remembered under
-    (worktree realpath, normalized argv, source state, result-relevant env)
-and the same key again returns 0 without queueing, taking a token or a worktree lock.
+    (normalized argv, source state, result-relevant env, toolchain)
+and the same key again returns 0 without queueing, taking a token or a worktree lock. The worktree
+path is not part of the key (another worktree with the same git tree hits); inside env values it
+becomes a placeholder, and the target-dir variables are left out.
 
 Source state: the git TREE id of the worktree's content as it is on disk, i.e. tracked changes,
 deletions and untracked files that .gitignore does not hide. Computed with a temporary copy of the
@@ -198,9 +200,31 @@ def env_part(environ=None) -> dict:
     return out
 
 
+_KEY_SKIP_ENV = ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")  # per-worktree, not a result input
+_WT_PLACEHOLDER = "<worktree>"
+
+
+def _key_env(cwd: str, environ=None) -> dict:
+    """The env part of the key: no target dir, and the worktree path inside a value becomes a
+    placeholder, so the same tree in another worktree keys the same."""
+    paths = {os.path.realpath(cwd), os.path.abspath(cwd), str(cwd)}
+    spellings = set()
+    for p in paths:
+        spellings.add(p)
+        spellings.add(p.replace("\\", "/"))
+    ordered = sorted((s for s in spellings if s), key=len, reverse=True)
+    out = {}
+    for k, v in env_part(environ).items():
+        if k in _KEY_SKIP_ENV:
+            continue
+        for s in ordered:
+            v = re.sub(re.escape(s), _WT_PLACEHOLDER, v, flags=re.I if os.name == "nt" else 0)
+        out[k] = v
+    return out
+
+
 def _key(cwd: str, argv: list[str], tree: str, environ=None, toolchain=None) -> str:
-    wt = os.path.normcase(os.path.realpath(cwd))
-    blob = json.dumps([wt, normalize(argv), tree, env_part(environ), toolchain or {}],
+    blob = json.dumps([normalize(argv), tree, _key_env(cwd, environ), toolchain or {}],
                       sort_keys=True)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
 
