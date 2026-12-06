@@ -637,7 +637,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let wt = tempfile::tempdir().unwrap();
         let held = mk(root.path(), "a", "d1", wt.path(), Some("10"), 1000);
-        let fresh = mk(root.path(), "a", "d2", wt.path(), Some("9999999999999999"), 1000);
+        let fresh = mk(
+            root.path(),
+            "a",
+            "d2",
+            wt.path(),
+            Some("9999999999999999"),
+            1000,
+        );
         let old = mk(root.path(), "a", "d3", wt.path(), Some("20"), 1000);
         let (removed, skipped) = sweep_counted(
             root.path(),
@@ -646,7 +653,13 @@ mod tests {
             &|_| {},
         );
         assert_eq!(removed, vec![old.clone()]);
-        assert_eq!(skipped, Skipped { in_use: 1, fresh: 1 });
+        assert_eq!(
+            skipped,
+            Skipped {
+                in_use: 1,
+                fresh: 1
+            }
+        );
         assert!(held.exists() && fresh.exists() && !old.exists());
     }
 
