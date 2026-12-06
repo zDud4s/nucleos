@@ -919,13 +919,21 @@ async fn start_branch(
 
     // 1. The branch, through the route that adds one: its replay, overlap and admission checks
     // are the ones a direct call gets, and nothing is stored when it refuses.
+    // A start already accepted as queued (its record is stored) keeps its right to the parent it was
+    // accepted under, even if that parent has parked waiting for it since.
+    let accepted_queued = job
+        .manifest
+        .extra
+        .get("pending_starts")
+        .and_then(|held| held.get(&name))
+        .is_some_and(|record| record["caller"].as_str() == Some(caller.as_str()));
     let added = match call(
         super::http::routes(),
         &state,
         format!("/trees/{id}/branches"),
         json!({
             "name": name, "paths": paths, "layer": layer, "base": base, "parent": parent,
-            "caller": caller,
+            "caller": caller, "queued": accepted_queued,
         }),
     )
     .await

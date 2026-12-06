@@ -650,6 +650,10 @@ struct BranchBody {
     /// The node whose start adds the branch (`branch_start` sends it); kept on the branch so that
     /// a later start of the same caller may replace it if no node is ever bound to it.
     caller: Option<String>,
+    /// True when this is the replay of a start that was already accepted as queued: its parent may
+    /// have parked (waiting for these very children) since, and still takes the child.
+    #[serde(default)]
+    queued: bool,
 }
 
 /// `POST /trees/{id}/branches`: adds a `queued` branch. Checked in this order: replay, finished
@@ -660,6 +664,7 @@ async fn post_branch(
     body: Result<Json<BranchBody>, JsonRejection>,
 ) -> Result<Json<Value>, Refusal> {
     let Json(body) = body.map_err(bad_body)?;
+    let queued = body.queued;
     let name = required("name", body.name)?;
     let paths = body
         .paths
@@ -706,6 +711,7 @@ async fn post_branch(
     if let Some(parent) = parent.as_deref() {
         match job.manifest.branches.get(parent) {
             Some(found) if super::engine::may_attach_child(found) => {}
+            Some(found) if queued && found.state == "parked" => {}
             Some(found) => {
                 return Err(refuse(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -3958,6 +3964,45 @@ mod tests {
         .await;
 
         assert_error_naming(&response, StatusCode::CONFLICT, "sibling");
+    }
+
+    #[tokio::test]
+    async fn post_branch_under_a_parked_parent_is_422_unless_the_start_was_already_queued() {
+        let state = test_state().await;
+        seed_job(
+            &state.pool,
+            JOB,
+            "open",
+            vec![branch("api", "parked", DOCS, &[SHARED], None)],
+            &[],
+        )
+        .await;
+
+        // A brand-new start against a parked parent is still refused.
+        let response = post(
+            &app(&state),
+            &branches_uri(JOB),
+            json!({ "name": "notes", "paths": [SHARED], "layer": DOCS, "parent": "api" }),
+        )
+        .await;
+        assert_error_naming(&response, StatusCode::UNPROCESSABLE_ENTITY, "parked");
+
+        // A start accepted as queued while the parent was live is admitted when its slot frees.
+        let response = post(
+            &app(&state),
+            &branches_uri(JOB),
+            json!({
+                "name": "notes", "paths": [SHARED], "layer": DOCS, "parent": "api",
+                "queued": true,
+            }),
+        )
+        .await;
+        assert_first_call(&response);
+        let job = loaded(&state.pool, JOB).await;
+        assert_eq!(
+            job.manifest.branches["notes"].parent.as_deref(),
+            Some("api")
+        );
     }
 
     #[tokio::test]
