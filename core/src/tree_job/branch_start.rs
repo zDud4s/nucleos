@@ -891,9 +891,7 @@ async fn start_branch(
         kind_omitted,
     };
     let shape_json = json!({
-        "kind": kind.as_str(),
-        "depth": child_depth,
-        "parent": parent,
+        "kind": kind.as_str(), "depth": child_depth, "parent": parent,
         "degraded": decision.degraded,
     });
 
