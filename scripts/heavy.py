@@ -5518,7 +5518,7 @@ def cmd_status() -> int:
         print(f"disk: unreadable ({exc})")
     try:
         hc = _cost_mod()
-        cap_n = hc.suite_cap()
+        cap_n, cap_src = hc.suite_cap_source(hc.dynamic_probe())
 
         def _int_env(name: str, lo: int) -> bool:
             try:
@@ -5526,7 +5526,6 @@ def cmd_status() -> int:
             except ValueError:
                 return False
 
-        cap_src = "env" if _int_env("NUCLEOS_HEAVY_SUITE_CAP", 0) else "derived"
         state = f"cap {cap_n}: {cap_src}" if cap_n > 0 else f"off, {cap_src}"
         n_suites = hc.held_suites(held)
         print(f"suites: {n_suites} held  ({state})")
