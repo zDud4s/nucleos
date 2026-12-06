@@ -707,6 +707,30 @@ pub(super) async fn prune_scope_in_batches(
 /// days" means "30 days after the last time anyone looked".
 pub(super) const RETENTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// How long after the retention loop starts before the first automatic backup is considered. The
+/// copy is a full, unthrottled `VACUUM INTO`, which on top of startup work stalls every statement.
+pub(super) const AUTO_BACKUP_STARTUP_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
+
+/// When automatic backups are considered: once the startup grace is over, then every
+/// [`RETENTION_INTERVAL`].
+pub(super) fn auto_backup_ticker() -> tokio::time::Interval {
+    tokio::time::interval_at(
+        tokio::time::Instant::now() + AUTO_BACKUP_STARTUP_GRACE,
+        RETENTION_INTERVAL,
+    )
+}
+
+/// The only caller of [`run_auto_backup_step`] in the daemon, so automatic copies never overlap.
+async fn run_auto_backup_loop(pool: &sqlx::SqlitePool) {
+    let mut ticker = auto_backup_ticker();
+    let mut failing = false;
+    loop {
+        ticker.tick().await;
+        run_auto_backup_step(pool, chrono::Utc::now(), &mut failing).await;
+    }
+}
+
 /// The retention loop's weekly database copy: takes one when the newest `auto-` copy is older than
 /// [`crate::backup::AUTO_INTERVAL`] (or there is none) and says so in the feed. A failure writes a
 /// feed line only when it starts (`failing` carries it between ticks).
@@ -763,21 +787,32 @@ pub trait Consolidation: Send + Sync {
 /// in the activity feed, councils that are over, queued VCS output tails, briefing traces, and
 /// shadow decisions (folded into their daily rollup before they go). Every failure is best-effort
 /// and logged. `auto_backup` switches on the weekly database copy, asked for by the primary daemon
-/// only; `consolidation` is the sweep that compiles in `nucleos-app`, `None` skipping it.
+/// only, on its own timer so that it waits out startup without holding the sweeps;
+/// `consolidation` is the sweep that compiles in `nucleos-app`, `None` skipping it.
 pub async fn run_retention_loop(
     state: AppState,
     auto_backup: bool,
     consolidation: Option<std::sync::Arc<dyn Consolidation>>,
 ) {
+    // Joined rather than spawned: aborting this loop stops both.
+    let backups = async {
+        if auto_backup {
+            run_auto_backup_loop(&state.pool).await;
+        }
+    };
+    tokio::join!(backups, run_retention_sweeps(&state, consolidation));
+}
+
+/// The hourly sweeps of [`run_retention_loop`], the first one at once.
+async fn run_retention_sweeps(
+    state: &AppState,
+    consolidation: Option<std::sync::Arc<dyn Consolidation>>,
+) {
     let mut ticker = tokio::time::interval(RETENTION_INTERVAL);
     let mut last_consolidated: Option<std::time::Instant> = None;
-    let mut backup_failing = false;
     loop {
         ticker.tick().await;
         let now = chrono::Utc::now();
-        if auto_backup {
-            run_auto_backup_step(&state.pool, now, &mut backup_failing).await;
-        }
         match prune_transcripts(&state.pool, transcript_retention_days(), now).await {
             Ok(pruned) if pruned == PrunedTranscripts::default() => {}
             Ok(pruned) => tracing::info!(

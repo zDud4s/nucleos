@@ -10354,6 +10354,21 @@ tests:
         kinds
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_automatic_backup_waits_out_the_startup_grace() {
+        let start = tokio::time::Instant::now();
+        let slack = std::time::Duration::from_secs(1);
+        let mut ticker = auto_backup_ticker();
+
+        ticker.tick().await;
+        let first = start.elapsed();
+        assert!(first >= AUTO_BACKUP_STARTUP_GRACE && first < AUTO_BACKUP_STARTUP_GRACE + slack);
+
+        ticker.tick().await;
+        let second = start.elapsed() - first;
+        assert!(second > RETENTION_INTERVAL - slack && second < RETENTION_INTERVAL + slack);
+    }
+
     #[tokio::test]
     async fn the_retention_step_takes_one_automatic_backup_and_says_so() {
         let db = crate::storage::TempDb::new().await;
