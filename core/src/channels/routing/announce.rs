@@ -7,6 +7,7 @@ use nucleos_base::notify_policy::Policy;
 use sqlx::SqlitePool;
 
 use super::category::category_of;
+use super::digest;
 use super::policy::{passes, resolved_policy};
 use crate::channels::outbox::{self, Class, NewAction, Subject};
 use crate::channels::strings::{self, Text};
@@ -206,27 +207,23 @@ pub(super) async fn announce_feed(
 const APPROVE_LABEL: &str = "\u{2705} Approve";
 const REJECT_LABEL: &str = "\u{274C} Reject";
 
-/// Pending proposals past `proposal_cursor`, oldest first, each with whether it carries buttons:
-/// an approval is decided from the chat, a barrier refusal is only news. `hi` bounds the read so
-/// the cursor can move to it without skipping a row that landed after the lists were read.
+/// Pending approvals past `proposal_cursor`, oldest first. `hi` bounds the read so the cursor can
+/// move to it without skipping a row that landed after the list was read.
 async fn new_proposals(
     pool: &SqlitePool,
     cursor: i64,
     hi: i64,
-) -> sqlx::Result<Vec<(crate::proposals::Proposal, bool)>> {
-    let mut rows: Vec<(crate::proposals::Proposal, bool)> = Vec::new();
-    let approvals = crate::proposals::list_pending(pool).await?;
-    let refused = crate::proposals::list_refused_actions(pool).await?;
-    rows.extend(approvals.into_iter().map(|p| (p, true)));
-    rows.extend(refused.into_iter().map(|p| (p, false)));
-    rows.retain(|(p, _)| p.id > cursor && p.id <= hi);
-    rows.sort_by_key(|(p, _)| p.id);
+) -> sqlx::Result<Vec<crate::proposals::Proposal>> {
+    let mut rows = crate::proposals::list_pending(pool).await?;
+    rows.retain(|p| p.id > cursor && p.id <= hi);
+    rows.sort_by_key(|p| p.id);
     Ok(rows)
 }
 
-/// Announces pending proposals past the primary's cursor and moves the cursor, in one transaction:
-/// the tokens of the buttons are issued beside the `enqueue` that shows them. Without a
-/// destination the cursor still moves, so nothing bursts out once one resolves.
+/// Announces pending approvals past the primary's cursor, each with its buttons, and the barrier
+/// refusals as an hourly digest (see [`digest`]), moving the cursors in one transaction: the tokens
+/// of the buttons are issued beside the `enqueue` that shows them. Without a destination the
+/// cursors still move, so nothing bursts out once one resolves.
 pub(super) async fn announce_proposals(
     state: &AppState,
     now: DateTime<Utc>,
@@ -242,72 +239,66 @@ pub(super) async fn announce_proposals(
             .bind(primary)
             .fetch_one(pool)
             .await?;
-    if hi <= cursor {
-        return Ok(0);
-    }
+    // No early return with nothing past the cursor: a held digest can come due on any pass.
     let home = if destination_ok {
         access::home_conversation(pool, primary).await?
     } else {
         None
     };
-    let rows = match home {
-        Some(_) => new_proposals(pool, cursor, hi).await?,
-        None => Vec::new(),
+    let (rows, refused) = match home {
+        Some(_) => (
+            new_proposals(pool, cursor, hi).await?,
+            crate::proposals::list_refused_actions(pool).await?,
+        ),
+        None => (Vec::new(), Vec::new()),
     };
 
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let mut announced = 0u32;
-    if let Some(home) = home {
-        let key = contract::ConversationKey::new(primary, home);
-        for (proposal, approvable) in &rows {
+    if let Some(home) = &home {
+        let key = contract::ConversationKey::new(primary, home.clone());
+        for proposal in &rows {
             let text = strings::render_proposals(std::slice::from_ref(proposal));
-            let (buttons, class, subject) = if *approvable {
-                let approve = tokens::issue(
-                    &mut tx,
-                    &key,
-                    tokens::TokenAction::Approve,
-                    proposal.id,
-                    now,
-                )
-                .await?;
-                let reject =
-                    tokens::issue(&mut tx, &key, tokens::TokenAction::Reject, proposal.id, now)
-                        .await?;
-                let row = vec![
-                    contract::Button {
-                        label: APPROVE_LABEL.to_owned(),
-                        token: approve,
-                    },
-                    contract::Button {
-                        label: REJECT_LABEL.to_owned(),
-                        token: reject,
-                    },
-                ];
-                (
-                    Some(vec![row]),
-                    Class::Approval,
-                    Some(Subject::Proposal(proposal.id)),
-                )
-            } else {
-                (None, Class::Notification, None)
-            };
+            let approve = tokens::issue(
+                &mut tx,
+                &key,
+                tokens::TokenAction::Approve,
+                proposal.id,
+                now,
+            )
+            .await?;
+            let reject =
+                tokens::issue(&mut tx, &key, tokens::TokenAction::Reject, proposal.id, now).await?;
+            let row = vec![
+                contract::Button {
+                    label: APPROVE_LABEL.to_owned(),
+                    token: approve,
+                },
+                contract::Button {
+                    label: REJECT_LABEL.to_owned(),
+                    token: reject,
+                },
+            ];
             outbox::enqueue(
                 &mut tx,
                 &key,
                 NewAction::Send {
                     reply_to: None,
                     parts: vec![contract::OutPart::Text { text }],
-                    buttons,
+                    buttons: Some(vec![row]),
                     silent: false,
                 },
-                class,
-                subject,
+                Class::Approval,
+                Some(Subject::Proposal(proposal.id)),
                 now,
             )
             .await?;
             announced += 1;
         }
     }
+    announced +=
+        digest::enqueue_digest(&mut tx, primary, home.as_deref(), &refused, cursor, hi, now)
+            .await?;
     sqlx::query(
         "UPDATE channel_routing_state SET proposal_cursor = MAX(proposal_cursor, ?) \
          WHERE channel = ?",

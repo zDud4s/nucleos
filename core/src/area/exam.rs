@@ -356,19 +356,31 @@ pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport>
         promotion,
     )
     .await?;
-    for notice in &report.notices {
+    send_notices(state, &report.notices).await;
+    Ok(report)
+}
+
+/// What a notice that changes no decision says; the channel never gets it.
+const NO_DECISION_CHANGE: &str = "does not change decisions";
+
+/// Sends the owner each notice that changes a decision; the others stay in the app and the report.
+async fn send_notices(state: &crate::state::AppState, notices: &[String]) {
+    for notice in notices {
+        if notice.contains(NO_DECISION_CHANGE) {
+            continue;
+        }
         if let Err(error) = notify_owner(state, notice.clone()).await {
             tracing::warn!(%error, "exam: owner notice failed");
         }
     }
-    Ok(report)
 }
 
-/// Enqueues `text` to the primary channel's home conversation; with no destination the owner sees
-/// the work in the app only. `channels::owner_notice` does the same, but it compiles in the app
+/// Enqueues `text` to the primary channel's Other topic, or its home conversation with no such
+/// topic; with no destination the owner sees the work in the app only. `channels::owner_notice` does the same, but it compiles in the app
 /// crate, above this one.
 async fn notify_owner(state: &crate::state::AppState, text: String) -> sqlx::Result<()> {
-    use crate::channels::{access, contract, outbox};
+    use crate::channels::topics::TopicMap;
+    use crate::channels::{access, contract, outbox, registry};
 
     let Some(primary) = access::primary(&state.pool).await? else {
         return Ok(());
@@ -376,10 +388,27 @@ async fn notify_owner(state: &crate::state::AppState, text: String) -> sqlx::Res
     let Some(home) = access::home_conversation(&state.pool, primary).await? else {
         return Ok(());
     };
+    let topics = if registry::capabilities(state, primary).await.threads {
+        let configured = state
+            .channels
+            .config(primary)
+            .map(|config| config.topics)
+            .unwrap_or_default();
+        // Fail open, as the feed routing does: without topics the notice still reaches home.
+        TopicMap::load(&state.pool, primary, &configured)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, primary, "topics unreadable, using home");
+                TopicMap::default()
+            })
+    } else {
+        TopicMap::default()
+    };
+    let conversation = topics.fallback(&home).to_owned();
     let mut tx = crate::storage::begin_write(&state.pool).await?;
     outbox::enqueue(
         &mut tx,
-        &contract::ConversationKey::new(primary, home),
+        &contract::ConversationKey::new(primary, conversation),
         outbox::NewAction::Send {
             reply_to: None,
             parts: vec![contract::OutPart::Text { text }],
@@ -451,7 +480,7 @@ async fn prepare_set(
                 .bind(id)
                 .fetch_one(pool)
                 .await?;
-                let why = format!("does not change decisions, net {net} of {questions} questions");
+                let why = format!("{NO_DECISION_CHANGE}, net {net} of {questions} questions");
                 if promotion == ExamPromotion::Active {
                     let at = now.to_rfc3339();
                     let note = format!("exam: {why}");
