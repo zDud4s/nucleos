@@ -195,6 +195,9 @@ impl Drop for Reservation {
                     *count -= 1;
                     if *count == 0 {
                         state.in_use.remove(&dir);
+                        // Last holder: drop `.held`, restart the idle clock. Under the lock, so a
+                        // unit taking the dir next cannot have its fresh `.held` removed.
+                        warm::release(&dir);
                     }
                 }
             }
@@ -2158,6 +2161,54 @@ mod tests {
         assert!(ex.try_reserve_removal(&dir));
         ex.release_removal(&dir);
         assert!(ex.lock().removing.is_empty());
+    }
+
+    fn bare_reservation(ex: &Arc<Executor>) -> Reservation {
+        Reservation {
+            executor: Arc::clone(ex),
+            id: 0,
+            cancel: Arc::new(Notify::new()),
+            weight: 0,
+            brokered: true,
+            dirs: Vec::new(),
+            _admission: None,
+        }
+    }
+
+    /// `.held` stays while any unit holds the dir and goes with the last one, which also
+    /// refreshes `.last_used`.
+    #[tokio::test]
+    async fn the_last_holder_removes_held_and_refreshes_last_used() {
+        let root = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        let dir = root.path().join("warm/proj/abc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(warm::MARKER_HELD), "1").unwrap();
+        std::fs::write(dir.join(warm::MARKER_USED), "5").unwrap();
+        let (mut a, mut b) = (bare_reservation(&ex), bare_reservation(&ex));
+        a.hold_dir(dir.clone()).await;
+        b.hold_dir(dir.clone()).await;
+        drop(a);
+        assert!(dir.join(warm::MARKER_HELD).exists());
+        drop(b);
+        assert!(!dir.join(warm::MARKER_HELD).exists());
+        let used: u128 = std::fs::read_to_string(dir.join(warm::MARKER_USED))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(used > 5);
+    }
+
+    /// A dir the evictor already removed stays gone when its last holder lets go.
+    #[tokio::test]
+    async fn releasing_a_dir_that_is_gone_recreates_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        let dir = root.path().join("warm/proj/abc");
+        let mut r = bare_reservation(&ex);
+        r.hold_dir(dir.clone()).await;
+        drop(r);
+        assert!(!dir.exists());
     }
 
     #[tokio::test]
