@@ -302,11 +302,9 @@ pub async fn reconcile(
             visit(pool, &path, &meta, class, now, &mut report).await?;
             // A `target/` inside a tree checkout is its own site.
             let target = path.join("target");
-            if is_checkout {
-                if let Ok(tmeta) = std::fs::symlink_metadata(&target) {
-                    let tclass = classify_path(roots, &target);
-                    visit(pool, &target, &tmeta, tclass, now, &mut report).await?;
-                }
+            if is_checkout && let Ok(tmeta) = std::fs::symlink_metadata(&target) {
+                let tclass = classify_path(roots, &target);
+                visit(pool, &target, &tmeta, tclass, now, &mut report).await?;
             }
         }
     }

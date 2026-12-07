@@ -239,15 +239,14 @@ pub async fn size_due_sites(
             progress.cursor = None;
             continue;
         }
-        if progress.cursor.is_none() {
-            if let Some(last) = progress.last.as_mut() {
-                if unchanged_since(&root, last) {
-                    last.cycles_since_full += 1;
-                    ledger::set_size(pool, row.id, row.bytes_last.unwrap_or(0), now).await?;
-                    sized += 1;
-                    continue;
-                }
-            }
+        if progress.cursor.is_none()
+            && let Some(last) = progress.last.as_mut()
+            && unchanged_since(&root, last)
+        {
+            last.cycles_since_full += 1;
+            ledger::set_size(pool, row.id, row.bytes_last.unwrap_or(0), now).await?;
+            sized += 1;
+            continue;
         }
         let (res, next, seen) = counted_step(&root, progress.cursor.take(), budget);
         budget = budget.saturating_sub(seen.max(1));
