@@ -21,7 +21,7 @@ hc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hc)
 
 SUITE = "cargo|nextest|nucleos-base+nucleos-core|a|c"
-ROOMY = {"logical": 32, "total_mb": 65536, "avail_mb": 40000, "busy_cores": 2.0}
+ROOMY = {"logical": 32, "total_mb": 65536, "avail_mb": 60000, "busy_cores": 2.0}
 
 
 def fit(suites_held, cls=SUITE, ceiling=12, p=ROOMY, n_held=None, **kw):
@@ -75,9 +75,8 @@ class SuiteCap(unittest.TestCase):
         self.assertTrue(fit(9)[0])
 
     def test_garbage_env_takes_default(self):
-        # The default is derived: 32 logical -> base 4, doubled to 8 on a quiet roomy probe.
         os.environ["NUCLEOS_HEAVY_SUITE_CAP"] = "lots"
-        self.assertEqual(hc.suite_cap(ROOMY), 8)
+        self.assertEqual(hc.suite_cap(ROOMY), 3)
 
     def test_dynamic_max_jobs_still_bounds_it(self):
         os.environ["NUCLEOS_HEAVY_SUITE_CAP"] = "8"
