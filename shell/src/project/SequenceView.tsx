@@ -4,12 +4,13 @@ import { useId } from "react";
 import { layoutSequence, useMapFlows, type FlowCheck } from "../data/map-flows";
 import { absolutePath } from "../data/project-code";
 import { editorAvailable, openInVscode, vscodeUrl } from "../lib/vscode";
-import { ErrorNote } from "../ui";
+import { ErrorNote, Skeleton } from "../ui";
 
 const DANGER = "var(--tone-danger-fg)";
 const COLUMN = 170;
+const NO_FLOWS = "No flows declared. Add them to .nucleos/flows.yaml.";
 const HOW_TO_DECLARE =
-  "No flows are declared for this project. Declare them in .nucleos/flows.yaml as " +
+  "Declare them as " +
   `flows: [{ name, steps: [{ participant, path, fn }] }], and the ${DAEMON_NAME} verifies each step ` +
   "against the code.";
 
@@ -24,17 +25,21 @@ export function SequenceView({ projectId }: { projectId: string }) {
     return <ErrorNote>The {DAEMON_NAME} could not read the declared flows of this project.</ErrorNote>;
   }
   if (flows.data === undefined) {
-    return <p className="text-sm text-text-faint">Reading the declared flows…</p>;
+    return <Skeleton label="Reading the declared flows" variant="lines" lines={3} />;
   }
   const { data } = flows;
   if (data.error !== null) {
     return <ErrorNote>{`${data.file} could not be read: ${data.error}`}</ErrorNote>;
   }
   if (!data.declared || data.flows.length === 0) {
-    return <p className="m-0 text-sm text-text-muted">{HOW_TO_DECLARE}</p>;
+    return (
+      <p className="ws-map-quiet" title={HOW_TO_DECLARE}>
+        {NO_FLOWS}
+      </p>
+    );
   }
   return (
-    <div className="flex flex-col gap-8">
+    <div className="ws-map-stack">
       {data.flows.map((flow) => (
         <FlowSection key={flow.name} flow={flow} root={data.root} />
       ))}
@@ -51,19 +56,27 @@ function FlowSection({ flow, root }: { flow: FlowCheck; root: string }) {
   const broken = flow.broken_step === null ? undefined : flow.steps[flow.broken_step];
 
   return (
-    <section aria-label={`Flow ${flow.name}`} className="flex flex-col gap-2">
-      <h3 className="m-0 text-base">{flow.name}</h3>
+    <section aria-label={`Flow ${flow.name}`} className="ui-panel ws-map-flow">
+      <div className="ui-panel-head">
+        <h3 className="ui-panel-title">{flow.name}</h3>
+        <div className="ui-panel-aside">
+          <span className="ws-figure">{flow.steps.length}</span>
+          <span className="ws-dot" data-tone={flow.stale ? "danger" : "active"} aria-hidden="true" />
+        </div>
+      </div>
+      <div className="ui-panel-body">
       {flow.stale && broken !== undefined && flow.broken_step !== null ? (
-        <p className="m-0 text-sm" style={{ color: DANGER }}>
+        <p className="ws-map-flow-status" data-stale="">
           {`Stale: step ${flow.broken_step + 1} (${broken.fn}) broke: ${broken.reason ?? "unknown"}`}
         </p>
       ) : flow.stale ? (
-        <p className="m-0 text-sm" style={{ color: DANGER }}>
+        <p className="ws-map-flow-status" data-stale="">
           Stale: the flow no longer matches the code.
         </p>
       ) : (
-        <p className="m-0 text-sm text-text-faint">Verified against the code</p>
+        <p className="ws-map-flow-status">Verified against the code</p>
       )}
+      <div className="ws-map-ground">
       <svg
         role="img"
         aria-label={`Sequence of ${flow.name}`}
@@ -154,14 +167,15 @@ function FlowSection({ flow, root }: { flow: FlowCheck; root: string }) {
           );
         })}
       </svg>
-      <ol className="m-0 flex flex-col gap-1 pl-5 text-sm">
+      </div>
+      <ol className="ws-list ws-map-steps">
         {flow.steps.map((step, i) => {
           const target = absolutePath(root, step.path);
           // The broken step's reason is already in the stale line above the diagram.
           const showReason = !step.ok && step.reason !== null && i !== flow.broken_step;
           return (
-            <li key={i}>
-              <span>{`${step.participant} · ${step.fn} `}</span>
+            <li key={i} className="ws-li">
+              <span className="ws-li-name">{`${step.participant} · ${step.fn} `}</span>
               {target === null ? null : !editorAvailable() ? (
                 // The editor opens on the main machine only, so here it is a location, not a link.
                 <span>{step.line === null ? step.path : `${step.path}:${step.line}`}</span>
@@ -181,6 +195,7 @@ function FlowSection({ flow, root }: { flow: FlowCheck; root: string }) {
           );
         })}
       </ol>
+      </div>
     </section>
   );
 }

@@ -102,6 +102,31 @@ export interface ConversedResult {
 }
 
 /**
+ * A supervisor answer as stored on its turn (`voice/turn.rs`'s `TwoFieldAnswer`).
+ *
+ * `speech` is the two or three sentences that are said aloud. `detail` is the
+ * long form: shown on screen, and synthesized ONLY on an explicit request
+ * ("read me that"), through {@link detailSpeechPath}. Nothing else reads it.
+ */
+export interface TwoFieldAnswer {
+  speech: string;
+  detail: string;
+}
+
+/** `POST /voice/turns/synthetic` answers this: a turn for text the core said itself. */
+export interface SyntheticTurnCreated {
+  turn_id: number;
+}
+
+/**
+ * The route for one unit of a turn's `detail`, as audio. Only for an explicit
+ * "read me that"; the ordinary `/speech/` route never carries `detail`.
+ */
+export function detailSpeechPath(turnId: number, index: number): string {
+  return `/voice/turns/${turnId}/detail/${index}`;
+}
+
+/**
  * What one request for a unit of spoken answer came back as.
  *
  * Three outcomes and not two, because the caller does three different things
@@ -301,9 +326,8 @@ const DRAFT_KIND = "draft";
  * with `{"text": ""}` rather than the `204` the other kinds use, so the `?? ""` here is a guard on
  * that contract rather than the ordinary path.
  *
- * Only worth asking for against a resident transcriber (`stt_url`). Measured 2026-09-20 on this
- * machine, whisper.cpp's server answers a short clip in 96 ms where spawning `whisper-cli` takes
- * 1250 ms — and a revision every 1.25 s is not a revision, it is the old behaviour with extra steps.
+ * Only worth asking for against a resident transcriber (`stt_url`): a resident server answers a
+ * short clip in ~0.1 s where spawning `whisper-cli` takes ~1.25 s, too slow for live revisions.
  */
 export async function postDraft(
   bytes: Uint8Array,

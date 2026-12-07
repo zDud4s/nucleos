@@ -142,13 +142,15 @@ async function renderRoster(
   runs: TeamRun[],
   onOpenCharter?: () => void,
   seed: TeamRunView = run(),
+  hang = false,
 ) {
   const state = { detail: seed };
 
   daemon.apiFetch.mockImplementation(async (path: string) => {
     if (path === "/agents") return CATALOGUE;
     if (path === "/teams") return [view];
-    if (path.startsWith("/team-runs/")) return state.detail;
+    // A run whose GET never comes back: the pending case.
+    if (path.startsWith("/team-runs/")) return hang ? new Promise(() => {}) : state.detail;
     return undefined;
   });
 
@@ -183,9 +185,8 @@ async function renderRoster(
 
 describe("Roster", () => {
   /**
-   * The structure is the subject. These two are what the first version of the tab could not do:
-   * an idle department drew three boxes and "nothing in flight", and said nothing about how it is
-   * put together or what it runs under.
+   * The structure is the subject: how the department is put together and what it runs under,
+   * even when nothing is in flight.
    */
   it("draws the team itself, with the limits it runs under", async () => {
     await renderRoster(team(), [listRow()]);
@@ -282,6 +283,35 @@ describe("Roster", () => {
     // Orthogonal, not a curve. A bezier from rank 0 to rank 2 passes under a specialist's box and
     // reappears at its edge, which reads as that specialist holding the director's own work.
     expect(crossing?.getAttribute("d")).toMatch(/^M [\d.]+ [\d.]+ V [\d.]+ H [\d.]+ V [\d.]+$/);
+  });
+
+  it("draws the upper ranks and 'reading the work…' while a live run has not answered", async () => {
+    await renderRoster(team(), [listRow()], undefined, run(), true);
+
+    expect(await screen.findByLabelText("controller: directs")).toBeTruthy();
+    expect(screen.getByLabelText("Auditor Sénior: checks the books")).toBeTruthy();
+    expect(screen.getByLabelText("reading the work…: reading")).toBeTruthy();
+    expect(screen.queryByText("Nothing in flight.")).toBeNull();
+  });
+
+  it("gives the SVG a text summary and draws each work box as a link inside it", async () => {
+    const { container } = await renderRoster(team(), [listRow()]);
+    const work = await screen.findByLabelText("pull the bank export: done");
+
+    const svg = container.querySelector("svg.teams-org-svg")!;
+    expect(svg.querySelector("title")?.textContent).toBe("Finanças org chart");
+    expect(svg.querySelector("desc")?.textContent).toMatch(/2 specialists on the roster; 2 items in flight/);
+    const anchor = work.querySelector("a")!;
+    expect(anchor.closest("svg")).toBe(svg);
+    expect(anchor.getAttribute("href")).toBe("/team-runs/run-live-1");
+  });
+
+  it("names every box with its state, and a failed item by the word as well as the glyph", async () => {
+    await renderRoster(team(), [listRow()], undefined, run({ items: [item({ state: "failed" })] }));
+
+    const failed = await screen.findByLabelText("pull the bank export: failed");
+    expect(failed.querySelector(".teams-org-mark")?.textContent).toBe("✗");
+    expect(within(failed).getByText("failed")).toBeTruthy();
   });
 
   it("does not move a box when only a state changes", async () => {

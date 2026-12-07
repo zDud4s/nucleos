@@ -113,12 +113,9 @@ interface PaletteContextValue {
  * Outside a provider the palette is inert: opening it does nothing,
  * registrations are dropped and the query is the empty string.
  *
- * Deliberately silent rather than a throw. Half the suite mounts a page as a
- * bare fragment to assert one paragraph, and a hook that threw there would
- * turn "this page contributes rows to a palette" into a mandatory harness for
- * every test that has nothing to do with one. The real wiring is not left
- * unproven for it — `app/AppShell.test.tsx` mounts the actual shell and pins
- * the chord, the rows, the navigation and the focus return.
+ * Deliberately silent rather than a throw: many tests mount a page as a bare fragment, and a
+ * throwing hook would force a palette harness on all of them. `app/AppShell.test.tsx` mounts the
+ * actual shell and pins the chord, the rows, the navigation and the focus return.
  */
 const INERT: PaletteContextValue = {
   open: () => {},
@@ -138,10 +135,7 @@ export interface PaletteProviderProps {
  * dialog itself.
  *
  * It renders its children *and* the dialog, so the mount site mounts one thing
- * and there is exactly one `window` keydown listener in the app. Before this
- * existed, two pages each bound `Ctrl K` to a palette of their own that could
- * not reach anywhere else — the fastest path in the app worked on two screens
- * out of twenty-eight, and did nothing on the other twenty-six.
+ * and there is exactly one `window` keydown listener in the app.
  *
  * The registry is state private to this component and is deliberately *not* in
  * the context value. That is what stops a page looping: a page re-registering
@@ -177,15 +171,11 @@ export function PaletteProvider({ children }: PaletteProviderProps) {
   /**
    * Whatever had the focus when the palette opened, so it can have it back.
    *
-   * Radix restores focus itself, but only to a `DialogTrigger`, and this dialog
-   * has none — it is opened by a chord and by a rail button, through state.
-   * `react-dialog` composes `onCloseAutoFocus` as `event.preventDefault();
-   * context.triggerRef.current?.focus()`, which cancels `FocusScope`'s own
-   * restore to the previously focused element and then focuses `null`. So the
-   * dialog unmounts, the focused row goes with it, and the caret lands on
-   * `<body>` — which strands anybody navigating by keyboard at the top of the
-   * page they never left. Remembered here because the one thing we may not do
-   * is edit `ui/vendor/`.
+   * Radix restores focus only to a `DialogTrigger`, and this dialog has none (opened by a chord
+   * and a rail button, through state). `react-dialog` composes `onCloseAutoFocus` as
+   * `event.preventDefault(); context.triggerRef.current?.focus()`, which cancels `FocusScope`'s
+   * own restore and focuses `null`, so the caret lands on `<body>`. Remembered here because
+   * `ui/vendor/` may not be edited.
    */
   const opener = useRef<HTMLElement | null>(null);
 
@@ -226,10 +216,8 @@ export function PaletteProvider({ children }: PaletteProviderProps) {
   /**
    * Whether it is on screen, for the listener below to read.
    *
-   * The listener toggles, so it has to know; written through a ref rather than
-   * through the effect's dependencies so the app installs its one keydown
-   * handler once and keeps it, instead of tearing it down and rebuilding it
-   * every time somebody opens or closes the palette.
+   * The listener toggles, so it has to know; written through a ref rather than the effect's
+   * dependencies so the keydown handler is installed once.
    */
   const onScreen = useRef(open);
   useEffect(() => {
@@ -247,12 +235,9 @@ export function PaletteProvider({ children }: PaletteProviderProps) {
    * The one binding in the shell. A page contributes a group; it never binds
    * the chord, and `ui/Palette.test.tsx` holds that.
    *
-   * It yields to a handler that already acted. cmdk's `vimBindings` default
-   * binds Ctrl+K to "move the selection up", so with the dialog open one press
-   * would move the highlight AND close the palette underneath it — one key
-   * doing two things, one of which nobody asked for. `defaultPrevented` is the
-   * browser's own record of "this was handled"; reading it is what lets the
-   * inner binding win for as long as the dialog is up.
+   * It yields to a handler that already acted: cmdk's `vimBindings` binds Ctrl+K to "move the
+   * selection up", so with the dialog open one press would also close the palette.
+   * `defaultPrevented` lets the inner binding win while the dialog is up.
    */
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -303,7 +288,7 @@ export function PaletteProvider({ children }: PaletteProviderProps) {
       >
         <CommandInput
           className="ui-palette-input"
-          placeholder="Go to a page, or search everything…"
+          placeholder="Search or go to…"
           value={query}
           onValueChange={setQuery}
         />
@@ -352,12 +337,9 @@ export function PaletteProvider({ children }: PaletteProviderProps) {
  * Contribute this page's rows to the one palette, for as long as it is on
  * screen. `null` contributes nothing.
  *
- * **Memoise the group on the caller's side.** `useMemo` over whatever the rows
- * are built from is one line and it is the difference between registering once
- * and registering on every render of the page. The provider tolerates the
- * unmemoised version — a group is keyed by `id` and replaced in place, and the
- * registry is not in the context, so a page cannot drive itself round a loop —
- * but tolerating it is not the same as it being free.
+ * **Memoise the group on the caller's side** (`useMemo`), or it re-registers on every render.
+ * The provider tolerates the unmemoised version (keyed by `id`, replaced in place, registry not
+ * in the context, so no loop), but it is not free.
  */
 export function usePaletteGroup(group: PaletteGroup | null): void {
   const { register, unregister } = useContext(PaletteContext);

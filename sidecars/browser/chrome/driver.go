@@ -4,13 +4,13 @@
 //
 // # The fence is a constructor, not a flag
 //
-// Spec §6.2a: "se o interceptor não estiver atado, o separador não navega." The strongest way to say
-// that in Go is to make an unfenced Driver impossible to hold. [Connect] attaches the interception
-// and returns an error if it cannot; there is no exported way to build a Driver otherwise. So there
-// is no `if !d.fenced` to forget, and no window between construction and arming.
+// "If the interceptor is not attached, the tab does not navigate." The strongest way to say that in
+// Go is to make an unfenced Driver impossible to hold. [Connect] attaches the interception and
+// returns an error if it cannot; there is no exported way to build a Driver otherwise. So there is
+// no `if !d.fenced` to forget, and no window between construction and arming.
 //
-// The interception goes on the BROWSER session (see cdp.SessionID). The spike measured that a
-// page-session fence never sees a service worker's script fetch at all.
+// The interception goes on the BROWSER session (see cdp.SessionID): a page-session fence never sees
+// a service worker's script fetch at all.
 //
 // The policy the fence enforces lives in the fence package, pure and table-tested. This package is
 // the wiring: it decides nothing, and every rule it applies comes from there.
@@ -90,14 +90,11 @@ type Driver struct {
 	sweepErr error
 
 	// How long a page is given to arrive, and how long after its load event it is given to go
-	// quiet. Fields rather than constants so a test can shorten them: the interesting case is the
-	// page that never finishes, and asserting it against the real bound would cost the suite
-	// fifteen seconds to learn nothing it could not learn in fifty milliseconds.
+	// quiet. Fields rather than constants so a test can shorten them.
 	readyWithin time.Duration
 	idleGrace   time.Duration
 	// settleWithin is how long an act that did not navigate waits to see whether it started
-	// anything. Paid once per such act, so a test that asserts the negative case asserts it against
-	// a short one rather than adding a third of a second to every click in the suite.
+	// anything. Paid once per such act, so tests shorten it.
 	settleWithin time.Duration
 	// movingWithin caps how long a page may hold that wait by redrawing. See movingBound.
 	movingWithin time.Duration
@@ -110,6 +107,9 @@ type Driver struct {
 	embedded bool
 	// onGone is told which session's tab the person closed (embedded only), guarded by mu.
 	onGone func(browser.SessionID)
+	// owner is set on a driver that works in a tab of the OWNER's browser (see ConnectOwner), and
+	// nil on every other driver. It is read-only after construction.
+	owner *ownerState
 }
 
 type session struct {
@@ -127,19 +127,15 @@ type session struct {
 	// for an act that changes a page without asking us for anything — a menu opening, a route
 	// rendering from data already in memory, a list filtering itself.
 	changedAt time.Time
-	// reportedUpTo is how far into the refusal record this session has already been told. It is what
-	// makes a refusal that lands after an act's settle window arrive on the NEXT act instead of being
-	// lost — no fixed window can catch every one, and silence is the wrong failure.
+	// reportedUpTo is how far into the refusal record this session has already been told, so a
+	// refusal that lands after an act's settle window arrives on the NEXT act instead of being lost.
 	reportedUpTo int
 	// refs maps a snapshot ref ("e5") to the node it named. The agent may only act on something a
 	// snapshot actually showed it — see Act.
 	refs map[string]nodeKey
-	// refByNode is what makes a ref MEAN the same thing twice, and it is the reason the two fields
-	// are not one. Refs used to be minted by position — first interesting node is e1 — so a snapshot
-	// taken after a click renumbered the page, and an agent holding "e5" from the previous one was
-	// holding a name for something else. Keying on the backend node id, which Chromium keeps stable
-	// for the life of the node, makes a ref a handle on an ELEMENT rather than on a position, which
-	// is what the agent already assumed it was.
+	// refByNode is what makes a ref MEAN the same thing twice. Keying on the backend node id, which
+	// Chromium keeps stable for the life of the node, makes a ref a handle on an ELEMENT rather than
+	// on a position: minted by position, a snapshot after a click would renumber the page.
 	refByNode map[nodeKey]string
 	// frames are the documents Chromium decided to run in their own processes, and the session each
 	// one is framed by. A cross-site iframe is a separate target with a separate accessibility tree,
@@ -154,7 +150,7 @@ type session struct {
 	lastReported map[string]browser.Element
 	// blocked counts what the injected CSP stopped in THIS document, and blockedLast is the most
 	// recent one. Per document, and reset when it changes: the count answers "is what I am reading
-	// the whole page", and an answer carried over from the previous page does not.
+	// the whole page".
 	blocked     int
 	blockedLast browser.Refusal
 	// ferried counts the requests this document has asked us to carry, so a page that polls cannot
@@ -169,8 +165,7 @@ type session struct {
 	// negative and a later page would be reported ready while its own requests were in flight.
 	ferryEpoch int
 	// dialogs are the questions THIS document put to a person and the answers it was given in their
-	// place. Per document and reset with the rest: "the page asked me to confirm something" is a fact
-	// about the page being read, not about the one before it.
+	// place. Per document and reset with the rest.
 	dialogs []browser.Dialog
 	// status is the HTTP status of the last main-frame document response, or 0 for a page that never
 	// produced one. See recordStatus for why it is not reset with the rest of this struct.
@@ -180,9 +175,8 @@ type session struct {
 	// chrome/write.go for why the lifetime is the act's and not a number of milliseconds.
 	mayWrite *writeWindow
 	// attachDir is where this session's uploads were written, or empty until one is. Per session
-	// and not per act, because Chromium reads a file input's file when the FORM IS SUBMITTED — a
-	// later act than the one that attached it — so a directory cleaned up when the upload returned
-	// would be a form that submits nothing and reports success. Removed by Close.
+	// and not per act, because Chromium reads a file input's file when the FORM IS SUBMITTED, a
+	// later act than the one that attached it. Removed by Close.
 	attachDir string
 	// writes are the form submissions this session has actually sent and not yet reported. NOT reset
 	// with the rest of the per-document state: a submission navigates, so resetting on navigation
@@ -197,8 +191,7 @@ type session struct {
 }
 
 // contextKey names one execution context. The id is unique within a target and not across them, so
-// the session is part of the key — the same mistake, one layer up, as the backend node ids that
-// made a ref mean two things.
+// the session is part of the key.
 type contextKey struct {
 	session cdp.SessionID
 	id      int64
@@ -206,11 +199,9 @@ type contextKey struct {
 
 // nodeKey identifies a node across every document a session can see.
 //
-// The backend node id alone is not enough, and the reason is the same process boundary that hid
-// cross-site frames from the snapshot: the id is minted by a RENDERER, and a cross-site frame is a
+// The backend node id alone is not enough: it is minted by a RENDERER, and a cross-site frame is a
 // different renderer, so two documents in one session can hand out the same number for two
-// unrelated elements. Keying on the session as well is what keeps a ref a handle on one element
-// rather than on whichever document answered last.
+// unrelated elements. Keying on the session as well keeps a ref a handle on one element.
 type nodeKey struct {
 	session cdp.SessionID
 	backend int64
@@ -227,14 +218,12 @@ type frameRef struct {
 
 // Connect attaches the fence and returns a Driver.
 //
-// The order below is the security argument, and it is asserted by a test rather than trusted: the
-// policy is checked before a single call goes out, interception is armed before auto-attach, and no
-// target is created by this function at all. A Driver that returned successfully without all of that
-// landing would be an unfenced browser wearing the type that promises otherwise.
+// The order below is the security argument, and a test asserts it: the policy is checked before a
+// single call goes out, interception is armed before auto-attach, and no target is created by this
+// function at all.
 func Connect(ctx context.Context, conn *cdp.Conn, policy fence.Policy) (*Driver, error) {
-	// First, and before touching the browser. A driver that armed the interception and then found
-	// out it had no policy to enforce would be holding an open fence for as long as it took to
-	// notice — and the tempting fix, a default policy, is the permissive one.
+	// First, and before touching the browser. Do not "fix" a missing policy with a default: the
+	// default would be the permissive one.
 	if err := policy.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %v", browser.ErrFenceNotAttached, err)
 	}
@@ -262,8 +251,8 @@ func armBrowserFence(ctx context.Context, conn *cdp.Conn, autoAttach bool) error
 		// Discovery is what makes the browser say when a page has come alive (targetInfoChanged), which
 		// createPage waits on. Best effort: without it a page is made after the wait times out.
 		_, _ = conn.Call(ctx, cdp.BrowserSession, "Target.setDiscoverTargets", map[string]any{"discover": true})
-		// waitForDebuggerOnStart is what closes the TOCTOU window of spec §5.4: a new target is born
-		// paused, with an empty url, and the interception is already on before it may navigate.
+		// waitForDebuggerOnStart closes the TOCTOU window: a new target is born paused, with an empty
+		// url, and the interception is already on before it may navigate.
 		if _, err := conn.Call(ctx, cdp.BrowserSession, "Target.setAutoAttach", map[string]any{
 			"autoAttach":             true,
 			"waitForDebuggerOnStart": true,
@@ -273,11 +262,9 @@ func armBrowserFence(ctx context.Context, conn *cdp.Conn, autoAttach bool) error
 		}
 	}
 
-	// Downloads (spec §6.2, test 8). Fatal rather than best-effort, and the trade-off is deliberate:
-	// the response-stage Content-Disposition check would still catch most of them, so refusing to
-	// start here costs availability on a Chrome that renamed this method. §6.2a says a fence that is
-	// not fully there does not get to look like one, and this is that rule applied to the one
-	// mechanism that covers a download the interception never sees.
+	// Downloads. Fatal rather than best-effort, deliberately: the response-stage Content-Disposition
+	// check would still catch most of them, so refusing to start costs availability on a Chrome that
+	// renamed this method, but a fence that is not fully there must not look like one.
 	if _, err := conn.Call(ctx, cdp.BrowserSession, "Browser.setDownloadBehavior", map[string]any{
 		"behavior": "deny",
 	}); err != nil {
@@ -314,8 +301,7 @@ func newDriver(conn *cdp.Conn, policy fence.Policy) *Driver {
 	conn.OnEvent(driver.onLogEntry)
 	conn.OnEvent(driver.onRuntimeEvent)
 	// Subscribed here, with the others, and not when a page opens: a dialog that arrives with nobody
-	// listening leaves the renderer frozen for the life of the session, and there is no later moment
-	// from which that can be recovered.
+	// listening leaves the renderer frozen for the life of the session.
 	conn.OnEvent(driver.onDialog)
 	conn.OnEvent(driver.onScreencastFrame)
 	conn.OnEvent(driver.onFileChooser)
@@ -331,9 +317,8 @@ func (d *Driver) Policy() fence.Policy { return d.policy }
 // onEvent services targets that are born paused.
 //
 // Auto-attach is HIERARCHICAL: a browser-level subscription is offered pages, but a page's own
-// out-of-process iframes are only offered to whoever auto-attached on THAT page's session. The
-// spike measured this — a cross-site iframe never appeared as a target until each session re-armed
-// on its own children — so every attached target re-arms before it is released.
+// out-of-process iframes are only offered to whoever auto-attached on THAT page's session, so every
+// attached target re-arms before it is released.
 func (d *Driver) onEvent(event cdp.Event) {
 	if event.Method == "Target.detachedFromTarget" {
 		d.onDetached(event)
@@ -368,9 +353,8 @@ func (d *Driver) onEvent(event cdp.Event) {
 	})
 
 	// A popup belongs to the session whose page opened it. Identified by openerId and never by
-	// arrival order: the spike watched Chrome raise three page attaches for one window.open, and a
-	// "first new target" heuristic bound the fence to the wrong one — silently, which is the worst
-	// way for a fence to be wrong.
+	// arrival order: Chrome can raise three page attaches for one window.open, and a "first new
+	// target" heuristic binds the fence to the wrong one, silently.
 	owner := browser.SessionID("")
 	if params.TargetInfo.OpenerID != "" {
 		d.mu.Lock()
@@ -385,7 +369,7 @@ func (d *Driver) onEvent(event cdp.Event) {
 	// A frame Chromium chose to run somewhere else. It is tied to its parent by the session the
 	// attach ARRIVED on — auto-attach is re-armed per target and flattened, so this event is
 	// delivered on the session that frames it and nowhere else. Nothing about the child's url says
-	// who framed it, and guessing from arrival order is the mistake the popup comment above records.
+	// who framed it, and arrival order is not reliable (see the popup comment above).
 	if params.TargetInfo.Type == "iframe" {
 		d.mu.Lock()
 		if known, ok := d.cdpToSession[event.Session]; ok {
@@ -404,14 +388,13 @@ func (d *Driver) onEvent(event cdp.Event) {
 		d.armFerry(ctx, params.SessionID)
 	}
 
-	// Spec §5.4: in agent mode a new target is BLOCKED, not opened and then watched. A headless
-	// popup is invisible by construction (§4.1), so there is no mode in which showing it would be
-	// honest. --block-new-web-contents already makes window.open return null; this is the second
-	// mechanism, and it is the one a test can assert without trusting a command-line flag.
+	// In agent mode a new target is BLOCKED, not opened and then watched: a headless popup is
+	// invisible by construction. --block-new-web-contents already makes window.open return null;
+	// this is the second mechanism, the one a test can assert without trusting a command-line flag.
 	//
 	// In a visible window the person's own popup is the exception: it is let through and resumed, and
-	// EndPerson closes it. The agent's popup stays closed while PAUSED (spike G4d: a resumed page has
-	// already run its first script), so that close must stay before any resume below.
+	// EndPerson closes it. The agent's popup stays closed while PAUSED (a resumed page has already
+	// run its first script), so that close must stay before any resume below.
 	if params.TargetInfo.Type == "page" && params.TargetInfo.OpenerID != "" {
 		if d.visible && owner != "" && d.personHolds(owner) {
 			d.mu.Lock()
@@ -442,9 +425,8 @@ func (d *Driver) onEvent(event cdp.Event) {
 // onDetached forgets a frame that went away.
 //
 // Without it a navigation would leave the previous document's frames on the session forever, and
-// the next snapshot would spend a round trip on each before being told the target is gone. Read as
-// bookkeeping, not as cleanup: an entry left behind does not produce a WRONG reading, it produces a
-// slower one and a growing map.
+// each snapshot would spend a round trip on them. Bookkeeping: a stale entry gives a slower reading
+// and a growing map, not a wrong one.
 func (d *Driver) onDetached(event cdp.Event) {
 	var params struct {
 		SessionID cdp.SessionID `json:"sessionId"`
@@ -479,9 +461,8 @@ func (d *Driver) Open(ctx context.Context, req browser.OpenRequest) (browser.Ses
 	if d.embedded {
 		return browser.Session{}, ErrEmbeddedOpen
 	}
-	// Before a target exists, let alone navigates. Spec §5.8 says the profile is swept "ao abrir",
-	// and the reason it is here rather than in Connect is that this is the line the requirement is
-	// actually about: nothing may render while a worker somebody else registered is still live.
+	// Before a target exists, let alone navigates: the profile is swept on open, and nothing may
+	// render while a worker somebody else registered is still live.
 	if err := d.waitForSweep(ctx); err != nil {
 		return browser.Session{}, err
 	}
@@ -528,8 +509,7 @@ func (d *Driver) arm(ctx context.Context, targetID string, cdpSession cdp.Sessio
 		return browser.Session{}, fmt.Errorf("enabling page domain: %w", err)
 	}
 	// Best effort, both of them. Without lifecycle events a wait falls back to the load event, which
-	// is earlier than it should be but is not wrong; refusing to open over it would trade a real
-	// capability for a better wait.
+	// is earlier than it should be but not wrong.
 	_, _ = d.conn.Call(ctx, cdpSession, "Page.setLifecycleEventsEnabled", map[string]any{"enabled": true})
 	d.watchCSP(ctx, cdpSession)
 	// Before the navigation, because the shim has to be in place before the document that will use
@@ -609,7 +589,7 @@ func (d *Driver) arm(ctx context.Context, targetID string, cdpSession cdp.Sessio
 				ID:           id,
 				Mode:         entry.mode,
 				RequestedURL: entry.requested,
-				Refusal:      &browser.Refusal{Consequence: refused.Consequence, Detail: refused.Detail},
+				Refusal:      &browser.Refusal{Consequence: refused.Consequence, Detail: refused.Detail, Origin: refused.Origin},
 			}, nil
 		}
 		return browser.Session{}, fmt.Errorf("navigating to %s: %s", url, outcome.ErrorText)
@@ -660,9 +640,9 @@ func (d *Driver) statusOf(entry *session) int {
 
 // readTargetInfo asks the browser where the target actually ended up.
 //
-// Not cosmetic: spec §5.3 makes the trust decision a conjunction over the requested url AND the
-// final one, and a redirect is the case that rule exists for. Reporting back the url we asked for
-// would make that decision impossible to take, and would do it while looking correct.
+// Not cosmetic: the trust decision is a conjunction over the requested url AND the final one, and a
+// redirect is the case that rule exists for. Reporting back the url we asked for would look correct
+// and make that decision impossible.
 func (d *Driver) readTargetInfo(ctx context.Context, entry *session) {
 	result, err := d.conn.Call(ctx, cdp.BrowserSession, "Target.getTargetInfo", map[string]any{
 		"targetId": entry.target,
@@ -695,8 +675,8 @@ type attachment struct {
 // createPage opens a blank target and returns it once it is attached.
 //
 // Blank, and navigated afterwards. Creating the target with the destination url would race the
-// interception: the target would begin loading before there is a session to answer for it. Spec §5.4
-// calls that window TOCTOU, and this is the shape of code that closes it.
+// interception: the target would begin loading before there is a session to answer for it (a
+// TOCTOU window).
 func (d *Driver) createPage(ctx context.Context) (string, cdp.SessionID, error) {
 	attached := make(chan attachment, 4)
 	cancel := d.conn.OnEvent(func(event cdp.Event) {
@@ -776,6 +756,9 @@ func (d *Driver) lookup(id browser.SessionID) (*session, error) {
 	if !ok {
 		return nil, browser.ErrNoSuchSession
 	}
+	if d.owner != nil {
+		d.owner.touch()
+	}
 	return entry, nil
 }
 
@@ -807,18 +790,17 @@ func (d *Driver) Screenshot(ctx context.Context, id browser.SessionID) ([]byte, 
 
 // Handoff marks the session as the person's.
 //
-// The relaunch itself belongs to the núcleo, not here: spec §4.2 says the process is discarded and
-// a headful one is started over the SAME profile, and this driver does not know where profiles live
-// — deliberately, since that is the boundary the whole pillar holds. What this does is close the
-// agent's session gracefully, because the spike measured that a hard kill loses the last writes to
-// the profile, and the profile is the identity the person is about to use.
+// The relaunch itself belongs to the núcleo, not here: the process is discarded and a headful one is
+// started over the SAME profile, and this driver deliberately does not know where profiles live.
+// What this does is close the agent's session gracefully, because a hard kill loses the last writes
+// to the profile, which is the identity the person is about to use.
 func (d *Driver) Handoff(ctx context.Context, id browser.SessionID, reason string) (browser.HandoffTicket, error) {
 	entry, err := d.lookup(id)
 	if err != nil {
 		return browser.HandoffTicket{}, err
 	}
-	// Under the lock, because Act reads it. Spec §4.4 rule 1 makes this write the thing that stops
-	// the agent, and a stop that races the act it is stopping is not one.
+	// Under the lock, because Act reads it: this write is what stops the agent, and a stop that
+	// races the act it is stopping is not one.
 	d.mu.Lock()
 	entry.mode = browser.ModeHuman
 	final := entry.final
@@ -833,6 +815,10 @@ func (d *Driver) Handoff(ctx context.Context, id browser.SessionID, reason strin
 
 // Close ends one session's target.
 func (d *Driver) Close(ctx context.Context, id browser.SessionID) error {
+	// The owner's tab is not ours to close: closing the session lets go of it, human-marked or not.
+	if d.owner != nil {
+		return d.detachOwner(ctx, id)
+	}
 	entry, err := d.lookup(id)
 	if err != nil {
 		return err

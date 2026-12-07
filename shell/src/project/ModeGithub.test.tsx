@@ -73,13 +73,13 @@ async function pressTwice(scope: HTMLElement, name: string, armed: string | RegE
  * Waits for the button, because the section draws it only once its lists have been read.
  */
 async function openRuleForm(): Promise<HTMLElement> {
-  fireEvent.click(await screen.findByRole("button", { name: "add a rule" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Add a rule" }));
   return screen.getByRole("form", { name: "Add a rule" });
 }
 
 /** Open the landing target form, closed behind `add a landing target` until asked for. */
 async function openTargetForm(): Promise<HTMLElement> {
-  fireEvent.click(await screen.findByRole("button", { name: "add a landing target" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Add a landing target" }));
   return screen.getByRole("form", { name: "Add a landing target" });
 }
 
@@ -128,17 +128,12 @@ function open(overrides: Partial<ModeGithubState> = {}): ModeGithubState {
 
 describe("what runs on its own", () => {
   /**
-   * **The assertion the design argues hardest for.**
+   * What is outside the ceiling is drawn as a fact, not a control. `declarable: false` is a
+   * fact about the build (no route, file or owner can change it), so the row carries the
+   * operation's name and nothing anybody can press.
    *
-   * §5.2: *"o que está fora do tecto é desenhado como facto e não como controlo … uma caixa que não
-   * funcionasse seria uma mentira sobre quem decide"*. `declarable: false` is a fact about the
-   * build — the compiled ceilings do not admit the operation, and no route, no file and no owner
-   * can change that — so the row must carry the operation's name and nothing anybody can press.
-   *
-   * Asserted as the ABSENCE of any control inside the row, and not as a snapshot: a snapshot goes
-   * green on whatever is rendered, including a disabled checkbox, which is precisely the lie this
-   * rule forbids. A disabled control still says "this is a switch, and it is off" — the truth is
-   * that there is no switch.
+   * Asserted as the ABSENCE of any control inside the row, not as a snapshot: a snapshot passes
+   * on a disabled checkbox, which still says "this is a switch, and it is off".
    */
   it("folds the operations this build does not allow into one quiet line", async () => {
     open();
@@ -155,7 +150,8 @@ describe("what runs on its own", () => {
     const outside = region.querySelectorAll(".ws-outside");
     expect(outside).toHaveLength(1);
     const line = outside[0] as HTMLElement;
-    expect(line.textContent).toContain("not allowed by this build");
+    expect(line.textContent).toContain("Not in build");
+    expect(line.querySelector("[title]")?.getAttribute("title")).toMatch(/not allowed by this build/i);
     const mono = [...line.querySelectorAll("span.font-mono")].map((span) => span.textContent);
     expect(mono).toContain("run_logs");
     expect(mono).toContain("api_read");
@@ -164,7 +160,7 @@ describe("what runs on its own", () => {
 
     // The comparison that gives the assertion its teeth: an operation the ceilings DO admit keeps
     // the control the folded ones are denied, from the same list.
-    expect(within(admitted).getByRole("button", { name: "grant" })).toBeDefined();
+    expect(within(admitted).getByRole("button", { name: "Grant" })).toBeDefined();
   });
 
   /**
@@ -212,31 +208,25 @@ describe("what runs on its own", () => {
   });
 
   /**
-   * **A row the project's table holds, captioned as though it did not.**
+   * A declared row outside the ceilings must not be captioned as though the table did not hold it.
    *
-   * `GET /projects/{id}/github-ops` serves the table RAW — `try_github_ops` narrows nothing, and the
-   * route says why — while `delete_project_github_op` deliberately carries no declarability check:
-   * *"withdrawing narrows, and an operation stored before the ceilings moved still has to be
-   * removable."* **That sentence was written for this page**, and the page was not honouring it: a
-   * declared operation outside the ceilings drew the same "nothing on this machine can turn it on"
-   * as an undeclared one, with no control at all, so the owner could neither see the row nor remove
-   * it.
-   *
-   * The authority was never wrong — `Policy::for_project` narrows it away, so the operation does not
-   * run. What was wrong is that the page contradicted the table, and offered no way to make them
-   * agree.
+   * `GET /projects/{id}/github-ops` serves the table RAW, and `delete_project_github_op`
+   * deliberately has no declarability check: an operation stored before the ceilings moved still
+   * has to be removable. So the owner must be able to see and remove the row. The authority is
+   * unaffected (`Policy::for_project` narrows it away, so it does not run).
    */
   it("lets a declaration outside the ceiling be seen and withdrawn", async () => {
     const state = open({ githubOps: ["api_read"] });
 
     const row = await screen.findByRole("listitem", { name: "operation api_read" });
-    expect(row.textContent).toContain("granted here");
-    expect(row.textContent).toMatch(/it does not run/i);
+    expect(row.textContent).toContain("Granted, not in build");
+    const why = row.querySelector("[title*='granted here']")?.getAttribute("title") ?? "";
+    expect(why).toMatch(/it does not run/i);
 
     // Still never a grant: the ceilings do not admit it, so there is nothing to re-grant.
-    expect(within(row).queryByRole("button", { name: "grant" })).toBeNull();
+    expect(within(row).queryByRole("button", { name: "Grant" })).toBeNull();
 
-    fireEvent.click(within(row).getByRole("button", { name: "withdraw" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Withdraw" }));
     await waitFor(() => expect(state.githubOps).toEqual([]));
     expect(state.policyWrites[0]).toMatchObject({
       method: "DELETE",
@@ -247,10 +237,8 @@ describe("what runs on its own", () => {
   /**
    * A kind this build no longer has at all vanished from the page entirely.
    *
-   * Not the same case as an operation outside the ceilings: those are still in the catalogue, with a
-   * half to file them under. These appear in `mine.data` and in neither half — a renamed operation,
-   * one removed between versions — and a page rendering only from the catalogue dropped them
-   * silently. A row nobody can see is a row nobody can remove, and it stays in the table for ever.
+   * Unlike an operation outside the ceilings, these appear in `mine.data` and in neither catalogue
+   * half (renamed or removed between versions). A row nobody can see is a row nobody can remove.
    */
   it("shows a declaration this build no longer has, with the one gesture that removes it", async () => {
     const state = open({ githubOps: ["an_op_this_build_no_longer_has"] });
@@ -258,7 +246,7 @@ describe("what runs on its own", () => {
     const row = await screen.findByRole("listitem", {
       name: "operation an_op_this_build_no_longer_has",
     });
-    fireEvent.click(within(row).getByRole("button", { name: "withdraw" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Withdraw" }));
 
     await waitFor(() => expect(state.githubOps).toEqual([]));
   });
@@ -266,9 +254,8 @@ describe("what runs on its own", () => {
   /**
    * The state is a word, and the human name stands beside the id.
    *
-   * These were checkboxes whose only label was `pr_list`. The row now says what the operation
-   * does, and says in words whether runs do it without asking — a state a screen reader reads out
-   * rather than a tick it has to be told the meaning of.
+   * The row says what the operation does and, in words, whether runs do it without asking: a state
+   * a screen reader reads out rather than a tick.
    */
   it("says which operations run without asking, and names each in words", async () => {
     open({ githubOps: ["run_list"] });
@@ -276,33 +263,32 @@ describe("what runs on its own", () => {
     const declared = await screen.findByRole("listitem", { name: "operation run_list" });
     expect(declared.textContent).toContain("list recent CI runs");
     expect(declared.textContent).toContain("without asking");
-    expect(within(declared).getByRole("button", { name: "withdraw" })).toBeDefined();
+    expect(within(declared).getByRole("button", { name: "Withdraw" })).toBeDefined();
 
     const not = screen.getByRole("listitem", { name: "operation pr_list" });
     expect(not.textContent).toContain("asks first");
-    expect(within(not).getByRole("button", { name: "grant" })).toBeDefined();
+    expect(within(not).getByRole("button", { name: "Grant" })).toBeDefined();
   });
 
   /**
    * **Widening costs two presses, and the first one writes nothing.**
    *
    * A grant widens what every run already working in the project may do, from its next command.
-   * It used to be one tick, as light as withdrawing — the page said "this is a live control" and
-   * then treated it as a preference. The first press arms and names what is about to be widened;
-   * only the second writes. And the row, not the section, is what waits and what says it happened.
+   * The first press arms and names what is about to be widened; only the second writes. The row,
+   * not the section, is what waits and what says it happened.
    */
   it("grants an operation only on the second press, and says so on the row", async () => {
     const state = open();
 
     const row = await screen.findByRole("listitem", { name: "operation pr_list" });
-    fireEvent.click(within(row).getByRole("button", { name: "grant" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Grant" }));
 
     // Armed, and saying what it will do, with nothing sent.
-    expect(within(row).getByRole("button", { name: "grant without asking · pr_list" })).toBeDefined();
+    expect(within(row).getByRole("button", { name: "Grant without asking · pr_list" })).toBeDefined();
     expect(state.policyWrites).toEqual([]);
 
     await afterDwell();
-    fireEvent.click(within(row).getByRole("button", { name: "grant without asking · pr_list" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Grant without asking · pr_list" }));
 
     await waitFor(() => expect(state.githubOps).toEqual(["pr_list"]));
     expect(state.policyWrites[0]).toMatchObject({
@@ -322,7 +308,7 @@ describe("what runs on its own", () => {
     const state = open({ githubOps: ["run_list"] });
 
     const row = await screen.findByRole("listitem", { name: "operation run_list" });
-    fireEvent.click(within(row).getByRole("button", { name: "withdraw" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Withdraw" }));
 
     await waitFor(() => expect(state.githubOps).toEqual([]));
     expect(state.policyWrites[0]).toMatchObject({ method: "DELETE", body: { op_kind: "run_list" } });
@@ -331,15 +317,14 @@ describe("what runs on its own", () => {
   /**
    * A refusal lands on the row it is about.
    *
-   * It used to arrive at the foot of the section, below every row, saying nothing about which of
-   * them had been refused — somebody who had just pressed two grants could not tell which one the
-   * núcleo turned down.
+   * Not at the foot of the section, where nobody could tell which of two pressed grants was
+   * refused.
    */
   it("puts a refusal inside the row that earned it", async () => {
     open({ policyRefusal: { status: 423, code: "kill_switch", detail: "" } });
 
     const row = await screen.findByRole("listitem", { name: "operation pr_list" });
-    await pressTwice(row, "grant", "grant without asking · pr_list");
+    await pressTwice(row, "Grant", "Grant without asking · pr_list");
 
     // The refusal is a toast now, so the row keeps its footprint.
     await waitFor(() => expect(toastText()).toContain("kill_switch"));
@@ -361,12 +346,12 @@ describe("what runs on its own", () => {
 
     const row = await screen.findByRole("listitem", { name: "operation pr_list" });
     await waitFor(() =>
-      expect(within(row).getByRole("button", { name: "grant" }).getAttribute("aria-disabled")).toBe(
+      expect(within(row).getByRole("button", { name: "Grant" }).getAttribute("aria-disabled")).toBe(
         "true",
       ),
     );
-    fireEvent.click(within(row).getByRole("button", { name: "grant" }));
-    expect(within(row).queryByRole("button", { name: /grant without asking/ })).toBeNull();
+    fireEvent.click(within(row).getByRole("button", { name: "Grant" }));
+    expect(within(row).queryByRole("button", { name: /Grant without asking/ })).toBeNull();
     expect(state.policyWrites).toEqual([]);
   });
 
@@ -396,9 +381,11 @@ describe("what runs on its own", () => {
     const reads = screen.getByText(/Used the next time an agent types gh/i);
     expect(reads.textContent).toMatch(/while GitHub is switched on for this machine/i);
 
-    // Where that switch lives is one press away, not a line every opening has to read past.
+    // Where that switch lives is behind the section's ⓘ, not a line every opening has to read past.
     const section = screen.getByRole("region", { name: "GitHub operations without asking" });
-    fireEvent.click(within(section).getAllByRole("button", { name: "why?" })[0]);
+    expect(
+      within(section).getByRole("button", { name: "About GitHub operations without asking" }),
+    ).toBeTruthy();
     expect(section.textContent).toContain("~/.nucleos/github.yaml");
   });
 
@@ -424,7 +411,7 @@ describe("what the queue may do on its own", () => {
     open();
 
     const section = await screen.findByRole("region", { name: "Git operations the queue may perform" });
-    const grants = await within(section).findAllByRole("button", { name: "grant" });
+    const grants = await within(section).findAllByRole("button", { name: "Grant" });
 
     expect(grants).toHaveLength(6);
     expect(
@@ -440,13 +427,13 @@ describe("what the queue may do on its own", () => {
     const push = await within(section).findByRole("listitem", { name: "git operation push" });
     expect(push.textContent).toContain("push to the remote");
 
-    await pressTwice(push, "grant", "grant without asking · push");
+    await pressTwice(push, "Grant", "Grant without asking · push");
     await waitFor(() => expect(state.gitOps).toEqual(["merge", "push"]));
 
     fireEvent.click(
       within(within(section).getByRole("listitem", { name: "git operation merge" })).getByRole(
         "button",
-        { name: "withdraw" },
+        { name: "Withdraw" },
       ),
     );
     await waitFor(() => expect(state.gitOps).toEqual(["push"]));
@@ -472,14 +459,14 @@ describe("what the queue may do on its own", () => {
     const row = await within(section).findByRole("listitem", { name: "git operation cherry-pick" });
 
     expect(row.textContent).toContain("cherry-pick");
-    expect(within(row).queryByRole("button", { name: "grant" })).toBeNull();
-    expect(within(row).getByRole("button", { name: "withdraw" })).toBeDefined();
+    expect(within(row).queryByRole("button", { name: "Grant" })).toBeNull();
+    expect(within(row).getByRole("button", { name: "Withdraw" })).toBeDefined();
   });
 });
 
 describe("what the worktrees may run", () => {
   /**
-   * §5.3 asks for the precedence *on the page* and not only in the code, and the reason is that the
+   * The precedence has to be *on the page* and not only in the code, and the reason is that the
    * two lists are not mirror images: somebody reading them as two ends of one switch writes an
    * `allow` expecting it to lift a refusal.
    */
@@ -498,9 +485,9 @@ describe("what the worktrees may run", () => {
     expect(said).toContain("compiled into the background service");
     expect(said).toMatch(/never lifts a refusal/i);
 
-    // And the worked example, one press away.
+    // And the worked example, behind the same ⓘ.
     const region = screen.getByRole("region", { name: "What the worktrees may run" });
-    fireEvent.click(within(region).getAllByRole("button", { name: "why?" })[0]);
+    expect(within(region).getByRole("button", { name: "About What the worktrees may run" })).toBeTruthy();
     expect(region.textContent).toContain("rm -rf /");
   });
 
@@ -526,11 +513,10 @@ describe("what the worktrees may run", () => {
   /**
    * The caption is the day the prefix was FIRST declared, in the daemon's own spelling.
    *
-   * `DO UPDATE` sets `verdict` and `note` and leaves `created_at` alone, so a rule re-verdicted
-   * this morning still carries the day somebody wrote it down — and "edited" would be inventing a
-   * fact the daemon does not hold. The text is SQLite's `datetime('now')`, space-separated and not
-   * RFC 3339, so it is split and never parsed: a `new Date(…)` would have rendered a locale
-   * spelling or `Invalid Date`, and this assertion is what tells the two apart.
+   * `DO UPDATE` leaves `created_at` alone, so a re-verdicted rule still carries the day it was
+   * first written, and "edited" would invent a fact the daemon does not hold. The text is SQLite's
+   * `datetime('now')`, space-separated and not RFC 3339, so it is split and never parsed: a
+   * `new Date(…)` would render a locale spelling or `Invalid Date`.
    */
   it("captions a rule with the day it was declared, in the daemon's own spelling", async () => {
     open({ shellRules: [shellRule({ prefix: "npm ci" })] });
@@ -544,13 +530,10 @@ describe("what the worktrees may run", () => {
   });
 
   /**
-   * **The trap `Note` exists to close, asserted at the one gesture that walks into it.**
-   *
-   * `POST .../shell-rules` rewrites `verdict` AND `note` from what it is sent, deliberately and not
-   * as an oversight — a note that fell back to the stored one could never be removed. So a page
-   * flipping a verdict with only `{prefix, verdict}` gets a 204 and silently discards the
-   * justification, which migration 0128 calls the table's only defence against a list nobody can
-   * explain six months later.
+   * `POST .../shell-rules` rewrites `verdict` AND `note` from what it is sent, deliberately (a
+   * note that fell back to the stored one could never be removed). So flipping a verdict with only
+   * `{prefix, verdict}` gets a 204 and silently discards the justification, the table's only
+   * defence against a list nobody can explain later.
    */
   it("keeps a rule's justification when its verdict is flipped", async () => {
     const state = open({
@@ -560,7 +543,7 @@ describe("what the worktrees may run", () => {
     });
 
     const row = await screen.findByRole("listitem", { name: "rule npm ci" });
-    fireEvent.click(within(row).getByRole("button", { name: "refuse it instead" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Refuse it instead" }));
 
     await waitFor(() => expect(state.policyWrites).toHaveLength(1));
     expect(state.policyWrites[0].body).toEqual({
@@ -587,7 +570,7 @@ describe("what the worktrees may run", () => {
     const state = open({ shellRules: [shellRule({ prefix: "npm ci", note: null })] });
 
     const row = await screen.findByRole("listitem", { name: "rule npm ci" });
-    fireEvent.click(within(row).getByRole("button", { name: "refuse it instead" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Refuse it instead" }));
 
     await waitFor(() => expect(state.policyWrites).toHaveLength(1));
     expect(state.policyWrites[0].body).toEqual({
@@ -610,7 +593,7 @@ describe("what the worktrees may run", () => {
 
     expect(screen.getByText(/is already declared as/i).textContent).toContain("erases");
 
-    fireEvent.click(screen.getByRole("button", { name: "keep its justification" }));
+    fireEvent.click(screen.getByRole("button", { name: "Keep its justification" }));
     expect(screen.getByLabelText<HTMLInputElement>("Why it is here").value).toBe(
       "the gate needs it",
     );
@@ -619,10 +602,9 @@ describe("what the worktrees may run", () => {
   /**
    * **A refusal's own sentence reaches the screen, verbatim.**
    *
-   * `unmatchable_prefix` names the prefix, says why an `allow` of that shape would be stored and
-   * never fire, and tells the owner the same prefix declared as a `deny` WOULD be enforced. No
-   * sentence this page could write would be better, so it writes none — and the test is what stops
-   * somebody adding one later.
+   * `unmatchable_prefix` names the prefix, says why an `allow` of that shape would never fire, and
+   * that a `deny` WOULD be enforced. The page writes no sentence of its own, and this test stops
+   * somebody adding one.
    */
   it("puts the núcleo's own words on screen when a prefix could never be allowed", async () => {
     const detail =
@@ -634,7 +616,7 @@ describe("what the worktrees may run", () => {
     await openRuleForm();
     const box = screen.getByLabelText("Command prefix");
     fireEvent.change(box, { target: { value: "ls | sh" } });
-    await pressTwice(document.body, "allow it here", "allow without asking · ls | sh");
+    await pressTwice(document.body, "Allow it here", "Allow without asking · ls | sh");
 
     const note = await screen.findByText(detail);
     expect(note).toBeDefined();
@@ -657,7 +639,7 @@ describe("what the worktrees may run", () => {
     await openRuleForm();
     const box = screen.getByLabelText("Command prefix");
     fireEvent.change(box, { target: { value: "bash scripts/gates.sh" } });
-    await pressTwice(document.body, "allow it here", "allow without asking · bash scripts/gates.sh");
+    await pressTwice(document.body, "Allow it here", "Allow without asking · bash scripts/gates.sh");
 
     const note = (await screen.findByText(/is not blocked/i)).closest(".ui-toast") as HTMLElement;
     expect(note.textContent).toContain("kill_switch");
@@ -668,17 +650,13 @@ describe("what the worktrees may run", () => {
   /**
    * **Two rules may share a prefix, and they are two rows.**
    *
-   * The núcleo's unique index is `(project_id, tool, prefix)`: `deny migrations` is a command
-   * nobody may run here and `deny Edit migrations` is a directory nothing may write into, and a
-   * project may hold both. Drawn on the prefix alone they are one name given to two rows — React
-   * resolves the duplicate key by drawing one of them, and a screen reader is handed "rule
-   * migrations" twice with nothing to choose by.
+   * The núcleo's unique index is `(project_id, tool, prefix)`: `deny migrations` is a command and
+   * `deny Edit migrations` a directory, and a project may hold both. Keyed on the prefix alone
+   * React would draw only one, and a screen reader would hear "rule migrations" twice.
    *
-   * **The second rule is DECLARED here rather than seeded, and that is the point of the test.** A
-   * seeded pair only proves the page can render two rows it was handed. Writing one through the
-   * form puts the fake daemon's identity rule under test as well, and a fake that identified a rule
-   * by its folded prefix alone silently overwrote the other one — which would leave every
-   * assertion in this section resting on a list the daemon would never have served.
+   * **The second rule is DECLARED here rather than seeded**, which also puts the fake daemon's
+   * identity rule under test (a fake keyed on the folded prefix alone would overwrite the other
+   * rule and serve a list the real daemon never would).
    */
   it("draws a rule about a tool and a rule about a command of that name as two rows", async () => {
     const state = open({
@@ -695,7 +673,7 @@ describe("what the worktrees may run", () => {
     fireEvent.change(screen.getByLabelText("Why it is here"), {
       target: { value: "nothing writes a migration by hand" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "refuse it here" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refuse it here" }));
 
     await waitFor(() => expect(state.shellRules).toHaveLength(2));
 
@@ -713,14 +691,12 @@ describe("what the worktrees may run", () => {
   });
 
   /**
-   * **The flip is not offered on a rule about a tool**, because its opposite is the one verdict the
-   * route refuses. `post_project_shell_rule` answers `unenforceable_allow` to an `allow` beside a
-   * tool — the write chain in `classifier::classify` has no allow side to reach — so a control here
-   * would be a request the page knows will fail, and a refusal on screen that says nothing about
-   * anything the owner did.
+   * **The flip is not offered on a rule about a tool**: its opposite is the one verdict the route
+   * refuses. `post_project_shell_rule` answers `unenforceable_allow` to an `allow` beside a tool
+   * (the write chain in `classifier::classify` has no allow side), so a control would be a
+   * request the page knows will fail.
    *
-   * Asserted as ABSENT and not as disabled, for §5.2's reason three sections up: a disabled control
-   * still says "this is a switch, and it is off". The truth is that a write rule has one verdict.
+   * Asserted as ABSENT, not disabled, for the reason above: a write rule has one verdict.
    */
   it("does not offer to flip a rule about a tool, the way it does for a command", async () => {
     open({
@@ -733,39 +709,38 @@ describe("what the worktrees may run", () => {
     const write = await screen.findByRole("listitem", { name: "rule Edit writing to migrations" });
     expect(within(write).queryByRole("button", { name: /instead/ })).toBeNull();
     // Withdrawing it is still offered: a refusal a project can never remove is a different problem.
-    expect(within(write).getByRole("button", { name: "withdraw" })).toBeDefined();
+    expect(within(write).getByRole("button", { name: "Withdraw" })).toBeDefined();
 
     // And the command rule beside it keeps the gesture, so this is about the KIND of rule and not
     // about the section having lost its controls.
     const command = screen.getByRole("listitem", { name: "rule git push" });
-    expect(within(command).getByRole("button", { name: "allow it instead" })).toBeDefined();
+    expect(within(command).getByRole("button", { name: "Allow it instead" })).toBeDefined();
   });
 
   /**
    * Choosing a tool makes `allow` unreachable in the form, and not merely refused on submit.
    *
-   * A rule about a tool can only deny. Leaving the button and letting the 422 explain would be
-   * teaching the rule by refusal, one owner at a time; taking the control away and saying why is
-   * the same fact stated before anybody spends a request on it.
+   * A rule about a tool can only deny. Taking the control away and saying why beats letting the
+   * 422 teach the rule by refusal.
    */
   it("takes the allow away when the rule is about a tool, and says why", async () => {
     open();
 
     await openRuleForm();
     const kind = screen.getByLabelText("What this rule is about");
-    expect(screen.getByRole("button", { name: "allow it here" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Allow it here" })).toBeDefined();
 
     fireEvent.change(kind, { target: { value: "Edit" } });
 
-    expect(screen.queryByRole("button", { name: "allow it here" })).toBeNull();
-    expect(screen.getByRole("button", { name: "refuse it here" })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Allow it here" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Refuse it here" })).toBeDefined();
     // The reason stands in its place, which is what stops this reading as a missing feature.
-    expect(screen.getByText(/can only refuse/i)).toBeDefined();
+    expect(screen.getByText("Refuse only")).toBeDefined();
 
     // Back to a command, and the widening half returns — the control is about the kind of rule
     // being written and not a switch somebody turned off for the session.
     fireEvent.change(kind, { target: { value: "" } });
-    expect(screen.getByRole("button", { name: "allow it here" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Allow it here" })).toBeDefined();
   });
 
   /**
@@ -791,13 +766,10 @@ describe("what the worktrees may run", () => {
   });
 
   /**
-   * **A refusal this form can no longer provoke still reaches the screen in the daemon's words.**
-   *
-   * `unenforceable_allow` is the one the tool choice above exists to make unreachable — but the
-   * route is the authority and not this page, and a rule declared from anywhere else, or a control
-   * somebody adds later, can still earn it. `RefusalNote` prefers a NAMED sentence over the
-   * daemon's detail, so page copy for this code would not add to it: it would hide the half that
-   * says what would work instead. This is the test that stops somebody writing one.
+   * `unenforceable_allow` is the one the tool choice above makes unreachable from this form, but
+   * the route is the authority and another caller can still earn it. `RefusalNote` prefers a NAMED
+   * sentence over the daemon's detail, so page copy for this code would hide the half that says
+   * what would work instead. This test stops somebody writing one.
    */
   it("keeps the núcleo's own sentence about an allow that names a tool", async () => {
     const detail =
@@ -811,7 +783,7 @@ describe("what the worktrees may run", () => {
       target: { value: "Edit" },
     });
     fireEvent.change(screen.getByLabelText("Path prefix"), { target: { value: ".ai" } });
-    fireEvent.click(screen.getByRole("button", { name: "refuse it here" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refuse it here" }));
 
     expect(await screen.findByText(detail)).toBeDefined();
     // The name travels with it: it is the string that survives a rewording of the sentence.
@@ -835,20 +807,36 @@ describe("what the worktrees may run", () => {
     expect(refused.closest("div")?.textContent).toContain("Refused");
   });
 
+  it("folds a long group behind a count, and filters it once shown", async () => {
+    open({
+      shellRules: Array.from({ length: 12 }, (_, i) =>
+        shellRule({ prefix: `tool-${i}`, verdict: "allow" }),
+      ),
+    });
+
+    const show = await screen.findByRole("button", { name: "Show" });
+    expect(screen.queryByRole("listitem", { name: "rule tool-3" })).toBeNull();
+    expect(show.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(show);
+    expect(screen.getByRole("listitem", { name: "rule tool-3" })).toBeDefined();
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter allowed rules" }), {
+      target: { value: "tool-11" },
+    });
+    expect(screen.getAllByRole("listitem", { name: /^rule tool-/ })).toHaveLength(1);
+    expect(screen.getByRole("listitem", { name: "rule tool-11" })).toBeDefined();
+  });
+
   /**
    * **A served `allow` beside a tool is drawn as the dead letter it is, not as a permission.**
    *
-   * The route refuses one at the door with `unenforceable_allow`, so this row cannot be WRITTEN
-   * from the page — and it can still be READ from it. `project_policy::declared_shell_rules` serves
-   * the table whole on purpose, and a row older than that guard, or written out of band, or landed
-   * by a migration, comes back with the rest. The deciding read drops it with a `tracing::warn!`
-   * nobody standing at a screen will ever see.
-   *
-   * Which is exactly why the screen has to say it. Drawn with the fixed "may not write to" phrase,
-   * this row sat in the **Allowed** panel wearing a refusal's words: a rule that decides nothing,
-   * shown as one in force, in the list of permissions. Seeded and not declared, because declaring
-   * it is the thing the núcleo correctly makes impossible — the fixture is the table's row, which
-   * is what this page is given.
+   * The route refuses one with `unenforceable_allow`, so it cannot be WRITTEN from the page, but
+   * `project_policy::declared_shell_rules` serves the table whole, so an older or out-of-band row
+   * can still be READ. The deciding read drops it with a `tracing::warn!` nobody sees, so the
+   * screen has to say it: with the fixed "may not write to" phrase it would sit in the **Allowed**
+   * panel as a rule in force that decides nothing. Seeded, not declared, because declaring it is
+   * what the núcleo correctly refuses.
    */
   it("says nothing enforces a served allow that names a tool, and keeps it withdrawable", async () => {
     open({
@@ -869,7 +857,7 @@ describe("what the worktrees may run", () => {
 
     // And it is the owner's to remove — a row that decides nothing and cannot be withdrawn is the
     // same problem one move further on, and filtering it out of the list would be that too.
-    expect(within(stranded).getByRole("button", { name: "withdraw" })).toBeDefined();
+    expect(within(stranded).getByRole("button", { name: "Withdraw" })).toBeDefined();
 
     // The ordinary permission beside it is untouched: this is about the KIND of row, and not about
     // the Allowed panel having learned to disclaim everything in it.
@@ -880,20 +868,11 @@ describe("what the worktrees may run", () => {
   /**
    * **The caption over a list promises only what every row under it keeps.**
    *
-   * "Never runs here, and never written to — whatever the compiled lists would have said" sat over
-   * a list holding both kinds of rule, and the second half is not a property of the list. A write
-   * rule is gated on `classifier::WRITE_TOOLS`, the file-writing tools and nothing else, so it
-   * does not stop a `Bash` line redirecting into the same directory. An owner reading
-   * `deny rm -rf` under "and never written to" came away believing the path was closed to writes,
-   * which nothing on this page had said.
-   *
-   * `NotebookEdit` stood here as the example of a writing tool the list did not hold, until it
-   * joined the list on 2026-09-08. The example went and the assertions did not move, which is
-   * the evidence that this test was written about the caption and not about the roster.
-   *
-   * So the guarantee moved onto the row, where the tool is, and the caption keeps what survives
-   * across the list. The wording is pinned because it is the whole of the fix: a caption is the one
-   * thing on this page that is read as a promise over rows nobody scrolled to.
+   * "Never written to" is not a property of a list holding both kinds of rule: a write rule is
+   * gated on `classifier::WRITE_TOOLS`, the file-writing tools only, so it does not stop a `Bash`
+   * line redirecting into the same directory. The guarantee therefore lives on the row, where the
+   * tool is, and the caption keeps only what holds across the list. The wording is pinned because
+   * a caption is read as a promise over rows nobody scrolled to.
    */
   it("does not promise over the whole refused list what only a tool row can give", async () => {
     open({
@@ -934,13 +913,13 @@ describe("where the work lands", () => {
       name: "land target the integration branch",
     });
     expect(always.textContent).toContain("master");
-    expect(always.textContent).toContain("always admissible");
+    expect(always.querySelector("[title*='always admissible' i]")).not.toBeNull();
     expect(within(always).queryByRole("button")).toBeNull();
 
     // A declared target IS closable, from the same list, which is what makes the absence above a
     // decision rather than an omission.
     const declared = screen.getByRole("listitem", { name: "land target release/next" });
-    expect(within(declared).getByRole("button", { name: "withdraw" })).toBeDefined();
+    expect(within(declared).getByRole("button", { name: "Withdraw" })).toBeDefined();
   });
 
   it("adds a target and reads it back", async () => {
@@ -949,12 +928,12 @@ describe("where the work lands", () => {
     await openTargetForm();
     const box = screen.getByLabelText("Branch");
     fireEvent.change(box, { target: { value: "release/next" } });
-    fireEvent.click(screen.getByRole("button", { name: "add" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
 
     await waitFor(() => expect(state.landTargets).toEqual(["release/next"]));
   });
 
-  /** A form, so Enter adds — the field was a dead end for anybody not reaching for the mouse. */
+  /** A form, so Enter adds. */
   it("adds a target when Enter is pressed in the field", async () => {
     const state = open();
 
@@ -969,20 +948,13 @@ describe("where the work lands", () => {
   /**
    * **The branch a landing goes to, not the one the checkout is standing on.**
    *
-   * This is the defect `land.rs` exists to abolish, reappearing in the page that reports on it. The
-   * panel used to fill this line from `GET /projects/{id}/branches` —
-   * `inspect::Branches::integration`, which is `current_branch(project_root)`, and whose own doc in
-   * the núcleo says the 2026-08-27 design killed that read *"precisely because a checkout parked on
-   * the wrong branch silently redirected every landing"*.
-   *
-   * The case is ordinary: any project whose main clone the owner has checked out onto a feature
-   * branch. Both sentences on the panel were then false in both directions — the branch named is
-   * refused by name (`parked is not among the landing targets recorded for alpha`), and the branch
-   * that IS admissible appeared nowhere.
+   * Not `GET /projects/{id}/branches` (`inspect::Branches::integration` is `current_branch`): a
+   * checkout parked on the wrong branch would silently redirect every landing, the defect `land.rs`
+   * exists to abolish. With a feature branch checked out, the branch named would be refused by
+   * name and the admissible one would appear nowhere.
    *
    * So the fixture makes the two disagree on purpose, and the assertion is a pair: the declared
-   * branch is there AND the parked one is absent. Asserting only the first would pass on a panel
-   * that showed both.
+   * branch is there AND the parked one is absent (the first alone passes on a panel showing both).
    */
   it("names the declared integration branch, not the branch the checkout is parked on", async () => {
     open({
@@ -994,7 +966,7 @@ describe("where the work lands", () => {
       name: "land target the integration branch",
     });
     expect(always.textContent).toContain("master");
-    expect(always.textContent).toContain("always admissible");
+    expect(always.querySelector("[title*='always admissible' i]")).not.toBeNull();
     expect(always.textContent).not.toContain("parked");
   });
 
@@ -1027,7 +999,7 @@ describe("where the work lands", () => {
     expect(always.textContent).toMatch(sentence);
     // The claim that must not be borrowed. A branch is named in two of these three and captioned
     // admissible in none of them.
-    expect(always.textContent).not.toContain("always admissible");
+    expect(always.querySelector("[title*='always admissible' i]")).toBeNull();
     if (named !== null) expect(always.textContent).toContain(named);
   });
 });
@@ -1036,15 +1008,13 @@ describe("the remote", () => {
   /**
    * The section, once whatever it is going to say has settled.
    *
-   * Waiting on the absence of "asking" rather than on the presence of any particular sentence,
-   * because this section has three reads in flight at once — the mapping and two listings — and a
-   * helper that waited for one of them would let a test assert against a panel still loading. The
-   * idle button says "ask again", which does not match; the fetching one says "asking GitHub…",
-   * which does.
+   * Waits on the absence of "asking" rather than a particular sentence, because three reads (the
+   * mapping and two listings) are in flight and waiting on one would assert against a panel still
+   * loading. The idle button says "ask again", which does not match; the fetching one says "asking
+   * GitHub…", which does.
    *
-   * Both loading lines are named rather than matching "asking" alone, because the advice this
-   * section gives about a missing token ends *"asking again is all this needs"* — a looser guard
-   * waits for a sentence that is the settled answer.
+   * Both loading lines are named rather than matching "asking" alone, because the missing-token
+   * advice ends *"asking again is all this needs"*, a settled answer.
    */
   async function remote(): Promise<HTMLElement> {
     const region = await screen.findByRole("region", { name: "The remote" });
@@ -1058,9 +1028,8 @@ describe("the remote", () => {
    * The mapping is the fact this section waited on, and this is the assertion that it is used.
    *
    * The repository sent to `POST /github/requests` must be the one the daemon named. A page that
-   * worked it out for itself — chaining `GET /projects/detect` and parsing the URL into a slug — is
-   * exactly what was refused, and the failure it would cause is invisible on screen: somebody else's
-   * pull requests, under this project's name, with nothing anywhere saying so.
+   * parsed the URL into a slug itself could show somebody else's pull requests under this
+   * project's name, invisibly.
    */
   it("reads the two listings against the repository the núcleo named", async () => {
     const state = open();
@@ -1080,12 +1049,10 @@ describe("the remote", () => {
   /**
    * **`gh`'s prose is rendered and never parsed**, and the assertion is the tab.
    *
-   * `--json` is in the núcleo's `REFUSED_READ_FLAGS` on purpose, and so are `--limit` and `-L`:
-   * `github.rs` grades these two reads `ReadsOwn` on the strength of `gh`'s own thirty-row cap,
-   * *"not a performance detail, it is half of this grading"*. So there is no structured form of this
-   * answer to build a table out of, and a page that wanted one would have to ask for the flag that
-   * grading depends on being refused. What is on screen is the CLI's own text, in a `pre`, whitespace
-   * intact — asserting the tab survives is asserting nobody split it into cells.
+   * `--json`, `--limit` and `-L` are in the núcleo's `REFUSED_READ_FLAGS` on purpose: `github.rs`
+   * grades these reads `ReadsOwn` on `gh`'s own thirty-row cap. So there is no structured form to
+   * build a table from; the CLI's own text is shown in a `pre`, whitespace intact, and asserting
+   * the tab survives asserts nobody split it into cells.
    */
   it("renders what gh printed, as gh printed it", async () => {
     open();
@@ -1114,17 +1081,14 @@ describe("the remote", () => {
   });
 
   /**
-   * **The assertion §5.1 argues for, five times over.**
+   * Explained, not blank (an empty panel is indistinguishable from a repository without
+   * PRs). The five states are distinct, none an error: a switched-off project has its root
+   * cleared, a checkout can be moved, only `active` insists on a repository, a local-only project
+   * is a project, and GitLab is not answered here. Collapsing them would leave one sentence for
+   * five different things to do.
    *
-   * *«Sem token ou sem `gh` encontrado, explicado e não em branco — um painel vazio é indistinguível
-   * de um repositório sem PRs»*. None of these five is an error and none of them is the same as any
-   * other: a project switched off has had its root cleared, a checkout can be moved, only `active`
-   * insists on a repository, a local-only project is a project, and a project on GitLab is not a
-   * question this app answers. A mapping that collapsed them would leave this section with one
-   * sentence for five different things to go and do.
-   *
-   * Asserted as the SENTENCE each state produces and not merely as "some text": a shared "no
-   * repository" line would satisfy a length check while being exactly the failure this forbids.
+   * Asserted as the SENTENCE each state produces, not "some text": a shared "no repository" line
+   * would satisfy a length check.
    */
   it.each([
     ["no_root", /no folder/i, /clears the root/i],
@@ -1140,7 +1104,7 @@ describe("the remote", () => {
     const section = await remote();
     expect(section.textContent).toMatch(says);
 
-    fireEvent.click(within(section).getByRole("button", { name: "why?" }));
+    fireEvent.click(within(section).getByRole("button", { name: "Why?" }));
     expect(section.textContent).toMatch(why);
 
     // And nothing was asked of GitHub, because there was nothing to ask it about. A page that sent
@@ -1149,11 +1113,10 @@ describe("the remote", () => {
   });
 
   /**
-   * No token stored — §5.1 names this case by hand, and it is a 403 nothing else can produce.
+   * No token stored — a case named by hand, and it is a 403 nothing else can produce.
    *
-   * The daemon's own sentence is the better half here and this page must not replace it: the núcleo
-   * says *where* the credential goes, which is more than any copy written in the shell would. So the
-   * advice is added to it rather than instead of it.
+   * The daemon's own sentence says *where* the credential goes, so the page's advice is added to
+   * it and never replaces it.
    */
   it("explains a missing token instead of showing two empty panels", async () => {
     open({
@@ -1175,12 +1138,11 @@ describe("the remote", () => {
   });
 
   /**
-   * `gh` not found — §5.1's other named case, and the 503 it arrives as covers two faults.
+   * `gh` not found — the other named case, and the 503 it arrives as covers two faults.
    *
-   * A switched-off pillar and a missing CLI are both 503; the núcleo keeps them apart in words and
-   * not in the status. So the page shows the daemon's sentence, which says which, and adds advice
-   * naming both places to look — rather than sniffing the prose to guess, which is the `switch` over
-   * sentences `client.ts` says never to build.
+   * A switched-off pillar and a missing CLI are both 503, told apart only in words. So the page
+   * shows the daemon's sentence and adds advice naming both places to look, rather than sniffing
+   * the prose (the `switch` over sentences `client.ts` says never to build).
    */
   it("explains a gh that is not on the daemon's PATH", async () => {
     open({
@@ -1199,13 +1161,9 @@ describe("the remote", () => {
   /**
    * A refusal this page has written no advice for still says **what the daemon said**.
    *
-   * **An alternation here was the bug hiding the bug.** This assertion used to accept either the
-   * daemon's sentence or the shared floor's, so it passed while the page was showing the floor —
-   * `RefusalNote` resolves page copy → floor → daemon prose, so handing it an empty map does not
-   * fall through to the daemon, it falls through to the FLOOR, which is vaguer by construction. A
-   * test that tolerates both outcomes of the thing it is testing is not a test.
-   *
-   * So the daemon's words are required, and the floor's are refused by name.
+   * `RefusalNote` resolves page copy, then the floor, then daemon prose, so an empty map falls
+   * through to the vaguer FLOOR, not the daemon. So the daemon's words are required and the
+   * floor's are refused by name (never accept either).
    */
   it("keeps the daemon's own sentence when it has no advice to add", async () => {
     open({
@@ -1245,12 +1203,10 @@ describe("the remote", () => {
   });
 
   /**
-   * A repository with nothing to list says so, which is the sentence §5.1 is built out of.
+   * A repository with nothing to list says so, which is the sentence the empty state is built out of.
    *
-   * *«um painel vazio é indistinguível de um repositório sem PRs»* — read in the direction it also
-   * points. This is the case where the panel is legitimately empty, and it is exactly the case that
-   * must not be drawn as an empty panel, because then nothing on screen separates it from a read
-   * that silently failed.
+   * A legitimately empty panel must not be drawn as an empty panel, or nothing separates it from a
+   * read that silently failed.
    */
   it("says a listing was empty rather than looking like one that failed", async () => {
     open({
@@ -1285,23 +1241,17 @@ describe("the remote", () => {
     const section = await remote();
     await waitFor(() => expect(state.githubReads).toHaveLength(2));
 
-    fireEvent.click(within(section).getByRole("button", { name: "ask again" }));
+    fireEvent.click(within(section).getByRole("button", { name: "Ask again" }));
     await waitFor(() => expect(state.githubReads).toHaveLength(4));
   });
 });
 
 describe("the page as a whole", () => {
   /**
-   * **§5.1's rule applied to the three sections that actually decide authority.**
-   *
-   * *«um painel vazio é indistinguível de um repositório sem PRs»* — and a guard written as
-   * `data === undefined` cannot tell "still loading" from "refused". With `retry: false` (the house
-   * default, argued for at every one of these hooks) the loading line was therefore permanent:
-   * three sections that govern what an autonomous run may do sat reading *"Reading this project's
-   * rules…"* for ever, with nothing on screen admitting anything had gone wrong.
-   *
-   * `try_github_ops` and `try_land_targets` were given a `Result` rather than swallowing to an empty
-   * list precisely so this could be said out loud, and the page was discarding it.
+   * The explained-not-blank rule applied to the three sections that decide authority. A guard written as
+   * `data === undefined` cannot tell "still loading" from "refused"; with `retry: false` (the
+   * house default) the loading line would be permanent. `try_github_ops` and `try_land_targets`
+   * return a `Result` precisely so the refusal can be said out loud.
    *
    * Asserted as the ABSENCE of the loading line and the presence of a refusal, because a section
    * that added an explanation *below* a permanent "Reading…" would still be lying about the state.
@@ -1326,18 +1276,16 @@ describe("the page as a whole", () => {
   /**
    * Alt-tabbing back into the tray must not spend a pair of GitHub API calls.
    *
-   * TanStack v5 refetches on window focus by default, `createAppQueryClient` does not turn it off,
-   * and `staleTime` is 0 — so the section that documents itself as *"asked once, never polled"* was
-   * running `gh` twice and `git` once on every focus event. That is polling with a different
-   * trigger, and it contradicts the page's own claim that the button is the only gesture here.
+   * TanStack v5 refetches on window focus by default and `staleTime` is 0, so without an override
+   * every focus event would run `gh` twice and `git` once: polling with a different trigger,
+   * contradicting the page's claim that the button is the only gesture here.
    */
   /**
    * Ticking a checkbox must not re-spawn `git` for a fact no declaration can change.
    *
-   * The declaration writes used to invalidate the `keys.projects.all` PREFIX, which was right while
-   * the three lists were the only things under it. `keys.projects.githubRepo` is under it now, and
-   * that read runs `git remote get-url` against the project root — so every grant and every
-   * withdrawal cost a subprocess to re-answer which repository the project is.
+   * Declaration writes must not invalidate the whole `keys.projects.all` PREFIX:
+   * `keys.projects.githubRepo` sits under it and runs `git remote get-url`, so every grant and
+   * withdrawal would cost a subprocess to re-answer which repository the project is.
    */
   it("does not re-read the repository when a declaration is written", async () => {
     open();
@@ -1348,7 +1296,7 @@ describe("the page as a whole", () => {
     const before = repoReads();
 
     const row = await screen.findByRole("listitem", { name: "operation pr_list" });
-    await pressTwice(row, "grant", "grant without asking · pr_list");
+    await pressTwice(row, "Grant", "Grant without asking · pr_list");
     await waitFor(() => expect(screen.getByRole("listitem", { name: "operation pr_list" })).toBeDefined());
     await new Promise((resolve) => setTimeout(resolve, 50));
 
@@ -1382,11 +1330,11 @@ describe("the page as a whole", () => {
 
     // One sentence on every opening, and the mechanism behind it one press away.
     const said = await screen.findByText(/very next tool call of every run already working/i);
-    const standing = screen.getByRole("group", { name: "Standing" });
-    expect(standing.contains(said)).toBe(true);
+    const autonomy = screen.getByRole("region", { name: "Autonomy" });
+    expect(autonomy.contains(said)).toBe(true);
 
-    fireEvent.click(within(standing).getByRole("button", { name: "why?" }));
-    expect(standing.textContent).toMatch(/no cache and no restart/i);
+    expect(within(autonomy).getByRole("button", { name: "About Autonomy" })).toBeTruthy();
+    expect(autonomy.textContent).toMatch(/no cache and no restart/i);
   });
 
   it("draws Autonomy first, then the five sections in the order the designs fix", async () => {
@@ -1396,12 +1344,14 @@ describe("the page as a whole", () => {
     await screen.findByRole("region", { name: "Autonomy" });
     expect(screen.getAllByRole("region").map((region) => region.getAttribute("aria-label"))).toEqual(
       [
+        // Main column (autonomy, GitHub grants), then the side column (landing, the queue, the
+        // shell rules, the remote).
         "Autonomy",
-        "The remote",
         "GitHub operations without asking",
+        "Where the work lands",
         "Git operations the queue may perform",
         "What the worktrees may run",
-        "Where the work lands",
+        "The remote",
       ],
     );
   });
@@ -1424,29 +1374,29 @@ describe("the forms stay closed until they are asked for", () => {
   it("keeps the add a rule form closed until it is asked for", async () => {
     open();
 
-    const button = await screen.findByRole("button", { name: "add a rule" });
+    const button = await screen.findByRole("button", { name: "Add a rule" });
     expect(screen.queryByRole("form", { name: "Add a rule" })).toBeNull();
 
     fireEvent.click(button);
     const form = screen.getByRole("form", { name: "Add a rule" });
 
-    fireEvent.click(within(form).getByRole("button", { name: "cancel" }));
+    fireEvent.click(within(form).getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("form", { name: "Add a rule" })).toBeNull();
-    expect(screen.getByRole("button", { name: "add a rule" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Add a rule" })).toBeDefined();
   });
 
   it("keeps the add a landing target form closed until it is asked for", async () => {
     open();
 
-    const button = await screen.findByRole("button", { name: "add a landing target" });
+    const button = await screen.findByRole("button", { name: "Add a landing target" });
     expect(screen.queryByRole("form", { name: "Add a landing target" })).toBeNull();
 
     fireEvent.click(button);
     const form = screen.getByRole("form", { name: "Add a landing target" });
 
-    fireEvent.click(within(form).getByRole("button", { name: "cancel" }));
+    fireEvent.click(within(form).getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("form", { name: "Add a landing target" })).toBeNull();
-    expect(screen.getByRole("button", { name: "add a landing target" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Add a landing target" })).toBeDefined();
   });
 
   /** What was typed is the owner's work, and a refusal must not throw it away. */
@@ -1457,7 +1407,7 @@ describe("the forms stay closed until they are asked for", () => {
     await openRuleForm();
     const box = screen.getByLabelText<HTMLInputElement>("Command prefix");
     fireEvent.change(box, { target: { value: "ls | sh" } });
-    fireEvent.click(screen.getByRole("button", { name: "refuse it here" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refuse it here" }));
 
     expect(await screen.findByText(detail)).toBeDefined();
     expect(screen.getByRole("form", { name: "Add a rule" })).toBeDefined();
@@ -1469,7 +1419,7 @@ describe("the forms stay closed until they are asked for", () => {
 
     await openRuleForm();
     fireEvent.change(screen.getByLabelText("Command prefix"), { target: { value: "git push" } });
-    fireEvent.click(screen.getByRole("button", { name: "refuse it here" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refuse it here" }));
 
     await waitFor(() => expect(state.shellRules).toHaveLength(1));
     await waitFor(() => expect(screen.queryByRole("form", { name: "Add a rule" })).toBeNull());
@@ -1486,8 +1436,8 @@ describe("the forms stay closed until they are asked for", () => {
     await waitFor(() => expect(form.contains(document.activeElement)).toBe(true));
     expect(document.activeElement).not.toBe(document.body);
 
-    fireEvent.click(within(form).getByRole("button", { name: "cancel" }));
-    const back = await screen.findByRole("button", { name: "add a rule" });
+    fireEvent.click(within(form).getByRole("button", { name: "Cancel" }));
+    const back = await screen.findByRole("button", { name: "Add a rule" });
     await waitFor(() => expect(document.activeElement).toBe(back));
   });
 
@@ -1496,11 +1446,11 @@ describe("the forms stay closed until they are asked for", () => {
 
     await openRuleForm();
     fireEvent.change(screen.getByLabelText("Command prefix"), { target: { value: "git push" } });
-    fireEvent.click(screen.getByRole("button", { name: "refuse it here" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refuse it here" }));
 
     await waitFor(() => expect(state.shellRules).toHaveLength(1));
     await waitFor(() => expect(screen.queryByRole("form", { name: "Add a rule" })).toBeNull());
-    const back = await screen.findByRole("button", { name: "add a rule" });
+    const back = await screen.findByRole("button", { name: "Add a rule" });
     await waitFor(() => expect(document.activeElement).toBe(back));
   });
 
@@ -1511,8 +1461,8 @@ describe("the forms stay closed until they are asked for", () => {
     await waitFor(() => expect(form.contains(document.activeElement)).toBe(true));
     expect(document.activeElement).not.toBe(document.body);
 
-    fireEvent.click(within(form).getByRole("button", { name: "cancel" }));
-    const back = await screen.findByRole("button", { name: "add a landing target" });
+    fireEvent.click(within(form).getByRole("button", { name: "Cancel" }));
+    const back = await screen.findByRole("button", { name: "Add a landing target" });
     await waitFor(() => expect(document.activeElement).toBe(back));
   });
 
@@ -1521,13 +1471,13 @@ describe("the forms stay closed until they are asked for", () => {
 
     await openTargetForm();
     fireEvent.change(screen.getByLabelText("Branch"), { target: { value: "release/next" } });
-    fireEvent.click(screen.getByRole("button", { name: "add" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
 
     await waitFor(() => expect(state.landTargets).toEqual(["release/next"]));
     await waitFor(() =>
       expect(screen.queryByRole("form", { name: "Add a landing target" })).toBeNull(),
     );
-    const back = await screen.findByRole("button", { name: "add a landing target" });
+    const back = await screen.findByRole("button", { name: "Add a landing target" });
     await waitFor(() => expect(document.activeElement).toBe(back));
   });
 
@@ -1547,7 +1497,7 @@ describe("the forms stay closed until they are asked for", () => {
 
     // The group keeps its title, holds no row, and says why in one quiet sentence of its own.
     expect(within(group).queryAllByRole("listitem")).toHaveLength(0);
-    expect(group.textContent).toMatch(/none of these is allowed by this build/i);
+    expect(group.textContent).toContain("None allowed");
   });
 
   it("closes the landing target form once the target is added", async () => {
@@ -1555,7 +1505,7 @@ describe("the forms stay closed until they are asked for", () => {
 
     await openTargetForm();
     fireEvent.change(screen.getByLabelText("Branch"), { target: { value: "release/next" } });
-    fireEvent.click(screen.getByRole("button", { name: "add" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
 
     await waitFor(() => expect(state.landTargets).toEqual(["release/next"]));
     await waitFor(() =>
@@ -1567,8 +1517,8 @@ describe("the forms stay closed until they are asked for", () => {
 
 describe("the answer at the top, and the gestures that widen", () => {
   /**
-   * **"Is everything fine?" before "what can I do?"** — Product Principle 1, which the page failed:
-   * its first element was a warning paragraph, and nothing said how much this project may do.
+   * **"Is everything fine?" before "what can I do?"** (Product Principle 1): the first element
+   * says how much this project may do.
    *
    * The counts are what is IN FORCE: a declared action is inert and a row outside the ceiling is
    * narrowed away, so neither is counted — the line must not promise authority the núcleo does not
@@ -1608,7 +1558,7 @@ describe("the answer at the top, and the gestures that widen", () => {
   });
 
   /**
-   * A red run looked exactly like a green one, at the place on the page an exception is most likely.
+   * A red run must not look like a green one.
    *
    * The listing is still `gh`'s text, byte for byte — the line is marked, never re-laid out — and
    * the verdict is said once above it and once on the status line.
@@ -1642,7 +1592,7 @@ describe("the answer at the top, and the gestures that widen", () => {
 
     const standing = screen.getByRole("group", { name: "Standing" });
     expect(within(standing).getByText("CI").nextElementSibling?.textContent).toBe(
-      "1 did not succeed",
+      "1 failed",
     );
   });
 
@@ -1655,12 +1605,12 @@ describe("the answer at the top, and the gestures that widen", () => {
 
     const section = await screen.findByRole("region", { name: "The remote" });
     await waitFor(() => expect(section.textContent).toMatch(/read \d\d:\d\d/));
-    expect(within(section).getByRole("button", { name: "ask again" })).toBeDefined();
+    expect(within(section).getByRole("button", { name: "Ask again" })).toBeDefined();
   });
 
   /**
-   * Enter declares a REFUSAL, the one thing safe to do by reflex. It did nothing before, so a rule
-   * could only be declared with the mouse; and allowing is never what a keystroke does.
+   * Enter declares a REFUSAL, the one thing safe to do by reflex; allowing is never what a
+   * keystroke does.
    */
   it("declares a refusal when Enter is pressed in the prefix", async () => {
     const state = open();
@@ -1688,16 +1638,16 @@ describe("the answer at the top, and the gestures that widen", () => {
     });
 
     const refusal = await screen.findByRole("listitem", { name: "rule git push" });
-    fireEvent.click(within(refusal).getByRole("button", { name: "withdraw" }));
+    fireEvent.click(within(refusal).getByRole("button", { name: "Withdraw" }));
     expect(
       within(refusal).getByRole("button", {
-        name: "stop refusing this, and drop its justification · git push",
+        name: "Stop refusing this, and drop its justification · git push",
       }),
     ).toBeDefined();
     expect(state.policyWrites).toEqual([]);
 
     const permission = screen.getByRole("listitem", { name: "rule npm ci" });
-    fireEvent.click(within(permission).getByRole("button", { name: "withdraw" }));
+    fireEvent.click(within(permission).getByRole("button", { name: "Withdraw" }));
     await waitFor(() => expect(state.shellRules.map((rule) => rule.prefix)).toEqual(["git push"]));
   });
 
@@ -1706,11 +1656,11 @@ describe("the answer at the top, and the gestures that widen", () => {
     const state = open({ shellRules: [shellRule({ prefix: "git push", verdict: "deny" })] });
 
     const row = await screen.findByRole("listitem", { name: "rule git push" });
-    fireEvent.click(within(row).getByRole("button", { name: "allow it instead" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Allow it instead" }));
     expect(state.policyWrites).toEqual([]);
 
     await afterDwell();
-    fireEvent.click(within(row).getByRole("button", { name: "allow without asking · git push" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Allow without asking · git push" }));
     await waitFor(() => expect(state.shellRules[0].verdict).toBe("allow"));
   });
 });

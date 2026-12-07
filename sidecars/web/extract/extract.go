@@ -6,10 +6,9 @@
 // does: this is where somebody else's bytes are, and parsing hostile markup is the part most likely
 // to behave badly. What crosses back to the núcleo is text.
 //
-// It is also why the núcleo never sees HTML. A trust decision (spec §5) is made over a document
+// It is also why the núcleo never sees HTML. A trust decision is made over a document
 // whose scripts, iframes, tracking pixels and hidden elements are already gone — Markdown carries
-// no capability to execute anything, so the worst a page can do downstream is be persuasive, which
-// is what §6 is for.
+// no capability to execute anything, so the worst a page can do downstream is be persuasive.
 package extract
 
 import (
@@ -42,7 +41,7 @@ var ErrEmpty = errors.New("no readable content")
 // MinContentChars is the floor below which a result is treated as empty rather than as a very short
 // article. Consent banners and "enable JavaScript" interstitials extract cleanly to about a
 // sentence, and storing those as the page would be worse than admitting the read failed — this is
-// the single knob that decides whether the browser (spec §3.5) is needed for a given site.
+// the single knob that decides whether the browser is needed for a given site.
 const MinContentChars = 140
 
 // Article is what crosses back to the núcleo.

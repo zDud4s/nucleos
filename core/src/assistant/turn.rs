@@ -12,35 +12,18 @@ use self::outcome::*;
 pub use self::prewarm::*;
 
 /// Records and drives a turn answered by a `local_agent::LocalAssistant` tool-calling loop rather
-/// than the agent CLI — the local model on this machine (`answered_by == "local"`) or the hosted
-/// one reached over OpenRouter (`answered_by == "openrouter"`). One body for both: the two differ
-/// only in which `LocalChat` the assistant was built with (`runner::OllamaChat` or
-/// `openai_compatible::OpenAiCompatibleChat`) and in that one wire word, and a second copy of everything else
-/// here is exactly the drift this module's map exists to prevent.
+/// than the agent CLI: the local model (`answered_by == "local"`) or the hosted one over OpenRouter
+/// (`"openrouter"`). One body for both; they differ only in the `LocalChat` and that wire word.
 ///
-/// Deliberately NOT a variant inside `spawn_assistant_turn`. That body is almost entirely about
-/// things this path does not have — an MCP config written to disk, a CLI session id arriving on a
-/// channel, a resumable session, a cost in dollars, a stderr stream that explains an exit code.
-/// Threading `Option`s through all of it to skip each in turn would make the CLI path harder to
-/// read in order to describe a path that shares three lines with it.
+/// Deliberately NOT a variant inside `spawn_assistant_turn`, which is mostly about things this path
+/// lacks (MCP config file, CLI session id, resumable session, dollar cost, stderr).
 ///
-/// History is replayed rather than resumed. There is no session to resume — neither Ollama's chat
-/// endpoint nor OpenRouter's has a session protocol — so `recent_exchanges` rebuilds the
-/// conversation from the run rows the turns already wrote, under the same barrier `get_session`
-/// applies on the other path.
+/// History is replayed, not resumed: neither backend has a session protocol, so `recent_exchanges`
+/// rebuilds it from the run rows under the same barrier `get_session` applies.
 ///
-/// `relay_id` reaches here too, and is written into this INSERT for the same reason
-/// `send_message_inner` writes its own: a conversation's brain is a property of the CHAT
-/// (`chats::brain_of`), not of how the message that woke it up arrived, so a relay landing in a
-/// conversation set to `Local` takes this path exactly as a person's own message would — and its
-/// run must record where it came from just as reliably.
-///
-/// `origin` reaches here for the same reason and stops at the same place: this path writes its own
-/// `runs` row, so a column wired only into `send_message_inner` would be NULL on every turn a
-/// conversation set to `Local` ever answered. It is written, never READ here — the local path does
-/// not route on it, having already been chosen by the time this is called — which is exactly what
-/// makes forgetting it easy and invisible until `relay::admit` refuses a relay it should have
-/// admitted.
+/// `relay_id` and `origin` are written into this INSERT as in `send_message_inner`, since this path
+/// writes its own `runs` row. `origin` is never READ here, but a forgotten column goes unseen until
+/// `relay::admit` refuses a relay it should have admitted.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn spawn_local_turn(
     state: &crate::state::AppState,
@@ -52,22 +35,16 @@ pub(super) async fn spawn_local_turn(
     assistant: std::sync::Arc<crate::models::local_agent::LocalAssistant>,
     relay_id: Option<i64>,
     origin: Origin,
-    // The `runs.answered_by` wire word for this turn: `"local"` or `"openrouter"`, matching
-    // `chats::Brain::as_str()` for the brain that chose this path. A parameter and not a constant
-    // baked into the query below, because that hardcoded `'local'` is exactly what made this
-    // function local-only in the first place — generalising the call site, per this packet's own
-    // instruction, means the one fact that differs travels in, not a second copy of the query.
+    // The `runs.answered_by` wire word: `"local"` or `"openrouter"`, as `chats::Brain::as_str()`.
+    // A parameter, not a constant in the query, so one query serves both.
     answered_by: &'static str,
     // Whether this turn's price is unknown (it answers through Gemini): `runs.cost_usd` is then
     // written NULL, not 0. Local and OpenRouter turns pass `false` and keep writing 0.
     cost_unknown: bool,
 ) -> Result<i64, String> {
-    // A session id even though nothing resumes it, because `budget.rs` keys spend on this column
-    // and a run row that is the one kind without one is a special case every reader downstream has
-    // to know about. It costs a uuid.
+    // A session id even though nothing resumes it: `budget.rs` keys spend on this column.
     // Read BEFORE this turn's own row is inserted, so the turn cannot appear in its own history.
-    // An empty history on a database error, not a failure: a bot that answers without remembering
-    // is worse than one that remembers, and better than one that refuses to answer.
+    // An empty history on a database error, not a failure: better than refusing to answer.
     // Floored at a done `/compact`, whose handoff then leads every prompt until the next one.
     let (history, handoff) = super::compaction::local_history(&state.pool, &slot.chat_id).await;
 
@@ -95,17 +72,9 @@ pub(super) async fn spawn_local_turn(
     // A channel conversation sees "working" as soon as its turn exists. A no-op for any other chat.
     crate::channels::replies::turn_started(state, id, &slot.chat_id).await;
 
-    // The relay learns which turn answered it, now that the turn has an id to learn.
-    //
-    // After the INSERT and not inside it, because the run's id does not exist until the run does —
-    // which is exactly why this pointer and `runs.from_relay_id` are not equally trusted. That one
-    // is written in the same statement as the run and is what `relay::chain_of` walks; this one is
-    // a second write that can fail on its own, and 0122's header says plainly that nothing
-    // security-critical may read it.
-    //
-    // A warning and not a refusal, therefore. The turn is already under way; undoing it because an
-    // audit pointer would not write would be trading the thing somebody is waiting for against the
-    // record of it.
+    // The relay learns which turn answered it. After the INSERT, since the run's id does not exist
+    // before it, so this pointer is less trusted than `runs.from_relay_id`: nothing
+    // security-critical may read it. A warning, not a refusal; the turn is already under way.
     if let Some(relay_id) = relay_id
         && let Err(error) = crate::relay::mark_delivered(&state.pool, relay_id, id).await
     {
@@ -121,19 +90,14 @@ pub(super) async fn spawn_local_turn(
     let after = state.clone();
     let chat_id = slot.chat_id.clone();
     crate::execution::runs::spawn_registered(state, id, async move {
-        // `slot`, captured by this block, holds the chat for the length of the turn and releases it
-        // however this ends, including by being aborted mid-await — the same guarantee `TurnGuard`
-        // gives the CLI path.
+        // `slot` holds the chat for the turn and releases it however this ends, even when aborted
+        // mid-await (as `TurnGuard` does on the CLI path).
         //
-        // Wrapped for the same reason the CLI path is: the slot is released by this task ending,
-        // so a turn that never ends is a chat that answers nothing ever again — every later message
-        // refused with 409 until the daemon restarts. The HTTP client has its own per-exchange
-        // timeout; this one bounds the whole turn, including a loop that keeps making progress
-        // slowly.
-        // Outside the future on purpose. A wall-clock timeout DROPS the turn and a transport error
-        // propagates out of it, and in both cases the turn may already have read a mail body with
-        // no `Turn` left to say so — so the run row would be written clean and the next turn in this
-        // chat would start with a stranger's words in its history and an open latch.
+        // Wrapped in a timeout as the CLI path is: a turn that never ends leaves the chat refusing
+        // with 409 until restart. The HTTP client times each exchange; this bounds the whole turn.
+        // `Turn` is outside the future on purpose: a timeout DROPS the turn and a transport error
+        // propagates out of it, and the turn may already have read a mail body, which would
+        // otherwise leave a clean row and a stranger's words in the next turn's history.
         let taint = std::sync::atomic::AtomicBool::new(false);
         // This turn's tools speak for this row, so a declaration names the run that taught it.
         let outcome = tokio::time::timeout(
@@ -143,10 +107,9 @@ pub(super) async fn spawn_local_turn(
         .await;
         let completed_at = chrono::Utc::now().to_rfc3339();
 
-        // Marked before any status is written, whatever the ending. `hooks.rs` refuses the READ
-        // when this fails, which is not available here — the reading already happened — so the
-        // fail-closed move left is to refuse the ANSWER: the turn is recorded as failed and its
-        // text is dropped rather than stored and handed to the next turn as history.
+        // Marked before any status is written. `hooks.rs` refuses the READ when the mark fails, but
+        // here the read already happened, so fail closed by refusing the ANSWER: recorded as failed,
+        // its text dropped rather than stored as history.
         let mut unmarked = false;
         // Set only once the turn's row really reads `completed`: a `/cancel` that got there first
         // leaves it empty, and a turn that did not complete neither rotates nor compacts.
@@ -163,14 +126,11 @@ pub(super) async fn spawn_local_turn(
             unmarked = true;
         }
 
-        // Guarded on `status = 'running'` for the reason the CLI path sets out: a `/cancel` that
-        // already wrote its status can still be followed by one last wake-up here, and an unguarded
-        // write would report a completed turn for one that was killed.
+        // Guarded on `status = 'running'` as on the CLI path: an unguarded write would report a
+        // completed turn after a `/cancel` already wrote its status.
         let written = match outcome {
-            // `timed_out`, not `failed`, matching the CLI path below. A wall-clock kill is a
-            // distinct ending there and anything filtering runs by it would simply not see this
-            // turn — the status is what the rest of the system reads, so it has to mean the same
-            // thing whichever runner produced it.
+            // `timed_out`, not `failed`, matching the CLI path: the status must mean the same
+            // whichever runner produced it.
             Err(_) => {
                 tracing::warn!(run_id = id, %answered_by, "turn exceeded the wall clock");
                 sqlx::query(
@@ -183,8 +143,7 @@ pub(super) async fn spawn_local_turn(
             }
             Ok(Ok(turn)) => {
                 if turn.ending != crate::models::local_agent::Ending::Answered {
-                    // Worth a log line and not worth an error: the person gets a usable sentence
-                    // either way, and this is the only place recording WHY it was that sentence.
+                    // A log line, not an error: the person gets a usable sentence either way.
                     tracing::warn!(
                         run_id = id,
                         %answered_by,
@@ -193,10 +152,8 @@ pub(super) async fn spawn_local_turn(
                         "turn ended without an answer of its own"
                     );
                 }
-                // The turn read mail and the row could not be made to say so, so the answer is not
-                // stored. Anything else writes a chat message quoting a stranger's words onto a run
-                // marked clean, which `recent_exchanges` would then hand to the next turn with the
-                // latch open — the one state every refusal in this file assumes does not exist.
+                // The turn read mail and the row could not say so, so the answer is not stored: a
+                // stranger's words on a clean run would reach the next turn's history with the latch open.
                 if unmarked {
                     sqlx::query(
                         "UPDATE runs SET status = 'failed', stderr = ?, completed_at = ? WHERE id = ? AND status = 'running'",
@@ -231,9 +188,7 @@ pub(super) async fn spawn_local_turn(
                     completed
                 }
             }
-            // Transport failure: Ollama stopped, OpenRouter refused the request, or the model was
-            // pulled out from under us. The chat is told rather than handed a silence it cannot
-            // interpret.
+            // Transport failure (Ollama stopped, OpenRouter refused, model gone): the chat is told.
             Ok(Err(error)) => {
                 tracing::warn!(run_id = id, %answered_by, %error, "turn failed");
                 sqlx::query(
@@ -249,9 +204,8 @@ pub(super) async fn spawn_local_turn(
         crate::execution::runs::warn_on_terminal_write_err(&written, id, "completed");
         super::compaction::settle(&pool, id).await;
 
-        // Released before the compaction is considered, which refuses a busy chat: this turn's own
-        // slot would otherwise stop it. In a task of its own for the reason the CLI path gives: a
-        // compaction turn must not start inside this one's registered task.
+        // Released before the compaction, which refuses a busy chat, and in a task of its own so a
+        // compaction turn does not start inside this one's registered task.
         drop(slot);
         // An unknown fill never fires, so a turn without one needs no task.
         if auto_fill.is_some() {
@@ -266,14 +220,11 @@ pub(super) async fn spawn_local_turn(
 /// conversation with third-party text behind it (`relay::sender_read_untrusted`). A no-op for a
 /// typed turn and for a relay from a clean sender.
 ///
-/// Called by both turn launchers between their INSERT and their spawn, so the hooks see the mark
-/// from the first tool call and `turn.rs` never leaves a resumable session behind a prompt made of a
-/// stranger's words. `handover_of` already keeps such a turn `McpOnly`; that limits THIS turn, and
-/// only the mark limits what comes after it.
+/// Called by both launchers between INSERT and spawn, so the hooks see the mark from the first tool
+/// call. `handover_of` keeps THIS turn `McpOnly`; only the mark limits what comes after it.
 ///
 /// Fails closed: a mark that cannot be written ends the run as `failed` before it starts and returns
-/// the refusal, so the caller spawns nothing — a turn holding tainted words on a row that reads clean
-/// is the one state every barrier downstream assumes does not exist.
+/// the refusal, so the caller spawns nothing.
 pub(super) async fn inherit_relay_taint(
     pool: &SqlitePool,
     id: i64,
@@ -305,48 +256,32 @@ pub(super) async fn inherit_relay_taint(
 
 /// What tools a conversation's turn may reach.
 ///
-/// Four conditions, and every one of them is load-bearing. Written as one pure function so the
-/// rule has a single home and can be read whole; the caller supplies the filesystem answer.
+/// Four conditions, all load-bearing; a pure function so the rule has one home (the caller supplies
+/// the filesystem answer).
 ///
-/// **A directory.** A conversation continuing a session from the IDE is rooted somewhere and is
-/// about the code there. Every conversation that predates this has no root, which is why nothing
-/// changes for any of them: they take the first `None` arm and stay exactly as they were.
+/// **A directory.** A conversation continuing an IDE session is rooted somewhere; one with no root
+/// takes the first `None` arm and stays `McpOnly`.
 ///
-/// **The machine.** `Origin::Shell` means the person is sitting at this computer. Telegram stays on
-/// `McpOnly` because the policy — not the MCP allowlist, which only grants — is the one thing that
-/// keeps a message arriving over the network away from this machine's filesystem and shell.
+/// **The machine.** `Origin::Shell` means the person is at this computer. Telegram stays on
+/// `McpOnly` because the policy (not the MCP allowlist, which only grants) is what keeps a network
+/// message away from this machine's filesystem and shell.
 ///
-/// `Origin::Voice` joins `Shell` here EXPLICITLY, and the explicitness is the point: letting it fall
-/// through to `_` would be the same question answered with a weaker policy for having been spoken,
-/// with nothing anywhere saying so. It belongs on this arm because the fact the arm turns on is
-/// physical presence, and a microphone is a stricter proof of it than a keyboard — a spoken turn
-/// requires being in the room, while a typed one only requires reaching the machine.
+/// `Origin::Voice` joins `Shell` EXPLICITLY, not through `_`: a spoken turn proves physical
+/// presence more strictly than a keyboard. A transcript is a GUESS, but it is shown on send, the
+/// answer is spoken back, and the `PreToolUse` classifier still decides.
 ///
-/// The argument against, which is real and loses: a transcript is a GUESS at what was said, and
-/// whisper mishears. But the guess is shown to the person as the turn is sent, the answer is spoken
-/// back to them, and the `PreToolUse` classifier this arm defers to is still the thing deciding. What
-/// would not survive scrutiny is the alternative — trusting a message that crossed the network more
-/// than one spoken into the machine's own microphone.
+/// **A wired hook.** `Unrestricted` hands the decision to the `PreToolUse` classifier, but that hook
+/// is COOPERATIVE: it runs only if the `.claude/settings.json` resolved from the working directory
+/// registers it, and most directories on this machine never onboarded. Else it would be a shell with
+/// nothing watching.
 ///
-/// **A wired hook.** `Unrestricted` is not "ungoverned": it hands the decision to the `PreToolUse`
-/// classifier. But that hook is COOPERATIVE — it runs only if the `.claude/settings.json` resolved
-/// from the run's working directory registers it — so in a directory that never onboarded,
-/// `Unrestricted` would mean a shell with nothing watching it. The transcripts on this machine span
-/// sixty-nine directories and most were never NucleOS projects at all, so this is the common case
-/// and not the edge one.
-///
-/// **A turn of this conversation's own, or the first clean hop out of one.** A relayed turn is one
-/// another conversation handed over, and it arrives carrying that conversation's `origin`. The
-/// owner chose (2026-10-11, the relay design's §13) to let it keep the tools, so a conversation can
-/// delegate real work to another — but only as `Handover::FirstHop`: one hop from a turn a person
-/// wrote, sent by a conversation that read no third-party text. Every other relayed turn is
-/// `Handover::Withheld`, because past one hop the words were written by a turn nobody typed, and
-/// after an untrusted read they may be somebody else's words altogether. The third brake, a spend
+/// **A turn of this conversation's own, or the first clean hop out of one.** A relayed turn arrives
+/// carrying the sender's `origin` and may keep the tools only as `Handover::FirstHop`: one hop from
+/// a turn a person wrote, from a conversation that read no third-party text. Every other relayed
+/// turn is `Handover::Withheld`, since past one hop nobody typed the words. A third brake, a spend
 /// ceiling per chain, refuses the relay itself (`relay::chain_has_room`).
 ///
-/// Every failing arm falls to `McpOnly`, which is what every chat turn has always used: the
-/// conversation still continues and still resumes its session, and what it loses is the ability to
-/// touch the machine.
+/// Every failing arm falls to `McpOnly`: the conversation continues, minus machine access.
 pub fn tool_policy_for(
     cwd: Option<&str>,
     origin: Origin,
@@ -443,7 +378,17 @@ pub fn runner_for_turn(
 
 /// Whether this turn may retain a live CLI process for a later turn.
 pub fn may_keep_process(policy: crate::execution::runner::ToolPolicy, cli: &str) -> bool {
-    matches!(policy, crate::execution::runner::ToolPolicy::Unrestricted) && cli == "claude"
+    matches!(policy, crate::execution::runner::ToolPolicy::Unrestricted) && can_steer(cli)
+}
+
+/// Whether the engine's CLI takes input on a live process (`steer`), so a process can be kept.
+pub(super) fn can_steer(cli: &str) -> bool {
+    crate::engines::adapters::capabilities_of(cli).is_some_and(|declared| declared.steer)
+}
+
+/// Whether the engine's CLI takes a per-spawn system prompt, which is where the briefing travels.
+pub(super) fn takes_system_prompt(cli: &str) -> bool {
+    crate::engines::adapters::capabilities_of(cli).is_some_and(|declared| declared.system_prompt)
 }
 
 /// How long a chat turn may run: `silence` is how long without a new stream event, `ceiling` the
@@ -477,7 +422,7 @@ pub(super) fn system_prompt_with_knowledge(
     instructions: Option<String>,
     block: Option<&str>,
 ) -> Option<String> {
-    if cli != "claude" {
+    if !takes_system_prompt(cli) {
         return instructions;
     }
     let Some(block) = block else {
@@ -487,6 +432,22 @@ pub(super) fn system_prompt_with_knowledge(
         Some(instructions) => Some(format!("{instructions}{block}")),
         None => Some(block.trim_start().to_owned()),
     }
+}
+
+/// Appends the project's devtime summary to the instructions, for a CLI that takes them. Per spawn,
+/// like the briefing: a kept process ignores it, and nothing is added when there is nothing to say
+/// or devtime actions are off.
+pub(super) async fn with_devtime_summary(
+    pool: &sqlx::SqlitePool,
+    cli: &str,
+    request: &mut crate::execution::runner::RunRequest,
+) {
+    if !takes_system_prompt(cli) {
+        return;
+    }
+    let block = crate::devtime::actions::summary::for_chat(pool, request.cwd.as_deref()).await;
+    request.append_system_prompt =
+        system_prompt_with_knowledge(cli, request.append_system_prompt.take(), block.as_deref());
 }
 
 /// The request a conversation's CLI is launched with, built by the turn that asks for it and by the
@@ -513,10 +474,8 @@ pub(super) fn chat_run_request(
     crate::execution::runner::RunRequest {
         prompt,
         env,
-        // Set for every rooted conversation, elevated or not: this is how the CLI finds
-        // the session to resume in the first place. A conversation with no root keeps
-        // `None`, because one quietly given a working directory is one whose relative paths
-        // moved.
+        // Set for every rooted conversation: this is how the CLI finds the session to resume. No
+        // root keeps `None`, so relative paths do not move.
         cwd,
         permission,
         resume_session_id: resume,
@@ -525,106 +484,74 @@ pub(super) fn chat_run_request(
         mcp_config: (cli != crate::engines::AGY).then_some(mcp_config),
         mcp_job: None,
         mcp_team_run: None,
-        // Decided by `tool_policy_for`, which is where the rule is written out. The
-        // default remains what it always was — the orchestrator talks to NucleOS and to
-        // nothing else, and the MCP allowlist does not enforce that on its own, because
-        // an allowlist only grants.
+        // Decided by `tool_policy_for`. The default is NucleOS tools only; the MCP allowlist does
+        // not enforce that alone, because an allowlist only grants.
         tool_policy,
         // Stays `None` in the request: `serve_turn` decides the silence rule per door (the
         // runner's own deadline one-shot, a per-event timeout on a living process).
         progress_timeout: None,
-        // No ceiling, and the only production `None`. A chat turn is
-        // watched by the person who asked for it, who can stop it — and a turn cut off
-        // mid-answer by a limit nobody set reads as the app breaking rather than as a
-        // brake working. The guard is the turn's deadlines: silence plus a 4 h ceiling for a rooted
-        // turn, the plain 600 s wall for an McpOnly one.
+        // No ceiling, the only production `None`: the person watching can stop the turn, and a
+        // cut-off reads as the app breaking. The guard is the deadlines: silence plus a 4 h ceiling
+        // for a rooted turn, the plain 600 s wall for an McpOnly one.
         max_turns: None,
-        // Always set. `cli_args` reads this only when there is no `--resume`, which is
-        // exactly the first turn — the one that used to be launched with no session id
-        // at all.
+        // Always set; `cli_args` reads it only when there is no `--resume` (the first turn).
         session_id: Some(session_id),
         fork_session: false,
-        // Asked for so the tail above carries the answer AS IT IS WRITTEN rather than a
-        // paragraph at a time. It costs nothing when nobody is watching: these are more
-        // events on a stream the daemon already reads line by line, and `extract_reply`
-        // takes the reply from the `result` event either way.
+        // Asked for so the tail carries the answer AS IT IS WRITTEN; `extract_reply` takes the
+        // reply from the `result` event either way.
         include_partial_messages: true,
-        // An orchestrator turn is one message answered and closed; the next one arrives
-        // as its own turn on the resumed session, which is where a Telegram reply
-        // already goes. Nothing here needs a stdin, so it keeps a closed one.
+        // One message answered and closed; the next arrives as its own turn on the resumed
+        // session. Nothing needs a stdin, so it stays closed.
         images,
-        // Bytes only fit on stdin: an argument vector holds a string and there is
-        // nowhere in it for a picture to go. So a turn carrying one takes the other
-        // door — which is the same one-turn run either way, because `messages` is None
-        // and stdin closes the moment the opening line is written.
+        // Bytes only fit on stdin, so a turn carrying a picture takes the other door; still a
+        // one-turn run, since `messages` is None and stdin closes after the opening line.
         steerable,
 
-        // An orchestrator turn is answered by a person watching a chat, so the CLI's
-        // own permission surface is the right one: there IS somebody to approve. It is
-        // `McpOnly` besides, so the surface being argued over is nearly empty.
+        // A person watches the chat, so the CLI's own permission surface is right (somebody can
+        // approve); it is `McpOnly` besides, so that surface is nearly empty.
         classifier_governs_tools: false,
         messages: None,
         request_tx: None,
-        // Registry servers reach only an Unrestricted turn (spec §8.2): an unrooted, Telegram
-        // or withheld relayed turn is `McpOnly` and gets the NucleOS server alone.
+        // Registry servers reach only an Unrestricted turn: an unrooted, Telegram or withheld
+        // relayed turn is `McpOnly` and gets the NucleOS server alone.
         mcp_servers: crate::chats::mcp_servers::active_names(tool_policy, &answering.mcp_servers),
-        // What the conversation was pinned to, or `None` for the runner's configured model.
-        //
-        // This was `None` unconditionally, with a comment saying an orchestrator turn has no
-        // role to route — true of JOB roles, and it read as though the field had no other use.
-        // It had: `cli_args` turns it into `--model`, so the one kind of run a person actually
-        // watches was the one kind that could not choose who answered it.
+        // What the conversation was pinned to (`cli_args` makes it `--model`), or `None` for the
+        // runner's configured model.
         model: answering.model,
-        // `None` for every conversation that never asked, which leaves the CLI's own default in
-        // place — the behaviour every chat had before the column existed.
+        // `None` leaves the CLI's own default.
         effort: answering.effort,
-        // Who answers when the chosen model is overloaded. Empty for every conversation that
-        // named nobody, which is the CLI's own behaviour: fail rather than quietly substitute.
+        // Who answers when the chosen model is overloaded; empty means fail, not substitute.
         fallback_model: answering.fallback_model,
-        // Beyond `cwd`, which is set just above and is where the turn actually runs. These only
-        // ever GRANT reach, so a conversation that named none is exactly as confined as before.
+        // Beyond `cwd`. These only ever GRANT reach, so naming none leaves the turn as confined.
         add_dirs: answering
             .extra_dirs
             .iter()
             .map(std::path::PathBuf::from)
             .collect(),
-        // A ceiling on THIS answer, not on the conversation. The CLI stops the invocation; the
-        // turn's deadlines around this call are still the other guard, and `max_turns` above is
-        // deliberately `None` here for the reason its own comment gives.
+        // A ceiling on THIS answer, not the conversation; the turn's deadlines remain the other guard.
         max_budget_usd: answering.turn_budget_usd,
-        // The helpers this conversation defined, ADDED to whatever the CLI finds in the
-        // project's own `.claude/agents/`. A conversation that defined none sends no flag, and
-        // that is not the same as sending an empty one — see `agents` on `RunRequest`.
+        // The helpers this conversation defined, ADDED to the project's `.claude/agents/`. None
+        // sends no flag, which differs from an empty one (see `agents` on `RunRequest`).
         agents: answering.agents.clone(),
-        // On EVERY turn, because the flag is per invocation and this daemon spawns one per
-        // turn. Instructions sent only on the first would govern the opening message and then
-        // quietly stop mattering — wrong in the way that is hardest to see, since the first
-        // answer is the right one.
+        // On EVERY turn: the flag is per invocation, and first-turn-only instructions would quietly
+        // stop mattering.
         //
-        // `.or(doctrine)`, not `.or_else`: the chat's own `system_prompt` — read moments ago
-        // from `chats::answering`, where `origin` no longer exists — always wins when it is
-        // there, and the configured Telegram doctrine only fills the slot when it is empty. A
-        // person's own instructions are never replaced, only completed.
+        // `.or(doctrine)`: the chat's own `system_prompt` always wins; the Telegram doctrine only
+        // fills an empty slot.
         append_system_prompt: system_prompt_with_knowledge(
             cli,
             answering.system_prompt.clone().or(doctrine),
             knowledge,
         ),
-        // What this conversation is called, so the session it mints is findable in the CLI's
-        // own `--resume` picker instead of being one more nameless timestamp there.
+        // What this conversation is called, so its session is findable in the CLI's `--resume` picker.
         session_name: answering.session_name.clone(),
         context_window: Some(crate::assistant::window_of(answering.context_window)),
-        // Merged with whatever `tool_policy` denies by `cli_args`, into one flag. This can only
-        // ever narrow: the allow-listing flag beside it grants rather than restricts, so there
-        // is no widening version of this to get wrong.
+        // Merged with `tool_policy`'s denials by `cli_args` into one flag. This can only narrow.
         denied_tools: answering.denied_tools.clone(),
-        // The wildcard, on purpose: an orchestrator turn acts for the person watching
-        // the chat and carries the control token, so narrowing what it is offered would
-        // only take away tools it is entitled to call.
+        schema_diet: Vec::new(),
+        // The wildcard, on purpose: the turn acts for the person watching and carries the control token.
         allowed_mcp_tools: None,
-        // A person is watching, so a background task is worth launching even on the one-shot
-        // path where it dies with the turn. The live path (`start_live_chat`) keeps its process
-        // between turns and would have kept them anyway.
+        // A person is watching, so background tasks are worth launching even on the one-shot path.
         background_tasks: true,
     }
 }
@@ -636,9 +563,8 @@ pub(super) fn chat_run_request(
 /// wrong one. [`serve_turn_briefed`] compares this against what the process was spawned with
 /// (`LiveChat::spawned_with`).
 ///
-/// Computed from the conversation's own settings and NEVER from the per-turn briefing: that block
-/// differs on every turn, and if it entered this string every turn would respawn the process it
-/// exists to keep.
+/// Computed from the conversation's own settings and NEVER from the per-turn briefing, which
+/// differs every turn and would respawn the process it exists to keep.
 pub(super) fn spawn_fingerprint(
     answering: &crate::chats::Answering,
     doctrine: Option<&str>,
@@ -667,18 +593,15 @@ pub(super) fn spawn_fingerprint(
 
 /// Everything one orchestrator turn is launched with.
 ///
-/// A struct rather than a row of parameters, for the reason `RunRequest` gives about its own: at
-/// this width, `resume` and `session_id` sit side by side and are both string-shaped, so swapping
-/// them is one careless edit that the compiler would let through without a word — and the symptom
-/// would be a conversation quietly resuming the id it was about to mint.
+/// A struct, not a row of parameters: `resume` and `session_id` are both string-shaped, and a swap
+/// would compile while quietly resuming the id about to be minted.
 pub(super) struct TurnLaunch {
     pub(super) id: i64,
     pub(super) slot: ChatSlot,
     pub(super) text: String,
     /// The pictures this turn carries. Empty for almost every turn.
     ///
-    /// Carried here rather than fetched later because they decide which door the run goes through:
-    /// bytes only fit on stdin, so a turn with any of these is `steerable` and one without is not.
+    /// They decide the door: bytes only fit on stdin, so a turn with any is `steerable`.
     pub(super) images: Vec<crate::execution::runner::Attachment>,
     /// The session this turn continues, or `None` to start on a fresh context.
     pub(super) resume: Option<String>,
@@ -687,17 +610,16 @@ pub(super) struct TurnLaunch {
     pub(super) mcp_path: std::path::PathBuf,
     pub(super) cwd: Option<std::path::PathBuf>,
     pub(super) tool_policy: crate::execution::runner::ToolPolicy,
-    /// The configured Telegram doctrine, already resolved against `origin` in `send_message` —
-    /// `Some` only for an `Origin::Channel` turn whose operator configured one, `None` otherwise.
-    ///
-    /// Carried on the struct rather than re-derived where it is used, because `origin` is gone by
-    /// then: this is read inside the task `spawn_assistant_turn` spawns, where `chats::answering`
-    /// is read and the doctrine fills its `system_prompt` only when that is empty — a person's own
-    /// instructions must never be replaced, only completed.
+    /// The Telegram doctrine, resolved against `origin` in `send_message`: `Some` only for an
+    /// `Origin::Channel` turn with one configured. Carried because `origin` is gone inside the
+    /// spawned task, where it fills `system_prompt` only when empty.
     pub(super) doctrine: Option<String>,
     /// The turn came in through a channel, whose conversation already carries the reply; a long
     /// turn then does not tell the owner a second time. Carried for the same reason as `doctrine`.
     pub(super) from_channel: bool,
+    /// A person typed this turn (see `send::typed_by_person`); only such a turn runs exempt from
+    /// the spend brake. `false` is the automated default.
+    pub(super) user_typed: bool,
 }
 
 pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnLaunch) {
@@ -713,6 +635,7 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
         tool_policy,
         doctrine,
         from_channel,
+        user_typed,
     } = launch;
     let started = std::time::Instant::now();
     let pool = state.pool.clone();
@@ -720,26 +643,19 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
     let utility_model = state.utility_model.clone();
     let assistants = state.assistants.clone();
     let (run_timeout, progress_timeout) = (state.run_timeout, state.progress_timeout);
-    // Built HERE, outside the task, and captured by the async block. A task aborted before its first
-    // poll drops its captured state without ever running a line of the body, so a guard constructed
-    // inside would simply never exist — and a `/cancel` racing a fresh message hits exactly that.
+    // Built HERE, outside the task: a task aborted before its first poll never runs its body, so a
+    // guard built inside would not exist (a `/cancel` racing a fresh message hits this).
     let turn = TurnGuard { slot, mcp_path };
-    // Kept for after the turn: the between-turns reader needs the whole state, and
-    // `spawn_registered` takes ownership of it. The chat id is copied for the same reason — it lives
-    // on the guard, which is dropped before the reader starts.
+    // Kept for after the turn: the between-turns reader needs the whole state and the chat id,
+    // which lives on the guard dropped before the reader starts.
     let after = state.clone();
     let drained_chat = turn.slot.chat_id.clone();
 
-    // The turn's stream, mirrored as the CLI writes it and published under the turn's own id — a
-    // turn IS a run, so `GET /runs/{id}/tail` already serves this and needed nothing new.
+    // The turn's stream, mirrored as the CLI writes it and published under the turn's id
+    // (`GET /runs/{id}/tail`).
     //
-    // Published BEFORE the task is spawned, not inside it. `send_message` answers with this id and
-    // the window starts asking immediately; registering from inside the task would leave a window
-    // in which the tail does not exist yet, and "no live tail" is the same answer the endpoint
-    // gives for a run that finished — so the first poll of every turn would read as already over.
-    //
-    // Taken out by `Registration`'s `Drop`, which `spawn_registered` builds, so completion, failure,
-    // timeout, cancel and panic all remove it without a line here.
+    // Published BEFORE the spawn: the window polls as soon as `send_message` answers, and "no live
+    // tail" reads as a finished run. `Registration`'s `Drop` removes it on every ending.
     let transcript = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     state
         .run_tails
@@ -754,11 +670,9 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
             let chat_id = turn.slot.chat_id.clone();
             tokio::spawn(async move {
                 if let Some(session_id) = session_rx.recv().await {
-                    // The run takes the id first, and the chat's resumable session is recorded only
-                    // if it did. `get_session` decides whether a session may be resumed by looking
-                    // at the runs that produced it, so the two writes are not independent: a
-                    // session recorded against a run that never took the id has nothing pointing at
-                    // it, and would stay resumable no matter what that turn went on to read.
+                    // The run takes the id first, and the session is recorded only if it did:
+                    // `get_session` judges resumability by the runs that produced the session, so a
+                    // session with no run pointing at it would stay resumable whatever was read.
                     let stored = sqlx::query("UPDATE runs SET session_id = ? WHERE id = ?")
                         .bind(&session_id)
                         .bind(id)
@@ -783,14 +697,10 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
             });
         }
 
-        // Read here rather than carried in from the request that started the turn: it is a property
-        // of the conversation at the moment it answers, and somebody who moved the selector while
-        // reading the last reply means this turn.
+        // Read here, not carried from the request: it is the conversation's state when it answers.
         //
-        // `unwrap_or(Auto)` and not a refusal, for the reason the fallback exists at all: `Auto` is
-        // what a rooted conversation has always done, so a row that could not be read behaves the
-        // way it behaved before there was a column. It is the safe direction only downward, which
-        // is why the SNAPSHOT this turn writes cannot use it — see the run's own column.
+        // `unwrap_or(Auto)`, not a refusal: an unreadable row behaves as before the column existed.
+        // Safe only downward, which is why the SNAPSHOT below cannot use it.
         let mode = crate::chats::permission_mode_of(&pool, &turn.slot.chat_id)
             .await
             .unwrap_or(crate::chats::PermissionMode::Auto);
@@ -798,22 +708,15 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
 
         // The turn's SNAPSHOT, written before anything can observe it.
         //
-        // The read above is a property of the conversation at this instant. The hook reads the same
-        // fact again, once per tool call, minutes later — so it has to be written somewhere a tool
-        // call can find it, and it cannot be the chat's row: moving the selector while a turn is
-        // running would change the rules underneath a turn already running. That is the whole
-        // reason `runs.permission_mode` exists, and what makes it a snapshot rather than a second
-        // copy free to disagree — written once, here, and never read by the selector.
+        // The hook re-reads this once per tool call, minutes later, and it cannot be the chat's row:
+        // moving the selector mid-turn would change the rules under a running turn. Hence
+        // `runs.permission_mode`, written once here and never read by the selector.
         //
-        // **The ORDER gives the invariant for free.** This write, then the `RunRequest`, then the
-        // runner. The CLI process does not exist until this row says what it is running under, so
-        // no tool call of a cloud turn can observe a NULL.
+        // **The ORDER gives the invariant.** This write, then the `RunRequest`, then the runner: the
+        // CLI does not exist until this row says what it runs under, so no tool call sees a NULL.
         //
-        // **A failed write refuses the turn.** It does not fall back to `auto`: somebody who chose
-        // `manual` would silently be handed something WIDER than they asked for, and "unknown reads
-        // as auto" is only safe downward. `fresh_chat_key` fails in the same direction and
-        // for the same reason — of the two ways to be wrong here, only one leaves a run acting with
-        // nobody watching.
+        // **A failed write refuses the turn**, never falling back to `auto`: somebody who chose
+        // `manual` would silently get something WIDER. `fresh_chat_key` fails the same way.
         if let Err(error) = sqlx::query("UPDATE runs SET permission_mode = ? WHERE id = ?")
             .bind(mode.as_str())
             .bind(id)
@@ -837,24 +740,17 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
             .execute(&pool)
             .await;
             crate::execution::runs::warn_on_terminal_write_err(&failed, id, "failed");
-            // A refused turn ends like a failed one: whatever waited behind it goes next, in
-            // order, rather than staying queued until some later turn's drain sends it after
-            // that turn's own message. The guard goes first, for the reason the end of this
-            // task gives.
+            // A refused turn ends like a failed one: whatever waited behind it goes next, in order.
+            // The guard goes first, as at the end of this task.
             drop(turn);
             drain_queued(&after, &drained_chat).await;
             return;
         }
 
-        // Who answers this turn, and how hard they are asked to think. Read HERE, beside `planning`
-        // and for its reason: both are properties of the conversation at the moment it answers, and
-        // somebody who changed the model while reading the last reply meant this turn and not the
-        // next one.
+        // Who answers this turn and how hard. Read HERE, beside `planning`, for the same reason.
         //
-        // `unwrap_or_default` — `(None, None)` — rather than a refusal. A conversation that never
-        // expressed a preference is the overwhelming majority of them and is not an error, and a
-        // row that could not be read has a configured model to fall back on. Failing a turn over an
-        // unreadable preference would break the chats that have none.
+        // `unwrap_or_default` (`(None, None)`), not a refusal: most conversations state no
+        // preference, and an unreadable row has a configured model to fall back on.
         let answering = crate::chats::answering(&pool, &turn.slot.chat_id)
             .await
             .unwrap_or_default();
@@ -891,18 +787,15 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
         let tool_policy = tool_policy_for_engine(cli, tool_policy);
         let deadlines = turn_deadlines(run_timeout, progress_timeout, tool_policy);
 
-        // Which door this turn goes through. Decided once and named, because the two are not
-        // interchangeable and the reason is a security one before it is a speed one.
+        // Which door this turn goes through; a security matter before a speed one.
         //
         // A rooted turn carries a key scoped to its CONVERSATION, minted for the process that
-        // carries it (below), which stays true as the turns change under it. An `McpOnly` turn carries the daemon's control token —
-        // safe only because that policy leaves it no Bash, no Read and no Write to look at its own
-        // environment with — and a process holding THAT key, kept alive and idle between turns, is
-        // a different and much worse proposition. So only rooted Claude conversations keep a
-        // process, and the barrier that makes it safe is the same one that earned it the tools. A
-        // Codex turn has no stdin a later turn can arrive on.
-        // The account this turn runs under. With no accounts (or an engine outside the pool) this
-        // is today's turn: no env, no reservation, nothing written.
+        // carries it (below). An `McpOnly` turn carries the daemon's control token, safe only
+        // because that policy leaves it no Bash, Read or Write to inspect its environment, and a
+        // kept idle process holding THAT key would be far worse. So only rooted Claude
+        // conversations keep a process. A Codex turn has no stdin a later turn can arrive on.
+        // The account this turn runs under. With no accounts (or an engine outside the pool): no
+        // env, no reservation, nothing written.
         let mut pick = crate::accounts::launch_chat::pick_for_chat_turn(
             &pool,
             &crate::accounts::pool::PoolState::global(),
@@ -913,20 +806,9 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
         )
         .await;
         if let Some(decision) = pick.blocked.take() {
-            use crate::accounts::choose::Decision;
-            // A pinned account that cannot run, or a session stuck on an exhausted one, fails the
-            // turn with the reason. No candidate at all falls back to today's turn.
-            let reason = match decision {
-                Decision::PinnedBlocked { pinned, why, .. } => Some(format!(
-                    "the pinned account {} cannot take this turn ({why:?})",
-                    pinned.as_str()
-                )),
-                Decision::SessionStuck { current, .. } => Some(format!(
-                    "the account {} holding this session is at its limit",
-                    current.as_str()
-                )),
-                _ => None,
-            };
+            // A pinned account that cannot run, a session stuck on an exhausted one, or a fully
+            // exhausted pool fails the turn with the reason. No candidate at all runs without one.
+            let reason = crate::accounts::launch_chat::refusal_reason(&decision);
             if let Some(reason) = reason {
                 tracing::warn!(run_id = id, chat_id = %turn.slot.chat_id, %reason, "refusing the turn");
                 let failed = sqlx::query(
@@ -958,22 +840,16 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
             chat_key::turn_env(tool_policy, may_live, &pool, &turn.slot.chat_id, id).await;
         env.append(&mut pick.env);
 
-        // A turn with no `resume` is a conversation that was deliberately let go of — it read
-        // third-party text, or somebody asked for a fresh context — so a process still holding the
-        // old session has to go rather than be spoken to: answering down it would continue exactly
-        // the conversation that was just ended.
-        //
-        // Pictures used to be here too, because `messages` carried a bare `String` and a later turn
-        // was written with no attachments. `runner::LaterTurn` carries its own, so a screenshot
-        // pasted into the second turn no longer costs the conversation its process.
+        // A turn with no `resume` is a conversation deliberately let go of (third-party text read,
+        // or a fresh context asked for), so a process still holding the old session must go:
+        // answering down it would continue the ended conversation.
         if resume.is_none() {
             evict_live(&turn.slot.chat_id);
         }
 
-        // Section 6 gives conversations machine knowledge only. Claude receives it through the
-        // per-invocation system flag so resumed history does not accumulate copies. Codex rejects
-        // that flag, so it receives no block. A conversation is not an outcome, so D15 adds no
-        // briefing trace here.
+        // Conversations get machine knowledge only. Claude receives it through the per-invocation
+        // system flag so resumed history does not accumulate copies; Codex rejects that flag, so
+        // it gets no block.
         // A turn a kept process will serve never reads the briefing: the block travels as a
         // per-spawn system flag, which a kept process ignores. Decided HERE, after the eviction
         // above, so a conversation let go of is never taken for one the process will answer.
@@ -1007,8 +883,8 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
         }
         // Skipped for the kept process alone: if that process is gone when the turn reaches it, the
         // turn spawns one, and the spawn reads the briefing the turn did not.
-        let late_briefing: Option<LateBriefing> = (cli == "claude" && kept && !warmed_unbriefed)
-            .then(|| {
+        let late_briefing: Option<LateBriefing> =
+            (takes_system_prompt(cli) && kept && !warmed_unbriefed).then(|| {
                 let pool = pool.clone();
                 let text = text.clone();
                 Box::pin(async move {
@@ -1038,24 +914,15 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
             cli,
             knowledge.as_deref(),
         );
+        with_devtime_summary(&pool, cli, &mut request).await;
 
-        // What this turn itself wrote into the model's prompt, priced off the request that is about
-        // to become an argument vector, and priced HERE because `request` is moved into `serve_turn`
-        // on the very next statement and nothing downstream sees these values again.
+        // What this turn wrote into the model's prompt, priced HERE because `request` moves into
+        // `serve_turn` on the next statement. A chat turn carries `--mcp-config` every turn, whose
+        // schema block is the biggest thing put in front of the model (`runs::spawn_run` has none).
         //
-        // This is the launcher the measurement exists for. `runs::spawn_run` records the same thing
-        // and sets `mcp_config: None`, so every row it writes carries a schema cost of zero — a
-        // real zero, and correct, but it means the largest term in the sum was measured against the
-        // one launcher that never pays it. A chat turn carries `--mcp-config` on every single turn,
-        // and the schema block it pays for is the biggest thing the daemon puts in front of the
-        // model.
-        //
-        // Best effort by way of `record_authored_prompt`, which writes nothing on `None` and
-        // swallows its own database error: this is bookkeeping about a turn somebody is waiting
-        // for, and it may not be the reason that turn fails. The runner decides whether there is
-        // anything to say at all — a chat answered by a fake or by the Codex CLI authors no prompt
-        // this daemon can price, and answers `None`, which leaves the column NULL rather than
-        // claiming a zero.
+        // Best effort via `record_authored_prompt`, which writes nothing on `None` and swallows its
+        // database error; bookkeeping must not fail the turn. A fake or Codex runner answers `None`,
+        // leaving the column NULL rather than claiming a zero.
         crate::execution::runs::record_authored_prompt(&pool, id, runner.authored_prompt(&request))
             .await;
         // Armed after the permission snapshot and before the runner holds the sender, for that
@@ -1076,10 +943,8 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
             session_tx,
             // The published buffer, so what the window watches is what the CLI is writing.
             //
-            // Still not the turn's PRODUCT: the reply is what `extract_reply` pulls out of the
-            // `result` event of a completed run, and a turn the turn's deadlines killed has no reply to
-            // salvage. This is the same distinction as before — the stream is transport, the result
-            // is the answer — with the transport now visible while it moves.
+            // Not the turn's PRODUCT: the reply is what `extract_reply` pulls from the `result` event.
+            // The stream is transport, the result the answer.
             &transcript,
             &turn.slot.chat_id,
             deadlines,
@@ -1089,6 +954,7 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
             // What this conversation's process must have been spawned with to serve this turn.
             &fingerprint,
             late_briefing,
+            user_typed,
         )
         .await;
         // Records the cache usage on the account and reads the output for a limit error. A turn
@@ -1117,11 +983,9 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
         }
         let completed_at = chrono::Utc::now().to_rfc3339();
 
-        // Each terminal write below is guarded on the turn still being `running`. A `/cancel` aborts
-        // this task, but the abort lands only where this future is next dropped — so a cancel that
-        // already wrote its status can still be followed by one last wake-up here, and an unguarded
-        // write would report a completed turn for a CLI that was killed. First writer wins; no rows
-        // means the turn was finalised elsewhere, which is an outcome, not an error.
+        // Each terminal write below is guarded on the turn still being `running`: a `/cancel` abort
+        // lands only where this future is next dropped, so an unguarded write could report a
+        // completed turn for a killed CLI. First writer wins; no rows means finalised elsewhere.
         //
         // What a linked browser agent's completed turn answered, handed to its parent once the slot
         // below is free. Failed, cancelled and timed-out turns leave it `None`: they deliver nothing.
@@ -1130,80 +994,65 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
         // free; `None` on every other outcome.
         let mut auto_fill: Option<i64> = None;
         match result {
-            // A turn's product is the `result` event, and a CLI that exited without one answered
-            // nothing. That is a failed turn, not a completed one — and emphatically not a turn
-            // whose raw stream can stand in for the reply it never wrote. The stream is transport:
-            // `init` events, session ids, and whatever the `SessionStart` hook injected as
-            // `additionalContext`. Handing it to a chat as the answer published the whole hook body
-            // to Telegram — internal context, delivered under `status = 'completed'`, so nothing
-            // downstream had any reason to treat it as the breakage it was.
+            // A turn's product is the `result` event; a CLI that exited without one is a failed
+            // turn, and its raw stream (`init` events, session ids, hook `additionalContext`) must
+            // never stand in as the reply, or internal context reaches the chat as an answer.
             //
-            // The reader gets the stderr instead, which is where the CLI says why it stopped. When
-            // the tool-policy barrier kills a turn that line names the offending tools, so the chat
-            // shows the actual fault rather than a wall of JSON.
+            // The reader gets the stderr instead; when the tool-policy barrier kills a turn it names
+            // the offending tools.
             Ok(Ok(o)) => match settled_reply(&o.stdout) {
                 Some((status, reply)) => {
-                    // Read out of the same stream the reply came from, and stored beside it. The
-                    // live tail is taken away the instant this turn ends, so without this the
-                    // actions are visible while the turn runs and gone for ever afterwards.
-                    //
-                    // Serialised here rather than kept as rows: it is read only with the turn it
-                    // belongs to, and a table would be a join for something no query ever asks
-                    // about on its own. An empty list is stored as `[]`, which says "acted on
-                    // nothing" — NULL is reserved for turns nobody asked.
+                    // Read from the reply's stream and stored beside it, since the live tail goes away
+                    // when the turn ends. Serialised, not rows: only read with its own turn. An empty
+                    // list is `[]` ("acted on nothing"); NULL is for turns nobody asked.
                     let live = crate::execution::runner::live_from_stream(&o.stdout);
                     let tools_used =
                         serde_json::to_string(&live.did).unwrap_or_else(|_| "[]".to_string());
-                    // The same argument as the line above, about the other half of the stream. The
-                    // reasoning is discarded with the live tail the instant the turn ends, so
-                    // without a column it is visible only while the turn runs — and a conversation
-                    // reopened tomorrow shows a conclusion with nothing behind it.
+                    // The reasoning, stored for the same reason (the live tail goes at turn end).
                     let thought =
                         serde_json::to_string(&live.thought).unwrap_or_else(|_| "[]".to_string());
-                    // And the measurement, which unlike the words is actually there. See
-                    // `0093_runs_thought_tokens.sql` for what the CLI does and does not send.
+                    // And its measurement (see `0093_runs_thought_tokens.sql`).
                     let thought_tokens = live.thought_tokens;
-                    // Read out of the same stream, and stored here because this is where an
-                    // assistant turn ends. `runs.rs` does the equivalent at its own terminal write,
-                    // and a chat turn never passes through it — so the column stayed null on every
-                    // conversation, and the window meter under each turn had nothing to draw.
+                    // Context fill, stored here because an assistant turn never passes through
+                    // `runs.rs`'s terminal write.
                     //
-                    // Cache-read tokens count as context because they occupy the window exactly as
-                    // fresh input does. A resumed conversation is nearly all cache: reading only
-                    // `input_tokens` would report a session at 96k as sitting at 9k.
-                    let claude_fill = o.stdout.lines().fold(None, |fill, line| {
-                        crate::execution::runner::context_fill_from_line(line, fill)
-                    });
-                    // Codex's `turn.completed` carries the session's running total, not the window, so
-                    // its figure is read from the thread's rollout file. That is synchronous fs work,
-                    // hence `spawn_blocking`; it is skipped for any other engine and whenever the
-                    // Claude stream already gave a figure.
-                    let context_fill = match (claude_fill, o.session_id.clone()) {
-                        (None, Some(thread_id)) if cli == "codex" => {
-                            tokio::task::spawn_blocking(move || {
-                                // Without a resolvable home there is nothing to read: an empty path
-                                // would scan the working directory.
-                                let home = codex_home_now()?;
-                                rotation_fill(None, "", Some(&thread_id), &home)
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                        }
-                        (claude_fill, _) => claude_fill,
+                    // Cache-read tokens count: they occupy the window like fresh input, and a resumed
+                    // conversation is nearly all cache (`input_tokens` alone would read 96k as 9k).
+                    //
+                    // Read through the engine's normalised events: Claude's stream figure wins and
+                    // never touches the disk. Codex's `turn.completed` carries a running total, not
+                    // the window, so it is read from the thread's rollout file (synchronous fs work,
+                    // hence `spawn_blocking`).
+                    let context_fill = {
+                        let (engine, stdout, thread_id) =
+                            (cli.to_owned(), o.stdout.clone(), o.session_id.clone());
+                        tokio::task::spawn_blocking(move || {
+                            // Without a resolvable home there is nothing to read: an empty path
+                            // would scan the working directory.
+                            let streamed = crate::engines::fold::context_fill(&engine, &stdout);
+                            if streamed.is_some() {
+                                return streamed;
+                            }
+                            let home = codex_home_now()?;
+                            crate::engines::fold::context_fill_or_session(
+                                &engine,
+                                &stdout,
+                                thread_id.as_deref(),
+                                &home,
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten()
                     };
-                    // Taken off the outcome and not re-derived from the transcript beside it: on the
-                    // multi-turn path the transcript belongs to a PROCESS that may have served several
-                    // answers, and this is a fact about ONE of them. `RunOutcome` is where the
-                    // splitter already put the right turn's copy.
+                    // Taken off the outcome, not the transcript: on the multi-turn path the transcript
+                    // spans a PROCESS that served several answers, and this is about ONE of them.
                     let compacted = o.compacted;
                     // What the Chats window needs for its cache countdown and its model label,
                     // read off the same stream.
                     let cache_ttl = crate::execution::runner::cache_ttl_from_stream(&o.stdout);
                     let model = crate::execution::runner::model_from_stream(&o.stdout);
-                    // The tokens and the turn count too, which every other terminal write in the
-                    // core already takes off the outcome and this one did not: a chat turn read back
-                    // "none recorded" under numbers the runner had measured and handed it.
+                    // The tokens and the turn count too, as every other terminal write takes them.
                     // The rows must exist before the turn stops being `running`, or a live task's next call finds no authority.
                     crate::chats::tasks::record_turn(&pool, &turn.slot.chat_id, id, &o.stdout)
                         .await;
@@ -1246,10 +1095,8 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
                         crate::chats::auto_resume::reset(&pool, &turn.slot.chat_id).await;
                     }
                     if let Some(session_id) = o.session_id.as_deref() {
-                        // `get_session` would refuse to resume this session anyway, by looking at the
-                        // runs that produced it. Dropping the row here as well closes the one case that
-                        // check cannot see: a session recorded against a run that never took the id has
-                        // nothing pointing at it, so nothing marks it as having read anything.
+                        // `get_session` refuses by looking at the producing runs; dropping the row here
+                        // closes the case it cannot see: a session whose run never took the id.
                         match crate::execution::runs::read_untrusted_context(&pool, id).await {
                             Ok(false) => {
                                 let _ = upsert_session(
@@ -1260,8 +1107,7 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
                                 )
                                 .await;
                             }
-                            // Including the error: a turn whose record cannot be read is not a turn
-                            // that can be shown to be clean.
+                            // Including the error: an unreadable record cannot be shown clean.
                             _ => {
                                 let _ = forget_session(&pool, &turn.slot.chat_id).await;
                             }
@@ -1284,18 +1130,13 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
                         .await;
                     }
                 }
-                // `stdout` is left NULL rather than filled with the stream: there is no reply, and a
-                // column that says so is honest.
+                // `stdout` is left NULL rather than filled with the stream: there is no reply.
                 //
-                // Nothing is done about the session here, matching the failure and timeout arms
-                // below. Not an omission — the id was already recorded when the CLI announced it,
-                // by the task above, and it stays recorded on every path that does not complete. A
-                // turn killed at the tool-policy barrier died before it could call anything, so the
-                // session it leaves has read nothing and is safe to resume; the read-side check in
-                // `get_session` is what decides that, and it decides it the same way here.
+                // The session is untouched, as in the failure and timeout arms: its id was recorded
+                // when the CLI announced it, and a turn killed at the tool-policy barrier read nothing,
+                // so `get_session`'s read-side check decides resumability the same way here.
                 //
-                // The measurements are kept for the reason the cost is: a turn that answered nothing
-                // still spent what it spent, and one stopped at its ceiling has read the most.
+                // Measurements are kept like the cost: a turn that answered nothing still spent it.
                 None => {
                     // A silence kill is a timeout, as `runs.rs` records it.
                     let status =
@@ -1355,14 +1196,11 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
         // After the session upsert, so a done `/compact` forgets the session for good.
         super::compaction::settle(&pool, id).await;
 
-        // Dropped HERE rather than at the end of the block: dropping the guard releases the chat's
-        // slot, and a slot armed by `drain_on_release` sends what waited from a task of its own, so
-        // the next turn never starts inside this one's registered task (whose handle would still be
-        // in `run_handles` and whose end would cut it short). Draining is the slot's job, not this
-        // task's.
-        // An answer the process began on its own before this turn's message was set aside by
-        // `serve_turn`; it is recorded now, while this turn still holds the slot, so the next turn
-        // cannot set another aside before this one is written.
+        // Dropped HERE: releasing the guard frees the chat's slot, and an armed slot drains from a
+        // task of its own, so the next turn never starts inside this registered task (whose end
+        // would cut it short).
+        // An answer the process began before this turn's message was set aside by `serve_turn`; it
+        // is recorded now, while this turn holds the slot, so the next cannot set another aside first.
         record_set_aside(&after, &drained_chat).await;
         drop(turn);
         // The final state is written; a turn that ran long tells an owner who may have walked away.
@@ -1373,8 +1211,7 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
             from_channel,
         )
         .await;
-        // Automatic compaction runs in a task of its own, for the reason given above: the
-        // compaction turn must not start inside this one's registered task.
+        // Automatic compaction runs in a task of its own, as above.
         // An unknown fill never fires, so a turn without one needs no task.
         if auto_fill.is_some() {
             let (state, chat) = (after.clone(), drained_chat.clone());
@@ -1408,24 +1245,6 @@ fn codex_home_now() -> Option<std::path::PathBuf> {
     )
 }
 
-/// The context fill of a CLI turn: the Claude figure when there is one, else Codex's. Codex has no
-/// `assistant` usage events, and its `turn.completed` `usage.input_tokens` is the session's running
-/// total rather than the window, so the figure is the thread's last `token_count` in its rollout
-/// under `codex_home`. `_stdout` is not read: the tests pin the four-argument shape, and their
-/// point is exactly that the stream's cumulative figure must not stand in.
-fn rotation_fill(
-    claude: Option<i64>,
-    _stdout: &str,
-    thread_id: Option<&str>,
-    codex_home: &std::path::Path,
-) -> Option<i64> {
-    claude.or_else(|| {
-        thread_id.and_then(|thread_id| {
-            crate::execution::runner::codex_rollout_fill(codex_home, thread_id)
-        })
-    })
-}
-
 /// Rotates the chat after a completed turn when `rotation::rotate` says so. Never fails, and never
 /// rotates on a compaction turn, whose settle consumes the rotation (`consume_older`).
 async fn rotate_after_turn(
@@ -1456,9 +1275,8 @@ async fn rotate_after_turn(
     )
     .await
     {
-        // The kept process still holds the old session; stop it now rather than rely on the next
-        // turn noticing (it would, through `resume.is_none()`, but a spontaneous answer between
-        // turns would be spoken down it).
+        // The kept process still holds the old session; stop it now, or a spontaneous answer
+        // between turns would be spoken down it.
         Ok(true) => evict_live(chat_id),
         Ok(false) => {}
         Err(error) => {
@@ -1469,10 +1287,8 @@ async fn rotate_after_turn(
 
 /// Runs [`after_local_turn`] in a task of its own.
 ///
-/// A plain function on purpose, like `spawn_assistant_turn`: a compaction it starts comes back
-/// through `send_message_inner` to `spawn_local_turn`, so spawning that future from inside
-/// `spawn_local_turn`'s own body would make the compiler need that function's future type to prove
-/// its own `Send`, which is a cycle.
+/// A plain function on purpose, like `spawn_assistant_turn`: a compaction it starts returns to
+/// `spawn_local_turn`, so spawning from inside that body would make its future prove its own `Send`.
 fn spawn_after_local_turn(
     state: crate::state::AppState,
     chat_id: String,
@@ -1485,13 +1301,10 @@ fn spawn_after_local_turn(
 }
 
 /// What a local/OpenRouter chat turn does once its row is written and its slot released: automatic
-/// compaction on the estimated `fill`. Without a figure it does nothing, because no value is
-/// invented.
+/// compaction on the estimated `fill`; without a figure it does nothing.
 ///
-/// It does not rotate. Only the CLI path consumes pending rotations (`take_pending`,
-/// `rotated_prompt`); a local chat resends its own history and has no session to rotate, so a
-/// rotation here would only add a `root_rotations` row and requeue a distillation whose prefix never
-/// reaches the engine.
+/// It does not rotate: only the CLI path consumes pending rotations, and a local chat has no session
+/// to rotate.
 pub(super) async fn after_local_turn(
     state: &crate::state::AppState,
     chat_id: &str,
@@ -1511,6 +1324,35 @@ mod tests {
     use crate::state::AppState;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn steer_and_system_prompt_probes_hold_for_claude_alone() {
+        use crate::execution::runner::ToolPolicy;
+        // Claude keeps a process and takes the briefing as a system prompt; Codex does neither.
+        assert!(can_steer("claude") && takes_system_prompt("claude"));
+        assert!(!can_steer("codex") && !takes_system_prompt("codex"));
+        assert!(!can_steer("agy") && !takes_system_prompt("agy"));
+        assert!(may_keep_process(ToolPolicy::Unrestricted, "claude"));
+        assert!(!may_keep_process(ToolPolicy::McpOnly, "claude"));
+        assert!(!may_keep_process(ToolPolicy::Unrestricted, "codex"));
+        assert_eq!(
+            system_prompt_with_knowledge("codex", Some("x".into()), Some("block")),
+            Some("x".to_owned())
+        );
+        assert!(
+            system_prompt_with_knowledge("claude", Some("x".into()), Some("block"))
+                .is_some_and(|text| text.contains("block"))
+        );
+        assert!(crate::assistant::turn::prewarm::briefing_wanted(
+            "claude", false
+        ));
+        assert!(!crate::assistant::turn::prewarm::briefing_wanted(
+            "claude", true
+        ));
+        assert!(!crate::assistant::turn::prewarm::briefing_wanted(
+            "codex", false
+        ));
+    }
 
     /// A Codex stream whose `turn.completed` reports the SESSION's running total (130k) while the
     /// window actually holds far less. The thread id is the one `thread.started` announces.
@@ -1570,8 +1412,8 @@ mod tests {
     {
         let home = tempfile::tempdir().unwrap();
         write_codex_rollout(home.path(), "thread-aaa", 16_000);
-        let fill = rotation_fill(
-            None,
+        let fill = crate::engines::fold::context_fill_or_session(
+            "codex",
             CODEX_STREAM_CUMULATIVE_130K,
             Some("thread-aaa"),
             home.path(),
@@ -1584,8 +1426,8 @@ mod tests {
     async fn a_codex_turn_whose_rollout_says_130k_rotates_and_compacts() {
         let home = tempfile::tempdir().unwrap();
         write_codex_rollout(home.path(), "thread-aaa", 130_000);
-        let fill = rotation_fill(
-            None,
+        let fill = crate::engines::fold::context_fill_or_session(
+            "codex",
             CODEX_STREAM_CUMULATIVE_130K,
             Some("thread-aaa"),
             home.path(),
@@ -1598,8 +1440,8 @@ mod tests {
     async fn a_codex_turn_without_a_rollout_has_no_figure_and_neither_rotates_nor_compacts() {
         // An empty home: no rollout for the thread. The 130k in `turn.completed` must not stand in.
         let home = tempfile::tempdir().unwrap();
-        let fill = rotation_fill(
-            None,
+        let fill = crate::engines::fold::context_fill_or_session(
+            "codex",
             CODEX_STREAM_CUMULATIVE_130K,
             Some("thread-aaa"),
             home.path(),
@@ -1608,19 +1450,25 @@ mod tests {
         assert_eq!(fires(fill).await, (false, false));
         // No thread id at all behaves the same.
         assert_eq!(
-            rotation_fill(None, CODEX_STREAM_CUMULATIVE_130K, None, home.path()),
+            crate::engines::fold::context_fill_or_session(
+                "codex",
+                CODEX_STREAM_CUMULATIVE_130K,
+                None,
+                home.path()
+            ),
             None
         );
     }
 
     #[test]
-    fn rotation_fill_prefers_claude_over_codex() {
+    fn the_claude_stream_figure_beats_a_codex_rollout() {
         let home = tempfile::tempdir().unwrap();
         write_codex_rollout(home.path(), "thread-aaa", 16_000);
+        let claude = r#"{"type":"assistant","message":{"content":[],"usage":{"input_tokens":500,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}"#;
         assert_eq!(
-            rotation_fill(
-                Some(500),
-                CODEX_STREAM_CUMULATIVE_130K,
+            crate::engines::fold::context_fill_or_session(
+                "claude",
+                claude,
                 Some("thread-aaa"),
                 home.path()
             ),
@@ -1629,9 +1477,17 @@ mod tests {
     }
 
     #[test]
-    fn rotation_fill_is_none_when_no_engine_measured_one() {
+    fn no_fill_when_no_engine_measured_one() {
         let home = tempfile::tempdir().unwrap();
-        assert_eq!(rotation_fill(None, "plain text", None, home.path()), None);
+        assert_eq!(
+            crate::engines::fold::context_fill_or_session(
+                "claude",
+                "plain text",
+                None,
+                home.path()
+            ),
+            None
+        );
     }
 
     pub(super) async fn test_state(runner: Arc<FakeCommandRunner>) -> AppState {
@@ -1791,7 +1647,7 @@ mod tests {
             sending_run_id, child_turn,
             "the relay is sent by the child's turn"
         );
-        assert_eq!(prompt, "[browser agent · Flights] fake output");
+        assert_eq!(prompt, "[agente de browser · Flights] fake output");
         // Hang guard only: a loaded machine can starve the task for a long while.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while std::time::Instant::now() < deadline {
@@ -2092,6 +1948,7 @@ mod tests {
                 None,
                 "",
                 Some(late),
+                false,
             ),
         )
         .await;
@@ -2114,12 +1971,8 @@ mod tests {
     }
 }
 
-/// A chat bound to agy (plan Node 2, tests 34 and 35). RED: `answering_cli` still returns a bare
-/// `&'static str`, so it can neither refuse nor name `EngineDisabled`.
-///
-/// GREEN contract these tests hold: `answering_cli(&ModelsConfig, Option<&str>) ->
-/// Result<&'static str, EngineDisabled>`, and `EngineDisabled` is a unit-like error implementing
-/// `Debug` and `Display`.
+/// A chat bound to agy: `answering_cli(&ModelsConfig, Option<&str>) -> Result<&'static str,
+/// EngineDisabled>`, with `EngineDisabled` a unit-like error implementing `Debug` and `Display`.
 #[cfg(test)]
 mod agy_chat_tests {
     use super::*;
@@ -2205,7 +2058,7 @@ mod agy_chat_tests {
         assert!(fake.was_launched());
     }
 
-    /// E16 F5: nothing shows agy honours the PreToolUse hook that makes `Unrestricted` safe, so an agy
+    /// Nothing shows agy honours the PreToolUse hook that makes `Unrestricted` safe, so an agy
     /// chat is always MCP-only.
     #[test]
     fn an_agy_chat_is_never_unrestricted() {
@@ -2229,7 +2082,7 @@ mod agy_chat_tests {
         }
     }
 
-    /// E16 F9: if the factory has no runner for agy (the gate closed between two reads), the turn is
+    /// If the factory has no runner for agy (the gate closed between two reads), the turn is
     /// refused, never answered by the daemon's own runner.
     #[test]
     fn runner_for_turn_never_answers_agy_with_the_daemon_runner() {
@@ -2316,10 +2169,9 @@ mod agy_chat_tests {
         assert!(args.contains("--sandbox"), "{args}");
     }
 
-    /// E19 F5 at turn level: a rooted chat whose hook is wired would be `Unrestricted` for claude, and
-    /// the turn must still launch agy in plan mode with the sandbox. Driven through `send_message`, so
-    /// it fails if the `tool_policy_for_engine` call in the turn is deleted. A regression guard: the
-    /// override exists today, so this is expected to pass.
+    /// A rooted chat whose hook is wired would be `Unrestricted` for claude, yet the turn must launch
+    /// agy in plan mode with the sandbox. Driven through `send_message`, so it fails if the
+    /// `tool_policy_for_engine` call in the turn is deleted.
     #[tokio::test]
     async fn a_rooted_agy_chat_launches_in_plan_mode_with_the_sandbox() {
         // Lock order: the stand-in binary (env lock) first, then the gate.

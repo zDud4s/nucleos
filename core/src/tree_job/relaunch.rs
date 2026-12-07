@@ -122,7 +122,7 @@ pub(super) const TRANSIENT_PREFIX: &str = "transient-";
 pub(super) const RESOLVE_PREFIX: &str = "resolve-";
 /// The relaunch of a run the watchdog ended for want of a sign of life (`wrap`'s `WATCHDOG` chain).
 pub(super) const WATCHDOG_PREFIX: &str = "watchdog-";
-/// The relaunch after the weekly quota reset (`wrap`, spec B10); it replays the prompt like the
+/// The relaunch after the weekly quota reset (`wrap`); it replays the prompt like the
 /// transient one and spends no allowance.
 pub(super) const QUOTA_PREFIX: &str = "quota-";
 const RESUME_PREFIX: &str = "resume-";
@@ -224,6 +224,18 @@ pub(super) async fn run_is_live(pool: &SqlitePool, run_id: &str) -> Result<bool,
     Ok(status.is_some_and(|status| LIVE_RUN_STATUSES.contains(&status.as_str())))
 }
 
+/// True when the run's row says it ended in a terminal state other than `interrupted`.
+async fn run_ended_for_good(pool: &SqlitePool, run_id: &str) -> Result<bool, sqlx::Error> {
+    let Ok(run_number) = run_id.parse::<i64>() else {
+        return Ok(false);
+    };
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?")
+        .bind(run_number)
+        .fetch_optional(pool)
+        .await?;
+    Ok(status.is_some_and(|status| status != "interrupted"))
+}
+
 async fn start_again(
     state: &AppState,
     launch: &StoredLaunch,
@@ -260,9 +272,17 @@ const CONTINUE_PROMPT: &str = "The daemon restarted while you were working, whic
     your run. Your session is continued as it was: carry on from where you stopped, do not start \
     over, and check the worktree for what you already did.";
 
-/// The relaunches that continue the previous run's session when it fits (spec F3): fix, rescue and
-/// wrap. Died, watchdog, transient and quota relaunches follow a failed run and start cold.
+/// The relaunches that continue the previous run's session when it fits: fix, rescue and
+/// wrap. Died, watchdog, transient and quota relaunches follow a failed run and start cold, except
+/// a died relaunch of an interrupted run (see [`resumes_interrupted`]).
 const CONTINUING_PREFIXES: [&str; 3] = [FIX_PREFIX, RESCUE_PREFIX, WRAP_PREFIX];
+
+/// Whether a suffix-less relaunch under `key` continues an interrupted run: the boot's `resume-`
+/// key, and `died-` too, because the sweep's first tick runs alongside the boot relaunch and the one
+/// that wins names the key. [`resumable_session`] still starts a failed run cold.
+fn resumes_interrupted(key: &str) -> bool {
+    key.starts_with(RESUME_PREFIX) || key.starts_with(DIED_PREFIX)
+}
 
 /// What a continued fix, rescue or wrap session is told before the relaunch's own sentence.
 const SESSION_KEPT_PROMPT: &str = "Your session is continued as it was: the node packet and \
@@ -270,7 +290,7 @@ const SESSION_KEPT_PROMPT: &str = "Your session is continued as it was: the node
 
 /// Whether a transcript of `fill` tokens is small enough to continue: strictly below half of the
 /// leaf budget, so the continued session keeps room to finish. The rest restarts cold.
-pub(super) fn fits_for_resume(fill: i64, leaf_budget: i64) -> bool {
+pub(crate) fn fits_for_resume(fill: i64, leaf_budget: i64) -> bool {
     fill > 0 && fill * 2 < leaf_budget
 }
 
@@ -316,11 +336,21 @@ async fn resumable_session(
     // which the default claude runner served), so it still resumes. The account is not compared: the
     // relaunch re-picks it at launch, after this decision, and a session id is looked up in whichever
     // account's config dir the new run lands in.
-    if runner.as_deref().is_some_and(|runner| runner != "claude") {
+    if !session_resumes_here(runner.as_deref()) {
         return None;
     }
     let limits = crate::node_scope::project_limits(&state.pool, launch.project_id.as_deref()).await;
     fits_for_resume(fill?, limits.leaf_budget).then_some(session)
+}
+
+/// Whether a session written by `runner` can be continued by the launch path that serves resumed
+/// tree runs: the engine must declare `resume` and the launch path must be able to hold the run to
+/// that engine (`node_run::keep_engine`), since an id only the engine that wrote it can read. A run
+/// with no recorded runner ran on the default one.
+pub(crate) fn session_resumes_here(runner: Option<&str>) -> bool {
+    let engine = runner.unwrap_or(crate::engines::CLAUDE);
+    crate::engines::adapters::engine_facts::node_resume_supported(engine)
+        && crate::agents::capabilities::can_resume(engine)
 }
 
 async fn cached_job<'a>(
@@ -361,7 +391,7 @@ async fn branch_is_parked(
 /// (or the node has no tree row). The owner's answer relaunch does not ask: the owner decided.
 pub(super) async fn budget_refusal(pool: &SqlitePool, node_id: &str) -> Option<String> {
     match budget_gate(pool, node_id).await {
-        // A budget that could not be read is no limit: it is not a refusal to park on (B9).
+        // A budget that could not be read is no limit: it is not a refusal to park on.
         BudgetGate::Open | BudgetGate::Unreadable => None,
         BudgetGate::Refused(reason) => Some(reason),
     }
@@ -375,7 +405,7 @@ pub(super) enum BudgetGate {
     /// A real limit, with the reason it gave.
     Refused(String),
     /// The budget could not be read: no limit, so nothing to park on, but nothing to spend either.
-    /// The caller leaves the node alone and the next tick asks again (spec B9).
+    /// The caller leaves the node alone and the next tick asks again.
     Unreadable,
 }
 
@@ -408,6 +438,10 @@ pub(super) fn refusal_question(node_id: &str, reason: &str) -> String {
     )
 }
 
+/// The pause after each start of [`relaunch_resumed`], so a boot with many unfinished trees
+/// trickles its agents out instead of creating every run at once.
+const START_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Starts again the agents that boot recovery left without a run, once per pass:
 ///
 /// - every launch whose empty reservation `resume_all` cleared, from its stored prompt and under
@@ -433,12 +467,17 @@ pub async fn relaunch_resumed(state: &AppState, resumed: &store::Resumed) -> Rel
             ));
             continue;
         }
+        if let Some(reason) = super::boot_counter::gate(pool, node, key).await {
+            note_skipped(pool, &mut relaunched, node, reason).await;
+            continue;
+        }
         match stored_launch(pool, node, key).await {
             Ok(Some(launch)) => {
                 match start_again(state, &launch, key, launch.prompt.clone()).await {
                     Ok(run_id) => {
                         handled.insert(node.clone());
                         relaunched.started.push((node.clone(), run_id));
+                        tokio::time::sleep(START_PAUSE).await;
                     }
                     Err(reason) => note_skipped(pool, &mut relaunched, node, reason).await,
                 }
@@ -477,6 +516,11 @@ pub async fn relaunch_resumed(state: &AppState, resumed: &store::Resumed) -> Rel
             if status != "running" || run_is_live(pool, &run_id).await.unwrap_or(true) {
                 continue;
             }
+            // A run that ended on its own (completed, failed, cancelled) is not in flight: only
+            // one the restart cut short (`interrupted`) is started again.
+            if run_ended_for_good(pool, &run_id).await.unwrap_or(true) {
+                continue;
+            }
             if let Some(reason) = budget_refusal(pool, &node).await {
                 // The boot does not spend past the tree's limit: the owner is asked once.
                 let question = refusal_question(&node, &reason);
@@ -495,10 +539,15 @@ pub async fn relaunch_resumed(state: &AppState, resumed: &store::Resumed) -> Rel
                     continue;
                 }
             };
+            if let Some(reason) = super::boot_counter::gate(pool, &node, &key).await {
+                note_skipped(pool, &mut relaunched, &node, reason).await;
+                continue;
+            }
             match relaunch_node(state, &node, &run_id, &key, None).await {
                 Ok(new_run) => {
                     handled.insert(node.clone());
                     relaunched.started.push((node, new_run));
+                    tokio::time::sleep(START_PAUSE).await;
                 }
                 Err(reason) => note_skipped(pool, &mut relaunched, &node, reason).await,
             }
@@ -529,13 +578,13 @@ pub(super) async fn relaunch_node(
                 Some(suffix) => format!("{}{suffix}", launch.prompt),
                 None => launch.prompt.clone(),
             };
-            // The boot's relaunch of an interrupted node (`resume-<dead run>`, no suffix) continues
-            // its session, and so do the fix, rescue and wrap relaunches of a run that finished or
-            // was interrupted (spec F3): the session already holds the node packet, so it is given
-            // only the relaunch's own sentence. Both need the transcript below half the leaf
-            // budget, so a run that died at its context ceiling (or a failed one) starts cold.
+            // The relaunch of an interrupted node (`resume-` or `died-<dead run>`, no suffix)
+            // continues its session, and so do the fix, rescue and wrap relaunches of a run that
+            // finished or was interrupted: the session already holds the node packet, so
+            // it is given only the relaunch's own sentence. Both need the transcript below half the
+            // leaf budget, so a run that died at its context ceiling (or a failed one) starts cold.
             let resume = match prompt_suffix {
-                None if key.starts_with(RESUME_PREFIX) => {
+                None if resumes_interrupted(key) => {
                     resumable_session(state, &launch, dead_run, &["interrupted"])
                         .await
                         .map(|session| (session, CONTINUE_PROMPT.to_owned()))
@@ -661,6 +710,40 @@ pub struct Answered {
     pub decision: decisions::Decision,
     /// The run started for the node of the resumed branch, if one was.
     pub relaunched: Option<i64>,
+    /// The paths the answer added to the branch's fence, when the decision was a fence refusal
+    /// (`Some(vec![])` when it widened nothing); `None` for every other decision.
+    pub widened: Option<Vec<String>>,
+}
+
+/// Whether this open decision is the one a path-fence refusal parked a branch on, read before
+/// `answer` moves it (the refusal record is cleared once the branch resumes).
+async fn is_fence_refusal(pool: &SqlitePool, decision_id: &str) -> bool {
+    let Some(decision) = sqlx::query_as::<_, decisions::Decision>(sqlx::AssertSqlSafe(format!(
+        "{DECISION_COLUMNS} WHERE id = ?"
+    )))
+    .bind(decision_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten() else {
+        return false;
+    };
+    let Some(tree_id) = decision.tree_id else {
+        return false;
+    };
+    let Some(job) = store::load(pool, &tree_id).await.ok().flatten() else {
+        return false;
+    };
+    job.manifest.branches.values().any(|branch| {
+        branch.state == PARKED
+            && branch.extra.contains_key(super::path_fence::REFUSAL)
+            && branch
+                .park
+                .as_ref()
+                .and_then(|record| record.get("decision_id"))
+                .and_then(Value::as_str)
+                == Some(decision_id)
+    })
 }
 
 const DECISION_COLUMNS: &str =
@@ -680,7 +763,14 @@ async fn node_waiting_on(pool: &SqlitePool, decision_id: &str) -> Option<String>
     let (tree_id, node_id) = (decision.tree_id?, decision.node_id?);
     let job = store::load(pool, &tree_id).await.ok().flatten()?;
     // A root without a branch waits on the decision its `root_park` record names.
+    // A root whose branch ended (dropped/merged/done) was asked only so the land cap could reset:
+    // its answer must not start that root again.
+    let root_ended = job.manifest.branches.values().any(|branch| {
+        branch.node_id.as_deref() == Some(node_id.as_str())
+            && matches!(branch.state.as_str(), "merged" | "dropped" | "done")
+    });
     let root_waits = job.root_node_id == node_id
+        && !root_ended
         && job
             .manifest
             .extra
@@ -714,19 +804,56 @@ pub async fn answer_and_relaunch(
     text: &str,
     origin: &str,
 ) -> Result<Answered, DecisionError> {
+    answer_and_relaunch_widening(state, decision_id, text, origin, None).await
+}
+
+/// [`answer_and_relaunch`] for an answer that may also widen the paths of a fence-parked branch
+/// (`widen_paths` on the HTTP body, or a text starting with `widen`). A widening answer does not
+/// relaunch the node: the branch goes back to `green` and the driver retries the merge.
+pub async fn answer_and_relaunch_widening(
+    state: &AppState,
+    decision_id: &str,
+    text: &str,
+    origin: &str,
+    widen: Option<&[String]>,
+) -> Result<Answered, DecisionError> {
     let pool = &state.pool;
     let waiting = node_waiting_on(pool, decision_id).await;
-    let decision = decisions::answer(pool, decision_id, text, origin).await?;
+    let fenced = is_fence_refusal(pool, decision_id).await;
+    let without_after = super::after::wants_launch_without(state, decision_id, text).await;
+    let (decision, widened) =
+        decisions::answer_widening(pool, decision_id, text, origin, widen).await?;
+    if widened.is_some() {
+        return Ok(Answered {
+            decision,
+            relaunched: None,
+            widened,
+        });
+    }
+    // A waiting root has no stored launch to start again: `after` starts it afresh.
+    if let Some(job_id) = without_after {
+        let relaunched = super::after::launch_without(state, &job_id).await;
+        return Ok(Answered {
+            decision,
+            relaunched,
+            widened: None,
+        });
+    }
+    // A fence refusal answered without widening: say so, rather than leave the next refusal to
+    // reopen the same decision.
+    let widened = fenced.then(Vec::new);
     let Some(node) = waiting else {
         return Ok(Answered {
             decision,
             relaunched: None,
+            widened,
         });
     };
     let relaunched = relaunch_after_answer(state, &decision, &node, text).await;
     Ok(Answered {
         decision,
         relaunched,
+        widened,
     })
 }
 
@@ -1075,6 +1202,14 @@ mod tests {
     }
 
     #[test]
+    fn only_resumable_engines_sessions_resume_here() {
+        assert!(session_resumes_here(None));
+        assert!(session_resumes_here(Some("claude")));
+        assert!(session_resumes_here(Some("codex")));
+        assert!(!session_resumes_here(Some("agy")));
+    }
+
+    #[test]
     fn a_transcript_below_half_the_leaf_budget_fits_a_resume() {
         assert!(fits_for_resume(59_999, 120_000));
         assert!(!fits_for_resume(60_000, 120_000));
@@ -1146,7 +1281,7 @@ mod tests {
         }
     }
 
-    /// Spec F3: a fix, rescue or wrap relaunch continues a finished run's session when it fits, and
+    /// A fix, rescue or wrap relaunch continues a finished run's session when it fits, and
     /// starts cold when the transcript is at the context ceiling, unmeasured, or the run failed.
     #[tokio::test]
     async fn a_completed_run_resumes_for_a_fix_only_while_it_fits() {
@@ -1200,8 +1335,24 @@ mod tests {
         }
     }
 
+    /// The sweep may beat the boot to an interrupted node, so its key resumes too.
+    #[test]
+    fn a_died_relaunch_resumes_an_interrupted_run_like_the_boot_does() {
+        assert!(resumes_interrupted("resume-1"));
+        assert!(resumes_interrupted("died-1"));
+        for key in [
+            "watchdog-1",
+            "transient-1",
+            "quota-1",
+            "finalfix-1",
+            "initial",
+        ] {
+            assert!(!resumes_interrupted(key), "{key}");
+        }
+    }
+
     #[tokio::test]
-    async fn an_interrupted_run_of_another_runner_restarts_cold() {
+    async fn an_interrupted_codex_run_resumes_and_an_agy_run_restarts_cold() {
         let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
             Some(Duration::from_secs(60)),
             Duration::from_secs(600),
@@ -1218,8 +1369,10 @@ mod tests {
         }
 
         assert_eq!(
-            resumable_session(&state, &worktree_launch(), "87", &["interrupted"]).await,
-            None
+            resumable_session(&state, &worktree_launch(), "87", &["interrupted"])
+                .await
+                .as_deref(),
+            Some("sess-abc")
         );
         assert_eq!(
             resumable_session(&state, &worktree_launch(), "88", &["interrupted"]).await,

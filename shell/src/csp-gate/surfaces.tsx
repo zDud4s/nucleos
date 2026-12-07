@@ -39,34 +39,23 @@ import {
 /**
  * The surfaces the CSP gate puts under the production policy, and why each one is here.
  *
- * **This is a list of LIBRARIES, not a list of screens**, and the distinction is what keeps it
- * short enough to stay true. A Content-Security-Policy refusal is a property of how a dependency
- * writes style — a `<style>` element it builds at runtime, or a `style=` attribute it puts into
- * markup — so covering one screen that uses xyflow covers every screen that uses xyflow. Seven
- * libraries in this app can write style that way, and every one of them has a surface below.
+ * **This is a list of LIBRARIES, not a list of screens.** A CSP refusal is a property of how a
+ * dependency writes style — a runtime `<style>` element or a `style=` attribute in markup — so
+ * covering one screen that uses xyflow covers every screen that uses xyflow. Seven libraries in
+ * this app can write style that way, and each has a surface below.
  *
- * The list is meant to be annoying in the same way `app/nav.test.ts` is: **adding a dependency
- * that renders should mean adding a row here.** Nothing enforces that, and nothing can — the gate
- * cannot know what a new package does before somebody thinks about it. What it can do is make the
- * omission visible, which is why each row says what it is standing in for rather than just naming
- * a component.
+ * **Adding a dependency that renders should mean adding a row here.** Nothing can enforce that, so
+ * each row says what it stands in for rather than just naming a component.
  *
- * Two absences, both deliberate:
+ * Two deliberate absences:
  *
- * - **The fleet canvas (`fleet/Surface.tsx`)** is not here. It is xyflow, and xyflow is already covered by the workflow
- *   canvas; a second surface of the same library buys a second chance to be slow and no new
- *   information.
- * - **Radix Tabs** is not here, and it is the same argument in a different library: Tabs rides the
- *   roving-focus machinery the dropdown already exercises and does not position with Popper, so it
- *   can emit nothing the `menu` surface has not already proved.
+ * - **The fleet canvas (`fleet/Surface.tsx`)**: it is xyflow, already covered by the workflow
+ *   canvas.
+ * - **Radix Tabs**: it rides the roving-focus machinery the dropdown already exercises and does not
+ *   position with Popper, so it can emit nothing the `menu` surface has not proved.
  *
  * `react-markdown` is the seventh: `NoteText` renders owner-written (and channel-sourced) note text
  * through it, and the `markdown` row proves it emits no `style=` and no runtime `<style>`.
- *
- * This header used to say `@visx/*` was absent because nothing in `src/` imported it, and that
- * it would want a row when something did. Something does: `ui/Sparkline.tsx`. The row is `charts`,
- * below, and this paragraph is rewritten rather than left standing as a comment that has quietly
- * become false — which is the failure mode a list like this dies of.
  */
 
 /** One thing under test: mounted alone, on its own page load, so a refusal has one suspect. */
@@ -219,11 +208,10 @@ function MenuSurface({ done }: { done: () => void }) {
 }
 
 /**
- * `cmdk`, which is the ⌘K palette slice 6 put in front of every project command.
+ * `cmdk`, the ⌘K palette.
  *
- * It arrives wrapped in a Radix dialog, so this surface covers both at once — but it is not the
- * dialog surface repeated: cmdk does its own filtering and its own list virtualisation, and both
- * are places a library writes style per keystroke.
+ * It is not the dialog surface repeated: cmdk does its own filtering and list virtualisation, and
+ * both are places a library writes style per keystroke.
  */
 function PaletteSurface({ done }: { done: () => void }) {
   useDoneAfter(done);
@@ -245,17 +233,15 @@ function PaletteSurface({ done }: { done: () => void }) {
 /**
  * `@visx/*`, through every chart this app draws.
  *
- * A chart library is this gate's canonical case: it computes geometry at render time and the
- * question is always whether it writes the result into the CSSOM or into a `style` attribute in
- * markup. visx composes d3's scales into React elements rather than mutating the DOM, so it should
- * be clean — "should be" is precisely what a gate is for.
+ * A chart library computes geometry at render time; the question is whether it writes the result
+ * into the CSSOM or into a `style` attribute in markup.
  *
  * Every chart twice, because each has two branches: with data, and empty (a rail for `Sparkline`,
  * a grid plus a sentence for `StepLine` and for `AreaChart`, and nothing at all for `ShareBar`).
  * `AreaChart` a third time, compact, its sparkline branch. The tooltips of `AreaChart` and
  * `StepLine` are only drawn on hover, so the gate sees the resting charts and the unit tests
  * (`AreaChart.test.tsx`, `StepLine.test.tsx`) hold the hovered ones to the same no-`style` rule.
- * No chart uses `@visx/axis` any more: its tick labels go through `@visx/text`, which writes
+ * No chart uses `@visx/axis`: its tick labels go through `@visx/text`, which writes
  * `style="overflow: visible"`, so every label here is a bare `<text>`.
  */
 /** DevtimeSection's own classes (`ui-chart-useful/rework/avoidable`, `an-dt-*`) under the strict policy. */

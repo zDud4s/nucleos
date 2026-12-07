@@ -7,11 +7,14 @@ import { registerPrefetcher } from "../lib/prefetch";
 import { formatBytes } from "../data/files";
 import { routeTriple, useRouteReport, type RoutePair } from "../data/route";
 import { NotchProviders } from "./NotchProviders";
+import { ClaudeRunCaps } from "./ClaudeRunCaps";
+import { AppearanceSettings } from "./AppearanceSettings";
 import {
   scopeEngaged,
   useScopedKills,
   useSetScopedKill,
 } from "../data/autopilot";
+import { useMailCursor } from "../data/mail";
 import {
   isAggregateTimeout,
   sidecarKeyOf,
@@ -40,15 +43,12 @@ import {
   type BackupInfo,
   type BudgetChange,
   type BudgetView,
-  type CalendarConfig,
   type CreatedApiToken,
-  type EmailConfig,
   type HealthReadout,
   type PiiTallyRow,
   type QuotaBrakeView,
   type SidecarState,
   type SubsystemReadout,
-  type VoiceConfig,
 } from "../data/system";
 import {
   Badge,
@@ -64,6 +64,7 @@ import {
   PageHeader,
   Panel,
   Quiet,
+  Tip,
   RefusalNote,
   RelativeTime,
   Row,
@@ -72,6 +73,7 @@ import {
   Segmented,
   Skeleton,
   StatCard,
+  StateView,
   Select,
   StateBadge,
   Switch,
@@ -82,10 +84,14 @@ import {
   toastManager,
 } from "../ui";
 import { RemoteDevices } from "../system/RemoteDevices";
+import { levelWord } from "../system/levelLabel";
 import { Autostart } from "../system/Autostart";
 import { RestartDaemon } from "../system/RestartDaemon";
-import { MachineSettings } from "./MachineSettings";
-import { ChannelsView } from "./ChannelsView";
+import { MachineSettings, SecretControl } from "./MachineSettings";
+import { useMachineSecrets } from "../data/secrets";
+import { SettingsForm } from "../settings/SettingsForm";
+import type { SettingsGroup } from "../settings/FieldNode";
+import { ChannelsView, type ChannelConfigEntry } from "./ChannelsView";
 import { RestartSidecar } from "../channels/RestartSidecar";
 import { NotificationsView } from "./NotificationsView";
 import { AccountsView } from "./systemAccounts/AccountsView";
@@ -102,35 +108,28 @@ registerPrefetcher("/system", (qc) =>
 import { DAEMON_NAME } from "../copy";
 import { percentText } from "../lib/format";
 import { plural } from "../lib/plural";
-import { BackupRowsSkeleton, ConfigFactsSkeleton, PiiTableSkeleton, TokenRowsSkeleton } from "../system/SkeletonLists";
+import { BackupRowsSkeleton, PiiTableSkeleton, TokenRowsSkeleton } from "../system/SkeletonLists";
 
 /**
  * System — the machine's own state, not a project's.
  *
- * Seven tabs. S1 and S2 built the health view (the daemon's own subsystem
- * readout and the sidecars' own liveness) plus, on top of it, the project
- * brakes and the editable budget; and the whole backups view (snapshots,
- * staged restore and the PII tally). Health data is read off
- * `data/system.ts`'s `useSystemHealth`/`useSidecars` — the ONE health query in
- * the app, which every pillar's own health reading (Browser's included)
- * narrows rather than asking again.
+ * Tabs. The health view (the daemon's own subsystem readout and the sidecars'
+ * liveness) with the project brakes and the editable budget; backups (snapshots,
+ * staged restore, the PII tally); tokens (mint and revoke API tokens with a
+ * show-once secret). Health data is read off `data/system.ts`'s
+ * `useSystemHealth`/`useSidecars` — the ONE health query in the app, which every
+ * pillar's own health reading (Browser's included) narrows rather than asking again.
  *
- * S3 built the tokens view: minting and revoking API tokens with a show-once
- * secret, plus a config index reading the three `/config/*`-shaped routes that
- * existed — and naming, honestly, the four areas that had no route at all.
+ * `/settings` serves the whole of this machine's settings as documents whose
+ * author is the daemon rather than any project, so every pillar can be configured
+ * here. The config index shows what the daemon is RUNNING, which differs from what
+ * is stored whenever the two have drifted.
  *
- * The settings view is what answers that confession. `/settings` serves the whole of this machine's settings as
- * documents whose author is the daemon rather than any project, so every pillar can be configured here. The config
- * index above it stays, narrowed to what it is actually good at: showing what the daemon is RUNNING, which is a
- * different reading from what is stored whenever the two have been allowed to drift.
- *
- * The notifications tab is the newest, and belongs here for the same reason the
- * budget does: it is the machine's own behaviour, not a project's. It edits
- * which feed kinds still reach a channel — a preference the núcleo stores and
- * the sidecar obeys, so nothing on this page decides anything by itself.
+ * The notifications tab edits which feed kinds still reach a channel — a
+ * preference the núcleo stores and the sidecar obeys.
  */
 
-/** The eight tabs, in the order they read. */
+/** The tabs, in the order they read. */
 const VIEWS = ["health", "limits", "backups", "tokens", "channels", "notifications", "accounts", "settings"] as const;
 export type SystemView = (typeof VIEWS)[number];
 
@@ -138,7 +137,8 @@ const VIEW_LABEL: Record<SystemView, string> = {
   health: "Health",
   limits: "Limits",
   backups: "Backups",
-  tokens: "Tokens",
+  // The slug stays `tokens`: routes and links elsewhere use /system/tokens.
+  tokens: "Access",
   channels: "Channels",
   notifications: "Notifications",
   accounts: "Accounts",
@@ -148,7 +148,7 @@ const VIEW_LABEL: Record<SystemView, string> = {
 };
 
 /**
- * A `$view` param as one of the seven.
+ * A `$view` param as one of the tabs.
  *
  * Falls back to `health` rather than refusing: a route parameter is a string,
  * anybody can type one, and a typo in a path is not a missing page.
@@ -178,10 +178,15 @@ export function System() {
         {view === "health" && (
           <HealthView health={health} sidecars={sidecars} />
         )}
-        {view === "limits" && <BudgetPanel />}
+        {view === "limits" && (
+          <>
+            <SpendBrakesPanel />
+            <BudgetPanel trail={<ClaudeRunCaps />} />
+          </>
+        )}
         {view === "backups" && <BackupsView />}
         {view === "tokens" && <TokensView />}
-        {view === "channels" && <ChannelsView />}
+        {view === "channels" && <ChannelsView configs={RUNNING_CONFIGS} />}
         {view === "accounts" && <AccountsView />}
         {view === "notifications" && (
           <NotificationsView
@@ -196,12 +201,24 @@ export function System() {
           />
         )}
         {view === "settings" && (
-          <>
-            <MachineSettings />
-            {/* A preference of this screen, not a limit: it lives with the machine's own settings,
-                as one more panel beside them rather than under a heading of its own. */}
-            <NotchProviders />
-          </>
+          <MachineSettings
+            lead={
+              <Panel title="Daemon">
+                <Rows label="Daemon">
+                  <Autostart />
+                  <RestartDaemon />
+                </Rows>
+              </Panel>
+            }
+            /* A preference of this screen, not a limit: it lives with the machine's own settings,
+               as one more panel beside them rather than under a heading of its own. */
+            trail={
+              <>
+                <AppearanceSettings />
+                <NotchProviders />
+              </>
+            }
+          />
         )}
       </div>
     </>
@@ -211,9 +228,7 @@ export function System() {
 /**
  * How the daemon is, in one sentence.
  *
- * Exported because Home reads it too, on its fifth stat card: the first screen is where
- * somebody finds out that a subsystem is down, and a reading that lives only on the page
- * you go to when you already suspect something is the wrong way round. One function, so
+ * Exported because Home reads it too, on its fifth stat card. One function, so
  * the two screens cannot describe the same readout differently.
  */
 export function headlineFor(readout: HealthReadout | undefined): string | undefined {
@@ -251,7 +266,7 @@ export function headlineNodeFor(readout: HealthReadout | undefined): ReactNode {
 }
 
 /**
- * The six views, as `LinkTabs`: routes rather than panels, so each tab is a real `<a href>` to
+ * The views, as `LinkTabs`: routes rather than panels, so each tab is a real `<a href>` to
  * `/system/<view>` marked with `aria-current="page"` (see `ui/LinkTabs`).
  */
 function ViewTabs({ view }: { view: SystemView }) {
@@ -282,62 +297,24 @@ function HealthView({
   return (
     <>
       <HealthReadoutPanel health={health} />
-      <RouterReportPanel />
       <SidecarCardsPanel sidecars={sidecars} />
-      {/* Side by side when there is room: neither needs the page's full width,
-          and stacked they made the health view three screens long. */}
-      <div className="sy-health-pair">
-        <ScopedKillsPanel />
-        <SpendSummary />
-      </div>
+      <RouterReportPanel />
     </>
   );
 }
 
-/**
- * Spend at a glance, read-only. The forms that change the limits live in the Limits tab: Health
- * answers "is everything fine?", and a nine-field form is not part of that answer.
- */
-function SpendSummary() {
-  const budget = useBudget();
-  return (
-    <Panel
-      title="Budget"
-      aside={<Link to="/system/limits">Edit limits</Link>}
-    >
-      {budget.isError && budget.data === undefined && (
-        <SystemListError error={budget.error} what="the budget" />
-      )}
-      {!budget.isError && budget.data === undefined && (
-        <Skeleton label="Reading the budget" variant="cards" count={2} gridClassName="sy-spend-skeleton" height="1.75rem" />
-      )}
-      {budget.data !== undefined && budget.data.paused && (
-        <Notice tone="paused" role="status">
-          Autonomous work is currently held: {budget.data.reason}
-        </Notice>
-      )}
-      {budget.data !== undefined && (
-        <dl className="sy-budget-spend">
-          <div className="sy-fact">
-            <dt>window spend</dt>
-            <dd>${budget.data.window_spend_usd.toFixed(2)}</dd>
-          </div>
-          <div className="sy-fact">
-            <dt>hourly spend</dt>
-            <dd>${budget.data.hourly_spend_usd.toFixed(2)}</dd>
-          </div>
-        </dl>
-      )}
-    </Panel>
-  );
+/** A daemon reason as a short phrase: `not-running` reads "Not running", `reason: low-disk-space` "Low disk space". */
+function humanizeReason(reason: string): string {
+  const words = reason.replace(/^reason:\s*/i, "").replace(/[-_]+/g, " ").trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-/** How a subsystem's detail reads in the strip tooltip and the drawer: the reason, then its tallies. */
+/** How a subsystem's detail reads in the attention rows and the drawer: the reason, then its tallies. */
 function subsystemDetail(row: SubsystemReadout): string {
   const tallies = subsystemCounts(row)
     .filter((count) => !count.instant)
     .map((count) => `${count.label} ${String(count.value)}`);
-  const parts = [row.reason === undefined ? null : `reason: ${row.reason}`, ...tallies];
+  const parts = [row.reason === undefined ? null : humanizeReason(row.reason), ...tallies];
   return parts.filter((part) => part !== null).join(" · ");
 }
 
@@ -352,6 +329,28 @@ function attentionNames<T>(items: readonly T[], shown: number): { head: T[]; mor
   return { head: items.slice(0, shown), more: Math.max(0, items.length - shown) };
 }
 
+interface KpiItem {
+  label: string;
+  value: string | number;
+  tone?: string;
+}
+
+/** Compact KPI tiles (the Limits tab's tile style) for a panel body. */
+function KpiTiles({ items }: { items: readonly KpiItem[] }) {
+  return (
+    <div className="sy-kpis sy-kpis-compact">
+      {items.map((item) => (
+        <div key={item.label} className="sy-kpi">
+          <dl>
+            <dt>{item.label}</dt>
+            <dd className={item.tone}>{item.value}</dd>
+          </dl>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function HealthReadoutPanel({
   health,
 }: {
@@ -364,20 +363,16 @@ function HealthReadoutPanel({
       ? [...health.data.subsystems].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
       : [];
   const count = (status: SubsystemReadout["status"]) => rows.filter((row) => row.status === status).length;
-  const attention = rows.filter((row) => row.status !== "ok").sort(bySubsystemHealth);
-  // Always three slots, so the card is as tall for none as for ten.
-  const slots: (SubsystemReadout | "ok" | "more" | "empty")[] =
-    attention.length === 0
-      ? ["ok", "empty", "empty"]
-      : attention.length > 3
-        ? [attention[0], attention[1], "more"]
-        : [...attention, ...Array<"empty">(3 - attention.length).fill("empty")];
-  const stats: { label: string; value: number; tone?: string }[] = [
-    { label: "Subsystems", value: rows.length },
+  // The sidecar pillars are reported by the Sidecars panel below; the tiles still count them.
+  const attention = rows
+    .filter((row) => row.status !== "ok" && !row.name.endsWith("_sidecar"))
+    .sort(bySubsystemHealth);
+  const shown = attention.length > 4 ? attention.slice(0, 3) : attention;
+  const stats: KpiItem[] = [
     { label: "Ok", value: count("ok") },
     { label: "Degraded", value: count("degraded"), tone: count("degraded") > 0 ? "sy-stat-warn" : undefined },
     { label: "Down", value: count("down"), tone: count("down") > 0 ? "sy-stat-danger" : undefined },
-    { label: "Disabled", value: count("disabled"), tone: count("disabled") > 0 ? "sy-stat-warn" : undefined },
+    { label: "Disabled", value: count("disabled") },
   ];
   const aside = ready ? (
     <Button variant="quiet" aria-expanded={open} onClick={() => { setOpen(true); }}>
@@ -387,60 +382,42 @@ function HealthReadoutPanel({
   return (
     <Panel title="Subsystems" aside={aside}>
       {health.data === undefined && !health.isError && (
-        <>
-          {/* The stat strip's five tracks, then the three fixed attention rows (2.5rem each). */}
-          <Skeleton label="Reading the subsystems" variant="cards" count={5} gridClassName="sy-stats-skeleton" height="2.75rem" />
-          <Skeleton label="Reading the subsystems" variant="row" count={3} height="2.5rem" />
-        </>
+        <Skeleton label="Reading the subsystems" variant="cards" count={4} gridClassName="sy-kpis-skeleton" height="3.75rem" />
       )}
       {health.isError && health.data === undefined && (
         <HealthError error={health.error} />
       )}
       {health.data !== undefined && isAggregateTimeout(health.data) && (
         <Notice tone="pending" role="status">
-          The readout timed out before it could measure anything below the aggregate, so no
-          subsystem was reached. That is not the same as all of them being down.
+          The readout timed out.
+          <Tip
+            name="About the timeout"
+            tip="It could not measure anything below the aggregate, so no subsystem was reached. That is not the same as all of them being down."
+          />
         </Notice>
       )}
       {ready && (
         <>
-          <dl className="sy-router-totals sy-stats">
-            {stats.map((stat) => (
-              <div key={stat.label} className="sy-router-total">
-                <dt>{stat.label}</dt>
-                <dd className={stat.tone}>{stat.value}</dd>
-              </div>
-            ))}
-          </dl>
-          <Rows label="Subsystems" className="sy-attn">
-            {slots.map((slot, index) =>
-              slot === "empty" ? (
-                <li key={`empty-${String(index)}`} className="ui-rows-row ui-rows-row-dense sy-attn-row" aria-hidden="true" />
-              ) : slot === "ok" ? (
-                <Row key="ok" dense className="sy-attn-row">
-                  <span className="sy-attn-ok">All subsystems ok</span>
-                </Row>
-              ) : slot === "more" ? (
-                <Row key="more" dense className="sy-attn-row">
-                  <span className="sy-attn-more">+{attention.length - 2} more</span>
-                  <span className="sy-attn-tools">
-                    <Button variant="quiet" onClick={() => { setOpen(true); }}>Details</Button>
-                  </span>
-                </Row>
-              ) : (
-                <Row key={slot.name} dense className="sy-attn-row">
-                  <span className="sy-sidecar-name" title={slot.name}>{slot.name}</span>
+          <KpiTiles items={stats} />
+          {attention.length === 0 && count("ok") === rows.length && <Quiet compact says="All ok" />}
+          {attention.length > 0 && (
+            <Rows label="Subsystems" className="sy-attn">
+              {shown.map((row) => (
+                <Row key={row.name} dense className="sy-attn-row">
+                  <span className="sy-sidecar-name" title={row.name}>{row.name}</span>
                   <span className="sy-sidecar-state">
-                    <StateBadge domain="pillar" state={slot.status} />
+                    <StateBadge domain="pillar" state={row.status} />
                   </span>
-                  <span className="sy-attn-detail" title={subsystemDetail(slot)}>{subsystemDetail(slot)}</span>
-                  <span className="sy-attn-tools">
-                    <Button variant="quiet" aria-label={`Details for ${slot.name}`} onClick={() => { setOpen(true); }}>Details</Button>
-                  </span>
+                  <span className="sy-attn-detail" title={subsystemDetail(row)}>{subsystemDetail(row)}</span>
                 </Row>
-              ),
-            )}
-          </Rows>
+              ))}
+              {shown.length < attention.length && (
+                <Row dense className="sy-attn-row">
+                  <span className="sy-attn-more">+{attention.length - shown.length} more</span>
+                </Row>
+              )}
+            </Rows>
+          )}
         </>
       )}
       {open && ready && (
@@ -487,82 +464,95 @@ function HealthReadoutPanel({
   );
 }
 
-/** One side of a pair as `runner · model · effort`, skipping what is unknown. */
-function pairLabel(runner: string | null, model: string | null, effort: string | null): string {
-  return routeTriple([runner, model, effort]) ?? "unknown";
+/** One side of a pair as `model · effort` (the runner is dropped when `dropRunner`), skipping what is unknown. */
+function pairLabel(
+  runner: string | null,
+  model: string | null,
+  effort: string | null,
+  dropRunner: boolean,
+): string {
+  const label = routeTriple([dropRunner ? null : runner, model, effort]) ?? "unknown";
+  return dropRunner ? label.charAt(0).toUpperCase() + label.slice(1) : label;
 }
 
 /**
  * The llm-router over the last thirty days: how much it saw, how often its
  * advice matched what ran, and the pairings that account for the difference.
  *
- * It lives here and not on Runs because it answers a different question. It
- * reports on every routed run of the window, ignores the Runs page's filters,
- * and serves a config decision: is `shadow` ready to become `apply`, per
- * surface, in `router.yaml` (`core/src/route_report.rs`)? That sits beside the
- * subsystems readout and its `llm_router` row, not above a list of runs.
+ * It lives here and not on Runs: it reports on every routed run of the window,
+ * ignores the Runs page's filters, and serves a config decision — is `shadow`
+ * ready to become `apply`, per surface, in `router.yaml`
+ * (`core/src/route_report.rs`)?
  *
- * The words are the router's own and are spelt out because the Runs page has a
- * run *mode* called "shadow" too (plan mode, no relation): here shadow is "advice
- * only" and apply is "advice applied", with the raw word kept in parentheses so
- * it still matches the file being edited.
+ * The Runs page has a run *mode* called "shadow" too (plan mode, no relation), so the
+ * panel's tip spells the router's two words out.
  *
- * Nothing at all while loading, on any failure (a 404 from an older daemon is
- * one) or when no run was routed: an empty panel would claim a router that has
- * not spoken.
+ * Loading, a failure (a 404 from an older daemon is one) and an empty window all draw the
+ * same panel with one short line, so the page does not shift when the report arrives.
  */
 function RouterReportPanel() {
   const report = useRouteReport();
   const data = report.data;
-  // Said, not silent: "the router is not configured" and "the report failed" are different
-  // facts, and a page whose thesis is that the safety layer is visible cannot omit either.
-  if (report.isError) {
-    return <Section label="Router"><Quiet says="the router report is unavailable." /></Section>;
-  }
-  if (data === undefined) return null;
-  if (data.runs <= 0) {
-    return <Section label="Router"><Quiet says="no routed runs in the last 30 days." /></Section>;
+  if (data === undefined || data.runs <= 0) {
+    return (
+      <Panel title="Router">
+        {report.isError ? (
+          <Quiet compact says="Router report unavailable" />
+        ) : data === undefined ? (
+          <Skeleton label="Reading the router report" variant="cards" count={5} gridClassName="sy-kpis-skeleton" height="3.75rem" />
+        ) : (
+          <Quiet compact says="No routed runs in the last 30 days" />
+        )}
+      </Panel>
+    );
   }
   // Among shadow runs with advice only: an apply run launched its advice and cannot disagree.
   const shadowAdvised = data.shadow_advised;
   const rate = shadowAdvised > 0 ? percentText(data.matched / shadowAdvised) : "n/a";
   const pairs: RoutePair[] = data.pairs.slice(0, 5);
-  const totals: readonly { label: string; value: string }[] = [
+  const totals: readonly KpiItem[] = [
     { label: "Routed runs", value: String(data.runs) },
-    { label: "Advice only (shadow)", value: String(data.shadow) },
-    { label: "Advice applied (apply)", value: String(data.apply) },
+    { label: "Shadow", value: String(data.shadow) },
+    { label: "Applied", value: String(data.apply) },
     { label: "With advice", value: String(data.advised) },
     { label: "Match rate", value: rate },
   ];
   return (
-    <Panel title={`Router (last ${String(data.days)} days)`}>
-      <dl className="sy-router-totals">
-        {totals.map((total) => (
-          <div key={total.label} className="sy-router-total">
-            <dt>{total.label}</dt>
-            <dd>{total.value}</dd>
-          </div>
-        ))}
-      </dl>
+    <Panel
+      title="Router"
+      tip={
+        <Tip
+          name="About the router"
+          tip="Shadow: the router advised and the run kept its own choice. Applied: the run launched the advice. Not the Runs page's shadow mode. Each row counts runs that ran on one model while the router advised another, and how many passed."
+        />
+      }
+      aside={<span className="sy-panel-quiet">{String(data.days)} days</span>}
+    >
+      <KpiTiles items={totals} />
       {pairs.length > 0 && (
-        <Table caption="Ran → advised">
+        <Table label="Runs by model and advice">
           <thead>
             <tr>
-              <Th>Pair</Th>
+              <Th>Ran on</Th>
+              <Th>Advised</Th>
               <Th num>Runs</Th>
               <Th num>Passed</Th>
               <Th num>Failed</Th>
             </tr>
           </thead>
           <tbody>
-            {pairs.map((pair, index) => (
-              <tr key={index}>
-                <Td>{`${pairLabel(pair.runner, pair.model, pair.effort)} → ${pairLabel(pair.advised_runner, pair.advised_model, pair.advised_effort)}`}</Td>
-                <Td num>{pair.runs}</Td>
-                <Td num>{pair.passed}</Td>
-                <Td num>{pair.failed}</Td>
-              </tr>
-            ))}
+            {pairs.map((pair, index) => {
+              const sameRunner = pair.runner === pair.advised_runner;
+              return (
+                <tr key={index}>
+                  <Td>{pairLabel(pair.runner, pair.model, pair.effort, sameRunner)}</Td>
+                  <Td>{pairLabel(pair.advised_runner, pair.advised_model, pair.advised_effort, sameRunner)}</Td>
+                  <Td num>{pair.runs}</Td>
+                  <Td num>{pair.passed}</Td>
+                  <Td num>{pair.failed}</Td>
+                </tr>
+              );
+            })}
           </tbody>
         </Table>
       )}
@@ -573,10 +563,7 @@ function RouterReportPanel() {
 function HealthError({ error }: { error: unknown }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote>
-      the {DAEMON_NAME} is not responding: nothing is known about the machine&apos;s
-      health
-    </ErrorNote>
+    <ErrorNote>Daemon not responding</ErrorNote>
   );
 }
 
@@ -595,12 +582,18 @@ function SidecarCardsPanel({
         <Skeleton label="Reading the sidecars" variant="row" count={3} />
       )}
       {sidecars.isError && sidecars.data === undefined && (
-        <ErrorNote>
-          the {DAEMON_NAME} is not responding: nothing is known about the sidecars
-        </ErrorNote>
+        <ErrorNote>Daemon not responding</ErrorNote>
       )}
       {sidecars.data !== undefined && sidecars.data.length > 0 && (
         <Rows label="Sidecars">
+          <Row dense className="sy-sidecar-row sy-sidecar-head">
+            <span>Name</span>
+            <span>State</span>
+            <span>Started</span>
+            <span>Restarts</span>
+            <span>Last output</span>
+            <span />
+          </Row>
           {sidecars.data.map((row) => (
             <SidecarCard key={row.name} sidecar={row} />
           ))}
@@ -622,22 +615,10 @@ function SidecarCard({ sidecar }: { sidecar: SidecarState }) {
       <span className="sy-sidecar-state">
         <StateBadge domain="sidecar" state={sidecar.state} />
       </span>
-      <dl className="sy-sidecar-facts">
-        <div className="sy-fact">
-          {sidecar.started_at !== null && (
-            <>
-              <dt>started</dt>
-              <dd>
-                <RelativeTime at={sidecar.started_at} />
-              </dd>
-            </>
-          )}
-        </div>
-        <div className="sy-fact">
-          <dt>restarts</dt>
-          <dd>{sidecar.restarts}</dd>
-        </div>
-      </dl>
+      <span className="sy-sidecar-fact">
+        {sidecar.started_at !== null && <RelativeTime at={sidecar.started_at} />}
+      </span>
+      <span className="sy-sidecar-fact">{sidecar.restarts}</span>
       {/* What the sidecar last said, and the failure above it when there is one — each one
           clipped line, the whole text in the tooltip. */}
       <div className={wide ? "sy-sidecar-out sy-sidecar-out-wide" : "sy-sidecar-out"}>
@@ -653,7 +634,7 @@ function SidecarCard({ sidecar }: { sidecar: SidecarState }) {
           </p>
         )}
         {sidecar.last_line !== null && (
-          <p className="sy-sidecar-line">
+          <p className="sy-sidecar-line" title={sidecar.last_line}>
             <code>{sidecar.last_line}</code>
             {sidecar.last_line_at !== null && (
               <span className="sy-sidecar-when">
@@ -690,10 +671,9 @@ function SidecarCard({ sidecar }: { sidecar: SidecarState }) {
  * Renders **only** `("project", id)` scopes — one row per project from
  * `useProjects()`. The trigger brakes (scheduled rules, repo triggers, e-mail
  * triage) stay on Autopilot, and the global switch lives in the frame's
- * footer on every page; a kill switch belongs in exactly one place, and
- * duplicating one here is the specific failure the design names.
+ * footer on every page; a kill switch belongs in exactly one place.
  */
-function ScopedKillsPanel() {
+function SpendBrakesPanel() {
   const projects = useProjects();
   const kills = useScopedKills();
   const setKill = useSetScopedKill();
@@ -705,54 +685,74 @@ function ScopedKillsPanel() {
     .sort((a, b) => (a.project_id < b.project_id ? -1 : a.project_id > b.project_id ? 1 : 0));
   const attention = attentionNames(braked, 3);
   const loaded = projects.data !== undefined;
-  // Always drawn, disabled when there is nothing to list, so the header is one height for 0 projects too.
-  const aside = (
+  // Always drawn, disabled when there is nothing to list, so the tile is one height for 0 projects too.
+  const hint = (
+    <Tip
+      name="About project brakes"
+      persist
+      tip={
+        <>
+          A project brake holds what that project would START; it stops nothing already running. An
+          absent row means the daemon was never told, which reads as released. The trigger brakes
+          (scheduled rules, repo triggers, e-mail triage) live on <Link to="/autopilot">Autopilot</Link>.
+        </>
+      }
+    />
+  );
+  const tools = (
     <Button variant="quiet" aria-expanded={open} disabled={!loaded || list.length === 0} onClick={() => { setOpen(true); }}>
       Details
     </Button>
   );
+  const dash = <span aria-hidden="true">—</span>;
 
   return (
-    <Panel title="Project brakes" aside={aside}>
-      <p className="sy-note">
-        A project brake holds what that project would START; it stops nothing already running. An
-        absent row means the daemon was never told, which reads as released. The trigger brakes
-        (scheduled rules, repo triggers, e-mail triage) live on <Link to="/autopilot">Autopilot</Link>.
-      </p>
+    <section aria-label="Spend & brakes" className="sy-kpi-section">
       {kills.isError && kills.data === undefined && <SystemListError error={kills.error} what="the project brakes" />}
-      {!kills.isError && kills.data === undefined && <Skeleton label="Reading the project brakes" variant="row" count={1} />}
       {projects.isError && projects.data === undefined && (
         <SystemListError error={projects.error} what="the projects" />
       )}
-      {!projects.isError && projects.data === undefined && <Skeleton label="Reading the projects" variant="row" count={1} />}
-      {loaded && (
-        <div className="sy-glance" aria-label="Project brakes">
-          <p className="sy-glance-summary">
-            <span>{list.length} {list.length === 1 ? "project" : "projects"}</span>
-            {list.length > 0 && (
-              <span className="sy-count sy-count-active">{list.length - braked.length} running</span>
-            )}
-            {braked.length > 0 && <span className="sy-count sy-count-danger">{braked.length} braked</span>}
-          </p>
-          <p className="sy-attention">
-            {list.length === 0 ? (
-              <span className="sy-attention-ok">No project is registered</span>
-            ) : attention.head.length === 0 ? (
-              <span className="sy-attention-ok">No project braked</span>
-            ) : (
-              <>
-                {attention.head.map((project) => (
-                  <span key={project.project_id} className="sy-attention-item" title={project.project_id}>
-                    <span className="sy-dot sy-tone-danger" aria-hidden="true" />
-                    {project.project_id}
-                  </span>
-                ))}
-                {attention.more > 0 && <span className="sy-attention-more">+{attention.more} more</span>}
-              </>
-            )}
-          </p>
+      {/* Same column template as `.sy-limits`, so each tile sits above one limits panel. */}
+      <div className="sy-kpis">
+        <div className="sy-kpi">
+          <dl>
+            <dt>Projects</dt>
+            <dd>{loaded ? list.length : dash}</dd>
+          </dl>
         </div>
-      )}
+        <div className="sy-kpi">
+          <dl>
+            <dt>Running</dt>
+            <dd>{loaded ? list.length - braked.length : dash}</dd>
+          </dl>
+        </div>
+        <div className="sy-kpi">
+          <dl>
+            <dt>
+              Braked
+              {hint}
+            </dt>
+            <dd>
+              {!loaded || kills.data === undefined ? (
+                dash
+              ) : attention.head.length === 0 ? (
+                "None"
+              ) : (
+                <span className="sy-strip-braked">
+                  {attention.head.map((project) => (
+                    <span key={project.project_id} className="sy-attention-item" title={project.project_id}>
+                      <span className="sy-dot sy-tone-danger" aria-hidden="true" />
+                      {project.project_id}
+                    </span>
+                  ))}
+                  {attention.more > 0 && <span className="sy-attention-more">+{attention.more} more</span>}
+                </span>
+              )}
+            </dd>
+          </dl>
+          {tools}
+        </div>
+      </div>
       {open && loaded && (
         <Drawer title="Project brakes" onClose={() => { setOpen(false); }}>
           <table className="sy-dtable" aria-label="All project brakes">
@@ -804,7 +804,7 @@ function ScopedKillsPanel() {
           that brake was not changed: the {DAEMON_NAME} refused or is not responding
         </ErrorNote>
       )}
-    </Panel>
+    </section>
   );
 }
 
@@ -907,13 +907,13 @@ function parseQuotaPercent(raw: string): number | null {
 /**
  * The budget, editable.
  *
- * `BudgetRequest` is a full replace of six fields (C5) — there is no partial
+ * `BudgetRequest` is a full replace of six fields — there is no partial
  * update, so every submit sends all six, pre-filled from the last value the
  * daemon confirmed. The form seeds itself from `useBudget()` exactly once
  * (`form === null` guard): the query polls at `POLL.fast`, and re-seeding on
  * every tick would erase whatever a person is in the middle of typing.
  */
-function BudgetPanel() {
+function BudgetPanel({ trail }: { trail?: ReactNode }) {
   const budget = useBudget();
   const setBudget = useSetBudget();
   const quotaBrake = useQuotaBrake();
@@ -957,7 +957,7 @@ function BudgetPanel() {
   }, [unsaved]);
 
   return (
-    <Panel title="Limits">
+    <>
       {budget.isError && budget.data === undefined && (
         <SystemListError error={budget.error} what="the budget" />
       )}
@@ -966,13 +966,12 @@ function BudgetPanel() {
           Autonomous work is currently held: {budget.data.reason}
         </Notice>
       )}
-      <div className="sy-budget-groups">
+      <div className="sy-limits">
         {form === null && !budget.isError && <LimitsSkeletonSpend />}
         {form !== null && (
-          <section className="sy-budget-group">
-            <h3 className="sy-budget-heading">Spend limits</h3>
-            <div className="sy-budget-fields">
-              <div className="sy-limit-row sy-unit-usd">
+          <Panel title="Spend limits">
+            <Rows label="Spend limits">
+              <Row dense className="sy-limit-row sy-unit-usd">
               <Field label="Window limit">
                 <input
                   type="text"
@@ -990,8 +989,8 @@ function BudgetPanel() {
               {budget.data !== undefined && (
                 <SpendCells spent={budget.data.window_spend_usd} ceiling={budget.data.limit_usd} what="Window spend" />
               )}
-              </div>
-              <div className="sy-limit-row sy-unit-usd">
+              </Row>
+              <Row dense className="sy-limit-row sy-unit-usd">
               <Field label="Hourly limit">
                 <input
                   type="text"
@@ -1009,8 +1008,8 @@ function BudgetPanel() {
               {budget.data !== undefined && (
                 <SpendCells spent={budget.data.hourly_spend_usd} ceiling={budget.data.hourly_limit_usd} what="Hourly spend" />
               )}
-              </div>
-              <div className="sy-limit-row">
+              </Row>
+              <Row dense className="sy-limit-row">
               <Field label="Period">
                 <Select
                   value={form.period}
@@ -1028,11 +1027,22 @@ function BudgetPanel() {
                   ))}
                 </Select>
               </Field>
-              </div>
-            </div>
-            <h3 className="sy-budget-heading sy-budget-heading-next">Run costs</h3>
-            <div className="sy-budget-fields">
-              <div className="sy-limit-row sy-unit-usd">
+              </Row>
+            </Rows>
+          </Panel>
+        )}
+        {form !== null && (
+          <Panel
+            title="Run costs"
+            tip={
+              <Tip
+                name="About the relay chain limit"
+                tip="The relay chain limit is what one chain of conversations handing work to each other may spend."
+              />
+            }
+          >
+            <Rows label="Run costs">
+              <Row dense className="sy-limit-row sy-unit-usd">
               <Field label="Per-run reserve">
                 <input
                   type="text"
@@ -1043,8 +1053,8 @@ function BudgetPanel() {
                   }
                 />
               </Field>
-              </div>
-              <div className="sy-limit-row sy-unit-usd">
+              </Row>
+              <Row dense className="sy-limit-row sy-unit-usd">
               <Field label="Time cost per hour">
                 <input
                   type="text"
@@ -1055,8 +1065,8 @@ function BudgetPanel() {
                   }
                 />
               </Field>
-              </div>
-              <div className="sy-limit-row sy-unit-usd">
+              </Row>
+              <Row dense className="sy-limit-row sy-unit-usd">
               <Field label="Relay chain limit">
                 <input
                   type="text"
@@ -1067,14 +1077,10 @@ function BudgetPanel() {
                   }
                 />
               </Field>
-              </div>
-            </div>
-            <div className="sy-group-foot">
-            <p className="sy-field-hint">
-              The relay chain limit is what one chain of conversations handing work to each other may
-              spend.
-            </p>
-            <div className="sy-save-row">
+              </Row>
+            </Rows>
+            {budgetDirty && (
+            <div className="sy-limit-foot">
             <ConfirmButton
               label="Save budget"
               confirmLabel="Send these six fields"
@@ -1103,7 +1109,7 @@ function BudgetPanel() {
               }}
             />
             </div>
-            </div>
+            )}
             {badCeilings.length > 0 && (
               <div id="sy-budget-error">
                 <ErrorNote>
@@ -1117,13 +1123,20 @@ function BudgetPanel() {
                 the budget was not changed: the {DAEMON_NAME} refused or is not responding
               </ErrorNote>
             )}
-          </section>
+          </Panel>
         )}
         {quotaBrakeForm !== null && quotaBrake.data !== undefined && (
-          <section className="sy-budget-group">
-            <h3 className="sy-budget-heading">Quota brake</h3>
-            <div className="sy-budget-fields">
-              <div className="sy-limit-row sy-limit-switch">
+          <Panel
+            title="Quota brake"
+            tip={
+              <Tip
+                name="About the quota brake"
+                tip={`When ${quotaBrake.data.provider}'s usage passes either level, new autonomous work waits until the window resets. Only ${quotaBrake.data.provider}'s windows count.`}
+              />
+            }
+          >
+            <Rows label="Quota brake">
+              <Row dense className="sy-limit-row sy-limit-switch">
                 <Switch
                   label="Enable quota brake"
                   checked={quotaBrakeForm.enabled}
@@ -1131,8 +1144,8 @@ function BudgetPanel() {
                     setQuotaBrakeForm({ ...quotaBrakeForm, enabled: next });
                   }}
                 />
-              </div>
-              <div className="sy-limit-row sy-unit-pct">
+              </Row>
+              <Row dense className="sy-limit-row sy-unit-pct">
               <Field label="Pause above 5h usage">
                 <input
                   type="text"
@@ -1146,8 +1159,8 @@ function BudgetPanel() {
                   }}
                 />
               </Field>
-              </div>
-              <div className="sy-limit-row sy-unit-pct">
+              </Row>
+              <Row dense className="sy-limit-row sy-unit-pct">
               <Field label="Pause above 7d usage">
                 <input
                   type="text"
@@ -1161,14 +1174,10 @@ function BudgetPanel() {
                   }}
                 />
               </Field>
-              </div>
-            </div>
-            <div className="sy-group-foot">
-            <p className="sy-field-hint">
-              When {quotaBrake.data.provider}'s usage passes either level, new autonomous work
-              waits until the window resets. Only {quotaBrake.data.provider}'s windows count.
-            </p>
-            <div className="sy-save-row">
+              </Row>
+            </Rows>
+            {quotaDirty && (
+            <div className="sy-limit-foot">
             <ConfirmButton
               label="Save quota brake"
               confirmLabel="Save these three settings"
@@ -1193,7 +1202,7 @@ function BudgetPanel() {
               }}
             />
             </div>
-            </div>
+            )}
             {badQuotaBrake && (
               <div id="sy-quota-error">
                 <ErrorNote>the quota brake was not sent: usage must be an integer from 1 to 100</ErrorNote>
@@ -1202,11 +1211,12 @@ function BudgetPanel() {
             {setQuotaBrake.isError && (
               <ErrorNote>the quota brake was not changed: the {DAEMON_NAME} refused or is not responding</ErrorNote>
             )}
-          </section>
+          </Panel>
         )}
         {quotaBrakeForm === null && (form === null ? !budget.isError : !quotaBrake.isError) && <LimitsSkeletonQuota />}
+        {trail}
       </div>
-    </Panel>
+    </>
   );
 }
 
@@ -1215,10 +1225,8 @@ function BudgetPanel() {
 function BackupsView() {
   return (
     <div className="sy-backups-layout">
-      <div className="sy-backups-main">
-        <SpacePanel />
-        <BackupsPanel />
-      </div>
+      <SpacePanel />
+      <BackupsPanel />
       <PiiObservations />
     </div>
   );
@@ -1301,27 +1309,40 @@ function SpacePanel() {
               format={formatBytes}
             />
           </div>
-          <p className="sy-space-notes">
-            {space.auto_backup_last === null ? (
-              "No automatic backup has been taken yet."
-            ) : (
-              <>
-                Last automatic backup <RelativeTime at={space.auto_backup_last} />.
-              </>
+          {/* The compact button sits at the right end of the "Last automatic backup" line. */}
+          <div className="sy-space-foot">
+          <div className="sy-space-lead">
+            <p className="sy-space-notes">
+              {space.auto_backup_last === null ? (
+                "No automatic backup has been taken yet."
+              ) : (
+                <>
+                  Last automatic backup <RelativeTime at={space.auto_backup_last} />.
+                </>
+              )}
+              {space.loose_bytes > 0 && (
+                <>
+                  {" "}
+                  {formatBytes(space.loose_bytes)} of old database copies lie beside the database.
+                </>
+              )}
+            </p>
+            {!space.compaction_pending && space.reclaimable_bytes > 0 && (
+              <Tip
+                name="About compaction"
+                persist
+                tip={
+                  <>
+                    Gives back about {formatBytes(space.reclaimable_bytes)}. The next start takes
+                    longer while the file is rewritten. A safety copy of about{" "}
+                    {formatBytes(Math.max(space.db_bytes - space.reclaimable_bytes, 0))} stays in
+                    backups/ until the next compaction.
+                  </>
+                }
+              />
             )}
-            {space.loose_bytes > 0 && (
-              <>
-                {" "}
-                {formatBytes(space.loose_bytes)} of old database copies lie beside the database.
-              </>
-            )}
-          </p>
-          {space.compaction_pending ? (
-            <Notice tone="info" role="status">
-              Compaction is scheduled: the {DAEMON_NAME} rewrites the database when it next starts,
-              and that start takes longer.
-            </Notice>
-          ) : (
+          </div>
+          {!space.compaction_pending && (
             <div className="sy-space-compact">
               <ConfirmButton
                 label="Compact on next start"
@@ -1330,24 +1351,24 @@ function SpacePanel() {
                 variant="ghost"
                 disabled={stageCompaction.isPending}
                 unavailable={space.reclaimable_bytes === 0}
-                describedBy="space-compact-note"
+                describedBy={space.reclaimable_bytes === 0 ? "space-compact-note" : undefined}
                 onConfirm={() => stageCompaction.mutate()}
               />
-              <p className="sy-space-notes" id="space-compact-note">
-                {space.reclaimable_bytes === 0 ? (
-                  "Nothing to give back: the database has no free pages."
-                ) : (
-                  <>
-                    Gives back about {formatBytes(space.reclaimable_bytes)}. The next start takes
-                    longer while the file is rewritten. A safety copy of about{" "}
-                    {formatBytes(Math.max(space.db_bytes - space.reclaimable_bytes, 0))} stays in
-                    backups/ until the next compaction.
-                  </>
-                )}
-              </p>
-              {stageCompaction.isError && <CompactionError error={stageCompaction.error} />}
+              {space.reclaimable_bytes === 0 && (
+                <span className="sy-space-notes" id="space-compact-note">
+                  Nothing to give back: the database has no free pages.
+                </span>
+              )}
             </div>
           )}
+          </div>
+          {space.compaction_pending && (
+            <Notice tone="info" role="status">
+              Compaction is scheduled: the {DAEMON_NAME} rewrites the database when it next starts,
+              and that start takes longer.
+            </Notice>
+          )}
+          {stageCompaction.isError && <CompactionError error={stageCompaction.error} />}
         </>
       )}
     </Panel>
@@ -1391,7 +1412,7 @@ export function takenAt(name: string): string | null {
  *
  * Restoring changes nothing immediately: the daemon only stages the swap, and
  * `StagedRestore.applies` is its own sentence about when the swap actually
- * happens (its next start) — rendered verbatim rather than paraphrased (C3).
+ * happens (its next start) — rendered verbatim rather than paraphrased.
  */
 function BackupsPanel() {
   const backups = useBackups();
@@ -1403,10 +1424,19 @@ function BackupsPanel() {
   return (
     <Panel
       title="Backups"
+      tip={
+        noBackups ? undefined : (
+          <PanelNote>
+            Staging a restore changes nothing yet: the swap happens the next time the {DAEMON_NAME} starts.
+          </PanelNote>
+        )
+      }
       aside={
-        <Button variant="ghost" disabled={takeBackup.isPending} onClick={() => takeBackup.mutate()}>
-          {takeBackup.isPending ? "Taking a backup…" : "Take a backup now"}
-        </Button>
+        noBackups ? undefined : (
+          <Button variant="ghost" disabled={takeBackup.isPending} onClick={() => takeBackup.mutate()}>
+            {takeBackup.isPending ? "Taking a backup…" : "Take a backup now"}
+          </Button>
+        )
       }
     >
       {!backups.isError && backups.data === undefined && (
@@ -1426,9 +1456,18 @@ function BackupsPanel() {
           )}
         </p>
       )}
-      <PanelNote empty={noBackups} says="no backup has been taken yet.">
-        Staging a restore changes nothing yet: the swap happens the next time the {DAEMON_NAME} starts.
-      </PanelNote>
+      {noBackups && (
+        <StateView
+          kind="empty"
+          size="inline"
+          title="No backup taken yet"
+          action={
+            <Button variant="ghost" disabled={takeBackup.isPending} onClick={() => takeBackup.mutate()}>
+              Take a backup now
+            </Button>
+          }
+        />
+      )}
       {takeBackup.isError && (
         <ErrorNote>
           the backup was not taken: the {DAEMON_NAME} refused or is not responding
@@ -1575,11 +1614,12 @@ const TOKEN_LEVEL_HINT: Record<ApiTokenLevel, string> = {
 function TokensView() {
   return (
     <>
-      <TokensPanel />
-      <RemoteDevices />
-      <Autostart />
-      <RestartDaemon />
-      <ConfigIndex />
+      {/* Side by side when there is room: each is a short form over a short list, and stacked at
+          the page's full width they were mostly empty row. */}
+      <div className="sy-health-pair sy-access-pair">
+        <TokensPanel />
+        <RemoteDevices />
+      </div>
     </>
   );
 }
@@ -1623,13 +1663,18 @@ function TokensPanel() {
   }
 
   return (
-    <Panel title="API tokens">
-      <p className="sy-note">
-        A read-only token cannot read the budget or the kill switch, since both sit
-        outside its read allowlist. A run-creating token may start work. An
-        admin token is everything.
-      </p>
-
+    <Panel
+      title="API tokens"
+      tip={
+        <span id="sy-token-hint">
+          <Tip
+            name="About token names and levels"
+            persist
+            tip={`1–64 characters: letters, digits, hyphen or underscore. The ${level} level ${TOKEN_LEVEL_HINT[level]} A read-only token cannot read the budget or the kill switch, since both sit outside its read allowlist.`}
+          />
+        </span>
+      }
+    >
       {minted !== null && (
         <CopyOnce
           value={minted.token}
@@ -1684,10 +1729,6 @@ function TokensPanel() {
           {adminAsked ? "Mint an admin token" : "Mint token"}
         </Button>
       </form>
-      <p className="sy-note" id="sy-token-hint">
-        1&ndash;64 characters: letters, digits, hyphen or underscore. The {level} level{" "}
-        {TOKEN_LEVEL_HINT[level]}
-      </p>
       {adminAsked && (
         <Notice tone="pending" role="status">
           An admin token can do everything this machine can, including the budget and the kill
@@ -1746,7 +1787,7 @@ function TokenRow({ token }: { token: ApiTokenSummary }) {
         {token.name}
       </span>
       <span>
-        <Badge tone="info">{token.level}</Badge>
+        <Badge tone="info" className="sy-level-badge" title={token.level}>{levelWord(token.level)}</Badge>
       </span>
       <span className="sy-token-meta">
         minted <RelativeTime at={token.created_at} />
@@ -1792,182 +1833,165 @@ function RevokeError({ error }: { error: unknown }) {
 /* ------------------------------------------------------------------- config -- */
 
 /**
- * What the pillars are actually DOING, as the daemon has them in memory.
- *
- * These three stay here, and stay read-only, now that the Settings tab can
- * write the files they come from. They are not the same reading and neither
- * replaces the other: this is the parsed and running view — clamps applied,
- * `armed` computed, a malformed file already fallen back to defaults — where
- * the Settings tab shows the bytes on disk. The two disagree exactly when
- * somebody has edited a file and not restarted, and that gap is the thing
- * worth being able to see rather than the thing to design away.
- *
- * The panel that used to sit here naming `web`, `browser`, `council` and
- * `models` as areas with no configuration route is gone, because that is no
- * longer true of any of them.
+ * The pillars Email, Voice and Calendar beside the channels: their state badges come from the daemon's
+ * parsed, running view (`armed` is computed there and stays read-only), and the values are the machine
+ * settings document, edited in place. A saved change applies when the daemon restarts.
  */
-function ConfigIndex() {
-  return (
-    <div className="sy-config-grid">
-      <EmailConfigPanel />
-      <VoiceConfigPanel />
-      <CalendarConfigPanel />
-    </div>
-  );
+const RUNNING_CONFIGS: ChannelConfigEntry[] = [
+  {
+    id: "email",
+    label: "Email",
+    badge: <EmailStateBadge />,
+    headerBadge: <EmailHeaderBadges />,
+    detail: <EmailConfigDetail />,
+    aside: <RestartTip />,
+  },
+  { id: "voice", label: "Voice", badge: <VoiceStateBadge />, detail: <VoiceConfigDetail />, aside: <RestartTip /> },
+  // Calendar has no state badge of its own: the header shows the name and the about mark only.
+  { id: "calendar", label: "Calendar", detail: <CalendarConfigDetail />, aside: <RestartTip /> },
+];
+
+/** Beside each config title: what a saved change waits for. */
+function RestartTip() {
+  return <Tip name="When changes apply" tip="Applies when the daemon restarts." />;
 }
 
-function ConfigFact({ term, value }: { term: string; value: string }) {
-  return (
-    <div className="sy-fact">
-      <dt>{term}</dt>
-      <dd>{value}</dd>
-    </div>
-  );
-}
-
-function EmailConfigPanel() {
+/** The list row's reading of the mailbox: armed beats enabled, and nothing is drawn until it is read. */
+function EmailStateBadge() {
   const email = useEmailConfig();
+  if (email.data === undefined) return null;
+  return <StateBadge domain="setting" state={email.data.armed ? "armed" : email.data.enabled ? "enabled" : "disabled"} />;
+}
+
+/** The header's two mailbox badges: `enabled` and `armed` are separate facts (see `EmailConfigDetail`). */
+function EmailHeaderBadges() {
+  const email = useEmailConfig();
+  if (email.data === undefined) return null;
   return (
-    <Panel title="Email configuration">
-      {email.isError && email.data === undefined && (
-        <SystemListError error={email.error} what="the e-mail configuration" />
-      )}
-      {!email.isError && email.data === undefined && (
-        <ConfigFactsSkeleton label="Reading the e-mail configuration" flags={2} facts={8} note />
-      )}
-      {email.data !== undefined && <EmailConfigFacts config={email.data} />}
-    </Panel>
+    <>
+      <StateBadge domain="setting" state={email.data.enabled ? "enabled" : "disabled"} />
+      <StateBadge domain="setting" state={email.data.armed ? "armed" : "unarmed"} />
+    </>
   );
 }
 
 /**
- * `enabled` and `armed` are rendered as two separate facts on purpose — the
- * daemon's own comment says an enabled-but-unarmed mailbox is a real state:
- * the pillar keeps its retention either way, and triage can be held while
- * mail keeps arriving. `local_triage_disabled` is a reason string when local
- * triage was configured and could not be trusted; `null` means nothing is
- * wrong, not that it is off.
+ * The body of a running configuration inside the shared `ChannelDetail` frame (the frame, with the
+ * state badges and the about mark, is drawn by `ChannelsView`): the editable
+ * machine document as rows in cards. The form is the only place the values are edited: the header's
+ * badges come from the daemon's parsed reading (`armed` is computed there), the fields from the file on
+ * disk, which is what a save writes.
  */
-function EmailConfigFacts({ config }: { config: EmailConfig }) {
+function ConfigDetail({
+  name,
+  notice,
+  groups,
+}: {
+  name: string;
+  /** A read error or a standing note, above the form. */
+  notice?: ReactNode;
+  /** How the document's fields split into cards (`SettingsGroup`). */
+  groups: readonly SettingsGroup[];
+}) {
   return (
     <>
-      <div className="sy-config-flags">
-        <StateBadge domain="setting" state={config.enabled ? "enabled" : "disabled"} />
-        <StateBadge domain="setting" state={config.armed ? "armed" : "unarmed"} />
-      </div>
-      <dl className="sy-config-facts">
-        <ConfigFact term="host" value={config.host} />
-        <ConfigFact term="username" value={config.username} />
-        <ConfigFact term="mailbox" value={config.mailbox} />
-        <ConfigFact
-          term="sent mailbox"
-          value={config.sent_mailbox ?? "not set"}
-        />
-        <ConfigFact
-          term="poll interval"
-          value={`${String(config.poll_interval_secs)}s`}
-        />
-        <ConfigFact
-          term="notify classes"
-          value={config.notify_classes.join(", ") || "none"}
-        />
-        <ConfigFact
-          term="digest hour (UTC)"
-          value={String(config.digest_hour_utc)}
-        />
-        <ConfigFact
-          term="retain bodies (days)"
-          value={String(config.retain_bodies_days)}
-        />
-      </dl>
-      <p className="sy-note">
-        {config.local_triage_disabled === null
-          ? "local triage: no problem reported."
-          : `local triage disabled: ${config.local_triage_disabled}`}
-      </p>
+      {notice}
+      <SettingsForm scope="machine" name={name} layout="rows" groups={groups} />
     </>
   );
 }
 
-function VoiceConfigPanel() {
+/**
+ * `enabled` and `armed` are two separate badges on purpose — the daemon's own comment says an
+ * enabled-but-unarmed mailbox is a real state: the pillar keeps its retention either way, and triage
+ * can be held while mail keeps arriving. `local_triage_disabled` is a reason string when local triage
+ * was configured and could not be trusted; `null` means nothing is wrong, not that it is off.
+ */
+function EmailConfigDetail() {
+  const email = useEmailConfig();
+  const secrets = useMachineSecrets();
+  const config = email.data;
+  const own = (secrets.data?.secrets ?? []).filter((secret) => secret.area === "email");
+  const mailbox = config?.mailbox;
+  const cursor = useMailCursor(mailbox ?? "", { enabled: mailbox !== undefined && mailbox !== "" });
+  const sync = cursor.data;
+  return (
+    <ConfigDetail
+      name="email"
+      notice={
+        config === undefined && email.isError ? (
+          <SystemListError error={email.error} what="the e-mail configuration" />
+        ) : (
+          <>
+            {config?.local_triage_disabled != null && (
+              <p className="sy-note">local triage disabled: {config.local_triage_disabled}</p>
+            )}
+            {sync != null && (
+              <p className="sy-note" title="Where the fetcher has read up to in the named mailbox">
+                sync position: UID validity {sync.uidvalidity}, last UID {sync.last_uid}
+              </p>
+            )}
+          </>
+        )
+      }
+      groups={[
+        {
+          title: "Account",
+          fields: ["host", "username", "mailbox", "sent_mailbox"],
+          // The password is not part of the document: it is one more row of this card.
+          extra: own.map((secret) => <SecretControl key={secret.key} secret={secret} compact />),
+        },
+        {
+          title: "Behaviour",
+          fields: ["enabled", "poll_interval_secs", "digest_hour_utc", "retain_bodies_days", "notify_classes"],
+        },
+      ]}
+    />
+  );
+}
+
+function VoiceStateBadge() {
   const voice = useVoiceConfig();
+  if (voice.data === undefined) return null;
+  return <StateBadge domain="setting" state={voice.data.armed ? "armed" : "unarmed"} />;
+}
+
+function VoiceConfigDetail() {
+  const voice = useVoiceConfig();
+  const config = voice.data;
   return (
-    <Panel title="Voice configuration">
-      {voice.isError && voice.data === undefined && (
-        <SystemListError error={voice.error} what="the voice configuration" />
-      )}
-      {!voice.isError && voice.data === undefined && (
-        <ConfigFactsSkeleton label="Reading the voice configuration" flags={1} facts={7} />
-      )}
-      {voice.data !== undefined && <VoiceConfigFacts config={voice.data} />}
-    </Panel>
+    <ConfigDetail
+      name="voice"
+      notice={
+        config === undefined && voice.isError ? (
+          <SystemListError error={voice.error} what="the voice configuration" />
+        ) : null
+      }
+      groups={[
+        { title: "Hotkeys", fields: ["hotkey", "memo_hotkey", "conversation_hotkey", "capture_hotkey"] },
+        { title: "Cleanup", fields: ["cleanup_model", "cleanup_prompt", "hints"] },
+        { title: "Limits", fields: ["retain_dictations_days", "max_capture_seconds", "max_body_bytes"] },
+      ]}
+    />
   );
 }
 
-function VoiceConfigFacts({ config }: { config: VoiceConfig }) {
-  return (
-    <>
-      <div className="sy-config-flags">
-        <StateBadge domain="setting" state={config.armed ? "armed" : "unarmed"} />
-      </div>
-      <dl className="sy-config-facts">
-        <ConfigFact term="hotkey" value={config.hotkey} />
-        <ConfigFact term="memo hotkey" value={config.memo_hotkey} />
-        <ConfigFact
-          term="cleanup model"
-          value={config.cleanup_model ?? "none configured"}
-        />
-        <ConfigFact
-          term="retain dictations (days)"
-          value={String(config.retain_dictations_days)}
-        />
-        <ConfigFact
-          term="max capture (s)"
-          value={String(config.max_capture_seconds)}
-        />
-        <ConfigFact
-          term="max body (bytes)"
-          value={String(config.max_body_bytes)}
-        />
-        <ConfigFact term="hints" value={config.hints.join(", ") || "none"} />
-      </dl>
-    </>
-  );
-}
-
-function CalendarConfigPanel() {
+function CalendarConfigDetail() {
   const calendar = useCalendarConfig();
+  const config = calendar.data;
   return (
-    <Panel title="Calendar configuration">
-      {calendar.isError && calendar.data === undefined && (
-        <SystemListError
-          error={calendar.error}
-          what="the calendar configuration"
-        />
-      )}
-      {!calendar.isError && calendar.data === undefined && (
-        <ConfigFactsSkeleton label="Reading the calendar configuration" facts={3} />
-      )}
-      {calendar.data !== undefined && (
-        <CalendarConfigFacts config={calendar.data} />
-      )}
-    </Panel>
-  );
-}
-
-function CalendarConfigFacts({ config }: { config: CalendarConfig }) {
-  return (
-    <dl className="sy-config-facts">
-      <ConfigFact term="default timezone" value={config.default_tz} />
-      <ConfigFact
-        term="working hours"
-        value={`${config.working_hours_start}–${config.working_hours_end}`}
-      />
-      <ConfigFact
-        term="working weekdays"
-        value={config.working_weekdays.join(", ")}
-      />
-    </dl>
+    <ConfigDetail
+      name="calendar"
+      notice={
+        calendar.isError && config === undefined ? (
+          <SystemListError error={calendar.error} what="the calendar configuration" />
+        ) : null
+      }
+      groups={[
+        { title: "Timezone", fields: ["default_tz", "working_weekdays"] },
+        { title: "Working hours", fields: ["working_hours_start", "working_hours_end"] },
+      ]}
+    />
   );
 }
 
@@ -1977,19 +2001,15 @@ function CalendarConfigFacts({ config }: { config: CalendarConfig }) {
  * A panel's own prose — in front of a list that has something in it, one click
  * behind the line when it has not.
  *
- * The sentences are the same either way and what changes is where a reader
- * meets them. Above a populated list the note is what somebody needs *before*
- * pressing a button: that a brake holds what a project would start rather than
- * stopping what it is doing, that staging a restore changes nothing until the
- * núcleo restarts. Above an empty one it is a paragraph explaining rows that
- * are not there. Keeping it rather than cutting it is the point of the
- * disclosure — "no project is registered" on its own reads as a list that
- * failed to load, and the paragraph is what makes the emptiness a fact.
+ * The sentences are the same either way; only where a reader meets them changes.
+ * Above a populated list the note is what somebody needs *before* pressing a
+ * button (a brake holds what a project would start rather than stopping what it
+ * is doing; staging a restore changes nothing until the núcleo restarts). Above
+ * an empty one it is kept behind the disclosure, because "no project is
+ * registered" alone reads as a list that failed to load.
  *
- * Not every note belongs behind one. `TokensPanel`'s explains the mint form
- * above it and not the list below, and the moment the list is empty is exactly
- * when somebody is about to mint their first token and most needs the three
- * levels spelled out.
+ * Not every note belongs behind one: `TokensPanel`'s explains the mint form above
+ * it, and an empty list is exactly when somebody needs the three levels spelled out.
  */
 /**
  * A `Callout` with the rhythm of the panel prose around it: `Callout` takes no `className`, and
@@ -2013,9 +2033,8 @@ function Notice({
   );
 }
 
-function PanelNote({ empty, says, children }: { empty: boolean; says: string; children: ReactNode }) {
-  if (empty) return <Quiet says={says}>{children}</Quiet>;
-  return <p className="sy-note">{children}</p>;
+function PanelNote({ children }: { children: ReactNode }) {
+  return <Tip name="About restoring" tip={children} />;
 }
 
 /**
@@ -2042,70 +2061,45 @@ function SystemListError({ error, what }: { error: unknown; what: string }) {
 /** One ruled row of the loaded Limits form: a label bar and a control bar on its tracks. */
 function LimitsSkeletonRow() {
   return (
-    <div className="sy-limit-row sy-skel-row" aria-hidden="true">
+    <Row dense className="sy-limit-row sy-skel-row">
       <span className="ui-skeleton-bar sy-skel-label" />
       <span className="ui-skeleton-bar sy-skel-control" />
-    </div>
+    </Row>
   );
 }
 
-/** The group footer of the loaded form: footnote lines and the Save button, in the same slots. */
-function LimitsSkeletonFoot({ hint, save }: { hint: string; save: string }) {
+/** A Limits panel with its real title and bars in the row slots, while its data is read. */
+function LimitsSkeletonPanel({ title, rows }: { title: string; rows: number }) {
   return (
-    <div className="sy-group-foot" aria-hidden="true">
-      <p className="sy-field-hint sy-skel-text">{hint}</p>
-      <div className="sy-save-row">
-        <div className="sy-skel-save">
-          <div className="sy-skel-ghost">
-            <ConfirmButton label={save} confirmLabel={save} variant="ghost" disabled onConfirm={() => {}} />
-          </div>
-          <span className="ui-skeleton-bar sy-skel-save-bar" />
-        </div>
+    <Panel title={title}>
+      <div aria-hidden="true">
+        <Rows label={title}>
+          {Array.from({ length: rows }, (_, index) => (
+            <LimitsSkeletonRow key={index} />
+          ))}
+        </Rows>
       </div>
-    </div>
+    </Panel>
   );
 }
 
-/** Spend limits and Run costs, with the real headings, while the budget is read. */
+/** Spend limits and Run costs, while the budget is read. */
 function LimitsSkeletonSpend() {
   return (
-    <section className="sy-budget-group" role="status" aria-busy="true">
-      <span className="sr-only">Reading the budget</span>
-      <h3 aria-hidden="true" className="sy-budget-heading">Spend limits</h3>
-      <div className="sy-budget-fields">
-        <LimitsSkeletonRow />
-        <LimitsSkeletonRow />
-        <LimitsSkeletonRow />
-      </div>
-      <h3 aria-hidden="true" className="sy-budget-heading sy-budget-heading-next">Run costs</h3>
-      <div className="sy-budget-fields">
-        <LimitsSkeletonRow />
-        <LimitsSkeletonRow />
-        <LimitsSkeletonRow />
-      </div>
-      <LimitsSkeletonFoot
-        hint="The relay chain limit is what one chain of conversations handing work to each other may spend."
-        save="Send these six fields"
-      />
-    </section>
+    <>
+      <span className="sr-only" role="status">Reading the budget</span>
+      <LimitsSkeletonPanel title="Spend limits" rows={3} />
+      <LimitsSkeletonPanel title="Run costs" rows={3} />
+    </>
   );
 }
 
-/** Quota brake, with its real heading, while the brake is read. */
+/** Quota brake, while the brake is read. */
 function LimitsSkeletonQuota() {
   return (
-    <section className="sy-budget-group" role="status" aria-busy="true">
-      <span className="sr-only">Reading the quota brake</span>
-      <h3 aria-hidden="true" className="sy-budget-heading">Quota brake</h3>
-      <div className="sy-budget-fields">
-        <LimitsSkeletonRow />
-        <LimitsSkeletonRow />
-        <LimitsSkeletonRow />
-      </div>
-      <LimitsSkeletonFoot
-        hint="When the provider's usage passes either level, new autonomous work waits until the window resets. Only the provider's windows count."
-        save="Save these three settings"
-      />
-    </section>
+    <>
+      <span className="sr-only" role="status">Reading the quota brake</span>
+      <LimitsSkeletonPanel title="Quota brake" rows={3} />
+    </>
   );
 }

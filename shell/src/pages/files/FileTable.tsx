@@ -1,7 +1,7 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useLayoutEffect, useState, type RefObject } from "react";
 import { File as FileIcon, Folder as FolderIcon } from "lucide-react";
 import { formatBytes, joinPath, middleEllipsis, useFolder, type Entry, type SortColumn, type SortDirection } from "../../data/files";
-import { Button, Panel, Quiet, RelativeTime, Skeleton, StaleNote, Teach } from "../../ui";
+import { Button, Panel, RelativeTime, Skeleton, StateView, StaleNote, Checkbox, useDelayedLoading } from "../../ui";
 import { LIST_SENTENCES, MOVE_SENTENCES, RefusalOrError, remPx } from "./shared";
 import type { FocusAfter } from "./pageParts";
 
@@ -77,27 +77,19 @@ export function FileTable(props: FileTableProps) {
   } = props;
 
   const [anchor, setAnchor] = useState<number | null>(null);
-  const selectAllRef = useRef<HTMLInputElement>(null);
   const keysId = useId();
   const [nameHead, setNameHead] = useState<HTMLTableCellElement | null>(null);
   const nameMax = useNameFit(nameHead);
 
   const stale = folder.isError && folder.data !== undefined;
   const entries = folder.data;
+  const showSkeleton = useDelayedLoading(!folder.isError && entries === undefined);
   // One Tab stop for the whole listing — the row the keyboard was last on, the
   // first before that. Every row's checkbox and name were both in the tab
   // order, so leaving a sixty-row folder took a hundred and twenty presses for
   // what the arrows already do.
   const tabStop = focusIndex !== null && focusIndex < ordered.length ? focusIndex : 0;
   const selectedHere = ordered.filter((entry) => selected.has(entry.name)).length;
-
-  // "Some but not all" is a third state a checkbox can show and a screen
-  // reader can say ("mixed"); without it a partial selection read as none.
-  useEffect(() => {
-    if (selectAllRef.current !== null) {
-      selectAllRef.current.indeterminate = selectedHere > 0 && selectedHere < ordered.length;
-    }
-  }, [selectedHere, ordered.length]);
 
   /**
    * Moves the keyboard to a row for real. The row used to be only painted as
@@ -251,19 +243,19 @@ export function FileTable(props: FileTableProps) {
         {folder.isError && entries === undefined && (
           <RefusalOrError error={folder.error} sentences={LIST_SENTENCES} what="nothing is known about this folder" />
         )}
-        {!folder.isError && entries === undefined && <Skeleton label="Reading the folder…" lines={4} />}
-        {/* `Teach` is for a place nothing has ever been — the root, empty. A
-            subfolder that is empty is an ordinary answer, and says so in one line. */}
+        {showSkeleton && <Skeleton label="Reading the folder…" variant="row" count={5} />}
+        {/* The root, empty, is the first-run state and carries the way in; a
+            subfolder that is empty is an ordinary answer, and says so in a line. The
+            verbs are the toolbar's, on the title's line. */}
         {entries !== undefined && entries.length === 0 && path === "" && (
-          <Teach title="Nothing has been filed yet">
-            <p>
-              Upload a file, make a folder, or drag something in from your file manager. A drop lands under the folder you
-              are looking at.
-            </p>
-          </Teach>
+          <StateView
+            kind="empty"
+            title="Nothing has been filed yet"
+            detail="Upload, make a folder or drop files in"
+          />
         )}
         {entries !== undefined && entries.length === 0 && path !== "" && (
-          <Quiet says="Nothing in this folder yet. Upload, drop or make a folder here." />
+          <StateView kind="empty" size="inline" title="Folder is empty" detail="Upload, drop or make a folder here" />
         )}
 
         {/* `fi-table-picking` once anything is picked: until then the row boxes
@@ -275,9 +267,10 @@ export function FileTable(props: FileTableProps) {
             <thead>
               <tr>
                 <th scope="col" className="fi-col-select">
-                  <input
-                    ref={selectAllRef}
-                    type="checkbox"
+                  {/* "Some but not all" is a third state a checkbox can show and a screen
+                      reader can say ("mixed"); without it a partial selection read as none. */}
+                  <Checkbox
+                    indeterminate={selectedHere > 0 && selectedHere < ordered.length}
                     aria-label="Select all"
                     checked={ordered.length > 0 && selectedHere === ordered.length}
                     onChange={(event) => onSelectAll(event.target.checked ? ordered.map((entry) => entry.name) : [])}
@@ -537,8 +530,7 @@ function FileRow({
       <td className="fi-col-select">
         {/* Out of the tab order: Space on the row picks it, and a second stop
             per row is what made the listing a wall to Tab through. */}
-        <input
-          type="checkbox"
+        <Checkbox
           tabIndex={-1}
           aria-label={`Select ${entry.name}`}
           checked={selected}

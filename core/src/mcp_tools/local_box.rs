@@ -4,15 +4,13 @@ use super::*;
 
 /// The `LOCAL_TOOLS` subset of this server, reachable by the in-process loop in `local_agent.rs`.
 ///
-/// It holds a `NucleosTools` and calls the very same methods the MCP subprocess exposes, rather
-/// than reimplementing them against `DaemonClient`. The tool bodies are small, but they are where
-/// `create_run` resolves a project name and `vcs_ticket` decides what waiting means, and a second
-/// copy of those would be a second set of answers to the same questions.
+/// It holds a `NucleosTools` and calls the same methods the MCP subprocess exposes rather than
+/// reimplementing them (`create_run` resolves a project name, `vcs_ticket` decides what waiting
+/// means; a copy would give second answers to the same questions).
 ///
-/// It reaches the daemon over loopback HTTP even though it runs INSIDE the daemon. That looks
-/// wasteful and is the point: it is the same request the MCP subprocess makes, through the same
-/// handler, with the same authorisation — so a local turn and a cloud turn cannot diverge in what a
-/// tool does, only in which tools they are offered.
+/// It reaches the daemon over loopback HTTP even though it runs INSIDE the daemon, on purpose: the
+/// same request, handler and authorisation as the MCP subprocess, so a local turn and a cloud turn
+/// differ only in which tools they are offered.
 pub struct LocalToolBox {
     pub(super) tools: NucleosTools,
     /// Read directly, not through a tool, because the budget check below has to HAPPEN rather than
@@ -21,18 +19,15 @@ pub struct LocalToolBox {
     /// Which names this box advertises and will dispatch: `LOCAL_TOOLS` for a chat turn,
     /// `COUNCIL_TOOLS` for a council seat.
     ///
-    /// A field rather than a second type, because everything else about the two is identical — the
-    /// same router, the same dispatch, the same budget gate — and a second type would be a copy of
-    /// all of it kept in step by hand. What differs between a chat and a seat is exactly one list,
-    /// so exactly one list is what varies.
+    /// A field rather than a second type: the router, dispatch and budget gate are identical, and
+    /// only this one list differs between a chat and a seat.
     pub(super) allowed: &'static [&'static str],
     /// The loadout-driven doors (`BOX_ONLY_TOOLS`) this box offers on top of `allowed`. Empty
     /// unless `with_loadout` found the run's resolved tools listing them.
     ///
-    /// A separate field because `allowed` is a compile-time list shared by every run of one kind,
-    /// where whether THIS run holds `read_context` or `request_tool` is the run's own
-    /// `run_loadout` row. Names are `'static` because they are picked out of `BOX_ONLY_TOOLS`, never
-    /// taken from the loadout's strings.
+    /// Separate from `allowed`, a compile-time list shared by every run of one kind: whether THIS
+    /// run holds `read_context` or `request_tool` is its own `run_loadout` row. Names are `'static`
+    /// because they are picked out of `BOX_ONLY_TOOLS`, never taken from the loadout's strings.
     pub(super) granted: Vec<&'static str>,
 }
 
@@ -46,12 +41,11 @@ impl LocalToolBox {
     /// Offers the loadout doors (`BOX_ONLY_TOOLS`: `read_context`, `request_tool`) that `tools`, the
     /// run's resolved loadout, lists, and no others.
     ///
-    /// This is the local twin of the Team box, which serves a loadout tool only while the run's
+    /// The local twin of the Team box, which serves a loadout tool only while the run's
     /// `run_loadout` row lists it. Only `BOX_ONLY_TOOLS` can be granted this way: the rest of the
-    /// team surface stays the fixed `TEAM_TOOLS`, whose members were graded one by one for a path
-    /// that never passes `hooks.rs`. The daemon admits both doors by that same row on its side
-    /// (`auth::loadout_admits`), so a name offered here and absent from the row would be refused
-    /// there as well.
+    /// team surface stays the fixed `TEAM_TOOLS`, graded one by one for a path that never passes
+    /// `hooks.rs`. The daemon admits both doors by that same row (`auth::loadout_admits`), so a
+    /// name offered here and absent from the row is refused there as well.
     pub fn with_loadout(mut self, tools: &[String]) -> Self {
         self.granted = BOX_ONLY_TOOLS
             .iter()
@@ -63,15 +57,11 @@ impl LocalToolBox {
 
     /// Whether a tool that starts work may run.
     ///
-    /// This is a precondition in the daemon and not an instruction in the prompt, and the
-    /// difference is the whole point. The obvious design tells the model to call `get_budget`
-    /// before `create_run` — but nothing can make a model call a tool, so that is a hope with the
-    /// shape of a rule. `job.rs` already gates autonomous work on this exact function; a chat that
-    /// can start a run is autonomous work with a person's sentence in front of it.
+    /// A precondition enforced in the daemon, not an instruction in the prompt: nothing can make a
+    /// model call `get_budget` before `create_run`. `job.rs` gates autonomous work on this same
+    /// function; a chat that can start a run is autonomous work with a person's sentence in front.
     ///
-    /// It guards only the local path because that is the path this change adds. A cloud turn can
-    /// still start a run without passing here, which is the behaviour it has today and a separate
-    /// decision to change — one that would affect the desktop app, where somebody is watching.
+    /// It guards only the local path: a cloud turn can still start a run without passing here.
     pub(super) async fn spend_is_permitted(&self) -> Result<(), String> {
         let now = chrono::Utc::now();
         match crate::governance::budget::budget_permits_new_run(&self.pool, now).await {
@@ -111,20 +101,18 @@ impl LocalToolBox {
 
     /// A team agent's box: `TEAM_TOOLS`, and the `token` is that RUN's team key.
     ///
-    /// **This box is the only barrier on the local path, and the reason it cannot be `new`.** A
-    /// local turn never passes through `hooks.rs` — `local_agent::run_turn` applies only
-    /// `ToolBox::permitted_after_untrusted` — while `LOCAL_TOOLS` carries `create_run` and
+    /// **This box is the only barrier on the local path, so it cannot be `new`.** A local turn never
+    /// passes through `hooks.rs` (`local_agent::run_turn` applies only
+    /// `ToolBox::permitted_after_untrusted`) while `LOCAL_TOOLS` carries `create_run` and
     /// `create_job`, both `Acts`. A specialist handed a chat's box would start runs.
     ///
     /// **Which folder `read_team_file` opens is decided by the token passed here**, never by the
-    /// arguments the model supplies, and that is why the local path is loopback HTTP like every
-    /// other box rather than an in-process read of the folder. A second implementation over the
-    /// directory would be a second answer to "what may this run read", kept in step by hand — which
-    /// is exactly what this type's doc says it exists to avoid.
-    /// `run_id` is the NODE, where the token is the RUN. A local turn knows it directly — it is
-    /// running inside the daemon — where a cloud turn's MCP subprocess reads it out of the
-    /// environment. Both then send it the same way, so a director's authority does not depend on
-    /// which machine answers. See `daemon_client::RUN_ID_HEADER`.
+    /// model's arguments; hence loopback HTTP rather than an in-process read of the folder.
+    ///
+    /// `run_id` is the NODE, where the token is the RUN. A local turn knows it directly; a cloud
+    /// turn's MCP subprocess reads it from the environment. Both send it the same way, so a
+    /// director's authority does not depend on which machine answers. See
+    /// `daemon_client::RUN_ID_HEADER`.
     pub fn for_team(base_url: String, token: String, pool: sqlx::SqlitePool, run_id: i64) -> Self {
         Self {
             pool: pool.clone(),
@@ -158,8 +146,7 @@ impl LocalToolBox {
 #[async_trait::async_trait]
 impl crate::models::local_agent::ToolBox for LocalToolBox {
     /// Derived from the router's own list, so a tool's description and schema reach a local model
-    /// exactly as they reach a cloud one. Writing them out by hand here is how the two would come
-    /// to disagree about what `create_job` is for.
+    /// exactly as they reach a cloud one.
     fn schemas(&self) -> Vec<serde_json::Value> {
         NucleosTools::tool_router()
             .list_all()
@@ -199,19 +186,17 @@ impl crate::models::local_agent::ToolBox for LocalToolBox {
         name: &str,
         arguments: &serde_json::Value,
     ) -> crate::models::local_agent::ToolAnswer {
-        // A name outside the offered set is refused here rather than dispatched, because the model
-        // is the only thing that chose it: `self.offers` is what was advertised, and anything else
-        // is a hallucinated name or a tool this turn was deliberately not given.
+        // A name outside the offered set is refused, not dispatched: `self.offers` is what was
+        // advertised, and anything else is a hallucinated name or a tool this turn was not given.
         if !self.offers(name) {
             return crate::models::local_agent::ToolAnswer::own(error_json(format!(
                 "{name} is not a tool this conversation can use"
             )));
         }
 
-        // Classified ONCE, before the tool runs, and the same answer gates both the filtering below
-        // and the turn's latch. It used to be asked twice — once here for redaction and once by the
-        // loop afterwards for the taint — against a `runs` row that can be deleted in between, so
-        // the two could disagree and leave a triage run's stdout in a turn that still counted clean.
+        // Classified ONCE, before the tool runs: the same answer gates the fencing below and the
+        // turn's latch. Asking twice could disagree (the `runs` row can be deleted in between) and
+        // leave a triage run's stdout in a turn that still counted clean.
         let effect = effect_of_call(&self.pool, name, arguments).await;
 
         macro_rules! parsed {
@@ -239,24 +224,26 @@ impl crate::models::local_agent::ToolBox for LocalToolBox {
             }
             "get_budget" => self.tools.get_budget().await,
             "get_kill" => self.tools.get_kill().await,
-            "get_run" => self.tools.get_run(Parameters(parsed!(IdParams))).await,
-            // The fifth list a tool on `LOCAL_TOOLS` has to join, and the one nothing about adding
-            // a tool reminds you of: this box dispatches to the methods DIRECTLY rather than
-            // through the router, so a name offered here and unhandled here is a tool the model is
-            // shown and then told does not exist. `every_offered_tool_can_be_dispatched` is what
-            // caught it, exactly as the `list_files` note above says it was written to.
+            "get_run" => self.tools.get_run(Parameters(parsed!(RunGetParams))).await,
+            // A tool on `LOCAL_TOOLS` must also get an arm here: this box dispatches to the methods
+            // DIRECTLY rather than through the router, so a name offered and unhandled is a tool the
+            // model is shown and then told does not exist. `every_offered_tool_can_be_dispatched`
+            // catches that.
             "get_job" => self.tools.get_job(Parameters(parsed!(IdParams))).await,
             "list_jobs" => {
                 self.tools
                     .list_jobs(Parameters(parsed!(JobsListParams)))
                     .await
             }
+            "list_runs" => {
+                self.tools
+                    .list_runs(Parameters(parsed!(RunsListParams)))
+                    .await
+            }
             "get_email_queue" => self.tools.get_email_queue().await,
             "get_email" => self.tools.get_email(Parameters(parsed!(IdParams))).await,
-            // `list_files` is on `COUNCIL_TOOLS` and had no arm here, so a local seat that called
-            // the tool it was offered was told the tool did not exist. It went unseen because the
-            // test below walked `LOCAL_TOOLS` alone — a list `list_files` is deliberately absent
-            // from — and it now walks every list this box is ever built with.
+            // `list_files` is on `COUNCIL_TOOLS` and not `LOCAL_TOOLS`, so the dispatch test must
+            // walk every list this box is built with.
             "list_files" => self.tools.list_files(Parameters(parsed!(PathParams))).await,
             "read_team_file" => {
                 self.tools
@@ -344,22 +331,17 @@ impl crate::models::local_agent::ToolBox for LocalToolBox {
             other => error_json(format!("{other} has no local dispatch")),
         };
 
-        // Filtered by the same function `filter_outgoing` uses on the MCP path — not by a second
-        // copy of its rule, which is how the two paths came to disagree twice in a row. Every
-        // result goes through it, untrusted or not: `get_run` hands back a whole run row, stdout
-        // included, where a transcript can carry a token it echoed, and the answer reaches Telegram
-        // either way.
+        // Filtered by the same redaction `filter_outgoing` uses on the MCP path (never a second copy
+        // of the rule). Every result goes through it, untrusted or not: `get_run` hands back a whole
+        // run row, stdout included, where a transcript can carry a token it echoed, and the answer
+        // reaches Telegram either way.
         let text = redact_rendered(&answer);
 
-        // And fenced by the same function too, for the same reason the line above shares one.
-        // `answer.text` is handed straight back to the local model as a tool result, so a page's
-        // words arrive here exactly as undelimited as they would over MCP — a boundary on one path
-        // and not the other would be the third time these two drifted apart.
+        // And fenced by the same function as over MCP: `answer.text` goes straight back to the local
+        // model as a tool result, so a page's words would otherwise arrive undelimited.
         //
-        // Keyed on `effect`, which is `effect_of_call` and not the table: this side holds the pool,
-        // so it knows a triage run's stdout is a stranger's words even though `get_run` reads
-        // `ReadsOwn` by name. That is the same rule the MCP side wants and cannot reach, not a
-        // different one.
+        // Keyed on `effect` (`effect_of_call`, not the table): this side holds the pool, so it knows
+        // a triage run's stdout is a stranger's words even though `get_run` reads `ReadsOwn` by name.
         let untrusted = effect == ToolEffect::ReadsUntrusted;
         let text = if untrusted {
             fence_untrusted(&text, self.tools.boundary_nonce())
@@ -378,18 +360,59 @@ pub(super) fn json_result<T: Serialize>(result: Result<T, String>) -> String {
     }
 }
 
+/// `list_runs`: how many runs it answers when the caller gives no `limit`, and the most it ever does.
+pub(super) const RUNS_LIST_DEFAULT: i64 = 20;
+pub(super) const RUNS_LIST_MAX: i64 = 100;
+/// The prompt's first line is cut to this many characters.
+pub(super) const RUN_PROMPT_LINE_CHARS: usize = 120;
+
+/// The first non-empty line of `prompt`, cut to `RUN_PROMPT_LINE_CHARS` characters (an ellipsis
+/// marks a cut).
+pub(super) fn first_prompt_line(prompt: &str) -> String {
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if line.chars().count() <= RUN_PROMPT_LINE_CHARS {
+        return line.to_owned();
+    }
+    let mut cut: String = line.chars().take(RUN_PROMPT_LINE_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// Cuts the `GET /runs` index down to the fields `list_runs` promises. Order is the daemon's
+/// (newest first); anything not named here — cost, route columns, chat titles — is dropped.
+pub(super) fn summarize_runs(rows: &serde_json::Value) -> serde_json::Value {
+    let summary = |row: &serde_json::Value| {
+        let field = |name: &str| row.get(name).cloned().unwrap_or(serde_json::Value::Null);
+        serde_json::json!({
+            "id": field("id"),
+            "project_id": field("project_id"),
+            "status": field("status"),
+            "created_at": field("created_at"),
+            "completed_at": field("completed_at"),
+            "job_id": field("job_id"),
+            "tree_job_id": field("tree_job_id"),
+            "prompt": first_prompt_line(row.get("prompt_excerpt").and_then(|v| v.as_str()).unwrap_or("")),
+        })
+    };
+    match rows.as_array() {
+        Some(rows) => serde_json::Value::Array(rows.iter().map(summary).collect()),
+        None => rows.clone(),
+    }
+}
+
 pub(super) fn error_json(msg: String) -> String {
     serde_json::json!({"error": msg}).to_string()
 }
 
 /// How much of a project read one tool answer carries, in bytes of text.
 ///
-/// The CLI refuses a tool result over its token ceiling, and hands the agent an error instead of
-/// any part of it. Measured on job 25's own reads: a `project_cat` of a 5,348-line file (261,688
-/// characters) and a `project_grep` whose matches serialised to 54,833 characters both came back
-/// as "exceeds maximum allowed tokens", so the agent that asked learned nothing from either.
-/// 20,000 is under that ceiling with room to spare even at two characters a token, which source
-/// code full of punctuation comes close to.
+/// The CLI refuses a tool result over its token ceiling ("exceeds maximum allowed tokens") and
+/// hands the agent an error instead of any part of it. 20,000 is under that ceiling with room to
+/// spare even at two characters a token, which punctuation-heavy source code comes close to.
 pub(super) const READ_BUDGET: usize = 20_000;
 
 /// The longest one grep match's line is quoted. A minified file is a single line holding everything.

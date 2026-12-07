@@ -207,6 +207,15 @@ class BrokerTests(unittest.TestCase):
 
     # -- cases
 
+    def test_the_log_row_carries_the_test_facts(self) -> None:
+        # End to end through the broker: unit tests of the collector missed that the row's
+        # facts were reset to None before the run (2026-11-22).
+        self.run_cmd(["cargo", "nextest", "run", "-p", "x"], NEXTEST_OUT, 100)
+        rows = [json.loads(x) for x in
+                (self.state / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(rows[-1].get("tests_failed"), 2, rows[-1])
+        self.assertIn("full", rows[-1])
+
     def test_failure_is_recorded(self) -> None:
         rc, err, args = self.run_cmd(["cargo", "test", "-p", "x"], CARGO_OUT, 101)
         self.assertEqual(rc, 101)
@@ -258,7 +267,7 @@ class BrokerTests(unittest.TestCase):
     def test_still_failing_narrowed_run_replaces_the_record(self) -> None:
         argv = ["cargo", "test"]
         self.run_cmd(argv, CARGO_OUT, 101)
-        self.run_cmd(argv, "test a::bad_one ... FAILED\n", 101)
+        self.run_cmd(argv, "running 1 test\ntest a::bad_one ... FAILED\n", 101)
         self.assertEqual(self.records()[0]["ids"], ["a::bad_one"])
 
     def test_opt_out(self) -> None:
@@ -326,7 +335,7 @@ class BrokerTests(unittest.TestCase):
     def test_unparseable_output_runs_full(self) -> None:
         argv = ["cargo", "test"]
         self.run_cmd(argv, CARGO_OUT, 101)
-        self.run_cmd(argv, "Segmentation fault\n", 139)  # narrowed run died without ids
+        self.run_cmd(argv, "running 2 tests\nSegmentation fault\n", 139)  # narrowed run died without ids
         self.assertEqual(self.records(), [])
         rc, err, args = self.run_cmd(argv, "", 0)
         self.assertEqual(args, ["test", "--no-fail-fast"])
@@ -378,6 +387,17 @@ class BrokerTests(unittest.TestCase):
         self.assertIn("incomplete", err)
         self.assertNotIn("PARTIAL", err)
 
+    def test_max_fail_run_is_recorded_incomplete_and_never_narrows(self) -> None:
+        # scripts/gates.sh runs `cargo nextest run ... --max-fail=1`: nextest stops early, so the
+        # record holds the failures seen so far and the next run must be a full one.
+        argv = ["cargo", "nextest", "run", "-p", "x", "--max-fail=1"]
+        self.run_cmd(argv, NEXTEST_OUT, 100)
+        self.assertIs(self.records()[0]["complete"], False)
+        rc, err, args = self.run_cmd(argv, "", 0)
+        self.assertEqual(args, ["nextest", "run", "-p", "x", "--max-fail=1"],
+                         "no --no-fail-fast added")
+        self.assertIn("not narrowed", err)
+
     def test_record_without_complete_flag_is_not_narrowed(self) -> None:
         argv = ["cargo", "test"]
         self.run_cmd(argv, CARGO_OUT, 101)
@@ -394,6 +414,28 @@ class BrokerTests(unittest.TestCase):
         self.run_cmd(argv, CARGO_OUT, 101)
         self.run_cmd(argv, "error: could not compile `x`\n", 101)
         self.assertEqual(self.records()[0]["ids"], ["a::bad_one", "b::bad_two"])
+
+    def test_compile_error_creates_no_record(self) -> None:
+        self.run_cmd(["cargo", "test"], "error: could not compile `x`\n", 101)
+        self.assertEqual(self.records(), [])
+
+    def test_build_failure_without_compile_line_keeps_the_record(self) -> None:
+        for argv, out in ((["cargo", "test"], CARGO_OUT), (["cargo", "nextest", "run"], NEXTEST_OUT)):
+            with self.subTest(argv=argv):
+                self.run_cmd(argv, out, 101)
+                before = self.records()
+                self.run_cmd(argv, "error: failed to parse manifest\n", 101)
+                self.assertEqual(self.records(), before)
+                rc, err, args = self.run_cmd(argv, "", 101)
+                self.assertIn("ONLY", err)  # still narrowed after the build is fixed
+                self.assertEqual(self.records(), before)
+
+    def test_build_failure_without_compile_line_creates_no_record(self) -> None:
+        self.run_cmd(["cargo", "test"], "error: failed to parse manifest\n", 101)
+        self.assertEqual(self.records(), [])
+
+    def test_record_lives_24_hours(self) -> None:
+        self.assertEqual(ff.TTL_S, 24 * 3600)
 
     def test_changed_test_file_joins_the_vitest_run(self) -> None:
         argv = ["npm", "test"]

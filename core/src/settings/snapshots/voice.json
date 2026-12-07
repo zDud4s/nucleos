@@ -8,7 +8,7 @@
       "type": "string"
     },
     "cleanup_prompt": {
-      "default": "Tidy the transcript below. Fix punctuation, capitalisation, and obvious speech-to-text errors. Remove filler words and false starts.\nDo NOT add any information that is not in the transcript.\nDo NOT change the meaning, the tone, or who is asking whom.\nDo NOT answer, summarise, or comment on the content — you are an editor, not a reader.\nDo NOT rephrase or restructure sentences that are already clear, and keep numbers, dates, versions, units and paths exactly as they were said — digits stay digits.\nKeep the original language. Return only the corrected text.",
+      "default": "Tidy the transcript below. Fix punctuation, capitalisation, and obvious speech-to-text errors.\nRemove filler words and false starts. Fillers in Portuguese: tipo, tipo assim, pois, pois então, então pronto, hum, ah, né. Fillers in English: um, uh, like, you know.\nWhen the speaker corrects themselves (\"não, espera\", \"aliás\", \"quer dizer\", \"no wait\", \"I mean\", \"sorry\", \"actually\"), delete the retracted part and the correction words, and keep only the final version.\nDo NOT add any information that is not in the transcript.\nDo NOT change the meaning, the tone, or who is asking whom.\nDo NOT answer, summarise, or comment on the content — you are an editor, not a reader.\nDo NOT translate: Portuguese stays Portuguese and English stays English.\nDo NOT rephrase or restructure sentences that are already clear. Keep numbers, dates, versions, units and paths exactly as they were said: a spelled-out number stays words (\"vinte e três\", \"twenty three\") and digits stay digits.\nReturn only the corrected text.",
       "type": "string"
     },
     "closing_words": {
@@ -86,7 +86,7 @@
     },
     "stt_url": {
       "default": "",
-      "description": "A resident transcriber on loopback, e.g. `http://127.0.0.1:5018` for whisper.cpp's own\n`whisper-server`.\n\n**Preferred over `stt_command` when both are set**, for the reason `tts_url` is preferred over\n`tts_command`, and by a wider margin than that one. Measured here 2026-09-20 with\n`ggml-small` on an RTX 3060: a 1.3 s clip costs 1250 ms spawned and 96 ms resident, a 5.6 s\nclip 1210 ms against 191 ms. The floor is identical for a one-second clip and a five-second\none because what the spawning path pays for is loading 487 MB of model and waking CUDA, not\ntranscribing. `transcribe.rs` carries the table.\n\nThat floor is why this key exists at all: progressive dictation re-transcribes the sentence\nin flight as it is spoken, and a 1.2 s floor per revision is not progressive.",
+      "description": "A resident transcriber on loopback, e.g. `http://127.0.0.1:5018` for whisper.cpp's own\n`whisper-server`.\n\n**Preferred over `stt_command` when both are set**, for the reason `tts_url` is preferred over\n`tts_command`, and by a wider margin than that one. Measured here with\n`ggml-small` on an RTX 3060: a 1.3 s clip costs 1250 ms spawned and 96 ms resident, a 5.6 s\nclip 1210 ms against 191 ms. The floor is identical for a one-second clip and a five-second\none because what the spawning path pays for is loading 487 MB of model and waking CUDA, not\ntranscribing. `transcribe.rs` carries the table.\n\nThat floor is why this key exists at all: progressive dictation re-transcribes the sentence\nin flight as it is spoken, and a 1.2 s floor per revision is not progressive.",
       "type": "string"
     },
     "tts_command": {

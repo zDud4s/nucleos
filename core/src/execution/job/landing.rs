@@ -41,7 +41,8 @@ pub(super) fn retried_launch(
     if let Some(kind) = runner.and_then(crate::models::route_advice::RunnerKind::parse) {
         // The retry pins the engine the first attempt ran on, so it keeps the sandbox that was the
         // barrier there; a Codex retry with none recorded runs read-only, as `codex exec` does.
-        let sandbox = (kind == crate::models::route_advice::RunnerKind::Codex).then(|| {
+        let pins = crate::agents::capabilities::pins_sandbox(kind.into());
+        let sandbox = pins.then(|| {
             launch
                 .pin
                 .as_ref()
@@ -61,7 +62,7 @@ pub(super) fn retried_launch(
                 .and_then(|pin| pin.web_search)
                 // An unpinned node routed to Codex has no pin to read it from.
                 .or(launch.codex_profile.as_ref().and_then(|p| p.web_search))
-                .filter(|_| kind == crate::models::route_advice::RunnerKind::Codex),
+                .filter(|_| pins),
         });
     }
     launch.prompt = super::dispatch::retry_prompt(&launch.prompt, report);
@@ -86,9 +87,7 @@ fn tell_the_router(
 /// Drops the singleton rows a pass left `running` with no run behind them: a command node whose
 /// daemon died mid-command, or an agent node that was opened and never got its run. Passes of one
 /// job are serial and this runs at the start of one, so such a row belongs to nobody; left alone the
-/// walker would read it as a node in flight and wait on it for ever. Deleting it makes the node
-/// "not entered", so the walker dispatches it again (what a fan item with a lost run gets, bar the
-/// failure: a command is safe to run twice).
+/// walker would wait on it for ever. Deleting it makes the node "not entered", so it is dispatched again.
 async fn release_orphaned_rows(pool: &SqlitePool, job: &JobRow) -> sqlx::Result<()> {
     let released = sqlx::query(
         "DELETE FROM job_nodes
@@ -111,8 +110,7 @@ async fn release_orphaned_rows(pool: &SqlitePool, job: &JobRow) -> sqlx::Result<
 /// The autopilot's `spec` and `review` nodes keep no row of their own while they run (the walker
 /// reads them from their runs), but a workflow can read their emissions, and facts are published
 /// only from a node whose latest row is `passed`. So when such a run has completed, its singleton row
-/// is written `passed` here, as the plan's is by `ingest_plan`. `review` only counts runs of the
-/// current round (after the replan that opened it); `spec` runs once per job.
+/// is written `passed` here. `review` counts only runs of the current round; `spec` runs once per job.
 async fn record_autopilot_passes(state: &AppState, job: &JobRow) -> sqlx::Result<()> {
     let pool = &state.pool;
     let opened_by: Option<i64> = sqlx::query_scalar("SELECT replan_run_id FROM jobs WHERE id = ?")
@@ -151,14 +149,8 @@ async fn record_autopilot_passes(state: &AppState, job: &JobRow) -> sqlx::Result
 /// run. The autopilot's own nodes (spec/plan/review/replan) keep landing through `reconcile_nodes`
 /// and the ingest functions, untouched. Runs right after `reconcile_nodes` on every pass.
 ///
-/// - a run that did not complete -> the row is `failed` (`cancelled` for a cancel), no validation;
-/// - completed, no output check -> `passed`;
-/// - completed, check Ok -> router `pass`, then `passed` (the emission is read only after this);
-/// - completed, check Err -> one relaunch on the same engine and model with the report appended,
-///   and a second Err -> `failed`, router `fail`, feed `job_node_invalid_output`.
-///
-/// The retry count lives in the row's `gate_attempts`, which a singleton row otherwise never uses:
-/// it is bumped when the relaunch's run exists.
+/// A run that did not complete fails the row; one that did passes it, or, with an output check that
+/// fails, is relaunched once on the same engine (count in `gate_attempts`) before the row `failed`.
 pub(super) async fn land_nodes(state: &AppState, job: &JobRow) -> sqlx::Result<()> {
     let launcher = super::dispatch::launcher();
     land_nodes_with(launcher.as_ref(), state, job).await
@@ -324,8 +316,7 @@ async fn land_node(
         };
         if let Some(check) = launcher.output_check(&ctx).await {
             // The reply, not the stream: `runs.stdout` is the CLI's whole stream-json, where a
-            // `## Section` heading never starts a line (job 30, run 900727). A run with no result
-            // event is checked as printed.
+            // `## Section` heading never starts a line. A run with no result event is checked as printed.
             let stdout = stdout.unwrap_or_default();
             let reply = crate::execution::runner::extract_reply(&stdout).unwrap_or(stdout);
             verdict = validation_verdict(attempts.max(0) as usize, check.check(&reply));

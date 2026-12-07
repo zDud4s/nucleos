@@ -132,10 +132,8 @@ export function Work({ team, runs, capped }: WorkProps) {
 /**
  * One line that grows when you mean it.
  *
- * It replaces a three-row textarea that stood permanently open on a page you
- * had come to read. Asking for work is one sentence most of the time, and the
- * box gets bigger the moment it has focus or anything typed in it — so the
- * common case costs one line of the page and the uncommon one loses nothing.
+ * Asking for work is one sentence most of the time, so the box grows only once it has focus or
+ * anything typed in it.
  */
 function Composer({ teamId, runs }: { teamId: string; runs: TeamRun[] }) {
   const [request, setRequest] = useState("");
@@ -265,7 +263,7 @@ function LiveTask({ run, ceiling }: { run: TeamRun; ceiling: number | null }) {
  */
 function Rounds({ items, round }: { items: TeamItem[]; round: number }) {
   if (items.length === 0) {
-    return <Quiet says="Nothing planned yet. The background service has not picked this up." />;
+    return <Quiet says="Nothing planned yet">The background service has not picked this up.</Quiet>;
   }
 
   const rounds = [...new Set(items.map((item) => item.round))].sort((a, b) => a - b);

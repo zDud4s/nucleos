@@ -210,6 +210,17 @@ fn a_proposal(project: Option<&str>) -> crate::proposals::Proposal {
         asked_for: None,
         job_low_task: None,
         job_high_task: None,
+        action_class: None,
+        culprit_segment: None,
+        culprit_reason: None,
+        segments_json: None,
+        segments: None,
+        run_mode: None,
+        run_title: None,
+        node_id: None,
+        branch: None,
+        worktree_path: None,
+        project_target: None,
     }
 }
 
@@ -226,7 +237,7 @@ fn port_a_proposal_without_a_project_does_not_invent_one() {
     assert!(named.contains("project: nucleos"), "{named}");
 }
 
-/// Adapted: a busy conversation no longer refuses (the message is queued), so the "gesture" a
+/// A busy conversation queues the message, so the "gesture" a
 /// refusal names is the queue position; a real refusal is said as a sentence, never a status code.
 #[test]
 fn port_a_turn_refused_says_what_undoes_it() {

@@ -107,10 +107,8 @@ function openFirstCommunity() {
 }
 
 /**
- * Sixty communities of two files each — a project wide enough that the matrix
- * does not fit the column it is drawn in, which is the only state the frame's
- * controls are about. `twoGroups` fits comfortably and would answer 100% to
- * every question below.
+ * Sixty communities of two files each: wide enough that the matrix does not fit its column, the
+ * only state the frame's controls are about (`twoGroups` fits and would answer 100% to everything).
  */
 const wideProject = (() => {
   const modules: MapModule[] = [];
@@ -126,8 +124,8 @@ const wideProject = (() => {
 
 describe("MapCanvas", () => {
   it("draws the whole project as a matrix rather than as boxes and arrows", () => {
-    // Four dependencies a file is past where any layered drawing reads, and the first version of
-    // this screen drew one anyway: 73% of its edges crossed a box they had nothing to do with.
+    // Four dependencies a file is past where any layered drawing reads: drawn anyway, 73% of the
+    // edges crossed a box they had nothing to do with.
     draw(twoGroups.modules, twoGroups.imports);
     expect(screen.getByRole("table")).toBeTruthy();
     expect(screen.getByText(/dependencies/)).toBeTruthy();
@@ -139,7 +137,7 @@ describe("MapCanvas", () => {
     // the reader is told what the mark means and then how many of them there are.
     expect(screen.getAllByText(/backwards/).length).toBeGreaterThan(1);
     // One word for each direction, the same in the count and in the legend: "forwards" and
-    // "backwards", where the legend used to say "goes down" beside a count saying "forwards".
+    // "backwards".
     expect(screen.getAllByText(/point forwards/).length).toBeGreaterThan(0);
     expect(screen.getByText(/A mark above the diagonal points forwards/)).toBeTruthy();
   });
@@ -147,10 +145,9 @@ describe("MapCanvas", () => {
   it("opens a community when its name is clicked, and comes back", () => {
     draw(twoGroups.modules, twoGroups.imports);
     openFirstCommunity();
-    // Up is the crumb trail now, and not a lone arrow inside the level: the
-    // trail says where you are as well as where back is.
+    // Up is the crumb trail, not a lone arrow: the trail says where you are as well as where back is.
     const crumbs = screen.getByRole("navigation", { name: "Where you are" });
-    fireEvent.click(within(crumbs).getByRole("button", { name: "whole project" }));
+    fireEvent.click(within(crumbs).getByRole("button", { name: "Whole project" }));
     expect(screen.getByRole("table")).toBeTruthy();
   });
 
@@ -161,25 +158,22 @@ describe("MapCanvas", () => {
     const dense: MapImport[] = [];
     for (const from of names) for (const to of names) if (from !== to) dense.push(link(from, to));
     draw(names.map(mod), dense);
-    // By name and not by index. The first button on this page is now the frame's
-    // zoom control, and a test that reaches for "whichever button came first"
-    // was only ever passing because nothing else on the page was one.
+    // By name and not by index: the first button on this page is the frame's zoom control.
     const into = screen.getAllByRole("button").find((button) => /^c[1-6]/.test(button.textContent ?? ""));
     expect(into).toBeTruthy();
     fireEvent.click(into!);
-    // Twice, and that is the shape of the answer now: the community refuses, and
-    // so does the neighbourhood offered instead — a clique's neighbourhood is the
-    // clique. Promising a picture at the second step and drawing an unreadable
-    // one would be this map's own failure, one level down.
-    expect(screen.getAllByText(/does not draw/).length).toBe(2);
+    // Twice: the community refuses, and so does the neighbourhood offered instead (a clique's
+    // neighbourhood is the clique). Promising a picture at the second step and drawing an
+    // unreadable one would be the map's own failure, one level down.
+    expect(screen.getAllByText(/Not drawn$/).length).toBe(2);
     expect(screen.getAllByText(/links a box/).length).toBeGreaterThan(0);
     // And the way forward is offered whatever the second answer turns out to be.
     expect(screen.getByRole("group", { name: "Around" })).toBeTruthy();
   });
 
   it("keeps two files that share a name as two files", () => {
-    // `core/src/presets.rs` and `shell/src/data/presets.ts` are different files, and the first
-    // reading of the real answer merged them into one box because it keyed on the name.
+    // `core/src/presets.rs` and `shell/src/data/presets.ts` are different files; keying on the
+    // name alone would merge them into one box.
     const modules = [mod("core/src/presets.rs"), mod("shell/src/data/presets.ts"), mod("core/src/a.rs")];
     const imports = [link("core/src/a.rs", "core/src/presets.rs")];
     draw(modules, imports);
@@ -208,10 +202,9 @@ describe("MapCanvas theme utilities", () => {
 
   it("the DSM draws both triangles on the neutral ladder and says which is heavier", () => {
     // The weights are pinned because the contrast between them was measured, not picked:
-    // `/15` against the `/35` this held until 2026-09-19 is 1.93:1 in dark and 1.63:1 in
-    // light, under the 3:1 two graphical marks need to be told apart. `/55` is 3.51:1 and
-    // 2.95:1. Still one hue at two weights and still never a state tone — a back edge is
-    // coupling, not damage.
+    // `/15` against `/35` is 1.93:1 in dark and 1.63:1 in light, under the 3:1 two graphical
+    // marks need to be told apart. `/55` is 3.51:1 and 2.95:1. Still one hue at two weights and
+    // never a state tone: a back edge is coupling, not damage.
     expect(source).toContain('? "bg-text/15"');
     expect(source).toContain('"bg-text/55"');
     expect(source).not.toMatch(/bg-tone-danger/);
@@ -220,14 +213,11 @@ describe("MapCanvas theme utilities", () => {
   });
 
   it("rules the diagonal, so above and below is a question about position", () => {
-    // What lets the weights above stay one hue. No pair of opacities on a single hue
-    // reaches 3:1 in the light theme, so colour cannot carry this distinction alone; a
-    // solid unbroken staircase can, and it still reads for somebody who separates no
-    // tones at all. `surface-sunken` is what it wore while it was scenery, and at the
-    // 50% this matrix opens at that made the faintest thing on the picture the one its
-    // whole geometry hangs off.
-    // The rule is full strength and the data marks are not, so the staircase cannot be
-    // mistaken for the heaviest cells in the picture.
+    // What lets the weights above stay one hue. No pair of opacities on a single hue reaches 3:1
+    // in the light theme, so colour cannot carry this distinction alone; a solid unbroken
+    // staircase can, and still reads for somebody who separates no tones at all. It is full
+    // strength (not `surface-sunken`, too faint at the 50% this matrix opens at) and the data
+    // marks are not, so it cannot be mistaken for the heaviest cells.
     expect(source).toMatch(/i === j\s*\?\s*"bg-text"/);
     expect(source).not.toMatch(/i === j\s*\?\s*"bg-surface-sunken"/);
   });
@@ -243,11 +233,9 @@ describe("MapCanvas theme utilities", () => {
 /**
  * Enough communities that the matrix cannot open at a size its own numbers can be read at.
  *
- * Disconnected pairs, because a pair is the smallest thing that is a community at all and
- * separate pairs cannot be grouped into one by any arrangement. 70 of them puts the table
- * at ~1,388px against the 1,040px column, so the largest step that fits is 0.67 and
- * `text-xs` lands at 8px. The real project reaches the same place with 64 communities and
- * longer names.
+ * Disconnected pairs, because separate pairs cannot be grouped into one by any arrangement. 70 of
+ * them puts the table at ~1,388px against the 1,040px column, so the largest step that fits is
+ * 0.67 and `text-xs` lands at 8px.
  */
 const manyGroups = {
   modules: Array.from({ length: 70 }, (_, i) => [
@@ -263,11 +251,10 @@ describe("a matrix too small to be read whole", () => {
   it("says which reading survived, and does not take the picture away to say it", () => {
     draw(manyGroups.modules, manyGroups.imports);
 
-    // The new half: it names the reading that is gone, in the pixels that decided it,
-    // and points at the ways out.
+    // It names the reading that is gone, in the pixels that decided it, and points at the ways out.
     expect(screen.getByText(/Numbers hidden at this size/)).toBeTruthy();
     expect(screen.getByText(/8px/)).toBeTruthy();
-    expect(screen.getByText(/Point at a mark to read it, or zoom in/)).toBeTruthy();
+    expect(screen.getByTitle(/Point at a mark to read it, or zoom in/)).toBeTruthy();
 
     // And it does what it says: the marks are drawn without the digits nobody could read, and
     // the name of whatever is under the pointer is said above the window at a size that reads.
@@ -276,10 +263,8 @@ describe("a matrix too small to be read whole", () => {
     fireEvent.mouseOver(cells.find((cell) => cell.className.endsWith(" bg-text"))!);
     expect(screen.getByText(/ · 2 files$/)).toBeTruthy();
 
-    // And the old half untouched: this is not a refusal, the table is still on the page,
-    // and the shape is still there to be read. Refusing the whole picture to protect the
-    // half that broke would throw away the half that works.
-    expect(screen.queryByText(/does not draw/)).toBeNull();
+    // And this is not a refusal: the table is still on the page and the shape can be read.
+    expect(screen.queryByText(/Not drawn$/)).toBeNull();
     expect(screen.getAllByRole("table").length).toBeGreaterThan(0);
   });
 
@@ -332,8 +317,7 @@ describe("what a community touches", () => {
   });
 
   it("says nothing rather than drawing an empty row", () => {
-    // One community and nothing outside it, which is the case the two rows have
-    // to be able to say. `openFirstCommunity` looks for the other fixture's names.
+    // One community and nothing outside it. `openFirstCommunity` looks for the other fixture's names.
     draw([mod("core/src/x.rs"), mod("core/src/y.rs")], [link("core/src/x.rs", "core/src/y.rs")]);
     const rail = screen.getByRole("complementary", { name: "Every community" });
     fireEvent.click(within(rail).getAllByRole("button")[0]);
@@ -392,8 +376,7 @@ describe("when a community will not draw", () => {
 
 describe("how far out the drawing stands", () => {
   it("opens a wide picture standing back, because its shape is the first thing wanted", () => {
-    // Sixty communities is wider than the column. Opening at full size shows a
-    // corner of the matrix and hides the one thing a map is opened for.
+    // Sixty communities is wider than the column; full size would hide the shape.
     draw(wideProject.modules, wideProject.imports);
     expect(screen.getByText("80%")).toBeTruthy();
   });
@@ -414,25 +397,24 @@ describe("how far out the drawing stands", () => {
   it("comes back to the fit after a reader has moved it", () => {
     draw(wideProject.modules, wideProject.imports);
     fireEvent.click(screen.getByRole("button", { name: "Further out" }));
-    fireEvent.click(screen.getByText("fit"));
+    fireEvent.click(screen.getByText("Fit"));
     expect(screen.getByText("80%")).toBeTruthy();
   });
 
   it("gives the drawing the window, and gives it back on Escape", () => {
-    // The way out has to be the key everybody already presses. An overlay whose
-    // only exit is a button somebody has to find is a trap with a nice border.
+    // The way out has to be the key everybody already presses, not only a button.
     draw(wideProject.modules, wideProject.imports);
-    fireEvent.click(screen.getByText("full screen"));
-    expect(screen.getByText("close")).toBeTruthy();
+    fireEvent.click(screen.getByText("Full screen"));
+    expect(screen.getByText("Close")).toBeTruthy();
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.getByText("full screen")).toBeTruthy();
+    expect(screen.getByText("Full screen")).toBeTruthy();
   });
 
   it("is a modal dialog that takes focus and hands it back to the button that opened it", () => {
-    // It was a `fixed inset-0` div: Tab walked out into the page behind it, and closing it left
-    // focus nowhere. The project switcher's standard is the one to meet.
+    // A bare `fixed inset-0` div lets Tab walk out into the page and leaves focus nowhere on close.
+    // The project switcher's standard is the one to meet.
     draw(wideProject.modules, wideProject.imports);
-    const opener = screen.getByText("full screen");
+    const opener = screen.getByText("Full screen");
     opener.focus();
     fireEvent.click(opener);
     const dialog = screen.getByRole("dialog", { name: /full screen/ });
@@ -440,24 +422,21 @@ describe("how far out the drawing stands", () => {
     expect(document.activeElement).toBe(dialog);
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(document.activeElement?.textContent).toBe("full screen");
+    expect(document.activeElement?.textContent).toBe("Full screen");
   });
 
   it("keeps the rail and the trail in full screen, which is where there is most room for them", () => {
-    // The first version overlaid the picture alone. Growing the window then cost
-    // you every way of going anywhere, which is the opposite of what more room
-    // is for.
+    // Growing the window must not cost every way of going anywhere.
     draw(wideProject.modules, wideProject.imports);
-    fireEvent.click(screen.getByText("full screen"));
+    fireEvent.click(screen.getByText("Full screen"));
     expect(screen.getByRole("complementary", { name: "Every community" })).toBeTruthy();
     expect(screen.getByRole("navigation", { name: "Where you are" })).toBeTruthy();
   });
 
   it("keeps the window the size it was, and scales only what is inside it", () => {
-    // An assertion about a class and not about pixels, because jsdom computes no
-    // layout — but it is the mechanism itself: with `max-h` the box shrank to fit
-    // the shrinking content, so pressing `−` moved the page under whoever pressed
-    // it. The picture of this is what the owner is actually holding me to.
+    // An assertion about a class, not pixels (jsdom computes no layout), but it is the mechanism
+    // itself: with `max-h` the box shrank to fit the shrinking content, so pressing `−` moved the
+    // page under whoever pressed it.
     draw(wideProject.modules, wideProject.imports);
     const scaled = document.querySelector<HTMLElement>("[style*='zoom']");
     expect(scaled).toBeTruthy();
@@ -469,8 +448,7 @@ describe("how far out the drawing stands", () => {
 
 describe("every drawing under the matrix", () => {
   it("names all of them, including the ones the matrix scrolls out of sight", () => {
-    // The matrix was the only door, and a title rotated ninety degrees off the
-    // top of a table wider than its column is not a door anybody finds.
+    // A title rotated off the top of a table wider than its column is not a door anybody finds.
     draw(wideProject.modules, wideProject.imports);
     const rail = screen.getByRole("complementary", { name: "Every community" });
     expect(within(rail).getAllByRole("button").length).toBe(60);
@@ -500,7 +478,7 @@ describe("every drawing under the matrix", () => {
     const doors = within(rail).getAllByRole("button");
     fireEvent.click(doors[doors.length - 1]);
     const crumbs = screen.getByRole("navigation", { name: "Where you are" });
-    expect(within(crumbs).getByRole("button", { name: "whole project" })).toBeTruthy();
+    expect(within(crumbs).getByRole("button", { name: "Whole project" })).toBeTruthy();
   });
 
 });
@@ -530,9 +508,8 @@ async function openFirstFile() {
 
 describe("MapCanvas — one file's own declarations", () => {
   it("asks the route that answers about a single file, and only once one is opened", async () => {
-    // The whole-project answer already walks the tree and reads three tables. Carrying every
-    // file's items on it would multiply the largest answer the daemon sends by the size of the
-    // project, for a level nobody looks at until they click into it.
+    // Carrying every file's items on the whole-project answer would multiply the largest answer
+    // the daemon sends by the size of the project.
     daemon.apiFetch.mockResolvedValue(answer());
     draw(twoGroups.modules, twoGroups.imports);
     expect(daemon.apiFetch).not.toHaveBeenCalled();
@@ -566,8 +543,8 @@ describe("MapCanvas — one file's own declarations", () => {
   });
 
   it("prints what the reader could not see, because descending may hide detail and never a seam", async () => {
-    // §16.5, one floor down. A file drawn as two boxes when it declares forty things has told its
-    // owner something false, and this sentence is the only thing standing between the two.
+    // A file drawn as two boxes when it declares forty things tells its owner something false;
+    // this sentence is the only thing standing between the two.
     daemon.apiFetch.mockResolvedValue(answer({ missed: ["7 nested functions not drawn"] }));
     draw(twoGroups.modules, twoGroups.imports);
     await openFirstFile();
@@ -576,13 +553,12 @@ describe("MapCanvas — one file's own declarations", () => {
   });
 
   it("says a language it cannot read is unread rather than empty", async () => {
-    // *I cannot read Go* and *this file declares nothing* are opposite answers, and the structure
-    // layer already spent a paragraph refusing to collapse them.
+    // *I cannot read Go* and *this file declares nothing* are opposite answers; never collapse them.
     daemon.apiFetch.mockResolvedValue(answer({ reader: null, items: [], references: [] }));
     draw(twoGroups.modules, twoGroups.imports);
     await openFirstFile();
 
-    await waitFor(() => expect(screen.getByText(/Nothing here reads this language yet/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/No reader for this language yet/)).toBeTruthy());
   });
 
   it("comes back up to the community it was opened from", async () => {
@@ -618,8 +594,7 @@ const withClaims = (decisions: Anchored[]): Junction => ({ ...emptyJunction, dec
 
 describe("MapCanvas — what was asked for", () => {
   it("marks a file no approved decision names, where the file is listed", () => {
-    // §5.1's pile, in place rather than in a panel somewhere else. Derived, and the title says so:
-    // nothing here is the owner's word.
+    // Marked in place. Derived, and the title says so: nothing here is the owner's word.
     draw(twoGroups.modules, twoGroups.imports);
     openFirstCommunity();
     expect(screen.getAllByText(/nothing asked for it/).length).toBeGreaterThan(0);
@@ -648,8 +623,7 @@ describe("MapCanvas — what was asked for", () => {
   });
 
   it("says a decision nobody has looked at is exactly that, and never a green", async () => {
-    // §6.1 is the sharpest edge of §5: a silence is not the owner's verdict, and a screen that
-    // let the two share a face would be the false confidence this map exists to remove.
+    // A silence is not the owner's verdict; letting the two share a face would be false confidence.
     daemon.apiFetch.mockResolvedValue(answer());
     draw(
       twoGroups.modules,

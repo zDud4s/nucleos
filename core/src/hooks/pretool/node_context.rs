@@ -3,6 +3,21 @@
 
 use super::*;
 use crate::conductor::context::{Fill, allowed_for_node, handoff_path};
+
+mod loop_warning;
+
+/// Everything a node run is told on an allowed call: the warn-band hint, then the loop warning
+/// (live mode only; in shadow it only records). Fail-open: what cannot be read is not said.
+pub(super) async fn hints(
+    state: &AppState,
+    run_id: i64,
+    tool_name: &str,
+    tool_input: &Value,
+) -> Vec<String> {
+    let mut parts: Vec<String> = warn_hint(state, run_id).await.into_iter().collect();
+    parts.extend(loop_warning::loop_advisory(state, run_id, tool_name, tool_input).await);
+    parts
+}
 /// The context verdict of the node a run works for, `None` for a run without a node and when the
 /// verdict cannot be read (fail open: a read error must not stop a run, and the next call asks
 /// again). The limits come from the run's own `speed.yaml`; the model-window cap is not applied
@@ -44,9 +59,9 @@ async fn node_verdict(
 
 /// The sentence a tree run gets instead of a park nobody would ever answer.
 pub(super) const TREE_RUN_CANNOT_WAIT_FOR_APPROVAL: &str = "this run belongs to an autonomous tree job, so it cannot wait for an approval nobody will \
-     answer, and nothing is waiting on one. Write files inside your worktree with the Write tool, \
-     not with shell redirects. If the action is truly needed, close the node as blocked and give \
-     the reason.";
+     answer, and nothing is waiting on one. Retry first: edit files with the Edit or Write \
+     tool instead of shell redirects, and run one simple command per call (no `cd &&` chains). \
+     Close the node as blocked only if no permitted route exists, and give the reason.";
 
 /// Whether the run works for a node of a tree job (a branch node bound to the job, or the job's
 /// root). Such a run is refused rather than parked: nothing answers a tree run's park, and
@@ -64,6 +79,20 @@ pub(super) async fn is_tree_run(state: &AppState, run_id: i64) -> bool {
     .fetch_optional(&state.pool)
     .await
     .unwrap_or(None);
+    answer.is_some()
+}
+
+/// The sentence a conflict resolver run gets instead of a park nobody would answer in time.
+pub(super) const RESOLVER_RUN_CANNOT_WAIT_FOR_APPROVAL: &str = "this run resolves a merge conflict unattended, so it cannot wait for an approval and nothing      is waiting on one. Edit conflicted files with the Edit tool, not shell heredocs or `sed -i`,      and run one simple command at a time inside this worktree. If the action is truly needed, stop      and say why in your final message.";
+
+/// Whether the run is the resolver of an escalated merge. Fails closed like `is_tree_run`.
+pub(super) async fn is_resolution_run(state: &AppState, run_id: i64) -> bool {
+    let answer: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM vcs_requests WHERE resolution_run_id = ? LIMIT 1")
+            .bind(run_id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
     answer.is_some()
 }
 
@@ -90,7 +119,7 @@ pub(super) async fn warn_hint(state: &AppState, run_id: i64) -> Option<String> {
     }
 }
 
-/// The forced split (spec §4.2). A run behind a work node whose context reached its wrap limit
+/// The forced split. A run behind a work node whose context reached its wrap limit
 /// may do nothing but wind the node down: `allowed_for_node` names what is left (closing or
 /// updating the node, writing its own handoff, and opening a child for an orchestrator). It
 /// answers before the classifier, so a refusal never terminates the run or mints a proposal, and
@@ -132,6 +161,73 @@ pub(super) async fn wind_down_decision(
             })
         },
     )
+}
+
+/// Whether `tool` is a Write/Edit whose target is exactly `own_report`. An exact path match: no
+/// other file under the state dir, and no other node's report, passes. Reuses `allowed_for_node`
+/// for the path comparison (it reads the `Write` spelling of the input).
+fn writes_own_report(tool: &str, input: &Value, kind: &str, own_report: Option<&Path>) -> bool {
+    matches!(tool, "Write" | "Edit") && allowed_for_node("Write", input, kind, own_report)
+}
+
+/// Lets a tree node write its own handoff report, at any context fill. The report lives in the
+/// project's state dir, outside the worktree, where the classifier refuses a write outside the cwd
+/// and the node scope fence knows nothing of it. `None` for any other tool, a run without a node,
+/// and any other path: those fall through to the rules that follow.
+pub(super) async fn own_report_decision(
+    state: &AppState,
+    payload: &PreToolUsePayload,
+    run_id: i64,
+) -> Option<Json<Decision>> {
+    if !matches!(payload.tool_name.as_str(), "Write" | "Edit") {
+        return None;
+    }
+    let node = node_verdict(state, run_id).await?;
+    let own_report = state
+        .machine_config_root
+        .as_deref()
+        .zip(node.project_id.as_deref())
+        .and_then(|(root, project)| crate::project::state::dir(root, project))
+        .map(|dir| handoff_path(&dir, &node.root_id, &node.node_id));
+    writes_own_report(
+        &payload.tool_name,
+        &payload.tool_input,
+        &node.kind,
+        own_report.as_deref(),
+    )
+    .then(|| {
+        Json(Decision {
+            decision: "allow".to_owned(),
+            reason: "a node may write its own handoff report".to_owned(),
+        })
+    })
+}
+
+/// Whether `run_id` is bound to a node of a docs-layer branch, whose writes are fenced to its
+/// declared paths. A failed lookup answers `true`: the stricter reading.
+pub(super) async fn is_docs_node(state: &AppState, run_id: i64) -> bool {
+    match sqlx::query_scalar::<_, i64>(
+        "SELECT 1
+         FROM work_nodes n
+         JOIN tree_jobs j ON j.id = n.tree_job_id
+         WHERE n.run_id = ?
+           AND EXISTS (
+               SELECT 1 FROM json_each(j.manifest, '$.branches') b
+               WHERE json_extract(b.value, '$.layer') = 'docs'
+                 AND json_extract(b.value, '$.node_id') = n.id
+           )
+         LIMIT 1",
+    )
+    .bind(run_id.to_string())
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(found) => found.is_some(),
+        Err(error) => {
+            tracing::warn!(run_id, %error, "pretooluse-decision: could not look up docs node");
+            true
+        }
+    }
 }
 
 /// Restricts a docs branch to declared writes and shell actions that alter its checkout. This is
@@ -211,7 +307,7 @@ pub(super) async fn docs_write_decision(
                     && docs_branch
                         .paths
                         .iter()
-                        .any(|glob| crate::tree_job::docs_paths::owned_glob_matches(glob, path))
+                        .any(|glob| crate::tree_job::docs_paths::owns(glob, path))
             })
         });
     if !allowed {
@@ -269,6 +365,7 @@ fn docs_segment_changes_checkout(
 ) -> bool {
     let inner = docs_heavy_wrapper_inner(segment).unwrap_or(segment);
     docs_git_changes_index_or_history(inner)
+        || docs_program_writes_files(inner)
         || (!docs_workspace_navigation_or_creation(inner)
             && crate::governance::classifier::lands_inside_the_workspace(inner, cwd, shell)
             && !crate::governance::classifier::checks_formatting_without_writing(inner))
@@ -304,25 +401,78 @@ fn docs_heavy_wrapper_inner(segment: &str) -> Option<&str> {
 }
 
 fn docs_git_changes_index_or_history(segment: &str) -> bool {
-    let words = crate::governance::classifier::shell_words(segment);
-    if !words
-        .first()
-        .is_some_and(|word| word.eq_ignore_ascii_case("git"))
+    let mut words = crate::governance::classifier::shell_words(segment).into_iter();
+    // `env` and `command` run the next word; `git.exe` and `/usr/bin/git` are git.
+    let mut program = words.next();
+    while program
+        .as_deref()
+        .is_some_and(|word| ["env", "command"].contains(&word.to_ascii_lowercase().as_str()))
     {
+        program = words.next();
+    }
+    let is_git = program.as_deref().is_some_and(|word| {
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        let name = name.to_ascii_lowercase();
+        name == "git" || name == "git.exe"
+    });
+    if !is_git {
         return false;
     }
-    let mut words = words.into_iter().skip(1);
     while let Some(word) = words.next() {
-        if ["-C", "-c", "--git-dir", "--work-tree", "--namespace"]
-            .iter()
-            .any(|option| word.eq_ignore_ascii_case(option))
+        if word.eq_ignore_ascii_case("-c") {
+            // An alias can spell any subcommand, so one given on the line is refused outright.
+            if words
+                .next()
+                .is_some_and(|value| value.to_ascii_lowercase().starts_with("alias."))
+            {
+                return true;
+            }
+        } else if [
+            "-C",
+            "--config-env",
+            "--git-dir",
+            "--work-tree",
+            "--namespace",
+        ]
+        .iter()
+        .any(|option| word.eq_ignore_ascii_case(option))
         {
             let _ = words.next();
         } else if !word.starts_with('-') {
-            return word.eq_ignore_ascii_case("add") || word.eq_ignore_ascii_case("commit");
+            return [
+                "add",
+                "commit",
+                "checkout",
+                "restore",
+                "switch",
+                "reset",
+                "rm",
+                "mv",
+                "clean",
+                "stash",
+                "merge",
+                "rebase",
+                "cherry-pick",
+                "apply",
+            ]
+            .iter()
+            .any(|name| word.eq_ignore_ascii_case(name));
         }
     }
     false
+}
+
+/// A plain file-writing program (`cp`, `touch`...): a docs run writes with Write/Edit, not these.
+fn docs_program_writes_files(segment: &str) -> bool {
+    let words = crate::governance::classifier::shell_words(segment);
+    words.first().is_some_and(|program| {
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        let name = name.to_ascii_lowercase();
+        [
+            "cp", "mv", "touch", "rm", "install", "ln", "tee", "truncate",
+        ]
+        .contains(&name.as_str())
+    })
 }
 
 fn docs_write_deny(paths: &[String]) -> Json<Decision> {
@@ -518,20 +668,155 @@ fn docs_clean_path(path: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// How much of each string of a refused call's input the fence keeps in `shadow_decisions`.
+const FENCE_INPUT_CHARS: usize = 2048;
+
+/// The `reason` a fence refusal is stored under: the marker, not the sentence the run was told.
+pub(super) const NODE_SCOPE_REASON: &str = "node_scope";
+
+fn capped_for_fence(value: &Value) -> Value {
+    match value {
+        Value::String(text) => {
+            Value::String(crate::judge::trim_two_thirds(text, FENCE_INPUT_CHARS))
+        }
+        Value::Array(items) => Value::Array(items.iter().map(capped_for_fence).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), capped_for_fence(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Records the call the node scope fence refused as a `deny` row of `shadow_decisions`, so the
+/// refusal is read back with the call that caused it. Fail-open: a write error is logged and
+/// changes nothing about the answer the hook gives.
+pub(super) async fn record_fence_refusal(
+    state: &AppState,
+    run_id: i64,
+    payload: &PreToolUsePayload,
+) {
+    let classification = crate::governance::classifier::Classification {
+        decision: Decision {
+            decision: "deny".to_owned(),
+            reason: NODE_SCOPE_REASON.to_owned(),
+        },
+        action_class: "node-scope",
+        reason: NODE_SCOPE_REASON.to_owned(),
+        culprit: None,
+        segments: Vec::new(),
+    };
+    if let Err(error) = crate::governance::shadow::record_decision(
+        &state.pool,
+        run_id,
+        &payload.tool_name,
+        &capped_for_fence(&payload.tool_input),
+        &classification,
+        state.github.policy.digest(),
+    )
+    .await
+    {
+        tracing::warn!(run_id, %error, "pretooluse-decision: failed to record the fence refusal");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn docs_run_case_insensitive_absolute_path_preserves_declared_file_case() {
-        let path = "C:/PROJ/.ai/specs/README.md";
-        let relative = strip_root_prefix(path, "c:/proj", true).expect("path below root");
+        let path = "C:/STATE/specs/README.md";
+        let relative = strip_root_prefix(path, "c:/state", true).expect("path below root");
 
-        assert_eq!(relative, ".ai/specs/README.md");
+        assert_eq!(relative, "specs/README.md");
         assert!(crate::tree_job::docs_paths::owned_glob_matches(
-            ".ai/specs/README.md",
-            relative,
+            "<state_dir>/specs/README.md",
+            &format!("{STATE_DIR_PREFIX}{relative}"),
         ));
+    }
+
+    #[test]
+    fn a_bare_directory_owned_path_allows_writes_below_it_only() {
+        use crate::tree_job::docs_paths::owns;
+        assert!(owns("shell", "shell/src/a.tsx"));
+        assert!(owns(
+            "sidecars/browser/",
+            "sidecars/browser/chrome/fence.go"
+        ));
+        assert!(!owns("shell", "shell2/x.ts"));
+        assert!(!owns("shell", "shell/../core/x.rs"));
+    }
+
+    /// The forced split reads only the run's node and `runs.context_fill`, never the engine, so a
+    /// Codex run over its wrap limit is refused everything but the wind-down tools exactly like a
+    /// Claude run. The fill is the one the Codex rollout mirror writes while the run works.
+    #[tokio::test]
+    async fn wind_down_denies_tools_over_the_ceiling_for_a_codex_run() {
+        let state = nucleos_core::channels::testkit::state().await;
+        let run_id = sqlx::query(
+            "INSERT INTO runs (prompt, status, mode, project_id, cwd, created_at, context_fill, model)
+             VALUES ('x', 'running', 'worktree', 'p', 'C:\\work\\repo', '2026-10-30T00:00:00Z',
+                     125000, 'gpt-5.6-terra')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let task =
+            tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_secs(60)).await });
+        state
+            .run_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run_id, task.abort_handle());
+        sqlx::query(
+            "INSERT INTO work_nodes
+               (id, project_id, root_id, depth, kind, title, goal, status, run_id, created_at,
+                updated_at)
+             VALUES ('n-codex', 'p', 'r-codex', 1, 'leaf', 't', 'g', 'running', ?,
+                '2026-10-30T00:00:00Z', '2026-10-30T00:00:00Z')",
+        )
+        .bind(run_id.to_string())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let call = |tool: &str, input: Value| PreToolUsePayload {
+            run_id,
+            tool_name: tool.to_owned(),
+            tool_input: input,
+            agent_id: None,
+            agent_type: None,
+            subagent: false,
+        };
+        let Json(denied) = wind_down_decision(
+            &state,
+            &call(
+                "Edit",
+                serde_json::json!({
+                    "file_path": "C:\\work\\repo\\src\\lib.rs",
+                    "old_string": "a",
+                    "new_string": "b",
+                }),
+            ),
+            run_id,
+        )
+        .await
+        .expect("a wrapped node run is answered by the forced split");
+        assert_eq!(denied.decision, "deny", "{}", denied.reason);
+        assert!(denied.reason.contains("handoff"), "{}", denied.reason);
+        let Json(allowed) = wind_down_decision(
+            &state,
+            &call(
+                "mcp__nucleos__node_close",
+                serde_json::json!({"outcome": "handoff"}),
+            ),
+            run_id,
+        )
+        .await
+        .expect("closing the node is answered too");
+        assert_eq!(allowed.decision, "allow", "{}", allowed.reason);
     }
 
     /// The hook looks a node up by run id on every tool call; that lookup must be an index search.
@@ -609,6 +894,52 @@ mod tests {
             agent_type: None,
             subagent: false,
         }
+    }
+
+    #[test]
+    fn a_node_may_write_only_its_own_report() {
+        let state_dir = Path::new("/state/projects/p1");
+        let own = handoff_path(state_dir, "root-1", "node-a");
+        let input = |path: &Path| serde_json::json!({"file_path": path.to_string_lossy()});
+
+        for kind in ["leaf", "orchestrator"] {
+            for tool in ["Write", "Edit"] {
+                assert!(
+                    writes_own_report(tool, &input(&own), kind, Some(&own)),
+                    "{kind} {tool} must reach its own report"
+                );
+            }
+        }
+        // Another node's report, under the same root or another.
+        for other in [
+            handoff_path(state_dir, "root-1", "node-b"),
+            handoff_path(state_dir, "root-2", "node-a"),
+        ] {
+            assert!(!writes_own_report(
+                "Write",
+                &input(&other),
+                "leaf",
+                Some(&own)
+            ));
+        }
+        // A sibling file in the same directory, and a traversal back to the report.
+        let sibling = own.with_file_name("notes.md");
+        assert!(!writes_own_report(
+            "Write",
+            &input(&sibling),
+            "leaf",
+            Some(&own)
+        ));
+        let dotdot = state_dir.join("nodes/root-1/x/../node-a.md");
+        assert!(!writes_own_report(
+            "Write",
+            &input(&dotdot),
+            "leaf",
+            Some(&own)
+        ));
+        // Any other tool, and a node whose state dir is unknown.
+        assert!(!writes_own_report("Read", &input(&own), "leaf", Some(&own)));
+        assert!(!writes_own_report("Write", &input(&own), "leaf", None));
     }
 
     #[test]

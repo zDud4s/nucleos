@@ -1,4 +1,4 @@
-//! Switching a project to the release-branch flow (spec 2026-11-11 D1-activation, D8): create the
+//! Switching a project to the release-branch flow: create the
 //! integration branch from the tip of the lote branch, point the roster row and the git config at
 //! it, and seed the postgate for the new target. Nothing here runs at startup; an owner command
 //! calls it once, on a quiet project.
@@ -14,6 +14,17 @@ use crate::execution::git_exec;
 /// one-off migration of the existing lote, not a general feature.
 const LOTE_BRANCH: &str = "land/lote1-1111";
 
+/// What an activation did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Activation {
+    /// Every effect of spec section 6 is in place.
+    Activated,
+    /// The release branch was not an ancestor of the lote, so the queue was asked (request id) to
+    /// merge it into the lote first. Nothing else was written; run the activation again once that
+    /// request has landed.
+    MergeQueued(i64),
+}
+
 /// Activates the release flow for `project_id`: `release` stays the promoted branch and
 /// `integration` becomes the landing target. Every precondition is measured before anything is
 /// written, so a refusal leaves the repository and the database untouched.
@@ -23,7 +34,7 @@ pub async fn activate_release(
     root: &Path,
     release: &str,
     integration: &str,
-) -> Result<(), String> {
+) -> Result<Activation, String> {
     let deadline = Instant::now() + git_exec::OPERATION_TIMEOUT;
 
     // The rules must name this very branch as the release branch; anything else is refused before
@@ -41,6 +52,12 @@ pub async fn activate_release(
             ));
         }
         Some(_) => {}
+    }
+
+    if release == integration.trim() {
+        return Err(format!(
+            "release_branch must differ from the integration branch (both are `{release}`)"
+        ));
     }
 
     // Quiet project: no queued, running or gate-waiting request, no live run worktree.
@@ -67,6 +84,21 @@ pub async fn activate_release(
     if live_worktrees > 0 {
         return Err(format!(
             "{live_worktrees} run worktree(s) of {project_id} are still live; wait for the runs to finish"
+        ));
+    }
+
+    // Every tree still open lands on the current integration branch (the release branch today), so
+    // it would finish against the wrong target.
+    let open_trees: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tree_jobs WHERE project_id = ? AND state != 'finished'",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if open_trees > 0 {
+        return Err(format!(
+            "{open_trees} tree(s) of {project_id} are still open and land on `{release}`; wait for them to finish"
         ));
     }
 
@@ -105,14 +137,37 @@ pub async fn activate_release(
     }
     let release_is_ancestor =
         release_exists && git_exec::is_ancestor(root, release, LOTE_BRANCH, deadline).await?;
+    // A release branch the lote has not absorbed is merged into the lote by the queue first (spec
+    // section 6, step 1); every other precondition is still measured before that request is made.
+    let needs_merge = release_exists && !integration_exists && !release_is_ancestor;
     // The integration branch is about to be born from the lote, so it counts as existing here.
     crate::config::release_activation_preconditions(
         &rules,
         integration,
         release_exists,
         lote_exists,
-        release_is_ancestor,
+        release_is_ancestor || needs_merge,
     )?;
+    if needs_merge {
+        let op = crate::execution::vcs::Op::Merge {
+            source: crate::execution::vcs::Branch::new(release)?,
+            target: crate::execution::vcs::Branch::new(LOTE_BRANCH)?,
+        };
+        let id = sqlx::query(
+            "INSERT INTO vcs_requests (op, args, project_id, project_root, origin, status, created_at)
+             VALUES (?, ?, ?, ?, 'daemon', 'queued', ?)",
+        )
+        .bind(op.kind())
+        .bind(op.to_args())
+        .bind(project_id)
+        .bind(root.to_string_lossy().into_owned())
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .last_insert_rowid();
+        return Ok(Activation::MergeQueued(id));
+    }
 
     // Seed facts, read before any write: the release tip, and whether it is known green.
     let spec = format!("refs/heads/{release}");
@@ -197,6 +252,74 @@ pub async fn activate_release(
         .await
         .map_err(|e| e.to_string())?;
     }
+    Ok(Activation::Activated)
+}
+
+/// Reverses an activation (spec section 6, "Reversão"): the roster column and the integration
+/// config key go back to `release`, `nucleos.releaseBranch` is unset, and the postgate row targets
+/// `release` again with its history cleared. The `release_branch` rule is the owner's to delete in
+/// the rules document. The integration branch stays as a harmless branch. Refuses while requests
+/// or a gate are in flight, like the activation.
+pub async fn deactivate_release(
+    pool: &SqlitePool,
+    project_id: &str,
+    root: &Path,
+    release: &str,
+) -> Result<(), String> {
+    let deadline = Instant::now() + git_exec::OPERATION_TIMEOUT;
+    let busy: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM vcs_requests
+                 WHERE project_id = ?1 AND status IN ('queued', 'running', 'awaiting_gate'))
+              + (SELECT COUNT(*) FROM postgate_state
+                 WHERE project_id = ?1 AND (running_sha IS NOT NULL OR red_phase IS NOT NULL))",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if busy > 0 {
+        return Err(format!(
+            "requests or the postgate of {project_id} are still in flight; wait for them to settle"
+        ));
+    }
+    if !git_exec::branch_exists(root, release, deadline).await? {
+        return Err(format!("release branch `{release}` does not exist"));
+    }
+    sqlx::query("UPDATE autopilot_state SET integration_branch = ? WHERE project_id = ?")
+        .bind(release)
+        .bind(project_id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    git_exec::set_integration_config(root, release, deadline).await?;
+    let unset = git_exec::run_git(
+        root,
+        &[
+            std::ffi::OsStr::new("config"),
+            std::ffi::OsStr::new("--local"),
+            std::ffi::OsStr::new("--unset"),
+            std::ffi::OsStr::new("nucleos.releaseBranch"),
+        ],
+        deadline.saturating_duration_since(Instant::now()),
+    )
+    .await?;
+    // Exit 5 is "the key was not set", which is already the wanted state.
+    if !unset.succeeded() && unset.exit_code != Some(5) {
+        return Err(format!(
+            "could not clear the release branch config: {}",
+            unset.output_tail.trim()
+        ));
+    }
+    sqlx::query(
+        "UPDATE postgate_state SET target = ?, last_green_sha = NULL, last_attempted_sha = NULL,
+             covered_sha = NULL, red_groups = '[]', red_since_sha = NULL,
+             updated_at = CURRENT_TIMESTAMP WHERE project_id = ?",
+    )
+    .bind(release)
+    .bind(project_id)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -353,20 +476,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn activation_refuses_when_master_is_not_an_ancestor() {
+    async fn activation_queues_a_merge_when_master_is_not_an_ancestor() {
         let pool = test_pool().await;
         let (_keep, repo) = repo_with_lote("rb-p5-anc-", true);
         seed_project(&pool, "alpha", &repo).await;
         let _home = publish_release_rules("alpha");
         let master_before = sha_of(&repo, "master");
 
-        let err = activate_release(&pool, "alpha", &repo, "master", "integration")
+        let outcome = activate_release(&pool, "alpha", &repo, "master", "integration")
             .await
-            .unwrap_err()
-            .to_string();
+            .expect("the merge is queued, not refused");
 
-        assert!(err.contains("ancestor"), "{err}");
-        // Nothing was changed on the way to the refusal.
+        let Activation::MergeQueued(id) = outcome else {
+            panic!("expected a queued merge, got {outcome:?}");
+        };
+        let (op, status): (String, String) =
+            sqlx::query_as("SELECT op, status FROM vcs_requests WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("the queued request");
+        assert_eq!((op.as_str(), status.as_str()), ("merge", "queued"));
+        // With that request in flight a second activation is refused.
+        assert!(
+            activate_release(&pool, "alpha", &repo, "master", "integration")
+                .await
+                .is_err()
+        );
+        // Nothing else was written.
         assert!(!git_in(
             &repo,
             &["show-ref", "--verify", "--quiet", "refs/heads/integration"]
@@ -383,6 +520,67 @@ mod tests {
             ),
             ""
         );
+    }
+
+    #[tokio::test]
+    async fn activation_refuses_by_name_when_the_release_branch_is_missing() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-p5-miss-", false);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = crate::project::rules::testing::Home::new();
+        crate::project::rules::testing::publish_rules(
+            "alpha",
+            "gate_after_land: true\ngate_command: gate\nrelease_branch: nothere\n",
+        );
+        let err = activate_release(&pool, "alpha", &repo, "nothere", "integration")
+            .await
+            .unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn deactivation_restores_the_release_branch_as_the_target() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-p5-undo-", false);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+        let outcome = activate_release(&pool, "alpha", &repo, "master", "integration")
+            .await
+            .expect("every precondition holds");
+        assert_eq!(outcome, Activation::Activated);
+
+        deactivate_release(&pool, "alpha", &repo, "master")
+            .await
+            .expect("a quiet project can be reverted");
+
+        assert_eq!(
+            integration_column(&pool, "alpha").await.as_deref(),
+            Some("master")
+        );
+        assert_eq!(
+            git_out(
+                &repo,
+                &["config", "--local", "--get", "nucleos.integrationBranch"]
+            ),
+            "master"
+        );
+        assert_eq!(
+            git_out(
+                &repo,
+                &["config", "--local", "--get", "nucleos.releaseBranch"]
+            ),
+            ""
+        );
+        let target: String =
+            sqlx::query_scalar("SELECT target FROM postgate_state WHERE project_id = 'alpha'")
+                .fetch_one(&pool)
+                .await
+                .expect("postgate row");
+        assert_eq!(target, "master");
+        assert!(git_in(
+            &repo,
+            &["show-ref", "--verify", "--quiet", "refs/heads/integration"]
+        ));
     }
 
     #[tokio::test]
@@ -445,6 +643,153 @@ mod tests {
             integration_column(&pool, "alpha").await.as_deref(),
             Some("master")
         );
+    }
+
+    #[tokio::test]
+    async fn activation_refuses_with_an_open_tree() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-d8-tree-", false);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, project_id, goal, state, manifest, created_at, updated_at)
+             VALUES ('t1', 'n1', 'alpha', 'g', 'running', '{}', '2026-11-11', '2026-11-11')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert an open tree");
+
+        let err = activate_release(&pool, "alpha", &repo, "master", "integration")
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("tree"), "{err}");
+        assert!(!git_in(
+            &repo,
+            &["show-ref", "--verify", "--quiet", "refs/heads/integration"]
+        ));
+        assert_eq!(
+            integration_column(&pool, "alpha").await.as_deref(),
+            Some("master")
+        );
+    }
+
+    #[tokio::test]
+    async fn activation_refuses_each_precondition_by_name_and_writes_nothing() {
+        // (rules, expected fragment of the message)
+        let cases = [
+            (
+                "gate_command: gate\nrelease_branch: master\n",
+                "gate_after_land",
+            ),
+            (
+                "gate_after_land: true\nrelease_branch: master\n",
+                "gate_command",
+            ),
+        ];
+        for (rules, fragment) in cases {
+            let pool = test_pool().await;
+            let (_keep, repo) = repo_with_lote("rb-d8-pre-", false);
+            seed_project(&pool, "alpha", &repo).await;
+            let _home = crate::project::rules::testing::Home::new();
+            crate::project::rules::testing::publish_rules("alpha", rules);
+
+            let err = activate_release(&pool, "alpha", &repo, "master", "integration")
+                .await
+                .unwrap_err();
+
+            assert!(err.contains(fragment), "{fragment}: {err}");
+            assert!(!git_in(
+                &repo,
+                &["show-ref", "--verify", "--quiet", "refs/heads/integration"]
+            ));
+            assert_eq!(
+                integration_column(&pool, "alpha").await.as_deref(),
+                Some("master")
+            );
+        }
+
+        // release == integration.
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-d8-same-", false);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+        let err = activate_release(&pool, "alpha", &repo, "master", "master")
+            .await
+            .unwrap_err();
+        assert!(err.contains("must differ"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn activation_refuses_when_integration_exists_and_release_is_not_its_ancestor() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-d8-div-", true);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+        // A pre-existing integration branch on the lote tip does not contain the moved master.
+        assert!(git_in(&repo, &["branch", "integration", LOTE]));
+
+        let err = activate_release(&pool, "alpha", &repo, "master", "integration")
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("not an ancestor"), "{err}");
+        assert_eq!(
+            integration_column(&pool, "alpha").await.as_deref(),
+            Some("master")
+        );
+    }
+
+    #[tokio::test]
+    async fn activation_leaves_master_out_of_the_admitted_land_targets() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-d8-targets-", false);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+        sqlx::query(
+            "INSERT INTO project_land_targets (project_id, branch, created_at) \
+             VALUES ('alpha', 'master', datetime('now'))",
+        )
+        .execute(&pool)
+        .await
+        .expect("admit master as a land target");
+        assert!(
+            crate::project::policy::land_targets(&pool, "alpha")
+                .await
+                .is_empty()
+        );
+
+        activate_release(&pool, "alpha", &repo, "master", "integration")
+            .await
+            .expect("every precondition holds");
+
+        assert!(
+            !crate::project::policy::land_targets(&pool, "alpha")
+                .await
+                .contains(&"master".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn activation_does_not_push_anything() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-d8-push-", false);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+
+        activate_release(&pool, "alpha", &repo, "master", "integration")
+            .await
+            .expect("every precondition holds");
+
+        // Neither branch is queued for a push: the master push belongs to the promotion, and the
+        // integration branch is never pushed by default.
+        let pushes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM vcs_requests WHERE op IN ('push', 'push_sha')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count pushes");
+        assert_eq!(pushes, 0);
     }
 
     #[tokio::test]
@@ -580,8 +925,7 @@ mod tests {
             .await
             .expect("every precondition holds");
 
-        #[allow(clippy::type_complexity)]
-        let row: (
+        type PostgateRow = (
             String,
             Option<String>,
             Option<String>,
@@ -589,7 +933,8 @@ mod tests {
             Option<String>,
             Option<String>,
             Option<String>,
-        ) = sqlx::query_as(
+        );
+        let row: PostgateRow = sqlx::query_as(
             "SELECT target, red_sha, last_attempted_sha, covered_sha, last_green_sha,
                     running_sha, red_phase
              FROM postgate_state WHERE project_id = 'alpha'",

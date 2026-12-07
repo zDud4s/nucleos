@@ -50,8 +50,10 @@ func (s *staticHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if st, serr := f.Stat(); serr == nil && st.Mode().IsRegular() {
 			http.ServeContent(w, r, st.Name(), st.ModTime(), f)
 			return
+		} else if serr == nil && st.IsDir() && s.serveDirIndex(w, r, p) {
+			return
 		}
-		// A directory is never listed; it falls through like a missing route.
+		// A directory without an index is never listed; it falls through like a missing route.
 	}
 	if path.Ext(p) == "" {
 		// A client-side route: the app resolves it.
@@ -88,4 +90,33 @@ func (s *staticHandler) index(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = w.Write(page)
+}
+
+// serveDirIndex serves dir/index.html as a plain file (no nonce: the bundled docs are CSP-clean).
+// It reports false when the directory has no regular index.html, so the caller falls through.
+func (s *staticHandler) serveDirIndex(w http.ResponseWriter, r *http.Request, dir string) bool {
+	f, err := s.fs.Open(path.Join(dir, "index.html"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	if !strings.HasSuffix(r.URL.Path, "/") {
+		// Relative links on the page resolve against the trailing-slash form. The target is built
+		// from the cleaned path, never the raw one, so it cannot become a scheme-relative URL.
+		target := dir + "/"
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusMovedPermanently)
+		return true
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-cache")
+	http.ServeContent(w, r, st.Name(), st.ModTime(), f)
+	return true
 }

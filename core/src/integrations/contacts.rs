@@ -5,24 +5,16 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 
 /// What a correspondent looks like to `priority.rs`, which reads two of these five fields.
 ///
-/// The other three carried `#[allow(dead_code)]` and the note "consumed by the later contact
-/// display surface". That surface arrived — the Contacts tab, `GET /contacts` — and consumes none
-/// of them: it has its own query (`list`) over the same tables. The note had stopped being true
-/// while still reading like a plan, which is exactly the failure mode of a suppression that
-/// describes instead of instructing.
+/// The other three fields are read only by this module's tests, each pinning a property of
+/// `profile_for`'s SQL:
 ///
-/// They are not dead, though. Each is read by this module's own tests, and each pins a property of
-/// `profile_for`'s SQL that nothing else reaches:
+/// - `display_name` — the accumulated name survives pruning of its message, and a human-set
+///   `contacts.display_name` beats the observed one.
+/// - `first_seen` / `last_seen` — `MIN`/`MAX` widen the window from both ends, so an out-of-order
+///   message moves `first_seen` backwards without disturbing `last_seen`.
 ///
-/// - `display_name` — the accumulated name survives the pruning of the message it came from, and a
-///   human-set `contacts.display_name` beats the observed one.
-/// - `first_seen` / `last_seen` — `MIN`/`MAX` widen the window from BOTH ends, so a message that
-///   arrives out of order moves `first_seen` backwards without disturbing `last_seen`.
-///
-/// `emails` is a rolling thirty-day window, so "survives the prune" is the whole reason these facts
-/// are accumulated at ingestion rather than read back off the mail. The suppression is therefore
-/// scoped to the non-test build: under `cfg(test)` there is none, so a field that stopped being
-/// read THERE — losing the coverage above — warns rather than going quiet.
+/// `emails` is a rolling thirty-day window, hence these facts are accumulated at ingestion. The
+/// dead-code suppression is non-test only, so a field no longer read under `cfg(test)` warns.
 pub struct Profile {
     pub display_name: Option<String>,
     pub messages_in: i64,
@@ -47,9 +39,8 @@ pub fn normalize_address(address: &str) -> String {
 
 /// Splits a recipient list on the commas that separate addresses.
 ///
-/// Not every comma does: a display name may contain one, and `"Silva, Maria" <maria@x>` is one
-/// recipient, not two.
-/// A backslash-escaped display-name quote is the exact case that defeats a quote-aware splitter.
+/// Not every comma does: `"Silva, Maria" <maria@x>` is one recipient. A backslash-escaped quote in a
+/// display name defeats a naive quote-aware splitter.
 pub fn split_address_list(header: &str) -> Vec<&str> {
     let mut addresses = Vec::new();
     let mut start = 0;
@@ -243,9 +234,8 @@ pub async fn profile_for(pool: &SqlitePool, address: &str) -> sqlx::Result<Optio
 
 /// What a merge did, or why it would not.
 ///
-/// The refusal is a first-class outcome rather than an error, because it is a question for the
-/// person rather than a fault: two people they told the núcleo opposite things about cannot become
-/// one person without one of those instructions being thrown away.
+/// A refusal is an outcome, not an error: two contacts with opposite standing decisions cannot merge
+/// without discarding one instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeOutcome {
     Merged,
@@ -270,16 +260,10 @@ async fn verdict_of(
 
 /// Joins two contacts into one, carrying the standing decision across.
 ///
-/// The addresses move and the counters do not, which is what makes the join a pointer change and
-/// splitting it again exact. What is new here is `contact_overrides`, which the address move alone
-/// does not touch — and a pin lives on the CONTACT, so ignoring it had two failure modes with no
-/// error between them: the absorbed person's decision became an unreadable orphan row, and their
-/// mail silently started obeying the kept person's decision instead.
-///
-/// So the rule is that no merge discards an instruction. One decision moves to the survivor, two
-/// identical ones collapse, and two that disagree refuse the merge outright. Picking a winner there
-/// would be the system deciding something it was told twice and told differently — the same guess
-/// the whole propose-don't-decide design exists to avoid.
+/// The addresses move and the counters do not, so the join is a pointer change and a split is exact.
+/// A pin lives on the CONTACT (`contact_overrides`), so it is handled explicitly: no merge discards
+/// an instruction. One decision moves to the survivor, two identical ones collapse, and two that
+/// disagree refuse the merge rather than pick a winner.
 async fn merge_in_transaction(
     transaction: &mut Transaction<'_, Sqlite>,
     keep_id: i64,
@@ -310,9 +294,8 @@ async fn merge_in_transaction(
     .execute(&mut **transaction)
     .await?;
 
-    // The absorbed row goes either way: it is unreachable afterwards, since every verdict is looked
-    // up through the addresses that now point at the survivor. When the survivor had no decision of
-    // its own, the instruction moves rather than dying with the row it was written on.
+    // The absorbed row goes either way (verdicts are looked up through the surviving addresses); a
+    // decision only it held moves to the survivor.
     if let Some(absorb_verdict) = absorb_verdict {
         if keep_verdict.is_none() {
             sqlx::query(
@@ -339,16 +322,13 @@ async fn merge_in_transaction(
 /// Joins two contacts outside any proposal — test fixture only.
 ///
 /// Production merges go through `approve_merge`, which does this and the proposal's status in ONE
-/// transaction. A standalone version is a second, non-atomic way to reach the same tables, so
-/// `#[cfg(test)]` keeps it available to the tests that exercise the join directly and unavailable
-/// to anything that would use it to merge without an approval.
+/// transaction; `#[cfg(test)]` keeps this non-atomic path away from merging without an approval.
 #[cfg(any(test, feature = "testkit"))]
 pub async fn merge(pool: &SqlitePool, keep_id: i64, absorb_id: i64) -> sqlx::Result<MergeOutcome> {
     let at = chrono::Utc::now().to_rfc3339();
     let mut transaction = pool.begin().await?;
     let outcome = merge_in_transaction(&mut transaction, keep_id, absorb_id, &at).await?;
-    // A refusal wrote nothing, but rolling back rather than committing is what makes that true no
-    // matter what is added to the function above this line.
+    // Roll back rather than commit so a refusal provably writes nothing.
     if outcome != MergeOutcome::Merged {
         return Ok(outcome);
     }
@@ -358,21 +338,15 @@ pub async fn merge(pool: &SqlitePool, keep_id: i64, absorb_id: i64) -> sqlx::Res
 
 /// Splits one address back out into a person of its own.
 ///
-/// The new contact inherits the standing decision, which is the only reading that leaves mail
-/// behaving the way it did a moment earlier: the address was governed by that verdict right up to
-/// the split, and a split is a statement about identity, not about what should happen to their
-/// mail. Dropping it would silently withdraw an instruction nobody withdrew — and the address the
-/// person would look at to check is precisely the one that lost it.
-///
-/// The original contact keeps its own copy, because the addresses left behind are still governed
-/// by it.
+/// The new contact inherits the standing decision: a split is a statement about identity, and
+/// dropping the verdict would silently withdraw an instruction nobody withdrew. The original contact
+/// keeps its own copy for the addresses left behind.
 pub async fn unmerge(pool: &SqlitePool, address: &str) -> sqlx::Result<()> {
     let address = normalize_address(address);
     let created_at = chrono::Utc::now().to_rfc3339();
     let mut transaction = pool.begin().await?;
 
-    // Read BEFORE the address is repointed, or it resolves through the new contact and finds
-    // nothing — the verdict would be lost by the very statement meant to preserve it.
+    // Read BEFORE the address is repointed, or it resolves through the new contact and finds nothing.
     let inherited: Option<String> = sqlx::query_scalar(
         "SELECT overrides.verdict
            FROM contact_overrides AS overrides
@@ -418,10 +392,8 @@ pub async fn unmerge(pool: &SqlitePool, address: &str) -> sqlx::Result<()> {
 
 /// What setting a sender's standing verdict did.
 ///
-/// `UnknownAddress` is not a failure and not a 500: it is what happens when someone pins an address
-/// the núcleo has never received mail from. A contact exists because a message arrived, so there is
-/// nothing to attach the decision to — and inventing a contact here would let a typo in an address
-/// create a permanent, invisible row that never matches anything.
+/// `UnknownAddress` is not a failure: the address never sent mail, so there is no contact to attach
+/// to, and inventing one would let a typo create a permanent row that never matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerdictOutcome {
     Applied,
@@ -430,14 +402,11 @@ pub enum VerdictOutcome {
 
 /// Records — or clears — the standing decision about a sender.
 ///
-/// The override lives on the CONTACT, not on the address, which is what makes it survive the same
-/// person writing from a second address that later gets merged in. `verdict: None` clears it, and
-/// clearing an address that had none is `Applied`: the caller asked for "no standing decision here",
-/// and that is the state afterwards either way.
+/// The override lives on the CONTACT, so it survives a second address being merged in. `verdict:
+/// None` clears it; clearing an address with none is still `Applied`.
 ///
-/// The verdict string is not validated here on purpose — `priority::is_known_verdict` owns that
-/// question, and the endpoint asks it before this is reached. Splitting it that way keeps the
-/// policy's vocabulary in the policy rather than half here and half there.
+/// The verdict string is not validated here: `priority::is_known_verdict` owns that and the endpoint
+/// checks it first.
 pub async fn set_verdict(
     pool: &SqlitePool,
     address: &str,
@@ -482,16 +451,14 @@ pub async fn set_verdict(
 #[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
 pub struct Correspondent {
     pub address: String,
-    /// Which person this address currently belongs to. Two rows sharing one id are two addresses a
-    /// human said were the same person, which is the only way this list shows a merge happened.
+    /// Which person this address belongs to; rows sharing an id are merged addresses.
     pub contact_id: i64,
-    /// `human` when a person approved joining this address to its contact, `implicit` otherwise.
-    /// It is what decides whether splitting it back out is offered.
+    /// `human` when a person approved joining this address to its contact, `implicit` otherwise;
+    /// decides whether a split is offered.
     pub linked_by: String,
     pub display_name: Option<String>,
     pub messages_in: i64,
-    /// Whether you have ever written to them. It is what `priority.rs` uses to decide a stranger
-    /// from someone you know, so it is worth seeing next to the counts.
+    /// Whether you have ever written to them; `priority.rs` uses it to tell strangers apart.
     pub outbound_ever: i64,
     pub first_seen: String,
     pub last_seen: String,
@@ -501,10 +468,8 @@ pub struct Correspondent {
 
 /// Who writes to you, busiest first.
 ///
-/// One row per address rather than per contact, deliberately: an address is what a message actually
-/// carries and what a standing decision is looked up by, and merging two addresses into one person
-/// is a thing the daemon proposes rather than does. Reporting the merged view would be reporting a
-/// judgement that has not been made.
+/// One row per address, not per contact: an address is what a message carries, and merging is only
+/// proposed by the daemon, so a merged view would report a judgement not yet made.
 pub async fn roster(pool: &SqlitePool, limit: i64) -> sqlx::Result<Vec<Correspondent>> {
     sqlx::query_as(
         "SELECT addresses.address,
@@ -529,9 +494,7 @@ pub async fn roster(pool: &SqlitePool, limit: i64) -> sqlx::Result<Vec<Correspon
 
 /// The standing verdict for whoever writes from this address, if anyone set one.
 ///
-/// Resolved through the contact rather than the address for the same reason it is stored there: two
-/// addresses merged into one person share one decision, and reading it per-address would report the
-/// pin only for whichever address happened to be pinned.
+/// Resolved through the contact, so merged addresses share one decision.
 pub async fn verdict_for(pool: &SqlitePool, address: &str) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(
         "SELECT overrides.verdict
@@ -656,8 +619,7 @@ pub struct MergeSide {
     pub addresses: Vec<String>,
     pub display_name: Option<String>,
     pub messages_in: i64,
-    /// The standing decision, so the conflict that would refuse the merge is visible BEFORE the
-    /// person presses the button rather than as a 409 afterwards.
+    /// The standing decision, so a conflict that would refuse the merge is visible beforehand.
     pub verdict: Option<String>,
 }
 
@@ -691,8 +653,7 @@ async fn merge_side(pool: &SqlitePool, contact_id: i64) -> sqlx::Result<MergeSid
 
     Ok(MergeSide {
         contact_id,
-        // Whichever address the person actually writes from carries the name worth showing, which
-        // is why the busiest one is first and its name is the one taken.
+        // The busiest address is first and its name is the one taken.
         display_name: rows.iter().find_map(|row| row.1.clone()),
         messages_in: rows.iter().map(|row| row.2).sum(),
         addresses: rows.into_iter().map(|row| row.0).collect(),
@@ -702,10 +663,8 @@ async fn merge_side(pool: &SqlitePool, contact_id: i64) -> sqlx::Result<MergeSid
 
 /// How many merges `pending_merges` would list — the badge's number.
 ///
-/// Reads only the payload, not the two contacts' addresses and counts the list resolves for each
-/// row, and applies the one filter the list applies in Rust: a payload that no longer parses is not
-/// a suggestion. The SQL predicate is the list's own, repeated here because that query also selects
-/// the columns the list needs.
+/// Reads only the payload and applies the list's Rust-side filter: a payload that no longer parses
+/// is not a suggestion. The SQL predicate repeats the list's own.
 pub async fn count_pending_merges(pool: &SqlitePool) -> sqlx::Result<usize> {
     let payloads: Vec<String> = sqlx::query_scalar(
         "SELECT tool_input
@@ -724,13 +683,8 @@ pub async fn count_pending_merges(pool: &SqlitePool) -> sqlx::Result<usize> {
 
 /// Every merge the heuristic has suggested and nobody has answered.
 ///
-/// Kept out of `proposals::list_pending`, which stays action approvals only. The two kinds share a
-/// table and share nothing else: an action approval is a paused run waiting for a signature and
-/// carries a run, a session and a worktree; this is a question about a mailbox and carries a pair of
-/// contact ids. One list rendering both would have to draw a card that is mostly absent fields.
-///
-/// The contact ids are resolved to addresses here because a person cannot answer "are 4 and 7 the
-/// same person" — the addresses ARE the question.
+/// Kept out of `proposals::list_pending`, which is action approvals only: the kinds share a table
+/// and nothing else. Contact ids are resolved to addresses because the addresses ARE the question.
 pub async fn pending_merges(pool: &SqlitePool) -> sqlx::Result<Vec<MergeSuggestion>> {
     let rows: Vec<(i64, Option<String>, String, String)> = sqlx::query_as(
         "SELECT id, reasoning, tool_input, created_at
@@ -745,9 +699,7 @@ pub async fn pending_merges(pool: &SqlitePool) -> sqlx::Result<Vec<MergeSuggesti
 
     let mut suggestions = Vec::with_capacity(rows.len());
     for (proposal_id, reasoning, tool_input, created_at) in rows {
-        // A row whose `tool_input` no longer parses is skipped rather than failing the list: it
-        // would otherwise take every other suggestion down with it, and the one thing worse than an
-        // unanswerable question is a screen that cannot show the answerable ones either.
+        // A row whose `tool_input` no longer parses is skipped so it cannot fail the whole list.
         let Ok((keep_id, absorb_id)) = contact_merge_pair(&tool_input) else {
             tracing::warn!(
                 proposal_id,
@@ -768,10 +720,9 @@ pub async fn pending_merges(pool: &SqlitePool) -> sqlx::Result<Vec<MergeSuggesti
 
 /// Why a merge decision could not be taken.
 ///
-/// There is deliberately no `NotFound`: the guarded SELECT below matches on "this proposal, of this
-/// kind, still pending", so a missing row and an already-decided one are indistinguishable here and
-/// mean the same thing to the caller. The endpoint separates them by reading the proposal first,
-/// which is where a 404 can honestly be told from a 409.
+/// There is no `NotFound`: the guarded SELECT matches "this proposal, of this kind, still pending",
+/// so a missing and an already-decided row look alike. The endpoint tells 404 from 409 by reading
+/// the proposal first.
 #[derive(Debug)]
 pub enum DecisionError {
     NotPending,
@@ -780,9 +731,8 @@ pub enum DecisionError {
 
 impl From<sqlx::Error> for DecisionError {
     fn from(error: sqlx::Error) -> Self {
-        // `RowNotFound` reaches here only from the guarded SELECT below, whose WHERE clause is
-        // "this proposal, of this kind, still pending" — so it is the answer to a decision arriving
-        // after another one already landed, not a database fault.
+        // `RowNotFound` comes only from the guarded SELECT below: a decision arriving after another
+        // already landed, not a database fault.
         match error {
             sqlx::Error::RowNotFound => Self::NotPending,
             other => Self::Db(other),
@@ -792,13 +742,11 @@ impl From<sqlx::Error> for DecisionError {
 
 /// Carries out a merge a person approved.
 ///
-/// One transaction for the join and the proposal's status, the way `reject_merge` already does it
-/// for the rejection and its memory. Split across two, a crash between them leaves either a merge
-/// nobody approved or an approval that merged nothing, and only one of those is visible afterwards.
+/// One transaction for the join and the proposal's status, so a crash cannot leave a merge nobody
+/// approved or an approval that merged nothing.
 ///
-/// A refusal commits nothing and leaves the proposal PENDING on purpose: the conflicting decisions
-/// are something the person can resolve — withdraw one of the two pins — and then approve the same
-/// proposal. Marking it decided would make them wait for the heuristic to ask again.
+/// A refusal commits nothing and leaves the proposal PENDING: the person can withdraw one of the
+/// conflicting pins and approve the same proposal.
 pub async fn approve_merge(
     pool: &SqlitePool,
     proposal_id: i64,
@@ -816,9 +764,8 @@ pub async fn approve_merge(
     .bind(proposal_id)
     .fetch_one(&mut *transaction)
     .await?;
-    // `keep` is the lower id and `absorb` the higher, which is the order `propose_merges` writes and
-    // `contact_merge_rejections` keys on. Which of two contacts survives is arbitrary — they are the
-    // same person — so a stable rule beats a meaningful-looking one.
+    // `keep` is the lower id and `absorb` the higher: the order `propose_merges` writes and
+    // `contact_merge_rejections` keys on.
     let (keep_id, absorb_id) = contact_merge_pair(&tool_input)?;
 
     let outcome = merge_in_transaction(&mut transaction, keep_id, absorb_id, &at).await?;
@@ -835,9 +782,7 @@ pub async fn approve_merge(
     )
     .await?
     {
-        // The compare-and-set found the proposal no longer pending, so another decision won the
-        // race. Returning without committing discards this merge rather than applying one the
-        // record will say was never approved.
+        // Another decision won the race; returning without committing discards this merge.
         return Err(DecisionError::NotPending);
     }
 
@@ -922,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn uma_virgula_num_nome_nao_separa_dois_destinatarios() {
+    fn a_comma_in_a_name_does_not_split_two_recipients() {
         let normalized =
             split_address_list(r#""Silva, Maria" <maria@example.com>, oncall@example.com"#)
                 .into_iter()
@@ -933,21 +878,21 @@ mod tests {
     }
 
     #[test]
-    fn uma_virgula_dentro_dos_angulares_nao_separa() {
+    fn a_comma_inside_the_angle_brackets_does_not_split() {
         let recipients = split_address_list("Maria <maria,alias@example.com>");
 
         assert_eq!(recipients.len(), 1);
     }
 
     #[test]
-    fn uma_aspa_escapada_nao_fecha_o_nome() {
+    fn an_escaped_quote_does_not_close_the_name() {
         let recipients = split_address_list(r#""Silva\", Maria" <maria@example.com>"#);
 
         assert_eq!(recipients.len(), 1);
     }
 
     #[tokio::test]
-    async fn os_factos_sobrevivem_ao_prune() {
+    async fn the_facts_survive_the_prune() {
         let pool = test_pool().await;
         let address = "alice@example.com";
         let now = Utc.with_ymd_and_hms(2026, 7, 29, 12, 0, 0).unwrap();
@@ -1005,7 +950,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn o_nome_sobrevive_ao_prune() {
+    async fn the_name_survives_the_prune() {
         let pool = test_pool().await;
         let address = "helena@example.com";
         let display_name = "Helena Costa";
@@ -1055,7 +1000,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn o_nome_segue_a_mensagem_mais_recente() {
+    async fn the_name_follows_the_most_recent_message() {
         let pool = test_pool().await;
         let address = "helena@example.com";
         let earlier = "2026-07-20T09:00:00+00:00";
@@ -1112,7 +1057,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn o_nome_escrito_por_uma_pessoa_ganha() {
+    async fn a_name_written_by_a_person_wins() {
         let pool = test_pool().await;
         let address = "helena@example.com";
         let received_at = "2026-07-24T09:00:00+00:00";
@@ -1149,7 +1094,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_acumulacao_e_monotonica() {
+    async fn accumulation_is_monotonic() {
         let pool = test_pool().await;
         let address = "bob@example.com";
         let earlier = "2026-07-20T09:00:00+00:00";
@@ -1202,7 +1147,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn o_insert_e_a_acumulacao_sao_atomicos() {
+    async fn the_insert_and_the_accumulation_are_atomic() {
         let pool = test_pool().await;
         let address = "carol@example.com";
         let received_at = "2026-07-29T10:00:00+00:00";
@@ -1249,7 +1194,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn o_perfil_de_uma_pessoa_soma_os_enderecos() {
+    async fn a_persons_profile_sums_the_addresses() {
         let pool = test_pool().await;
         let keep_address = "ana@example.com";
         let absorbed_address = "ana@work.example";
@@ -1360,11 +1305,10 @@ mod tests {
         set_verdict(pool, address, Some(verdict)).await.unwrap();
     }
 
-    /// A pin lives on the CONTACT, and the join only moves addresses. Left alone, the absorbed
-    /// person's instruction became an unreadable orphan row while their mail silently started
-    /// obeying the other person's decision — two failures with no error between them.
+    /// A pin lives on the CONTACT and the join only moves addresses, so the override must be carried
+    /// across or it becomes an orphan row.
     #[tokio::test]
-    async fn fundir_carrega_a_decisao_de_quem_e_absorvido() {
+    async fn merging_carries_the_decision_of_whoever_is_absorbed() {
         let pool = test_pool().await;
         let (_keep, keep_id, absorbed, absorb_id) = two_contacts(&pool).await;
         pin(&pool, &absorbed, "mute").await;
@@ -1374,8 +1318,7 @@ mod tests {
             MergeOutcome::Merged
         );
 
-        // The instruction moved rather than dying with the row it was written on: the address that
-        // was muted is still muted, now through the surviving contact.
+        // The muted address is still muted, now through the surviving contact.
         assert_eq!(
             verdict_for(&pool, &absorbed).await.unwrap().as_deref(),
             Some("mute")
@@ -1391,14 +1334,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fundir_recusa_quando_as_duas_decisoes_se_contradizem() {
+    async fn merging_refuses_when_the_two_decisions_contradict_each_other() {
         let pool = test_pool().await;
         let (keep, keep_id, absorbed, absorb_id) = two_contacts(&pool).await;
         pin(&pool, &keep, "pin").await;
         pin(&pool, &absorbed, "mute").await;
 
-        // Picking a winner would be the system deciding something it was told twice and told
-        // differently — the exact guess the propose-don't-decide design exists to avoid.
+        // Conflicting decisions refuse the merge rather than pick a winner.
         assert_eq!(
             merge(&pool, keep_id, absorb_id).await.unwrap(),
             MergeOutcome::RefusedConflictingVerdicts {
@@ -1423,11 +1365,9 @@ mod tests {
         assert_eq!(still_apart, 2);
     }
 
-    /// Splitting is a statement about identity, not about what should happen to their mail. The
-    /// address was governed by that verdict right up to the split, and the address someone would
-    /// look at to check is precisely the one that would have lost it.
+    /// A split is about identity, not mail handling: the split-off address keeps its verdict.
     #[tokio::test]
-    async fn desfundir_nao_retira_a_decisao_do_endereco_separado() {
+    async fn unmerging_does_not_withdraw_the_decision_of_the_split_address() {
         let pool = test_pool().await;
         let (keep, keep_id, absorbed, absorb_id) = two_contacts(&pool).await;
         pin(&pool, &keep, "pin").await;
@@ -1451,9 +1391,9 @@ mod tests {
         );
     }
 
-    /// The whole point of wiring the endpoint: approving used to answer 409 and merge nothing.
+    /// Approving through the endpoint actually merges.
     #[tokio::test]
-    async fn aprovar_uma_proposta_funde_e_decide_a_proposta() {
+    async fn approving_a_proposal_merges_and_decides_the_proposal() {
         let pool = test_pool().await;
         let (keep, keep_id, absorbed, absorb_id) = two_contacts(&pool).await;
         let proposal_id =
@@ -1484,10 +1424,9 @@ mod tests {
         ));
     }
 
-    /// A refusal leaves the proposal answerable: withdraw one of the two pins and approve the same
-    /// suggestion. Marking it decided would make the person wait for the heuristic to ask again.
+    /// A refusal leaves the proposal answerable: withdraw one pin and approve the same suggestion.
     #[tokio::test]
-    async fn uma_recusa_por_contradicao_deixa_a_proposta_por_responder() {
+    async fn a_refusal_for_contradiction_leaves_the_proposal_unanswered() {
         let pool = test_pool().await;
         let (keep, keep_id, absorbed, absorb_id) = two_contacts(&pool).await;
         pin(&pool, &keep, "pin").await;
@@ -1516,10 +1455,9 @@ mod tests {
         );
     }
 
-    /// The suggestion has to be answerable by a person, and nobody can answer "are 4 and 7 the
-    /// same person" — the addresses are the question.
+    /// Suggestions carry addresses, not bare contact ids.
     #[tokio::test]
-    async fn as_sugestoes_pendentes_trazem_os_enderecos_e_as_decisoes() {
+    async fn the_pending_suggestions_bring_the_addresses_and_the_decisions() {
         let pool = test_pool().await;
         let (keep, keep_id, absorbed, absorb_id) = two_contacts(&pool).await;
         pin(&pool, &absorbed, "pin").await;
@@ -1531,14 +1469,13 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].keep.addresses, vec![keep]);
         assert_eq!(pending[0].absorb.addresses, vec![absorbed]);
-        // The verdicts travel so the conflict that would refuse the merge is visible BEFORE the
-        // button is pressed, rather than as a 409 afterwards.
+        // The verdicts travel so a refusing conflict is visible beforehand.
         assert_eq!(pending[0].absorb.verdict.as_deref(), Some("pin"));
         assert!(pending[0].keep.verdict.is_none());
     }
 
     #[tokio::test]
-    async fn fundir_e_desfundir_e_exacto() {
+    async fn merging_and_unmerging_is_exact() {
         let pool = test_pool().await;
         let keep_address = "bruno@example.com";
         let absorbed_address = "bruna@example.com";
@@ -1699,7 +1636,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fundir_nao_move_contadores() {
+    async fn merging_does_not_move_counters() {
         let pool = test_pool().await;
         let keep_address = "carlos@example.com";
         let absorbed_address = "carla@example.com";
@@ -1785,7 +1722,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_heuristica_propoe_e_nao_funde() {
+    async fn the_heuristic_proposes_and_does_not_merge() {
         let pool = test_pool().await;
         let first_address = "ana@example.com";
         let second_address = "ana@work.example";
@@ -1884,7 +1821,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn um_par_recusado_nao_volta() {
+    async fn a_refused_pair_does_not_come_back() {
         let pool = test_pool().await;
         let first_address = "helena@example.com";
         let second_address = "helena@work.example";
@@ -1960,7 +1897,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_heuristica_exige_evidencia_de_conhecimento() {
+    async fn the_heuristic_requires_evidence_of_acquaintance() {
         let pool = test_pool().await;
         let first_address = "info@first.example";
         let second_address = "info@second.example";
@@ -2051,5 +1988,112 @@ mod tests {
         let listed = pending_merges(&pool).await.unwrap().len();
         assert_eq!(listed, 2);
         assert_eq!(count_pending_merges(&pool).await.unwrap(), listed);
+    }
+
+    #[tokio::test]
+    async fn the_migration_backfill_seeds_the_addresses_still_in_the_window() {
+        let pool = test_pool().await;
+        for (uid, from_addr, received_at) in [
+            (1, "Alice@Example.com", "2026-07-10T09:00:00Z"),
+            (2, "alice@example.com", "2026-07-20T09:00:00Z"),
+            (3, "bob@example.com", "2026-07-15T09:00:00Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO emails (
+                     message_id, mailbox, uidvalidity, uid, from_addr, received_at, ingested_at,
+                     direction
+                 )
+                 VALUES (?, 'INBOX', 1, ?, ?, ?, ?, 'inbound')",
+            )
+            .bind(format!("<backfill-{uid}@example.com>"))
+            .bind(uid)
+            .bind(from_addr)
+            .bind(received_at)
+            .bind(received_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // The migration already ran on an empty table; run only its backfill half again over the
+        // seeded rows, the way an upgrade over an existing database would.
+        let migration = include_str!("../../migrations/0332_contacts_backfill.sql");
+        let (_, backfill) = migration
+            .split_once("-- Backfill")
+            .expect("the migration carries its backfill");
+        let backfill: String = backfill
+            .lines()
+            .skip(1) // the rest of the marker line itself
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for statement in backfill.split(';').filter(|s| !s.trim().is_empty()) {
+            // The text is the repository's own migration file, never user input.
+            sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let alice = profile_for(&pool, "alice@example.com")
+            .await
+            .unwrap()
+            .expect("alice is seeded");
+        assert_eq!(alice.messages_in, 2);
+        assert_eq!(alice.first_seen, "2026-07-10T09:00:00Z");
+        assert_eq!(alice.last_seen, "2026-07-20T09:00:00Z");
+        assert!(!alice.outbound_ever);
+        let bob = profile_for(&pool, "bob@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bob.messages_in, 1);
+        let people: i64 =
+            sqlx::query_scalar("SELECT COUNT(DISTINCT contact_id) FROM contact_addresses")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(people, 2, "one implicit person per address");
+        let named: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM contacts WHERE display_name IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(named, 0, "the join key must not leak into the name");
+    }
+
+    /// No sent folder configured: nothing ever writes `outbound_ever`, so the first-contact rule
+    /// leans on `messages_in` alone. It degrades; it does not break and does not over-demote.
+    #[tokio::test]
+    async fn without_a_sent_folder_the_rule_rests_on_messages_in_alone() {
+        let pool = test_pool().await;
+        let mut transaction = pool.begin().await.unwrap();
+        record_inbound(
+            &mut transaction,
+            "new@example.com",
+            None,
+            "2026-07-29T08:00:00Z",
+        )
+        .await
+        .unwrap();
+        for at in ["2026-07-01T08:00:00Z", "2026-07-02T08:00:00Z"] {
+            record_inbound(&mut transaction, "regular@example.com", None, at)
+                .await
+                .unwrap();
+        }
+        transaction.commit().await.unwrap();
+
+        let newcomer = profile_for(&pool, "new@example.com").await.unwrap();
+        let regular = profile_for(&pool, "regular@example.com").await.unwrap();
+        assert!(!newcomer.as_ref().unwrap().outbound_ever);
+        assert!(!regular.as_ref().unwrap().outbound_ever);
+        assert_eq!(
+            crate::governance::priority::adjust("urgent", newcomer.as_ref(), None).class,
+            "action"
+        );
+        assert_eq!(
+            crate::governance::priority::adjust("urgent", regular.as_ref(), None).class,
+            "urgent"
+        );
     }
 }

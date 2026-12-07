@@ -1,4 +1,4 @@
-//! S6 RED: real corpus lines with oracle-generated expectations, and the `read_lines` policy.
+//! Real corpus lines with oracle-generated expectations, and the `read_lines` policy.
 
 use super::engine::EngineError;
 use super::scanner_tests_common::ok;

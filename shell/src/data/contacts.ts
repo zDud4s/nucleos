@@ -14,11 +14,8 @@ import { POLL } from "./poll";
  * read. No params, hard cap 200, ordered `messages_in DESC, last_seen DESC,
  * address`. Admin scope, like every route in this file.
  *
- * `MergeSide`, `MergeSuggestion` and {@link useContactMerges} used to live in
- * `data/waiting.ts` — moved here because they are Contacts data, and
- * re-exported from there under the idiom that file already uses for
- * `useProposals` and `useExclusionRequests`, so the Waiting queue's own
- * import keeps working unchanged.
+ * `MergeSide`, `MergeSuggestion` and {@link useContactMerges} are re-exported from
+ * `data/waiting.ts`, so the Waiting queue's import keeps working.
  */
 
 /** One address, exactly as `contacts::Correspondent` serialises. */
@@ -58,9 +55,8 @@ export interface MergeSide {
   display_name: string | null;
   messages_in: number;
   /**
-   * The standing decision on this person. Carried so the conflict that would
-   * refuse the merge is visible BEFORE the button is pressed rather than as a
-   * 409 afterwards.
+   * The standing decision on this person, so a conflict that would refuse the merge shows BEFORE
+   * the button is pressed rather than as a 409.
    */
   verdict: string | null;
 }
@@ -95,17 +91,14 @@ export function mergeVerdictsConflict(suggestion: MergeSuggestion): boolean {
 /**
  * Pull one address back out of a merge.
  *
- * `POST /contacts/unmerge` — verified (`http.rs:952-973`, `contacts.rs:372-420`).
- * Body is the address alone, not the contact: `unmerge` looks the contact up
- * from it. 204 on success, even when the address was never merged — the
- * route is idempotent by construction, not because "already apart" is worth
- * reporting as a refusal.
+ * `POST /contacts/unmerge` (`http.rs:952-973`, `contacts.rs:372-420`). Body is the address alone;
+ * `unmerge` looks the contact up from it. 204 on success, even when the address was never merged
+ * (idempotent by construction).
  *
- * **The daemon does NOT restrict this to human-made links** — `linked_by` is
- * never read by `unmerge` at all; `contacts.rs:491-493` says in so many words
- * that gating it is the caller's job. This hook trusts whatever address it is
- * given; `UnmergeButton` in `pages/Contacts.tsx` is the actual gate, and it
- * renders nothing for a link the heuristic made on its own.
+ * **The daemon does NOT restrict this to human-made links** — `linked_by` is never read by
+ * `unmerge`; `contacts.rs:491-493` says gating it is the caller's job. This hook trusts any address
+ * it is given; `UnmergeButton` in `pages/Contacts.tsx` is the actual gate and renders nothing for a
+ * link the heuristic made on its own.
  */
 export function useUnmerge() {
   const queryClient = useQueryClient();
@@ -122,10 +115,7 @@ export function useUnmerge() {
 /**
  * A standing decision about a sender — pin, mute, or clear.
  *
- * Not redeclared: `POST /contacts/verdict` already has a hook in
- * `data/mail.ts`, read from the message detail page, and it invalidates both
- * `mail` and `contacts` on success — the two namespaces the design splits
- * this one fact across. Re-exported so this page's import stays inside its
- * own pillar rather than reaching into Mail's module directly.
+ * Not redeclared: `POST /contacts/verdict` has a hook in `data/mail.ts` that invalidates both
+ * `mail` and `contacts` on success. Re-exported to keep this page's import inside its own pillar.
  */
 export { useSenderVerdict, type SenderVerdictInput } from "./mail";

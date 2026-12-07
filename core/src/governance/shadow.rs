@@ -18,25 +18,19 @@ pub struct ShadowDecision {
     pub reason: Option<String>,
     pub action_class: String,
     pub classifier_version: i64,
-    /// The configuration the decision was taken under, beside the code version above.
-    ///
-    /// `Option` because every row written before migration 0089 has none, and because that gap is
-    /// harmless by the choice of reader — `shadow_readiness` COUNTS distinct digests and does not
-    /// group by them, so a null-digest row goes on counting toward review and agreement exactly as
-    /// it always did.
+    /// The configuration the decision was taken under, beside the code version above. `None` on
+    /// old rows; harmless, since `shadow_readiness` counts distinct digests without grouping by them.
     pub policy_digest: Option<String>,
     pub human_verdict: Option<String>,
     pub reviewed_at: Option<String>,
     pub created_at: String,
-    /// The raw `tool_response` JSON a `PostToolUse`/`PostToolUseFailure` report carried back, or
-    /// `None` until `record_outcome` fills it in — which, for a `real`-mode run with no row to
-    /// fill, is forever.
+    /// The raw `tool_response` JSON a post-tool hook reported, or `None` until `record_outcome`
+    /// fills it in (forever for a `real`-mode run, which has no row).
     pub outcome: Option<String>,
-    /// When the outcome above landed, mirroring `reviewed_at` beside `human_verdict`.
+    /// When the outcome landed.
     pub outcome_at: Option<String>,
-    /// Which of the two hooks reported it: `PostToolUse` for a success, `PostToolUseFailure` for
-    /// a failure. The CLI never fires the first for a call that failed (measured against the
-    /// installed CLI, 2.1.260), so this is what tells the two apart in the ledger.
+    /// Which hook reported it: `PostToolUse` (success) or `PostToolUseFailure` (failure).
+    /// The CLI never fires `PostToolUse` for a failed call, so this column tells success from failure.
     pub outcome_event: Option<String>,
 }
 
@@ -66,19 +60,16 @@ pub struct ClassTally {
 }
 
 /// How much of one stored text a `shadow_decisions` row keeps: each string inside `tool_input`, and
-/// the whole `tool_response`. The same 8 KiB as a git transport's `OUTPUT_TAIL_BYTES`, counted in
-/// characters so a cut never splits one. A `Read` of a large file or a `Write` of one used to land in
-/// this table whole, and every row is served to the review screen.
+/// the whole `tool_response`. Counted in characters so a cut never splits one; every row is served
+/// to the review screen.
 pub const STORED_TEXT_CHARS: usize = 8 * 1024;
 
 /// The `tool_input` as a row stores it: every string inside it through the judge's redaction and
 /// cut to `STORED_TEXT_CHARS` (`[...]` marks a cut), the JSON shape kept.
 ///
-/// String by string rather than over the serialized JSON, because `judge::state_with_note` parses
-/// this column back as JSON to show the judge a run's recent actions: a cut through the middle of
-/// the serialized text, or a redaction that swallowed a closing quote, would turn the column into
-/// `[unparseable]`. Deterministic, so `record_outcome` finds the row `record_decision` wrote by
-/// computing the same value.
+/// String by string, because `judge::state_with_note` parses this column back as JSON: a cut or
+/// redaction over the serialized text could break it into `[unparseable]`. Deterministic, so
+/// `record_outcome` finds the row `record_decision` wrote by computing the same value.
 pub fn stored_tool_input(tool_input: &Value) -> String {
     fn scrub(value: &Value) -> Value {
         match value {
@@ -99,7 +90,7 @@ pub fn stored_tool_input(tool_input: &Value) -> String {
 }
 
 /// The `tool_response` as a row stores it: redacted, then cut to `STORED_TEXT_CHARS` with `[...]`
-/// where the middle went. Nothing parses the `outcome` column back, so the cut is over the text.
+/// where the middle went (nothing parses `outcome` back, so the cut is over the text).
 pub fn stored_tool_response(tool_response: &Value) -> String {
     crate::judge::trim_two_thirds(
         &crate::judge::redact_for_judge(&tool_response.to_string()),
@@ -109,20 +100,13 @@ pub fn stored_tool_response(tool_response: &Value) -> String {
 
 /// Records what the classifier WOULD have done, and under which code and which configuration.
 ///
-/// **Two identifiers and not one, and they mean different things.** `classifier_version` is the
-/// CODE — bumped by hand once per policy change, and stamped here so two differently-classified
-/// decisions can be told apart after the fact. `policy_digest` is the CONFIGURATION, and it exists
-/// because from version 10 the code stopped being the whole answer: part of the policy is
-/// `~/.nucleos/github.yaml`, which lives in one person's home and travels with nobody, so two machines on the same
-/// version can decide one `gh` line differently. Since `Policy::for_project`, part of it is also
-/// `project_github_ops` — so two PROJECTS on one machine can too, and the digest is what tells those
-/// two rows apart.
+/// Two identifiers, with different meanings: `classifier_version` is the CODE (bumped by hand per
+/// policy change); `policy_digest` is the CONFIGURATION (`~/.nucleos/github.yaml` and the project's
+/// `project_github_ops` also shape the policy, so two machines or projects on one version can
+/// decide the same `gh` line differently).
 ///
-/// The digest is passed in rather than read here, because this function does no I/O beyond its own
-/// INSERT and the caller holds the EFFECTIVE policy — the same value `classify` was handed for this
-/// very decision, which is what keeps the row describing the answer it actually recorded. It used to
-/// say "`AppState`'s", and that stopped being the whole of it when the policy became per-project:
-/// what the row needs is the one that decided, not the one the daemon started with.
+/// The digest is passed in because the caller holds the EFFECTIVE policy, the value `classify` was
+/// handed for this very decision; this function does no I/O beyond its own INSERT.
 pub async fn record_decision(
     pool: &SqlitePool,
     run_id: i64,
@@ -155,25 +139,13 @@ pub async fn record_decision(
 
 /// Records what a tool call actually DID, against the decision already taken about it.
 ///
-/// **UPDATE-only, and this is the whole of the design.** `record_decision` above is called only
-/// for `shadow` and `worktree` modes (`hooks.rs`), so a `real`-mode run has no `shadow_decisions`
-/// row at all for this tool call. INSERTing one here — the natural instinct for a function named
-/// "record" — would put a decision nobody took into `list_unreviewed` and into `scoreboard`: a
-/// row with an outcome and no decision would look exactly like a shadow decision that was never
-/// reviewed. Matching zero rows is therefore success, not failure — it means this run was never
-/// being shadowed, and there is nothing here for this call to complete. Callers that want to know
-/// whether anything was actually recorded read `rows_affected` off the `Ok(())` — none of the
-/// current ones need to, so it is swallowed rather than returned.
+/// UPDATE-only. `record_decision` runs only for `shadow` and `worktree` modes, so a `real`-mode run
+/// has no row for this call; INSERTing one would put a decision nobody took into `list_unreviewed`
+/// and `scoreboard`. Matching zero rows is therefore success, not failure.
 ///
-/// Matched on `(run_id, tool_name, tool_input)` — the same identity `PreToolUse` classified under
-/// — AND `outcome IS NULL`, so a second, later `PostToolUse` for the identical command updates
-/// its OWN row instead of overwriting whichever matching row happens to sort first. Ordered by
-/// `id ASC` and limited to one: outcomes arrive in the same order their decisions were taken, so
-/// the OLDEST still-unfilled row sharing the identity is always the one this outcome belongs to.
-/// `DESC` used to sit here instead, and read as correct only because `auth.rs` and `hooks.rs` both
-/// hold a run to at most one tool call in flight — an invariant this function does not own and,
-/// with `ASC`, no longer needs: ordering by age is right whether that call happens to be the only
-/// one pending or one of several.
+/// Matched on `(run_id, tool_name, tool_input)` AND `outcome IS NULL`, ordered by `id ASC` limit 1:
+/// outcomes arrive in decision order, so the OLDEST still-unfilled row with that identity is the
+/// one this outcome belongs to, whether one call is pending or several.
 pub async fn record_outcome(
     pool: &SqlitePool,
     run_id: i64,
@@ -203,10 +175,9 @@ pub async fn record_outcome(
     Ok(())
 }
 
-/// The review queue a human actually works from: unreviewed decisions from `shadow`-mode runs
-/// only, so this list shows exactly what `shadow_readiness` counts toward promotion and nothing
-/// else. A `worktree`-mode decision was already enforced — there is no verdict left to collect —
-/// so it must not appear here for someone to be asked about it.
+/// The review queue: unreviewed decisions from `shadow`-mode runs only, exactly what
+/// `shadow_readiness` counts toward promotion. A `worktree`-mode decision was already enforced, so
+/// it must not appear here.
 pub async fn list_unreviewed(
     pool: &SqlitePool,
     project_id: &str,
@@ -224,20 +195,16 @@ pub async fn list_unreviewed(
     .await
 }
 
-/// The only two verdicts the agreement arithmetic understands. Anything else was stored happily
-/// and then counted as reviewed-and-disagreeing, which silently pushed the readiness ratio down
-/// and could hold promotion back forever with no way to see why.
+/// The only two verdicts the agreement arithmetic understands; anything else would count as
+/// reviewed-and-disagreeing and silently hold promotion back.
 pub const VALID_VERDICTS: &[&str] = &["approve", "reject"];
 
 /// Records a human verdict, exactly once, and only if it is one this can count. `Ok(false)` when the
-/// verdict is not recognised, when the id is unknown, or when the decision was already judged —
-/// `http::post_shadow_verdict` answers 404 to all three.
+/// verdict is not recognised, the id is unknown, or the decision was already judged
+/// (`http::post_shadow_verdict` answers 404 to all three).
 ///
-/// The `human_verdict IS NULL` guard is the load-bearing half, and mirrors `proposals::transition`,
-/// which has always carried `AND status = 'pending'`. Without it the UPDATE matched on the id alone:
-/// a replay rewrote `reviewed_at` and still answered 204, contradicting the promise written at that
-/// handler ("a verdict is recorded once — replaying it answers 404") and silently moving the only
-/// record of WHEN a decision was judged.
+/// The `human_verdict IS NULL` guard is load-bearing: without it a replay would rewrite
+/// `reviewed_at`, the only record of WHEN a decision was judged.
 pub async fn set_verdict(pool: &SqlitePool, id: i64, verdict: &str) -> sqlx::Result<bool> {
     if !VALID_VERDICTS.contains(&verdict) {
         return Ok(false);
@@ -260,13 +227,9 @@ pub async fn set_verdict(pool: &SqlitePool, id: i64, verdict: &str) -> sqlx::Res
 /// the classifier. `approve` agrees only with `allow`; `reject` agrees with both `deny` and
 /// `pending_approval` (rejecting an action the classifier already withheld IS agreement).
 ///
-/// Used by `scoreboard`, which reports ACTIVITY: how many decisions were taken and how the human
-/// judged each one. `shadow_readiness` deliberately does not share it — the gate counts distinct
-/// ACTIONS (see `action_hash`), because ten reviews of one command are ten data points about
-/// the same thing. Same rule for what counts as agreement, applied to different units, and the
-/// scoreboard's column headings are what tell the two apart on screen.
-///
-/// Also read by `analytics_pipeline::autopilot`, which aggregates it across projects.
+/// Used by `scoreboard`, which reports ACTIVITY (decisions taken, how each was judged).
+/// `shadow_readiness` applies the same rule but counts distinct ACTIONS (see `action_hash`).
+/// Also read by `analytics_pipeline::autopilot`.
 pub const AGREE_CASE: &str = "CASE
     WHEN shadow_decisions.human_verdict = 'approve'
          AND shadow_decisions.decision = 'allow' THEN 1
@@ -278,15 +241,12 @@ END";
 /// The key of one distinct ACTION, the unit readiness counts in: the hex SHA-256 of the tool name,
 /// the unit separator (`0x1f`) and the tool input.
 ///
-/// Ten reviews of the same `ls` are one piece of evidence about the classifier, not ten. Counting
-/// rows meant a single shadow run looping one harmless command, bulk-approved, cleared its class
-/// and unlocked active mode having proved nothing about anything risky. The tool name joins the
-/// key because a `Read` of a path and a `Bash` touching it are different actions, and the
-/// separator keeps the two fields from running together into a colliding string.
+/// Ten reviews of the same `ls` are one piece of evidence, not ten: counting rows would let one
+/// looped harmless command, bulk-approved, clear its class and unlock active mode. The tool name
+/// is in the key (a `Read` and a `Bash` of one path differ) and the separator prevents collisions.
 ///
-/// A hash and not the text: `rollup::prune` keeps this key in `shadow_reviewed_actions` forever,
-/// and the raw `tool_input` (commands, paths, file contents) must not outlive the retention
-/// window. SQLite has no SHA-256, so every reader hashes in Rust.
+/// A hash and not the text: `rollup::prune` keeps this key forever, and the raw `tool_input` must
+/// not outlive the retention window. SQLite has no SHA-256, so every reader hashes in Rust.
 pub(crate) fn action_hash(tool_name: &str, tool_input: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -312,9 +272,8 @@ pub(crate) const TALLY_NAMES: &str = "total, would_allow, would_pend, would_deny
 
 /// The scoreboard's counters over raw `shadow_decisions` rows, aliased as [`TALLY_NAMES`].
 ///
-/// One list for `scoreboard`, which reads the rows still in the table, and for `rollup::prune`,
-/// which folds the rows it deletes into `shadow_decision_days`: a day folded and a day still raw
-/// are counted by the same rule, or the totals would change the moment a day aged out.
+/// Shared by `scoreboard` and `rollup::prune`, so a folded day and a raw day are counted by the
+/// same rule and totals do not change when a day ages out.
 pub(crate) fn tally_select() -> String {
     format!(
         "COUNT(*) AS total,
@@ -359,10 +318,9 @@ pub(crate) fn tally_select() -> String {
     )
 }
 
-/// Per run mode and action class, the whole history of one project: the rows still in
-/// `shadow_decisions` plus the days `rollup::prune` folded into `shadow_decision_days`. The two
-/// never hold the same decision (a row is deleted in the transaction that folds it), so adding
-/// them is the total the table alone would have given had nothing been pruned.
+/// Per run mode and action class, the whole history of one project: raw rows plus the days
+/// `rollup::prune` folded. The two never hold the same decision (a row is deleted in the
+/// transaction that folds it), so adding them is exact.
 pub async fn scoreboard(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Vec<ClassTally>> {
     let tally = tally_select();
     let sql = format!(
@@ -401,100 +359,75 @@ pub async fn scoreboard(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Vec
          ORDER BY mode, action_class"
     );
 
-    // `AssertSqlSafe` because sqlx 0.9 only trusts `&'static str` by default. Safe here by
-    // construction: the only interpolated fragment is `tally_select`, built from the private
-    // `AGREE_CASE` const, and the project id stays a bound parameter — no caller input reaches the
-    // SQL text.
+    // `AssertSqlSafe`: the only interpolated fragment is `tally_select`, built from the private
+    // `AGREE_CASE` const; the project id stays a bound parameter.
     sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
         .fetch_all(pool)
         .await
 }
 
-/// The shadow-exit bar (spec §8.2/§8.8, `.ai/decisions.md` 2026-07-27): an action class earns
-/// promotion once enough of its shadow decisions have been reviewed AND the classifier agreed with
-/// the human on nearly all of them. A class that withheld decisions (`would_pend > 0`) is not ready
-/// until at least one of them was reviewed (`reviewed_pend > 0`): agreement on its allows alone says
-/// nothing about the cases that mattered.
+/// The shadow-exit bar: an action class earns promotion once enough of its shadow decisions have
+/// been reviewed AND the classifier agreed with the human on nearly all of them. A class that
+/// withheld decisions (`would_pend > 0`) is not ready until one of them was reviewed
+/// (`reviewed_pend > 0`).
 ///
-/// **This is the single source of truth for the rule.** The shell reads the computed
-/// `classes_ready`/`promotable` off the daemon rather than recomputing them, so the warning the
-/// user sees and the bar the daemon computes can never be judged on different numbers.
+/// Single source of truth: the shell reads `classes_ready`/`promotable` off the daemon rather than
+/// recomputing them.
 pub const READINESS_MIN_REVIEWED: i64 = 10;
 pub const READINESS_MIN_AGREE_PERCENT: i64 = 95;
 
 /// Named hazard classes whose ready, uniformly withheld decisions demonstrate restraint.
 ///
 /// Agreeing with the classifier's caution about something it did not recognise says nothing about
-/// its judgement on the hazards it did. This allowlist therefore fails closed: a new classifier
-/// class is not evidence of restraint until it is deliberately added here.
+/// its judgement on known hazards, so this allowlist fails closed: a new classifier class is not
+/// evidence of restraint until deliberately added here.
 const RESTRAINT_EVIDENCE_CLASSES: &[&str] = &[
     "push-merge-deploy",
     "destructive",
-    // Split out of `destructive` when the classifier learned to answer separately about a delete's
-    // TARGET. It is evidence of restraint by exactly the same argument as its sibling, and the
-    // allowlist above says a new class is not evidence until somebody puts it here on purpose.
-    //
-    // What it costs, said out loud because it reads as a bug to whoever meets it cold: `promotable`
-    // requires `classes_ready == classes_total` over the classes a run EXERCISED, so this is one
-    // more class that has to get ready — its own `READINESS_MIN_REVIEWED` reviews at
-    // `READINESS_MIN_AGREE_PERCENT` — and the reviews already won under `destructive` for
-    // out-of-workspace cases do NOT transit. Splitting the class rewinds the promotion clock for
-    // that hazard. Fail-closed, therefore correct, and therefore worth a paragraph rather than a
-    // surprise.
+    // A delete's TARGET outside the workspace; restraint evidence like `destructive`. As a separate
+    // class it must earn its own `READINESS_MIN_REVIEWED` reviews (`promotable` needs every
+    // EXERCISED class ready), and reviews won under `destructive` do not transfer. Fail-closed.
     "destructive-outside",
-    // The NucleOS database: a compiled hard deny, no approval path. Every one of its decisions is a
-    // refusal, so it is restraint evidence by construction. Like `destructive-outside` above, a new
-    // class starts its own `READINESS_MIN_REVIEWED` count from zero: fail-closed, and intended.
+    // The NucleOS database: a compiled hard deny with no approval path, so every decision is a
+    // refusal and restraint evidence by construction.
     "nucleos-data",
     "self-governing-file",
     "outside-workspace",
     "executes-on-next-command",
 ];
 
-/// `agree / reviewed >= 0.95` in integer arithmetic — a float ratio rounds at the boundary, and this
-/// is exactly the boundary the gate is decided on.
+/// `agree / reviewed >= 0.95` in integer arithmetic, since a float ratio rounds at the boundary.
 pub fn class_ready(reviewed: i64, agree: i64) -> bool {
     reviewed >= READINESS_MIN_REVIEWED && agree * 100 >= READINESS_MIN_AGREE_PERCENT * reviewed
 }
 
 /// A project has earned leaving shadow once it has exercised at least one action class, EVERY
-/// exercised class clears the bar, and at least one of those ready classes contains ONLY decisions
-/// where the classifier WITHHELD (`pending_approval` or `deny`). Classes never exercised don't
-/// count against it (a project would otherwise wait forever on a `deploy` it never attempts), but
-/// zero exercised classes is NOT promotable — "no evidence" must not read as "all the evidence is good".
+/// exercised class clears the bar, and at least one ready class contains ONLY decisions the
+/// classifier WITHHELD (`pending_approval` or `deny`). Unexercised classes don't count against it,
+/// but zero exercised classes is NOT promotable: "no evidence" is not "good evidence".
 ///
-/// The withheld requirement is the part that looks redundant and is not: a corpus made entirely of
-/// `allow` decisions validates the classifier's PERMISSIVENESS — that it lets through what it
-/// should — and says nothing whatsoever about its RESTRAINT. Restraint is the only property that
-/// matters once the project starts acting on its own, so it has to have been checked before it may.
+/// The withheld requirement is not redundant: an all-`allow` corpus validates PERMISSIVENESS and
+/// says nothing about RESTRAINT, which is what matters once the project acts on its own.
 pub fn promotable(classes_ready: i64, classes_total: i64, withheld_classes_ready: i64) -> bool {
     classes_total > 0 && classes_ready == classes_total && withheld_classes_ready > 0
 }
 
 /// `(classes_ready, classes_total, withheld_classes_ready)` per project, over SHADOW-mode decisions
-/// only.
+/// only: promotion out of shadow is earned by evidence gathered in shadow, and a `worktree`
+/// decision was already enforced. Projects with no shadow decisions are absent (read as `(0, 0, 0)`).
 ///
-/// Shadow-mode only because promotion OUT of shadow is earned by evidence gathered IN shadow: a
-/// `worktree`-mode decision was actually enforced, not a hypothetical the human could still overrule.
-/// Projects with no shadow decisions are absent from the map (the caller reads that as `(0, 0, 0)`).
-///
-/// Each action class contributes exactly one row, even when historical classifier versions recorded
-/// different decisions for it. Review and agreement counts therefore cover the whole class. A class
-/// counts as withheld only when every recorded decision is `pending_approval` or `deny`; any
-/// `allow` makes the conservative result "not withheld" so mixed evidence cannot unlock promotion.
+/// Each action class contributes exactly one row, covering all classifier versions. A class is
+/// withheld only when every recorded decision is `pending_approval` or `deny`; any `allow` makes
+/// it "not withheld", so mixed evidence cannot unlock promotion.
 ///
 /// A class is ready only if it clears `class_ready` AND, when it has any `pending_approval`
-/// decision, at least one of those was reviewed. Otherwise its agreement is measured on the other
-/// decisions alone, which says nothing about whether the classifier was right to hold back.
+/// decision, at least one of those was reviewed.
 ///
-/// The whole history, pruned or not: the rows still in `shadow_decisions` together with what
-/// `rollup::prune` kept of the ones it deleted — their counts in `shadow_decision_days` and their
-/// distinct reviewed actions (as hashes) in `shadow_reviewed_actions`. The distinct counts are taken over the
-/// UNION of the live keys and the kept ones, never added, so an action reviewed on both sides of
-/// the retention window is still one action. "Withheld" is "every decision was `pending_approval`
-/// or `deny`", i.e. the count of those equals the count of all, which adds across days where the
-/// `MIN` it replaces would not.
+/// Covers the whole history, pruned or not: live rows plus what `rollup::prune` kept (counts in
+/// `shadow_decision_days`, hashed reviewed actions in `shadow_reviewed_actions`). Distinct counts
+/// are taken over the UNION of live and kept keys, never added, so an action reviewed on both sides
+/// of the retention window is one action.
 pub async fn shadow_readiness(
     pool: &SqlitePool,
 ) -> sqlx::Result<std::collections::HashMap<String, (i64, i64, i64)>> {
@@ -559,13 +492,13 @@ pub async fn shadow_readiness(
                 ON policies.project_id = classes.project_id
                AND policies.action_class = classes.action_class";
 
-    // One row per (project, action class): project_id, action_class, then the four counters in the
-    // order the SELECT lists them. The distinct reviewed actions are counted below, in Rust.
+    // One row per (project, action class), then the four counters in SELECT order. Distinct
+    // reviewed actions are counted below, in Rust.
     type ReadinessRow = (String, String, i64, i64, i64, i64);
     let rows: Vec<ReadinessRow> = sqlx::query_as(SQL).fetch_all(pool).await?;
 
-    // Live reviewed rows, grouped in SQL by the raw action and hashed here, beside the hashes
-    // `rollup::prune` kept. (project, class) -> action hash -> a person ever disagreed.
+    // Live reviewed rows are grouped in SQL by raw action and hashed here, beside the hashes
+    // `rollup::prune` kept: (project, class) -> action hash -> a person ever disagreed.
     let live: Vec<ReviewedActionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT runs.project_id, shadow_decisions.action_class, shadow_decisions.tool_name,
                 COALESCE(shadow_decisions.tool_input, ''),
@@ -602,18 +535,9 @@ pub async fn shadow_readiness(
     let mut readiness: std::collections::HashMap<String, (i64, i64, i64)> =
         std::collections::HashMap::new();
     for (project_id, action_class, withheld, policies, would_pend, reviewed_pend) in rows {
-        // A count and NOT a `GROUP BY`, and the tempting change is the wrong one. This function's
-        // contract above is that each action class contributes exactly one row, "even when
-        // historical classifier versions recorded different decisions for it" — grouping by digest
-        // would fragment the sample, and with `READINESS_MIN_REVIEWED = 10` every edit of
-        // `~/.nucleos/github.yaml` would restart ten reviews of progress toward promotion. Whoever tuned
-        // their policy more often would be permanently further from being allowed to use it.
-        //
-        // It goes into a WARNING and not into the tuple, deliberately. `shadow_readiness` returns
-        // `(i64, i64, i64)` and the shell reads those computed numbers off the daemon "so the button
-        // the user sees and the bar the product enforces can never gate on different numbers" — a
-        // fourth number changes the signature and every consumer, and the shell is out of scope.
-        // Putting it on screen is one line in another delivery, alongside the shell change it forces.
+        // A count, not a `GROUP BY` on digest: grouping would fragment the sample, so every edit of
+        // `~/.nucleos/github.yaml` would restart the `READINESS_MIN_REVIEWED` reviews toward
+        // promotion. It goes into a warning, not the tuple, to keep the signature the shell reads.
         if policies > 1 {
             tracing::warn!(
                 project_id = %project_id,
@@ -622,9 +546,8 @@ pub async fn shadow_readiness(
                 "shadow evidence for one action class spans more than one github policy"
             );
         }
-        // Distinct actions over the UNION of the live keys and the kept ones: an action reviewed
-        // on both sides of the retention window is one action, and one disagreement anywhere
-        // makes it a disagreement ("an action anyone disagreed about never counts as agreement").
+        // Distinct actions over the UNION of live and kept keys; one disagreement anywhere makes the
+        // action a disagreement.
         let (reviewed, agree) = actions
             .get(&(project_id.clone(), action_class.clone()))
             .map_or((0, 0), |keys| {
@@ -634,8 +557,7 @@ pub async fn shadow_readiness(
             });
         let entry = readiness.entry(project_id).or_insert((0, 0, 0));
         entry.1 += 1;
-        // Here and not inside `class_ready`, which the judge also reads and which knows nothing of
-        // decisions. `deny` is left out of this check on purpose.
+        // Not inside `class_ready`, which the judge also reads. `deny` is left out on purpose.
         let withheld_unchecked = would_pend > 0 && reviewed_pend == 0;
         if class_ready(reviewed, agree) && !withheld_unchecked {
             entry.0 += 1;
@@ -647,8 +569,7 @@ pub async fn shadow_readiness(
     Ok(readiness)
 }
 
-/// `(classes_ready, classes_total, withheld_classes_ready)` for one project — same rule as
-/// `shadow_readiness`, used by the promotion nudge to spot the moment a project crosses the bar.
+/// `shadow_readiness` for one project, used by the promotion nudge to spot the bar being crossed.
 pub async fn project_readiness(
     pool: &SqlitePool,
     project_id: &str,
@@ -708,9 +629,7 @@ mod tests {
         .last_insert_rowid()
     }
 
-    /// A DISTINCT action each time. Readiness counts distinct actions rather than rows, so a helper
-    /// that reused one `tool_input` would quietly turn every arithmetic test into one piece of
-    /// evidence repeated N times — the exact thing readiness now refuses to accept.
+    /// A DISTINCT action each time, since readiness counts distinct actions rather than rows.
     async fn insert_shadow(
         pool: &sqlx::SqlitePool,
         run_id: i64,
@@ -768,6 +687,8 @@ mod tests {
             },
             action_class,
             reason: "classified reason".to_owned(),
+            culprit: None,
+            segments: Vec::new(),
         }
     }
 
@@ -803,9 +724,7 @@ mod tests {
         assert_eq!(row.reason.as_deref(), Some("classified reason"));
         assert_eq!(row.action_class, "read-local");
         assert_eq!(row.classifier_version, CLASSIFIER_VERSION as i64);
-        // Both identifiers, because they mean different things: the version is the CODE, and the
-        // digest is the configuration a person edits. A row carrying only the first cannot tell two
-        // machines on the same version that decided the same `gh` line differently apart.
+        // Both identifiers: the version is the CODE, the digest the configuration a person edits.
         assert_eq!(row.policy_digest.as_deref(), Some("0123456789abcdef"));
         assert_eq!(row.human_verdict, None);
         assert_eq!(row.reviewed_at, None);
@@ -816,10 +735,8 @@ mod tests {
         assert_eq!(row.outcome_event, None);
     }
 
-    /// Every row is served to the review screen, so a secret on the command line or in what the
-    /// tool printed is redacted before it is stored, a huge response is cut with a marker, and the
-    /// input stays JSON the judge can parse back. The outcome still lands on its own decision:
-    /// both halves store the input the same way.
+    /// Secrets are redacted before storing, a huge response is cut with a marker, the input stays
+    /// JSON the judge can parse back, and the outcome still lands on its own decision.
     #[tokio::test]
     async fn a_stored_decision_is_redacted_and_capped() {
         let pool = test_pool().await;
@@ -873,7 +790,7 @@ mod tests {
         assert!(outcome.contains("[...]"), "a cut is marked");
     }
 
-    /// The ledger's whole point: one `Bash` call, its decision AND its outcome, on the same row.
+    /// One `Bash` call, its decision AND its outcome, on the same row.
     #[tokio::test]
     async fn record_outcome_joins_a_bash_calls_decision_and_result() {
         let pool = test_pool().await;
@@ -919,10 +836,8 @@ mod tests {
         chrono::DateTime::parse_from_rfc3339(row.outcome_at.as_deref().unwrap()).unwrap();
     }
 
-    /// Two pending decisions for the identical `(tool_name, tool_input)`, before either outcome
-    /// lands: the ordering has to pick between them, not just find "a" row. Outcomes arrive in the
-    /// same order the decisions were taken, so the first outcome belongs to the first decision and
-    /// the second to the second — never the reverse, which is what `DESC` used to produce.
+    /// Two pending decisions for the identical `(tool_name, tool_input)`: outcomes arrive in
+    /// decision order, so the first outcome belongs to the first decision.
     #[tokio::test]
     async fn record_outcome_matches_the_oldest_unfilled_decision_of_two_identical_ones() {
         let pool = test_pool().await;
@@ -999,10 +914,8 @@ mod tests {
         assert_eq!(second.outcome_event.as_deref(), Some("PostToolUseFailure"));
     }
 
-    /// The half of the invariant that keeps `record_outcome` from inventing evidence: a `real`-mode
-    /// run has no `shadow_decisions` row at all (`record_decision` is never called for it), so an
-    /// outcome arriving for one must record nothing — not fail, and not create a row that would
-    /// make `list_unreviewed`/`scoreboard` think a decision was taken when none was.
+    /// A `real`-mode run has no `shadow_decisions` row, so its outcome must record nothing: not
+    /// fail, and not create a row `list_unreviewed`/`scoreboard` would mistake for a decision.
     #[tokio::test]
     async fn an_outcome_with_no_matching_decision_records_nothing_and_does_not_fail() {
         let pool = test_pool().await;
@@ -1393,11 +1306,9 @@ mod tests {
         assert_eq!(decisions[0].human_verdict, None);
     }
 
-    /// `list_unreviewed` shows exactly what `shadow_readiness` counts toward promotion: unreviewed
-    /// decisions from `shadow`-mode runs, and nothing from a `worktree`-mode run, which was already
-    /// enforced and has no verdict left to collect.
+    /// `list_unreviewed` shows unreviewed decisions from `shadow`-mode runs only, never `worktree`.
     #[tokio::test]
-    async fn a_lista_de_revisao_so_mostra_o_que_conta_para_promocao() {
+    async fn the_review_list_only_shows_what_counts_towards_promotion() {
         let pool = test_pool().await;
         let shadow_run = insert_run_with_mode(&pool, "project-a", "shadow").await;
         let worktree_run = insert_run_with_mode(&pool, "project-a", "worktree").await;
@@ -1451,11 +1362,7 @@ mod tests {
                 .await
                 .unwrap();
 
-        // The replay must change nothing AND report that it changed nothing: `post_shadow_verdict`
-        // turns `Ok(false)` into 404, which is the behaviour its own comment already promises.
-        // Before the `human_verdict IS NULL` guard this returned true, answered 204, and moved
-        // `reviewed_at` — so a double click rewrote when the decision was judged, and a correction
-        // destroyed the original instant with no trace that there had been one.
+        // A replay must change nothing AND report so: `post_shadow_verdict` turns `Ok(false)` into 404.
         assert!(!set_verdict(&pool, id, "reject").await.unwrap());
         let after: (Option<String>, Option<String>) =
             sqlx::query_as("SELECT human_verdict, reviewed_at FROM shadow_decisions WHERE id = ?")
@@ -1466,7 +1373,7 @@ mod tests {
         assert_eq!(after, first);
         assert_eq!(after.0.as_deref(), Some("approve"));
 
-        // An unknown id is the other honest `false`, and the handler answers it the same way.
+        // An unknown id is also `false`.
         assert!(!set_verdict(&pool, id + 999, "approve").await.unwrap());
     }
 
@@ -1476,7 +1383,7 @@ mod tests {
         assert!(!class_ready(9, 9));
         // Exactly at the floor, unanimous.
         assert!(class_ready(10, 10));
-        // Exactly at the rate — 19/20 is 95%, the boundary the gate is decided on.
+        // Exactly at the rate: 19/20 is 95%.
         assert!(class_ready(20, 19));
         // Just under: 18/20 is 90%.
         assert!(!class_ready(20, 18));
@@ -1527,9 +1434,7 @@ mod tests {
         let pool = test_pool().await;
         let run = insert_run_with_mode(&pool, "project-a", "shadow").await;
 
-        // Historical classifier versions can leave one action class carrying more than one
-        // decision. Both row-groups independently clear the review bar, but they are still evidence
-        // for one exercised class.
+        // Two classifier versions leave one class with two decisions; still one exercised class.
         for _ in 0..10 {
             insert_shadow(&pool, run, "read-local", "allow", Some("approve")).await;
             insert_shadow(&pool, run, "read-local", "pending_approval", Some("reject")).await;
@@ -1735,8 +1640,7 @@ mod tests {
         assert!(!promotable(1, 2, 0));
     }
 
-    /// A class with withheld (`pending_approval`) decisions but none of them reviewed is not ready:
-    /// the allow-side evidence says nothing about whether the withholds were right.
+    /// A class with withheld (`pending_approval`) decisions but none reviewed is not ready.
     #[tokio::test]
     async fn class_with_unreviewed_pending_approval_is_not_ready() {
         let pool = test_pool().await;
@@ -1781,9 +1685,7 @@ mod tests {
         assert_eq!(readiness.get("project-a").copied(), Some((1, 1, 0)));
     }
 
-    /// The promotion bar exists to say the classifier has been checked against enough real
-    /// variety. One command looped ten times and bulk-approved is one thing checked ten times, and
-    /// counting rows let exactly that unlock active mode.
+    /// One command looped ten times and bulk-approved is one action checked, not ten.
     #[tokio::test]
     async fn repeating_one_action_does_not_earn_promotion() {
         let pool = test_pool().await;
@@ -1811,9 +1713,7 @@ mod tests {
         assert!(!promotable(0, 1, 0));
     }
 
-    /// A person disagreeing about an action means the classifier does not handle it, however many
-    /// times it was also approved. Counting agreements per row let a later approval cancel out an
-    /// earlier rejection of the very same command.
+    /// A disagreement about an action stands however many times it was also approved.
     #[tokio::test]
     async fn an_action_ever_rejected_never_counts_as_agreement() {
         let pool = test_pool().await;
@@ -1843,13 +1743,8 @@ mod tests {
         assert_eq!(readiness.get("project-a").copied(), Some((0, 1, 0)));
     }
 
-    /// The window between the classifier change and the migration, and the reason it is harmless.
-    ///
-    /// Rows written before `policy_digest` existed carry NULL, and the reader counts distinct
-    /// digests rather than grouping by them — so those rows go on counting toward review and
-    /// agreement exactly as they always did. Under a `GROUP BY` they would have formed an orphan
-    /// pocket that never reaches ten reviews and never promotes anything, which is the shape of the
-    /// bug this test exists to keep out.
+    /// Rows with a NULL `policy_digest` keep counting toward review and agreement: the reader counts
+    /// distinct digests rather than grouping by them, which would orphan those rows.
     #[tokio::test]
     async fn rows_with_no_digest_still_count_toward_promotion() {
         let pool = test_pool().await;
@@ -1877,8 +1772,7 @@ mod tests {
             insert_shadow(&pool, worktree_run, "read-local", "allow", Some("approve")).await;
         }
 
-        // Promotion out of shadow is earned by shadow evidence; an enforced worktree decision was
-        // never a hypothetical the human could have overruled, so it must not count toward the bar.
+        // An enforced worktree decision must not count toward the bar.
         assert_eq!(
             shadow_readiness(&pool).await.unwrap().get("project-a"),
             None

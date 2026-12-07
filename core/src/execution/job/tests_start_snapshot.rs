@@ -13,7 +13,6 @@ const GRAPH: &str = "nodes:\n  - {id: plan, type: agent, tool: claude, model: op
 const EDITED_GRAPH: &str = "nodes:\n  - {id: plan, type: agent}\n  - {id: other, type: agent}\nedges:\n  - {from: plan, to: other}\n";
 
 /// Pins `bundle` for the project `nucleos` in the settings store, as `workflows::install` would.
-/// The caller holds the settings (`Home::new()`) for the whole test.
 fn pin_in_store(bundle: &crate::workflows::Bundle) {
     let mut pins = crate::project::rules::pins("nucleos").unwrap();
     crate::workflows::apply_install(&mut pins, bundle).unwrap();
@@ -155,7 +154,7 @@ async fn editing_the_bundle_after_start_does_not_change_the_running_job() {
     };
     let before = load_graph(&pool, job_id).await.unwrap();
 
-    // Edit the library graph and re-pin it (spec 12.3): a new bundle hash, a new graph.
+    // Edit the library graph and re-pin it: a new bundle hash, a new graph.
     std::fs::write(bundle_dir.join("graph.yaml"), EDITED_GRAPH).unwrap();
     let edited = crate::workflows::read_bundle(&bundle_dir, "dev", "1.0")
         .unwrap()

@@ -38,11 +38,12 @@ import {
   Skeleton,
   StaleNote,
   StateBadge,
+  StateView,
   Tabs,
   TabsContent,
   TabsList,
   TabsTrigger,
-  Teach,
+  Tip,
   Section,
   useUndoable,
 } from "../ui";
@@ -69,14 +70,11 @@ import { DAEMON_NAME } from "../copy";
  * **The page is a room**, full-bleed: the stage and the orb behind, the captions in the middle, a
  * dock along the bottom, and the archive (memos, dictations, configuration) in a drawer.
  *
- * **The spoken conversation is not the dictation.** The dictation and the microphone in a chat's
- * composer turn speech into TEXT and hand it over - a dictation is pasted by the host, and the chat's
- * microphone fills the box you were about to type in. Both leave the words in front of somebody
- * before anything is sent, which is the right shape THERE: a misheard sentence is editable. The
- * conversation is the other thing, and it is here because the owner put it here on 2026-09-19: a
- * spoken turn goes out as it was heard, and the answer comes back out loud. Which conversation it
- * belongs to is `data/voice-chat.ts`'s whole subject - one dedicated chat, reused, because the
- * daemon refuses a turn that names none.
+ * **The spoken conversation is not the dictation.** The dictation and a chat's microphone turn
+ * speech into TEXT that somebody can edit before it is sent. The conversation sends a spoken turn
+ * as it was heard, and the answer comes back out loud. Which chat it belongs to is
+ * `data/voice-chat.ts`'s subject: one dedicated chat, reused, because the daemon refuses a turn
+ * that names none.
  */
 
 /** One derived sentence for the page header. */
@@ -97,7 +95,7 @@ function headline(
   return `armed: ${plural(memos.length, "memo")}, ${plural(dictations.length, "dictation")}`;
 }
 
-// Hovering the rail link warms the configuration the page opens with (#7).
+// Hovering the rail link warms the configuration the page opens with.
 registerPrefetcher("/voice", (qc) =>
   qc.prefetchQuery({ queryKey: keys.voice.config, queryFn: () => apiFetch<VoiceConfigView>("/voice/config"), staleTime: 5_000 }),
 );
@@ -225,10 +223,12 @@ export function Voice() {
       <div className="voice-room-top">
         <PageHeader
           title="Voice"
-          headline={headline(config.data, memos.data, dictations.data, hotkeyConflicts, hotkeyRegisterFailed)}
           actions={
             <>
-              <ConversationBadge phase={voice.phase} />
+              {/* The one-sentence reading of the pillar is on demand, not a line under the title. */}
+              <span title={headline(config.data, memos.data, dictations.data, hotkeyConflicts, hotkeyRegisterFailed)}>
+                <ConversationBadge phase={voice.phase} />
+              </span>
               {/* A plain button and not the `Button` primitive: focus has to come back to it, which
                   takes a ref. The counts are spelled out in the label because, drawn beside the word,
                   they would be announced as "Archive2 memos". */}
@@ -277,7 +277,13 @@ export function Voice() {
         </div>
 
         <div className="voice-dock-capture" role="group" aria-label="Capture">
-          <PhaseBadge phase={phase} registerFailed={hotkeyRegisterFailed} />
+          <div className="voice-capture-head">
+            <span className="voice-capture-label">Capture</span>
+            {armed && phase === "idle" && (
+              <Tip name="About capture" tip="Dictation is pasted into the app in focus. A memo is saved as a note." />
+            )}
+            <PhaseBadge phase={phase} registerFailed={hotkeyRegisterFailed} />
+          </div>
           {hotkeysUnavailable === null ? (
             <HotkeyConflictNote failed={hotkeyConflicts} registerFailed={hotkeyRegisterFailed} />
           ) : (
@@ -308,6 +314,7 @@ export function Voice() {
           memos={memos}
           dictations={dictations}
           deleteMemo={deleteMemo}
+          onCapture={pressCapture}
           onClose={closeArchive}
         />
       )}
@@ -329,12 +336,14 @@ function Archive({
   memos,
   dictations,
   deleteMemo,
+  onCapture,
   onClose,
 }: {
   config: ReturnType<typeof useVoiceConfig>;
   memos: ReturnType<typeof useMemos>;
   dictations: ReturnType<typeof useDictations>;
   deleteMemo: ReturnType<typeof useDeleteMemo>;
+  onCapture: (memo: boolean) => void;
   onClose: () => void;
 }) {
   return (
@@ -351,10 +360,10 @@ function Archive({
             <TabsTrigger value="configuration">Configuration</TabsTrigger>
           </TabsList>
           <TabsContent value="memos">
-            <MemoList memos={memos} deleteMemo={deleteMemo} />
+            <MemoList memos={memos} deleteMemo={deleteMemo} onStartMemo={() => onCapture(true)} />
           </TabsContent>
           <TabsContent value="dictations">
-            <DictationList dictations={dictations} />
+            <DictationList dictations={dictations} onStartDictation={() => onCapture(false)} />
           </TabsContent>
           <TabsContent value="configuration">
             <ConfigReadout config={config} />
@@ -419,8 +428,7 @@ const VOICE_YAML_PATH = "~/.nucleos/voice.yaml";
 function NotArmed() {
   return (
     <div className="voice-notarmed">
-      <Quiet says="no transcriber is set up: spoken turns cannot be understood yet" />
-      <Teach title="Voice needs a transcriber">
+      <Quiet says="Voice needs a transcriber">
         <p>
           Voice turns your speech into text with a transcriber program that runs on this machine. None is
           set up yet, so the talk and capture buttons are hidden.
@@ -443,7 +451,7 @@ function NotArmed() {
             succeeding.
           </p>
         </details>
-      </Teach>
+      </Quiet>
     </div>
   );
 }
@@ -461,14 +469,13 @@ export function validateVoiceSearch(search: Record<string, unknown>): { talk?: n
  * Acts on the chord's stamp once, through `press` — the button's own path, so the chord opens the
  * conversation before the microphone exactly as a click does.
  *
- * Waits for the configuration rather than acting on its absence: arriving from another page, the
- * stamp lands before `armed` has answered, and treating "not answered yet" as "not armed" would
- * swallow the one press that brought the person here. Once it has answered, an unarmed page consumes
- * the stamp and does nothing — the panel already says why, in place of the button.
+ * Waits for the configuration: the stamp can land before `armed` has answered, and treating "not
+ * answered yet" as "not armed" would swallow the press. Once answered, an unarmed page consumes the
+ * stamp and does nothing.
  *
  * The stamp is removed from the address as it is consumed, so a reload or a Back does not start a
- * conversation nobody asked for this time. The consumed value is remembered as well, because clearing
- * the address is itself a navigation and this effect sees the old stamp again before it lands.
+ * conversation. The consumed value is remembered too, because clearing the address is itself a
+ * navigation and this effect sees the old stamp again before it lands.
  */
 function useChordRequest(armed: boolean | undefined, press: () => Promise<void>) {
   const navigate = useNavigate();
@@ -497,13 +504,9 @@ function ConversationBadge({ phase }: { phase: ConversationView["phase"] }) {
 /**
  * Why a listening microphone has opened no turn.
  *
- * `flat` deliberately states a fact and asks nothing. It used to read "the microphone hears nothing —
- * is it muted, or the wrong one?", which is a diagnosis, and it appeared in an ordinary quiet room
- * four seconds after switching on — measured on 2026-09-19. The cause is a measurement floor rather
- * than a bad threshold: `energyOf` bottoms out at -50 dBFS, and a quiet room with a desk microphone
- * sits at about that, so the number genuinely cannot tell a silent room from a dead device. A sentence
- * that claims otherwise is wrong four times out of five; one that reports the silence is right either
- * way, and is still the clue somebody needs when the device really is muted.
+ * `flat` deliberately states a fact and asks nothing: `energyOf` bottoms out at -50 dBFS and a quiet
+ * room with a desk microphone sits at about that, so the number cannot tell a silent room from a
+ * dead device. A diagnosis would be wrong most of the time; reporting the silence is right either way.
  */
 const SILENCE_SENTENCES: Record<SilenceReason, string> = {
   noMicrophone: "the microphone is not sending any sound",
@@ -513,7 +516,7 @@ const SILENCE_SENTENCES: Record<SilenceReason, string> = {
 };
 
 /**
- * Push-to-talk on Space, held, while the conversation is on — the owner's choice of 2026-10-18.
+ * Push-to-talk on Space, held, while the conversation is on.
  *
  * On the window rather than on a control, so it works wherever focus sits on this page, except where
  * Space is text. `preventDefault` on both edges is not tidiness: with focus on the Stop button, Space
@@ -660,7 +663,7 @@ function CaptureButtons({
       <>
         <div className="voice-capture-buttons">
           {/* Secondary on purpose: "Start talking" is the room's one primary action. These two are the
-              other ways to capture speech, and the hint below says how they differ. */}
+              other ways to capture speech, and the Tip beside the label says how they differ. */}
           <Button disabled={pending} onMouseDown={keepFocus} onClick={() => onPress(false)}>
             Start dictation
             {hotkey !== "" && (
@@ -678,7 +681,6 @@ function CaptureButtons({
             )}
           </Button>
         </div>
-        <p className="voice-capture-hint">Dictation is pasted into the app in focus. A memo is saved as a note.</p>
       </>
     );
   }
@@ -704,13 +706,10 @@ function CaptureOutcomeNote({ outcome }: { outcome: CaptureOutcome | null }) {
   if (outcome === null) return null;
   if (outcome.kind === "silent") {
     /**
-     * A `204` is the one success-family status in this shell that is a negative
-     * answer — see `data/voice.ts`'s header — so it is named rather than left as
-     * the silence of a successful mutation. It is an absence and not a fault,
-     * which is why it is a `Quiet` rather than an `ErrorNote`: nothing failed,
-     * there was simply nothing there. `announce` is the `role="status"` the
-     * hand-rolled line carried, and it is right here for the reason the prop
-     * exists — this line is the answer to the stop the reader just pressed.
+     * A `204` is the one success-family status in this shell that is a negative answer (see
+     * `data/voice.ts`'s header), so it is named. It is an absence and not a fault, hence a `Quiet`
+     * rather than an `ErrorNote`. `announce` is right because this line answers the stop the
+     * reader just pressed.
      */
     return (
       <Quiet
@@ -820,7 +819,10 @@ function ConfigReadout({ config }: { config: ReturnType<typeof useVoiceConfig> }
               </dd>
             </div>
           </dl>
-          <p className="voice-config-prompt-label">cleanup prompt</p>
+          <p className="voice-config-prompt-label">
+            cleanup prompt
+            <Tip name="About the cleanup prompt" tip="Read from ~/.nucleos/voice.yaml: the literal text this pillar uses, not a path to the file it comes from." />
+          </p>
           <p className="voice-config-prompt">{data.cleanup_prompt}</p>
           {data.hints.length > 0 && (
             <ul className="voice-hints">
@@ -829,10 +831,6 @@ function ConfigReadout({ config }: { config: ReturnType<typeof useVoiceConfig> }
               ))}
             </ul>
           )}
-          <p className="voice-config-source">
-            Read from <code>~/.nucleos/voice.yaml</code>: the prompt above is the literal text this pillar
-            uses, not a path to the file it comes from.
-          </p>
         </>
       )}
     </Panel>
@@ -853,11 +851,13 @@ function ConfigError({ error }: { error: unknown }) {
 function MemoList({
   memos,
   deleteMemo,
+  onStartMemo,
 }: {
   memos: ReturnType<typeof useMemos>;
   deleteMemo: ReturnType<typeof useDeleteMemo>;
+  onStartMemo: () => void;
 }) {
-  // Deleting a memo hides it at once and commits after the undo window (#5), so a slip of the
+  // Deleting a memo hides it at once and commits after the undo window, so a slip of the
   // finger is undone with one press instead of being guarded by an "are you sure" step.
   const [hidden, setHidden] = useState<ReadonlySet<number>>(() => new Set());
   const undoable = useUndoable();
@@ -883,9 +883,13 @@ function MemoList({
     <>
       {rows !== undefined && rows.length === 0 ? (
         <Section label="Memos">
-          <Quiet says="no memos yet">
-            <p>A memo is a capture that stays a note: use Start memo, or press the memo hotkey from anywhere.</p>
-          </Quiet>
+          <StateView
+            kind="empty"
+            size="inline"
+            title="No memos yet"
+            detail="A memo is a capture that stays a note"
+            action={<Button onClick={onStartMemo}>Start memo</Button>}
+          />
         </Section>
       ) : (
     <Panel title="Memos" aside={<Count n={rows?.length} />}>
@@ -922,7 +926,13 @@ function DeleteMemoError({ error }: { error: unknown }) {
   return <ErrorNote>the {DAEMON_NAME} is not responding: that memo was not deleted</ErrorNote>;
 }
 
-function DictationList({ dictations }: { dictations: ReturnType<typeof useDictations> }) {
+function DictationList({
+  dictations,
+  onStartDictation,
+}: {
+  dictations: ReturnType<typeof useDictations>;
+  onStartDictation: () => void;
+}) {
   const rows = dictations.data;
   const stale = dictations.isError && rows !== undefined;
 
@@ -930,9 +940,13 @@ function DictationList({ dictations }: { dictations: ReturnType<typeof useDictat
     <>
       {rows !== undefined && rows.length === 0 ? (
         <Section label="Dictations">
-          <Quiet says="no dictations yet">
-            <p className="voice-note">A dictation is a capture that gets pasted where you were typing: use Start dictation, or press the dictation hotkey from anywhere.</p>
-          </Quiet>
+          <StateView
+            kind="empty"
+            size="inline"
+            title="No dictations yet"
+            detail="A dictation is pasted where you were typing"
+            action={<Button onClick={onStartDictation}>Start dictation</Button>}
+          />
         </Section>
       ) : (
     <Panel title="Dictations" variant="dim" aside={<Count n={rows?.length} />}>

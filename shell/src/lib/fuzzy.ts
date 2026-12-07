@@ -1,5 +1,5 @@
 /**
- * Fuzzy matching for the command menu (#3).
+ * Fuzzy matching for the command menu.
  *
  * `fuzzyScore` returns `null` for no match, else a score (higher is better): a subsequence match,
  * rewarding consecutive runs, word starts and an early first hit. Case-insensitive. A plain

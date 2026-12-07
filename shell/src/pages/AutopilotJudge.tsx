@@ -31,10 +31,12 @@ import {
   Inset,
   Modal,
   Panel,
-  Quiet,
+  Skeleton,
+  StateView,
+  Tip,
   RefusalNote,
   RelativeTime,
-  Section,
+  useDelayedLoading,
 } from "../ui";
 
 /**
@@ -53,9 +55,9 @@ const MODE_LABEL: Record<JudgeMode, string> = {
 
 /** How the current mode reads in a sentence. The daemon's values (`off/observe/enforce`) are unchanged. */
 const MODE_NOW: Record<JudgeMode, string> = {
-  off: "off",
-  observe: "watching in shadow",
-  enforce: "acting",
+  off: "Off",
+  observe: "Watching in shadow",
+  enforce: "Acting",
 };
 
 /**
@@ -107,6 +109,11 @@ export function DecisionDialog({
   );
 }
 
+/** Whole percent of reviewed actions that agreed; 0 when nothing is reviewed. */
+function agreedPercent(reviewed: number, agree: number): number {
+  return reviewed === 0 ? 0 : Math.round((agree / reviewed) * 100);
+}
+
 export function JudgePanel({
   projectId,
   project,
@@ -119,10 +126,11 @@ export function JudgePanel({
   /** The change waiting on its dialog: only the two that cost something outside the app open one. */
   const [asking, setAsking] = useState<"observe" | "enforce" | null>(null);
   const prereqId = useId();
+  const showSkeleton = useDelayedLoading(projectId !== null && status.data === undefined && !status.isError);
   if (projectId === null) {
     return (
       <Panel title="Judge">
-        <Quiet says="Choose a project above." />
+        <p className="ap-note">Choose a project above.</p>
       </Panel>
     );
   }
@@ -132,31 +140,47 @@ export function JudgePanel({
   const enforceShut = !active || readiness?.ready !== true;
   const busy = setJudge.isPending;
   // What stands between the owner and the third segment, said under the control it locks.
+  // Values, not sentences: the rule behind them rides in the line's title.
   const needs: string[] = [];
-  if (!active) needs.push("an active project");
+  if (!active) needs.push("Needs an active project");
   if (readiness?.ready !== true) {
     needs.push(
-      `${READINESS_MIN_REVIEWED} reviewed at ${READINESS_MIN_AGREE_PERCENT}% agreement` +
-        (readiness === undefined ? "" : ` (${readiness.reviewed} reviewed so far, ${readiness.agree} agreed)`),
+      readiness === undefined
+        ? `0/${READINESS_MIN_REVIEWED} reviewed`
+        : `${readiness.reviewed}/${READINESS_MIN_REVIEWED} reviewed · ${agreedPercent(readiness.reviewed, readiness.agree)}% agreed`,
     );
   }
+  const rule = `Letting the judge act needs an active project and ${READINESS_MIN_REVIEWED} reviewed at ${READINESS_MIN_AGREE_PERCENT}% agreement`;
   const apply = (mode: JudgeMode) => setJudge.mutate({ project_id: projectId, judge: mode });
   return (
     <Panel title="Judge" aside={<span className="ap-project-name">{projectId}</span>}>
-      <p className="ap-note">
-        A model asked about each tool call the classifier left open. Watching in shadow sends each
-        such call to TypeSafe ({TYPESAFE_LEAVES}) and changes nothing; letting it act lets its
-        answer stand, except for the classes and guards it may refuse but never approve.{" "}
-        {TYPESAFE_DEFINITION}
-      </p>
       {status.isError && status.data === undefined && (
-        <ErrorNote>Could not reach the {DAEMON_NAME}: nothing is known about the judge.</ErrorNote>
+        <StateView
+          kind="error"
+          size="inline"
+          title={`Could not reach the ${DAEMON_NAME}`}
+          detail="Nothing is known about the judge"
+        />
       )}
-      {current !== undefined && (
-        <p className="ap-reason">
-          The judge is <strong>{MODE_NOW[current]}</strong> for {projectId}.
-        </p>
-      )}
+      {showSkeleton && <Skeleton label="Reading the judge" variant="block" height="2.75rem" />}
+      <p className="ap-reason">
+        Mode{current === undefined ? null : <> <strong>{MODE_NOW[current]}</strong></>}{" "}
+        <Tip
+          persist
+          name="About the judge"
+          tip={
+            <>
+              A model asked about each tool call the classifier left open. Watching in shadow sends each
+              such call to TypeSafe ({TYPESAFE_LEAVES}) and changes nothing; letting it act lets its
+              answer stand, except for the classes and guards it may refuse but never approve.{" "}
+              {TYPESAFE_DEFINITION}{" "}
+              {/* Review item E(i): the setting is photographed onto each run at launch (D2). */}
+              A change here reaches this project&rsquo;s next runs; runs already working keep the
+              setting they started with. <span id="judge-residual-risk">{JUDGE_RESIDUAL_RISK}</span>
+            </>
+          }
+        />
+      </p>
       <div className="ap-judge-control">
         {/* One switch, the project switch's shape: the current mode is pressed, never disabled, and
             a mode that is not open says why right under the control. */}
@@ -203,17 +227,12 @@ export function JudgePanel({
           </button>
         </div>
         {enforceShut && (
-          <p id={prereqId} className="ap-reason">
-            Letting the judge act needs {needs.join(" and ")}.
+          <p id={prereqId} className="ap-reason" title={rule}>
+            {needs.join(" · ")}
           </p>
         )}
       </div>
       {setJudge.isError && <JudgeRefusal error={setJudge.error} />}
-      {/* Review item E(i): the setting is photographed onto each run at launch (D2). */}
-      <p className="ap-note">
-        A change here reaches this project's next runs; runs already working keep the setting they
-        started with.
-      </p>
       {/* Review item G: fails closed (the classifier decides alone), and would otherwise be silent. */}
       {status.data?.rules_error != null && (
         <ErrorNote>
@@ -222,10 +241,11 @@ export function JudgePanel({
       )}
       {readiness !== undefined && (
         <>
-          <p className="ap-note">
-            {readiness.reviewed} distinct actions reviewed, {readiness.agree} agreed. Letting it act
-            needs {READINESS_MIN_REVIEWED} at {READINESS_MIN_AGREE_PERCENT}%, on an active project.
-          </p>
+          {readiness.ready && (
+            <p className="ap-note" title={rule}>
+              {readiness.reviewed}/{READINESS_MIN_REVIEWED} reviewed · {agreedPercent(readiness.reviewed, readiness.agree)}% agreed
+            </p>
+          )}
           {readiness.by_class.length > 0 && (
             <dl className="ap-decision-facts" aria-label="Agreement by class">
               {readiness.by_class.map((row) => (
@@ -240,9 +260,6 @@ export function JudgePanel({
           )}
         </>
       )}
-      <p className="ap-note" id="judge-residual-risk">
-        {JUDGE_RESIDUAL_RISK}
-      </p>
       <DecisionDialog
         open={asking === "observe"}
         onOpenChange={(open) => !open && setAsking(null)}
@@ -288,17 +305,19 @@ export function JudgeReviewPanel({ projectId }: { projectId: string | null }) {
   const verdicts = useJudgeVerdicts(projectId);
   const answer = useSetJudgeVerdict();
   const rows = verdicts.data ?? [];
-  // An empty queue is a quiet line, like the other review panels, not a panel with a zero in it.
+  const showSkeleton = useDelayedLoading(projectId !== null && verdicts.data === undefined && !verdicts.isError);
+  // An empty queue is one inline state, like the other review panels, not a panel with a zero in it.
   if (projectId !== null && verdicts.data !== undefined && rows.length === 0) {
     return (
-      <Section label="Judge verdicts">
-        <Quiet says="No verdict of the judge is waiting for you." />
-      </Section>
+      <Panel title="Judge verdicts">
+        <p className="ap-note">No verdict of the judge is waiting for you.</p>
+      </Panel>
     );
   }
   return (
     <Panel title="Judge verdicts" aside={<Count n={projectId === null ? undefined : rows.length} />}>
-      {projectId === null && <Quiet says="Choose a project above." />}
+      {projectId === null && <p className="ap-note">Choose a project above.</p>}
+      {showSkeleton && <Skeleton label="Reading the verdicts" variant="cards" count={1} gridClassName="ap-list" height="9rem" />}
       {rows.length > 0 && (
         <ul className="ap-list" aria-label="Judge verdicts">
           {rows.map((verdict) => (

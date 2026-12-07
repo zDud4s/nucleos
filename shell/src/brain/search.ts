@@ -6,6 +6,8 @@ export interface BrainSearch {
   view: BrainView;
   /** `note:<id>` | `knowledge:<id>`, already checked by `parseItem`. */
   item?: string;
+  /** An area slug; kept only on the areas view. */
+  area?: string;
 }
 
 /**
@@ -13,7 +15,7 @@ export interface BrainSearch {
  *
  * `capture` is the stamp a shortcut puts in the address to say "take a note now": a number or
  * nothing, as `validateVoiceSearch` does for `talk` — anything else is the same as not asking.
- * `view` is `list` unless it says `graph`. `item` is kept only when `parseItem` accepts it, so a
+ * `view` is `list` unless it says `graph` or `areas`; `area` rides only with `areas`. `item` is kept only when `parseItem` accepts it, so a
  * malformed one (`knowledge:abc`) is dropped rather than opening a panel for nothing.
  */
 export function validateBrainSearch(search: Record<string, unknown>): BrainSearch {
@@ -24,6 +26,7 @@ export function validateBrainSearch(search: Record<string, unknown>): BrainSearc
   }
   const item = parseItem(search.item);
   if (item !== null) out.item = formatItem(item);
+  if (out.view === "areas" && typeof search.area === "string" && search.area !== "") out.area = search.area;
   return out;
 }
 

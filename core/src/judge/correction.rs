@@ -1,7 +1,7 @@
 //! §spec autopilot-juiz-resolve-bloqueios
 //!
-//! Spec E4: a completed worktree run whose gate failed, and the correction, which is one more
-//! turn in the same conversation and tree, with a clock of its own (D6). This file owns the
+//! A completed worktree run whose gate failed, and the correction, which is one more
+//! turn in the same conversation and tree, with a clock of its own. This file owns the
 //! questions about a whole LINEAGE that decide whether a correction may happen.
 
 use sqlx::{SqliteConnection, SqlitePool};
@@ -10,7 +10,7 @@ use crate::judge::JudgeMode;
 use crate::judge::resolve::{self, Asked, Event, Outcome, Subject};
 use crate::state::AppState;
 
-/// Spec D6, condition 2 (S2): any trace in the WHOLE lineage of an approved risky action or of
+/// Condition 2: any trace in the WHOLE lineage of an approved risky action or of
 /// git, as the reason a correction goes to the owner, or `None`.
 ///
 /// - ANY `action_grants` row, whatever its class or state: grants exist only for risky actions
@@ -66,8 +66,8 @@ pub async fn lineage_trace_on(
     }))
 }
 
-/// Spec D6, condition 8 (S8): whether any run of the lineage read a stranger's words. No
-/// worktree run consults the mark today (spec §1.2), so the judge consults it itself: an
+/// Condition 8: whether any run of the lineage read a stranger's words. No
+/// worktree run consults the mark today, so the judge consults it itself: an
 /// automatic continuation, with nobody watching, of a session that may have read a stranger is
 /// exactly the case to hand to the owner.
 pub async fn lineage_read_untrusted(pool: &SqlitePool, root: i64) -> sqlx::Result<bool> {
@@ -79,7 +79,7 @@ pub async fn lineage_read_untrusted(pool: &SqlitePool, root: i64) -> sqlx::Resul
     .await
 }
 
-/// Spec D6, condition 7: the project's corrections in the last 24 hours. A rolling day rather
+/// Condition 7: the project's corrections in the last 24 hours. A rolling day rather
 /// than a calendar one: no timezone to choose, and no midnight at which six can happen in an
 /// hour.
 pub async fn corrections_in_last_day_on(
@@ -96,7 +96,7 @@ pub async fn corrections_in_last_day_on(
     .await
 }
 
-/// The E4's `judge_resolutions` row, written INLINE and not by `record_later`: the E4 is already
+/// The correction's `judge_resolutions` row, written INLINE and not by `record_later`: it is already
 /// detached, there is no hook response to keep fast, and a reader right after it finds the row.
 async fn settle(pool: &SqlitePool, row: resolve::ResolutionRow) {
     if let Err(error) = resolve::record(pool, &row).await {
@@ -104,7 +104,7 @@ async fn settle(pool: &SqlitePool, row: resolve::ResolutionRow) {
     }
 }
 
-/// Spec D7: the resolver's own line when a failed gate goes to the owner. Never an edit of
+/// The resolver's own line when a failed gate goes to the owner. Never an edit of
 /// `worktree_gate_failed`, which went out before the E4 existed and which Telegram may already
 /// have forwarded.
 async fn needs_owner(pool: &SqlitePool, project_id: &str, run_id: i64, reason: &str) {
@@ -125,11 +125,11 @@ pub enum Refusal {
     /// A condition failed: the owner is told, with the reason.
     Owner(String),
     /// The resolver is no longer in enforce: nothing is corrected and no owner line is written
-    /// (spec D11), as in observe.
+    /// as in observe.
     Silent,
 }
 
-/// Spec D6, conditions 2 and 5 to 8, read AFTER the judge answered (S3): they read state that
+/// Conditions 2 and 5 to 8, read AFTER the judge answered: they read state that
 /// changes (the queue, the brakes, the switches, the ceiling), and reading them after a call that
 /// may take 10 s shortens the window between reading and acting. `None` when all hold.
 pub async fn refusal_before_the_transaction(
@@ -141,14 +141,14 @@ pub async fn refusal_before_the_transaction(
     let pool = &state.pool;
     // The resolver's setting once more: it was read before the judge, which may take 10 s, and the
     // owner may have moved it to observe or off meanwhile. Anything but enforce corrects nothing
-    // and writes no owner line, as the observe path does (spec D11).
+    // and writes no owner line, as the observe path does.
     if !matches!(
         crate::governance::autopilot::autopilot_judge_resolve_mode(pool, project_id).await,
         Ok(JudgeMode::Enforce)
     ) {
         return Some(Refusal::Silent);
     }
-    // 5: Active NOW. The E4 may fire hours after the launch, and launching work on a project the
+    // 5: Active NOW. The correction may fire hours after the launch, and launching work on a project the
     // owner took out of Active would be less cautious than today.
     if !matches!(
         crate::governance::autopilot::project_mode(pool, project_id).await,
@@ -223,7 +223,7 @@ type GateFailedRow = (
     Option<i64>,
 );
 
-/// Spec E4 (D6). Spawned by `spawn_run` after `observe_run`, only on the arm where the terminal
+/// Spawned by `spawn_run` after `observe_run`, only on the arm where the terminal
 /// write won with `completed` and the gate `failed` (not `errored`: that is the gate that did not
 /// run, not the code). Every way out is today's behaviour (the `worktree_gate_failed` line already
 /// out) plus, in enforce, one line of the resolver's own. Any failure falls back to the owner.
@@ -238,7 +238,7 @@ pub async fn after_gate_failed(state: AppState, run_id: i64, exit_code: i32) {
     .await
     .ok()
     .flatten();
-    // 1. D2's static checks: a worktree run, outside jobs and outside the resolver's lineages
+    // 1. The static checks: a worktree run, outside jobs and outside the resolver's lineages
     // (which is also condition 3: a finished run cannot join a resolution's lineage later).
     let Some((mode, None, Some(project_id), root, gate_output, successor)) = row else {
         return;
@@ -246,7 +246,7 @@ pub async fn after_gate_failed(state: AppState, run_id: i64, exit_code: i32) {
     if mode != "worktree" || resolve::is_resolution_lineage(pool, root).await {
         return;
     }
-    // The resolver's setting NOW, not the launch snapshot (S7): the snapshot exists so a run's
+    // The resolver's setting NOW, not the launch snapshot: the snapshot exists so a run's
     // rules do not change halfway through; here the run is over, and a correction is a new launch
     // that may come hours later. An unreadable setting is `off`.
     let now = crate::governance::autopilot::autopilot_judge_resolve_mode(pool, &project_id)
@@ -281,7 +281,7 @@ pub async fn after_gate_failed(state: AppState, run_id: i64, exit_code: i32) {
         }
         return;
     }
-    // 2. The judge, first (S3).
+    // 2. The judge, first.
     let asked = Asked {
         run_id,
         lineage_root_id: root,
@@ -301,7 +301,7 @@ pub async fn after_gate_failed(state: AppState, run_id: i64, exit_code: i32) {
     }
     match opinion {
         Some(Outcome::Correction) => {}
-        // D1: no answer is today's outcome, and today says nothing more than the gate's line.
+        // No answer is today's outcome, and today says nothing more than the gate's line.
         None => {
             settle(pool, row.settled(Outcome::Owner, false)).await;
             return;
@@ -364,7 +364,7 @@ pub async fn after_gate_failed(state: AppState, run_id: i64, exit_code: i32) {
 }
 
 /// How long a `completed` correction run may still be handing off to a successor, before the sweep
-/// takes it as the end of the chain (spec D6/D7). Every other terminal status is final at once.
+/// takes it as the end of the chain. Every other terminal status is final at once.
 const COMPLETED_GRACE: chrono::Duration = chrono::Duration::seconds(60);
 
 /// Whether a run completed so recently that its handoff may not have written the successor yet.
@@ -375,7 +375,7 @@ fn completed_within_grace(completed_at: Option<&str>) -> bool {
         .is_some_and(|at| chrono::Utc::now() - at.with_timezone(&chrono::Utc) < COMPLETED_GRACE)
 }
 
-/// Spec D6/D7: says, once, every correction whose chain ended any way but `completed`. The owner
+/// Says, once, every correction whose chain ended any way but `completed`. The owner
 /// has to know the automatic turn did not finish, whatever the reason. The chain's LATEST run
 /// decides: a parked correction goes on in its resume, a handed-off one in its successor, and both
 /// carry the lineage. A chain that completed with its gate failing already has its
@@ -403,7 +403,7 @@ pub async fn report_ended_corrections(pool: &SqlitePool) {
         let failed = match status.as_str() {
             // `completed` is only final once `spawn_handoff_if_needed` has had time to set the
             // successor: read at the instant of completion, the chain's latest run is still this
-            // one, and a successor that fails afterwards would never be reported (spec D6/D7).
+            // one, and a successor that fails afterwards would never be reported.
             "completed" if completed_within_grace(completed_at.as_deref()) => continue,
             "completed" => false,
             "failed" | "timed_out" | "cancelled" | "interrupted" => true,
@@ -506,7 +506,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Condition 2 (S2): ANY grant in the lineage, whatever its class or state, sends the case to
+    /// Condition 2: ANY grant in the lineage, whatever its class or state, sends the case to
     /// the owner, including one granted to a successor and not to the run that failed.
     #[tokio::test]
     async fn any_grant_in_the_lineage_goes_to_the_owner() {
@@ -524,7 +524,7 @@ mod tests {
         assert!(trace(&pool, root).await.unwrap().contains("42"));
     }
 
-    /// Condition 2 (S2): every git request of the lineage that was not rejected or cancelled,
+    /// Condition 2: every git request of the lineage that was not rejected or cancelled,
     /// by the lineage's runs or naming the tree's branch (a human request carries no run_id),
     /// sends the case to the owner; `rejected` and `cancelled` say nothing happened.
     #[tokio::test]
@@ -593,7 +593,7 @@ mod tests {
         }
     }
 
-    /// Condition 8 (S8): any run of the lineage that read a stranger's words.
+    /// Condition 8: any run of the lineage that read a stranger's words.
     #[tokio::test]
     async fn a_lineage_that_read_untrusted_text_is_seen() {
         let pool = pool().await;
@@ -635,7 +635,7 @@ mod tests {
         assert_eq!(count, 2);
     }
 
-    /// Spec D6: `judge_correction_failed` for every end of a correction that is not `completed`
+    /// `judge_correction_failed` for every end of a correction that is not `completed`
     /// (failed, a launch that failed, which is also `failed`, timed out, cancelled, interrupted by
     /// a restart), exactly once; nothing for `completed`, `superseded` (a person approved its park
     /// and the work goes on) or a correction still live.
@@ -698,7 +698,7 @@ mod tests {
         }
     }
 
-    /// Spec D6/D7: a correction run that has only just completed may still be handing off, so the
+    /// A correction run that has only just completed may still be handing off, so the
     /// sweep leaves it; once the grace has passed with no successor, the chain is over and is
     /// marked without a line.
     #[tokio::test]
@@ -755,7 +755,7 @@ mod tests {
         assert_eq!(lines, 0);
     }
 
-    /// Spec D6: a correction parked and resumed goes on in a later run of its lineage; the sweep
+    /// A correction parked and resumed goes on in a later run of its lineage; the sweep
     /// waits for THAT run, and says its failure once.
     #[tokio::test]
     async fn a_superseded_correction_whose_resume_fails_is_said_once() {

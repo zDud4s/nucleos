@@ -23,6 +23,48 @@ pub const DESCENT_FEED_KIND: &str = "work_tree_descent";
 /// Longest reason kept per refusal, in characters.
 const MAX_REASON_CHARS: usize = 500;
 
+/// Orders two `queued_at` values: strings and numbers compare among their own kind, an absent or
+/// other value sorts last.
+fn queued_at_order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => x.cmp(y),
+        (Value::Number(x), Value::Number(y)) => x
+            .as_f64()
+            .partial_cmp(&y.as_f64())
+            .unwrap_or(Ordering::Equal),
+        (Value::String(_) | Value::Number(_), _) => Ordering::Less,
+        (_, Value::String(_) | Value::Number(_)) => Ordering::Greater,
+        _ => Ordering::Equal,
+    }
+}
+
+/// The starts waiting in `manifest.extra["pending_starts"]` as `[{name, since, reason}]`, oldest
+/// `queued_at` first (a record without one goes last, by name). `since` is the record's `queued_at`
+/// and `reason` its `reason`; each is null when the record lacks it.
+pub fn pending_starts_view(manifest: &super::model::Manifest) -> Value {
+    let Some(pending) = manifest
+        .extra
+        .get("pending_starts")
+        .and_then(Value::as_object)
+    else {
+        return json!([]);
+    };
+    let mut rows: Vec<(&String, Value, Value)> = pending
+        .iter()
+        .map(|(name, record)| {
+            let field = |key: &str| record.get(key).cloned().unwrap_or(Value::Null);
+            (name, field("queued_at"), field("reason"))
+        })
+        .collect();
+    rows.sort_by(|a, b| queued_at_order(&a.1, &b.1).then_with(|| a.0.cmp(b.0)));
+    Value::Array(
+        rows.into_iter()
+            .map(|(name, since, reason)| json!({ "name": name, "since": since, "reason": reason }))
+            .collect(),
+    )
+}
+
 /// How a start was decided, for the record.
 pub struct StartShape<'a> {
     pub name: &'a str,

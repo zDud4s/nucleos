@@ -19,7 +19,22 @@
     },
     "stream_edits": {
       "default": true,
-      "description": "Whether a running turn's ack message is edited with the live text (`channels.stream_edits`\nin the plan). Absent = on; it only ever applies to a channel that declares `edit`.",
+      "description": "Whether a running turn's ack message is edited with the live text.\nAbsent = on; it only ever applies to a channel that declares `edit`.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "topics": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Category (`trabalho`, `verificacao`, `limpeza`, `falhas`, `outros`) to `conversation_ref`.\nA value here wins over the topic the daemon created.",
+      "type": "object"
+    },
+    "topics_auto": {
+      "default": true,
+      "description": "Whether the daemon creates the category topics itself. Absent = on.",
       "type": [
         "boolean",
         "null"

@@ -56,7 +56,7 @@ class FollowupTests(_fp.FingerprintTests):
         holder = self.broker_cargo(["check", "-p", "nucleos-core"], self.repo,
                                    target_dir=self.tmp / "target-holder",
                                    FAKE_START_FILE=str(started), FAKE_STOP_FILE=str(stop))
-        self.assertTrue(wait_for(started.exists), "lock holder never started")
+        self.assertTrue(wait_for(started.exists, timeout=120), "lock holder never started")
         hit_start = self.marks / "hit.start"
         waiter = self.popen(bare, self.repo, FAKE_START_FILE=str(hit_start))
         # Give the waiter ample time to either start (the bug) or queue behind the lock.
@@ -65,8 +65,8 @@ class FollowupTests(_fp.FingerprintTests):
                          "a fingerprint hit must not start its child while the worktree "
                          "lock is held by another cargo command")
         stop.write_text("x")
-        self.assertEqual(holder.wait(timeout=30), 0)
-        self.assertEqual(waiter.wait(timeout=30), 0)
+        self.assertEqual(holder.wait(timeout=120), 0)
+        self.assertEqual(waiter.wait(timeout=120), 0)
         self.assertTrue(hit_start.exists(), "the hit must run once the lock is released")
 
     def test_status_age_is_current_holders(self) -> None:

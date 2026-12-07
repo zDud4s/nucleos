@@ -1,4 +1,4 @@
-//! Rules of a docs branch (spec R6): the paths it may write and the states it may end in.
+//! Rules of a docs branch: the paths it may write and the states it may end in.
 
 /// The literal token that stands for the project's state dir in a docs branch's paths.
 const STATE_DIR_TOKEN: &str = "<state_dir>";
@@ -22,6 +22,19 @@ pub fn owned_glob_matches(glob: &str, path: &str) -> bool {
         return false;
     }
     owned_glob_segments_match(&glob, &path)
+}
+
+/// True when `file` is inside what a declared path owns: a glob match, or, for a bare directory
+/// (`shell`, `shell/`, no `*`), anything below it. Traversal is never owned.
+pub fn owns(glob: &str, file: &str) -> bool {
+    let glob = glob.replace('\\', "/");
+    let file = file.replace('\\', "/");
+    let dir = glob.trim_end_matches('/');
+    owned_glob_matches(dir, &file)
+        || (!dir.is_empty()
+            && !dir.contains('*')
+            && file.starts_with(&format!("{dir}/"))
+            && owned_glob_matches(&format!("{dir}/**"), &file))
 }
 
 fn owned_glob_segments_match(glob: &[&str], path: &[&str]) -> bool {
@@ -209,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn docs_path_refuses_the_ai_directory_itself_and_its_other_children() {
+    fn docs_path_refuses_the_state_dir_itself_and_its_other_children() {
         for path in [
             "<state_dir>",
             "<state_dir>/",

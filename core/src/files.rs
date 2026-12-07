@@ -7,8 +7,8 @@
 //!
 //! It matters more than an ordinary file browser would, because some of the names arriving here
 //! were chosen by whoever sent the mail an attachment was filed from, and are later read by an
-//! agent. That a person now also uploads their own files here changes who picked the name, never
-//! the rule: this folder is arranged through this module or not at all.
+//! agent. Who picked the name never changes the rule: this folder is arranged through this module
+//! or not at all.
 //!
 //! Deleting moves into a trash that lives BESIDE the root, never in it (see [`trash_for`]), so no
 //! route over the root can reach what was deleted and the only way back in is [`restore`] — which
@@ -60,10 +60,8 @@ pub fn root_for(data_local_dir: &Path) -> PathBuf {
 /// is streamed — reading back never needed the file to fit in memory.
 pub const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
 
-/// What this directory was called while mail attachments were the only thing in it.
-///
-/// Kept as a name rather than deleted with the old behaviour, because the directory it names is on
-/// somebody's disk with their filed mail in it.
+/// The legacy name of this directory (mail attachments only); `ensure_root` migrates it, because
+/// that directory is on somebody's disk with their filed mail in it.
 const FILED_MAIL_ROOT: &str = "mail";
 
 /// Creates the root if it is missing, and returns it canonicalised.
@@ -73,9 +71,8 @@ const FILED_MAIL_ROOT: &str = "mail";
 /// resolved children it actually contains, and the check would reject everything or — worse, if
 /// written the other way round — accept everything.
 ///
-/// The rename from `mail/` runs here, once, and only into a name nothing is using yet: mail filed
-/// before this folder grew past mail has to still be in it afterwards, or the feature arrives by
-/// hiding the user's files. A failed rename leaves the old directory alone and makes an empty new
+/// The rename from `mail/` runs here, once, and only into a name nothing is using yet: previously
+/// filed mail has to still be in the folder afterwards, or the user's files vanish. A failed rename leaves the old directory alone and makes an empty new
 /// one — recoverable by hand, which "helpfully" merging two trees would not be.
 pub fn ensure_root(data_local_dir: &Path) -> std::io::Result<PathBuf> {
     let root = root_for(data_local_dir);
@@ -369,8 +366,6 @@ pub fn write_file(
 
 /// Resolves a path that must name a file that is there, for handing its bytes back.
 ///
-/// Reading is the half this folder was missing: it accepted attachments from the day it existed and
-/// had no way to give one back, so the only route to a filed file was the file manager of the OS.
 /// The bytes are not read here — the caller streams them — because a folder that will carry
 /// whatever a person uploads must not have its ceiling set by how much of one file fits in memory.
 pub fn resolve_file(root: &Path, relative: &str) -> Result<PathBuf, PathError> {
@@ -555,13 +550,13 @@ fn size_of(target: &Path, metadata: &std::fs::Metadata) -> i64 {
 /// Moves a file, or a directory the caller has said out loud it wants gone with its contents, into
 /// the trash — and says what it moved, so the caller can offer to undo it.
 ///
-/// It used to remove, and nothing could bring a mistake back: this folder holds attachments that
-/// exist nowhere else once the mail body they came from has expired. A rename into a sibling
-/// directory costs the same as a removal and buys [`TRASH_RETENTION`] of second chances.
+/// Nothing could bring a plain removal back, and this folder holds attachments that exist nowhere
+/// else once the mail body they came from has expired. A rename into a sibling directory costs the
+/// same and buys [`TRASH_RETENTION`] of second chances.
 ///
-/// The two-step for a full directory stays exactly as it was, although the step it guarded is no
-/// longer irreversible. It was never only for a person: an agent that names the wrong folder should
-/// still have to repeat itself before a whole subtree leaves the place every other agent looks.
+/// The two-step for a full directory stays although the move is reversible: an agent that names the
+/// wrong folder should still have to repeat itself before a whole subtree leaves the place every
+/// other agent looks.
 ///
 /// **A failed move is an error, never a removal.** `rename` fails across volumes, on a file another
 /// process holds open, on a trash that went missing — and in every one of those the thing asked for

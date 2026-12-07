@@ -1,5 +1,5 @@
 //! Decisions a tree job asks its owner for: parking a branch on a question, and resuming it from
-//! the answer. Each one is a row of `decisions` (migration 0263).
+//! the answer. Each one is a row of `decisions`.
 //!
 //! `answer` only moves state: relaunching the node of a resumed branch is `open::answer_and_relaunch`,
 //! which every entry point that answers a decision calls. Both `park` and `answer` hold the job's
@@ -20,10 +20,17 @@ use super::engine::{self, apply_transition};
 use super::model::{Branch, Manifest};
 use super::store::{self, StoreError};
 
+/// How long an obsolete decision keeps suppressing the identical root question.
+const OBSOLETE_SUPPRESS_MINUTES: i64 = 10;
 pub const STATUS_OPEN: &str = "open";
 pub const STATUS_ANSWERED: &str = "answered";
+/// A question closed without an answer because it no longer applies; see `mark_obsolete`.
+pub const STATUS_OBSOLETE: &str = "obsolete";
 /// The `origin` of a row until somebody answers it, when the answering channel takes over.
 pub const ORIGIN_AGENT: &str = "agent";
+/// The `origin` of a decision a conductor session answered through the `decision_answer` MCP tool,
+/// distinct from the shell (`shell`), the owner and the `auto_default` timer.
+pub const ORIGIN_CONDUCTOR: &str = "conductor";
 
 const PARKED: &str = "parked";
 const FEED_KIND: &str = "work_tree_parked";
@@ -42,6 +49,89 @@ pub struct Decision {
     pub status: String,
 }
 
+/// Origins that never stand for the owner: the row's own default until somebody answers, and the
+/// automatic channels (the driver, the tree's orchestrator, the `auto_default` timer, a conflict
+/// resolver, the judge).
+const NON_OWNER_ORIGINS: &[&str] = &[
+    ORIGIN_AGENT,
+    "auto",
+    "driver",
+    "auto_default",
+    "resolver",
+    "judge",
+];
+
+/// THE predicate for "the owner answered": only a row that is `answered` by a human channel (the
+/// shell, the `decision_answer` MCP tool, the owner, telegram…) may hand an attempt ladder back as
+/// a fresh allowance. An open, obsolete (stale or superseded) or deleted decision, and one answered
+/// automatically, leave every ladder counter where it was. Every reset on a decision's status goes
+/// through here.
+pub fn is_owner_answer(decision: &Decision) -> bool {
+    decision.status == STATUS_ANSWERED
+        && decision
+            .origin
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|origin| !origin.is_empty() && !NON_OWNER_ORIGINS.contains(&origin))
+}
+
+/// [`is_owner_answer`] for the decision `id`; a decision that is gone is not an owner's answer.
+pub async fn owner_answered(pool: &SqlitePool, id: &str) -> Result<bool, String> {
+    let found: Option<Decision> = sqlx::query_as(
+        "SELECT id, tree_id, node_id, question, answer, origin, at, status FROM decisions \
+         WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(found.as_ref().is_some_and(is_owner_answer))
+}
+
+/// The `seq` of the node's latest `decision-<id>` launch whose decision the owner really answered,
+/// or 0. A launch an automatic answer, a stale decision or a deleted one started is skipped: the
+/// attempt ladders count the links after this seq.
+pub async fn last_owner_answer_seq(pool: &SqlitePool, node_id: &str) -> Result<i64, String> {
+    let launches: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT seq, key FROM tree_launches WHERE node_id = ? AND key LIKE 'decision-%' \
+         ORDER BY seq DESC",
+    )
+    .bind(node_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    for (seq, key) in launches {
+        if let Some(id) = key.strip_prefix("decision-")
+            && owner_answered(pool, id).await?
+        {
+            return Ok(seq);
+        }
+    }
+    Ok(0)
+}
+
+/// How many of the node's links keyed `<prefix>…` came after the owner's last real answer, the
+/// link `key` being replayed excluded: what an attempt ladder has already spent since then.
+pub async fn links_since_owner_answer(
+    pool: &SqlitePool,
+    node_id: &str,
+    prefix: &str,
+    key: &str,
+) -> Result<i64, String> {
+    let since = last_owner_answer_seq(pool, node_id).await?;
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tree_launches \
+         WHERE node_id = ? AND key LIKE ? AND key <> ? AND seq > ?",
+    )
+    .bind(node_id)
+    .bind(format!("{prefix}%"))
+    .bind(key)
+    .bind(since)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())
+}
+
 #[derive(Debug)]
 pub enum DecisionError {
     /// No row has this decision id.
@@ -50,6 +140,9 @@ pub enum DecisionError {
     AlreadyDecided(String),
     /// The tree or node given to `park` has no branch to park.
     NoBranch(String),
+    /// The answer asks for something this decision cannot do, such as widening the paths of a
+    /// branch that is not parked on a fence refusal. Nothing was written.
+    Invalid(String),
     Engine(engine::EngineError),
     Store(StoreError),
     Db(sqlx::Error),
@@ -61,6 +154,7 @@ impl fmt::Display for DecisionError {
             DecisionError::NotFound(id) => write!(f, "decision {id} not found"),
             DecisionError::AlreadyDecided(id) => write!(f, "decision {id} is already answered"),
             DecisionError::NoBranch(reason) => write!(f, "no branch to park: {reason}"),
+            DecisionError::Invalid(reason) => write!(f, "invalid answer: {reason}"),
             DecisionError::Engine(error) => write!(f, "{error}"),
             DecisionError::Store(error) => write!(f, "{error}"),
             DecisionError::Db(error) => write!(f, "database error: {error}"),
@@ -157,8 +251,23 @@ pub async fn park(
     };
     let prev_state = branch.state.clone();
     apply_transition(branch, PARKED)?;
+    // A fence refusal the owner already answered once asks again on the same decision.
+    let reused = match branch
+        .extra
+        .get(super::path_fence::DECISION)
+        .and_then(Value::as_str)
+    {
+        Some(id) => {
+            let row: Option<Decision> = sqlx::query_as(select_decisions!("WHERE id = ?"))
+                .bind(id)
+                .fetch_optional(pool)
+                .await?;
+            row.map(|row| row.id)
+        }
+        None => None,
+    };
     let decision = Decision {
-        id: new_id(),
+        id: reused.clone().unwrap_or_else(new_id),
         tree_id: Some(tree_id.to_owned()),
         node_id: Some(node_id.to_owned()),
         question: question.to_owned(),
@@ -177,20 +286,34 @@ pub async fn park(
 
     // Nothing below may ask the pool for a connection while `tx` holds one.
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&decision.id)
-    .bind(&decision.tree_id)
-    .bind(&decision.node_id)
-    .bind(&decision.question)
-    .bind(&decision.answer)
-    .bind(&decision.origin)
-    .bind(&decision.at)
-    .bind(&decision.status)
-    .execute(&mut *tx)
-    .await?;
+    if reused.is_some() {
+        sqlx::query(
+            "UPDATE decisions SET question = ?, answer = NULL, origin = ?, at = ?, status = ?
+             WHERE id = ?",
+        )
+        .bind(&decision.question)
+        .bind(&decision.origin)
+        .bind(&decision.at)
+        .bind(&decision.status)
+        .bind(&decision.id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&decision.id)
+        .bind(&decision.tree_id)
+        .bind(&decision.node_id)
+        .bind(&decision.question)
+        .bind(&decision.answer)
+        .bind(&decision.origin)
+        .bind(&decision.at)
+        .bind(&decision.status)
+        .execute(&mut *tx)
+        .await?;
+    }
     write_manifest(&mut tx, tree_id, &manifest, &decision.at).await?;
     crate::feed::append_on(
         &mut tx,
@@ -202,7 +325,37 @@ pub async fn park(
     )
     .await?;
     tx.commit().await?;
+    // The parked branch gave up its slot, and this write did not go through `store::update`.
+    crate::conductor::sweep::wake();
+    journal_asked(pool, &decision).await;
+    super::journal_facts::park(pool, node_id, &decision.id, question).await;
     Ok(decision)
+}
+
+/// The question with its digits removed: two questions that differ only in a count or a number
+/// ("after 5 attempt(s)" against "after 6") are the same cause.
+pub(super) fn cause_key(question: &str) -> String {
+    question.chars().filter(|c| !c.is_ascii_digit()).collect()
+}
+
+/// The open decision of `node_id` in `tree_id` asking the same cause as `question`, if any. A
+/// raise that finds one reuses it instead of inserting a twin.
+pub(super) async fn open_twin(
+    pool: &SqlitePool,
+    tree_id: &str,
+    node_id: &str,
+    question: &str,
+) -> Result<Option<Decision>, DecisionError> {
+    let open: Vec<Decision> = sqlx::query_as(select_decisions!(
+        "WHERE tree_id = ? AND node_id = ? AND status = ? ORDER BY at, rowid"
+    ))
+    .bind(tree_id)
+    .bind(node_id)
+    .bind(STATUS_OPEN)
+    .fetch_all(pool)
+    .await?;
+    let key = cause_key(question);
+    Ok(open.into_iter().find(|row| cause_key(&row.question) == key))
 }
 
 /// Opens a decision for the owner without parking anyone: the open row and one `work_tree_parked`
@@ -219,7 +372,8 @@ pub async fn ask_pending(
     ask_pending_with_id(pool, tree_id, node_id, question, &new_id()).await
 }
 
-/// [`ask_pending`] under a caller-chosen `id`, insert-or-ignore: when a row with this id exists
+/// [`ask_pending`] under a caller-chosen `id`, insert-or-ignore: when the node already has an open
+/// decision for the same cause, that one is returned and nothing is written. When a row with this id exists
 /// already (an earlier ask whose id never reached the caller's record), nothing is written, no
 /// feed line is added, and the returned decision carries the id with this call's fields.
 pub(super) async fn ask_pending_with_id(
@@ -234,6 +388,9 @@ pub(super) async fn ask_pending_with_id(
             "tree job {tree_id} not found"
         )));
     };
+    if let Some(twin) = open_twin(pool, tree_id, node_id, question).await? {
+        return Ok(twin);
+    }
     let decision = Decision {
         id: id.to_owned(),
         tree_id: Some(tree_id.to_owned()),
@@ -278,6 +435,7 @@ pub(super) async fn ask_pending_with_id(
     )
     .await?;
     tx.commit().await?;
+    journal_asked(pool, &decision).await;
     Ok(decision)
 }
 
@@ -344,22 +502,24 @@ pub(super) async fn park_or_ask(
     question: &str,
 ) -> Result<Option<Decision>, DecisionError> {
     let loaded = store::load(pool, tree_id).await?;
-    if let Some(job) = &loaded
-        && job
-            .manifest
-            .branches
-            .values()
-            .any(|branch| branch.node_id.as_deref() == Some(node_id) && branch.state == PARKED)
-    {
-        return Ok(None);
+    if let Some(job) = &loaded {
+        let is_root = job.root_node_id == node_id;
+        // A root whose branch ended (merged/dropped/done) still has to be asked: nothing else
+        // would ever clear its land attempts. A parked branch already waits.
+        if job.manifest.branches.values().any(|branch| {
+            branch.node_id.as_deref() == Some(node_id)
+                && (branch.state == PARKED
+                    || (!is_root && matches!(branch.state.as_str(), "merged" | "dropped" | "done")))
+        }) {
+            return Ok(None);
+        }
     }
     if let Some(job) = loaded
         && job.root_node_id == node_id
-        && !job
-            .manifest
-            .branches
-            .values()
-            .any(|branch| branch.node_id.as_deref() == Some(node_id))
+        && !job.manifest.branches.values().any(|branch| {
+            branch.node_id.as_deref() == Some(node_id)
+                && !matches!(branch.state.as_str(), "merged" | "dropped" | "done")
+        })
     {
         return ask_root(pool, tree_id, node_id, question).await;
     }
@@ -397,6 +557,26 @@ async fn ask_root(
     if waiting > 0 {
         return Ok(None);
     }
+    // Defense in depth: when the node's latest decision is this same question, closed as
+    // obsolete within the last `OBSOLETE_SUPPRESS_MINUTES`, asking again would only mint it anew
+    // for the sweep to close. A decision has no close timestamp, so `at` (its creation time) is
+    // what the window measures; an older one no longer suppresses, so a root that is still blocked
+    // is asked about again.
+    let latest: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT question, status, at FROM decisions WHERE node_id = ? ORDER BY at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(node_id)
+    .fetch_optional(pool)
+    .await?;
+    let window_start = Utc::now() - chrono::Duration::minutes(OBSOLETE_SUPPRESS_MINUTES);
+    if latest.is_some_and(|(q, status, at)| {
+        cause_key(&q) == cause_key(question)
+            && (status == STATUS_OBSOLETE || status == "closed")
+            && chrono::DateTime::parse_from_rfc3339(&at)
+                .is_ok_and(|created| created.with_timezone(&Utc) > window_start)
+    }) {
+        return Ok(None);
+    }
     let decision = Decision {
         id: new_id(),
         tree_id: Some(tree_id.to_owned()),
@@ -415,6 +595,8 @@ async fn ask_root(
         "{}: blocked — root, decision {} — precisa de: {question}",
         job.goal, decision.id
     );
+    // The same cause asked of this tree within the hour is already on the feed: no second line.
+    let announced = recently_asked(pool, tree_id, question).await?;
     let manifest = serde_json::to_string(&job.manifest).map_err(StoreError::from)?;
 
     // Nothing below may ask the pool for a connection while `tx` holds one.
@@ -434,17 +616,66 @@ async fn ask_root(
     .execute(&mut *tx)
     .await?;
     write_manifest(&mut tx, tree_id, &manifest, &decision.at).await?;
-    crate::feed::append_on(
-        &mut tx,
-        job.project_id.as_deref(),
-        FEED_KIND,
-        &line,
-        None,
-        None,
-    )
-    .await?;
+    if !announced {
+        crate::feed::append_on(
+            &mut tx,
+            job.project_id.as_deref(),
+            FEED_KIND,
+            &line,
+            None,
+            None,
+        )
+        .await?;
+    }
     tx.commit().await?;
+    journal_asked(pool, &decision).await;
     Ok(Some(decision))
+}
+
+/// Minutes during which one cause asked of one tree is announced once.
+pub(super) const ANNOUNCE_DEDUP_MINUTES: i64 = 60;
+
+/// Whether `tree_id` already has a decision of the same cause (see [`cause_key`]) created within
+/// the last [`ANNOUNCE_DEDUP_MINUTES`], whatever its status: its line is on the feed already.
+async fn recently_asked(
+    pool: &SqlitePool,
+    tree_id: &str,
+    question: &str,
+) -> Result<bool, DecisionError> {
+    let since = Utc::now() - chrono::Duration::minutes(ANNOUNCE_DEDUP_MINUTES);
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT question, at FROM decisions WHERE tree_id = ? ORDER BY at DESC LIMIT 200",
+    )
+    .bind(tree_id)
+    .fetch_all(pool)
+    .await?;
+    let key = cause_key(question);
+    Ok(rows.into_iter().any(|(q, at)| {
+        cause_key(&q) == key
+            && chrono::DateTime::parse_from_rfc3339(&at)
+                .is_ok_and(|created| created.with_timezone(&Utc) > since)
+    }))
+}
+
+/// Journals that a decision was parked for an answer (a node's own, when it has one). Best effort.
+async fn journal_asked(pool: &SqlitePool, decision: &Decision) {
+    if let Some(node_id) = decision.node_id.as_deref() {
+        crate::tree_journal::facts_runs::decision_asked(
+            pool,
+            node_id,
+            &decision.id,
+            &decision.question,
+        )
+        .await;
+    }
+}
+
+/// Journals who answered a decision, by the origin the store recorded. Best effort.
+async fn journal_answered(pool: &SqlitePool, decision: &Decision, origin: &str, text: &str) {
+    if let Some(node_id) = decision.node_id.as_deref() {
+        let facts = crate::tree_journal::facts_runs::decision_answered;
+        facts(pool, node_id, &decision.id, origin, text).await;
+    }
 }
 
 /// Records the answer and, when the branch still waits on this very decision, puts it back in the
@@ -458,6 +689,24 @@ pub async fn answer(
     text: &str,
     origin: &str,
 ) -> Result<Decision, DecisionError> {
+    answer_widening(pool, decision_id, text, origin, None)
+        .await
+        .map(|(decision, _)| decision)
+}
+
+/// [`answer`] for a decision that may be a path-fence refusal. When the branch waits on a fence
+/// refusal and the owner widens (`widen` lists the paths to add, or the text starts with `widen`,
+/// which adds exactly the files the refusal names), the branch's paths grow by those and the
+/// refusal is cleared; the second element is then the paths added. Any other answer to a fence
+/// refusal widens nothing and remembers the decision, so a repeated refusal reuses its id.
+/// `widen` on a decision that is not a fence refusal is refused with nothing written.
+pub async fn answer_widening(
+    pool: &SqlitePool,
+    decision_id: &str,
+    text: &str,
+    origin: &str,
+    widen: Option<&[String]>,
+) -> Result<(Decision, Option<Vec<String>>), DecisionError> {
     let found: Option<Decision> = sqlx::query_as(select_decisions!("WHERE id = ?"))
         .bind(decision_id)
         .fetch_optional(pool)
@@ -475,17 +724,20 @@ pub async fn answer(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
-    let resumed = resumed_manifest(pool, &decision).await?;
+    // A paused landing's question: only the owner's `approve` or `reject` is written.
+    let land = super::land_owner::check_answer(pool, &decision, text, origin, widen).await?;
     let at = now();
+    let (resumed, widened) = resumed_manifest(pool, &decision, text, origin, widen, &at).await?;
 
     // Nothing below may ask the pool for a connection while `tx` holds one.
     let mut tx = pool.begin().await?;
     let claimed = sqlx::query(
-        "UPDATE decisions SET answer = ?, origin = ?, at = ?, status = ?
+        "UPDATE decisions SET answer = ?, origin = ?, at = ?, answered_at = ?, status = ?
          WHERE id = ? AND status = ?",
     )
     .bind(text)
     .bind(origin)
+    .bind(&at)
     .bind(&at)
     .bind(STATUS_ANSWERED)
     .bind(decision_id)
@@ -500,8 +752,152 @@ pub async fn answer(
         write_manifest(&mut tx, tree_id, manifest, &at).await?;
     }
     tx.commit().await?;
+    journal_answered(pool, &decision, origin, text).await;
+    if resumed.is_some()
+        && let Some(node_id) = decision.node_id.as_deref()
+    {
+        super::journal_facts::unpark(pool, node_id, &decision.id, origin, text).await;
+    }
+    if let Some(paths) = widened.as_deref()
+        && let Some(node_id) = decision.node_id.as_deref()
+    {
+        crate::tree_journal::facts_runs::widen_paths(
+            pool,
+            node_id,
+            paths,
+            crate::tree_journal::facts_runs::author_for_origin(origin),
+        )
+        .await;
+    }
+    if let Some((request, approve)) = land {
+        super::land_owner::carry_out(pool, request, approve).await;
+    }
+    // "Allow <origin> in this project": the owner's yes is what adds the origin to the project's
+    // list. A refusal, or any other decision, does nothing here.
+    crate::browser::local_origins::on_answered(pool, decision_id, text).await;
+    if decision.tree_id.is_some()
+        && let Err(error) = crate::distill::enqueue_tree_parked_in(pool, decision_id).await
+    {
+        tracing::warn!(decision_id, %error, "distill: could not queue a parked tree decision");
+    }
     // The branch this answer resumes is ready to move: wake the driver instead of leaving it to the
     // next tick.
+    crate::conductor::sweep::wake();
+
+    decision.answer = Some(text.to_owned());
+    decision.origin = Some(origin.to_owned());
+    decision.at = at;
+    decision.status = STATUS_ANSWERED.to_owned();
+    Ok((decision, widened))
+}
+
+/// Answers `decision_id` by dropping the branch parked on it: the `dropped` transition is applied,
+/// the decision is closed as answered with `text`, and nothing is relaunched. A decision no branch
+/// is parked on is refused with nothing written (`Invalid`).
+pub async fn answer_dropping(
+    pool: &SqlitePool,
+    decision_id: &str,
+    text: &str,
+    origin: &str,
+) -> Result<Decision, DecisionError> {
+    let found: Option<Decision> = sqlx::query_as(select_decisions!("WHERE id = ?"))
+        .bind(decision_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some(mut decision) = found else {
+        return Err(DecisionError::NotFound(decision_id.to_owned()));
+    };
+    if decision.status != STATUS_OPEN {
+        return Err(DecisionError::AlreadyDecided(decision_id.to_owned()));
+    }
+    let invalid = || {
+        DecisionError::Invalid(
+            "no branch is parked on this decision, so there is nothing to drop".to_owned(),
+        )
+    };
+    let (Some(tree_id), Some(node_id)) = (decision.tree_id.clone(), decision.node_id.clone())
+    else {
+        return Err(invalid());
+    };
+    let lock = super::http::job_lock(&tree_id);
+    let _guard = lock.lock().await;
+    let Some(mut job) = store::load(pool, &tree_id).await? else {
+        return Err(invalid());
+    };
+    let Some(branch) = branch_of_node(&mut job.manifest, &node_id) else {
+        return Err(invalid());
+    };
+    let parked_here = branch.state == PARKED
+        && branch
+            .park
+            .as_ref()
+            .and_then(|record| record.get("decision_id"))
+            .and_then(Value::as_str)
+            == Some(decision_id);
+    if !parked_here {
+        return Err(invalid());
+    }
+    apply_transition(branch, "dropped")?;
+    // The last live branch dropped leaves nothing to land: the job finishes held, as the driver
+    // would once its root reported, instead of staying open with its ticket claim for ever.
+    let finished = super::driver::is_empty_tree(&job.manifest);
+    if finished {
+        job.manifest.state = super::model::JOB_TERMINAL_STATE.to_owned();
+        job.manifest
+            .extra
+            .insert("landing".to_owned(), Value::String("held".to_owned()));
+    }
+    let manifest = serde_json::to_string(&job.manifest).map_err(StoreError::from)?;
+    let at = now();
+
+    let mut tx = pool.begin().await?;
+    let claimed = sqlx::query(
+        "UPDATE decisions SET answer = ?, origin = ?, at = ?, answered_at = ?, status = ?
+         WHERE id = ? AND status = ?",
+    )
+    .bind(text)
+    .bind(origin)
+    .bind(&at)
+    .bind(&at)
+    .bind(STATUS_ANSWERED)
+    .bind(decision_id)
+    .bind(STATUS_OPEN)
+    .execute(&mut *tx)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        return Err(DecisionError::AlreadyDecided(decision_id.to_owned()));
+    }
+    write_manifest(&mut tx, &tree_id, &manifest, &at).await?;
+    if finished {
+        sqlx::query("UPDATE tree_jobs SET state = ? WHERE id = ?")
+            .bind(super::model::JOB_TERMINAL_STATE)
+            .bind(&tree_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    // The dropped branch freed its room, and this write did not go through `store::update`.
+    crate::conductor::sweep::wake();
+    journal_answered(pool, &decision, origin, text).await;
+    super::journal_facts::abandon_node(
+        pool,
+        &node_id,
+        text,
+        serde_json::json!({ "decision_id": decision_id, "origin": origin, "dropped": true }),
+    )
+    .await;
+    // An earlier park of the same node may still be open: a dropped branch leaves none.
+    super::obsolete::close_node_decisions_logged(pool, &tree_id, &node_id, "branch dropped").await;
+    if finished {
+        job.state = super::model::JOB_TERMINAL_STATE.to_owned();
+        super::obsolete::close_tree_logged(pool, &tree_id, &super::obsolete::tree_end_reason(&job))
+            .await;
+        // A held `fix/ticket-N` tree gives ticket N back to the launcher.
+        super::ticket_end::on_tree_held(pool, &job).await;
+    }
+    if let Err(error) = crate::distill::enqueue_tree_parked_in(pool, decision_id).await {
+        tracing::warn!(decision_id, %error, "distill: could not queue a parked tree decision");
+    }
     crate::conductor::sweep::wake();
 
     decision.answer = Some(text.to_owned());
@@ -511,27 +907,156 @@ pub async fn answer(
     Ok(decision)
 }
 
-/// The manifest to write once `decision` is answered, or `None` when no branch waits on it.
+/// Closes an `open` decision as `obsolete`, recording why. Returns whether a row changed: only an
+/// open row ever does, so a repeat call, an answered row or an unknown id is `false`. Never deletes
+/// and never touches an answer.
+pub async fn mark_obsolete(pool: &SqlitePool, id: &str, reason: &str) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE decisions SET status = ?, obsolete_reason = ? WHERE id = ? AND status = ?",
+    )
+    .bind(STATUS_OBSOLETE)
+    .bind(reason)
+    .bind(id)
+    .bind(STATUS_OPEN)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// What `text` asks of a fence park: widen by the files the refusal names (`None` when it asks for
+/// nothing of the kind).
+fn widens_by_text(text: &str) -> bool {
+    text.trim()
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("widen"))
+}
+
+/// The paths to add to a branch parked on the fence refusal `refusal`, or `None` when this answer
+/// does not widen. An explicit list is exactly what the owner sent; the text form is exactly the
+/// files the refusal names. Never more.
+fn paths_to_widen(
+    widen: Option<&[String]>,
+    text: &str,
+    refusal: &str,
+) -> Result<Option<Vec<String>>, DecisionError> {
+    let named: Vec<String> = match widen {
+        Some(list) => {
+            let mut named: Vec<String> = Vec::new();
+            for path in list {
+                let path = path.trim();
+                if path.is_empty() {
+                    return Err(DecisionError::Invalid(
+                        "widen_paths has an empty path".to_owned(),
+                    ));
+                }
+                if !named.iter().any(|seen| seen == path) {
+                    named.push(path.to_owned());
+                }
+            }
+            if named.is_empty() {
+                return Err(DecisionError::Invalid("widen_paths is empty".to_owned()));
+            }
+            named
+        }
+        None if widens_by_text(text) => super::path_fence::files_named_in(refusal),
+        None => return Ok(None),
+    };
+    Ok((!named.is_empty()).then_some(named))
+}
+
+/// The manifest to write once `decision` is answered, or `None` when no branch waits on it, with
+/// the paths the answer widened the branch by.
 async fn resumed_manifest(
     pool: &SqlitePool,
     decision: &Decision,
-) -> Result<Option<String>, DecisionError> {
+    text: &str,
+    origin: &str,
+    widen: Option<&[String]>,
+    at: &str,
+) -> Result<(Option<String>, Option<Vec<String>>), DecisionError> {
+    let nothing = |widen: Option<&[String]>| {
+        match widen {
+        Some(_) => Err(DecisionError::Invalid(
+            "no branch is parked on a fence refusal for this decision, so there is nothing to widen"
+                .to_owned(),
+        )),
+        None => Ok((None, None)),
+    }
+    };
     let (Some(tree_id), Some(node_id)) = (decision.tree_id.as_deref(), decision.node_id.as_deref())
     else {
-        return Ok(None);
+        return nothing(widen);
     };
     let Some(mut job) = store::load(pool, tree_id).await? else {
-        return Ok(None);
+        return nothing(widen);
     };
     let Some(branch) = branch_of_node(&mut job.manifest, node_id) else {
-        return Ok(None);
+        return nothing(widen);
     };
     let Some(record) = branch.park.as_ref().filter(|_| branch.state == PARKED) else {
-        return Ok(None);
+        return nothing(widen);
     };
     if record.get("decision_id").and_then(Value::as_str) != Some(decision.id.as_str()) {
-        return Ok(None);
+        return nothing(widen);
     }
+    let refusal = branch
+        .extra
+        .get(super::path_fence::REFUSAL)
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut widened = None;
+    match &refusal {
+        None if widen.is_some() => {
+            return Err(DecisionError::Invalid(
+                "widen_paths only applies to a branch parked on a fence refusal".to_owned(),
+            ));
+        }
+        None => {}
+        Some(refusal) => {
+            // A branch with no declared paths is not restricted, so there is nothing to widen.
+            let added = if branch.paths.is_empty() {
+                None
+            } else {
+                paths_to_widen(widen, text, refusal)?
+            };
+            branch.extra.remove(super::path_fence::REFUSAL);
+            match &added {
+                Some(added) => {
+                    for path in added {
+                        if !branch.paths.contains(path) {
+                            branch.paths.push(path.clone());
+                        }
+                    }
+                    let entry = json!({
+                        "at": at,
+                        "by": origin,
+                        "paths": added,
+                        "answer": text,
+                        "decision": decision.id,
+                    });
+                    let log = branch
+                        .extra
+                        .entry("widened".to_owned())
+                        .or_insert_with(|| json!([]));
+                    if let Some(log) = log.as_array_mut() {
+                        log.push(entry);
+                    }
+                    branch.extra.remove(super::path_fence::DECISION);
+                    branch.extra.remove(super::path_fence::HEAD);
+                }
+                None => {
+                    // Not a widen: the merge is retried on the current head, and a refusal again
+                    // reopens this very decision.
+                    branch.extra.insert(
+                        super::path_fence::DECISION.to_owned(),
+                        Value::from(decision.id.clone()),
+                    );
+                }
+            }
+            widened = added;
+        }
+    }
+    let record = branch.park.clone().unwrap_or_default();
     // A record without a `prev_state` names no state to go back to, which the engine refuses.
     let prev_state = record
         .get("prev_state")
@@ -541,7 +1066,7 @@ async fn resumed_manifest(
     apply_transition(branch, &prev_state)?;
     branch.park = None;
     let manifest = serde_json::to_string(&job.manifest).map_err(StoreError::from)?;
-    Ok(Some(manifest))
+    Ok((Some(manifest), widened))
 }
 
 /// Every decision, open or answered, oldest first.
@@ -550,6 +1075,15 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Decision>, DecisionError> {
         .fetch_all(pool)
         .await?;
     Ok(rows)
+}
+
+/// The decision `id`, or `None` when there is none.
+pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Decision>, DecisionError> {
+    let row: Option<Decision> = sqlx::query_as(select_decisions!("WHERE id = ?"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row)
 }
 
 /// The decisions still waiting for an answer, oldest first.
@@ -570,6 +1104,78 @@ pub async fn for_tree(pool: &SqlitePool, tree_id: &str) -> Result<Vec<Decision>,
             .fetch_all(pool)
             .await?;
     Ok(rows)
+}
+
+/// How many days an obsolete decision is kept before housekeeping deletes it.
+pub const OBSOLETE_KEEP_DAYS: i64 = 7;
+
+/// Deletes the obsolete decisions older than [`OBSOLETE_KEEP_DAYS`]; called by `run_housekeeping`.
+/// Open and answered rows are never touched.
+pub async fn prune_obsolete(
+    pool: &SqlitePool,
+    now: chrono::DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let cutoff = (now - chrono::Duration::days(OBSOLETE_KEEP_DAYS))
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let done = sqlx::query("DELETE FROM decisions WHERE status = ? AND at < ?")
+        .bind(STATUS_OBSOLETE)
+        .bind(cutoff)
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected())
+}
+
+/// One bounded page of decisions, filtered in SQL: `status` (`None` is every status), `tree_id`,
+/// and `before`, the id of a decision whose older neighbours are wanted (the previous page's first
+/// row). It takes the NEWEST `limit` matching rows and returns them oldest first, plus whether
+/// older ones were left out.
+pub async fn page(
+    pool: &SqlitePool,
+    status: Option<&str>,
+    tree_id: Option<&str>,
+    before: Option<&str>,
+    limit: i64,
+) -> Result<(Vec<Decision>, bool), DecisionError> {
+    // Only the conditions asked for are written, so `decisions_status` / `decisions_tree` stay
+    // usable (a `? IS NULL OR` guard would defeat them).
+    let mut conditions: Vec<&str> = Vec::new();
+    if status.is_some() {
+        conditions.push("status = ?");
+    }
+    if tree_id.is_some() {
+        conditions.push("tree_id = ?");
+    }
+    if before.is_some() {
+        conditions.push(
+            "(at < (SELECT at FROM decisions WHERE id = ?) \
+             OR (at = (SELECT at FROM decisions WHERE id = ?) AND id < ?))",
+        );
+    }
+    let filter = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {} ", conditions.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT id, tree_id, node_id, question, answer, origin, at, status FROM decisions \
+         {filter}ORDER BY at DESC, id DESC LIMIT ?"
+    );
+    // Audited: `sql` is built only from the literal fragments above; every value is bound.
+    let mut query = sqlx::query_as::<_, Decision>(sqlx::AssertSqlSafe(sql));
+    if let Some(status) = status {
+        query = query.bind(status);
+    }
+    if let Some(tree_id) = tree_id {
+        query = query.bind(tree_id);
+    }
+    if let Some(before) = before {
+        query = query.bind(before).bind(before).bind(before);
+    }
+    let mut rows = query.bind(limit.saturating_add(1)).fetch_all(pool).await?;
+    let truncated = rows.len() as i64 > limit;
+    rows.truncate(limit.max(0) as usize);
+    rows.reverse();
+    Ok((rows, truncated))
 }
 
 #[cfg(test)]
@@ -813,10 +1419,24 @@ mod tests {
             ("origin", 0, 0),
             ("at", 1, 0),
             ("status", 1, 0),
-            // Migration 0301, the default answer of `auto_default`.
+            // The default answer of `auto_default`.
             ("default_action", 0, 0),
             ("default_due", 0, 0),
             ("default_evidence", 0, 0),
+            // When it was answered, and why it went obsolete.
+            ("answered_at", 0, 0),
+            ("obsolete_reason", 0, 0),
+            // Triage (D1a): how, by whom and when it was closed, and what it duplicates.
+            ("closed_reason", 0, 0),
+            ("closed_by", 0, 0),
+            ("closed_at", 0, 0),
+            ("duplicate_of", 0, 0),
+            ("citation", 0, 0),
+            ("proposed_answer", 0, 0),
+            ("triage_run_id", 0, 0),
+            ("reopened_at", 0, 0),
+            ("reopened_by", 0, 0),
+            ("cause", 0, 0),
         ]
         .into_iter()
         .map(|(name, not_null, pk)| (name.to_owned(), "TEXT".to_owned(), not_null, pk))
@@ -854,6 +1474,189 @@ mod tests {
         let other = park(&pool, TREE, OTHER_NODE, "pick C or D").await.unwrap();
         assert_ne!(other.id, parked.id);
         assert_eq!(decision_rows(&pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn get_returns_the_row_by_id_or_none() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_two_branches(&pool, "building", "red").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        park(&pool, TREE, OTHER_NODE, "pick C or D").await.unwrap();
+
+        assert_eq!(get(&pool, &parked.id).await.unwrap(), Some(parked));
+        assert_eq!(get(&pool, "no-such-id").await.unwrap(), None);
+    }
+
+    // ----- answer_dropping -----
+
+    #[tokio::test]
+    async fn answer_dropping_drops_the_parked_branch_and_closes_every_park_of_its_node() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_two_branches(&pool, "building", "fixing").await;
+        let earlier = park(&pool, TREE, NODE, "first question").await.unwrap();
+        // A second park of the same node left the first open (the park record names the latest).
+        let parked = sqlx::query(
+            "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
+             VALUES ('d-latest', ?, ?, 'second question', NULL, 'agent', ?, 'open')",
+        )
+        .bind(TREE)
+        .bind(NODE)
+        .bind(T1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(parked.rows_affected(), 1);
+        let mut job = job(&pool).await;
+        job.manifest.branches.get_mut(BRANCH).unwrap().park =
+            Some(serde_json::json!({"prev_state": "building", "decision_id": "d-latest"}));
+        store::update(&pool, &job).await.unwrap();
+
+        let answered = answer_dropping(&pool, "d-latest", "drop it", ORIGIN_CONDUCTOR)
+            .await
+            .unwrap();
+
+        assert_eq!(answered.status, STATUS_ANSWERED);
+        assert_eq!(answered.answer.as_deref(), Some("drop it"));
+        assert_eq!(branch_of(&pool, BRANCH).await.state, "dropped");
+        assert_eq!(branch_of(&pool, OTHER_BRANCH).await.state, "fixing");
+        assert_eq!(stored(&pool, "d-latest").await.status, STATUS_ANSWERED);
+        assert_eq!(stored(&pool, &earlier.id).await.status, STATUS_OBSOLETE);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_live_branch_finishes_the_job_held() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+
+        answer_dropping(&pool, &parked.id, "drop it", ORIGIN_CONDUCTOR)
+            .await
+            .unwrap();
+
+        let job = job(&pool).await;
+        assert_eq!(job.state, "finished");
+        assert_eq!(job.manifest.state, "finished");
+        assert_eq!(job.manifest.extra["landing"], serde_json::json!("held"));
+    }
+
+    #[tokio::test]
+    async fn dropping_one_of_two_live_branches_leaves_the_job_open() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_two_branches(&pool, "building", "fixing").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+
+        answer_dropping(&pool, &parked.id, "drop it", ORIGIN_CONDUCTOR)
+            .await
+            .unwrap();
+
+        let job = job(&pool).await;
+        assert_ne!(job.state, "finished");
+        assert!(!job.manifest.extra.contains_key("landing"));
+    }
+
+    #[tokio::test]
+    async fn answer_dropping_refuses_a_decision_no_branch_is_parked_on() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        // The branch left the park by other means: its decision cannot drop anything.
+        let mut job = job(&pool).await;
+        let branch = job.manifest.branches.get_mut(BRANCH).unwrap();
+        branch.state = "building".to_owned();
+        branch.park = None;
+        store::update(&pool, &job).await.unwrap();
+
+        let refused = answer_dropping(&pool, &parked.id, "drop", ORIGIN_CONDUCTOR).await;
+
+        assert!(
+            matches!(refused, Err(DecisionError::Invalid(_))),
+            "{refused:?}"
+        );
+        assert_eq!(stored(&pool, &parked.id).await.status, STATUS_OPEN);
+        assert_eq!(branch_of(&pool, BRANCH).await.state, "building");
+        let again = answer_dropping(&pool, "d-nope", "drop", ORIGIN_CONDUCTOR).await;
+        assert!(
+            matches!(again, Err(DecisionError::NotFound(_))),
+            "{again:?}"
+        );
+    }
+
+    /// Gives the seeded tree a project, so the distillation hooks can scope what they queue.
+    async fn give_the_tree_a_project(pool: &SqlitePool) {
+        sqlx::query("UPDATE tree_jobs SET project_id = 'alpha' WHERE id = ?")
+            .bind(TREE)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// `(cause, tree_id, node_id, request_id, decision_id)` of a `distill_queue` row.
+    type QueuedRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    );
+
+    /// The distillation queue.
+    async fn queued(pool: &SqlitePool) -> Vec<QueuedRow> {
+        sqlx::query_as(
+            "SELECT cause, tree_id, node_id, request_id, decision_id FROM distill_queue ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn answering_a_tree_decision_queues_tree_parked_with_its_decision_id() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+        give_the_tree_a_project(&pool).await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        assert!(
+            queued(&pool).await.is_empty(),
+            "parking alone queues nothing"
+        );
+
+        answer(&pool, &parked.id, ANSWER, CHANNEL).await.unwrap();
+
+        assert_eq!(
+            queued(&pool).await,
+            vec![(
+                "tree_parked".to_owned(),
+                Some(TREE.to_owned()),
+                Some(NODE.to_owned()),
+                None,
+                Some(parked.id.clone()),
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_dropping_a_branch_queues_tree_parked() {
+        let pool = crate::testdb::fresh_pool().await;
+        // A second live branch keeps the job open, so no end-of-tree entry is queued as well.
+        seed_two_branches(&pool, "building", "fixing").await;
+        give_the_tree_a_project(&pool).await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+
+        answer_dropping(&pool, &parked.id, "drop it", ORIGIN_CONDUCTOR)
+            .await
+            .unwrap();
+
+        assert_eq!(branch_of(&pool, BRANCH).await.state, "dropped");
+        assert_eq!(
+            queued(&pool).await,
+            vec![(
+                "tree_parked".to_owned(),
+                Some(TREE.to_owned()),
+                Some(NODE.to_owned()),
+                None,
+                Some(parked.id.clone()),
+            )]
+        );
     }
 
     #[tokio::test]
@@ -957,6 +1760,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn park_or_ask_on_a_dropped_branch_answers_none() {
+        for state in ["dropped", "merged", "done"] {
+            let pool = crate::testdb::fresh_pool().await;
+            seed_one_branch(&pool, state).await;
+            let before = job(&pool).await;
+
+            let answer = park_or_ask(&pool, TREE, NODE, QUESTION).await.unwrap();
+
+            assert_eq!(answer, None, "{state}");
+            assert_eq!(decision_rows(&pool).await, 0, "{state}");
+            assert_eq!(feed_rows(&pool).await, 0, "{state}");
+            assert_eq!(job(&pool).await, before, "{state}");
+        }
+    }
+
+    #[tokio::test]
+    async fn park_or_ask_on_a_dropped_root_branch_asks_the_owner_on_the_root() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+
+        let first = park_or_ask(&pool, TREE, ROOT, QUESTION)
+            .await
+            .unwrap()
+            .expect("a dropped root is still asked");
+        let second = park_or_ask(&pool, TREE, ROOT, QUESTION).await.unwrap();
+
+        assert_eq!(second, None);
+        assert_eq!(decision_rows(&pool).await, 1);
+        let loaded = job(&pool).await;
+        assert_eq!(
+            loaded.manifest.extra[ROOT_PARK_KEY]["decision_id"].as_str(),
+            Some(first.id.as_str())
+        );
+        assert_eq!(branch_of(&pool, "root").await.state, "dropped");
+    }
+
+    /// An obsolete root decision with the same question must not be minted
+    /// again on the next tick.
+    #[tokio::test]
+    async fn ask_root_does_not_remint_an_obsolete_identical_question() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+        let first = park_or_ask(&pool, TREE, ROOT, QUESTION)
+            .await
+            .unwrap()
+            .expect("a dropped root is asked once");
+        assert!(
+            mark_obsolete(&pool, &first.id, "the root no longer waits")
+                .await
+                .unwrap()
+        );
+
+        let again = park_or_ask(&pool, TREE, ROOT, QUESTION).await.unwrap();
+
+        assert_eq!(again, None);
+        assert_eq!(decision_rows(&pool).await, 1);
+    }
+
+    /// A decision a triage rule closed is suppressed like an obsolete one, or the next tick would
+    /// mint it anew and the rule would close it again, forever.
+    #[tokio::test]
+    async fn ask_root_does_not_remint_a_closed_identical_question() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+        let first = park_or_ask(&pool, TREE, ROOT, QUESTION)
+            .await
+            .unwrap()
+            .expect("a dropped root is asked once");
+        sqlx::query("UPDATE decisions SET status = 'closed' WHERE id = ?")
+            .bind(&first.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let again = park_or_ask(&pool, TREE, ROOT, QUESTION).await.unwrap();
+
+        assert_eq!(again, None);
+        assert_eq!(decision_rows(&pool).await, 1);
+    }
+
+    /// Past the re-mint window the decision is asked again, but the same cause is not put on the
+    /// feed a second time within the hour.
+    #[tokio::test]
+    async fn ask_root_puts_one_feed_line_per_cause_per_hour() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+        let first = park_or_ask(&pool, TREE, ROOT, QUESTION)
+            .await
+            .unwrap()
+            .expect("asked once");
+        let earlier = (Utc::now() - chrono::Duration::minutes(11))
+            .to_rfc3339_opts(SecondsFormat::Secs, false);
+        sqlx::query("UPDATE decisions SET status = 'closed', at = ? WHERE id = ?")
+            .bind(earlier)
+            .bind(&first.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let again = park_or_ask(&pool, TREE, ROOT, QUESTION).await.unwrap();
+
+        assert!(again.is_some(), "the window has passed");
+        assert_eq!(decision_rows(&pool).await, 2);
+        let lines: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM feed WHERE kind = 'work_tree_parked'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(lines, 1, "one line for the one cause");
+    }
+
+    /// The obsolete guard is a window, not a ban: past 10 minutes the same question is asked again.
+    #[tokio::test]
+    async fn ask_root_asks_again_once_the_obsolete_window_has_passed() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+        let first = park_or_ask(&pool, TREE, ROOT, QUESTION)
+            .await
+            .unwrap()
+            .expect("a dropped root is asked once");
+        assert!(
+            mark_obsolete(&pool, &first.id, "the root no longer waits")
+                .await
+                .unwrap()
+        );
+        let eleven_minutes_ago = (Utc::now() - chrono::Duration::minutes(11))
+            .to_rfc3339_opts(SecondsFormat::Secs, false);
+        sqlx::query("UPDATE decisions SET at = ? WHERE id = ?")
+            .bind(eleven_minutes_ago)
+            .bind(&first.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let again = park_or_ask(&pool, TREE, ROOT, QUESTION).await.unwrap();
+
+        let again = again.expect("an obsolete decision older than the window no longer suppresses");
+        assert_ne!(again.id, first.id);
+        assert_eq!(decision_rows(&pool).await, 2);
+    }
+
+    #[tokio::test]
     async fn park_or_ask_on_a_parked_ordinary_branch_answers_none() {
         let pool = crate::testdb::fresh_pool().await;
         seed_one_branch(&pool, "building").await;
@@ -981,7 +1926,7 @@ mod tests {
         assert_eq!(record["decision_id"].as_str(), Some(first.id.as_str()));
     }
 
-    /// Guard: passes today. `park_or_ask` becomes idempotent, but `park` remains strict.
+    /// `park_or_ask` is idempotent, but `park` remains strict.
     #[tokio::test]
     async fn park_still_refuses_a_double_park() {
         let pool = crate::testdb::fresh_pool().await;
@@ -1018,6 +1963,146 @@ mod tests {
         );
         assert!(instant(&answered.at) > instant(OLD), "{}", answered.at);
         assert_eq!(stored(&pool, &parked.id).await, answered);
+    }
+
+    #[tokio::test]
+    async fn answer_sets_answered_at_as_rfc3339() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        let before: Option<String> =
+            sqlx::query_scalar("SELECT answered_at FROM decisions WHERE id = ?")
+                .bind(&parked.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(before, None);
+
+        let answered = answer(&pool, &parked.id, ANSWER, CHANNEL).await.unwrap();
+
+        let stored_at: Option<String> =
+            sqlx::query_scalar("SELECT answered_at FROM decisions WHERE id = ?")
+                .bind(&parked.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let stored_at = stored_at.expect("answered_at must be set");
+        assert!(chrono::DateTime::parse_from_rfc3339(&stored_at).is_ok());
+        assert_eq!(stored_at, answered.at);
+    }
+
+    #[tokio::test]
+    async fn answer_by_auto_default_origin_sets_answered_at() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+
+        answer(&pool, &parked.id, ANSWER, "auto_default")
+            .await
+            .unwrap();
+
+        let stored_at: Option<String> =
+            sqlx::query_scalar("SELECT answered_at FROM decisions WHERE id = ?")
+                .bind(&parked.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(&stored_at.unwrap()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn mark_obsolete_closes_only_open_rows_and_is_idempotent() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+
+        assert!(mark_obsolete(&pool, &parked.id, "tree gone").await.unwrap());
+        assert!(!mark_obsolete(&pool, &parked.id, "other").await.unwrap());
+        assert!(!mark_obsolete(&pool, "no-such-id", "x").await.unwrap());
+
+        let (status, reason, answer): (String, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT status, obsolete_reason, answer FROM decisions WHERE id = ?")
+                .bind(&parked.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, STATUS_OBSOLETE);
+        assert_eq!(status, "obsolete");
+        assert_eq!(reason.as_deref(), Some("tree gone"));
+        assert_eq!(answer, None);
+    }
+
+    #[tokio::test]
+    async fn mark_obsolete_never_touches_an_answered_row() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        answer(&pool, &parked.id, ANSWER, CHANNEL).await.unwrap();
+
+        assert!(!mark_obsolete(&pool, &parked.id, "late").await.unwrap());
+
+        let (status, reason): (String, Option<String>) =
+            sqlx::query_as("SELECT status, obsolete_reason FROM decisions WHERE id = ?")
+                .bind(&parked.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, STATUS_ANSWERED);
+        assert_eq!(reason, None);
+    }
+
+    #[tokio::test]
+    async fn park_then_answer_leaves_the_question_and_the_answer_in_the_tree_journal() {
+        use crate::tree_journal::{Kind, list_tree};
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        answer(&pool, &parked.id, ANSWER, CHANNEL).await.unwrap();
+
+        let entries = list_tree(&pool, TREE).await.unwrap();
+        let asked = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::DecisionAsked)
+            .expect("the park is journaled");
+        assert!(asked.text.contains(QUESTION), "{:?}", asked.text);
+        let answered = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::DecisionAnswered)
+            .expect("the answer is journaled");
+        assert!(answered.text.contains(ANSWER), "{:?}", answered.text);
+        assert!(asked.seq < answered.seq);
+    }
+
+    #[tokio::test]
+    async fn park_then_unpark_keeps_the_reason_in_the_journal() {
+        use crate::tree_journal::{Kind, list_tree};
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        answer(&pool, &parked.id, ANSWER, CHANNEL).await.unwrap();
+
+        // The branch is back at work, yet the journal still says why it was parked.
+        assert_eq!(branch_of(&pool, BRANCH).await.state, "building");
+        let entries = list_tree(&pool, TREE).await.unwrap();
+        let park_entry = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::Park)
+            .expect("the park is journaled");
+        assert!(park_entry.text.contains(QUESTION), "{:?}", park_entry.text);
+        let reason = park_entry
+            .payload
+            .as_ref()
+            .and_then(|payload| payload.get("reason"))
+            .and_then(Value::as_str)
+            .expect("the park keeps its reason");
+        assert!(reason.contains(QUESTION), "{reason:?}");
+        let unpark_entry = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::Unpark)
+            .expect("the unpark is journaled");
+        assert!(park_entry.seq < unpark_entry.seq);
     }
 
     #[tokio::test]
@@ -1210,5 +2295,336 @@ mod tests {
         assert_eq!(lines[0].0, FEED_KIND);
         assert!(lines[0].1.contains("d-ticket-7") && lines[0].1.contains(QUESTION));
         assert_eq!(open(&pool).await.unwrap(), [first]);
+    }
+
+    // ----- a fence park: the owner's answer can widen the branch's paths -----
+
+    const REFUSAL: &str = "Branch api cannot merge into feat/tree: it changed files outside its declared paths [core/src/api.rs]: core/src/hooks/pretool.rs, core/src/hooks/other.rs. Move that change to the branch that owns those paths, or have the parent widen this branch's paths.";
+
+    /// A green branch the path fence refused: its refusal is recorded and its node is parked.
+    async fn fence_parked(pool: &SqlitePool) -> Decision {
+        seed_one_branch(pool, "green").await;
+        let mut held = job(pool).await;
+        held.manifest
+            .branches
+            .get_mut(BRANCH)
+            .unwrap()
+            .extra
+            .insert("fence_refusal".to_owned(), json!(REFUSAL));
+        store::update(pool, &held).await.unwrap();
+        park(pool, TREE, NODE, REFUSAL).await.unwrap()
+    }
+
+    fn paths(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_structured_widen_adds_exactly_the_paths_the_owner_sent() {
+        let pool = crate::testdb::fresh_pool().await;
+        let parked = fence_parked(&pool).await;
+
+        let (_, widened) = answer_widening(
+            &pool,
+            &parked.id,
+            "yes, it is the same change",
+            CHANNEL,
+            Some(&paths(&["core/src/hooks/pretool.rs"])),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(widened, Some(paths(&["core/src/hooks/pretool.rs"])));
+        let branch = branch_of(&pool, BRANCH).await;
+        assert_eq!(
+            branch.paths,
+            paths(&["core/src/api.rs", "core/src/hooks/pretool.rs"]),
+            "the second named file was not asked for"
+        );
+        assert_eq!(branch.state, "green");
+        assert_eq!(branch.park, None);
+        assert!(!branch.extra.contains_key("fence_refusal"));
+        assert!(!branch.extra.contains_key("fence_decision_id"));
+        assert_eq!(stored(&pool, &parked.id).await.status, STATUS_ANSWERED);
+    }
+
+    #[tokio::test]
+    async fn a_widen_text_widens_by_the_files_the_refusal_names() {
+        let pool = crate::testdb::fresh_pool().await;
+        let parked = fence_parked(&pool).await;
+
+        let (_, widened) = answer_widening(&pool, &parked.id, "Widen paths", CHANNEL, None)
+            .await
+            .unwrap();
+
+        let named = paths(&["core/src/hooks/pretool.rs", "core/src/hooks/other.rs"]);
+        assert_eq!(widened, Some(named.clone()));
+        let branch = branch_of(&pool, BRANCH).await;
+        assert_eq!(branch.paths[0], "core/src/api.rs");
+        assert_eq!(branch.paths[1..], named[..]);
+        assert_eq!(branch.state, "green");
+        assert!(!branch.extra.contains_key("fence_refusal"));
+    }
+
+    #[tokio::test]
+    async fn a_widen_records_who_widened_what_and_why() {
+        let pool = crate::testdb::fresh_pool().await;
+        let parked = fence_parked(&pool).await;
+
+        answer_widening(&pool, &parked.id, "widen", CHANNEL, None)
+            .await
+            .unwrap();
+
+        let record = &branch_of(&pool, BRANCH).await.extra["widened"][0];
+        assert_eq!(record["by"], json!(CHANNEL));
+        assert_eq!(record["decision"], json!(parked.id));
+        assert_eq!(record["answer"], json!("widen"));
+        assert_eq!(
+            record["paths"],
+            json!(["core/src/hooks/pretool.rs", "core/src/hooks/other.rs"])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_widen_needs_no_live_parent() {
+        let pool = crate::testdb::fresh_pool().await;
+        let parked = fence_parked(&pool).await;
+        sqlx::query("UPDATE work_nodes SET status = 'failed' WHERE id = ?")
+            .bind(ROOT)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        answer_widening(&pool, &parked.id, "widen", CHANNEL, None)
+            .await
+            .unwrap();
+
+        let branch = branch_of(&pool, BRANCH).await;
+        assert_eq!(branch.state, "green");
+        assert_eq!(branch.paths.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_widen_never_adds_a_path_nobody_named() {
+        let pool = crate::testdb::fresh_pool().await;
+        let parked = fence_parked(&pool).await;
+
+        let (_, widened) = answer_widening(
+            &pool,
+            &parked.id,
+            "widen everything",
+            CHANNEL,
+            Some(&paths(&[
+                "core/src/hooks/pretool.rs",
+                "core/src/hooks/pretool.rs",
+            ])),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(widened, Some(paths(&["core/src/hooks/pretool.rs"])));
+        assert_eq!(
+            branch_of(&pool, BRANCH).await.paths,
+            paths(&["core/src/api.rs", "core/src/hooks/pretool.rs"]),
+            "an explicit list beats the text and is not padded by the refusal's files"
+        );
+    }
+
+    #[tokio::test]
+    async fn widen_paths_on_a_park_that_is_not_a_fence_refusal_is_refused() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+
+        let error = answer_widening(
+            &pool,
+            &parked.id,
+            ANSWER,
+            CHANNEL,
+            Some(&paths(&["core/src/x.rs"])),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, DecisionError::Invalid(_)), "{error:?}");
+        assert_eq!(stored(&pool, &parked.id).await.status, STATUS_OPEN);
+        assert_eq!(branch_of(&pool, BRANCH).await.state, "parked");
+    }
+
+    #[tokio::test]
+    async fn an_empty_widen_path_is_refused() {
+        let pool = crate::testdb::fresh_pool().await;
+        let parked = fence_parked(&pool).await;
+
+        let error = answer_widening(&pool, &parked.id, "widen", CHANNEL, Some(&paths(&["  "])))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, DecisionError::Invalid(_)), "{error:?}");
+        assert_eq!(stored(&pool, &parked.id).await.status, STATUS_OPEN);
+    }
+
+    #[tokio::test]
+    async fn another_answer_to_a_fence_park_widens_nothing_and_remembers_the_decision() {
+        let pool = crate::testdb::fresh_pool().await;
+        let parked = fence_parked(&pool).await;
+
+        let (_, widened) = answer_widening(&pool, &parked.id, "split it up", CHANNEL, None)
+            .await
+            .unwrap();
+
+        assert_eq!(widened, None);
+        let branch = branch_of(&pool, BRANCH).await;
+        assert_eq!(branch.paths, paths(&["core/src/api.rs"]));
+        assert_eq!(branch.state, "green");
+        assert_eq!(branch.extra["fence_decision_id"], json!(parked.id));
+    }
+
+    #[tokio::test]
+    async fn a_repeated_refusal_reuses_the_decision_id() {
+        let pool = crate::testdb::fresh_pool().await;
+        let first = fence_parked(&pool).await;
+        answer(&pool, &first.id, "split it up", CHANNEL)
+            .await
+            .unwrap();
+        let again = "Branch api cannot merge into feat/tree: it changed files outside its declared paths [core/src/api.rs]: core/src/hooks/third.rs. Move that change";
+
+        let second = park(&pool, TREE, NODE, again).await.unwrap();
+
+        assert_eq!(second.id, first.id);
+        assert_eq!(decision_rows(&pool).await, 1);
+        let row = stored(&pool, &first.id).await;
+        assert_eq!(row.status, STATUS_OPEN);
+        assert_eq!(row.answer, None);
+        assert_eq!(row.question, again);
+        let branch = branch_of(&pool, BRANCH).await;
+        assert_eq!(branch.state, "parked");
+        assert_eq!(branch.park.unwrap()["decision_id"], json!(first.id));
+    }
+
+    // ----- the owner-answer predicate -----
+
+    /// A launch row under `key` for `NODE`, in the order of the calls.
+    async fn seed_launch(pool: &SqlitePool, key: &str) {
+        sqlx::query(
+            "INSERT INTO tree_launches (node_id, key, prompt, project_id, cwd, mode, created_at)
+             VALUES (?, ?, 'p', NULL, NULL, 'work', ?)",
+        )
+        .bind(NODE)
+        .bind(key)
+        .bind(CREATED)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn only_a_hand_answer_is_an_owner_answer() {
+        let answered = |origin: Option<&str>| row("d", T1, STATUS_ANSWERED, Some("x"), origin);
+        for owner in ["owner", "shell", "telegram", "browser", ORIGIN_CONDUCTOR] {
+            assert!(is_owner_answer(&answered(Some(owner))), "{owner}");
+        }
+        for auto in [
+            ORIGIN_AGENT,
+            "auto",
+            "driver",
+            "auto_default",
+            "resolver",
+            "judge",
+            "",
+            "  ",
+        ] {
+            assert!(!is_owner_answer(&answered(Some(auto))), "{auto:?}");
+        }
+        assert!(!is_owner_answer(&answered(None)));
+        // Whatever the origin, a decision that is not answered is no answer.
+        let open = row("d", T1, STATUS_OPEN, None, Some("owner"));
+        assert!(!is_owner_answer(&open));
+        let stale = row("d", T1, "obsolete", Some("x"), Some("owner"));
+        assert!(!is_owner_answer(&stale));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_decision_is_not_an_owner_answer() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[(BRANCH, "running", NODE)]).await;
+        seed_decision(
+            &pool,
+            &row("d-1", T1, STATUS_ANSWERED, Some("x"), Some("owner")),
+        )
+        .await;
+        assert!(owner_answered(&pool, "d-1").await.unwrap());
+
+        sqlx::query("DELETE FROM decisions WHERE id = 'd-1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!owner_answered(&pool, "d-1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_last_owner_answer_skips_auto_stale_and_deleted_launches() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[(BRANCH, "running", NODE)]).await;
+        assert_eq!(last_owner_answer_seq(&pool, NODE).await.unwrap(), 0);
+
+        for (id, status, origin) in [
+            ("d-owner", STATUS_ANSWERED, "shell"),
+            ("d-auto", STATUS_ANSWERED, "auto"),
+            ("d-stale", "obsolete", "owner"),
+        ] {
+            seed_decision(&pool, &row(id, T1, status, Some("x"), Some(origin))).await;
+        }
+        seed_launch(&pool, "decision-d-owner").await;
+        let owner_seq = last_owner_answer_seq(&pool, NODE).await.unwrap();
+        assert!(owner_seq > 0);
+
+        // Later launches of an automatic, a stale and a deleted decision do not move it.
+        seed_launch(&pool, "decision-d-auto").await;
+        seed_launch(&pool, "decision-d-stale").await;
+        seed_launch(&pool, "decision-d-gone").await;
+        assert_eq!(last_owner_answer_seq(&pool, NODE).await.unwrap(), owner_seq);
+    }
+
+    /// A raise of a cause the node already has
+    /// open writes no second row, even when only a count in the wording moved.
+    #[tokio::test]
+    async fn ask_pending_twice_for_one_cause_leaves_one_row() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "running", ROOT)]).await;
+        let first = ask_pending(&pool, TREE, ROOT, "landing failed after 5 attempt(s)")
+            .await
+            .unwrap();
+        let again = ask_pending(&pool, TREE, ROOT, "landing failed after 6 attempt(s)")
+            .await
+            .unwrap();
+
+        assert_eq!(again.id, first.id);
+        assert_eq!(decision_rows(&pool).await, 1);
+        assert_eq!(feed_rows(&pool).await, 1);
+        let other = ask_pending(&pool, TREE, ROOT, "a different question")
+            .await
+            .unwrap();
+        assert_ne!(other.id, first.id);
+        assert_eq!(decision_rows(&pool).await, 2);
+    }
+
+    /// A recently obsoleted root question stays quiet when only its count changed.
+    #[tokio::test]
+    async fn ask_root_does_not_remint_an_obsolete_question_that_differs_by_a_count() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+        let first = park_or_ask(&pool, TREE, ROOT, "landing failed after 5 attempt(s)")
+            .await
+            .unwrap()
+            .expect("asked once");
+        assert!(mark_obsolete(&pool, &first.id, "moved on").await.unwrap());
+
+        let again = park_or_ask(&pool, TREE, ROOT, "landing failed after 6 attempt(s)")
+            .await
+            .unwrap();
+
+        assert_eq!(again, None);
+        assert_eq!(decision_rows(&pool).await, 1);
     }
 }

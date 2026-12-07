@@ -27,6 +27,8 @@ pub struct DevtimeConfig {
     pub rules: DevtimeRulesConfig,
     /// The automatic actions' thresholds (phase 2, shadow mode first).
     pub actions: DevtimeActionsConfig,
+    /// The context-fit thresholds.
+    pub context_fit: DevtimeContextFitConfig,
 }
 
 impl Default for DevtimeConfig {
@@ -41,6 +43,7 @@ impl Default for DevtimeConfig {
             retention_days: 180,
             rules: DevtimeRulesConfig::default(),
             actions: DevtimeActionsConfig::default(),
+            context_fit: DevtimeContextFitConfig::default(),
         }
     }
 }
@@ -66,7 +69,7 @@ pub(super) fn owned(items: &[&str]) -> Vec<String> {
 }
 
 /// The rule engine's whole configuration: every threshold, program list and vocabulary a rule reads.
-/// Rule code holds no such literal (spec §3.5), so a partial file at any nesting level is valid and
+/// Rule code holds no such literal, so a partial file at any nesting level is valid and
 /// every field has the default the spec states.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -274,16 +277,16 @@ impl Default for DevtimeVocabConfig {
 #[derive(Debug, Clone, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct DevtimeThresholdsConfig {
-    /// D3: a Grep/Glob streak without an edit.
+    /// A Grep/Glob streak without an edit.
     pub d3_search_burst: u32,
     /// FLAILING: a streak without a Read or an Edit.
     pub d3_flailing_burst: u32,
     pub d5_foreground_agent_seconds: u64,
     pub d6_foreground_command_seconds: u64,
-    /// D1 / THRASH.
+    /// THRASH.
     pub thrash_repeats: u32,
     pub thrash_reset_calls: u32,
-    /// D14 / LATE SCOPE.
+    /// LATE SCOPE.
     pub late_scope_fraction: f64,
     pub late_scope_min_files: u32,
     pub d8_poll_repeats: u32,
@@ -334,7 +337,7 @@ impl Default for DevtimePathsConfig {
     }
 }
 
-/// How a rule's precision is judged (spec §7).
+/// How a rule's precision is judged.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct DevtimePrecisionConfig {
@@ -351,7 +354,7 @@ pub struct DevtimePrecisionConfig {
 impl Default for DevtimePrecisionConfig {
     fn default() -> Self {
         let mut priors = BTreeMap::new();
-        // Spec §5: C2 "arranca com precisão baixa".
+        // C2 "starts with low precision".
         priors.insert("C2".to_string(), 0.2);
         Self {
             floor: 0.8,
@@ -401,6 +404,7 @@ pub struct DevtimeAdaptersConfig {
 /// outside [0, 1], or a count that must be at least one. A file that fails this is refused whole.
 pub fn validate_devtime(config: &DevtimeConfig) -> Result<(), String> {
     validate_actions(&config.actions)?;
+    validate_context_fit(&config.context_fit)?;
     let rules = &config.rules;
     for class in rules.vocab.error_signatures.keys() {
         if !RULES_ERROR_CLASSES.contains(&class.as_str()) {
@@ -605,7 +609,7 @@ fn devtime_answer(entry: &DevtimeCacheEntry) -> Option<ResolvedDevtime> {
     }
 }
 
-/// The per-action floor on the shadow hit rate (spec 4.1).
+/// The per-action floor on the shadow hit rate.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct DevtimeHitRateMin {
@@ -622,7 +626,7 @@ impl Default for DevtimeHitRateMin {
     }
 }
 
-/// The automatic actions' thresholds (actions design spec, sections 4 and 6). A partial or absent
+/// The automatic actions' thresholds. A partial or absent
 /// block is valid: every field has the spec default.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -655,8 +659,11 @@ pub struct DevtimeActionsConfig {
 impl Default for DevtimeActionsConfig {
     fn default() -> Self {
         let mut pairs = BTreeMap::new();
-        pairs.insert("inject".to_string(), owned(&["D3", "D6"]));
-        pairs.insert("propose".to_string(), owned(&["F1", "F2"]));
+        pairs.insert("inject".to_string(), owned(&["D3", "D6", "D4", "D5"]));
+        pairs.insert(
+            "propose".to_string(),
+            owned(&["F1", "F2", "E2", "B6", "B2", "B3"]),
+        );
         Self {
             enabled: true,
             precision_wilson_lower: 0.6,
@@ -711,6 +718,152 @@ fn validate_actions(actions: &DevtimeActionsConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// The context-fit card's thresholds. A partial or absent block is valid: every field has the spec default.
+#[derive(Debug, Clone, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DevtimeContextFitConfig {
+    // under (u1): reads outside the owned paths and pointers before the first edit.
+    pub u1_reads: u32,
+    // over (o1): the share of pointers never read.
+    pub o1_unread_share: f64,
+    // over (o2): the initial context as a share of the node's ceiling.
+    pub o2_initial_share: f64,
+    // over (o3): the percentile of tokens per changed line among the same layer's nodes, the
+    // window of days it is taken over and the fewest nodes it needs before it speaks.
+    pub o3_pct: u32,
+    pub o3_window_days: u32,
+    pub o3_min_nodes: u32,
+    // split (s2): handoffs from one node.
+    pub s2_handoffs: u32,
+    // split (s5): the context peak as a share of the ceiling, without closing done.
+    pub s5_peak_share: f64,
+    // learning (`context_fit/learn.rs`): nodes that must agree before a pointer is suggested or
+    // retired, cards a layer needs before its budget is judged, the share of `split` cards that
+    // proposes a smaller budget, the share of small fits that proposes a larger one, the peak
+    // percent of the ceiling under which a fit counts as small, the proposed budget as a percent
+    // of the current one (down, up), the days of cards looked at, the most cards read per layer
+    // and the most learned pointers appended to one node.
+    pub learn_min_nodes: u32,
+    pub learn_budget_min_nodes: u32,
+    pub learn_split_share: f64,
+    pub learn_small_fit_share: f64,
+    pub learn_small_peak_percent: u32,
+    pub learn_step_down_percent: u32,
+    pub learn_step_up_percent: u32,
+    pub learn_window_days: u32,
+    pub learn_sample_limit: u32,
+    pub learn_max_pointers: u32,
+    // the most closed nodes whose card is missing or of an older `rules_version` that one close
+    // recomputes (`context_fit::store::record_close`); 0 turns the recompute off.
+    pub recompute_batch: u32,
+}
+
+impl Default for DevtimeContextFitConfig {
+    fn default() -> Self {
+        Self {
+            u1_reads: 8,
+            o1_unread_share: 0.5,
+            o2_initial_share: 0.4,
+            o3_pct: 90,
+            o3_window_days: 30,
+            o3_min_nodes: 20,
+            s2_handoffs: 2,
+            s5_peak_share: 0.8,
+            learn_min_nodes: 3,
+            learn_budget_min_nodes: 10,
+            learn_split_share: 0.3,
+            learn_small_fit_share: 0.5,
+            learn_small_peak_percent: 30,
+            learn_step_down_percent: 75,
+            learn_step_up_percent: 125,
+            learn_window_days: 30,
+            learn_sample_limit: 300,
+            learn_max_pointers: 5,
+            recompute_batch: 20,
+        }
+    }
+}
+
+/// Refuses a share outside [0, 1] and a percentile outside 1..=99.
+fn validate_context_fit(fit: &DevtimeContextFitConfig) -> Result<(), String> {
+    for (name, value) in [
+        ("context_fit.o1_unread_share", fit.o1_unread_share),
+        ("context_fit.o2_initial_share", fit.o2_initial_share),
+        ("context_fit.s5_peak_share", fit.s5_peak_share),
+        ("context_fit.learn_split_share", fit.learn_split_share),
+        (
+            "context_fit.learn_small_fit_share",
+            fit.learn_small_fit_share,
+        ),
+    ] {
+        if !(0.0..=1.0).contains(&value) {
+            return Err(format!("{name} must be within [0, 1], got {value}"));
+        }
+    }
+    if !(1..=99).contains(&fit.o3_pct) {
+        return Err(format!(
+            "context_fit.o3_pct must be within 1..=99, got {}",
+            fit.o3_pct
+        ));
+    }
+    for (name, value) in [
+        ("learn_min_nodes", fit.learn_min_nodes),
+        ("learn_budget_min_nodes", fit.learn_budget_min_nodes),
+        ("learn_small_peak_percent", fit.learn_small_peak_percent),
+        ("learn_step_down_percent", fit.learn_step_down_percent),
+        ("learn_step_up_percent", fit.learn_step_up_percent),
+        ("learn_window_days", fit.learn_window_days),
+        ("learn_sample_limit", fit.learn_sample_limit),
+        ("o3_window_days", fit.o3_window_days),
+    ] {
+        if value == 0 {
+            return Err(format!("context_fit.{name} must be at least 1"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod context_fit_tests {
+    use super::*;
+
+    #[test]
+    fn the_learn_defaults_and_the_recompute_batch_live_in_the_default_struct() {
+        let fit = parse_devtime_config("enabled: true\n")
+            .expect("parses")
+            .context_fit;
+        assert_eq!(fit.learn_min_nodes, 3);
+        assert_eq!(fit.learn_budget_min_nodes, 10);
+        assert_eq!(fit.learn_split_share, 0.3);
+        assert_eq!(fit.learn_small_fit_share, 0.5);
+        assert_eq!(fit.learn_step_down_percent, 75);
+        assert_eq!(fit.learn_step_up_percent, 125);
+        assert_eq!(fit.recompute_batch, 20);
+    }
+
+    #[test]
+    fn a_learn_threshold_of_zero_is_refused() {
+        let error = parse_devtime_config("context_fit:\n  learn_min_nodes: 0\n")
+            .expect_err("zero is refused");
+        assert!(error.contains("learn_min_nodes"), "{error}");
+    }
+
+    #[test]
+    fn a_learn_share_outside_zero_to_one_is_refused() {
+        let error =
+            parse_devtime_config("context_fit:\n  learn_split_share: 1.5\n").expect_err("refused");
+        assert!(error.contains("learn_split_share"), "{error}");
+    }
+
+    #[test]
+    fn a_zero_recompute_batch_is_accepted_and_turns_the_recompute_off() {
+        let fit = parse_devtime_config("context_fit:\n  recompute_batch: 0\n")
+            .expect("parses")
+            .context_fit;
+        assert_eq!(fit.recompute_batch, 0);
+    }
+}
+
 #[cfg(test)]
 mod actions_tests {
     use super::*;
@@ -740,8 +893,8 @@ mod actions_tests {
         assert_eq!(a.holdout_fraction, 0.10);
         assert_eq!(a.rollback_window, 30);
         assert_eq!(a.reentry_days, 14);
-        assert_eq!(a.pairs["inject"], vec!["D3", "D6"]);
-        assert_eq!(a.pairs["propose"], vec!["F1", "F2"]);
+        assert_eq!(a.pairs["inject"], vec!["D3", "D6", "D4", "D5"]);
+        assert_eq!(a.pairs["propose"], vec!["F1", "F2", "E2", "B6", "B2", "B3"]);
     }
 
     #[test]

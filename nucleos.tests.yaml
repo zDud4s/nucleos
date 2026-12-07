@@ -7,12 +7,32 @@ tests:
     core:
       # .nucleos/flows.yaml: the declared flows map::flows checks against core/.
       paths: [core/, Cargo.toml, Cargo.lock, rust-toolchain.toml, .config/, .nucleos/flows.yaml, sidecars/lib/channelkit/contract/**, scripts/route_index_gate.py]
+      # What the group's tests read: its own paths plus the repo-root files the core tests pull in
+      # through include_str! or CARGO_MANIFEST_DIR/.. (docs/ and shell/ are deliberately not here, so
+      # an edit there keeps a cached core green).
+      reads:
+        - core/
+        - Cargo.toml
+        - Cargo.lock
+        - rust-toolchain.toml
+        - .config/
+        - .nucleos/flows.yaml
+        - sidecars/lib/channelkit/contract/**
+        - scripts/route_index_gate.py
+        - .github/workflows/ci.yml
+        - scripts/install-hooks.sh
+        - scripts/gates.sh
+        - scripts/gate-diff.sh
+        - VERSION
+        - sidecars/quota/claude/claude.go
       check: cargo clippy -p nucleos-base -p nucleos-core -p nucleos-app -p nucleos-daemon --all-targets -- -D warnings
       command: bash scripts/gates.sh core
       # An iteration run whose changes all sit in one module below: the same nextest invocation as
       # the gate, narrowed to that module's tests (their names start with the module path).
       select: cargo nextest run -p nucleos-base -p nucleos-core -p nucleos-app -p nucleos-daemon --no-fail-fast -E {filter}
       filters:
+        - paths: [sidecars/lib/channelkit/contract/**]
+          expr: 'test(/^channels::contract::conformance::/) | test(/^channels::conformance::/)'
         - paths: [core/src/channels/**]
           expr: 'test(/^channels::/)'
         - paths: [core/src/execution/job/**]
@@ -27,25 +47,53 @@ tests:
           expr: 'test(/^models::/)'
     sidecars:
       paths: [sidecars/, scripts/build-sidecars.sh]
+      reads: [sidecars/, scripts/build-sidecars.sh]
       command: bash scripts/gates.sh sidecars
     shell:
-      paths: [shell/, scripts/csp-gate.mjs]
+      paths: [shell/, scripts/csp-gate.mjs, site/, docs/use/, docs/develop/, docs/index.md, scripts/docs_refs.py, README.md, REMOTE_ACCESS.md, PLATFORM_SUPPORT.md, THREAT_MODEL.md, CONTRIBUTING.md, RELEASING.md, core/MODULE_MAP.md, core/AGENTS.md]
+      reads: [shell/, scripts/csp-gate.mjs, site/, docs/use/, docs/develop/, docs/index.md, scripts/docs_refs.py, README.md, REMOTE_ACCESS.md, PLATFORM_SUPPORT.md, THREAT_MODEL.md, CONTRIBUTING.md, RELEASING.md, core/MODULE_MAP.md, core/AGENTS.md]
       command: bash scripts/gates.sh shell
     tauri:
       paths: [shell/src-tauri/]
+      reads: [shell/src-tauri/]
       command: bash scripts/gates.sh tauri
     hooks:
       paths:
-        - core/hooks/
+        - core/
+        - sidecars/
+        - shell/
+        - site/
+        - docs/use/
+        - docs/develop/
+        - docs/index.md
+        - README.md
+        - REMOTE_ACCESS.md
+        - PLATFORM_SUPPORT.md
+        - THREAT_MODEL.md
+        - CONTRIBUTING.md
+        - RELEASING.md
         # A byte copy of core/hooks/ask_daemon.py, held equal by test-hook-filter.py.
         - .claude/hooks/ask_daemon.py
         - scripts/test-hook-filter.py
+        - scripts/docs_refs.py
+        - scripts/test-docs-refs.py
+        - scripts/comment_history.py
+        - scripts/comment-history-baseline.json
+        - scripts/test-comment-history.py
+        - scripts/comment_only_diff.py
+        - scripts/test_comment_only_diff.py
         - scripts/test-conductor-hook.py
+        - scripts/test-agent-model-hook.py
+        - scripts/test-generated-context-hook.py
         - scripts/test-gates-summary.py
         - scripts/own-cargo-target.sh
         - scripts/test-own-cargo-target.py
+        - scripts/gate_seed.py
+        - scripts/test-gate-seed.py
         - scripts/build-slot.sh
         - scripts/test-build-slot.py
+        - scripts/tests/test_gates_sandbox_group.py
+        - scripts/tests/test_gates_wiring_inline.py
         - scripts/run-daemon.ps1
         - scripts/test-run-daemon.py
         - scripts/refresh-models.py
@@ -57,6 +105,11 @@ tests:
         - scripts/migrate-ai-layout.py
         - scripts/test-migrate-ai-layout.py
         - core/assets/nucleos-dev/scripts/
+        - scripts/route_index_gate.py
+        - scripts/test-route-index-gate.py
+        - core/src/http.rs
+        - core/src/http/
+        - core/src/route_index/
         # One version across manifests (gates.sh hooks: "release: *").
         - VERSION
         - scripts/bump-version.py
@@ -69,7 +122,81 @@ tests:
         # The repo invariants (module map, file-size ceilings) without cargo; tests/module_map.rs and
         # tests/file_size.rs stay the authority.
         - scripts/check_invariants.py
+        - scripts/fix_module_map.py
         - scripts/test-check-invariants.py
+        - scripts/merge_module_map.py
+        - scripts/test-fix-module-map.py
+        - scripts/begin_allowlist.txt
+        - scripts/test_begin_invariants.py
+        - scripts/check-landing-branch-literal.py
+        - scripts/test-check-landing-branch-literal.py
+      reads:
+        - core/
+        - sidecars/
+        - shell/
+        - site/
+        - docs/use/
+        - docs/develop/
+        - docs/index.md
+        - README.md
+        - REMOTE_ACCESS.md
+        - PLATFORM_SUPPORT.md
+        - THREAT_MODEL.md
+        - CONTRIBUTING.md
+        - RELEASING.md
+        - .claude/hooks/ask_daemon.py
+        - scripts/test-hook-filter.py
+        - scripts/docs_refs.py
+        - scripts/test-docs-refs.py
+        - scripts/comment_history.py
+        - scripts/comment-history-baseline.json
+        - scripts/test-comment-history.py
+        - scripts/comment_only_diff.py
+        - scripts/test_comment_only_diff.py
+        - scripts/test-conductor-hook.py
+        - scripts/test-agent-model-hook.py
+        - scripts/test-generated-context-hook.py
+        - scripts/test-gates-summary.py
+        - scripts/own-cargo-target.sh
+        - scripts/test-own-cargo-target.py
+        - scripts/gate_seed.py
+        - scripts/test-gate-seed.py
+        - scripts/build-slot.sh
+        - scripts/test-build-slot.py
+        - scripts/tests/test_gates_sandbox_group.py
+        - scripts/tests/test_gates_wiring_inline.py
+        - scripts/run-daemon.ps1
+        - scripts/test-run-daemon.py
+        - scripts/refresh-models.py
+        - scripts/test-refresh-models.py
+        - scripts/install-hooks.sh
+        - scripts/test-post-checkout.py
+        - scripts/test-reference-transaction.py
+        - scripts/migrate-ai-layout.py
+        - scripts/test-migrate-ai-layout.py
+        - core/assets/nucleos-dev/scripts/
+        - scripts/route_index_gate.py
+        - scripts/test-route-index-gate.py
+        - core/src/http.rs
+        - core/src/http/
+        - core/src/route_index/
+        - VERSION
+        - scripts/bump-version.py
+        - scripts/test-bump-version.py
+        - scripts/release-manifest.py
+        - scripts/test-release-manifest.py
+        - scripts/install.ps1
+        - scripts/install.sh
+        - scripts/test-install-scripts.py
+        - scripts/check_invariants.py
+        - scripts/fix_module_map.py
+        - scripts/test-check-invariants.py
+        - scripts/merge_module_map.py
+        - scripts/test-fix-module-map.py
+        - scripts/begin_allowlist.txt
+        - scripts/test_begin_invariants.py
+        - scripts/check-landing-branch-literal.py
+        - scripts/test-check-landing-branch-literal.py
       command: bash scripts/gates.sh hooks
     broker:
       # The machine-wide build broker, its classifier and hook, and their tests.
@@ -84,8 +211,37 @@ tests:
         - scripts/heavy_failfirst.py
         # Its test, heavy_tests/test_heavy_watch.py, is picked up by the same unittest discovery.
         - scripts/heavy_watch.py
+        - scripts/heavy_warm_evict.py
+        - scripts/heavy_disk.py
+        - scripts/heavy_fastlane.py
+        - scripts/heavy_loadtest.py
+        - scripts/tree_view.py
+        - scripts/broker_view.py
         - scripts/heavy_tests/
+        # The gate script runs the broker's unittest line itself.
+        - scripts/gates.sh
+      reads:
+        - scripts/heavy.py
+        - scripts/heavy_classify.py
+        - scripts/heavy_guard.py
+        - scripts/heavy_cost.py
+        - scripts/heavy_wait.py
+        - scripts/heavy_cache.py
+        - scripts/heavy_cache_report.py
+        - scripts/heavy_failfirst.py
+        - scripts/heavy_watch.py
+        - scripts/heavy_warm_evict.py
+        - scripts/heavy_disk.py
+        - scripts/heavy_fastlane.py
+        - scripts/heavy_loadtest.py
+        - scripts/tree_view.py
+        - scripts/broker_view.py
+        - scripts/heavy_tests/
+        - scripts/gates.sh
       command: bash scripts/gates.sh broker
+      # About 13 min, 47+ under load, and nothing outside the paths above can change its result:
+      # an unrelated branch (or a full-sweep path like a workflow) must not plan it.
+      sweep: false
   gate_entrypoints: [scripts/gates.sh, scripts/gate-diff.sh]
   tools:
     cargo: { allow: [fmt, metadata, tree, add, remove, update, search] }
@@ -98,15 +254,20 @@ tests:
   warm:
     NUCLEOS_TARGET_DIR: { dir: target }
     GOCACHE: { dir: 'shared:gocache' }
+    GOTMPDIR: { dir: 'shared:gotmp' }
   full_sweep: [scripts/gates.sh, scripts/gate-diff.sh, .github/workflows/]
   no_test:
     # A measuring tool run by hand before and after a refactor; no gate calls it.
     - scripts/code_metrics.py
+    # A live viewer of the verify and heavy queues, run by hand; no gate calls it.
+    - scripts/queues.py
     # Tree autonomy and leaf-context measurements, run by hand; no gate calls them or their test.
     - scripts/leaf_initial_context.py
     - scripts/tree_autonomy_rate.py
     - scripts/metrics_tests/test_metrics_scripts.py
     - scripts/stage-bundle-bins.sh
+    # Ticket queue helper run by hand; no gate calls it.
+    - scripts/queues.py
     # Run by hand (or by the release workflow) inside a clean ubuntu/fedora box against downloaded assets.
     - scripts/smoke-bundle.sh
     - scripts/css-contract.mjs
@@ -118,9 +279,6 @@ tests:
     - scripts/doctor.sh
     - scripts/leave-nothing-behind.mjs
     - scripts/update-shell.ps1
-    # Writes (or checks) the route table in core/src/route_index/generated*; run by hand, no gate
-    # calls it. The table it writes is covered by the core group's route_index tests.
-    - scripts/route_index_gate.py
     # Deletes regenerable build output on the owner's machine; run by hand.
     - scripts/free-disk.ps1
     # Serve the preview live for an agent-driven dev-browser window; run by hand.
@@ -131,6 +289,8 @@ tests:
     - scripts/smoke-bundle.sh
     # Dependabot's own config, read by GitHub, not by any test or gate.
     - .github/dependabot.yml
+    # Screenshots the README shows; read by nothing.
+    - .github/readme/
     - docs/
     - design/
     - .githooks/

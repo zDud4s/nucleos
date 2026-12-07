@@ -17,6 +17,7 @@ type SendBot interface {
 	SendChatAction(ctx context.Context, to telegram.Destination, action string) error
 	AnswerCallbackQueryCtx(ctx context.Context, callbackID, text string) error
 	SendMediaEx(ctx context.Context, kind telegram.MediaKind, p telegram.SendMediaParams, r io.Reader) (telegram.MediaSent, error)
+	CreateForumTopic(ctx context.Context, chatID int64, name string) (int64, error)
 }
 
 // MediaDownloader fetches the bytes of a media id from the core; *kit.Client satisfies it.

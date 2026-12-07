@@ -1,11 +1,14 @@
 mod background;
 mod cli;
 mod http;
-// `route_index` moved up from `nucleos-core` on 2026-11-02: only `http` reads it.
+// Only `http` reads `route_index`.
 mod route_index;
 mod startup;
 #[cfg(windows)]
 mod supervisor;
+
+#[cfg(test)]
+mod test_wiring;
 
 use nucleos_app::*;
 use nucleos_core::*;
@@ -19,38 +22,26 @@ use auth::Token;
 use state::AppState;
 use std::sync::Arc;
 
-// The argument helpers moved to `cli.rs` with the subcommands; only the tests below still name them.
+// The argument helpers live in `cli.rs`; only the tests below name them.
 #[cfg(test)]
 use cli::*;
 use startup::*;
 
 const TOKEN_KEY: &str = "daemon-token";
-/// The mailbox password (spec §3.4). An app password, in Credential Manager rather than in
+/// The mailbox password. An app password, in Credential Manager rather than in
 /// `~/.nucleos/email.yaml`, so the one secret the pillar needs never sits in a file next to the config.
 const EMAIL_PASSWORD_KEY: &str = "email-imap-password";
 /// The web search provider's API key, in Credential Manager like every other secret — no key on
 /// disk, and in particular not in `~/.nucleos/web.yaml`, which is plain text anybody may open.
 const WEB_SEARCH_KEY: &str = "web-search-api-key";
-/// OpenRouter's own API key, in Credential Manager for the same reason every secret above is: it
-/// never sits in `~/.nucleos/nucleos-models.yaml`, which only ever names the model
-/// (`hosted_assistant_model`) and is plain text anybody may open.
-/// `models::openai_compatible::OpenAiCompatibleChat::new` refuses outright when this comes back `None` —
-/// see its own doc comment for why that refusal happens before any request leaves the machine
-/// rather than after a 401 comes back.
+/// OpenRouter's own API key, in Credential Manager like every secret above: `nucleos-models.yaml`
+/// only names the model (`hosted_assistant_model`) and is plain text.
+/// `models::openai_compatible::OpenAiCompatibleChat::new` refuses outright when this comes back
+/// `None`, before any request leaves the machine.
 const OPENROUTER_KEY: &str = "openrouter-api-key";
 /// The Gemini API key, in Credential Manager like OpenRouter's. The name lives in `engines` because
 /// the engine row's gate reads the same credential from the library crate.
 const GEMINI_KEY: &str = nucleos_core::engines::GEMINI_KEY;
-
-/// The configured role controls shared-machine work, independently of development-instance mode.
-fn starts_channel_sidecar(is_primary_instance: bool, machine: &config::MachineConfig) -> bool {
-    is_primary_instance && machine.role == config::MachineRole::Primary
-}
-
-/// Scheduled routine loops belong to the configured primary machine, not the development instance.
-fn runs_scheduled_routine(machine: &config::MachineConfig) -> bool {
-    machine.role == config::MachineRole::Primary
-}
 
 /// A machine-scoped document from the settings snapshot, or its default when none is stored.
 fn machine_doc<T: settings::Document + Default>() -> T {
@@ -81,7 +72,7 @@ async fn daemon_main() -> std::process::ExitCode {
     }
 
     // The offline recovery commands (`--settings-reset`, `--settings-rollback`) are answered here and exit: they
-    // must not start a daemon, take the instance lock or open a port. See `settings_cli::dispatch`.
+    // must not start a daemon or open a port (they take the instance lock). See `settings_cli::dispatch`.
     if let Some(code) = settings_cli::dispatch(&std::env::args().collect::<Vec<_>>()).await {
         std::process::exit(code);
     }
@@ -101,11 +92,8 @@ async fn daemon_main() -> std::process::ExitCode {
     // where its database and logs go. Resolved HERE, before the first thing that acts on either,
     // because everything below reads the answer and nothing below may reach for the environment
     // again — two readers of one variable is how a daemon ends up binding one port and telling its
-    // own tools to call back on another.
-    //
-    // The reason this exists at all: the port and the data directory were literals, so exercising
-    // a change end to end meant running the new build against the live database, on the live port,
-    // after stopping whatever was already serving. That is the one experiment nobody can undo.
+    // own tools to call back on another. The override lets a build be exercised end to end without
+    // touching the live database or port.
     let port_override = std::env::var(daemon_client::PORT_VAR).ok();
     let data_dir_override = std::env::var(daemon_client::DATA_DIR_VAR).ok();
     let is_primary =
@@ -120,6 +108,14 @@ async fn daemon_main() -> std::process::ExitCode {
 
     let log_dir = data_dir.join("logs");
     let _log_guard = logging::init(&log_dir);
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        primary = is_primary,
+        data_dir = %data_dir.display(),
+        log_dir = %log_dir.display(),
+        "daemon starting"
+    );
     // The executable a swap replaced waits here to be deleted; a supervisor still running from it
     // keeps it locked, and then it goes at a later start.
     if let Ok(exe) = std::env::current_exe()
@@ -141,6 +137,18 @@ async fn daemon_main() -> std::process::ExitCode {
         eprintln!("{sentence}");
         drop(_log_guard); // flush the line above before `exit` skips destructors
         std::process::exit(supervise::EXIT_PORT_BUSY);
+    }
+
+    // One process per data directory, whatever its port (`instance_lock`), taken before anything
+    // below writes. The wait covers a predecessor that is still exiting.
+    match instance_lock::InstanceLock::acquire_within(&data_dir, instance_lock::DAEMON_WAIT).await {
+        Ok(lock) => lock.hold_until_exit(),
+        Err(refusal) => {
+            tracing::error!("{refusal}");
+            eprintln!("nucleos-core: {refusal}");
+            drop(_log_guard);
+            std::process::exit(refusal.daemon_exit_code());
+        }
     }
 
     // Only the machine's daemon claims the logon entry. `ensure_registered` overwrites it (on
@@ -176,8 +184,7 @@ async fn daemon_main() -> std::process::ExitCode {
     // the file). Only an instance that owns its database applies it: the machine's daemon, or a
     // secondary started with a data directory of its own. A secondary on the default data directory
     // (port override only) shares the primary's file and leaves the marker for the primary's next
-    // start. A second unconfigured process on the same directory could still race, and SQLite's
-    // locks keep the file safe; no exclusive lock is taken here.
+    // start. No second process is on this directory meanwhile: the instance lock above is held.
     let owns_database = is_primary
         || data_dir_override
             .as_deref()
@@ -204,6 +211,11 @@ async fn daemon_main() -> std::process::ExitCode {
         .await
         .expect("failed to open local database");
     tracing::info!("nucleos-core database ready at {}", db_path.display());
+    // The machine id must exist before any work: creating it stamps the rows written before it, and
+    // the insert triggers read it for every later row of the replicated tables.
+    machine_id::get_or_create(&pool)
+        .await
+        .expect("failed to create the machine id");
     // Devtime ingest writes in long chunks; on a pool of its own it queues on its one connection
     // instead of pinning the shared pool's, which hooks need within their budget.
     let devtime_pool = match storage::open_background(&db_path).await {
@@ -227,35 +239,78 @@ async fn daemon_main() -> std::process::ExitCode {
         ),
     }
 
+    // WAL checkpoints and planner statistics on a connection of their own, so a slow one never holds
+    // a slot of the shared pool or queues behind a devtime ingest chunk.
+    match storage::open_background(&db_path).await {
+        Ok(maintenance) => {
+            tokio::spawn(storage::run_maintenance_loop(maintenance));
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not open the maintenance pool; no periodic WAL checkpoint")
+        }
+    }
+
+    // Data backfills run here, in bounded batches after startup, never in a migration (migrations
+    // carry DDL only). Register each with `backfill::register(name, batch_fn)` above this line.
+    nucleos_core::fts_kinds::register();
+    tokio::spawn(nucleos_core::backfill::run_registered(pool.clone()));
+
     startup::reconcile_after_restart(&pool).await;
     // After the runs were reconciled and before the server or any loop can call `launch`: it clears
     // the empty launch reservations of unfinished tree jobs. It relaunches below, after AppState exists.
     // The result is kept for `open::relaunch_resumed`, which needs an `AppState` and so runs below.
-    let resumed_trees = match tree_job::store::resume_all(&pool).await {
-        Ok(resumed) => {
-            tracing::info!(
-                jobs = resumed.jobs.len(),
-                failed_nodes = resumed.failed_nodes.len(),
-                cleared_launches = resumed.cleared_launches.len(),
-                "resumed tree jobs"
-            );
-            Some(resumed)
-        }
-        Err(error) => {
-            tracing::error!(%error, "could not resume tree jobs; continuing startup");
-            None
-        }
-    };
+    let resumed_trees =
+        match startup::step("resume_trees", tree_job::store::resume_all(&pool)).await {
+            Ok(resumed) => {
+                tracing::info!(
+                    jobs = resumed.jobs.len(),
+                    failed_nodes = resumed.failed_nodes.len(),
+                    cleared_launches = resumed.cleared_launches.len(),
+                    "resumed tree jobs"
+                );
+                Some(resumed)
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not resume tree jobs; continuing startup");
+                None
+            }
+        };
+    // Decisions orphaned while the daemon was down (tree ended, branch moved on) close now.
+    startup::step(
+        "obsolete_decisions",
+        tree_job::obsolete::sweep_logged(&pool),
+    )
+    .await;
     // Projects wired by an older daemon keep its hook script and its timeout until rewritten.
-    match governance::autopilot::rewire_wired_projects(&pool).await {
+    match startup::step(
+        "rewire_projects",
+        governance::autopilot::rewire_wired_projects(&pool),
+    )
+    .await
+    {
         Ok(count) => tracing::info!("rewired the classifier hook in {count} project(s)"),
         Err(error) => tracing::warn!("could not rewire the wired projects: {error}"),
     }
-    startup::install_agents(&pool, is_primary).await;
-    startup::refresh_wired_hooks(&pool, is_primary).await;
+    startup::step("install_agents", startup::install_agents(&pool, is_primary)).await;
+    match startup::step(
+        "classify_agents",
+        area::classify::classify_user_agents(&pool),
+    )
+    .await
+    {
+        Ok(0) => {}
+        Ok(count) => tracing::info!("classified {count} agent(s) into an area"),
+        Err(error) => tracing::warn!("could not classify the agents into areas: {error}"),
+    }
+    startup::step(
+        "refresh_hooks",
+        startup::refresh_wired_hooks(&pool, is_primary),
+    )
+    .await;
 
     // Before anything can launch a Claude run, so the first run's credential is already watched.
     execution::runner::watch_claude_auth(pool.clone());
+    execution::runs::limit_brake::install_pool(pool.clone());
 
     let token_value = match secrets::daemon_token(
         secrets::load_secret(TOKEN_KEY),
@@ -278,8 +333,8 @@ async fn daemon_main() -> std::process::ExitCode {
     tracing::info!("nucleos-core token loaded from the system credential store");
 
     // This machine's settings live in the database. `machine_config::root()` (`~/.nucleos/`) is
-    // still where the one-time import finds the old YAML files and where the files not yet moved
-    // are read; `None` (no home directory) means no import, and each pillar starts on its defaults.
+    // where the one-time import finds the YAML files and where the files not in the database are
+    // read; `None` (no home directory) means no import, and each pillar starts on its defaults.
     let machine_config_root = machine_config::root();
     if machine_config_root.is_none() {
         tracing::warn!(
@@ -322,68 +377,17 @@ async fn daemon_main() -> std::process::ExitCode {
 
     let machine_config: config::MachineConfig = machine_doc();
     let models_config: config::ModelsConfig = machine_doc();
+    models::local_ctx::init_local_num_ctx(models_config.ollama_num_ctx_declaration());
+    // Every distinct local Ollama model is probed here, once, so the shared value is final before
+    // any feature reads it; the per-feature probes below only decide their own posture.
+    capabilities::probe_shared_num_ctx(&models_config).await;
     // The owner's saved choice (Settings) wins over the file, which is the default of an untouched
     // install; `embed::install` is called again by the settings door when the choice changes.
     embed::install(Arc::new(embed::OllamaEmbedder::new(
         execution::runner::OLLAMA_BASE_URL.to_string(),
         embed::model::effective(&pool, &models_config.embedding_model).await,
     )));
-    let (triage_runner, local_triage_disabled): (
-        Option<Arc<dyn execution::runner::CommandRunner>>,
-        Option<String>,
-    ) = if let Some(model) = models_config.local_triage_model.clone() {
-        let local_runner = execution::runner::OllamaRunner::new(
-            execution::runner::OLLAMA_BASE_URL.to_string(),
-            model.clone(),
-        );
-        // The requirement's own field, not `governance::triage::LOCAL_NUM_CTX` directly: this is the number
-        // that gets enforced, and it must come FROM the declaration the role states below, not
-        // sit beside it as a second copy that could drift out of step. `CAPABILITY_REQUIREMENT`
-        // is itself defined from `LOCAL_NUM_CTX`, which is the link that keeps them together.
-        let declared = capabilities::discover_ollama_as(
-            &reqwest::Client::new(),
-            execution::runner::OLLAMA_BASE_URL,
-            &model,
-            governance::triage::CAPABILITY_REQUIREMENT.context_tokens,
-            "local model",
-        )
-        .await;
-        let missing = capabilities::missing_capabilities(
-            &governance::triage::CAPABILITY_REQUIREMENT,
-            &declared,
-        );
-        match capabilities::triage_posture(&missing) {
-            capabilities::Posture::Unaffected => {
-                tracing::info!(%model, "local triage model enabled");
-                (Some(Arc::new(local_runner)), None)
-            }
-            capabilities::Posture::SwitchedOff(reason) => {
-                // Local triage is optional at startup: a bad probe must not take down unrelated
-                // daemon services, just as a failed autostart registration does not.
-                tracing::warn!(%model, %reason, "local triage model disabled");
-                (None, Some(reason))
-            }
-            // `triage_posture` only ever returns `Unaffected` or `SwitchedOff` today —
-            // `Posture` is shared across three roles, so the compiler still requires this arm.
-            // `nucleos-core` is a daemon the OS autostarts; panicking here over a local triage
-            // model's posture would take down email, chats, runs and the scheduler along with
-            // it, which is exactly what the comment above this match says a bad probe must not
-            // do. Fail closed onto the same posture as `SwitchedOff`: triage refusing to run is
-            // the privacy-preserving direction, the whole reason this role switches off rather
-            // than falling back like the other two roles below.
-            other => {
-                tracing::error!(
-                    %model,
-                    ?other,
-                    "triage_posture returned an unexpected posture; disabling local triage"
-                );
-                let reason = format!("unexpected local-triage posture: {other:?}");
-                (None, Some(reason))
-            }
-        }
-    } else {
-        (None, None)
-    };
+    let (triage_runner, local_triage_disabled) = startup::local_triage_runner(&models_config).await;
 
     let email_config_found =
         settings::get_opt::<config::EmailConfig>(&settings::Scope::Machine).is_some();
@@ -395,11 +399,9 @@ async fn daemon_main() -> std::process::ExitCode {
         tracing::warn!(%error, "could not build the triage sandbox — the email pillar will stay off");
     }
 
-    // The folder a person arranges their files in — uploads of their own, the mail they filed, and
-    // now a workspace per team run. Created whether or not the email pillar is enabled, for the same
-    // reason as the sandbox: a directory that always exists is one less thing to go wrong the day
-    // email is switched on, and this one is reachable from its own tab with the pillar off. `None`
-    // means every route under it refuses, which is the right answer when it could not be made.
+    // The folder a person arranges their files in — uploads, filed mail, a workspace per team run.
+    // Created whether or not the email pillar is enabled: it is reachable from its own tab with the
+    // pillar off. `None` means every route under it refuses.
     let files_root = match files::ensure_root(&default_dir) {
         Ok(root) => Some(root),
         Err(error) => {
@@ -483,17 +485,16 @@ async fn daemon_main() -> std::process::ExitCode {
     // exactly what `integrations::voice::clean_up` does at runtime, decided once here at startup.
     let voice_cleanup_model = match models_config.voice_cleanup_model.clone() {
         Some(model) if voice_config.armed() => {
-            // The requirement's own field, not `integrations::voice::CLEANUP_NUM_CTX` directly — see the same
-            // note on the local-triage probe above; `CAPABILITY_REQUIREMENT` is defined from
-            // `CLEANUP_NUM_CTX`, so the two stay linked without a second number to keep in step.
-            let declared = capabilities::discover_ollama_as(
+            // Probed against the shared value; a window between the floor and it clamps the value.
+            let mut declared = capabilities::discover_ollama_as(
                 &reqwest::Client::new(),
                 execution::runner::OLLAMA_BASE_URL,
                 &model,
-                integrations::voice::CAPABILITY_REQUIREMENT.context_tokens,
+                models::local_ctx::local_num_ctx(),
                 "voice cleanup",
             )
             .await;
+            models::local_ctx::clamp_local_num_ctx_to_probe(&mut declared.context);
             let missing = capabilities::missing_capabilities(
                 &integrations::voice::CAPABILITY_REQUIREMENT,
                 &declared,
@@ -537,6 +538,7 @@ async fn daemon_main() -> std::process::ExitCode {
     // operator has asked for it by name. An unrecognised name warns rather than fails startup, for
     // the same reason a bad local-model probe does — a typo in one config key must not take down
     // every unrelated daemon service.
+    tokio::spawn(engines::adapters::codex::probe::refresh());
     let primary_runner =
         engines::runner_for_primary(models_config.primary_runner.as_deref(), &models_config);
     // The llm-router as an adviser. Off unless the stored `router` document turns it on, and off
@@ -550,13 +552,13 @@ async fn daemon_main() -> std::process::ExitCode {
 
     // The email sidecar's own key, minted before `AppState` exists rather than beside the spawn.
     //
-    // It moved here because two things now need it: the sidecar, which is handed it in its
-    // environment, and `POST /email/send`, which must present the SIDECAR's key to the sidecar and
-    // never the control token. Minting it twice would produce two keys and rotate the live one out
-    // from under a running process (`INSERT OR REPLACE`), so it is minted once and read from
-    // `state.email` by both. Gated on `enabled` so a daemon with the pillar off writes no key it
-    // will never use, and a failure here is not fatal: it leaves the sidecar unstarted and the send
-    // route answering 503, which is the same "off rather than half-on" posture as the rest.
+    // Two things need it: the sidecar, which is handed it in its environment, and `POST
+    // /email/send`, which must present the SIDECAR's key to the sidecar and never the control
+    // token. Minting it twice would rotate the live one out from under a running process (`INSERT
+    // OR REPLACE`), so it is minted once and read from `state.email` by both. Gated on `enabled`
+    // so a daemon with the pillar off writes no key it will never use; a failure here is not
+    // fatal: it leaves the sidecar unstarted and the send route answering 503 ("off rather than
+    // half-on").
     let email_sidecar_token = if email_config.enabled {
         match auth::mint_service_token(&pool, auth::Service::Email).await {
             Ok(token) => Some(token),
@@ -573,112 +575,26 @@ async fn daemon_main() -> std::process::ExitCode {
     };
 
     // WHICH local server answers a local turn, and whether the local route may run at all, read
-    // from the file ONCE, here — above BOTH of its readers: the capability probe immediately below
-    // and the assistant factory further down. One resolution and not two is the whole point. A
-    // probe that picked its own dialect and a factory that read the file again could disagree about
-    // which engine is configured, and the way that disagreement shows up is the local assistant
-    // being reported disabled while the server the operator named answers perfectly — so both are
-    // handed the same `ResolvedLocalEngine` and cannot disagree.
+    // from the file ONCE, here — above BOTH of its readers: the capability probe and the assistant
+    // factory further down. A probe and a factory that each resolved it could disagree about which
+    // engine is configured, so both are handed the same `ResolvedLocalEngine`.
     //
-    // A refusal — an engine name this daemon does not serve, `openai_compatible` with no address, an address
-    // off this machine — DISABLES the route rather than falling back to Ollama. That fallback is
-    // the worst outcome available: the operator named a server, was told nothing, and their turns
-    // went somewhere else. `local_model: None` is how this crate already says "route off" —
-    // `assistants::serves(Brain::Local)` refuses `RouteNotConfigured`, which `http.rs` renders as
-    // `assistant::NO_LOCAL_MODEL` — so no new refusal variant is needed to say it here.
-    let resolved_local_engine = match models_config.local_engine() {
-        Ok(resolved) => Some(resolved),
-        Err(refusal) => {
-            // `error!` and not `warn!`, unlike the hosted half-setup lines below: those describe a
-            // setup somebody has not finished, while this one is a line somebody WROTE that this
-            // daemon will not honour, and the message names the key that repairs it.
-            tracing::error!(
-                reason = %refusal.message(),
-                "the configured local engine is refused; chats marked local will refuse \
-                 rather than answer"
-            );
-            None
-        }
-    };
-
-    // The model that answers a chat turn asking to be answered on this machine — resolved here to
-    // an `Option<String>` (was, before the assistant factory, a whole `LocalAssistant` built once)
-    // and handed to `assistants::ConfiguredAssistants` below, which builds the assistant per turn.
-    //
-    // Probed against this feature's own window, in whichever dialect the engine resolved above
-    // names: a turn accumulates its tool schemas and every result on each round, so it needs more
-    // room than a single triage prompt and the probe has to say so, or a local server silently
-    // truncates the middle of a conversation. Local triage and voice cleanup above still probe
-    // Ollama directly — they are different roles on a different config key, and moving them is
-    // not this change.
-    //
-    // A failed probe falls back rather than disabling, which is the opposite of local triage and for
-    // a reason worth stating: triage refuses because the alternative is mail bodies leaving the
-    // machine, while this turn reads only the daemon's own state, so the fallback is what already
-    // happens today. Warning and carrying on is right here and would be wrong there.
-    let local_model = match (
-        models_config.local_assistant_model.clone(),
-        resolved_local_engine.as_ref(),
-    ) {
-        (Some(model), Some(resolved)) => {
-            // The requirement's own field, not `models::local_agent::TURN_NUM_CTX` directly — see the
-            // same note on the local-triage probe above; `CAPABILITY_REQUIREMENT` is defined
-            // from `TURN_NUM_CTX`, so the two stay linked without a second number to keep in
-            // step.
-            let declared = capabilities::discover_local_as(
-                &reqwest::Client::new(),
-                resolved.engine,
-                &resolved.base_url,
-                &model,
-                models::local_agent::CAPABILITY_REQUIREMENT.context_tokens,
-                resolved.declared_context_tokens,
-                "local assistant",
-            )
-            .await;
-            let missing = capabilities::missing_capabilities(
-                &models::local_agent::CAPABILITY_REQUIREMENT,
-                &declared,
-            );
-            match capabilities::local_assistant_posture(&missing) {
-                capabilities::Posture::Unaffected => {
-                    tracing::info!(%model, "local assistant enabled for chat turns that ask for it");
-                    Some(model)
-                }
-                capabilities::Posture::FellBackToCli(reason) => {
-                    tracing::warn!(%model, %reason, "local assistant disabled; chat turns stay on the CLI");
-                    None
-                }
-                // local_assistant_posture only ever returns Unaffected or FellBackToCli today,
-                // for the same reason the two matches above keep this arm despite it: `Posture`
-                // is shared across three roles. Treat an unexpected posture as FellBackToCli
-                // rather than panic — the cloud CLI already exists as this role's fallback, so
-                // failing closed here costs nothing this feature does not already accept
-                // elsewhere.
-                other => {
-                    tracing::error!(
-                        %model,
-                        ?other,
-                        "local_assistant_posture returned an unexpected posture; falling back to the CLI"
-                    );
-                    None
-                }
-            }
-        }
-        // No model named, or an engine this daemon refused: either way there is nothing to probe
-        // and nothing to enable, and the refusal was already said out loud where it was read.
-        _ => None,
-    };
+    // A refusal — an engine name this daemon does not serve, `openai_compatible` with no address, an
+    // address off this machine — DISABLES the route rather than falling back to Ollama: the
+    // operator named a server and their turns must not silently go somewhere else. `local_model:
+    // None` is how this crate says "route off" — `assistants::serves(Brain::Local)` refuses
+    // `RouteNotConfigured`, which `http.rs` renders as `assistant::NO_LOCAL_MODEL`.
+    // The probe lives in `startup::local_assistant`, which resolves the engine once and hands the
+    // same resolution back for the assistant factory below.
+    let (resolved_local_engine, local_model) = startup::local_assistant(&models_config).await;
 
     // The hosted model (and key) that answer a chat turn asking to be answered over OpenRouter —
     // `local_model`'s sibling and the same ship-dark posture: a daemon that has configured neither
-    // `hosted_assistant_model` nor an OpenRouter key behaves exactly as one that has never heard of
-    // this feature, silently, the same way `local_model` above stays `None` when
-    // `local_assistant_model` alone is absent.
+    // `hosted_assistant_model` nor an OpenRouter key behaves as if the feature did not exist.
     //
     // No probe, unlike `local_model`: that probe exists because Ollama silently truncates a prompt
-    // that does not fit its context window, and this daemon is the one that has to know the window
-    // before it happens. OpenRouter states each model's window in its own catalogue and this call
-    // never claims one of its own, so there is nothing here for a probe to catch.
+    // that does not fit its context window. OpenRouter states each model's window in its own
+    // catalogue, so there is nothing here for a probe to catch.
     let (hosted_model, hosted_key) = match (
         models_config.hosted_assistant_model.clone(),
         secrets::load_secret(OPENROUTER_KEY),
@@ -688,9 +604,8 @@ async fn daemon_main() -> std::process::ExitCode {
             (Some(model), Some(key))
         }
         // A model named but no key stored: an operator part-way through turning this on. Worth a
-        // line, unlike the fully-unconfigured case below, because there is now a `chats` row this
-        // CAN reach (`assistant::NO_HOSTED_MODEL`) and somebody watching the log should know why it
-        // refuses.
+        // line, unlike the fully-unconfigured case below, because a `chats` row can reach it
+        // (`assistant::NO_HOSTED_MODEL`) and somebody watching the log should know why it refuses.
         (Some(model), Ok(None)) => {
             tracing::info!(
                 %model,
@@ -796,10 +711,8 @@ async fn daemon_main() -> std::process::ExitCode {
         None => None,
     };
 
-    // The factory reads the SAME resolution the probe above read — resolved once, beside the probe,
-    // and destructured here. Reading `local_engine()` a second time would be a second decision, and
-    // two decisions about which engine is configured are two decisions that can disagree; this pair
-    // cannot, because there is only one of it.
+    // The factory reads the SAME resolution the probe above read; reading `local_engine()` a second
+    // time would be a second decision that could disagree.
     let (local_model, local_base_url, local_engine, local_context_tokens) =
         match resolved_local_engine {
             Some(resolved) => (
@@ -821,10 +734,14 @@ async fn daemon_main() -> std::process::ExitCode {
                 None,
             ),
         };
+    // The window a local chat reports: the shared Ollama `num_ctx`, or what the OpenAI-compatible
+    // engine declares.
+    models::local_ctx::init_local_engine_window(
+        local_engine == config::LocalEngine::OpenAiCompatible,
+        local_context_tokens,
+    );
 
-    // Assembles the assistant that answers a turn from what was just resolved above — one factory
-    // in place of the two singletons `local_assistant`/`hosted_assistant` used to be. No production
-    // caller until this packet; `AppState.assistants` below is the first one.
+    // Assembles the assistant that answers a turn from what was just resolved above.
     let assistants: Arc<dyn assistants::Assistants> = Arc::new(
         assistants::ConfiguredAssistants::new(
             local_model,
@@ -854,6 +771,7 @@ async fn daemon_main() -> std::process::ExitCode {
         )),
         data_dir.clone(),
     );
+    let workflow_library = seeded_library(&pool).await;
     let state = AppState {
         startup_config: (),
         token: Token(token_value),
@@ -867,7 +785,7 @@ async fn daemon_main() -> std::process::ExitCode {
         files_trash,
         // `None` when this machine has no home directory to hang a library off. Resolved here and
         // not per request, like `files_root` above: it is a fact about the machine.
-        workflow_library: seeded_library(),
+        workflow_library,
         secrets: std::sync::Arc::new(secrets::OsCredentialStore),
         // The root every file above was read from, so a project's state directory hangs off the
         // same home the daemon reads. `None` was already warned about where it was resolved.
@@ -915,7 +833,11 @@ async fn daemon_main() -> std::process::ExitCode {
             // REFUSES. A typing aid may fail soft; a barrier may not.
             quarantine_model: models_config.voice_cleanup_model.clone(),
             ollama_base_url: execution::runner::OLLAMA_BASE_URL.to_string(),
-            http: reqwest::Client::new(),
+            // Shared by web/distill/themes/map; bounded so a hung call frees its gate slot.
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(180))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }),
         quota: Arc::new(quota::QuotaRuntime::new(
             quota::client::QuotaClient::new(sidecar::QUOTA_ADDR, quota_sidecar_token.clone()),
@@ -933,6 +855,8 @@ async fn daemon_main() -> std::process::ExitCode {
     // Voice and the browser panel start turns through this hook; `nucleos-core` cannot name the
     // assistant. The slot is shared by every clone of the state, so installing it here covers them all.
     assistant::install_turns(&state);
+    // Likewise the run-end path's report of what devtime verified.
+    devtime::actions::run_end::install();
 
     let app = http::build_router(state.clone());
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", daemon_client::port())).await {
@@ -976,15 +900,13 @@ async fn daemon_main() -> std::process::ExitCode {
         ));
     }
 
-    // The quota sidecar. Supervised beside `echo` and NOT behind a pillar switch, which is the one
-    // choice here worth defending, because every other process that reaches off this machine is
-    // opt-in.
+    // The quota sidecar. Supervised beside `echo` and NOT behind a pillar switch, although every
+    // other process that reaches off this machine is opt-in.
     //
     // It reaches a vendor only when the owner already has that vendor's CLI signed in on this
     // machine, and it reads the credential that CLI wrote. On a machine with no Claude Code it
-    // makes no outbound call at all — it answers `unmeasured` and stops. So the switch an opt-in
-    // would offer is one the owner has already thrown, in the other application, and a second one
-    // here would mean the notch ships dark with no settings page to light it.
+    // makes no outbound call at all — it answers `unmeasured` and stops. The opt-in is the CLI
+    // sign-in; a second switch here would ship the notch dark with no settings page to light it.
     if sidecars_wanted {
         tokio::spawn(sidecar::supervise(
             sidecar::QUOTA.to_string(),
@@ -996,10 +918,9 @@ async fn daemon_main() -> std::process::ExitCode {
 
     // The browser sidecar. Started only when the pillar is on, like the web one beside it.
     //
-    // Before it starts, every session this database still calls open is retired. Spec §9.1: the
-    // adapter is the parent of the browsers, so a daemon restart takes every live session with it —
-    // and a row saying "open" about a browser that no longer exists is worse than no row at all,
-    // because the shell would offer to take the wheel of it.
+    // Before it starts, every session this database still calls open is retired: the adapter is
+    // the parent of the browsers, so a daemon restart takes every live session with it, and a row
+    // saying "open" about a vanished browser would make the shell offer to take the wheel of it.
     if browser_config.enabled {
         match browser::retire_open_sessions(&state.pool, &chrono::Utc::now().to_rfc3339()).await {
             Ok(retired) if retired > 0 => {
@@ -1128,6 +1049,8 @@ async fn daemon_main() -> std::process::ExitCode {
     background::spawn_conductor_liveness_loop(state.clone());
     // Closes a tree node the moment its run ends; the sweep above stays as the backstop.
     tree_job::run_end::spawn_listener(state.clone());
+    // Wakes the session that launched a tree when it lands, is held/abandoned or needs a decision.
+    tree_job::session_wake::spawn_listener(state.clone());
     if scheduled_routines_wanted {
         // Its own loop, not a step inside the scheduler's: a job pass can sit inside `run_gate` for the
         // whole gate timeout, and sharing a loop would stall every scheduled rule in the daemon behind
@@ -1146,10 +1069,9 @@ async fn daemon_main() -> std::process::ExitCode {
     if let Err(error) = team::reconcile_orphaned_team_runs(&state).await {
         tracing::warn!(%error, "could not reconcile the team runs a previous daemon left behind");
     }
-    // Its own loop again, and for this pillar's own reason rather than the job's: a team pass
-    // launches up to `max_parallel` subprocesses and writes files at a cadence nothing else in the
-    // house shares. It runs no gate, so the argument above does not transfer — this one stands on
-    // its own.
+    // Its own loop, for this pillar's own reason: a team pass launches up to `max_parallel`
+    // subprocesses and writes files at a cadence nothing else shares. It runs no gate, so the job
+    // loop's argument does not transfer.
     tokio::spawn(team::run_team_loop(state.clone()));
     tokio::spawn(team::run_workspace_gc_loop(state.clone()));
     if scheduled_routines_wanted {
@@ -1161,14 +1083,12 @@ async fn daemon_main() -> std::process::ExitCode {
         tokio::spawn(repo_trigger::run_repo_poller(state.clone()));
     }
     tokio::spawn(execution::worktree::run_gc(state.pool.clone()));
-    // Plan 2026-10-17 F1: every session in a rostered project gets the `verify` box, the main
-    // checkout's and a worktree added by hand included, unless the owner switched it off.
+    // Every session in a rostered project gets the `verify` box, the main checkout's and a
+    // worktree added by hand included, unless the owner switched it off.
     tokio::spawn(verify::provision::run_reconcile_loop(state.pool.clone()));
     // The worktree GC's counterpart inside the database. It collects the directories a finished run
     // leaves on disk; this expires the transcript it leaves in `runs`, the events it leaves in
-    // `run_events`, and eventually its line in the feed. Nothing removed any of those, so all three
-    // grew for as long as the daemon was ever used — and a transcript is stored twice and indexed a
-    // third time, so they grew at three times the obvious rate.
+    // `run_events`, and eventually its line in the feed.
     // The same loop takes the weekly database copy, on the primary instance only, and runs the
     // consolidator, which lives in `nucleos-app` and so is handed in here.
     tokio::spawn(execution::runs::run_retention_loop(
@@ -1177,17 +1097,25 @@ async fn daemon_main() -> std::process::ExitCode {
         Some(std::sync::Arc::new(consolidate::Consolidator)),
     ));
     // Slot occupancy every minute, rolled into daily rows, for the analytics page's pressure
-    // metric (spec analytics-pipeline §5.3). Its own loop: the retention loop is hourly and this
+    // metric. Its own loop: the retention loop is hourly and this
     // is per minute, and neither belongs on the slot acquire/release path.
     tokio::spawn(analytics_pipeline::sampler::run_slot_sampler(
         state.pool.clone(),
     ));
     // The distiller: turns closed jobs queued by the job loop and the vcs queue into learnings.
-    tokio::spawn(distill::run_distill_loop(state.clone()));
+    tokio::spawn(models::local_gate::background(distill::run_distill_loop(
+        state.clone(),
+    )));
     // The owner's notes: the embedding backfill (best-effort, woken by every create/edit) and the
     // once-a-week review message. Neither blocks a note write or reaches a prompt.
-    tokio::spawn(owner_notes::embeddings::run_loop(state.clone()));
+    tokio::spawn(models::local_gate::background(
+        owner_notes::embeddings::run_loop(state.clone()),
+    ));
     tokio::spawn(owner_notes::review::run_weekly_loop(state.clone()));
+    // The area studies: one queued research pass per tick, its principles judged and written as trials.
+    tokio::spawn(area::study::run_study_loop(state.clone()));
+    // A node's sender: pushes the outbox to its central; does nothing unless the role is `node`.
+    tokio::spawn(central::sender::run_loop(state.clone()));
     // Its own loop: the cadence is file I/O over the transcripts directory, independent of runs.
     let devtime_projects_dir = if devtime_config.projects_dir.trim().is_empty() {
         commands::home().map(|home| home.join(".claude").join("projects"))
@@ -1223,7 +1151,7 @@ async fn daemon_main() -> std::process::ExitCode {
         machine_config_root.as_deref().map(nucleos_core::warm::home),
     );
     verify::install(verify_executor.clone());
-    // A graph node that names an `agent:` launches as that catalogue agent (agent spec section 13).
+    // A graph node that names an `agent:` launches as that catalogue agent.
     execution::job::install_launcher(Arc::new(execution::job::CatalogAgentLauncher));
     if admission_enabled {
         // The runs' heavy commands and verify units draw on one budget, verify first.
@@ -1269,21 +1197,29 @@ async fn daemon_main() -> std::process::ExitCode {
     // with: the worker holds a pool and a repository lock, and starting an agent needs an
     // `AppState` and the time an agent takes. The queue escalates and lets go; this picks the
     // conflict up afterwards.
+    // The resolution loop starts with this pass; without the loop it still runs once.
+    if !scheduled_routines_wanted {
+        let pool = state.pool.clone();
+        tokio::spawn(async move { resolver::legacy_cleanup(&pool).await });
+    }
     if scheduled_routines_wanted {
         tokio::spawn(resolver::run_resolution_loop(state.clone()));
         // A ticket nobody took gets a run after ten minutes, at most twice per key, then a decision.
         tokio::spawn(task_claims::launch::run_launch_loop(state.clone()));
+        // The CI of the shas the automations pushed. Its own loop and not a step of the resolver's:
+        // that one holds repository locks, and this one only talks to `gh` and the database.
+        tokio::spawn(automations::ci_watch::run_ci_watch_loop(state.clone()));
     }
     // Only when a local model is already configured, and reusing the triage one rather than adding
-    // a key: this reads mail-derived text, which is the text that model was chosen for, and
-    // `web.rs` sets the precedent of one local model pinned in one place serving more than one
-    // reader. Without it the sweep simply never runs, and the observation table stays empty —
-    // which is the correct behaviour for a measurement nobody asked for.
+    // a key: this reads mail-derived text, which is the text that model was chosen for. Without it
+    // the sweep never runs and the observation table stays empty.
     if let Some(model) = models_config.local_triage_model.clone() {
-        tokio::spawn(governance::pii_shadow::run_sweep_loop(
-            state.pool.clone(),
-            execution::runner::OLLAMA_BASE_URL.to_string(),
-            model,
+        tokio::spawn(models::local_gate::background(
+            governance::pii_shadow::run_sweep_loop(
+                state.pool.clone(),
+                execution::runner::OLLAMA_BASE_URL.to_string(),
+                model,
+            ),
         ));
     }
 
@@ -1291,10 +1227,9 @@ async fn daemon_main() -> std::process::ExitCode {
     // already stored do not stop needing to expire because polling was switched off.
     tokio::spawn(governance::triage::run_triage_loop(state.clone()));
 
-    // Unconditional for exactly the reason above, applied to dictations. Gating this on the pillar
-    // being armed would FREEZE the transcript history at the moment somebody switched voice off, which
-    // is the opposite of what switching it off is for — the recordings of what they said would then
-    // outlive the feature that made them.
+    // Unconditional for the reason above, applied to dictations: gating this on the pillar being
+    // armed would freeze the transcript history when voice is switched off, and the recordings
+    // would outlive the feature that made them.
     tokio::spawn(integrations::voice::run_retention_loop(state.clone()));
     // Held notifications are reconciled at startup for the same reason orphaned runs and stranded
     // approvals are: the daemon may have been down when the meeting ended, and a queue that only
@@ -1343,8 +1278,8 @@ async fn daemon_main() -> std::process::ExitCode {
     // The email pillar starts only after its hook barrier has been PROVEN, and the proof can only
     // be attempted once this listener is serving — the hook reaches the daemon over HTTP, and a
     // daemon that is not up yet produces `ask_daemon.py`'s fail-closed `block`, which looks like
-    // success and proves nothing (spec §5.5). Hence a task that waits for `axum::serve` below
-    // rather than a check inline here.
+    // success and proves nothing. Hence a task that waits for `axum::serve` below rather than a
+    // check inline here.
     if state.email.enabled {
         let state = state.clone();
         tokio::spawn(async move {
@@ -1417,9 +1352,8 @@ async fn daemon_main() -> std::process::ExitCode {
     } else if email_config_found {
         tracing::info!("email pillar disabled (the email settings say enabled: false)");
     } else {
-        // Not the same thing, and saying so cost a diagnosis: "off because there is no document"
-        // and "off because it says so" are two different sentences, and a daemon that reports the
-        // wrong one sends somebody to edit the wrong place.
+        // "Off because there is no document" and "off because it says so" are different
+        // sentences: reporting the wrong one sends somebody to edit the wrong place.
         tracing::info!("email pillar off — no email settings document");
     }
 
@@ -1476,10 +1410,9 @@ mod tests {
         assert!(runs_scheduled_routine(&machine));
     }
 
-    /// Uma equipa que nunca correu nao se desenha como uma tabela vazia.
+    /// A team that never ran is not drawn as an empty table.
     ///
-    /// Este e o caso de hoje -- `team_runs` esta a zero -- e uma tabela de zeros lia-se como
-    /// aprovacao. Nada foi aprovado: nada aconteceu.
+    /// A table of zeros would read as approval. Nothing was approved: nothing happened.
     #[test]
     fn a_team_that_never_ran_is_drawn_as_that_and_not_as_an_empty_table() {
         let drawn = render_pressure(&serde_json::json!({
@@ -1487,14 +1420,13 @@ mod tests {
             "team": "NucleOS",
         }));
 
-        assert_eq!(drawn, "equipa NucleOS · nunca correu");
+        assert_eq!(drawn, "team NucleOS · never ran");
     }
 
-    /// O que nao foi medido escreve-se `—`, nunca `0`.
+    /// What was not measured is written `—`, never `0`.
     ///
-    /// Um pico ausente e um ajuste que se recusou a existir sao as duas coisas que um desenho
-    /// descuidado transforma em zeros -- e um zero aqui e uma afirmacao sobre uma janela que
-    /// ninguem mediu.
+    /// A missing peak and a fit that refused to exist are the two things a careless drawing turns
+    /// into zeros -- and a zero here is a claim about a window nobody measured.
     #[test]
     fn what_was_not_measured_is_drawn_as_a_dash_and_never_as_a_zero() {
         let drawn = render_pressure(&serde_json::json!({
@@ -1518,23 +1450,23 @@ mod tests {
             }],
         }));
 
-        assert!(drawn.contains("job job-1"), "o job aparece: {drawn}");
-        let row = drawn.lines().last().expect("a linha do rollup");
-        assert!(row.contains("Nucleo"), "o agente aparece: {row}");
-        // Os dois picos, as tres colunas do ajuste que nao existe, e o veredicto que nao ha. As
-        // contagens que valem zero -- `comp`, `sem run` -- ficam a zero de proposito: essas foram
-        // medidas.
+        assert!(drawn.contains("job job-1"), "the job appears: {drawn}");
+        let row = drawn.lines().last().expect("the rollup row");
+        assert!(row.contains("Nucleo"), "the agent appears: {row}");
+        // The two peaks, the three columns of the fit that does not exist, and the verdict that is
+        // absent. The counts that are zero -- `comp`, `sem run` -- stay zero on purpose: those
+        // were measured.
         assert_eq!(
             row.matches('—').count(),
             6,
-            "cada celula por medir sai como travessao: {row}"
+            "every unmeasured cell is drawn as a dash: {row}"
         );
     }
 
-    /// Um ajuste que existe desenha-se com o R2 ao lado.
+    /// A fit that exists is drawn with its R2 beside it.
     ///
-    /// O R2 nao e decoracao: com uma variavel e tarefas heterogeneas isto e diagnostico
-    /// populacional, e um arranque sem ele le-se com uma confianca que nao tem.
+    /// The R2 is not decoration: with one variable and heterogeneous tasks this is population
+    /// diagnostics, and an intercept without it is read with a confidence it does not have.
     #[test]
     fn a_fit_that_exists_is_drawn_with_its_r2_beside_it() {
         let drawn = render_pressure(&serde_json::json!({
@@ -1558,11 +1490,11 @@ mod tests {
             }],
         }));
 
-        assert!(drawn.contains("50000"), "o arranque: {drawn}");
-        assert!(drawn.contains("0.87"), "o R2: {drawn}");
+        assert!(drawn.contains("50000"), "the intercept: {drawn}");
+        assert!(drawn.contains("0.87"), "the R2: {drawn}");
         assert!(
             drawn.contains("split_speciality, trim_prompt"),
-            "os dois veredictos, e nao so o primeiro: {drawn}"
+            "both verdicts, not just the first: {drawn}"
         );
     }
 
@@ -1618,8 +1550,8 @@ mod tests {
     fn a_command_line_without_land_names_no_target() {
         let args = [
             "nucleos-core".to_owned(),
-            "--pressao".to_owned(),
-            "--equipa".to_owned(),
+            "--pressure".to_owned(),
+            "--team".to_owned(),
             "NucleOS".to_owned(),
         ];
         assert_eq!(land_target_from(&args), None);
@@ -1749,6 +1681,38 @@ mod tests {
     }
 
     /// A named checkout is sent as given, made absolute; no name means the working directory.
+    #[test]
+    fn the_flag_is_parsed() {
+        assert!(codex_mcp_install_flag(&words(
+            "nucleos-core --codex-mcp-install"
+        )));
+        assert!(!codex_mcp_install_flag(&words(
+            "nucleos-core --agents-sync"
+        )));
+        assert!(!codex_mcp_install_flag(&words("nucleos-core")));
+    }
+
+    #[test]
+    fn the_install_never_writes_a_token_value() {
+        let dir = tempfile::tempdir().unwrap();
+        // Even with a token in the environment, the file carries names only.
+        let secret = "s3cr3t-token-value";
+        let change = codex_mcp_install_at(dir.path(), "nucleos-core").unwrap();
+        assert!(change.is_some());
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(text.contains("NUCLEOS_DAEMON_TOKEN"));
+        assert!(!text.contains(secret));
+        assert!(text.contains("env_vars"));
+    }
+
+    #[test]
+    fn a_missing_codex_dir_is_a_clean_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join(".codex");
+        assert_eq!(codex_mcp_install_at(&absent, "nucleos-core").unwrap(), None);
+        assert!(!absent.exists());
+    }
+
     #[test]
     fn agents_sync_flag_is_recognised() {
         assert!(agents_sync_flag(&words("nucleos-core --agents-sync")));

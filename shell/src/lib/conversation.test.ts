@@ -75,8 +75,8 @@ describe("the conversation mode", () => {
   });
 
   /**
-   * Rule 3, reversed by the owner on 2026-10-18: while the agent thinks, talking does nothing. A
-   * sentence queued behind a turn in flight answered a question nobody was still asking.
+   * Rule 3: while the agent thinks, talking does nothing. A sentence queued behind a turn in
+   * flight answered a question nobody was still asking.
    */
   it("ignores speech while the agent is still thinking", () => {
     const interjection = onConversationEvent("thinking", { type: "speechStarted" });

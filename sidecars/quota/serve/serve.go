@@ -67,8 +67,8 @@ type cache struct {
 	answer []reading.Provider
 	// accountAnswer is the per-account half of the held answer; valid while answer is non-nil.
 	accountAnswer []reading.Provider
-	// accounts is the list the núcleo last pushed. accountsSet tells "never pushed" (legacy
-	// behaviour: default account per provider) from "pushed an empty list" (no accounts at all).
+	// accounts is the list the núcleo last pushed. accountsSet tells whether one was ever pushed;
+	// an empty list counts as none, so the provider-wide readers (the default accounts) still run.
 	accounts    []Account
 	accountsSet bool
 	// ttl is the window the held answer is good for. Kept alongside the answer because it differs
@@ -115,7 +115,7 @@ func quotaHandler(
 
 		read := []reading.Provider{}
 		var accounts []reading.Provider
-		if c.accountsSet {
+		if c.accountsSet && len(c.accounts) > 0 {
 			accounts = onTheWire(readAccounts(r.Context(), readers, c.accounts, at))
 		} else {
 			read = append(read, readers.Claude(r.Context(), at), readers.Codex(at))
@@ -148,12 +148,10 @@ func quotaHandler(
 
 // onTheWire gives every provider an empty window list where it has none, so it is sent as `[]`.
 //
-// encoding/json writes a nil slice as null, and reading.Unavailable — every provider that could not
-// be read — leaves Windows nil. The núcleo decodes the field as a list, and a null there failed its
-// whole decode: one rate-limited provider made the other one's live figures read as last-known
-// (2026-09-24, while the usage endpoint answered 429). Done here, once, because this is the one
-// place every reader's answer passes through on its way out, and before the answer is cached so a
-// cache hit carries the same bytes as the fresh read that filled it.
+// encoding/json writes a nil slice as null, and reading.Unavailable leaves Windows nil. The núcleo
+// decodes the field as a list, and a null failed its whole decode, making the other provider's live
+// figures read as last-known. Done here, once, before the answer is cached, so a cache hit carries
+// the same bytes as the fresh read.
 func onTheWire(providers []reading.Provider) []reading.Provider {
 	for i := range providers {
 		if providers[i].Windows == nil {

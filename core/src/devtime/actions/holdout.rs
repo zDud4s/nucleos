@@ -1,4 +1,4 @@
-//! The residual control group of a live pair (actions design spec, section 6.1). A deterministic
+//! The residual control group of a live pair. A deterministic
 //! hash of the decision's identity picks `holdout_fraction` of the live `fire`s; those are recorded
 //! as `mode = 'shadow'`, `decision = 'fire'`, `suppress_reason = 'holdout'` and never delivered.
 //! Rollback reads them back as the control. Pure: no clock, no randomness, no SQL.

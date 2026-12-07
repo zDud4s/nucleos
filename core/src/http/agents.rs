@@ -5,6 +5,12 @@ use super::*;
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/agents", get(list_agents).post(create_agent))
+        // Cost per completed task and the shadow -> apply gate for subagent spawns. Only numbers;
+        // see `agent_report.rs`.
+        .route(
+            "/agents/route-report",
+            get(crate::models::agent_report::get_agent_report),
+        )
         .route(
             "/agents/{id}",
             get(get_agent).put(update_agent).delete(delete_agent),
@@ -53,38 +59,110 @@ pub(super) struct AgentView {
     #[serde(flatten)]
     agent: agent::Agent,
     tool_policy: &'static str,
+    /// The agent's area slug; `From<Agent>` leaves it `None` and `with_area` fills it.
+    area: Option<String>,
 }
 
 impl From<agent::Agent> for AgentView {
     fn from(agent: agent::Agent) -> Self {
         let tool_policy = agent.tool_policy();
-        Self { agent, tool_policy }
+        Self {
+            agent,
+            tool_policy,
+            area: None,
+        }
+    }
+}
+
+impl AgentView {
+    fn with_area(mut self, area: Option<String>) -> Self {
+        self.area = area;
+        self
+    }
+}
+
+/// The agent as the API answers it, with its area read from the registry.
+async fn view_with_area(pool: &sqlx::SqlitePool, agent: agent::Agent) -> AgentView {
+    let area = match crate::area::area_of(pool, &agent.id).await {
+        Ok(area) => area,
+        Err(error) => {
+            tracing::warn!(agent_id = %agent.id, %error, "reading the agent's area failed");
+            None
+        }
+    };
+    AgentView::from(agent).with_area(area)
+}
+
+/// Puts a just-created or just-edited user agent into an area by its speciality, best effort: a
+/// failure leaves it area-less, as the startup sweep would have found it.
+async fn classify_new(pool: &sqlx::SqlitePool, id: &str) {
+    if let Err(error) = crate::area::classify::classify_user_agent(pool, id).await {
+        tracing::warn!(agent_id = %id, %error, "classifying the agent's area failed");
     }
 }
 
 pub(super) async fn list_agents(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<AgentView>>, StatusCode> {
-    agent::list(&state.pool)
+    let agents = agent::list(&state.pool).await.map_err(|error| {
+        tracing::warn!(%error, "listing agents failed");
+        agent_status(&error)
+    })?;
+    let mut areas = crate::area::areas_of_all(&state.pool)
         .await
-        .map(|agents| Json(agents.into_iter().map(AgentView::from).collect()))
-        .map_err(|error| {
-            tracing::warn!(%error, "listing agents failed");
-            agent_status(&error)
-        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "reading the agents' areas failed");
+            Default::default()
+        });
+    Ok(Json(
+        agents
+            .into_iter()
+            .map(|agent| {
+                let area = areas.remove(&agent.id);
+                AgentView::from(agent).with_area(area)
+            })
+            .collect(),
+    ))
+}
+
+/// The fields a write may carry. `tool_policy` is derived from `capabilities`; `source` and
+/// `package_ref` belong to the package installer: a body naming any of them (or any other key) is
+/// a 400, never silently dropped.
+const WRITABLE_AGENT_FIELDS: [&str; 6] = [
+    "name",
+    "speciality",
+    "prompt",
+    "engine",
+    "model",
+    "capabilities",
+];
+
+fn strict_agent_request(body: serde_json::Value) -> Result<agent::AgentRequest, StatusCode> {
+    let known = body.as_object().is_some_and(|map| {
+        map.keys()
+            .all(|key| WRITABLE_AGENT_FIELDS.contains(&key.as_str()))
+    });
+    if !known {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    serde_json::from_value(body).map_err(|_| StatusCode::BAD_REQUEST)
 }
 
 pub(super) async fn create_agent(
     State(state): State<AppState>,
-    Json(request): Json<agent::AgentRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> Result<Json<AgentView>, StatusCode> {
-    agent::create(&state.pool, request)
-        .await
-        .map(|created| Json(created.into()))
-        .map_err(|error| {
+    let request = strict_agent_request(body)?;
+    match agent::create(&state.pool, request).await {
+        Ok(created) => {
+            classify_new(&state.pool, &created.id).await;
+            Ok(Json(view_with_area(&state.pool, created).await))
+        }
+        Err(error) => {
             tracing::warn!(%error, "creating agent failed");
-            agent_status(&error)
-        })
+            Err(agent_status(&error))
+        }
+    }
 }
 
 pub(super) async fn get_agent(
@@ -92,7 +170,7 @@ pub(super) async fn get_agent(
     Path(id): Path<String>,
 ) -> Result<Json<AgentView>, StatusCode> {
     match agent::get(&state.pool, &id).await {
-        Ok(Some(found)) => Ok(Json(found.into())),
+        Ok(Some(found)) => Ok(Json(view_with_area(&state.pool, found).await)),
         Ok(None) => Err(StatusCode::NOT_FOUND),
         Err(error) => {
             tracing::warn!(agent_id = %id, %error, "reading agent failed");
@@ -104,15 +182,19 @@ pub(super) async fn get_agent(
 pub(super) async fn update_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(request): Json<agent::AgentRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> Result<Json<AgentView>, StatusCode> {
-    agent::update(&state.pool, &id, request)
-        .await
-        .map(|updated| Json(updated.into()))
-        .map_err(|error| {
+    let request = strict_agent_request(body)?;
+    match agent::update(&state.pool, &id, request).await {
+        Ok(updated) => {
+            classify_new(&state.pool, &updated.id).await;
+            Ok(Json(view_with_area(&state.pool, updated).await))
+        }
+        Err(error) => {
             tracing::warn!(agent_id = %id, %error, "updating agent failed");
-            agent_status(&error)
-        })
+            Err(agent_status(&error))
+        }
+    }
 }
 
 pub(super) async fn delete_agent(
@@ -414,6 +496,8 @@ pub(super) async fn preview_loadout(
         &crate::loadout::LoadoutInput {
             agent: Some(&body.agent_id),
             team,
+            // The area block is rendered by `area::block`, not by the generic brief.
+            area: None,
             project: body
                 .project_id
                 .as_deref()
@@ -590,14 +674,9 @@ pub(super) async fn run_preset(
     // Delegate to the sole person-initiated run front door. It owns the fail-closed global kill
     // switch, uncancellable launch window, and conversion from run-domain errors to HTTP status.
     //
-    // **Which now includes the project's autopilot mode, and a preset is subject to it like any
-    // other request.** A preset stored with an unattended mode against a project since switched off
-    // is refused here rather than run — the alternative being a saved button that quietly does what
-    // the same request typed by hand would be refused for, which is the shape of hole this door was
-    // just closed against.
-    //
-    // The refusal's own sentence travels back out through this route rather than being flattened to
-    // a bare status, which is why this signature changed with the door's.
+    // The project's autopilot mode applies to a preset like any other request: one stored with an
+    // unattended mode against a project since switched off is refused, not run. The refusal's own
+    // sentence travels back out rather than a bare status.
     runs::create_run(
         State(state),
         Json(runs::CreateRunRequest {
@@ -605,13 +684,14 @@ pub(super) async fn run_preset(
             project_id: preset.project_id,
             cwd: preset.cwd,
             mode: preset.mode,
-            // A preset records what to run, not who may speak into it afterwards, and there is no
-            // column here that could say otherwise. Every preset already stored was written before
-            // steering existed, so `false` is the answer each of them was saved with — a preset must
-            // not become a way to obtain a listening run that its author never asked for.
+            // A preset records what to run, not who may speak into it afterwards: it must not become
+            // a way to obtain a listening run its author never asked for.
             steerable: false,
             permission_mode: None,
             account_choice: None,
+            phase: None,
+            engine: None,
+            parent_run_id: None,
         }),
     )
     .await
@@ -635,5 +715,161 @@ pub(super) async fn get_latest_models(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": error })),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use serde_json::{Value, json};
+
+    use super::super::tests::{test_state, workflow_call};
+    use crate::agent::{self, PackageAgentRow};
+
+    fn body(name: &str, capabilities: Value) -> Value {
+        json!({
+            "name": name,
+            "speciality": "writes things",
+            "prompt": "You write.",
+            "engine": null,
+            "model": null,
+            "capabilities": capabilities,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_write_takes_capabilities_and_answers_the_derived_policy() {
+        let state = test_state().await;
+        let (status, created) = workflow_call(
+            state.clone(),
+            "POST",
+            "/agents",
+            Some(body("scribe", json!(["mcp.nucleos"]))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["capabilities"], json!(["mcp.nucleos"]));
+        assert_eq!(created["tool_policy"], "mcp_only");
+        assert_eq!(created["source"], "user");
+        assert!(created["package_ref"].is_null());
+
+        let id = created["id"].as_str().unwrap().to_owned();
+        let (status, read) = workflow_call(state, "GET", &format!("/agents/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read["tool_policy"], "mcp_only");
+    }
+
+    #[tokio::test]
+    async fn tool_policy_source_and_package_ref_are_refused_on_a_write() {
+        let state = test_state().await;
+        for (field, value) in [
+            ("tool_policy", json!("mcp_only")),
+            ("source", json!("package")),
+            ("package_ref", json!("reviewer@1.0.0")),
+        ] {
+            let mut asked = body("rogue", json!([]));
+            asked[field] = value;
+            let (status, _) =
+                workflow_call(state.clone(), "POST", "/agents", Some(asked.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "POST with {field}");
+            let (status, _) =
+                workflow_call(state.clone(), "PUT", "/agents/rogue", Some(asked)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "PUT with {field}");
+        }
+        let (_, listed) = workflow_call(state, "GET", "/agents", None).await;
+        assert!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["name"] != "rogue"),
+            "a refused write must create nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn capabilities_that_derive_unrestricted_are_refused_on_a_write() {
+        let state = test_state().await;
+        let (status, _) = workflow_call(
+            state,
+            "POST",
+            "/agents",
+            Some(body("shell-user", json!(["shell"]))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// Migration 0228: no `tool_policy` column, and the three CHECKs survive the rebuild.
+    #[tokio::test]
+    async fn the_agents_table_has_no_tool_policy_and_keeps_its_checks() {
+        let state = test_state().await;
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('agents')")
+                .fetch_all(&state.pool)
+                .await
+                .unwrap();
+        assert!(!columns.iter().any(|c| c == "tool_policy"), "{columns:?}");
+        assert!(columns.iter().any(|c| c == "capabilities"), "{columns:?}");
+
+        let attempts = [
+            ("bad-json", "not json", "user", None, false),
+            ("bad-source", "[]", "other", None, false),
+            ("user-with-ref", "[]", "user", Some("x@1.0.0"), false),
+            ("package-no-ref", "[]", "package", None, false),
+            ("fine", "[]", "package", Some("fine@1.0.0"), true),
+        ];
+        for (name, capabilities, source, package_ref, accepted) in attempts {
+            let result = sqlx::query(
+                "INSERT INTO agents (id, name, speciality, prompt, capabilities, source,
+                                     package_ref, created_at, updated_at)
+                 VALUES (?, ?, 's', 'p', ?, ?, ?, 'now', 'now')",
+            )
+            .bind(name)
+            .bind(name)
+            .bind(capabilities)
+            .bind(source)
+            .bind(package_ref)
+            .execute(&state.pool)
+            .await;
+            assert_eq!(result.is_ok(), accepted, "{name}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_package_agent_is_read_only_through_the_api() {
+        let state = test_state().await;
+        let row = PackageAgentRow {
+            name: "reviewer".to_owned(),
+            speciality: "reviews".to_owned(),
+            prompt: "You review.".to_owned(),
+            capabilities: vec!["fs.read".to_owned()],
+            package_ref: "reviewer@1.0.0".to_owned(),
+        };
+        let package = agent::upsert_package_agent(&state.pool, &row)
+            .await
+            .unwrap();
+        let uri = format!("/agents/{}", package.id);
+
+        let (status, read) = workflow_call(state.clone(), "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read["source"], "package");
+        assert_eq!(read["package_ref"], "reviewer@1.0.0");
+        assert_eq!(read["tool_policy"], "unrestricted");
+
+        let (status, _) = workflow_call(
+            state.clone(),
+            "PUT",
+            &uri,
+            Some(body("reviewer", json!([]))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = workflow_call(state.clone(), "DELETE", &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, again) = workflow_call(state, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(again["capabilities"], json!(["fs.read"]));
     }
 }

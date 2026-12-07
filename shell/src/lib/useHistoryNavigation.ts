@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 
 /**
- * Mouse back/forward buttons and Alt+Left/Right (#12).
+ * Mouse back/forward buttons and Alt+Left/Right.
  *
  * Mount once in the shell: `useHistoryNavigation({ back, forward })` with the router history's
  * `back`/`forward`. Alt+Arrow is ignored while typing in a field (it moves the caret there).

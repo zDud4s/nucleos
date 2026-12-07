@@ -2,9 +2,7 @@
 //!
 //! A linked worktree is a checkout of TRACKED files, and the workflow lives in gitignored ones —
 //! `.claude/skills`, `.claude/agents`, `.agents/skills` — so a chat rooted in a worktree finds no
-//! skills, no phase cockpits and no classifier hook, and falls to `McpOnly` without a word (the
-//! chats-as-a-development-environment design, P5). The owner's answer to its Q8 (decision of
-//! 2026-10-11): the chat seeds the workflow itself, but only into a worktree that has NONE of it,
+//! skills, no phase cockpits and no classifier hook, and falls to `McpOnly` without a word. The owner's decision: the chat seeds the workflow itself, but only into a worktree that has NONE of it,
 //! never over a version of its own, and never `.ai/` — that holds memory, plans and state only
 //! that worktree may have, and a copy would overwrite them with no backup.
 //!
@@ -166,7 +164,10 @@ mod tests {
     /// A main checkout with the workflow and a linked worktree beside it, laid out the way git
     /// leaves them, without running git.
     fn checkout_and_worktree(hook: bool) -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let root = tempfile::TempDir::new().unwrap();
+        // Canonical temp root: `seed_if_empty` canonicalizes the main checkout, and CI's TEMP is an
+        // 8.3 short name whose spelling would key a different unit config dir than the wiring above.
+        let root = tempfile::TempDir::new_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
         let main = root.path().join("main");
         let tree = root.path().join("tree");
         let private = main.join(".git/worktrees/tree");

@@ -173,6 +173,10 @@ pub struct OwnerDecision {
     pub id: String,
     /// The spec id for a spec question, the tree id (possibly empty) for a tree decision.
     pub subject: String,
+    /// The file stem of the spec's path, for a spec question; `None` for a tree decision and when
+    /// the spec row is missing.
+    #[serde(default)]
+    pub subject_title: Option<String>,
     pub question: String,
     pub answer: Option<String>,
     pub status: String,
@@ -186,6 +190,37 @@ pub struct OwnerDecision {
     pub node_id: Option<String>,
     /// When the row was raised (same instant as `created_at`).
     pub at: String,
+    /// Why a tree decision was closed as `obsolete`; `None` otherwise.
+    #[serde(default)]
+    pub obsolete_reason: Option<String>,
+    /// Triage bookkeeping (close reason, who closed, duplicate target, reopen), the same two sources.
+    #[serde(flatten)]
+    pub triage: TriageMeta,
+}
+
+/// What triage records on a decision row, uniform across both sources of the owner's list. A row
+/// closed by a rule carries `closed_reason`, `closed_by` (`rule:<name>`) and `closed_at`; `reopened_*`
+/// is the last revert; `citation` / `proposed_answer` / `triage_run_id` are a triage proposal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageMeta {
+    #[serde(default)]
+    pub closed_reason: Option<String>,
+    #[serde(default)]
+    pub closed_by: Option<String>,
+    #[serde(default)]
+    pub closed_at: Option<String>,
+    #[serde(default)]
+    pub duplicate_of: Option<String>,
+    #[serde(default)]
+    pub citation: Option<String>,
+    #[serde(default)]
+    pub proposed_answer: Option<String>,
+    #[serde(default)]
+    pub triage_run_id: Option<String>,
+    #[serde(default)]
+    pub reopened_at: Option<String>,
+    #[serde(default)]
+    pub reopened_by: Option<String>,
 }
 
 #[cfg(test)]

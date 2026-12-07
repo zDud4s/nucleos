@@ -1,4 +1,4 @@
-//! The crossing (spec D12): the only way the owner's account reads or writes a path the sandbox
+//! The crossing: the only way the owner's account reads or writes a path the sandbox
 //! can also write.
 //!
 //! A sandboxed account can plant junctions (and, with Developer Mode, symlinks) and hard links
@@ -200,7 +200,7 @@ pub fn read_crossing(
     Ok(Untrusted(bytes))
 }
 
-/// How a write reaches a granted path. The seam for the contained writer (spec D12): when a
+/// How a write reaches a granted path. The seam for the contained writer: when a
 /// backend exists, `current_writer` returns one that runs the write as the unit's account.
 pub trait CrossingWriter {
     fn write(&self, path: &Path, grant: &[PathBuf], bytes: &[u8]) -> Result<(), CrossingError>;

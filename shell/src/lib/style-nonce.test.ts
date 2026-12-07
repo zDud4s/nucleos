@@ -12,7 +12,7 @@ import { adoptStyleNonce } from "./style-nonce";
  * mechanism stops working.
  *
  * **Can:** that the value is read the way a browser exposes it. Which is the half that actually
- * broke twice while this was being written, both times silently.
+ * is easy to break silently.
  */
 function withDocument(head: string): Document {
   const doc = document.implementation.createHTMLDocument("");

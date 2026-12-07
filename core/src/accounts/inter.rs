@@ -1,9 +1,9 @@
-//! The inter-provider filter (design §8): which engines have no headroom left in their provider
-//! pool, so `route_advice` can stop proposing them.
+//! The inter-provider filter: which engines have no headroom left in their provider pool, so
+//! `route_advice` can stop proposing them.
 //!
-//! STABLE CONTRACT for `h-inter-filter`: the two functions below are pure, take the pool view the
-//! caller already holds (`PoolState::view()`), the settings weights and the clock, and return
-//! sorted, de-duplicated names. They never name a provider or an engine themselves.
+//! The two functions below are pure: they take the pool view the caller already holds
+//! (`PoolState::view()`), the settings weights and the clock, and return sorted, de-duplicated
+//! names. They never name a provider or an engine themselves.
 
 use std::collections::BTreeSet;
 
@@ -38,7 +38,7 @@ pub fn providers_with_headroom(
 
 /// Engines (sorted) whose provider pool has no candidate out of risk, counting projected load.
 /// A provider with fewer than two active accounts is never returned: with a single account the
-/// existing brake alone decides (P7).
+/// existing brake alone decides.
 pub fn engines_without_headroom(
     view: &PoolView,
     weights: &Weights,
