@@ -477,6 +477,29 @@ pub async fn log_rejection_signed(
     .await
 }
 
+/// Logs a candidate refused for duplicating another one of its own batch that was admitted as
+/// `kept_id`. Only an event on the kept row: a `rejected` row would tombstone the kept principle's
+/// own text for good.
+pub async fn log_batch_duplicate(
+    pool: &SqlitePool,
+    kept_id: i64,
+    c: &Candidate,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO knowledge_events (knowledge_id, from_status, to_status, note, at)
+         VALUES (?, 'active', 'active', ?, ?)",
+    )
+    .bind(kept_id)
+    .bind(format!(
+        "admission: rejected a duplicate of this one from the same batch: {}",
+        c.title
+    ))
+    .bind(Utc::now().to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// A rejected row that stands for "this signature was looked at and there is nothing to learn from
 /// it" (generalise returned no lesson, or its answer was unreadable). It has no title fingerprint, so
 /// it never tombstones a real candidate; only the `gate_signature` lookup finds it.
