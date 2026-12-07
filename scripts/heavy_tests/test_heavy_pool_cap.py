@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for `scripts/heavy_pool_cap.py`: the broker reads the pool cap and the cache env from
+"""Tests for the pool cap in `scripts/heavy.py`: the broker reads the pool cap and the cache env from
 the daemon-written `<dev home>/resources/heavy_config.json`, fails open to the defaults, empties
 unleased target slots over the caps (least recently used first) and never follows a link."""
 
@@ -17,7 +17,6 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-CAP = ROOT / "scripts" / "heavy_pool_cap.py"
 HEAVY = ROOT / "scripts" / "heavy.py"
 
 GB = 1 << 30
@@ -63,7 +62,7 @@ def make_dir_link(link: Path, target: Path) -> bool:
 
 class PoolCapTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.cap = load(CAP, "heavy_pool_cap_under_test")
+        self.cap = load(HEAVY, "heavy_pool_cap_under_test")
         self.tmp = Path(tempfile.mkdtemp(prefix="heavy-pool-cap-"))
         self.td = self.tmp / "td"
         self.td.mkdir()
