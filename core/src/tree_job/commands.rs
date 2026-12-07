@@ -435,10 +435,12 @@ pub enum RunOutcome {
     Parked(Parked),
 }
 
-/// **Pure.** The process that runs `allowed` through the broker `heavy`, inside the branch's
-/// worktree. Cargo gets the branch's own `CARGO_TARGET_DIR` and parks without one, since sharing
-/// a target dir between branches is what the broker slots exist to avoid; `go` needs none. A
-/// branch with no worktree (a docs branch) cannot run anything.
+/// The process that runs `allowed` through the broker `heavy`, inside the branch's worktree. Cargo
+/// gets the branch's own `CARGO_TARGET_DIR` and parks without one, since sharing a target dir
+/// between branches is what the broker slots exist to avoid; `go` needs none. A branch with no
+/// worktree (a docs branch) cannot run anything. Not pure: the env also carries the relocated tool
+/// caches (`resources::caches`), read from this process's environment and dropped when the
+/// worktree's `.nucleos/workflow/project.json` opts out.
 pub fn heavy_invocation(
     allowed: &Allowed,
     branch: &Branch,
@@ -463,6 +465,8 @@ pub fn heavy_invocation(
         };
         env.push(("CARGO_TARGET_DIR".to_owned(), target_dir.to_owned()));
     }
+    env.extend(crate::resources::caches::process_relocation_env());
+    crate::resources::caches::apply_project_opt_out(&mut env, std::path::Path::new(worktree));
     let mut args = vec![
         heavy.to_string_lossy().into_owned(),
         "--agent".to_owned(),
@@ -1163,6 +1167,38 @@ mod tests {
                     .iter()
                     .any(|(key, _)| key == "CARGO_TARGET_DIR"),
                 "go must not carry CARGO_TARGET_DIR: {:?}",
+                invocation.env
+            );
+        }
+    }
+
+    #[test]
+    fn heavy_invocation_env_carries_the_block() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let previous = std::env::var_os("NUCLEOS_RESOURCES_CACHES_RELOCATE");
+        unsafe { std::env::remove_var("NUCLEOS_RESOURCES_CACHES_RELOCATE") };
+        let cargo = invocation_for(CARGO_CMD, &leaf_branch());
+        let go = invocation_for(GO_CMD, &leaf_branch());
+        if let Some(value) = previous {
+            unsafe { std::env::set_var("NUCLEOS_RESOURCES_CACHES_RELOCATE", value) };
+        }
+        let sccache = crate::tree_job::open::dev_home()
+            .join("caches")
+            .join("sccache")
+            .to_string_lossy()
+            .into_owned();
+        for invocation in [cargo, go] {
+            let has = |key: &str, value: &str| {
+                invocation
+                    .env
+                    .iter()
+                    .any(|(name, found)| name == key && found == value)
+            };
+            assert!(has("SCCACHE_DIR", &sccache), "{:?}", invocation.env);
+            assert!(has("NUCLEOS_CACHES_RELOCATE", "1"), "{:?}", invocation.env);
+            assert!(
+                invocation.env.iter().any(|(key, _)| key == "GOMODCACHE"),
+                "{:?}",
                 invocation.env
             );
         }
