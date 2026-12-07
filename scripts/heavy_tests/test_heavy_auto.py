@@ -5,7 +5,7 @@ core/tests/vectors/capacity_auto.json, also read by the Rust daemon), the modes,
 `heavy.py probe`, the status lines, and fail-safe to the fixed values. Hermetic: state lives in a
 temp NUCLEOS_HEAVY_DIR and the machine is NUCLEOS_HEAVY_FAKE_PROBE / NUCLEOS_HEAVY_FAKE_DISK.
 
-    python -m pytest -q scripts/test_heavy_auto.py
+    python -m pytest -q scripts/heavy_tests/test_heavy_auto.py
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def _load(name, rel):
