@@ -4,30 +4,14 @@ use super::*;
 
 /// The prefix of the daemon's own worktree directory inside a project's worktree root.
 ///
-/// Named, and `pub`, because `worktree.rs`'s orphan sweeper must be provably unable to see it: spec
-/// §7.1 established that `owner_from_dir_name` only claims `run-<id>` and `job-<id>`, so this name is
-/// invisible to the GC *by construction* — which is an accident of a parser until a test pins it.
-/// Task 8 writes that test, against `integration_worktree` itself rather than against this string.
+/// The worktree orphan sweeper claims only `run-<id>` and `job-<id>`, so this name is invisible to it.
 pub const INTEGRATION_PREFIX: &str = "integration-";
 
 /// Where this project's integration worktree lives.
 ///
-/// **Qualified by the project's directory name, and that is not decoration.**
-/// `worktree::worktree_root` returns `NUCLEOS_WORKTREE_ROOT` *verbatim when it is set*, ignoring
-/// `project_root` entirely (`worktree.rs:25-32`) — and the daemon's own error messages tell users to
-/// set it (`worktree.rs:107-111`). One unqualified `integration` directory would then be shared by
-/// every project on the machine — and sharing it is worse than refusing it, because the sharing is
-/// silent: the second project finds a directory that exists and is a perfectly valid worktree, so
-/// nothing declines. Run worktrees do not have this problem, because run and job ids are already
-/// globally unique; a fixed name is not.
-///
-/// Two projects whose directory *leaf names* match still collide under that override, and the way
-/// that fails is worth stating exactly rather than hand-waving: the second project finds the
-/// directory already there, takes the reset path, and computes inside the **first** project's
-/// worktree and object database. Nothing is published — `publish` reads the target ref from the
-/// second project's root and finds a sha the first project's merge never saw — but the failure
-/// arrives late, wearing a message about the branch having moved. Fixed by suffixing the leaf name
-/// with a hash of the whole project path, so two projects named alike no longer share a directory.
+/// Qualified by the project's directory name plus a hash of its whole path: `NUCLEOS_WORKTREE_ROOT`
+/// is used verbatim and shared by every project, and an unqualified directory would be silently
+/// shared, so a second project would compute inside the first one's worktree and object database.
 pub fn integration_worktree(project_root: &Path) -> std::path::PathBuf {
     let project = project_root
         .file_name()
@@ -46,23 +30,18 @@ pub fn integration_worktree(project_root: &Path) -> std::path::PathBuf {
 }
 
 /// A merge that exists as an object and has not been published.
-///
-/// `Debug` because the tests `expect_err` on a `Result<Computed, Outcome>`, and `expect_err` is
-/// bounded on the *success* type being printable.
 #[derive(Debug)]
 pub struct Computed {
     /// Where the target branch was when the merge was computed against it. The compare-and-swap
     /// value: publishing is only safe if the branch is still here.
     pub old: String,
     pub new: String,
-    /// What the merge printed, for the row to record. `publish` moves it into the `Outcome`, which
-    /// is the reader Task 3 wrote a `cfg_attr(test, expect(dead_code))` here to wait for — the
-    /// `expect` was written to delete itself at exactly this task, and did.
+    /// What the merge printed, for the row to record; `publish` moves it into the `Outcome`.
     pub output_tail: String,
 }
 
 /// What `pending_map_blob` holds when the merge deletes the test map: there is no blob to name,
-/// and deleting the map is still a change the owner approves (spec 2026-10-05 §3.4).
+/// and deleting the map is still a change the owner approves.
 pub const DELETED_MAP: &str = "deleted";
 
 /// Whether `computed` changes the test map, and if so the blob id the target would carry (or
@@ -126,14 +105,12 @@ pub(super) fn lands_on_the_integration_branch(
 }
 
 /// Computes the revert of `merge_sha` on top of `target`, on a detached HEAD in the integration
-/// worktree (spec 2026-10-05 §6.2, D4).
+/// worktree.
 ///
-/// `-m 1`: the queue's merges are always `--no-ff`, so the first parent is the line the merge
-/// landed on. A commit that is not a merge makes git refuse, and that refusal is the outcome. The
-/// result is a new commit whose first parent is the old tip of `target`, so `publish` treats it
-/// exactly like a merge. A commit that is not on `target` is refused before anything is touched,
-/// and a conflicting revert is aborted and reported as a failure — never escalated, because the
-/// resolver only knows how to resolve merges.
+/// `-m 1`: the queue's merges are `--no-ff`, so the first parent is the line it landed on; a
+/// non-merge commit is refused by git. A commit not on `target` is refused before anything is
+/// touched, and a conflicting revert is aborted and reported as `Failed`, never escalated (the
+/// resolver only resolves merges).
 pub async fn compute_revert(
     project_root: &Path,
     merge_sha: &str,
@@ -198,18 +175,61 @@ pub async fn compute_revert(
 
 /// Computes `source` into `target` on a detached HEAD in the daemon's integration worktree.
 ///
-/// `Err` is the outcome to record, not an error to propagate: a conflict is the answer to the
-/// question that was asked, and every failure of a compute *is* how that request ended. The single
-/// call site would map any other type onto an `Outcome` immediately.
-///
-/// `--no-ff` always, including when a fast-forward would do. The merge commit's first parent is then
-/// always the old target, which is exactly what makes every publish a fast-forward (spec §6.3) —
-/// including the case that looks backwards, merging `master` into an agent's own branch, where the
-/// branch's own tip is the first parent and the agent's worktree can therefore be fast-forwarded to
-/// it.
+/// `Err` is the outcome to record: a conflict is the answer to the question asked. Always `--no-ff`,
+/// so the merge commit's first parent is the old target and every publish is a fast-forward (even
+/// merging `master` into an agent's own branch).
 pub async fn compute_merge(
     project_root: &Path,
     source: &str,
+    target: &str,
+    deadline: std::time::Instant,
+) -> Result<Computed, Outcome> {
+    compute_merge_of(project_root, source, source, target, deadline).await
+}
+
+/// Config the owner's queue merge runs under: the LFS filter driver is neutral (an imported
+/// commit's `.gitattributes` may name `filter=lfs`, and the merge must run no driver for it) and
+/// no hook path is honoured. `core.fsmonitor=` comes from `worktree::git()`, which every git of
+/// the owner goes through.
+pub(super) const NEUTRAL_MERGE_CONFIG: [&str; 10] = [
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.clean=",
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "filter.lfs.required=false",
+    "-c",
+    "core.hooksPath=",
+];
+
+/// The `git merge` words of the queue: neutral config first, then the `--no-ff` merge.
+pub(super) fn merge_args(source: &str, target: &str, merge_ref: &str) -> Vec<String> {
+    let mut words: Vec<String> = NEUTRAL_MERGE_CONFIG
+        .iter()
+        .map(|w| (*w).to_owned())
+        .collect();
+    words.extend(
+        [
+            "merge",
+            "--no-ff",
+            "-m",
+            &format!("merge {source} into {target}"),
+            merge_ref,
+        ]
+        .map(str::to_owned),
+    );
+    words
+}
+
+/// `compute_merge` of `merge_ref` (a branch or a sha) under the name `source`, which is the one the
+/// merge message and the errors use. Squashed checkpoints (`squash.rs`) merge a rebuilt tip that
+/// has no branch of its own while still reading as the leaf's branch.
+pub async fn compute_merge_of(
+    project_root: &Path,
+    source: &str,
+    merge_ref: &str,
     target: &str,
     deadline: std::time::Instant,
 ) -> Result<Computed, Outcome> {
@@ -227,28 +247,15 @@ pub async fn compute_merge(
 
     let old = revision(&integration, "HEAD", deadline).await?;
 
-    let merge = git(
-        &integration,
-        &[
-            "merge",
-            "--no-ff",
-            "-m",
-            &format!("merge {source} into {target}"),
-            source,
-        ],
-        deadline,
-    )
-    .await?;
+    let merge_words = merge_args(source, target, merge_ref);
+    let merge_words: Vec<&str> = merge_words.iter().map(String::as_str).collect();
+    let merge = git(&integration, &merge_words, deadline).await?;
     if !merge.succeeded() {
-        // **The conflicted index is read HERE, before the abort**, because the abort is what
-        // destroys it and both of the questions below are asked of it: whether anything conflicted
-        // at all, and whether the two sides of what did conflict even agree about line endings. One
-        // line per stage, `<mode> SP <sha> SP <stage> TAB <path>`.
+        // The conflicted index is read BEFORE the abort, which destroys it: both questions below
+        // (did anything conflict, do the two sides agree about line endings) are asked of it.
         let unmerged = match git(&integration, &["ls-files", "--unmerged"], deadline).await {
             Ok(listed) if listed.succeeded() => Some(listed.stdout),
-            // Could not look. Neither of the two things it decides can be decided, and both fall
-            // back to what this arm did before either of them existed: escalate, and say only what
-            // git said.
+            // Could not look: escalate and say only what git said.
             _ => None,
         };
         let note = match unmerged.as_deref() {
@@ -259,20 +266,9 @@ pub async fn compute_merge(
         // not replace the conflict — the conflict is what the caller needs to read.
         let _ = git(&integration, &["merge", "--abort"], deadline).await;
 
-        // **A merge that never started is not a conflict, and confusing the two costs an agent.**
-        // Every non-zero exit used to arrive as `Escalated`, and escalating is a promise that a
-        // resolution can be minted for the row — so "not something we can merge" got one. Measured:
-        // request 91 on this repository asked to merge a branch named `feat`, which does not exist
-        // here. Git printed `merge: feat - not something we can merge`, the row escalated,
-        // `resolver.rs` minted run 900436 for it inside the minute, and that run failed three
-        // seconds later with nothing staged to resolve. What the row asks now is for a person to
-        // look at a conflict that never existed, and it cannot even be retried: its
-        // `resolution_run_id` is spent.
-        //
-        // Two signals, because either alone has a failure mode. The empty unmerged index is the
-        // authority; the absence of the word git prints for a conflict guards the shape nobody has
-        // met yet — a conflict that somehow left no stage entries would otherwise be demoted to a
-        // failure and lose the resolver it deserves.
+        // A merge that never started (e.g. a branch name that does not exist) is not a conflict:
+        // `Escalated` promises a resolution agent, which would have nothing staged to resolve. Two
+        // signals: an empty unmerged index, and no "CONFLICT" in git's output.
         if unmerged
             .as_deref()
             .is_some_and(|listing| listing.trim().is_empty())
@@ -290,25 +286,8 @@ pub async fn compute_merge(
             });
         }
 
-        // **The reason names the owner, because the asker's instinct is to fix it.** An agent that
-        // has just finished work and is told "merging failed" will reach for the conflict, and it
-        // is the one thing here that is not its to reach for: the merge happened in an integration
-        // worktree it does not have, was aborted, and left nothing conflicted anywhere. There is no
-        // conflicted state in its copy to resolve — only the temptation to manufacture one.
-        //
-        // **What it must NOT do is send them at the other direction, which is what it used to.** It
-        // told the asker to bring the target into its own branch, resolve there, and ask again —
-        // and that is unactionable twice over. If A into B conflicts then B into A is the same
-        // conflict, so the reverse merge meets the same wall; and every `git merge` from a session
-        // is taken over by the queue and computed HERE, in the same integration worktree, and
-        // aborted the same way. So the advice named a remedy that could not be performed, and the
-        // asker who tries it gets a second escalation naming the first one's inverse. Measured: it
-        // cost one session two hours and three escalated rows before it built the two-parent commit
-        // by hand — the very thing `verify_resolution` says a resolver arrives already holding.
-        //
-        // What it says instead is what actually happens, because a resolution IS started for them:
-        // `resolver.rs` picks this row up on its next tick (once the project has a free slot) and hands the conflict to an agent in a
-        // worktree of its own, staged, with MERGE_HEAD set. Nothing here is the asker's to do.
+        // The reason names the queue as the owner: the merge ran in an integration worktree the asker
+        // does not have, and merging the other direction meets the same conflict.
         return Err(Outcome::Escalated {
             reason: format!(
                 "merging {source} into {target} conflicts, so nothing was published and no copy \
@@ -323,10 +302,8 @@ pub async fn compute_merge(
                  computed here too."
             ),
             exit_code: merge.exit_code,
-            // The note rides with git's own output rather than with the reason, because the tail is
-            // the half that reaches the reader who can act on it: `resolver.rs` hands it to the
-            // resolution agent as "git's own account of the conflict", and the row shows it to
-            // whoever asked. Empty unless there is something to say.
+            // The note rides with git's own output: `resolver.rs` hands the tail to the resolution
+            // agent as "git's own account of the conflict".
             output_tail: format!("{}{note}", merge.output_tail),
         });
     }
@@ -341,24 +318,10 @@ pub async fn compute_merge(
 
 /// What a conflict's two sides do about line endings, when they do not do the same thing.
 ///
-/// **This is the one thing about a conflict that reading the conflict cannot tell you.** Sides that
-/// disagree about endings have no aligned line anywhere, so a three-way merge produces one conflict
-/// running from the first line to the last whatever the real change was, and the markers then carry
-/// no information at all. Measured, at length: `shell/src/preview/daemon.ts` conflicted end to end
-/// on a merge whose actual change was three lines. One session spent most of a day on it and two
-/// resolution agents were defeated by it before the cause was found, and the cause was one byte — a
-/// NUL in the file, which makes git classify it as binary, which means the `core.autocrlf` filter
-/// never ran on it, which left its blob CRLF while every sibling in the checkout was LF.
-///
-/// The queue holds both blobs at the moment it gives up, and nobody downstream of it does. So it
-/// says what they are, in the tail the row keeps and the resolution prompt quotes.
-///
-/// Silent unless the sides actually differ, because a note that appears every time means nothing.
-/// Silent too when a side is binary in earnest and the endings are merely not identical: newline
-/// counts in a PNG are an accident of its bytes, and reporting them would be noise inside an
-/// escalation. The escape from that guard is two PURE and opposite answers — all CRLF against all
-/// LF — which is what a text file with a NUL in it looks like and what random bytes essentially
-/// never do.
+/// Sides that disagree about endings make a three-way merge conflict from the first line to the last
+/// whatever the real change was, and the markers then say nothing; the queue holds both blobs at the
+/// moment it gives up. Silent unless the sides differ, and silent for binary files (all CRLF against
+/// all LF is the only pure signal). `None` from a read means nothing to say, not an error.
 pub(super) async fn endings_note(
     repo: &Path,
     unmerged: &str,
@@ -432,9 +395,7 @@ pub(super) const INSPECTED_PATHS: usize = 8;
 
 /// One conflicted path and the blobs the two sides brought to it. Stage 2 is the target's, because
 /// the integration worktree is detached on the target and the source is what was merged in; stage 3
-/// is the source's. Stage 1 is the base, and the base is not a side.
-///
-/// Order is first-seen, so the note reads in the order git listed the conflict.
+/// is the source's. Stage 1 is the base, and the base is not a side. Paths come in first-seen order.
 pub(super) fn sides(unmerged: &str) -> Vec<(String, Option<String>, Option<String>)> {
     let mut paths: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     for line in unmerged.lines() {
@@ -463,12 +424,6 @@ pub(super) fn sides(unmerged: &str) -> Vec<(String, Option<String>, Option<Strin
 }
 
 /// A blob's bytes, as far as they can be carried in a `String`.
-///
-/// Lossy decoding is what `run_git` does with every command's output, and it is harmless for the one
-/// question asked here: an invalid sequence becomes a replacement character without adding or
-/// removing a `\n`, `\r` or NUL, so the counting below is unaffected. `None` means the answer could
-/// not be had, which the caller treats as nothing to say rather than as an error — this whole path
-/// is a courtesy on top of an escalation that is happening either way.
 pub(super) async fn blob(repo: &Path, sha: &str, deadline: std::time::Instant) -> Option<String> {
     match git(repo, &["cat-file", "blob", sha], deadline).await {
         Ok(shown) if shown.succeeded() => Some(shown.stdout),

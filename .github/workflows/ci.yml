@@ -1,7 +1,7 @@
 # CI reruns the `scripts/gates.sh` targets on Windows, Linux and macOS for each push and pull request.
 #
 # All three, because the núcleo, the sidecars and the shell are built for all three
-# (.ai/specs/2026-09-11-portabilidade-macos-e-linux-design.md). Windows is still where the owner
+# (<state_dir>/specs/2026-09-11-portabilidade-macos-e-linux-design.md). Windows is still where the owner
 # works, so its leg keeps the GNU host the owner's machine uses; see rust-toolchain.toml.
 #
 # Each job calls `scripts/gates.sh <target>` rather than repeating its commands: one definition of
@@ -139,9 +139,12 @@ jobs:
           toolchain="$(sed -n 's/^channel *= *"\(.*\)"[[:space:]]*$/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$toolchain" --profile minimal
 
+      # govulncheck refuses to load packages whose Go is newer than the one it was built with, and
+      # the sidecars pin `toolchain go1.27.4`: built with 1.26.x it fails on the 1.27 standard
+      # library ("file requires newer Go version go1.27"). Build it with the pinned toolchain's line.
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.x'
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -197,7 +200,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: shell/package-lock.json
+          cache-dependency-path: |
+            shell/package-lock.json
+            site/package-lock.json
 
       # `gates.sh shell` refuses to run without node_modules rather than installing them, because
       # locally that state means "you have not set this up", not "install it for me".
@@ -205,9 +210,14 @@ jobs:
         working-directory: shell
         run: npm ci
 
+      # `gates.sh shell` also builds and tests the docs site and refuses without its node_modules.
+      - name: Install site dependencies
+        working-directory: site
+        run: npm ci
+
       # `tauri::generate_context!()` embeds shell/dist at COMPILE time, and dist is gitignored — no
-      # checkout ever carries one. `gates.sh shell` refuses its three src-tauri legs without it, so
-      # until this step existed the job reported "frontend not built" and never reached them.
+      # checkout ever carries one. This job builds it for the shell legs; the src-tauri Rust legs
+      # (fmt, clippy, test, voice test) are not part of `gates.sh shell` and run in the `tauri` job.
       - name: Build the frontend
         working-directory: shell
         run: npm run build
@@ -226,3 +236,46 @@ jobs:
           rustup toolchain install "$toolchain" --component clippy --component rustfmt
 
       - run: bash scripts/gates.sh shell
+
+  # The shell/src-tauri crate is excluded from the cargo workspace, so no other job compiles it.
+  # `gates.sh tauri` runs its fmt, clippy, test and voice test legs, building shell/dist first.
+  tauri:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.os) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            shell/package-lock.json
+            site/package-lock.json
+
+      # `gates.sh tauri` builds shell/dist itself (the crate embeds it at compile time) but only runs
+      # `npm ci` when node_modules is absent, so both installs happen here where they are cached.
+      - name: Install shell dependencies
+        working-directory: shell
+        run: npm ci
+
+      # With site/node_modules present the gate also builds the docs site so the bundle carries it.
+      - name: Install site dependencies
+        working-directory: site
+        run: npm ci
+
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libssl-dev libxdo-dev pkg-config
+
+      - name: Install the pinned toolchain
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then rustup set default-host x86_64-pc-windows-gnu; fi
+          toolchain="$(sed -n 's/^channel *= *"\(.*\)"[[:space:]]*$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$toolchain" --component clippy --component rustfmt
+
+      - run: bash scripts/gates.sh tauri

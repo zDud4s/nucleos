@@ -2,16 +2,13 @@
 
 // Package fetch serves one attachment's bytes to the núcleo, on demand.
 //
-// It exists because attachments are deliberately not stored (spec §1.5, migration 0021): the núcleo
-// keeps a name, a type and a size, and the file itself stays in the mailbox until a person asks for
-// it. Something has to go and get it at that moment, and IMAP lives on this side — duplicating an
-// IMAP client in Rust would mean two implementations of the read-only invariant instead of one.
+// Attachments are deliberately not stored: the núcleo keeps a name, a type and a size, and the file
+// stays in the mailbox until a person asks for it. IMAP lives on this side, so a Rust IMAP client
+// would mean two implementations of the read-only invariant instead of one.
 //
-// This is the sidecar's only inbound surface, so the one outbound route — /send — is mounted here
-// too rather than opening a second port. It binds to loopback and requires the daemon's token on
-// every route without exception. The mailbox is still never written: the read-only invariant the
-// poll loop keeps is untouched, and what /send changes is that this listener now also relays a
-// message outbound over SMTP.
+// This is the sidecar's only inbound surface, so the one outbound route, /send, is mounted here
+// too rather than on a second port. It binds to loopback and requires the daemon's token on every
+// route without exception. The mailbox is still never written.
 package fetch
 
 import (
@@ -156,9 +153,7 @@ func bulkPayload(described []daemon.Attachment, contents map[int][]byte) []bulkA
 
 // allHandler answers with every attachment of one message, read in a single pass.
 //
-// Worth its own route rather than a loop over the single one: that loop would fetch the entire
-// message once per attachment, so a message carrying eight files was downloaded eight times over
-// eight TLS connections to deliver the same bytes.
+// A loop over the single route would fetch the entire message once per attachment.
 func allHandler(cfg config.Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, err := requestUID(r)
@@ -215,9 +210,8 @@ func readAll(cfg config.Config, uid imapv2.UID, validity uint32) ([]daemon.Attac
 }
 
 // guarded refuses anything not carrying the daemon's token before the handler behind it sees the
-// request. One wrapper at the mux rather than a check repeated inside each handler: the repeated
-// version is one route away from being forgotten, and the route that forgets it is the one that
-// reads someone's mail or sends from their address.
+// request. One wrapper at the mux rather than a check inside each handler, so no route can forget
+// it.
 func guarded(cfg config.Config, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !authorized(r, cfg.DaemonToken) {
@@ -261,9 +255,8 @@ func requestUID(r *http.Request) (imapv2.UID, error) {
 
 // read opens its own connection rather than borrowing the poll loop's.
 //
-// A TLS handshake per download is the cheaper mistake: an IMAP connection carries protocol state
-// per command, and sharing one between a background poll and an interactive request would
-// interleave two conversations on one socket.
+// Sharing one connection between the background poll and an interactive request would interleave
+// two conversations on one socket.
 func read(cfg config.Config, uid imapv2.UID, validity uint32, position int) (attachment, []byte, error) {
 	conn, err := imap.Dial(cfg.Addr(), cfg.Username, cfg.Password)
 	if err != nil {

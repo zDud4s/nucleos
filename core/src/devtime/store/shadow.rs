@@ -9,7 +9,7 @@ use super::*;
 /// Who may write `devtime_action_state.changed_by`.
 pub const ACTION_CHANGED_BY: [&str; 2] = ["owner", "rollback"];
 
-/// Alias of [`ACTION_CHANGED_BY`] under the name the actions design spec uses.
+/// Alias of [`ACTION_CHANGED_BY`].
 pub const CHANGED_BY: [&str; 2] = ACTION_CHANGED_BY;
 
 /// `devtime_shadow.action`.
@@ -18,7 +18,7 @@ pub const ACTIONS: [&str; 2] = ["inject", "propose"];
 pub const MODES: [&str; 2] = ["shadow", "live"];
 /// `devtime_shadow.decision`.
 pub const DECISIONS: [&str; 2] = ["fire", "suppress"];
-/// `devtime_shadow.suppress_reason`; `holdout` marks the residual control group (spec 6.1).
+/// `devtime_shadow.suppress_reason`; `holdout` marks the residual control group.
 pub const SUPPRESS_REASONS: [&str; 5] = [
     "cap",
     "cooldown",
@@ -33,11 +33,17 @@ pub const OUTCOMES: [&str; 5] = ["hit", "miss", "accepted", "rejected", "ignored
 /// `devtime_shadow.human_verdict`.
 pub const HUMAN_VERDICTS: [&str; 2] = ["useful", "noise"];
 /// The closed catalogue of `devtime_shadow.template_id`: no free text is ever stored.
-pub const TEMPLATE_IDS: [&str; 4] = [
+pub const TEMPLATE_IDS: [&str; 10] = [
     "inject.d3.v1",
     "inject.d6.v1",
     "propose.f1.v1",
     "propose.f2.v1",
+    "inject.d4.v1",
+    "inject.d5.v1",
+    "propose.e2.v1",
+    "propose.b6.v1",
+    "propose.b2.v1",
+    "propose.b3.v1",
 ];
 
 /// Hash of the thresholds one `(action, rule)` pair decides under, so a threshold change is visible

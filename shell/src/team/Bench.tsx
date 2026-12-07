@@ -189,8 +189,8 @@ function benchTab(raw: unknown): string {
 /**
  * The team's identity and its standing, above the tabs.
  *
- * Deleting used to sit here at the title's weight. It is the end of the team, not part of its
- * identity, so it now lives at the foot of the page ({@link Charter}).
+ * Deleting is the end of the team, not part of its identity, so it lives at the foot of the page
+ * ({@link Charter}).
  */
 function BenchHead({
   team,
@@ -222,7 +222,7 @@ function BenchHead({
         )}
       </div>
       {team.mission.trim() === "" ? (
-        <Quiet says="No description yet. The Charter tab holds the mission." />
+        <Quiet says="No description yet">The Charter tab holds the mission.</Quiet>
       ) : (
         <p className="teams-bench-remit">{team.mission}</p>
       )}

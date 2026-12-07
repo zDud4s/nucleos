@@ -1,4 +1,4 @@
-//! Who is competent to fix a ticket (spec 2026-11-06-tickets-globais): the live holders whose work
+//! Who is competent to fix a ticket: the live holders whose work
 //! touches the ticket's paths, and the context an agent reads beside a ticket.
 //!
 //! Three sources, in priority order. `Owned`: a `running` work node whose `owned_paths` overlap.
@@ -134,6 +134,9 @@ fn same_path(a: &str, b: &str) -> bool {
 /// and each `(target, worktree)` pair is asked git once.
 #[derive(Debug, Default)]
 pub struct SessionDiffs {
+    /// Test-only override of [`OBSERVED_DEADLINE`], so a loaded machine cannot expire the budget.
+    #[cfg(test)]
+    budget: Option<StdDuration>,
     /// Set on first git use, then reused by every later call of the request.
     deadline: Option<Instant>,
     /// `(target, worktree)` to `(branch, changed files)`; `None` skips the session (a git error, a
@@ -146,9 +149,20 @@ type SessionDiff = (String, Vec<String>);
 
 impl SessionDiffs {
     fn deadline(&mut self) -> Instant {
-        *self
-            .deadline
-            .get_or_insert_with(|| Instant::now() + OBSERVED_DEADLINE)
+        #[cfg(test)]
+        let budget = self.budget.unwrap_or(OBSERVED_DEADLINE);
+        #[cfg(not(test))]
+        let budget = OBSERVED_DEADLINE;
+        *self.deadline.get_or_insert_with(|| Instant::now() + budget)
+    }
+
+    /// A request whose git budget is `budget` instead of [`OBSERVED_DEADLINE`].
+    #[cfg(test)]
+    pub(crate) fn with_budget(budget: StdDuration) -> Self {
+        Self {
+            budget: Some(budget),
+            ..Self::default()
+        }
     }
 
     /// How many `(target, worktree)` pairs were asked git.
@@ -574,7 +588,7 @@ pub async fn declined_set(
 ) -> sqlx::Result<HashSet<(HolderKind, String)>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT holder_kind, holder_id FROM task_claim_events
-         WHERE task_id = ? AND event IN ('declined', 'ceded')
+         WHERE task_id = ? AND event IN ('declined', 'ceded', 'offer_expired')
            AND holder_kind IS NOT NULL AND holder_id IS NOT NULL",
     )
     .bind(task_id)
@@ -1044,7 +1058,8 @@ mod tests {
         let (pool, _container, _repo, worktree) = observed_setup().await;
         let now = Utc::now();
         insert_session(&pool, "s1", &worktree, now).await;
-        let mut diffs = SessionDiffs::default();
+        // The test asserts the memo, not the 5 s production budget a loaded gate can exhaust.
+        let mut diffs = SessionDiffs::with_budget(StdDuration::from_secs(120));
 
         for (id, key) in [(1, "file:core/a.rs"), (2, "topic:a-fails")] {
             let mut task = ticket(key, &["core/a.rs"]);

@@ -33,20 +33,18 @@ use crate::settings::{self, Scope};
 /// The document the prices live in.
 const MODELS_DOCUMENT: &str = "models";
 
-/// Prices older than this many days are refreshed by the loop. A week, because the vendors change
-/// prices with a model launch, not daily, and a daily refresh would be two fetches a day for prices
-/// that almost never move.
+/// Prices older than this many days are refreshed by the loop. Vendors change prices with a model
+/// launch, not daily.
 pub const STALE_AFTER_DAYS: i64 = 7;
 
 /// The least time between two automatic refreshes. Without it, a model that never gets a price (a
 /// vendor page that is down, an id no vendor lists) would refetch on every page view.
 pub const AUTO_RETRY_HOURS: i64 = 24;
 
-/// How long after startup the loop first looks: long enough that a refresh never competes with the
-/// daemon coming up, short enough that stale prices are fixed in the first minute.
+/// How long after startup the loop first looks, so a refresh never competes with the daemon coming up.
 const STARTUP_DELAY: Duration = Duration::from_secs(30);
 
-/// How often the loop looks after that. Staleness is measured in days, so a daily look is enough.
+/// How often the loop looks after that.
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 3600);
 
 /// How soon the loop looks again after a refresh it started failed. Sooner than [`CHECK_EVERY`],
@@ -279,16 +277,12 @@ fn tick_wants_refresh(config: &ModelsConfig, today: NaiveDate) -> bool {
 /// clean. And only when no automatic refresh started in the last [`AUTO_RETRY_HOURS`], so a vendor
 /// page that is down is not hit by every page view.
 ///
-/// So an id whose refresh FAILED is not known and is retried once [`AUTO_RETRY_HOURS`] have passed,
-/// while an id still unpriced after a SUCCESSFUL refresh is never retried by this trigger. That is
-/// a deliberate trade-off: an alias such as `sonnet`, or an id no vendor lists, never gets a price,
-/// and retrying it would restart a refresh every [`AUTO_RETRY_HOURS`] forever; a price a vendor
-/// publishes for it later still arrives with the loop's refresh once the prices are
-/// [`STALE_AFTER_DAYS`] old.
+/// An id whose refresh FAILED is retried after [`AUTO_RETRY_HOURS`]; an id still unpriced after a
+/// SUCCESSFUL refresh (an alias such as `sonnet`, or an id no vendor lists) is never retried by
+/// this trigger, or it would refresh daily forever. The loop's refresh picks up a later price.
 ///
-/// `known` only grows (see [`RefreshState::known_unpriced`]): the page's views (global or one
-/// project, 7, 30 or 90 days) each have their own unpriced list, and a set replaced by each trigger
-/// would let two views take turns retriggering one another every day.
+/// `known` only grows (see [`RefreshState::known_unpriced`]): each view of the page has its own
+/// unpriced list, and a replaced set would let two views retrigger one another every day.
 fn should_trigger(
     unpriced: &BTreeSet<String>,
     auto_enabled: bool,
@@ -308,11 +302,8 @@ struct RefreshState {
     last: Option<PriceRefreshStatus>,
     last_auto_attempt: Option<DateTime<Utc>>,
     /// Every id passed to a trigger whose refresh then ran clean, accumulated (never replaced; see
-    /// [`should_trigger`]). Added after the refresh rather than when the trigger fires, so a failed
-    /// refresh leaves its ids to be retried. Not recomputed from the refreshed prices: an id the
-    /// refresh priced drops out of the page's list by itself, and an id it could not price (an
-    /// alias) stays here and does not trigger again. A refresh started by the loop or the button
-    /// leaves it alone, since it knows no unpriced list.
+    /// [`should_trigger`]). Added after the refresh, so a failed refresh leaves its ids to be
+    /// retried. The loop and the button leave it alone.
     known_unpriced: BTreeSet<String>,
 }
 

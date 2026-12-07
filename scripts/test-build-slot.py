@@ -274,14 +274,14 @@ def test_check_and_clippy_skip_the_slot_but_test_still_waits() -> None:
         try:
             wait_for(a[1])
             for sub in ("check", "clippy"):
-                start = time.time()
+                # No wall-clock bound: a loaded machine starts processes slowly. A queued call would
+                # print the waiting message and, with the slot held throughout, exit 75.
                 result = slot_run(
                     slots, "cargo", sub, NUCLEOS_BUILD_SLOTS="1", NUCLEOS_BUILD_SLOT_TIMEOUT="30", PATH=path
                 )
                 assert result.returncode == 0, (sub, result.returncode, result.stderr)
                 assert f"fake cargo {sub}" in result.stdout, result.stdout
                 assert "waiting for a build slot" not in result.stderr, result.stderr
-                assert time.time() - start < 15, f"cargo {sub} waited for a slot"
             result = slot_run(
                 slots, "cargo", "test", NUCLEOS_BUILD_SLOTS="1", NUCLEOS_BUILD_SLOT_TIMEOUT="2", PATH=path
             )
@@ -310,6 +310,12 @@ def test_gates_wraps_only_the_building_steps() -> None:
         # "core: test" appears twice on purpose: cargo nextest when installed, cargo test otherwise.
         want = 2 if label == "core: test" else 1
         assert len([r for r in runs if r.startswith(f'run "{label}"')]) == want, label
+    # The shell/src-tauri compile steps build into one shared dir, never the worktree's own
+    # shell/src-tauri/target (~4.5 GB per worktree, measured 2026-12-05).
+    for r in runs:
+        if r.startswith('run "shell/src-tauri: ') and (" cargo clippy" in r or " cargo test" in r):
+            assert '"${tauri_td[@]}"' in r, r
+    assert "gate_tauri_target()" in text and '--target-dir "$d"' in text
 
 
 def fake_main(work: Path, with_classify: bool = True) -> tuple[Path, Path]:

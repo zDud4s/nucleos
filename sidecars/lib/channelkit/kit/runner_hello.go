@@ -13,7 +13,7 @@ import (
 
 // ReconnectAfterErrors is how many consecutive network or 5xx outbox failures make
 // the Runner treat the core as having been away: the first poll after them is
-// preceded by a fresh hello (D-B8). One or two failures followed by a success
+// preceded by a fresh hello. One or two failures followed by a success
 // do not (the core never noticed anything).
 const ReconnectAfterErrors = 3
 

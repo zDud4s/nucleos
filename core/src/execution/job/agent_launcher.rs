@@ -1,17 +1,9 @@
-//! B2 of the agent packages (spec agentes-agnosticos sections 6, 7 and 13): the launcher that gives
-//! a node with `agent:` its catalogue agent.
-//!
-//! The prompt of such a node has the agent's own layers (body, knowledge, context, output shape)
-//! first, in the cache-friendly order of the agent spec, then the engine's protocol and the node's
-//! `body` as the task. The engine pin and the model follow section 6's order (node pin, agent pin,
-//! router restricted to the runners the agent can be translated for). This module only translates
-//! `resolve_agent_launch`'s answer into the dispatcher's vocabulary; it decides nothing of its own,
-//! so a team member and a graph node cannot disagree about how an agent launches.
-//!
-//! A node WITHOUT `agent:` goes to [`ProtocolAndBody`], untouched.
+//! The launcher that gives a node with `agent:` its catalogue agent: the agent's own prompt layers,
+//! then the engine's protocol and the node's `body`, with the engine pinned by node, agent, then router.
+//! It only translates `resolve_agent_launch`'s answer; a node WITHOUT `agent:` goes to [`ProtocolAndBody`].
 use std::sync::Arc;
 
-use crate::agents::capabilities::{CodexSandbox, Engine};
+use crate::agents::capabilities::{CodexSandbox, Engine, is_registered, pins_sandbox};
 use crate::agents::launch::{self, AgentLaunch, LaunchError, Pins};
 use crate::agents::output::{self, OutputShape};
 use crate::models::route_advice::{CodexProfile, RunnerKind};
@@ -51,15 +43,9 @@ fn pins_of(node: &crate::workflows::graph::Node) -> Pins {
 }
 
 fn runner_of(engine: Engine) -> Option<RunnerKind> {
-    match engine {
-        Engine::Claude => Some(RunnerKind::Claude),
-        Engine::Codex => Some(RunnerKind::Codex),
-        Engine::Local => None,
-        // Never launches: `pin_of` refuses agy by name before this is asked.
-        Engine::Agy => None,
-        // An engine with no arm has no runner; `pin_of` then refuses it by name.
-        _ => None,
-    }
+    // A registered engine is a runner; the local model, agy (refused by name in `pin_of` before this
+    // is asked) and any engine outside the registry have none, and `pin_of` refuses them by name.
+    RunnerKind::parse(engine.as_str()).filter(|&kind| is_registered(kind))
 }
 
 /// The dispatcher's pin for the launch's `(engine, model)`. The local engine is not a runner a
@@ -94,16 +80,17 @@ fn pin_of(
         )));
     };
     let profile = codex_profile(sandbox, web_search);
+    let pins = pins_sandbox(engine);
     Ok(Some(EnginePin {
         runner,
         model: Some(model).filter(|model| !model.is_empty()),
         effort: effort
             .filter(|effort| !effort.is_empty())
             .map(str::to_owned),
-        // Only Codex has a sandbox to pin.
-        sandbox: (runner == RunnerKind::Codex).then_some(profile.sandbox),
+        // Only an engine with a coarse sandbox has one to pin.
+        sandbox: pins.then_some(profile.sandbox),
         // Claude has no such switch: its web tools are granted through the loadout.
-        web_search: profile.web_search.filter(|_| runner == RunnerKind::Codex),
+        web_search: profile.web_search.filter(|_| pins),
     }))
 }
 
@@ -118,7 +105,7 @@ fn codex_profile(sandbox: Option<CodexSandbox>, web_search: bool) -> CodexProfil
     }
 }
 
-fn refused(error: LaunchError) -> LaunchRefused {
+pub(crate) fn refused(error: LaunchError) -> LaunchRefused {
     match error {
         LaunchError::PackageMissing(why) => LaunchRefused::Invalid(why),
         other => LaunchRefused::Unavailable(other.to_string()),
@@ -133,7 +120,7 @@ fn check_of(shape: OutputShape) -> Option<Arc<dyn OutputCheck>> {
     Some(Arc::new(ShapeCheck(shape)))
 }
 
-fn node_launch(
+pub(crate) fn node_launch(
     launch: AgentLaunch,
     effort: Option<&str>,
     label: &str,
@@ -192,6 +179,7 @@ async fn resolve(
         &task,
         "",
         ctx.node.contract.as_deref(),
+        None,
     )
     .await
     .map_err(refused)

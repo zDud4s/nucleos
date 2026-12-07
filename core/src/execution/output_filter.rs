@@ -23,8 +23,7 @@ pub const AFTER_MATCH: usize = 5;
 pub const MAX_MATCH_LINES: usize = 100;
 /// A line longer than this is cut and marked.
 pub const LINE_MAX_CHARS: usize = 500;
-/// The raw log of one run keeps at most this much, and keeps its TAIL (decision 2026-08-20: a
-/// capped stream says which half it kept).
+/// The raw log of one run keeps at most this much, and keeps its TAIL.
 pub const LOG_CAP_BYTES: u64 = 64 * 1024 * 1024;
 /// A command longer than this is left alone rather than wrapped.
 pub const MAX_WRAPPED_BYTES: usize = 128 * 1024;

@@ -31,7 +31,11 @@ export function ExclusionsPanel() {
       {rules.isError && rules.data === undefined && (
         <ErrorNote>Could not reach the {DAEMON_NAME}: nothing is known about the exclusions.</ErrorNote>
       )}
-      {rules.data !== undefined && active.length === 0 && <Quiet says="No two jobs are kept apart." />}
+      {rules.data !== undefined && active.length === 0 && (
+        <div title="No two jobs are kept apart. A rule needs two live jobs in one project.">
+          <Quiet says="None" />
+        </div>
+      )}
       {active.length > 0 && (
         <ul className="ap-list" aria-label="Exclusions in force">
           {active.map((rule) => (
@@ -48,15 +52,17 @@ export function ExclusionsPanel() {
 function ExclusionRow({ rule, onLift }: { rule: FleetExclusion; onLift: () => void }) {
   return (
     <Inset as="li" className="ap-job">
-      <div className="ap-card-head">
+      {/* Only the higher id waits: the daemon parks it while the lower one holds a slot. */}
+      <div
+        className="ap-card-head ap-job-head"
+        title={`Never at the same time: job ${rule.job_high} waits`}
+      >
         <span className="ap-card-id">
           job {rule.job_low} · job {rule.job_high}
         </span>
-        <span className="ap-meta">{rule.project_id}</span>
+        <span className="ap-meta ap-job-round">{rule.project_id}</span>
         <RelativeTime at={rule.created_at} />
       </div>
-      {/* Only the higher id waits: the daemon parks it while the lower one holds a slot. */}
-      <p className="ap-meta">never at the same time: job {rule.job_high} waits</p>
       <div className="ap-actions">
         <ConfirmButton
           label="Lift"
@@ -95,7 +101,7 @@ function KeepApart({ jobs, rules }: { jobs: Job[]; rules: FleetExclusion[] }) {
   const second = partners.find((job) => job.id === chosenSecond) ?? partners[0];
 
   if (first === undefined || second === undefined) {
-    return <p className="ap-meta">Asking needs two live jobs in the same project that are not already kept apart.</p>;
+    return null;
   }
   return (
     <form
@@ -128,7 +134,7 @@ function KeepApart({ jobs, rules }: { jobs: Job[]; rules: FleetExclusion[] }) {
       </Button>
       {propose.isSuccess && (
         <p className="ap-meta">
-          Asked. Nothing changes until it is answered in{" "}
+          Asked. Answer it in{" "}
           <Link className="ap-link" to="/waiting">
             Waiting
           </Link>

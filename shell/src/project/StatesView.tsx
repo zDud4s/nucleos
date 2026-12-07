@@ -4,7 +4,7 @@ import { useProjectStates, type StateMachine } from "../data/project-states";
 import { absolutePath } from "../data/project-code";
 import { editorRemoteNote, openInVscode } from "../lib/vscode";
 import { layoutMachine, type MachineLayout } from "./states-model";
-import { Button, ErrorNote } from "../ui";
+import { Button, ErrorNote, Skeleton } from "../ui";
 
 /**
  * The lifecycles the code draws: one graph per (table, column), every edge labelled with the
@@ -26,19 +26,22 @@ export function StatesView({ projectId }: { projectId: string }) {
       <ErrorNote>
         The {DAEMON_NAME} could not read this project&rsquo;s state machines.{" "}
         <Button variant="quiet" onClick={() => void states.refetch()} disabled={states.isFetching}>
-          {states.isFetching ? "reading…" : "read it again"}
+          {states.isFetching ? "Reading…" : "Read it again"}
         </Button>
       </ErrorNote>
     );
   }
   if (states.data === undefined) {
-    return <p className="text-sm text-text-faint">Reading the state machines…</p>;
+    return <Skeleton label="Reading the state machines" variant="lines" lines={3} />;
   }
   const { root, machines } = states.data;
   if (machines.length === 0) {
     return (
-      <p className="m-0 text-sm text-text-muted">
-        No state machine found: nothing in this project&rsquo;s source sets a status with a guard.
+      <p
+        className="ws-map-quiet"
+        title="Nothing in this project's source sets a status with a guard."
+      >
+        No state machines
       </p>
     );
   }
@@ -49,7 +52,7 @@ export function StatesView({ projectId }: { projectId: string }) {
   };
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="ws-map-stack">
       {failed ? (
         <ErrorNote>
           {editorRemoteNote() ?? (
@@ -81,13 +84,21 @@ function Machine({
   const title = `${machine.table}.${machine.column}`;
   const layout = layoutMachine(machine);
   return (
-    <section aria-label={title} className="flex flex-col gap-2">
-      <h3 className="m-0 text-sm font-medium text-text">{title}</h3>
-      <Graph title={title} layout={layout} />
-      <ul className="m-0 flex list-none flex-col gap-1 p-0 text-sm text-text-muted">
+    <section aria-label={title} className="ui-panel">
+      <div className="ui-panel-head">
+        <h3 className="ui-panel-title ws-mono">{title}</h3>
+        <div className="ui-panel-aside">
+          <span className="ws-figure">{machine.transitions.length}</span>
+        </div>
+      </div>
+      <div className="ui-panel-body">
+      <div className="ws-map-ground">
+        <Graph title={title} layout={layout} />
+      </div>
+      <ul className="ws-list">
         {machine.transitions.map((t, index) => (
-          <li key={`${t.path}:${t.line}:${index}`} className="flex flex-wrap items-center gap-2">
-            <span>
+          <li key={`${t.path}:${t.line}:${index}`} className="ws-li">
+            <span className="ws-li-name">
               {t.from} → {t.to} · {t.function ?? "top level"}
             </span>
             <Button variant="link" onClick={() => onOpen(t.path, t.line)}>
@@ -96,6 +107,7 @@ function Machine({
           </li>
         ))}
       </ul>
+      </div>
     </section>
   );
 }

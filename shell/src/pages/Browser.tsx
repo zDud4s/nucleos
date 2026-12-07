@@ -45,7 +45,10 @@ import {
   Select,
   Skeleton,
   StateBadge,
+  StateView,
   toastManager,
+  Tip,
+  Checkbox,
 } from "../ui";
 import { DAEMON_NAME } from "../copy";
 import { plural } from "../lib/plural";
@@ -56,22 +59,15 @@ import "./browser.css";
  * question, the sites a project has logged into, and the one health
  * reading this pillar has.
  *
- * **Wheel decisions are not decided here.** Taking or refusing a requested
- * wheel is `POST /proposals/{id}/approve|reject`, and `Waiting.tsx` already
- * renders and decides them — this page shows that a session is asking, with
- * a link, and stops there, so the buttons appear exactly once in the app.
+ * **Wheel decisions are not decided here.** `Waiting.tsx` renders and decides
+ * `POST /proposals/{id}/approve|reject`; this page links to it so the buttons appear once.
  *
- * **The chain dialogue is decided here, and nowhere else.** `POST
- * /browser/return` closes the session in the same call that produces the
- * candidate chain, so the session that question belongs to is already gone
- * from the next read of `GET /browser/sessions` by the time the question is
- * asked — the chain has to travel in the mutation's own response, held as
- * local state, rather than be read back from a list.
+ * **The chain dialogue is decided here, and nowhere else.** `POST /browser/return` closes the
+ * session in the same call that produces the candidate chain, so the session is already gone from
+ * `GET /browser/sessions`: the chain travels in the mutation's own response, held as local state.
  *
- * **Browser health is one subsystem, `browser_sidecar`.** `health.rs` says
- * outright that collapsing it with the Chromium download and page
- * reachability was rejected; this page renders the one state the daemon
- * actually measures and says so, rather than inventing three.
+ * **Browser health is one subsystem, `browser_sidecar`.** `health.rs` rejected collapsing it with
+ * the Chromium download and page reachability; this page renders only the state the daemon measures.
  */
 export function Browser({ embedded = false }: { embedded?: boolean } = {}) {
   const sessions = useBrowserSessions();
@@ -129,8 +125,14 @@ function SessionsHeader() {
   return (
     <PageHeader
       title="Web"
-      headline={headline(sessions.data, health.data?.subsystem ?? null)}
-      actions={health.data?.subsystem == null ? undefined : <StateBadge domain="pillar" state={health.data.subsystem.status} />}
+      actions={
+        health.data?.subsystem == null ? undefined : (
+          // The one-sentence reading is on demand: it was a prose line under the title.
+          <span title={headline(sessions.data, health.data.subsystem)}>
+            <StateBadge domain="pillar" state={health.data.subsystem.status} />
+          </span>
+        )
+      }
     />
   );
 }
@@ -176,16 +178,25 @@ function LiveSessions({
   const [watching, setWatching] = useState<number | null>(null);
 
   return (
-    <Panel title="Live sessions" aside={rows.length > 0 ? <Count n={rows.length} /> : undefined}>
-      {/* The empty line says where a session comes from, which is the next step; "nothing is open"
-          alone read as a list that failed to load. */}
+    <Panel
+      title="Live sessions"
+      aside={
+        rows.length > 0 ? (
+          <>
+            <Count n={rows.length} />
+            <Tip name="About live sessions" tip="Oldest first. A session asking for the wheel is answered on Waiting." />
+            <Link to="/waiting">Waiting</Link>
+          </>
+        ) : undefined
+      }
+    >
       {view.data !== undefined && rows.length === 0 && (
-        <Quiet says="no windows are open. Open one above, or an agent will when it needs a browser." />
-      )}
-      {rows.length > 0 && (
-        <p className="browser-note">
-          Oldest first. A session asking for the wheel is answered on <Link to="/waiting">Waiting</Link>.
-        </p>
+        <StateView
+          kind="empty"
+          size="inline"
+          title="No windows open"
+          detail="An agent opens one when it needs a browser"
+        />
       )}
       {view.isError && view.data === undefined && <MutationNote error={view.error} what="nothing is known about the open sessions" />}
       {view.data === undefined && !view.isError && <Skeleton label="Reading the open sessions" lines={3} />}
@@ -379,7 +390,6 @@ function ChainDialogue({
   // that has to be chosen; a box that arrived ticked would make writing something granted by not
   // reading the screen.
   const [writable, setWritable] = useState(false);
-  const consequenceId = useId();
   // The question outranks the list and arrives when the window closes, so a keyboard or
   // screen-reader user who just held "Give the wheel back" is taken to it rather than left behind.
   const dialogueRef = useRef<HTMLDivElement>(null);
@@ -394,10 +404,7 @@ function ChainDialogue({
   return (
     <div ref={dialogueRef} className="browser-chain-dialogue" tabIndex={-1} role="group" aria-label="Keep these?">
     <Panel title="Keep these?">
-      <p className="browser-note">
-        The window closed, and this is where it went. Nothing is granted yet: say yes to the whole
-        set or no to all of it. There is no picking a few origins out of the chain.
-      </p>
+      <Tip name="About this chain" tip="The window closed, and this is where it went. Nothing is granted yet: say yes to the whole set or no to all of it. There is no picking a few origins out of the chain." />
       <ol className="browser-chain" aria-label="Navigation chain">
         {chain.map((url, index) => (
           <li key={index} className="browser-url">
@@ -406,24 +413,28 @@ function ChainDialogue({
         ))}
       </ol>
       <label className="browser-check">
-        <input
-          type="checkbox"
+        <Checkbox
           checked={writable}
           disabled={keepChain.isPending}
-          aria-describedby={consequenceId}
           onChange={(event) => setWritable(event.target.checked)}
         />
         <span>Let agents submit forms here, as you</span>
       </label>
-      {/* The consequence sits right under the box that causes it, and says what the answer covers:
-          reading reaches every origin above, identity providers included. */}
-      <p className="browser-note" id={consequenceId}>
-        Agents will read all {chain.length} {origins} above, identity providers included.{" "}
-        {writable
-          ? "They may also submit forms on the site you ended on, never on the identity providers, without asking you again."
-          : "They will not submit any form."}{" "}
-        Every submission is listed under Site grants, by field names and never contents.
-      </p>
+      {/* The consequence sits right next to the box that causes it, behind the tip, and says what
+          the answer covers: reading reaches every origin above, identity providers included. */}
+      <Tip
+        persist
+        name="What agents may do here"
+        tip={
+          <>
+            Agents will read all {chain.length} {origins} above, identity providers included.{" "}
+            {writable
+              ? "They may also submit forms on the site you ended on, never on the identity providers, without asking you again."
+              : "They will not submit any form."}{" "}
+            Every submission is listed under Site grants, by field names and never contents.
+          </>
+        }
+      />
       <div className="browser-actions">
         <ConfirmButton
           label="Keep them"
@@ -454,23 +465,18 @@ function ChainDialogue({
  * The one door into this pillar that no agent asked for, as the tab's own bar — the archive leads
  * with one field and so does this, so the two tabs read as one page.
  *
- * Deliberately plain — a picker, a field and a button, no proposal and no confirmation — and the
- * plainness is the argument. Every ceremony elsewhere on this screen defends against an AGENT
- * having chosen a destination while carrying a stranger's words; here the person typed the
- * address, so there is nobody to approve. Asking them to approve their own request is the
- * ceremony that teaches people to click through the one that matters.
+ * Deliberately plain, no proposal and no confirmation: every other ceremony here defends against an
+ * AGENT having chosen a destination while carrying a stranger's words; here the person typed the
+ * address, so asking them to approve it would teach clicking through the ceremonies that matter.
+ * What a session may GRANT is unchanged; the window records where it went and the chain still
+ * answers on the way out.
  *
- * What it is for: until it existed a profile could be repaired, never prepared — the only way to
- * log in was to wait for the agent to walk into the login first. What a session may GRANT is
- * unchanged; the window records where it went and the chain still answers on the way out.
+ * The sidecar's state shows here: down or not configured, the hint says so, with the last failure
+ * under it. The button stays live (disabled it would read as "an empty address is not allowed");
+ * the daemon's own refusal says the rest.
  *
- * The sidecar's state lives here and not in a panel of its own at the bottom of the page: down or
- * not configured, the hint says so where it bites, with the last failure under it. The button stays
- * live. Disabled, it read as "an empty address is not allowed" — the one thing the field promises
- * is — and the daemon's own refusal, rendered below, says the rest if it is pressed anyway.
- *
- * Its own project picker rather than one lifted out of `SiteGrants`: the two answer different
- * questions, and choosing which project's grants to read should not move where a window opens.
+ * Its own project picker rather than one lifted out of `SiteGrants`: choosing which project's
+ * grants to read should not move where a window opens.
  */
 /**
  * What a window opens on when nobody named an address: the address is optional, because the usual
@@ -499,7 +505,7 @@ function OpenBar({ health }: { health: ReturnType<typeof useBrowserHealth> }) {
   if (projects.data !== undefined && options.length === 0) {
     return (
       <div className="browser-bar-block">
-        <Quiet says="no project is registered yet. A window opens on a project's profile." />
+        <Quiet says="No project registered">A window opens on a project's profile.</Quiet>
         {unavailable && <SidecarTrouble health={health} />}
       </div>
     );
@@ -587,11 +593,24 @@ function OpenBar({ health }: { health: ReturnType<typeof useBrowserHealth> }) {
         </Button>
         </span>
       </form>
-      <p id={hintId} className="browser-bar-hint">
+      {/* Available: the usage text stays in the DOM, hidden, as the inputs' description. Unavailable:
+          a short state label, with the consequence on hover. */}
+      <p
+        id={hintId}
+        className="browser-bar-hint"
+        hidden={!unavailable}
+        title={
+          unavailable
+            ? subsystem.status === "disabled"
+              ? "The browser is not configured on this machine, so no window can open."
+              : "The browser is not running, so no window can open until it restarts."
+            : undefined
+        }
+      >
         {unavailable
           ? subsystem.status === "disabled"
-            ? "The browser is not configured on this machine, so no window can open."
-            : "The browser is not running, so no window can open until it restarts."
+            ? "Browser not configured"
+            : "Browser not running"
           : "Open a window: you drive, on the project's profile; the address is optional. Open with agent: the agent drives and you can take over; it needs an address."}
       </p>
       {unavailable && <SidecarTrouble health={health} />}
@@ -606,10 +625,9 @@ function OpenBar({ health }: { health: ReturnType<typeof useBrowserHealth> }) {
 
 /**
  * Why the sidecar is down, in one line under the hint: the last failure in the daemon's own words,
- * how many times it has been restarted, and the door to the full record on System. It was a
- * disclosure of five mono facts, which put a status page's table on a page that only needs to know
- * whether a window can open. **One subsystem, `browser_sidecar`** — `health.rs` rejected folding
- * the Chromium download and page reachability into it, so this says nothing about either.
+ * how many times it has been restarted, and the door to the full record on System. **One
+ * subsystem, `browser_sidecar`**: `health.rs` rejected folding the Chromium download and page
+ * reachability into it.
  */
 function SidecarTrouble({ health }: { health: ReturnType<typeof useBrowserHealth> }) {
   const sidecar = health.data?.sidecar ?? null;
@@ -679,10 +697,7 @@ function SiteGrants() {
     <Panel title="Site grants" aside={picker}>
       {/* Origins are shown exactly as recorded: a punycode host is never prettified back to the
           glyphs it encodes. */}
-      <p className="browser-note">
-        Sites this project&apos;s profile has logged into. Agents may read them; only the ones
-        marked &ldquo;submits forms&rdquo; may send anything.
-      </p>
+      <Tip name="About these sites" tip="Sites this project&apos;s profile has logged into. Agents may read them; only the ones marked &ldquo;submits forms&rdquo; may send anything." />
 
       {projects.data !== undefined && options.length === 0 && <Quiet says="no project is registered yet." />}
 
@@ -741,11 +756,8 @@ function SiteGrants() {
 /**
  * One granted origin, with both ways of taking something back.
  *
- * Two buttons and not one, because there are two permissions and a person may
- * want to end only the larger. Revoking removes the site outright — the agent
- * cannot even load it. Making it read-only leaves the reading and ends the
- * submitting, which is the answer to "this has been useful and I would rather
- * it stopped pressing Send".
+ * Two buttons because there are two permissions: revoking removes the site outright (the agent
+ * cannot even load it); read-only leaves the reading and ends the submitting.
  */
 function SiteRow({
   site,
@@ -798,15 +810,11 @@ function SiteRow({
 /**
  * What agents have actually submitted, under the grants above.
  *
- * It sits here rather than on a page of its own, and that placement is the
- * argument for the whole feature: a write grant works without asking anyone,
- * so the supervision it allows is necessarily afterwards — and supervision
- * that lives somewhere else is supervision nobody performs. On the screen
- * where the grant comes off, this is what it has been used for.
+ * It sits beside the grants on purpose: a write grant works without asking anyone, so supervision
+ * is afterwards, and must be on the screen where the grant comes off.
  *
- * Field names and never values. A form carries passwords, tokens and private
- * text, and the record deliberately cannot say what was typed — only that
- * something was.
+ * Field names and never values: a form carries passwords, tokens and private text, and the record
+ * deliberately cannot say what was typed.
  */
 function WriteRecord({ projectId, anyWritable }: { projectId: string; anyWritable: boolean }) {
   const writes = useBrowserWrites(projectId);

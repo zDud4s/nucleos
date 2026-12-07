@@ -13,18 +13,13 @@ export interface SectionTitleProps {
  * A heading at the section rank, and nothing else.
  *
  * {@link Section} is the fuller thing: a heading *plus* the labelled region it
- * names, which is right when the two are the same words. Fifteen headings across
- * `project/` are not that case — they sit inside regions whose accessible name
- * deliberately differs from the visible heading (`The triager`, `Your stamps`,
- * `The junction`, `Decisions waiting`), and three tests query the page by those
- * region names while a fourth asserts the page's exact list of landmarks.
- * Adopting `Section` there would have renamed or duplicated a landmark to reuse
- * four declarations, which is a worse trade than the duplication it removes.
+ * names, which is right when the two are the same words. Headings across `project/` sit inside
+ * regions whose accessible name deliberately differs from the visible heading (`The triager`,
+ * `Your stamps`, ...), and tests query by those region names, so adopting `Section` there would
+ * rename or duplicate a landmark.
  *
- * So the rank is available on its own. The rule is unchanged — display face,
- * `--tracking-wider`, the same `.ui-section-title` those fifteen were already
- * hand-writing to the declaration — and what a caller no longer gets is the
- * decision about landmarks, which stays where the page can see it.
+ * So the rank is available on its own (display face, `--tracking-wider`, `.ui-section-title`);
+ * the decision about landmarks stays with the page.
  */
 export function SectionTitle({ level = 3, children }: SectionTitleProps) {
   const Heading = level === 3 ? "h3" : "h2";

@@ -4,36 +4,24 @@ use super::*;
 
 /// Whether a piece is one of the commands judged by WHERE IT LANDS, and lands inside the workspace.
 ///
-/// Three so far, and they are here rather than in `SAFE_COMMAND_PREFIXES` for the same reason: a
-/// list answers "which program", and for these the program is not the question. `cd ..` and
-/// `cd core` are the same program and opposite answers.
+/// These are not in `SAFE_COMMAND_PREFIXES` because the program is not the question: `cd ..` and
+/// `cd core` are the same program with opposite answers.
 ///
-/// - **`cd`** decides what every piece after it does, so a list entry would hand over the meaning of
-///   the whole line.
-/// - **`mkdir`** changes the tree, which is exactly what an ordinary `Write` does and is allowed to
-///   do — inside the workspace. `mkdir C:\Windows\evil` is not the same act with a different
-///   argument, it is a different act. Measured: the job-6 dogfood stopped its plan node dead on
-///   `mkdir -p "<worktree>/.nucleos"`, a directory the job itself needs.
-/// - **`cargo fmt`** rewrites files, and the only ones it reaches are the crate its directory
-///   names. That directory is where the line lands: the run's own, or one a `cd` before it took
-///   deeper — a `cd` that leaves is a piece refused on its own, and the line with it. Measured on
-///   job 27, 2026-09-14: an implement node in its own worktree was refused `cargo fmt --all` three
-///   times, from Bash and from PowerShell, and formatted the file by hand rather than stop. What
-///   could point it anywhere else is in its arguments, and `formats_only_where_it_stands` reads
-///   those.
+/// - **`cd`** decides what every piece after it does.
+/// - **`mkdir`** changes the tree like an ordinary `Write`, which is allowed inside the workspace;
+///   `mkdir C:\Windows\evil` is a different act.
+/// - **`cargo fmt`** rewrites only the crate its directory names: the run's own, or one a `cd`
+///   before it took deeper (a `cd` that leaves is refused on its own). Arguments that could point
+///   it elsewhere are read by `formats_only_where_it_stands`.
 ///
-/// A `cd` this returns true for can only go deeper, never out, which is what makes judging the
-/// pieces AFTER it against the outer `cwd` safe rather than merely convenient: the real directory
-/// is at or below the workspace, so a `../` in a later piece is read as escaping sooner than it
-/// really would. Wrong, and wrong in the strict direction.
+/// A `cd` this accepts can only go deeper, never out, so judging later pieces against the outer
+/// `cwd` is safe: a `../` there is read as escaping sooner than it really would (strict direction).
 ///
-/// The leading token is matched WHOLE, deliberately unlike `has_destructive_flags`, which strips the
-/// directory off with `program_name`. Stripping widens a blocklist and narrows an allow list: it
-/// would make `./mkdir` — a script sitting in the tree, named to look like the builtin — read as the
-/// builtin. `/usr/bin/mkdir` falls to `pending_approval` as the price, which is the safe half.
+/// The leading token is matched WHOLE, unlike `has_destructive_flags`: stripping the directory
+/// widens a blocklist but narrows an allow list, and would read a script `./mkdir` as the builtin.
+/// `/usr/bin/mkdir` falls to `pending_approval` as the safe price.
 ///
-/// Without a `cwd` there is no boundary to be inside of, so the answer is no — the same reading
-/// `writes_outside_cwd` was corrected to.
+/// Without a `cwd` there is no boundary, so the answer is no.
 pub fn lands_inside_the_workspace(
     segment: &str,
     cwd: Option<&Path>,
@@ -43,8 +31,7 @@ pub fn lands_inside_the_workspace(
     let Some(program) = tokens.first() else {
         return false;
     };
-    // `cargo fmt` names no destination: it formats where it stands, which is inside whenever the
-    // line got this far with a workspace to be inside of.
+    // `cargo fmt` names no destination: it formats where it stands, inside given a workspace.
     if program.eq_ignore_ascii_case("cargo") && tokens.get(1).is_some_and(|word| word == "fmt") {
         return cwd.is_some() && formats_only_where_it_stands(&tokens[2..]);
     }
@@ -73,8 +60,7 @@ pub fn lands_inside_the_workspace(
         }
         return paths > 0;
     }
-    // `cd` takes one destination; `mkdir` takes as many as you like, and every one has to land
-    // inside. Anything else is not judged this way at all.
+    // `cd` takes one destination; `mkdir` takes many, and every one has to land inside.
     let one_target_only = if ["cd", "chdir", "set-location"]
         .iter()
         .any(|name| program.eq_ignore_ascii_case(name))
@@ -94,24 +80,20 @@ pub fn lands_inside_the_workspace(
 
     let mut targets: Vec<&str> = Vec::new();
     for token in &tokens[1..] {
-        // The two flags that carry no destination: cmd.exe's "change drive as well", and "create the
-        // parents too", which asks for more directories in the same place rather than a different
-        // place.
+        // Flags that carry no destination: cmd.exe's "change drive as well" and "create parents".
         if token.eq_ignore_ascii_case("/d")
             || token.eq_ignore_ascii_case("-p")
             || token.eq_ignore_ascii_case("--parents")
         {
             continue;
         }
-        // `cd -` is the previous directory — wherever that was, which is precisely what this check
-        // cannot know. Every other flag is unmodelled and gets the same answer.
+        // `cd -` is an unknown previous directory; every other flag is unmodelled too.
         if token.starts_with('-') {
             return false;
         }
         targets.push(token.as_str());
     }
-    // A bare `cd` goes home and a bare `mkdir` is an error; two destinations is not a `cd` worth
-    // reading.
+    // A bare `cd` goes home, a bare `mkdir` is an error, and `cd` with two destinations is unread.
     if targets.is_empty() || (one_target_only && targets.len() > 1) {
         return false;
     }
@@ -123,19 +105,16 @@ pub fn lands_inside_the_workspace(
 
 /// PURE: whether one destination named on a command line resolves inside the workspace `cwd`.
 ///
-/// The containment half of `lands_inside_the_workspace`, on its own so that `git -C <dir>`
-/// (`reads::reads_from_inside_the_workspace`) asks exactly the question a `cd` is asked rather than
-/// a second spelling of it.
+/// The containment half of `lands_inside_the_workspace`, shared with `git -C <dir>`
+/// (`reads::reads_from_inside_the_workspace`).
 pub(super) fn target_lands_inside(
     target: &str,
     cwd: &Path,
     shell: crate::command_reader::Shell,
 ) -> bool {
-    // A destination the shell rewrites before the command ever sees it is not a destination this
-    // can check. `~`, `$HOME` and `%USERPROFILE%` are all the home directory, and all three
-    // arrive here as ordinary-looking names that `normalize_path` happily glues onto the
-    // workspace — so `cd ~ && …` read as landing in `<workspace>/~` and was allowed. Caught by
-    // the test that walks the ways out; the `%VAR%` form had no test and would have shipped.
+    // A destination the shell rewrites first cannot be checked: `~`, `$HOME` and `%USERPROFILE%`
+    // are the home directory, but `normalize_path` would glue them onto the workspace as
+    // `<workspace>/~`.
     let workspace = fold_for_containment(&normalize_path(&cwd.to_string_lossy(), None));
     if let Some(temp) = super::area::expand_temp(target, Some(shell)) {
         return super::area::inside(
@@ -154,20 +133,17 @@ pub(super) fn target_lands_inside(
 /// PURE: whether `cargo fmt`'s arguments leave it formatting the crate it stands in, and nothing
 /// else.
 ///
-/// A list of what may appear rather than of what may not, because the ways to point rustfmt
-/// somewhere else are open-ended and a missed one is a write outside the workspace:
-/// `--manifest-path` names another crate, `--emit` names a destination, `--print-config` writes the
-/// file it is given, and a bare path after `--` is handed to rustfmt as one more file to rewrite.
-/// Every value this admits names a package, an edition or a colour, never a path.
+/// An allow list, because the ways to point rustfmt elsewhere are open-ended and a missed one is a
+/// write outside the workspace: `--manifest-path` names another crate, `--emit` a destination,
+/// `--print-config` writes the file it is given, and a bare path after `--` is one more file to
+/// rewrite. Every value admitted names a package, an edition or a colour, never a path.
 ///
-/// `--check` is listed so the gate's own spelling reads the same way here, but it was never this
-/// rule's to allow: `checks_formatting_without_writing` answers for it with or without a workspace.
+/// `--check` is listed only so the gate's spelling reads the same; `checks_formatting_without_writing`
+/// answers for it.
 ///
-/// **What this cannot see.** cargo finds its manifest by walking UP from the directory, so a
-/// workspace with no `Cargo.toml` of its own sends it into the nearest one above. This file never
-/// reads the disk and cannot rule that out. `cargo build` and `cargo test`, both on the list, walk
-/// the same way and then run the build scripts they find, which is more than a formatter can do
-/// with the same mistake.
+/// **What this cannot see.** cargo walks UP to the nearest manifest, so a workspace without its own
+/// `Cargo.toml` sends it into one above; this never reads the disk. `cargo build` and `cargo test`
+/// walk the same way and run build scripts, which is worse.
 pub(super) fn formats_only_where_it_stands(args: &[String]) -> bool {
     const BARE: &[&str] = &["--", "--all", "--check", "-q", "--quiet", "-v", "--verbose"];
     const VALUED: &[&str] = &[
@@ -202,20 +178,15 @@ pub(super) fn formats_only_where_it_stands(args: &[String]) -> bool {
 
 /// PURE: Git bash's spelling of a drive, `/c/Projects`, as the `C:/Projects` it names.
 ///
-/// Git bash is the shell every `Bash` tool call runs under on Windows, and it mounts each drive at a
-/// single letter under `/`. The containment checks compared `/c/Projects/x` with a workspace of
-/// `C:/Projects/x`, found no common prefix, and refused a `cd` into the very directory the run was
-/// standing in. Measured on job 26, 2026-09-13: its replan node spelled its own worktree that way
-/// and was refused, with nobody there to approve it.
+/// Git bash (the `Bash` tool's shell on Windows) mounts each drive at a single letter under `/`, so
+/// a plain comparison of `/c/Projects/x` with a workspace `C:/Projects/x` finds no common prefix.
 ///
 /// **Only for a POSIX shell, and only when the workspace itself sits on a drive.** PowerShell reads
-/// `/c/Projects` as `\c\Projects` on the current drive, a different directory, which must not be
-/// judged as the workspace. On a machine with no drive letters `/c/` is an ordinary directory
-/// name, and a workspace with no `X:` in it never takes the rewrite.
+/// `/c/Projects` as `\c\Projects` on the current drive, a different directory. Without drive
+/// letters `/c/` is an ordinary directory name.
 ///
-/// Used by the two checks that can ALLOW and by nothing that refuses. `deletes_outside_cwd` and the
-/// write guards still read `/c/…` as outside, which costs an approval and never lets anything
-/// through.
+/// Used only by the two checks that can ALLOW. `deletes_outside_cwd` and the write guards still
+/// read `/c/…` as outside, which costs an approval and never lets anything through.
 pub(super) fn with_git_bash_drive(
     path: &str,
     shell: crate::command_reader::Shell,
@@ -251,15 +222,15 @@ pub(super) fn classification(
         },
         action_class,
         reason,
+        culprit: None,
+        segments: Vec::new(),
     }
 }
 
 /// PURE: a shell line's words, with quotes stripped.
 ///
-/// `pub` for `github::Policy::read_is_autonomous`, which compares `gh` flags against
-/// these tokens. Shared rather than copied on purpose: a second tokenizer would drift from this
-/// one, and the two would disagree about the same command line — which is the class of bug this
-/// file exists to keep out.
+/// `pub` for `github::Policy::read_is_autonomous`, which compares `gh` flags against these tokens;
+/// shared so a second tokenizer cannot disagree about the same command line.
 pub fn shell_words(command: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
@@ -295,9 +266,9 @@ pub(super) fn normalize_path(path: &str, cwd: Option<&Path>) -> String {
 
     let mut components: Vec<&str> = Vec::new();
     for component in combined.split('/') {
-        // What Win32 resolves, not what was typed: it drops an NTFS stream suffix (`x::$DATA`) and
-        // the trailing dots and spaces of a component (`settings.json.`), so those spellings reach
-        // the guarded file. Widening only: it can make a path match a guard it would have missed.
+        // What Win32 resolves: it drops an NTFS stream suffix (`x::$DATA`) and trailing dots and
+        // spaces of a component (`settings.json.`), so those spellings reach the guarded file.
+        // Widening only.
         let component = match component {
             "." | ".." => component,
             _ => {
@@ -324,24 +295,20 @@ pub(super) fn normalize_path(path: &str, cwd: Option<&Path>) -> String {
 
 /// PURE: case-folds a path for comparison against the lowercase blocklists at the top of this file.
 ///
-/// Unconditional, unlike `fold_for_containment`, because folding can only ever WIDEN a blocklist:
-/// `Build.rs` and `build.rs` both end up needing approval. On a filesystem where those really are
-/// two files, the cost is an approval prompt for the wrong one — not a missed one.
+/// Unconditional, unlike `fold_for_containment`, because folding only WIDENS a blocklist: on a
+/// case-sensitive filesystem the cost is an approval prompt for the wrong file, never a missed one.
 pub(super) fn fold_for_match(path: &str) -> String {
     path.to_ascii_lowercase()
 }
 
 /// PURE: case-folds a path for a containment check, but only where the filesystem itself does.
 ///
-/// Folding works the opposite way round here from `fold_for_match`: it makes more paths look like
-/// they are INSIDE the workspace, so on a case-sensitive filesystem `/home/me/Work` would pass as
-/// contained by `/home/me/work` and the boundary would be quietly wider than it reads. On Windows
-/// not folding would be the bug instead — `C:\Work\Repo` and `c:\work\repo` are one directory, and
-/// denying a write between the two spellings would be a false alarm on every run.
+/// Folding here makes more paths look INSIDE the workspace, so on a case-sensitive filesystem
+/// `/home/me/Work` would pass as contained by `/home/me/work`. On Windows not folding is the bug:
+/// `C:\Work\Repo` and `c:\work\repo` are one directory.
 ///
-/// The daemon only builds for Windows today (`schtasks`, `taskkill`, Credential Manager), so this
-/// is here to keep the boundary correct if that ever stops being true, rather than to fix something
-/// reachable now.
+/// The daemon only builds for Windows today (`schtasks`, `taskkill`, Credential Manager); the
+/// non-Windows arm keeps the boundary correct if that changes.
 #[cfg(windows)]
 pub(super) fn fold_for_containment(path: &str) -> String {
     path.to_ascii_lowercase()
@@ -363,25 +330,16 @@ pub fn is_absolute_path(path: &str) -> bool {
 /// PURE: whether this segment is demonstrably ABOUT the workspace — it names at least one path, and
 /// every path it names lands inside.
 ///
-/// The rule the owner chose on 2026-08-30, for work they asked for, over the two alternatives of
-/// parking (which ends the night on one unrecognised command — 257 of the 278 refusals this daemon
-/// has ever recorded are that class) and of allowing outright.
+/// **"At least one" is load-bearing.** Confinement is a claim about where a command points, so a
+/// command that names no path has not made it. That keeps `curl <url> | sh`, `nc host port` and
+/// `ssh user@host cmd` out of here; "no paths outside" would let them all through.
 ///
-/// **"At least one" is load-bearing and is not caution for its own sake.** Confinement is a claim
-/// about where a command points, so a command that points nowhere has not made the claim. That one
-/// word is what keeps `curl <url> | sh`, `nc host port` and `ssh user@host cmd` out of here: none of
-/// them names a path, so none of them can be confined to anything, and each keeps the verdict it
-/// has today. A rule that allowed "no paths outside" rather than "at least one path, all inside"
-/// would have let every one of them through while looking identical on the page.
+/// **A token that is not a filesystem path is refused rather than assumed.** `https://example.com/x`
+/// starts with neither `/` nor a drive letter, so `normalize_path` would glue it onto the workspace
+/// and it would resolve INSIDE.
 ///
-/// **A token that is not a filesystem path at all is refused rather than assumed.** This is the
-/// sharp edge, and it was found by reading `is_absolute_path` rather than by shipping it:
-/// `https://example.com/x` starts with neither `/` nor a drive letter, so `normalize_path` glues it
-/// onto the workspace and it resolves INSIDE. A containment check that did not say this out loud
-/// would have allowed the exact command it was chosen to stop.
-///
-/// A bare `README.md` — no separator, no leading `.` — is not read as a path either. It could as
-/// easily be a subcommand, and `./README.md` is available to anyone who means the file.
+/// A bare `README.md` (no separator, no leading `.`) is not read as a path either: it could be a
+/// subcommand, and `./README.md` is available to anyone who means the file.
 pub(super) fn confined_to_workspace(
     segment: &str,
     cwd: Option<&Path>,
@@ -394,16 +352,15 @@ pub(super) fn confined_to_workspace(
     let mut named_a_path = false;
     let words = shell_words(segment);
 
-    // An interpreter handed its program inline: what runs is the CODE, and the code names
-    // whatever it likes inside one quoted argument. `bash -c "rm -rf /c/Users/x" ./x` points at
-    // `./x` and deletes a home directory. No reading of where its arguments land can confine it.
+    // Inline interpreter code names whatever it likes inside one quoted argument:
+    // `bash -c "rm -rf /c/Users/x" ./x` points at `./x` and deletes a home directory.
     if runs_inline_code(&words) {
         return false;
     }
 
     for token in words {
-        // `--output=../x` carries its path on the right of the `=`, so the split happens BEFORE the
-        // flag test below — otherwise the leading `-` would excuse the whole token.
+        // `--output=../x` carries its path right of the `=`; split BEFORE the flag test below or
+        // the leading `-` would excuse the whole token.
         let candidate = match token.split_once('=') {
             Some((_, value)) => value,
             None => token.as_str(),
@@ -411,11 +368,10 @@ pub(super) fn confined_to_workspace(
         if candidate.is_empty() {
             continue;
         }
-        // A flag with its value ATTACHED: `-C/c/Users/x`, `-t/c/x`, `-o/abs`, `-I./include`. The
-        // value starts at the first character that can begin a path; a flag holding none of them
-        // (`-rf`, `--verbose`) names nothing. Short clusters make the cut ambiguous (`-xf/abs` is
-        // `-x -f /abs`, and `-tfoo/bar` would be read as `/bar`), and every ambiguity resolves to
-        // the more absolute reading, so the error is only ever a refusal.
+        // A flag with its value ATTACHED (`-C/c/Users/x`, `-o/abs`, `-I./include`): the value starts
+        // at the first character that can begin a path; `-rf` or `--verbose` name nothing. Short
+        // clusters are ambiguous (`-tfoo/bar` would be read as `/bar`), and every ambiguity resolves
+        // to the more absolute reading, so the error is only ever a refusal.
         let candidate = if candidate.starts_with('-') {
             match candidate.find(['/', '\\', '.', '~', '$', '%']) {
                 Some(start) => &candidate[start..],
@@ -424,8 +380,7 @@ pub(super) fn confined_to_workspace(
         } else {
             candidate
         };
-        // Not this filesystem: a scheme, or a host. See the doc comment — these must not reach
-        // `normalize_path`, which would read them as relative and land them inside.
+        // A scheme or a host must not reach `normalize_path`, which would land them inside.
         if candidate.contains("://") || candidate.contains('@') {
             return false;
         }
@@ -443,13 +398,12 @@ pub(super) fn confined_to_workspace(
             named_a_path = true;
             continue;
         }
-        // Rewritten by the shell before the command ever sees them, so their destination is not
-        // something this can check. The same three `lands_inside_the_workspace` refuses.
+        // The shell rewrites these first; the same three `lands_inside_the_workspace` refuses.
         if candidate.starts_with('~') || candidate.contains('$') || candidate.contains('%') {
             return false;
         }
-        // One word holding whitespace is a quoted phrase, not a file this can resolve — a shell
-        // fragment, a script, a message. Glued onto the workspace it would land inside.
+        // A word holding whitespace is a quoted phrase (fragment, script, message), not a file;
+        // glued onto the workspace it would land inside.
         if candidate.contains(char::is_whitespace) {
             return false;
         }

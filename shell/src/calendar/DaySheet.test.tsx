@@ -19,11 +19,9 @@ import { renderWithQuery } from "../test/harness";
 /**
  * Mount, and be able to re-render against the SAME cache.
  *
- * Testing Library's `rerender` replaces the whole tree with what it is given,
- * which drops the provider `renderWithQuery` wrapped around the first render —
- * "No QueryClient set". Re-wrapping keeps the component's identity, and with
- * it the state a re-render is supposed to preserve, which is the whole point
- * of the two tests that use this.
+ * Testing Library's `rerender` drops the provider `renderWithQuery` wrapped
+ * around the first render ("No QueryClient set"); re-wrapping keeps the
+ * component's identity and the state a re-render must preserve.
  */
 function mount(ui: ReactNode) {
   const { rerender, queryClient, ...rest } = renderWithQuery(ui);
@@ -90,19 +88,14 @@ function recorder(): Record<string, unknown> {
 
 describe("moving an occurrence", () => {
   /**
-   * **The invariant the whole data model rests on, and it had no test at all.**
-   *
    * `occurrence_local` is the ORIGINAL local start and is the identity an
-   * exception row is keyed by (`recurrence.rs`: "This is the identity an
-   * exception is keyed by, so it must survive being moved"). Address the
-   * second move by where the occurrence now IS and the daemon writes a SECOND
-   * exception instead of relocating the first — the series grows a duplicate
-   * and the original slot comes back.
+   * exception row is keyed by (`recurrence.rs`). Address the second move by
+   * where the occurrence now IS and the daemon writes a SECOND exception
+   * instead of relocating the first.
    *
-   * A single move cannot catch that: the two candidate values are equal until
-   * something has moved. So this moves twice, and re-renders in between with
-   * the occurrence exactly as the daemon reports it afterwards — identity
-   * unchanged, instants updated.
+   * A single move cannot catch that (the two values are equal until something
+   * has moved), so this moves twice, re-rendering in between with the
+   * occurrence as the daemon reports it: identity unchanged, instants updated.
    */
   it("addresses a SECOND move by the original local start, not by where it now sits", async () => {
     const seen = recorder();
@@ -145,8 +138,8 @@ describe("moving an occurrence", () => {
 
   /**
    * The control is seeded from where the occurrence IS, while the request
-   * addresses where it WAS. Seeding it from `occurrence_local` would have made
-   * the second move default to undoing the first.
+   * addresses where it WAS; seeding from `occurrence_local` would make the
+   * second move default to undoing the first.
    */
   it("opens the move control at the time the occurrence currently occupies", () => {
     renderWithQuery(
@@ -254,13 +247,13 @@ describe("the draft form", () => {
     expect(created.title).toBe("Coffee");
   });
 
-  /** The other half of that branch, which was never asserted: a series that repeats. */
+  /** The other half of that branch: a series that repeats. */
   it("sends the chosen freq for a repeating series", async () => {
     const seen = recorder();
     renderWithQuery(<DraftEventForm slot={{ day: new Date(2026, 7, 20), hour: null }} config={CONFIG} />);
 
     fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Standup" } });
-    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("switch", { name: "Repeats" }));
     fireEvent.change(screen.getByLabelText("Repeat frequency"), { target: { value: "daily" } });
     fireEvent.click(screen.getByRole("button", { name: "Add to calendar" }));
 
@@ -269,9 +262,7 @@ describe("the draft form", () => {
   });
 
   /**
-   * Seeded from the selection, which is the point of moving the form next to
-   * the grid: it used to be an empty control a person filled in by hand while
-   * looking at a grid that already said which day they meant.
+   * Seeded from the selection: the grid already says which day is meant.
    */
   it("opens at the selected day and the working hour when no hour was named", () => {
     renderWithQuery(<DraftEventForm slot={{ day: new Date(2026, 7, 20), hour: null }} config={CONFIG} />);
@@ -340,8 +331,7 @@ describe("the draft form", () => {
 describe("what the daemon refuses", () => {
   /**
    * Every refusal `POST /calendar/events` makes is bare prose written on
-   * purpose, so it is quoted rather than replaced with generic copy. None of
-   * these four branches had a test.
+   * purpose, so it is quoted rather than replaced with generic copy.
    */
   it("quotes the daemon's own sentence when it sent one", async () => {
     daemon.apiFetch.mockImplementation(async () => {

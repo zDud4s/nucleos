@@ -38,6 +38,9 @@ const LECTERN = { x: 200, y: 126, w: 160, h: 34 };
 const TRAY = { x: 252, y: 168, w: 56, h: 12 };
 const BALLOT = { w: 5.5, h: 8, gap: 1.5 };
 
+/** The question read on the lectern: ~6.5 units a character, so 22 stay inside the 160-unit box with air. */
+const LECTERN_TEXT_CHARS = 22;
+
 /** The wing's text is centred here. */
 const WING_X = 482;
 
@@ -373,7 +376,7 @@ function Lectern({ court, interactive, selected }: { court: Court; interactive: 
       {/* In setup the question is the textarea laid over this box; in a session it is read here. */}
       {interactive && (
         <text className="council-court-lectern-text" x={CX} y={LECTERN.y + 26} textAnchor="middle">
-          {court.lectern.text}
+          {truncate(court.lectern.text, LECTERN_TEXT_CHARS)}
         </text>
       )}
     </>

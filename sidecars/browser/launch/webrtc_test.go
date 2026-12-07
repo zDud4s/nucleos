@@ -55,7 +55,7 @@ func TestTheProfileKeepsEverythingElseWhenThePolicyIsWritten(t *testing.T) {
 	}
 }
 
-// TestTheModesGetOppositePolicies. Spec §6.4: the person's window has no fence, and this is part of
+// TestTheModesGetOppositePolicies. The person's window has no fence, and this is part of
 // the fence. Written at every launch rather than kept as state, so the two modes cannot drift.
 func TestTheModesGetOppositePolicies(t *testing.T) {
 	dir := t.TempDir()
@@ -81,7 +81,7 @@ func TestTheModesGetOppositePolicies(t *testing.T) {
 		t.Errorf("agent mode: %q", got)
 	}
 
-	// The same directory, because it IS the same directory: the handover of §4.2 swaps the process
+	// The same directory, because it IS the same directory: the handover swaps the process
 	// over one profile. A human launch must lift the restriction rather than inherit it.
 	if err := applyWebRTCPolicy(dir, browser.ModeHuman); err != nil {
 		t.Fatal(err)

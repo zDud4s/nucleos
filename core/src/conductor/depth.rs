@@ -29,13 +29,74 @@ pub struct ChildArgs {
 /// Per-tree limits. Deliberately has no depth field: see the module docs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeLimits {
+    /// The most OPEN (planned or running) nodes a tree may hold; closed nodes do not count.
     pub max_nodes: i64,
+    /// The most nodes running at once in a tree (R11-BUDGET live admission).
+    pub max_live: i64,
 }
+
+/// The default [`TreeLimits::max_nodes`].
+pub const DEFAULT_MAX_NODES: i64 = 300;
+/// The default [`TreeLimits::max_live`].
+pub const DEFAULT_MAX_LIVE: i64 = 24;
 
 impl Default for TreeLimits {
     fn default() -> Self {
-        Self { max_nodes: 300 }
+        Self {
+            max_nodes: DEFAULT_MAX_NODES,
+            max_live: DEFAULT_MAX_LIVE,
+        }
     }
+}
+
+impl TreeLimits {
+    /// Best-effort read of `<root>/.nucleos/workflow/speed.yaml`: `max_nodes` and `max_live`, at the
+    /// top level or under `nodes:`. A missing file, a parse error, a wrong type or a value below 1
+    /// leaves the default.
+    pub fn load(worktree_root: Option<&std::path::Path>) -> Self {
+        let Some(root) = worktree_root else {
+            return Self::default();
+        };
+        match std::fs::read_to_string(root.join(".nucleos/workflow/speed.yaml")) {
+            Ok(text) => Self::from_yaml(&text),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// [`TreeLimits::load`] on the file's text.
+    pub fn from_yaml(text: &str) -> Self {
+        let mut limits = Self::default();
+        let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
+            return limits;
+        };
+        let pick = |key: &str| -> Option<i64> {
+            doc.get("nodes")
+                .and_then(|nodes| nodes.get(key))
+                .or_else(|| doc.get(key))
+                .and_then(serde_yaml::Value::as_i64)
+                .filter(|value| *value >= 1)
+        };
+        if let Some(value) = pick("max_nodes") {
+            limits.max_nodes = value;
+        }
+        if let Some(value) = pick("max_live") {
+            limits.max_live = value;
+        }
+        limits
+    }
+}
+
+/// The tree already runs as many nodes as it may: the child waits. Not a structural fault,
+/// so the caller answers "retry later" rather than a conflict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooManyLive;
+
+/// Live admission: `live` is the count of running nodes of the tree.
+pub fn check_live(live: i64, limits: &TreeLimits) -> Result<(), TooManyLive> {
+    if live >= limits.max_live {
+        return Err(TooManyLive);
+    }
+    Ok(())
 }
 
 /// Why a child was refused.
@@ -229,17 +290,75 @@ mod tests {
         );
         // The limit is the configured one, not a constant.
         assert_eq!(
-            check_child(&chain, &args, 5, &TreeLimits { max_nodes: 5 }),
+            check_child(
+                &chain,
+                &args,
+                5,
+                &TreeLimits {
+                    max_nodes: 5,
+                    ..TreeLimits::default()
+                }
+            ),
             Err(DepthRefusal::TreeNodeCeiling)
         );
+    }
+
+    #[test]
+    fn live_admission_refuses_at_the_live_limit() {
+        let limits = TreeLimits {
+            max_live: 3,
+            ..TreeLimits::default()
+        };
+        assert_eq!(check_live(0, &limits), Ok(()));
+        assert_eq!(check_live(2, &limits), Ok(()));
+        assert_eq!(check_live(3, &limits), Err(TooManyLive));
+        assert_eq!(check_live(10, &limits), Err(TooManyLive));
+        assert_eq!(DEFAULT_MAX_LIVE, TreeLimits::default().max_live);
+    }
+
+    #[test]
+    fn tree_limits_follow_the_configured_speed_yaml() {
+        let limits = TreeLimits::from_yaml("nodes:\n  max_nodes: 7\n  max_live: 2\n");
+        assert_eq!(limits.max_nodes, 7);
+        assert_eq!(limits.max_live, 2);
+        let chain = [ancestor(&["src/a.rs", "src/b.rs"], "split the module", 1)];
+        let args = child(&["src/a.rs"], "write the parser");
+        assert_eq!(check_child(&chain, &args, 6, &limits), Ok(()));
+        assert_eq!(
+            check_child(&chain, &args, 7, &limits),
+            Err(DepthRefusal::TreeNodeCeiling)
+        );
+        // Top-level keys work; unconfigured, zero, wrong type or bad YAML keep the defaults.
+        let top = TreeLimits::from_yaml("max_live: 5\n");
+        assert_eq!(top.max_live, 5);
+        assert_eq!(top.max_nodes, DEFAULT_MAX_NODES);
+        for text in [
+            "",
+            "nodes:\n  max_nodes: 0\n",
+            "max_live: many\n",
+            "nodes: [oops",
+        ] {
+            assert_eq!(
+                TreeLimits::from_yaml(text),
+                TreeLimits::default(),
+                "{text:?}"
+            );
+        }
+        assert_eq!(TreeLimits::load(None), TreeLimits::default());
     }
 
     #[test]
     fn no_depth_cap_by_default() {
         // Exhaustive destructuring: a depth field added to the limits breaks this
         // test, since the configured `max_depth` stays in `work_nodes`.
-        let TreeLimits { max_nodes } = TreeLimits::default();
-        let limits = TreeLimits { max_nodes };
+        let TreeLimits {
+            max_nodes,
+            max_live,
+        } = TreeLimits::default();
+        let limits = TreeLimits {
+            max_nodes,
+            max_live,
+        };
 
         let chain = shrinking_chain(50);
         assert_eq!(chain.len(), 50);

@@ -852,7 +852,7 @@ describe("Chats - handing a turn over yourself", () => {
     );
 
     await renderChats("/chats/c-1");
-    fireEvent.click(await screen.findByRole("button", { name: "hand to another conversation" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Hand to another conversation" }));
 
     const box = await screen.findByLabelText("What to send");
     // Pre-filled with what the turn answered, which is what somebody almost always means to send.
@@ -882,7 +882,7 @@ describe("Chats - handing a turn over yourself", () => {
     await renderChats("/chats/c-1");
     await screen.findByRole("list", { name: "Transcript" });
 
-    expect(screen.queryByRole("button", { name: "hand to another conversation" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Hand to another conversation" })).toBeNull();
   });
 });
 
@@ -912,7 +912,7 @@ describe("Chats - where a relayed turn started", () => {
     await renderChats("/chats/c-3");
     expect(screen.queryByRole("list", { name: "The path this turn travelled" })).toBeNull();
 
-    fireEvent.click(await screen.findByRole("button", { name: "where did this start?" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Where did this start?" }));
 
     const path = await screen.findByRole("list", { name: "The path this turn travelled" });
     expect(within(path).getByRole("link", { name: "a primeira" })).toBeDefined();
@@ -1740,7 +1740,7 @@ describe("Chats - choosing a model", () => {
     await renderChats("/chats");
     await openPermissionMenu();
 
-    expect(screen.getByText(/Plan only from the next message/)).toBeDefined();
+    expect(screen.getByTitle(/Plan only from the next message/)).toBeDefined();
   });
 });
 
@@ -2081,7 +2081,7 @@ describe("Chats - the front door's own slash", () => {
 
     // An `@` names files inside the conversation's folder and there is no folder yet. A list that
     // silently never appears is indistinguishable from a feature that is broken.
-    expect(await screen.findByText(/has no folder yet/i)).toBeDefined();
+    expect(await screen.findByText(/no folder yet/i)).toBeDefined();
   });
 });
 
@@ -2228,7 +2228,7 @@ describe("Chats - what a conversation is told, and what it may not touch", () =>
     await renderChats("/chats/c-1");
     await openConversationSettings();
 
-    fireEvent.click(await screen.findByRole("button", { name: /fresh context/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^fresh context$/i }));
     await waitFor(() => {
       expect(daemon.apiFetch).toHaveBeenCalledWith("/assistant/chats/c-1/fresh-context", {
         method: "POST",
@@ -2387,9 +2387,8 @@ describe("Chats - the helpers a conversation may hand work to", () => {
   });
 
   it("keeps a helper's tools when an unrelated field is edited and saved", async () => {
-    // THE TRAP: `save()` used to build each helper object field by field with no spread, so a field
-    // not named there disappeared with no error. This is the test that would have caught it — it
-    // fails against a `save()` missing the `tools` line, and only that line fixes it.
+    // THE TRAP: `save()` must not build the helper field by field, or a field not named there
+    // disappears with no error. This fails against a `save()` missing the `tools` line.
     daemon.apiFetch.mockImplementation(
       chatsFetch(
         [
@@ -3040,7 +3039,8 @@ describe("Chats - an empty list", () => {
 
     await renderChats("/chats");
 
-    expect(await screen.findByRole("heading", { name: "No conversations yet" })).toBeDefined();
+    const said = await screen.findByText("No conversations yet");
+    fireEvent.click(within(said.parentElement as HTMLElement).getByRole("button", { name: "Why?" }));
     expect(await screen.findByText(/Conversations from other channels/)).toBeDefined();
   });
 });
@@ -3375,8 +3375,7 @@ describe("Chats - what is different in the project", () => {
 
 describe("Chats - a conversation asking to be allowed something", () => {
   // The wall this removes. The classifier sends everything not provably read-only for approval, and
-  // a conversation cannot park a proposal, so the answer used to be a refusal telling the person to
-  // go and do it somewhere else — with nowhere else to go.
+  // a conversation cannot park a proposal, so a refusal would leave the person nowhere to go.
   it("shows what it wants to run, and sends the answer", async () => {
     daemon.apiFetch.mockImplementation(
       chatsFetch(
@@ -3924,7 +3923,7 @@ describe("Chats - a conversation picked up from the editor", () => {
 
     await renderChats("/chats/c-1");
 
-    expect(await screen.findByText(/was resumed/i)).toBeTruthy();
+    expect(await screen.findByText(/^resumed: the model has all/i)).toBeTruthy();
     expect(screen.queryByText(/too large to resume/i)).toBeNull();
   });
 
@@ -3946,7 +3945,7 @@ describe("Chats - a conversation picked up from the editor", () => {
     await renderChats("/chats/c-1");
 
     expect(await screen.findByText(/picked up here/i)).toBeTruthy();
-    expect(screen.queryByText(/was resumed/i)).toBeNull();
+    expect(screen.queryByText(/^resumed: the model has all/i)).toBeNull();
     expect(screen.queryByText(/too large to resume/i)).toBeNull();
   });
 
@@ -4217,8 +4216,7 @@ describe("the editor's sessions, in the same list as the rest", () => {
 
   it("opens in the same shape as a conversation of this app's own", async () => {
     // The requirement, asserted directly: two rows that look identical in the list must not open
-    // two different kinds of thing. This used to open a panel — a name, a directory, six sampled
-    // lines and a button marked "Pick it up" — while the row under it opened a conversation.
+    // two different kinds of thing.
     const many = Array.from({ length: 40 }, (_, at) => ({
       by_owner: at % 2 === 0,
       text: `linha ${at}`,
@@ -4377,8 +4375,8 @@ describe("what a session would be able to do, before it is picked up", () => {
 
     await choose("aaaa-1111");
 
-    // Said BEFORE the pick-up, which is the whole point: this used to be discoverable only by
-    // continuing a coding conversation and watching the model fail to open a file.
+    // Said BEFORE the pick-up, which is the whole point: not discovered by watching the model
+    // fail to open a file.
     expect(await screen.findByText(/cannot read or change any file/i)).toBeTruthy();
   });
 
@@ -5268,7 +5266,7 @@ describe("slash commands routed to /command", () => {
     expect(screen.getByText(/2 turns? (with no cost|unmeasured)/i)).toBeTruthy();
   });
 
-  it("slash d mcp card renders the panel, and its checkbox switches the server", async () => {
+  it("slash d mcp card renders the panel, and its switch switches the server", async () => {
     const data: McpCardData = {
       engine: "claude",
       supported: true,
@@ -5294,7 +5292,7 @@ describe("slash commands routed to /command", () => {
     const card = await screen.findByRole("region", { name: "Command" });
     expect(within(card).getByText(/MCP servers \(claude, mode mcponly\)/)).toBeTruthy();
     expect(within(card).getByText("mode mcponly only allows NucleOS tools")).toBeTruthy();
-    const box = within(card).getByRole("checkbox", { name: /gh/ });
+    const box = within(card).getByRole("switch", { name: /gh/ });
     fireEvent.click(box);
     await waitFor(() => expect(callsTo("/assistant/chats/c-1/mcp/gh", "DELETE")).toHaveLength(1));
   });
@@ -5418,7 +5416,7 @@ describe("slash commands routed to /command", () => {
     expect(await screen.findByRole("dialog", { name: /where this conversation runs/i })).toBeTruthy();
   });
 
-  // Spec §9: a built-in that only reads state, or stops, must not wait behind a running turn.
+  // A built-in that only reads state, or stops, must not wait behind a running turn.
   it("slash b builtin accepted while a turn runs", async () => {
     await sayCommand(
       "/cost",
@@ -5714,10 +5712,8 @@ describe("what the page is not showing", () => {
     await renderChats("/chats/c-1");
 
     expect(await screen.findByText(/132\.0k of 140\.0k/)).toBeTruthy();
-    // Said on the turn that is close to it, and not on the one that is nowhere near. The warning
-    // used to say the next turn "may begin a fresh context" — which was the honest description of
-    // what happened then and would be a lie now: nothing begins again, the early exchanges are
-    // condensed and the conversation carries on.
+    // Said on the turn that is close to it, and not on the one that is nowhere near. It must not
+    // say a fresh context begins: the early exchanges are condensed and the conversation carries on.
     expect(screen.getAllByText(/earlier turns summarised soon/i)).toHaveLength(1);
   });
 });
@@ -6108,10 +6104,8 @@ describe("Chats - what the header says without being asked", () => {
     expect(screen.queryByRole("button", { name: "Archive" })).toBeNull();
   });
 
-  // This used to assert that the header said nothing about plan-only while it was off, which was
-  // a fact about a checkbox that no longer exists. The rung is always named now — there is no off
-  // — so what is worth guarding is the other half of the same sentence: the neutral rung is stated
-  // rather than left blank, exactly as the model trigger states a model nobody pinned.
+  // The rung is always named — there is no off — so the neutral rung is stated rather than left
+  // blank, exactly as the model trigger states a model nobody pinned.
   it("names the neutral rung rather than leaving the control blank", async () => {
     daemon.apiFetch.mockImplementation(
       chatsFetch(
@@ -6768,8 +6762,8 @@ describe("Chats - the shapes an answer is written in", () => {
   });
 
   it("keeps the paragraph breaks somebody typed", async () => {
-    // Every gap in every answer used to be dropped: the parser emitted the blank line and an empty
-    // paragraph is zero pixels tall, so three sections came out as one block of text.
+    // The parser emits the blank line and an empty paragraph is zero pixels tall, so gaps must
+    // survive or three sections come out as one block of text.
     daemon.apiFetch.mockImplementation(answering("primeira\n\nsegunda"));
     const { container } = await renderChats("/chats/c-1");
 
@@ -7714,14 +7708,13 @@ describe("Chats - what a turn costs the page", () => {
         .find({ queryKey: keys.chats.all, exact: true })
         ?.getObserversCount() ?? 0;
 
-    const buttons = await screen.findAllByRole("button", { name: "hand to another conversation" });
+    const buttons = await screen.findAllByRole("button", { name: "Hand to another conversation" });
     expect(buttons).toHaveLength(3);
     const before = observers();
     expect(before).toBeGreaterThan(0);
 
-    // Three closed panels watch the list as little as none: every one of them used to subscribe to
-    // the list (and its poll) from the moment its turn was drawn, hundreds of subscriptions on a
-    // long transcript, to fill a menu nobody had opened.
+    // Three closed panels watch the list as little as none: a closed panel must not subscribe to
+    // the list (and its poll), or a long transcript carries hundreds of subscriptions.
     fireEvent.click(buttons[0]);
     const targets = await screen.findByRole("list", { name: "Hand it to" });
     expect(await within(targets).findByRole("button", { name: "o planeamento" })).toBeDefined();

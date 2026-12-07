@@ -28,7 +28,7 @@ export interface SchemaNode {
   minimum?: number;
   maximum?: number;
   format?: string;
-  /** Which special control draws this field: `model-picker`, `cron`, `command` or `secret-ref`. */
+  /** Which special control draws this field: `model-picker`, `local-model`, `cron`, `command` or `secret-ref`. */
   "x-widget"?: string;
 }
 

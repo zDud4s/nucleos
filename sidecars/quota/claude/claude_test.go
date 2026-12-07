@@ -14,9 +14,9 @@ import (
 	"nucleosquota/reading"
 )
 
-// The payload captured from the live endpoint on 2026-09-19, keeping every structural surprise:
-// `utilization` as a PERCENTAGE in a float field despite its name, a populated code-named window
-// whose reset is null, and the sixteen experiment slots that come and go without notice.
+// A payload captured from the live endpoint, keeping every structural surprise: `utilization` as a
+// PERCENTAGE in a float field despite its name, a populated code-named window whose reset is null,
+// and experiment slots that come and go without notice.
 const capturedShape = `{
   "five_hour":  {"utilization": 54.0, "resets_at": "2026-09-19T16:40:00Z",
                  "limit_dollars": null, "used_dollars": null, "locked_reason": null},
@@ -43,8 +43,8 @@ const capturedShape = `{
 // green suite because the fixture had been written with 0.31 in it — the assumption was tested
 // against itself.
 //
-// The values below are the live endpoint's own, measured 2026-09-19: utilization 54.0/46.0 with
-// limits[].percent 54/46 in the same payload, which is what proves the unit.
+// The values are the live endpoint's own: utilization 54.0/46.0 with limits[].percent 54/46 in the
+// same payload, which is what proves the unit.
 func a_percentage_named_utilization_becomes_a_fraction(t *testing.T) {
 	got := readAgainst(t, http.StatusOK, capturedShape, validToken(t))
 

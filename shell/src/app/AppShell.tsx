@@ -1,14 +1,14 @@
 import { useMemo } from "react";
-import { Outlet, useNavigate, useRouter } from "@tanstack/react-router";
+import { Outlet, useNavigate, useRouter, useRouterState } from "@tanstack/react-router";
 import { useAllChats } from "../data/chats";
-import { useOpenCaptures } from "../data/captures";
+import { mostUrgentCapture, useOpenCaptures } from "../data/captures";
 import { useHotkeyRegistration } from "../data/hotkeys";
 import { POLL } from "../data/poll";
 import { useProjects, useSystemHealth, wantsAttention } from "../data/system";
 import { useWaitingCount } from "../data/waiting";
 import { useHistoryNavigation } from "../lib/useHistoryNavigation";
 import { unreadTotal } from "../lib/turns";
-import { PaletteProvider, usePaletteGroup, type PaletteGroup } from "../ui";
+import { PageTransition, PaletteProvider, usePaletteGroup, type PaletteGroup } from "../ui";
 import { AttentionHeartbeat } from "./AttentionHeartbeat";
 import { BrowserBridge } from "./BrowserBridge";
 import { ConnectionGate } from "./ConnectionGate";
@@ -20,6 +20,7 @@ import { DictationProvider, PageDictationShortcuts } from "./Dictation";
 import { KillSwitchControl } from "./KillSwitchControl";
 import { NotificationsDrawer } from "./NotificationsDrawer";
 import { OwnerDecisionsInbox } from "./OwnerDecisionsInbox";
+import { ShellBriefing } from "./BriefingPanel";
 import { QuotaNotch } from "./QuotaNotch";
 import { useNotchMode, useSetNotchMode } from "./notch-mode";
 import { useScreenLine } from "./screen-line";
@@ -56,33 +57,34 @@ function Frame() {
   // Mouse back/forward buttons and Alt+Left/Right walk the router's memory history (#12).
   const { history } = useRouter();
   useHistoryNavigation(history);
+  // The page entrance replays per section ("/runs", "/projects"), not per tab inside one.
+  const section = useRouterState({ select: (state) => state.location.pathname.split("/")[1] ?? "" });
   /**
    * Whether anything in the machine wants looking at, for the rail's one dot.
    *
-   * This used to read `useHealth()` — the gate's own liveness check — and ask
-   * whether it was `false`. It could not be: `ConnectionGate` wraps this whole
-   * component and lets it render only when that query has answered `true`, so
-   * the expression was provably false on every frame the rail has ever drawn.
-   * The dot was machinery that could not fire, tested and all.
+   * Not `useHealth()`: `ConnectionGate` renders this component only once that query has answered
+   * `true`, so "health is false" could never fire here. The subsystem readout is the daemon's own
+   * aggregate (sqlite, CLI binary, credential manager, worktree disk, sidecars, transcriber); which
+   * of its statuses counts as trouble is `wantsAttention`'s to say, in the file that owns the type.
    *
-   * The subsystem readout is the reading that CAN say something: it is the
-   * daemon's own aggregate over sqlite, the CLI binary, the credential manager,
-   * the worktree disk, five sidecars and the transcriber. Which of its four
-   * statuses counts as trouble is `wantsAttention`'s to say, in the file that
-   * owns the type, where a test holds it.
-   *
-   * Asked at the slow cadence, since the rail only needs to know whether to point
-   * at System — and the System page itself asks fast while somebody is reading
-   * it, off the same cache entry.
+   * Asked at the slow cadence; the System page asks fast while open, off the same cache entry.
    */
   const health = useSystemHealth(POLL.slow);
   /** The six decision lists share one count, so the rail cannot drift from Waiting. */
   const waiting = useWaitingCount();
+  const navigateTo = useNavigate();
+  // The decisions badge leads to the Decisions section of Waiting; the section is rendered after
+  // the route settles, so the scroll waits one frame.
+  const openDecisions = () => {
+    void navigateTo({ to: "/waiting" }).then(() => {
+      requestAnimationFrame(() =>
+        document.getElementById("waiting-decisions")?.scrollIntoView({ block: "start" }),
+      );
+    });
+  };
   /**
-   * Unread turns, summed across every conversation. `undefined` until the
-   * list has answered once — the same honest-absence rule as `waiting`
-   * above, read through `unreadTotal` rather than a bare `.length` because a
-   * chat's badge is `waiting`, not a row count.
+   * Unread turns, summed across every conversation. `undefined` until the list has answered once,
+   * read through `unreadTotal` rather than `.length` because a chat's badge is `waiting`.
    */
   const chats = useAllChats();
   /** Open capture requests, the Brain badge — absent until the list has answered once. */
@@ -90,17 +92,13 @@ function Frame() {
   /**
    * The roster, for the sidebar's project switcher.
    *
-   * Already polled — this is the same query the roster page and the pending
-   * counts read, so the switcher costs no extra request. `undefined` until it
-   * has answered once, and the switcher says nothing about projects for that:
-   * "you have no projects" would be a claim about the daemon's answer before it
-   * gave one.
+   * The same query the roster page and the pending counts read, so no extra request. `undefined`
+   * until it has answered once: "you have no projects" would be a claim made before any answer.
    */
   const projects = useProjects();
   /**
-   * The three global chords, registered here because this is the one component every page is inside.
-   * Registered from the Voice page instead, a "global" chord did not exist until somebody had opened
-   * that page since launch — see `data/hotkeys.ts`. The page reads the outcome from the same query.
+   * The three global chords, registered here because every page is inside this component (from the
+   * Voice page they would not exist until it was opened; see `data/hotkeys.ts`).
    */
   useHotkeyRegistration();
 
@@ -121,6 +119,7 @@ function Frame() {
         <Destinations />
         <GlobalSearch />
         <Sidebar
+          urgentCapture={mostUrgentCapture(captures.data)}
           badges={{
             proposals: waiting,
             chats: chats.data === undefined ? undefined : unreadTotal(chats.data),
@@ -132,7 +131,13 @@ function Frame() {
             pending: project.open_review_items,
           }))}
           systemAlert={wantsAttention(health.data)}
-          besideSystem={<NotificationsDrawer />}
+          besideSystem={
+            <>
+              <NotificationsDrawer />
+              <OwnerDecisionsInbox onOpen={openDecisions} />
+              <ShellBriefing />
+            </>
+          }
         >
           {/*
             The connection line used to be here, and it was removed on 2026-09-05
@@ -164,7 +169,6 @@ function Frame() {
             people already know — the drawer is somewhere you choose to go, which
             is a lower claim on the footer than the emergency stop has.
           */}
-          <OwnerDecisionsInbox />
           <UpdateNotice />
           {/*
             The break this footer actually has. Everything above it is somewhere to
@@ -192,7 +196,9 @@ function Frame() {
           */}
           <ContainedNotch />
           <div className="app-page">
-            <Outlet />
+            <PageTransition routeKey={section}>
+              <Outlet />
+            </PageTransition>
           </div>
         </main>
       </div>
@@ -203,11 +209,10 @@ function Frame() {
 }
 
 /**
- * The quota notch, when the owner keeps it inside the app (design D8).
+ * The quota notch, when the owner keeps it inside the app.
  *
- * Drawn only once the mode has answered `contained`. Before that answer the right picture is
- * nothing, not a guess: with the notch floating, a contained one drawn "until we know" would show
- * the same reading twice on every launch.
+ * Drawn only once the mode has answered `contained`: a contained one drawn "until we know" would
+ * show the same reading twice on every launch with the notch floating.
  */
 function ContainedNotch() {
   const mode = useNotchMode();
@@ -233,11 +238,8 @@ function ContainedNotch() {
  * The nineteen places the rail goes, contributed to the palette exactly the way
  * a page contributes its own rows.
  *
- * It renders nothing — the shape `AttentionHeartbeat` already uses — and it
- * lives here rather than inside `ui/Palette.tsx` because the primitive imports
- * nothing from `app/`. There is one registration mechanism and the app is
- * merely its first caller; a palette that knew about the nav table would be a
- * second one, and the two would drift.
+ * It renders nothing, and lives here rather than in `ui/Palette.tsx` because the primitive imports
+ * nothing from `app/`; a palette that knew the nav table would be a second registration mechanism.
  */
 function Destinations() {
   const navigate = useNavigate();

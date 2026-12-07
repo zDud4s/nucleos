@@ -310,6 +310,14 @@ pub async fn fire_configured_trigger(
                 stop_tick: false,
             }
         }
+        // The plan limit holds new claude runs: the SHA stays unrecorded, so the trigger fires
+        // again once the brake lifts. Deferred, not Failed.
+        Err(crate::execution::runs::CreateRunError::AccountLimit(message)) => {
+            TriggerFireOutcome::Deferred {
+                reason: message,
+                stop_tick: false,
+            }
+        }
         Err(error) => TriggerFireOutcome::Failed(error.to_string()),
     }
 }
@@ -554,12 +562,13 @@ mod tests {
 
     fn init_repo() -> tempfile::TempDir {
         let repo = tempfile::tempdir().expect("create repo tempdir");
-        assert!(git_ok(repo.path(), &["init"]));
-        assert!(git_ok(repo.path(), &["config", "user.email", "test@x"]));
-        assert!(git_ok(repo.path(), &["config", "user.name", "test"]));
-        std::fs::write(repo.path().join("seed.txt"), "seed\n").unwrap();
-        assert!(git_ok(repo.path(), &["add", "-A"]));
-        assert!(git_ok(repo.path(), &["commit", "-m", "seed"]));
+        crate::execution::git_exec::testkit::committed_repo(
+            repo.path(),
+            &crate::execution::git_exec::testkit::RepoSpec {
+                branch: None,
+                autocrlf_false: false,
+            },
+        );
         repo
     }
 

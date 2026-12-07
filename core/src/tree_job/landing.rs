@@ -1,26 +1,25 @@
-//! Gates, merge and land of a tree job (spec R12), with the reviewer's findings kept as data (L40).
+//! Gates, merge and land of a tree job, with the reviewer's findings kept as data.
 //!
 //! The state decisions are pure over a `Manifest` or a `Branch`, so they can be tested without a
 //! daemon. The async parts wrap them around the verify gate, the VCS queue and `land::submit`, and
 //! persist the job themselves. Merge and land are each two steps, submit and settle, because the
 //! queue runs the operation later and a daemon that restarts in between has to be able to resume.
 //!
-//! **Origins, since no production caller exists yet.** `origin` is a parameter of `submit_merge` and
-//! `land_job`; nothing here refuses by it. A branch merging into the tree's own base
-//! (`feature_branch`) should pass `Origin::Daemon`: the daemon drives it, and `Run`/`Job` rows would
-//! start `awaiting_approval` with nothing to move them. The landing of the whole tree into the
-//! integration branch should pass `Origin::Shell`, which is what the `--land` path
-//! (`POST /vcs/land`, `http/run_queue.rs`) uses; it goes through the task-claims gate, and
+//! **Origins.** `origin` is a parameter of `submit_merge` and `land_job`; nothing here refuses by
+//! it. A branch merging into the tree's own base (`feature_branch`) should pass `Origin::Daemon`
+//! (`Run`/`Job` rows would start `awaiting_approval` with nothing to move them). The landing of the
+//! whole tree into the integration branch should pass `Origin::Shell`, as the `--land` path
+//! (`POST /vcs/land`, `http/run_queue.rs`) does; it goes through the task-claims gate, and
 //! `Origin::Daemon` must not be used to step past that gate.
 //!
 //! **Escalated merges and the conflict resolver.** A conflicting branch merge escalates in the
 //! queue, and `resolver::next_conflict` would mint an agent for any such row. A tree merge has its
 //! own owner (the branch stays `green` and resubmits), so `settle_merge` marks the row settled while
-//! no resolution has claimed it. The resolver can claim it first, on its tick between the
-//! escalation and the settle; then the settle reports `Pending` while that run is live, and follows
-//! a later identical success or a landed resolution as a merge. What stays open: a resolution that
-//! claimed the row and then ends without landing is reported as `NotMerged`, and one the resolver
-//! lands after that is seen only by a resubmit (which merges trivially).
+//! no resolution has claimed it. The resolver can claim it first, between the escalation and the
+//! settle; then the settle reports `Pending` while that run is live, and follows a later identical
+//! success or a landed resolution as a merge. A resolution that claimed the row and then ends
+//! without landing is reported as `NotMerged`; one the resolver lands after that is seen only by a
+//! resubmit (which merges trivially).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -40,7 +39,7 @@ use crate::gate::GateOutcome;
 use crate::verify::exec::Executor;
 use crate::verify::{ScopeVerdict, gate_job_scope};
 
-/// The states of a finding (`FINDING_STATES` in `tree_state.py`).
+/// The states of a finding.
 const FINDING_STATES: [&str; 4] = ["open", "fixed", "drop", "defer"];
 
 /// The branch states a gate may run from. `merged`, `parked`, `dropped`, `queued`, `open` and a
@@ -69,6 +68,8 @@ pub enum LandingError {
     Refused(String),
     /// `land::submit` refused the landing; the text is its own.
     LandRefused(String),
+    /// `land::submit` found the feature branch already part of the target: not a failure.
+    NothingToLand(String),
     /// The branch's uncommitted work could not be committed, so nothing was queued.
     Checkpoint(String),
     Store(StoreError),
@@ -81,7 +82,9 @@ impl fmt::Display for LandingError {
             LandingError::UnknownBranch(name) => write!(f, "unknown branch {name}"),
             LandingError::InvalidFindings(reason) => write!(f, "invalid findings: {reason}"),
             LandingError::Refused(reason) => write!(f, "{reason}"),
-            LandingError::LandRefused(reason) => write!(f, "landing refused: {reason}"),
+            LandingError::LandRefused(reason) | LandingError::NothingToLand(reason) => {
+                write!(f, "landing refused: {reason}")
+            }
             LandingError::Checkpoint(reason) => {
                 write!(f, "could not commit the branch's work: {reason}")
             }
@@ -125,7 +128,7 @@ fn branch_of<'a>(manifest: &'a Manifest, name: &str) -> Result<&'a Branch, Landi
 
 // ---- findings as data --------------------------------------------------------------------------
 
-/// `read_findings` (`tree.py`): a list of objects with a non-blank text `id` and a known `state`,
+/// A list of objects with a non-blank text `id` and a known `state`,
 /// no id twice. The list is taken whole, so one bad entry keeps all of them out.
 fn read_findings(findings: &Value) -> Result<Vec<Map<String, Value>>, LandingError> {
     let invalid = |reason: String| LandingError::InvalidFindings(reason);
@@ -160,10 +163,10 @@ fn read_findings(findings: &Value) -> Result<Vec<Map<String, Value>>, LandingErr
     Ok(read)
 }
 
-/// Appends a review to `branch`. The new list is folded over the last review's findings, as
-/// `run_review` does (`tree.py:651-655`): a finding the reviewer does not mention stays as it was,
-/// and one that is mentioned takes the new values and keeps the keys it had. Without that, silence
-/// would close a finding. Nothing changes when the list is refused.
+/// Appends a review to `branch`. The new list is folded over the last review's findings: a finding
+/// the reviewer does not mention stays as it was (silence never closes one), and one that is
+/// mentioned takes the new values and keeps the keys it had. Nothing changes when the list is
+/// refused.
 pub fn record_findings(
     manifest: &mut Manifest,
     branch: &str,
@@ -261,8 +264,8 @@ fn gate_refusal(branch: &Branch) -> Result<(), LandingError> {
 }
 
 /// Records a gate verdict on the branch: `Passed` moves it to `green`, `Failed` to `red`, and
-/// anything undecided leaves the state and says why. A repeated verdict is legal (`run_gate` has no
-/// source guard) and still appends its entry. `merged` is never reached from here.
+/// anything undecided leaves the state and says why. A repeated verdict is legal and still
+/// appends its entry. `merged` is never reached from here.
 pub fn apply_gate_verdict(
     branch: &mut Branch,
     verdict: &ScopeVerdict,
@@ -347,7 +350,21 @@ pub async fn gate_branch(
         .get_mut(branch)
         .ok_or_else(|| LandingError::UnknownBranch(branch.to_owned()))?;
     let result = apply_gate_verdict(held, &verdict)?;
+    let gate_index = held.gates.len().saturating_sub(1);
+    let gate_entry = held.gates.last().cloned();
+    let gate_node = held.node_id.clone();
     persist(&executor.pool, job).await?;
+    if let Some(entry) = gate_entry {
+        super::journal_facts::gate(
+            &executor.pool,
+            &job.id,
+            branch,
+            gate_node.as_deref(),
+            gate_index,
+            &entry,
+        )
+        .await;
+    }
     Ok(result)
 }
 
@@ -363,7 +380,7 @@ pub enum MergeDecision {
 
 /// PURE: whether `branch` may be queued for a merge into the tree's feature branch. A merged branch
 /// answers with its stored sha. Otherwise it has to be a green code branch with a git branch, no
-/// open finding, and a base (if any) that is merged already (`run_merge`, `tree.py:693`).
+/// open finding, and a base (if any) that is merged already.
 pub fn check_may_merge(manifest: &Manifest, branch: &str) -> Result<MergeDecision, LandingError> {
     let held = branch_of(manifest, branch)?;
     if held.state == "merged" {
@@ -427,11 +444,11 @@ pub enum MergeSubmission {
     },
 }
 
-fn stored_request_id(branch: &Branch, key: &str) -> Option<i64> {
+pub(super) fn stored_request_id(branch: &Branch, key: &str) -> Option<i64> {
     branch.extra.get(key).and_then(Value::as_i64)
 }
 
-async fn request_is_live(pool: &SqlitePool, id: i64) -> Result<bool, LandingError> {
+pub(super) async fn request_is_live(pool: &SqlitePool, id: i64) -> Result<bool, LandingError> {
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM vcs_requests WHERE id = ?")
         .bind(id)
         .fetch_optional(pool)
@@ -441,7 +458,7 @@ async fn request_is_live(pool: &SqlitePool, id: i64) -> Result<bool, LandingErro
 
 /// The id of a request still in the queue for exactly this operation, if any: what a daemon that
 /// died between the INSERT and the store write has left behind.
-async fn live_request_for(
+pub(super) async fn live_request_for(
     pool: &SqlitePool,
     project_id: &str,
     op: &Op,
@@ -490,7 +507,8 @@ pub async fn submit_merge(
         Some(id) => id,
         None => {
             if let Some(worktree) = held.worktree.clone() {
-                crate::execution::worktree::checkpoint(Path::new(&worktree))
+                let ctx = super::checkpoint_ctx::for_branch(job, branch, false);
+                crate::execution::worktree::checkpoint_for(Path::new(&worktree), &ctx)
                     .await
                     .map_err(|error| LandingError::Checkpoint(error.to_string()))?;
             }
@@ -511,7 +529,7 @@ pub async fn submit_merge(
 
 /// How a queued request stands.
 #[derive(Debug)]
-enum RequestEnd {
+pub(super) enum RequestEnd {
     Pending,
     Succeeded(Option<String>),
     Failed { reason: String, escalated: bool },
@@ -521,7 +539,7 @@ enum RequestEnd {
 /// `wait`. `claim_conflict` is set for a tree branch merge: an escalated row that no resolution has
 /// claimed is marked settled so `resolver::next_conflict` never picks it up. See the module doc for
 /// the race with the resolver.
-async fn settle_request(
+pub(super) async fn settle_request(
     pool: &SqlitePool,
     id: i64,
     wait: Duration,
@@ -546,18 +564,29 @@ async fn settle_request(
     }
 }
 
+/// Leads the reason of a failure whose conflict was gone. The reason is what travels from
+/// `settle_escalated` to the attempt counter, so `retry::count_land_attempt` reads it to leave
+/// such a landing out of the tree's own allowance.
+pub(super) const CONFLICT_GONE_PREFIX: &str = "the conflict is gone; the merge is retried";
+
+/// Whether `reason` is the failure of a landing whose conflict was gone.
+pub(super) fn is_conflict_gone(reason: &str) -> bool {
+    reason.starts_with(CONFLICT_GONE_PREFIX)
+}
+
 async fn settle_escalated(
     pool: &SqlitePool,
     id: i64,
     reason: String,
     claim_conflict: bool,
 ) -> Result<RequestEnd, LandingError> {
-    let row: Option<(String, String, Option<i64>)> =
-        sqlx::query_as("SELECT project_id, args, resolution_run_id FROM vcs_requests WHERE id = ?")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
-    let Some((project_id, args, resolution_run)) = row else {
+    let row: Option<(String, String, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT project_id, args, resolution_run_id, settled_reason FROM vcs_requests WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((project_id, args, resolution_run, settled_reason)) = row else {
         return Ok(RequestEnd::Failed {
             reason,
             escalated: true,
@@ -577,6 +606,16 @@ async fn settle_escalated(
     .await?;
     if let Some(sha) = later {
         return Ok(RequestEnd::Succeeded(sha));
+    }
+
+    // The resolver staged the merge and found it clean: the conflict is gone. That is not a
+    // failure of a resolution and not a question for a person — the id is dropped (`escalated:
+    // false`) so the caller submits the merge again.
+    if settled_reason.as_deref() == Some(crate::resolver::CONFLICT_GONE) {
+        return Ok(RequestEnd::Failed {
+            reason: format!("{CONFLICT_GONE_PREFIX} ({reason})"),
+            escalated: false,
+        });
     }
 
     match resolution_run {
@@ -765,7 +804,19 @@ pub async fn settle_merge(
             held.extra.insert("merged_at".to_owned(), json!(now_iso()));
             held.extra.remove("merge_request_id");
             held.extra.remove("merge_failure");
+            let recovered_node = held.node_id.clone();
+            let recovered_worktree = held.worktree.clone();
             persist(pool, job).await?;
+            super::journal_facts::merge(pool, &job.id, branch, recovered_node.as_deref(), &sha)
+                .await;
+            // A branch that failed a verification and then passed one is a lesson; fail open.
+            if let (Some(node_id), Some(worktree)) = (recovered_node, recovered_worktree)
+                && let Err(error) =
+                    crate::distill::enqueue_branch_recovered_in(pool, &job.id, &node_id, &worktree)
+                        .await
+            {
+                tracing::warn!(tree_id = %job.id, %error, "distill: could not queue a recovered branch");
+            }
             Ok(MergeSettlement::Merged { sha })
         }
         RequestEnd::Failed { reason, .. } => {
@@ -810,7 +861,8 @@ pub fn check_may_land(manifest: &Manifest) -> Result<(), LandingError> {
 /// Admits the landing of the feature branch into the project's integration branch through
 /// `land::submit` and records its id, which a second call answers without queuing again. Admission
 /// is not landing: the job stays live until `settle_land` sees the queue succeed. A refusal from
-/// `land::submit` is recorded as `land_refusal` and returned as `LandRefused`. `origin`: see the
+/// `land::submit` is recorded as `land_refusal` and returned as `LandRefused`; "nothing to land"
+/// is not recorded and is returned as `NothingToLand`. `origin`: see the
 /// module doc (`Origin::Shell`, so the claims gate applies).
 pub async fn land_job(
     pool: &SqlitePool,
@@ -838,8 +890,13 @@ pub async fn land_job(
         Ok(id) => {
             job.manifest.extra.insert("land_id".to_owned(), json!(id));
             job.manifest.extra.remove("land_refusal");
+            // An earlier request's failure is not this one's.
+            job.manifest.extra.remove("land_failure");
             persist(pool, job).await?;
             Ok(id)
+        }
+        Err(refusal @ crate::execution::land::LandRefusal::NothingToLand(..)) => {
+            Err(LandingError::NothingToLand(refusal.message().to_owned()))
         }
         Err(refusal) => {
             let reason = refusal.message().to_owned();
@@ -865,6 +922,37 @@ pub enum LandSettlement {
     Pending,
 }
 
+/// Ends a job as landed: the one path for a queue success and for work found already on the
+/// integration branch. The caller writes the `Estado:` files.
+pub(super) async fn finish_landed(
+    pool: &SqlitePool,
+    job: &mut TreeJob,
+    sha: Option<&str>,
+) -> Result<(), LandingError> {
+    job.state = JOB_TERMINAL_STATE.to_owned();
+    job.manifest.state = JOB_TERMINAL_STATE.to_owned();
+    job.manifest.extra.remove("land_failure");
+    job.manifest.extra.remove("land_refusal");
+    super::land_conflict::clear_grace(job);
+    if let Some(sha) = sha {
+        job.manifest.extra.insert("land_sha".to_owned(), json!(sha));
+    }
+    persist(pool, job).await?;
+    super::obsolete::close_tree_logged(pool, &job.id, &super::obsolete::tree_end_reason(job)).await;
+    // The specs this tree was opened for record that it landed.
+    crate::spec_backlog::estado::record_landed(pool, &job.id, sha).await;
+    // A `fix/ticket-N` tree that landed on the integration branch closes ticket N. With no
+    // request of its own, the tickets are matched against the merged branches instead.
+    if job.manifest.extra.contains_key("land_id") {
+        super::ticket_end::on_tree_landed(pool, job).await;
+    } else {
+        super::ticket_end::on_tree_landed_elsewhere(pool, job).await;
+    }
+    // The conflict ticket the landing opened (if any) is resolved: the tree landed.
+    super::land_conflict::close_ticket(pool, job).await;
+    Ok(())
+}
+
 /// Reads the outcome of the queued landing for up to `wait`. Only a success finishes the job. A
 /// failure is recorded as `land_failure` and drops the landing id so `land_job` can try again; a
 /// conflict keeps the id, because the conflict resolver owns that request and may still land it
@@ -884,16 +972,7 @@ pub async fn settle_land(
     match settle_request(pool, id, wait, false).await? {
         RequestEnd::Pending => Ok(LandSettlement::Pending),
         RequestEnd::Succeeded(sha) => {
-            job.state = JOB_TERMINAL_STATE.to_owned();
-            job.manifest.state = JOB_TERMINAL_STATE.to_owned();
-            job.manifest.extra.remove("land_failure");
-            job.manifest.extra.remove("land_refusal");
-            if let Some(sha) = &sha {
-                job.manifest.extra.insert("land_sha".to_owned(), json!(sha));
-            }
-            persist(pool, job).await?;
-            // The specs this tree was opened for record that it landed (F6 option (a)).
-            crate::spec_backlog::estado::record_landed(pool, &job.id, sha.as_deref()).await;
+            finish_landed(pool, job, sha.as_deref()).await?;
             Ok(LandSettlement::Finished { sha })
         }
         RequestEnd::Failed { reason, escalated } => {
@@ -1338,9 +1417,8 @@ mod tests {
         assert_eq!(manifest, before);
     }
 
-    /// `read_findings` (`tree.py:626`) has no default state: a finding must carry one of
-    /// `FINDING_STATES`, or the whole list is refused. A default of anything but `open` would let a
-    /// finding that forgot its state stop blocking the merge.
+    /// A finding must carry one of `FINDING_STATES` (no default), or the whole list is refused: a
+    /// default other than `open` would let a finding that forgot its state stop blocking the merge.
     #[test]
     fn a_finding_without_a_known_state_is_refused_without_change() {
         for bad in [
@@ -1376,9 +1454,8 @@ mod tests {
         assert_eq!(manifest.branches["api"].reviews[0]["findings"], list);
     }
 
-    /// `run_review` (`tree.py:651-655`) folds a new list over the last review's findings. Without
-    /// that, a reviewer who simply does not mention an open finding would close it, and open it for
-    /// the merge. A finding that is mentioned takes the new values and keeps the keys it had.
+    /// A new list is folded over the last review's findings: a reviewer who does not mention an
+    /// open finding must not close it. A mentioned finding takes the new values and keeps its keys.
     #[test]
     fn a_finding_the_next_review_does_not_mention_stays_open() {
         let mut manifest = manifest_with(vec![branch_at("api", "green")]);
@@ -1494,7 +1571,7 @@ mod tests {
     }
 
     /// `apply_transition` refuses `green` to `green` and `red` to `red`, and a repeated verdict is
-    /// still a legal gate (`can_transition`'s doc, `run_gate` has no source guard).
+    /// still a legal gate.
     #[test]
     fn a_repeated_verdict_keeps_the_state_and_still_appends_its_entry() {
         let mut green = branch_at("api", "green");
@@ -1610,10 +1687,8 @@ mod tests {
         }
     }
 
-    /// A tree job id is TEXT and `gate_job_scope` takes an `i64` that only ever labels the
-    /// `verify_requests.caller` row as `job:{id}`. So it is derived from the text: no database read,
-    /// the same for the life of the job (an implicit rowid would move on VACUUM), and not a small
-    /// integer that would read as a row of the `jobs` table.
+    /// The `i64` scope of a text job id is derived from the text: no database read, stable for the
+    /// life of the job (an implicit rowid would move on VACUUM), and not a small integer.
     #[test]
     fn the_scope_caller_id_is_derived_from_the_text_id_and_is_stable() {
         let first = scope_caller_id("5d6616a7-71f0-4414-a717-99d697a4c6d0");
@@ -1770,7 +1845,7 @@ mod tests {
         ));
     }
 
-    /// `run_merge` (`tree.py:693`): a stacked branch merges only after the branch it stands on.
+    /// A stacked branch merges only after the branch it stands on.
     #[test]
     fn a_branch_whose_base_is_not_merged_refuses_a_merge_and_names_the_base() {
         let mut stacked = branch_at("api", "green");
@@ -1996,6 +2071,133 @@ mod tests {
             1,
             "the replay enqueued nothing"
         );
+    }
+
+    /// Seeds one `verify_runs` row of `worktree` in `status`, started at `started`.
+    async fn seed_verify_run(pool: &SqlitePool, worktree: &str, status: &str, started: &str) {
+        sqlx::query(
+            "INSERT INTO verify_runs (project_id, worktree, scope, origin, requested_by, argv,
+                                      status, duration_ms, started_at, finished_at)
+             VALUES ('alpha', ?, 'full', 'gate', 'gate', '[]', ?, 10, ?, ?)",
+        )
+        .bind(worktree)
+        .bind(status)
+        .bind(started)
+        .bind(started)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// `(cause, tree_id, node_id, request_id, decision_id)` of a `distill_queue` row.
+    type QueuedRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    );
+
+    /// The distillation queue.
+    async fn queued_for_distillation(pool: &SqlitePool) -> Vec<QueuedRow> {
+        sqlx::query_as(
+            "SELECT cause, tree_id, node_id, request_id, decision_id FROM distill_queue ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Merges the branch `api` (checked out in its own worktree, behind the node `node-api`)
+    /// through the queue, and returns the settlement.
+    async fn merge_api_through_the_queue(
+        h: &Harness,
+        container: &tempfile::TempDir,
+        repo: &Path,
+        verify_runs: &[(&str, &str)],
+    ) -> MergeSettlement {
+        let worktree = container.path().join("api-tree");
+        assert!(git_in(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                &worktree.to_string_lossy(),
+                "tree/api"
+            ]
+        ));
+        let worktree = worktree.to_string_lossy().into_owned();
+        for (status, started) in verify_runs {
+            seed_verify_run(&h.pool, &worktree, status, started).await;
+        }
+        let mut branch = branch_at("api", "green");
+        branch.worktree = Some(worktree);
+        branch.node_id = Some("node-api".to_owned());
+        let mut job = saved_job(&h.pool, manifest_for_repo(repo, vec![branch])).await;
+
+        submit_merge(&h.pool, &h.resolved, &mut job, "api", Origin::Daemon)
+            .await
+            .unwrap();
+        drain(&h.pool).await;
+        settle_merge(&h.pool, &mut job, "api", SETTLE_WAIT, true)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn settle_merge_after_a_failed_gate_queues_branch_recovered() {
+        let _lock = test_env_lock();
+        let (container, repo) = repo_with_a_tree_branch("nucleos-landing-recovered-");
+        let h = harness(&repo).await;
+
+        let settled = merge_api_through_the_queue(
+            &h,
+            &container,
+            &repo,
+            &[
+                ("failed", "2026-10-30T10:01:00+00:00"),
+                ("passed", "2026-10-30T10:02:00+00:00"),
+            ],
+        )
+        .await;
+
+        assert!(
+            matches!(settled, MergeSettlement::Merged { .. }),
+            "{settled:?}"
+        );
+        assert_eq!(
+            queued_for_distillation(&h.pool).await,
+            vec![(
+                "branch_recovered".to_owned(),
+                Some("job-1".to_owned()),
+                Some("node-api".to_owned()),
+                None,
+                None,
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_merge_of_a_clean_branch_queues_nothing() {
+        let _lock = test_env_lock();
+        let (container, repo) = repo_with_a_tree_branch("nucleos-landing-clean-");
+        let h = harness(&repo).await;
+
+        let settled = merge_api_through_the_queue(
+            &h,
+            &container,
+            &repo,
+            &[("passed", "2026-10-30T10:02:00+00:00")],
+        )
+        .await;
+
+        assert!(
+            matches!(settled, MergeSettlement::Merged { .. }),
+            "{settled:?}"
+        );
+        let rows = queued_for_distillation(&h.pool).await;
+        assert!(rows.is_empty(), "a clean merge teaches nothing: {rows:?}");
     }
 
     /// The pattern of `merge_item`: an implement node leaves its tree uncommitted, and a merge of
@@ -2295,7 +2497,53 @@ mod tests {
         assert_eq!(settled_reason.as_deref(), Some("tree-merge"));
     }
 
-    /// Gap 4. With `claim_conflict = false` the escalated row stays the resolver's to pick up, the
+    /// A row the resolver settled as `conflict-gone` ends as a plain failure that drops the request
+    /// id, so the caller submits the merge again instead of waiting or asking a person.
+    #[tokio::test]
+    async fn a_conflict_gone_row_ends_as_a_failure_that_retries_the_merge() {
+        let _lock = test_env_lock();
+        let (_container, repo) = repo_with_a_conflicting_tree_branch("nucleos-landing-gone-");
+        let h = harness(&repo).await;
+        let mut job = saved_job(
+            &h.pool,
+            manifest_for_repo(&repo, vec![branch_at("api", "green")]),
+        )
+        .await;
+        submit_merge(&h.pool, &h.resolved, &mut job, "api", Origin::Daemon)
+            .await
+            .unwrap();
+        let request_id = job.manifest.branches["api"].extra["merge_request_id"]
+            .as_i64()
+            .unwrap();
+        drain(&h.pool).await;
+        assert!(
+            crate::execution::vcs::settle(&h.pool, request_id, crate::resolver::CONFLICT_GONE)
+                .await
+                .unwrap()
+        );
+
+        let end = settle_request(&h.pool, request_id, Duration::ZERO, false)
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(
+                end,
+                RequestEnd::Failed {
+                    escalated: false,
+                    ..
+                }
+            ),
+            "{end:?}"
+        );
+        // The reason carries the marker the attempt counter reads to skip the count.
+        let RequestEnd::Failed { reason, .. } = end else {
+            unreachable!()
+        };
+        assert!(is_conflict_gone(&reason), "{reason}");
+    }
+
+    /// With `claim_conflict = false` the escalated row stays the resolver's to pick up, the
     /// branch keeps its request id, and the attempt is counted in `branch.extra`.
     #[tokio::test]
     async fn settle_merge_with_claim_false_leaves_the_escalated_row_unclaimed_and_keeps_the_request()
@@ -2339,8 +2587,7 @@ mod tests {
         );
     }
 
-    /// Regression, not RED: the claiming form keeps today's behaviour and passes today once the
-    /// extra argument compiles. The row is marked `tree-merge` and the request id is dropped.
+    /// The claiming form: the row is marked `tree-merge` and the request id is dropped.
     #[tokio::test]
     async fn settle_merge_with_claim_true_marks_tree_merge() {
         let _lock = test_env_lock();
@@ -2550,13 +2797,17 @@ mod tests {
         assert_eq!(request_count(&h.pool).await, 1);
     }
 
-    /// `feat/tree` is `master`, so `land::submit` answers `LandRefusal::NothingToLand`.
+    /// The declared integration branch does not exist, so `land::submit` refuses.
     #[tokio::test]
     async fn a_land_refusal_keeps_the_job_live_and_returns_and_records_the_reason() {
         let _lock = test_env_lock();
         let (_container, repo) = fresh_repo("nucleos-landing-refusal-");
         assert!(git_in(&repo, &["branch", "feat/tree"]));
         let h = harness(&repo).await;
+        sqlx::query("UPDATE autopilot_state SET integration_branch = 'gone'")
+            .execute(&h.pool)
+            .await
+            .unwrap();
         let mut job = saved_job(
             &h.pool,
             manifest_for_repo(&repo, vec![branch_at("api", "merged")]),
@@ -2575,7 +2826,7 @@ mod tests {
         let Err(LandingError::LandRefused(reason)) = result else {
             panic!("expected a land refusal, got {result:?}");
         };
-        assert!(reason.contains("nothing to land"), "{reason}");
+        assert!(reason.contains("does not exist"), "{reason}");
         assert_eq!(job.state, "open");
         assert_eq!(job.manifest.state, "open");
         assert_eq!(job.manifest.extra["land_refusal"], json!(reason));
@@ -2590,6 +2841,36 @@ mod tests {
             "persisted"
         );
         assert_eq!(listed_ids(&h.pool).await, ["job-1"]);
+    }
+
+    /// `feat/tree` is `master`: told apart by its variant, and not recorded as a refusal.
+    #[tokio::test]
+    async fn nothing_to_land_is_its_own_error_and_records_no_refusal() {
+        let _lock = test_env_lock();
+        let (_container, repo) = fresh_repo("nucleos-landing-nothing-");
+        assert!(git_in(&repo, &["branch", "feat/tree"]));
+        let h = harness(&repo).await;
+        let mut job = saved_job(
+            &h.pool,
+            manifest_for_repo(&repo, vec![branch_at("api", "merged")]),
+        )
+        .await;
+
+        let result = land_job(
+            &h.pool,
+            &h.resolved,
+            &mut job,
+            land_deadline(),
+            Origin::Daemon,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(LandingError::NothingToLand(_))),
+            "{result:?}"
+        );
+        assert!(!job.manifest.extra.contains_key("land_refusal"));
+        assert_eq!(request_count(&h.pool).await, 0);
     }
 
     #[tokio::test]
@@ -2629,7 +2910,53 @@ mod tests {
         assert!(listed_ids(&h.pool).await.is_empty());
     }
 
-    /// F6 option (a): a landed tree records its merge on the specs it was opened for, and only
+    #[tokio::test]
+    async fn a_landed_job_drops_the_stale_land_escalated_since() {
+        let _lock = test_env_lock();
+        let (_container, repo) = repo_with_a_feature_to_land("nucleos-landing-stale-escalated-");
+        let h = harness(&repo).await;
+        let mut job = saved_job(
+            &h.pool,
+            manifest_for_repo(&repo, vec![branch_at("api", "merged")]),
+        )
+        .await;
+
+        land_job(
+            &h.pool,
+            &h.resolved,
+            &mut job,
+            land_deadline(),
+            Origin::Daemon,
+        )
+        .await
+        .unwrap();
+        job.manifest.extra.insert(
+            crate::tree_job::retry::LAND_ESCALATED_SINCE.to_owned(),
+            json!("2026-01-01T00:00:00Z"),
+        );
+        drain(&h.pool).await;
+        let settled = settle_land(&h.pool, &mut job, SETTLE_WAIT).await.unwrap();
+
+        assert!(
+            matches!(settled, LandSettlement::Finished { .. }),
+            "{settled:?}"
+        );
+        assert!(
+            !job.manifest
+                .extra
+                .contains_key(crate::tree_job::retry::LAND_ESCALATED_SINCE)
+        );
+        let loaded = stored(&h.pool, "job-1").await;
+        assert!(
+            !loaded
+                .manifest
+                .extra
+                .contains_key(crate::tree_job::retry::LAND_ESCALATED_SINCE),
+            "persisted"
+        );
+    }
+
+    /// A landed tree records its merge on the specs it was opened for, and only
     /// on those; the `Estado:` line is written from that record.
     #[tokio::test]
     async fn a_landed_job_records_the_landing_on_its_specs() {
@@ -2767,7 +3094,7 @@ mod tests {
         assert_eq!(listed_ids(&pool).await, ["job-1"]);
     }
 
-    /// Decision of the packet: a parked job is not over, it resumes at boot. Only `finished` ends a
+    /// A parked job is not over, it resumes at boot. Only `finished` ends a
     /// job, whatever `TERMINAL_STATES` says about a branch.
     #[tokio::test]
     async fn a_parked_job_cannot_land_past_its_parked_branch_and_stays_listed() {

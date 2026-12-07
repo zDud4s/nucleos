@@ -59,8 +59,16 @@ fn time_ceiling_hit(ticket: &Ticket) -> Option<(u64, usize)> {
     Some((secs, units))
 }
 
+/// The units of `ticket` the heavy broker never measured (`runs::STATUS_INFRA`).
+fn infra_units(ticket: &Ticket) -> impl Iterator<Item = &verify_plan::UnitReport> {
+    ticket
+        .units
+        .iter()
+        .filter(|unit| unit.status == super::runs::STATUS_INFRA)
+}
+
 /// Translates a ticket into the outcome an item gate records. A failed ticket carries the tail of
-/// each failed unit, so the retry prompt still receives the end of the output as it does today.
+/// each failed unit, so the retry prompt still receives the end of the output.
 pub fn scope_outcome(ticket: &Ticket) -> ScopeVerdict {
     use crate::gate::GateOutcome;
 
@@ -110,6 +118,24 @@ pub fn scope_outcome(ticket: &Ticket) -> ScopeVerdict {
                 reason: time_ceiling_reason(secs, units),
             })
         }
+        // A unit the heavy broker never measured (exit 75/76): the machine, not the code. The reason
+        // opens with the words the tree driver reads as load, so it waits and re-gates.
+        Some("errored") if infra_units(ticket).next().is_some() => {
+            let names: Vec<String> = infra_units(ticket)
+                .map(|unit| unit.group.clone().unwrap_or_else(|| unit.argv.join(" ")))
+                .collect();
+            ScopeVerdict::Measured(GateOutcome::Errored {
+                reason: format!(
+                    "{}: the heavy broker did not measure {} (queue timeout or stall); nothing was measured",
+                    super::runs::INFRA_MARKER,
+                    names.join(", ")
+                ),
+            })
+        }
+        Some("superseded") => ScopeVerdict::Measured(GateOutcome::Errored {
+            reason: "scope verification was superseded by a newer request of the same caller"
+                .to_owned(),
+        }),
         Some("inherited") => ScopeVerdict::Measured(GateOutcome::Errored {
             reason: "every red unit is inherited from a master incident; wait for it to close"
                 .to_owned(),
@@ -151,7 +177,7 @@ pub fn scoped_final_note(subject: &str, verdict: &ScopeVerdict) -> String {
 /// Gates a job item over its worktree's diff from its recorded base: `scope` of kind `test`,
 /// cached, at autonomous priority. A ticket that does not finish within `wait` is an `Errored`
 /// outcome, never a pass; the units it queued keep running and may still fill the cache. A request
-/// that cannot be submitted at all is `Unavailable`, and the caller measures the old way instead.
+/// that cannot be submitted at all is `Unavailable`, and the caller measures without the daemon instead.
 /// `wait` counts from the submit, so time spent queued behind other work eats into it.
 pub async fn gate_job_scope(
     executor: &Arc<Executor>,
@@ -184,20 +210,35 @@ pub async fn gate_scope_ticketed(
     worktree: &Path,
     wait: Duration,
 ) -> (Option<i64>, ScopeVerdict) {
+    gate_scope_with_files(executor, caller, worktree, wait, &[]).await
+}
+
+/// `gate_scope_ticketed` over the branch's own diff UNIONED with `extra_files`. The merge queue passes
+/// the files master changed while the branch waited (a clean merge onto a moved master), so a break
+/// the new master commits cause in what the branch touches is still measured. `ScopeArg::Scope`
+/// already unions `files` with the base diff, so an empty slice is exactly `gate_scope_ticketed`.
+pub async fn gate_scope_with_files(
+    executor: &Arc<Executor>,
+    caller: Caller,
+    worktree: &Path,
+    wait: Duration,
+    extra_files: &[String],
+) -> (Option<i64>, ScopeVerdict) {
     use crate::gate::GateOutcome;
 
     let args = VerifyArgs {
         kind: Kind::Test,
         scope: ScopeArg::Scope,
         worktree: Some(worktree.to_string_lossy().into_owned()),
-        files: None,
+        files: (!extra_files.is_empty()).then(|| extra_files.to_vec()),
         base: None,
         wait: false,
         cover: false,
         task_id: None,
         groups: None,
+        force: false,
     };
-    // F3-12 (decision 3): the merge queue's integration worktree can vanish right after its ticket
+    // The merge queue's integration worktree can vanish right after its ticket
     // ends, so the confirmation is awaited here as well as detached in `submit`. Idempotent. The
     // tree is read before the submit, so it is the one the ticket is about to measure.
     let before = clean_tree(worktree, Instant::now() + OPERATION_TIMEOUT)
@@ -215,6 +256,9 @@ pub async fn gate_scope_ticketed(
             return (None, ScopeVerdict::Unavailable);
         }
     };
+    if let Err(error) = super::doomed::mark_run_gate(&executor.pool, id, &caller.label()).await {
+        tracing::warn!(%error, ticket = id, "verify: cannot mark the run gate");
+    }
     let verdict = match wait_ticket(&executor.pool, id, wait).await {
         Ok(Some((ticket, _))) => {
             // Only a map that was the root's at submit time may be vouched for later; see

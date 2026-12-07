@@ -7,12 +7,9 @@
  * half that makes it a CONVERSATION rather than a transcript: the turn being assembled, the message
  * sent to the agent, and the answer played back.
  *
- * That last split is recent. Everything about hearing a sentence lived here until 2026-09-20, when
- * progressive dictation needed the same ears without the mouth — `data/dictation.ts` now drives the
- * same `useListening` and does something else entirely with what it hears. The seam between the two
- * halves turned out to be one edge: a closed turn becoming a sent one.
- *
- * The same division `pages/Voice.tsx` already lives under, one layer up.
+ * `data/dictation.ts` drives the same `useListening` and does something else with what it hears;
+ * the seam between the two halves is one edge: a closed turn becoming a sent one. The same
+ * division `pages/Voice.tsx` lives under, one layer up.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -81,17 +78,15 @@ export interface ConversationView {
   /**
    * What is deciding whether somebody is talking.
    *
-   * Surfaced rather than kept private because the two behave visibly differently: `"energy"` opens
-   * turns on a fan or a fridge, and somebody watching that happen deserves to know it is the fallback
-   * talking rather than the feature being broken. `null` until the microphone has been opened once.
+   * Surfaced because the two behave visibly differently: `"energy"` opens turns on a fan or a
+   * fridge, and the user should know it is the fallback. `null` until the microphone has opened.
    */
   listeningWith: "silero" | "energy" | null;
   /**
    * Why it is listening by loudness, in the runtime's own words, or `null` when it is not.
    *
-   * Carried beside `listeningWith` because "it fell back" and "it fell back BECAUSE the policy refuses
-   * to compile WebAssembly" cost very different amounts to act on, and for one session this app knew
-   * the second and reported the first.
+   * Carried beside `listeningWith` because "it fell back" and "it fell back BECAUSE the policy
+   * refuses to compile WebAssembly" need different fixes.
    */
   whyByLoudness: string | null;
   /** The microphone's latest rounded level, whether energy or Silero is judging speech. */
@@ -117,9 +112,9 @@ export interface ConversationView {
 
 export interface ConversationOptions {
   /**
-   * The turn is exactly what is said while a key is held — asked for by the owner on 2026-10-18,
-   * after the closing word proved unreliable to transcribe. The gate stops opening turns (it still
-   * drives the meter), and letting go sends without waiting for "câmbio".
+   * The turn is exactly what is said while a key is held (the closing word proved unreliable to
+   * transcribe). The gate stops opening turns (it still drives the meter), and letting go sends
+   * without waiting for "câmbio".
    */
   pushToTalk?: boolean;
   /**
@@ -236,10 +231,9 @@ export function useVoiceConversation(
    * Why a listening microphone has not opened a turn, once it has listened long enough for the
    * question to be a fair one.
    *
-   * `micOpen` is ASKED rather than assumed, which is the whole of what `isOpen` buys here — and being
-   * honest about it makes plain that `noMicrophone` is still unreachable from this path: no frame
-   * arrives through a closed device, so nothing calls this. A device that ends under a live session is
-   * trouble rather than a kind of quiet, and wiring the track's own `ended` event is a separate fix.
+   * `micOpen` is ASKED rather than assumed (what `isOpen` buys). `noMicrophone` is still
+   * unreachable from this path: no frame arrives through a closed device, so nothing calls this.
+   * Wiring the track's own `ended` event is a separate fix.
    */
   const updateListeningDiagnosis = useCallback(() => {
     // Under push-to-talk silence is the ordinary state, not something to explain.
@@ -294,10 +288,8 @@ export function useVoiceConversation(
   /**
    * Plays a turn's answer, one unit at a time, until it runs out or something interrupts.
    *
-   * Fetches the next unit WHILE the current one plays. That costs one wasted synthesis when somebody
-   * barges in — and buys a gapless answer, because waiting until a sentence ends to ask for the next
-   * one puts a round trip of silence between every pair of sentences. `speak.rs`'s pull design is
-   * what makes one unit the whole of the waste.
+   * Fetches the next unit WHILE the current one plays: one wasted synthesis on a barge-in buys a
+   * gapless answer. `speak.rs`'s pull design makes one unit the whole of the waste.
    */
   const refreshSpoken = useCallback((turnId: number) => {
     // A reply that lands after the mode was turned off (or after a barge-in) must not set `answer`.
@@ -319,9 +311,8 @@ export function useVoiceConversation(
         // `/live` is an in-memory tail, so a completed turn may have already dropped it.
       }
 
-      // Read once per turn and not once per unit. A saved answer cannot change again, and the read is
-      // the whole chat — up to a hundred turns — which a long answer would otherwise repeat per
-      // sentence, against the daemon, while it is speaking.
+      // Read once per turn, not per unit: a saved answer cannot change, and the read is the whole
+      // chat (up to a hundred turns).
       const saved = savedAnswerRef.current;
       if (saved !== null && saved.turnId === turnId) {
         publish(saved.text);
@@ -572,7 +563,7 @@ export function useVoiceConversation(
           // Only ever produced from `speaking`, so this is always a barge-in — and it still stops the
           // answer at the first open gate, before any transcript exists. The judge below can stop an
           // echo from becoming a turn; it cannot un-stop the audio. Ducking or a deferred stop needs a
-          // new transition in the state machine and is not this phase's work.
+          // new transition in the state machine.
           recordingNearAnswerRef.current = true;
           listenerRef.current?.record();
           return;
@@ -617,11 +608,9 @@ export function useVoiceConversation(
      the callbacks above — built before this line runs — can reach the microphone they drive. */
   listenerRef.current = useListening({
     onFrame: (recording) => {
-      // Counted here, for every frame, and NOT beside the measurements below: this is how long the
-      // mode has been listening, which every frame advances, while the evidence below belongs only to
-      // frames that were actually judged. Counting only judged frames makes the four seconds arrive
-      // late — or never, on a runtime slow enough to be dropping them, which is the very machine the
-      // explanation exists for.
+      // Counted for every frame, NOT beside the measurements below (those belong only to judged
+      // frames): counting only judged frames makes the four seconds arrive late, or never on a
+      // runtime slow enough to drop frames, which is the machine the explanation exists for.
       if (phaseRef.current === "listening") listeningFramesRef.current += 1;
       if (recording) return;
       // Until transcription returns, `onSegment` cannot zero the clock. Counting recorded frames
@@ -680,13 +669,12 @@ export function useVoiceConversation(
     },
   });
 
-  // The chord is not subscribed here. This hook is mounted by one page, so a listener inside it made a
-  // global chord work on that page alone — and it toggled without opening the conversation a turn
-  // needs. `app/ConversationChord.tsx` answers it from every page and routes it through the page's
-  // own button instead.
+  // The chord is not subscribed here: this hook is mounted by one page, so a listener inside it
+  // would work on that page alone. `app/ConversationChord.tsx` answers it from every page and routes
+  // it through the page's own button.
 
-  // The microphone must not outlive the page. Without this, navigating away leaves a live capture
-  // with nothing on screen saying so — which in a pillar built for privacy is the worst leak it has.
+  // The microphone must not outlive the page: a live capture with nothing on screen saying so is
+  // the worst privacy leak this pillar has.
   useEffect(() => closeMic, [closeMic]);
   useEffect(() => () => tapRef.current?.close(), []);
 

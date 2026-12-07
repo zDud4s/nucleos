@@ -169,7 +169,18 @@ async fn sweep_one(
         .chain(observed.observation.last_transcript_write.iter())
         .cloned()
         .max();
-    if insert_feed(state, kind, &subject, run_id, &summary(kind), now, episode).await? {
+    if insert_feed(
+        state,
+        kind,
+        &subject,
+        run_id,
+        &summary(kind),
+        now,
+        episode,
+        None,
+    )
+    .await?
+    {
         report.reported.push((kind.to_owned(), subject));
     }
     if daemon
@@ -264,6 +275,7 @@ async fn continue_handoffs(
                     summary,
                     now,
                     None,
+                    None,
                 )
                 .await?;
                 if inserted {
@@ -294,6 +306,7 @@ async fn continue_handoffs(
                     &summary,
                     now,
                     None,
+                    None,
                 )
                 .await?
                 {
@@ -311,7 +324,7 @@ async fn continue_handoffs(
     Ok(())
 }
 
-/// Parks the parent of a handed-off node whose chain cannot go on (spec B7). Best effort: a failure
+/// Parks the parent of a handed-off node whose chain cannot go on. Best effort: a failure
 /// is logged and the next tick asks again.
 async fn park_chain(state: &AppState, node_id: &str, cause: Cause<'_>) {
     match handoff_park::park_chain(&state.pool, node_id, cause).await {
@@ -339,6 +352,7 @@ fn summary(kind: &str) -> String {
     format!("{kind}; use POST /conductor/resume to continue or inspect the run.")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn insert_feed(
     state: &AppState,
     kind: &str,
@@ -347,6 +361,7 @@ async fn insert_feed(
     summary: &str,
     now: DateTime<Utc>,
     episode: Option<DateTime<Utc>>,
+    project_id: Option<&str>,
 ) -> sqlx::Result<bool> {
     let exists: Option<String> = sqlx::query_scalar(
         "SELECT created_at FROM feed WHERE kind = ? AND subject = ? ORDER BY id DESC LIMIT 1",
@@ -363,8 +378,10 @@ async fn insert_feed(
         }
     }
     sqlx::query(
-        "INSERT INTO feed (kind, summary, run_id, subject, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO feed (project_id, kind, summary, run_id, subject, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
+    .bind(project_id)
     .bind(kind)
     .bind(summary)
     .bind(run_id)
@@ -381,11 +398,17 @@ async fn terminal_feed(
     report: &mut SweepReport,
 ) -> sqlx::Result<()> {
     let since = now - Duration::hours(TERMINAL_LOOKBACK_HOURS);
-    let runs: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM runs WHERE status = 'timed_out' AND completed_at >= ?")
-            .bind(since.to_rfc3339())
-            .fetch_all(&state.pool)
-            .await?;
+    // The already-announced rows are filtered out in the same query (indexed by `feed_by_subject`),
+    // so a settled pass returns nothing and does no per-node work. Nothing is remembered between
+    // passes, so a restart or a node closed between sweeps cannot be lost.
+    let runs: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM runs WHERE status = 'timed_out' AND completed_at >= ? \
+         AND NOT EXISTS (SELECT 1 FROM feed f WHERE f.kind = 'run_timed_out' \
+                         AND f.subject = 'run:' || runs.id)",
+    )
+    .bind(since.to_rfc3339())
+    .fetch_all(&state.pool)
+    .await?;
     for id in runs {
         let subject = Subject::Run(id).key();
         if insert_feed(
@@ -396,17 +419,20 @@ async fn terminal_feed(
             "Run timed out.",
             now,
             None,
+            None,
         )
         .await?
         {
             report.reported.push(("run_timed_out".to_owned(), subject));
         }
     }
-    let nodes: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, status FROM work_nodes WHERE kind != 'root' AND status IN ('done', 'failed', 'handoff') AND closed_at >= ? \
-         AND COALESCE(summary, '') NOT LIKE 'Liveness sweep:%'",
+    let nodes: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, status, project_id FROM work_nodes WHERE kind != 'root' AND status IN ('done', 'failed', 'handoff') AND closed_at >= ? \
+         AND COALESCE(summary, '') NOT LIKE 'Liveness sweep:%' \
+         AND NOT EXISTS (SELECT 1 FROM feed f WHERE f.kind = 'node_' || work_nodes.status \
+                         AND f.subject = 'node:' || work_nodes.id)",
     ).bind(since.to_rfc3339()).fetch_all(&state.pool).await?;
-    for (id, status) in nodes {
+    for (id, status, project_id) in nodes {
         if report.marked_nodes.contains(&id) {
             continue;
         }
@@ -420,6 +446,7 @@ async fn terminal_feed(
             &format!("Node {status}."),
             now,
             None,
+            project_id.as_deref(),
         )
         .await?
         {
@@ -1204,8 +1231,8 @@ mod tests {
         assert_eq!(rows(&state, "session_dead", &run_key(id)).await, 1);
     }
 
-    /// A stalled run whose handle is gone (its CLI may still be registered) used to be reported
-    /// as cancelled while its row stayed `running`.
+    /// A stalled run whose handle is gone (its CLI may still be registered) must not be reported
+    /// as cancelled while its row stays `running`.
     #[tokio::test]
     async fn daemon_run_stalled_without_a_handle_ends_cancelled() {
         let state = state().await;
@@ -1824,6 +1851,10 @@ mod tests {
         let state = state().await;
         let now = Utc::now();
         seed_closed_node(&state, "n1", "leaf", status, now - minutes(5)).await;
+        sqlx::query("UPDATE work_nodes SET project_id = 'proj' WHERE id = 'n1'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
 
         let first = tick(&state, &[], &limits(), now).await.unwrap();
         let second = tick(&state, &[], &limits(), now + minutes(1))
@@ -1833,6 +1864,13 @@ mod tests {
         let subject = node_key("n1");
         assert_eq!(rows(&state, kind, &subject).await, 1);
         assert_eq!(rows_about(&state, &subject).await, 1);
+        let project: Option<String> =
+            sqlx::query_scalar("SELECT project_id FROM feed WHERE subject = ?")
+                .bind(&subject)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(project.as_deref(), Some("proj"));
         assert_eq!(first.reported, [(kind.to_owned(), subject)]);
         assert!(second.reported.is_empty());
     }
@@ -1850,6 +1888,47 @@ mod tests {
     #[tokio::test]
     async fn node_handoff_gets_one_feed_line() {
         assert_one_node_line("handoff", "node_handoff").await;
+    }
+
+    /// A settled pass reports nothing and adds no row; a node closed after it is still fed.
+    #[tokio::test]
+    async fn a_node_closed_after_a_settled_pass_is_still_fed() {
+        let state = state().await;
+        let now = Utc::now();
+        for n in 0..5 {
+            seed_closed_node(
+                &state,
+                &format!("old{n}"),
+                "leaf",
+                "done",
+                now - minutes(30),
+            )
+            .await;
+        }
+        tick(&state, &[], &limits(), now).await.unwrap();
+        let total = |state: &AppState| {
+            let pool = state.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM feed WHERE kind = 'node_done'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(total(&state).await, 5);
+
+        let settled = tick(&state, &[], &limits(), now + minutes(1))
+            .await
+            .unwrap();
+        assert!(settled.reported.is_empty());
+        assert_eq!(total(&state).await, 5);
+
+        seed_closed_node(&state, "late", "leaf", "done", now + minutes(1)).await;
+        let next = tick(&state, &[], &limits(), now + minutes(2))
+            .await
+            .unwrap();
+        assert_eq!(next.reported, [("node_done".to_owned(), node_key("late"))]);
+        assert_eq!(total(&state).await, 6);
     }
 
     /// `work_nodes::feed_line` already announces these as `work_tree_finished`.
@@ -2161,8 +2240,8 @@ mod tests {
         );
     }
 
-    /// 2026-11-06: runs 365, 387, 419 and 457 lost their `run_handles` entry while their CLI kept
-    /// working, and the sweep cancelled them on the strength of the missing handle alone.
+    /// A run that loses its `run_handles` entry while its CLI keeps working must not be cancelled
+    /// on the strength of the missing handle alone.
     #[tokio::test]
     async fn daemon_observations_does_not_call_a_run_dead_while_its_cli_process_lives() {
         let state = state().await;

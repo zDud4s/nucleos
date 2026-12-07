@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "`~/.nucleos/browser.yaml`. The browser pillar's switch and its ceilings (spec §8).\n\nThe site lists are deliberately NOT here, and that omission is the pillar's central invariant:\nthey live in `browser_sites` and grow only when a person finishes a login (spec §5.2). A field in\nthis file would be a way to grant a profile access to a host by editing a gitignored YAML, which\nis exactly the path §5.2 exists to close.\n\nThere is also no field that widens the fence. Spec §6.4: the boundary of §6.2 is not\nconfigurable, because a switch to loosen it is a switch somebody eventually finds a reason to\nflip at 2am.",
+  "description": "`~/.nucleos/browser.yaml`. The browser pillar's switch and its ceilings.\n\nThe site lists are deliberately NOT here, and that omission is the pillar's central invariant:\nthey live in `browser_sites` and grow only when a person finishes a login. A field in\nthis file would be a way to grant a profile access to a host by editing a gitignored YAML, which\nis exactly the path the login-only rule exists to close.\n\nThere is also no field that widens the fence: the boundary is not\nconfigurable, because a switch to loosen it is a switch somebody eventually finds a reason to\nflip at 2am.",
   "properties": {
     "cache_size_mb": {
       "default": 100,
@@ -17,7 +17,7 @@
     },
     "enabled": {
       "default": false,
-      "description": "Opt-in, like every pillar that reaches the network. Ships off (spec §14.2).",
+      "description": "Opt-in, like every pillar that reaches the network. Ships off.",
       "type": "boolean"
     },
     "load_timeout_seconds": {

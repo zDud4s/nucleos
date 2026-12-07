@@ -1,52 +1,35 @@
 /**
  * Talking into a box that has no conversation behind it yet, and seeing the words as you say them.
  *
- * **Not the hands-free conversation, and the difference is not a preference.** `useVoiceConversation`
- * runs a loop: it hears a sentence, sends it as a turn, and plays the answer back. Both ends of that
- * need a conversation to exist — `sendTurn` refuses outright when it has no chat id, saying so in as
- * many words. The front door and the pick-up box have no conversation by definition; one is where a
- * conversation is created and the other is an editor session that has not been carried on here yet.
- *
- * So this does the other thing: it turns speech into TEXT and hands it back, and the box it fills is
- * sent the ordinary way. Three things follow from that, and all three are why it is the right shape
- * rather than a lesser one:
+ * **Not the hands-free conversation.** `useVoiceConversation` runs a loop (hear a sentence, send it
+ * as a turn, play the answer) and needs a conversation to exist — `sendTurn` refuses without a chat
+ * id. The front door and the pick-up box have none by definition. So this turns speech into TEXT
+ * and hands it back, and the box it fills is sent the ordinary way:
  *
  * - A misheard sentence is visible and editable BEFORE anything is sent. On the front door the first
- *   sentence is what opens the conversation, and a conversation is a billed row that is archived
- *   rather than deleted — so opening one on the wrong words is not undoable.
- * - Nothing has to be created to press the button. A mic that opened an empty conversation just to
- *   have somewhere to send audio would leave one behind every time somebody pressed it and said
- *   nothing.
- * - It is what the box is for. You are standing in front of a thing you are about to type into.
+ *   sentence opens the conversation, a billed row that is archived rather than deleted, so opening
+ *   one on the wrong words is not undoable.
+ * - Nothing has to be created to press the button (no empty conversation left behind per press).
  *
- * ## Progressive, since 2026-09-20
+ * ## Progressive
  *
- * It used to be one recording and one round trip: press, talk, press, wait, receive the lot. Now the
- * microphone stays open and the gate in `data/listening.ts` cuts it into sentences, and while a
- * sentence is still being spoken this asks the transcriber what it makes of the part said so far.
- * Each answer REPLACES the last — `lib/provisional.ts` owns that span of the box — because a
- * transcriber revises as it hears more context, and "come" becoming "come view" becoming "câmbio" is
- * one word being corrected, not three words being dictated.
+ * The microphone stays open and the gate in `data/listening.ts` cuts it into sentences; while a
+ * sentence is being spoken this asks the transcriber what it makes of the part said so far. Each
+ * answer REPLACES the last (`lib/provisional.ts` owns that span of the box), because a transcriber
+ * revises as it hears more context: it is one word corrected, not several dictated.
  *
- * Two things make it work and neither is optional:
+ * - **A resident transcriber is required.** whisper.cpp's server answers a short clip in ~96 ms where
+ *   spawning `whisper-cli` takes ~1250 ms (process start and model load). See `VoiceConfig::stt_url`.
+ * - **Only the sentence in progress is re-sent**, never the whole dictation, so the cadence does not
+ *   degrade the longer somebody talks.
  *
- * - **A resident transcriber.** Measured on this machine on 2026-09-20, whisper.cpp's server answers
- *   a short clip in 96 ms where spawning `whisper-cli` takes 1250 ms, almost all of it process start
- *   and model load. A revision every 1.25 s is not progressive dictation. See `VoiceConfig::stt_url`.
- * - **Only the sentence in progress is re-sent**, never the whole dictation. A sentence is 3-8 s, so
- *   the cadence does not degrade the longer somebody talks — which is exactly what would happen if
- *   the growing recording were re-transcribed from the top.
+ * The call that ENDS a sentence goes as `kind=dictation`, which writes the row in `voice_captures`
+ * (kept for `retain_dictations_days`). The drafts before it are `kind=draft`, which writes nothing.
+ * Same audio for the last draft and the final, so the text does not change after people stop watching.
  *
- * The call that ENDS a sentence goes as `kind=dictation`, and that is the one that writes the row in
- * `voice_captures` and is kept for `retain_dictations_days`. The drafts before it are `kind=draft`,
- * which writes nothing. Same audio for the last draft and the final, so the text does not change
- * under somebody's feet after they have stopped watching it.
- *
- * **No speech gate here any more, and that is not an oversight.** `lib/speech.ts` exists because
- * whisper invents words for silence, and a press-to-dictate could hand it forty seconds of a quiet
- * room. Nothing reaches the transcriber here that the gate in `lib/vad.ts` did not already declare
- * speech, frame by frame, as it arrived — so trimming the silence out of a span that is speech by
- * construction would be the same work done twice.
+ * **No speech gate here, on purpose.** `lib/speech.ts` exists because whisper invents words for
+ * silence; nothing reaches the transcriber here that the gate in `lib/vad.ts` did not already declare
+ * speech, so trimming silence again would be the same work done twice.
  */
 
 import { useCallback, useRef, useState } from "react";
@@ -68,9 +51,8 @@ export const DRAFT_EVERY_FRAMES = 8;
 /**
  * `off` and not `idle`, matching `ConversationPhase` rather than `VoicePhase`.
  *
- * The two neighbours are the two controls that can sit in one composer, and a reader comparing them
- * should not have to hold two words for the same state. `VoicePhase` keeps `idle` because the Voice
- * page's reducer is a tested contract with the host process.
+ * The two neighbours are the two controls that can sit in one composer. `VoicePhase` keeps `idle`
+ * because the Voice page's reducer is a tested contract with the host process.
  */
 export type DictationPhase = "off" | "listening" | "transcribing";
 
@@ -137,10 +119,9 @@ export function useDictation(onText: (text: string, final: boolean) => void): Di
   /**
    * The sentence that just ended, sent as the dictation it is. `false` when there was none.
    *
-   * Enqueued rather than awaited, so the microphone is free to start the next sentence immediately.
-   * Until 2026-09-20 `toggle` refused to record while a transcription was in flight, which was right
-   * when a dictation WAS one recording — here it would make the microphone deaf for a round trip at
-   * exactly the moment somebody draws breath and carries on.
+   * Enqueued rather than awaited, so the microphone is free to start the next sentence immediately
+   * (refusing to record during a transcription would make it deaf for a round trip as somebody
+   * draws breath and carries on).
    */
   const writeDown = useCallback((): boolean => {
     const mic = micRef.current;

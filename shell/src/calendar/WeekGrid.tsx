@@ -24,35 +24,25 @@ import { UI_LOCALE } from "../lib/locale";
 import { dateKeyOf, groupByLocalDay, placementOf, type DragHandlers, type Slot } from "./slot";
 
 /**
- * The week, with an hour axis — which is the whole reason it exists.
- *
- * The month answers *what days have something on them*. Everything design
- * §6.14 asks for that the month could not carry needs a vertical time axis to
- * be drawn against: two meetings at the same hour side by side, the working
- * day washed in behind, a rule at the current minute, and a click that means
- * "nine in the morning on Wednesday" rather than "Wednesday". This view is
- * where `lib/calendar-grid.ts`'s `weekOf`, `hourMarks`, `hourSlots`,
- * `placeInDay` and `overlapLanes` get their first caller — five exports that
- * were written, table-tested and then used by nothing at all.
+ * The week, with an hour axis: two meetings at the same hour side by side, the
+ * working day washed in behind, a rule at the current minute, and a click that
+ * means "nine in the morning on Wednesday" rather than "Wednesday". It is the
+ * caller of `lib/calendar-grid.ts`'s `weekOf`, `hourMarks`, `hourSlots`,
+ * `placeInDay` and `overlapLanes`.
  *
  * **Each column measures itself.** `dayBounds`/`hoursInSpan` are asked per day
  * rather than once for the week, so the two transition days of the year get
  * 23 or 25 bands and their events are placed against their own span. The
- * gutter's labels come from the week's FIRST day, which is an ordinary
- * 24-hour day in every week that contains a transition — Sunday is the day
- * that changes and Monday leads the row — so on those weeks the short day's
- * lines sit a little off the gutter's. That is the truth rather than a
- * rendering fault, it is at most one twenty-fourth of the column, and the
- * badge in that column's heading is what names it. Forcing every column onto
- * a shared 24 would draw a 23-hour day as though it had 24 hours in it, which
- * is the error `hourMarks` was written to avoid.
+ * gutter's labels come from the week's FIRST day, an ordinary 24-hour day in
+ * every week with a transition (Sunday is the day that changes), so on those
+ * weeks the short day's lines sit a little off the gutter's. That is the truth,
+ * not a rendering fault, and the badge in that column's heading names it.
+ * Forcing a shared 24 would be the error `hourMarks` was written to avoid.
  *
- * **A block can be dragged to another hour or another day**, which the design
- * deferred to v2 and the owner has since called in. This is the view where
- * that gesture can mean something exact — a month cell can only name a day —
- * and what a drop means lives in `drag.ts` rather than here. It adds to the
- * `datetime-local` in `DaySheet` and replaces nothing: dragging is a mouse
- * gesture, and the control remains the only way to name a time without one.
+ * **A block can be dragged to another hour or another day.** What a drop means
+ * lives in `drag.ts`. It adds to the `datetime-local` in `DaySheet` and
+ * replaces nothing: dragging is a mouse gesture, and the control remains the
+ * only way to name a time without one.
  */
 
 export interface WeekGridProps {
@@ -388,10 +378,9 @@ function Block({
 /**
  * The current minute, as a rule across today's column only.
  *
- * `nowFraction` returns `null` off-day, which is what stops this being drawn
- * seven times across the week — its own header says so, and this is the caller
- * that makes the guarantee matter. `info` and not the accent: the time is a
- * fact with no verdict attached, and the accent is the brand, not a reading.
+ * `nowFraction` returns `null` off-day, which stops this being drawn seven
+ * times across the week. `info` and not the accent: the time is a fact with no
+ * verdict attached, and the accent is the brand, not a reading.
  */
 export function NowRule({ day, now }: { day: Date; now: Date }) {
   const fraction = nowFraction(now, day);

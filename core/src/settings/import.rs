@@ -71,7 +71,17 @@ pub fn yaml_to_body(name: &str, text: &str) -> Result<Value, String> {
         "agy" => Err("agy has no legacy file".into()),
         // The account pool is new in the settings store as well: no legacy file ever held it.
         "account_pool" => Err("account_pool has no legacy file".into()),
+        // Automations are new in the settings store too: no legacy file ever held them.
+        "automations" => Err("automations has no legacy file".into()),
+        // The per-project browser origins are new in the settings store too.
+        "browser_project" => Err("browser_project has no legacy file".into()),
+        // The per-project engine choice is new in the settings store too.
+        "engine_choice" => Err("engine_choice has no legacy file".into()),
+        // The area switches are new in the settings store too.
+        "area" => Err("area has no legacy file".into()),
         "keep_awake" => to_json(config::parse_keep_awake_config(text)?),
+        "git" => to_json(config::parse_git_config(text)?),
+        "central" => to_json(config::parse_central_config(text)?),
         "background" => to_json(config::parse_background_config(text)?),
         channel if channel.starts_with("channels/") => {
             // A blank file means the defaults, as the old reader did.
@@ -543,7 +553,7 @@ mod tests {
         );
     }
 
-    /// Pins decision 7, a deliberate deviation from spec §3 step 3 ("usa os defaults"): the defaults of `github` are
+    /// Pins a deliberate choice (not "use the defaults"): the defaults of `github` are
     /// `enabled: true`, so a `github.yaml` that does not parse must NOT turn the pillar on. No row, the pillar stays
     /// off, the file stays where it is, and the feed warning repeats on every start until the file is fixed.
     /// (`refuse` also logs a `tracing::warn!`; log capture is not asserted here, the feed line is the owner-visible one.)
@@ -851,7 +861,7 @@ mod tests {
     const BAD_RULES: &str = "gate_before_publish: true\ngate_command: [oops\n";
     const BAD_PINS: &str = "workflows: [oops\n";
 
-    /// D2: a refused project document is marked unreadable in the snapshot (not left absent), so that
+    /// A refused project document is marked unreadable in the snapshot (not left absent), so that
     /// `rules::*` answer `Err` for that project; the file stays on disk under its own name.
     #[tokio::test]
     async fn a_refused_project_file_is_marked_unreadable_and_not_left_absent() {
@@ -904,7 +914,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&rules).unwrap(), BAD_RULES);
     }
 
-    /// D2, restart: nothing is stored, so every start refuses again and marks again.
+    /// On restart nothing is stored, so every start refuses again and marks again.
     #[tokio::test]
     async fn every_start_marks_a_refused_project_file_again() {
         use crate::config::AutopilotRules;
@@ -936,7 +946,7 @@ mod tests {
         assert!(!imported(&rules).exists());
     }
 
-    /// D2, recovery: a valid write through the settings door clears the mark, and the broken file is never read
+    /// Recovery: a valid write through the settings door clears the mark, and the broken file is never read
     /// again (a document exists), so the project reads well on the next start too.
     #[tokio::test]
     async fn a_valid_put_after_a_refusal_makes_the_project_readable_again() {

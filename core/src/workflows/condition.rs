@@ -1,4 +1,4 @@
-//! Decision conditions (spec motor-de-workflows 4.3 / 4.5). Pure: no IO.
+//! Decision conditions. Pure: no IO.
 //!
 //! Grammar:
 //! ```text

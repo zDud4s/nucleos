@@ -13,11 +13,10 @@ import (
 	"nucleosbrowser/launch"
 )
 
-// The install group: spec §9.5, which is the one step of this pillar that cannot be proven without
-// the internet.
+// The install group: the one step of this pillar that cannot be proven without the internet.
 //
-// `launch.Install.Download` has been unit-tested since step C against a `Fetcher` that returns bytes
-// from memory. That proves the verify-then-extract order, the digest refusal and the zip-slip guard —
+// `launch.Install.Download` is unit-tested against a `Fetcher` that returns bytes from memory. That
+// proves the verify-then-extract order, the digest refusal and the zip-slip guard —
 // everything except the two facts that matter on a fresh machine: that the pinned URL still serves
 // something, and that what it serves has the digest this repository claims. Both are statements about
 // the world, so both live here.
@@ -90,11 +89,9 @@ func TestThePinnedChromiumInstallsAndIsTheBrowserWeClaim(t *testing.T) {
 
 // TestTheGateRunsAgainstThePinnedBuild is the assertion this whole group exists to make possible.
 //
-// Until the download had a caller, every test in this package ran against whatever Chrome the machine
-// happened to have — so the fence was proven against a browser nobody ships, which is a different
-// claim from the one the spec makes. This pins that the rest of the gate is now measuring the pinned
-// build, and fails rather than skipping if it is not: a silent fall back to the system browser is
-// exactly the thing that made the earlier result weaker than it looked.
+// This pins that the rest of the gate measures the pinned build, and fails rather than skipping if
+// it does not: a silent fall back to the system browser would prove the fence against a browser
+// nobody ships.
 func TestTheGateRunsAgainstThePinnedBuild(t *testing.T) {
 	if os.Getenv("NUCLEOS_BROWSER_CHROMIUM") != "" {
 		t.Skip("NUCLEOS_BROWSER_CHROMIUM overrides the pinned build on purpose")

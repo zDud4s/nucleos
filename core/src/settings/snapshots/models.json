@@ -127,8 +127,8 @@
       "x-widget": "model-picker"
     },
     "embedding_model": {
-      "default": "nomic-embed-text",
-      "description": "The Ollama model that embeds knowledge rows (spec 5.4, D6). Embeddings are always local:\nno text of a project leaves the machine for this.",
+      "default": "qwen3-embedding:0.6b",
+      "description": "The Ollama model that embeds knowledge rows. Embeddings are always local:\nno text of a project leaves the machine for this.",
       "type": "string"
     },
     "hosted_assistant_model": {
@@ -145,7 +145,8 @@
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "x-widget": "local-model"
     },
     "local_base_url": {
       "default": null,
@@ -157,7 +158,7 @@
     },
     "local_context_tokens": {
       "default": null,
-      "description": "The context window this local server serves, DECLARED here because for one of the two\nengines nothing can discover it: Ollama answers `/api/show`, and an OpenAI-compatible\n`/v1/models` states no window at all.\n\nAbsent stays `None` and nothing invents a number. A guessed window is not a harmless default\n— it is a figure the daemon would then act on when deciding what fits in a turn — which is\nthe argument `AssistantChoice::tools` makes for never marking `Some(false)` on a guess,\narriving here as a count instead of a flag.",
+      "description": "The context window this local server serves, DECLARED here because for one of the two\nengines nothing can discover it: Ollama answers `/api/show`, and an OpenAI-compatible\n`/v1/models` states no window at all.\n\nWith the Ollama engine (`local_engine` absent or `ollama`) it ALSO sets the one `num_ctx`\nevery local Ollama call sends (default 8192, clamped to the smallest probed model window);\nread once at startup. With `openai_compatible` it keeps only the meaning above: that\nserver's window, and the Ollama `num_ctx` stays at its default.\n\nAbsent stays `None` and nothing invents a number. A guessed window is not a harmless default\n— it is a figure the daemon would then act on when deciding what fits in a turn — which is\nthe argument `AssistantChoice::tools` makes for never marking `Some(false)` on a guess,\narriving here as a count instead of a flag.",
       "format": "uint",
       "minimum": 0,
       "type": [
@@ -180,11 +181,11 @@
         "string",
         "null"
       ],
-      "x-widget": "model-picker"
+      "x-widget": "local-model"
     },
     "model_prices": {
       "default": {},
-      "description": "Vendor-published prices, USD per million tokens, keyed by normalised model id. Written by the\ndaemon's price refresh, never by hand: there is no hand-kept price catalogue (owner,\n2026-10-17). Read per request like the rest of this document, so a refresh needs no restart.\n\nAny shape is accepted, and converted entry by entry: a wrong type in one price costs that\nentry and never the document, because model routing must not depend on it (owner,\n2026-10-18). See [`PriceTable`]."
+      "description": "Vendor-published prices, USD per million tokens, keyed by normalised model id. Written by the\ndaemon's price refresh, never by hand: there is no hand-kept price catalogue (owner decision).\nRead per request like the rest of this document, so a refresh needs no restart.\n\nAny shape is accepted, and converted entry by entry: a wrong type in one price costs that\nentry and never the document, because model routing must not depend on it (owner decision).\nSee [`PriceTable`]."
     },
     "plan_model": {
       "default": null,
@@ -197,7 +198,7 @@
     },
     "prices_as_of": {
       "default": null,
-      "description": "When the vendors' price pages were last read (`YYYY-MM-DD`), or `None` when they never have\nbeen. Written by the daemon's own price refresh ([`crate::price_refresh`]), the only writer\nof the prices since `scripts/refresh-models.py` stopped writing them. Shown beside every\nestimated cost so its age is visible (spec devtime §4.4).",
+      "description": "When the vendors' price pages were last read (`YYYY-MM-DD`), or `None` when they never have\nbeen. Written by the daemon's own price refresh ([`crate::price_refresh`]), the only writer\nof the prices since `scripts/refresh-models.py` stopped writing them. Shown beside every\nestimated cost so its age is visible.",
       "type": [
         "string",
         "null"
@@ -250,7 +251,8 @@
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "x-widget": "local-model"
     }
   },
   "required": [

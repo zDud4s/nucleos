@@ -1,26 +1,16 @@
 /**
  * `@tauri-apps/api/event`, for a page that is not inside Tauri.
  *
- * The sibling of `tauri.ts` and aliased the same way, for the same reason and
- * against the same failure. `preview.vite.config.mjs` used to alias
- * `@tauri-apps/api/core` alone, and the gap was invisible for as long as nobody
- * opened one of the three pages that listen: `Voice.tsx`, `Files.tsx` and
- * `data/conversation.ts` all call `listen()` from an effect, and outside Tauri
- * that reaches for `window.__TAURI_INTERNALS__.transformCallback`, which is not
- * there. The throw happens in a passive effect, so React's boundary catches it
- * and the whole window becomes "Something went wrong!" — a page that renders
- * two lines of apology has not been previewed, it has been missed.
+ * The sibling of `tauri.ts`, aliased the same way. `Voice.tsx`, `Files.tsx` and
+ * `data/conversation.ts` call `listen()` from an effect, and outside Tauri that reaches for
+ * `window.__TAURI_INTERNALS__.transformCallback`, which is not there; the throw in a passive
+ * effect would take the whole window to the error boundary.
  *
- * What it does is nothing, and that is the honest answer rather than a
- * convenience: these events are pushed by the Rust side — a transcription
- * arriving, a file changing under a watcher — and the preview has no Rust side.
- * A fixture that invented them would photograph a núcleo saying things no
- * daemon said. The pages are built to render the state before the first event,
- * and that state is exactly what is worth looking at here.
+ * It does nothing, on purpose: these events are pushed by the Rust side and the preview has none,
+ * and a fixture that invented them would show a núcleo saying things no daemon said.
  *
- * The unlisten is a real function and not `undefined`: every caller stores it
- * and calls it on cleanup, and a promise resolving to nothing would turn a
- * tidy unmount into a second boundary.
+ * The unlisten is a real function and not `undefined`: every caller stores it and calls it on
+ * cleanup.
  */
 
 /** What `listen` hands back — the same shape the real module promises. */
@@ -38,10 +28,8 @@ export async function listen<T>(
 /**
  * `once`, for completeness rather than for a caller.
  *
- * Nothing in `src/` uses it today. It is here because the alias replaces the
- * whole module: an import of `once` would fail to resolve at build time and
- * take the preview bundle down with it, which is a worse way to find out than
- * this.
+ * Nothing in `src/` uses it today; the alias replaces the whole module, so an import of `once`
+ * would otherwise fail to resolve at build time.
  */
 export async function once<T>(
   event: string,

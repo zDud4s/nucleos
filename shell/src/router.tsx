@@ -16,6 +16,7 @@ import { RouteError } from "./app/RouteError";
 import { NAV_ITEMS, type NavItem } from "./app/nav";
 import { validateAnalyticsSearch } from "./data/analytics";
 import { QuickCapture } from "./quick-capture/QuickCapture";
+import { AgentDetail } from "./pages/AgentDetail";
 import { Agents } from "./pages/Agents";
 import { Analytics } from "./pages/Analytics";
 import { Calendar, validateCalendarSearch } from "./pages/Calendar";
@@ -35,6 +36,7 @@ import { Bench } from "./team/Bench";
 import { Voice, validateVoiceSearch } from "./pages/Voice";
 import { validateBrainSearch } from "./brain/search";
 import { Waiting, validateWaitingSearch } from "./pages/Waiting";
+import { Trees } from "./pages/Trees";
 import { BrowserRedirect, WebTabs } from "./pages/WebTabs";
 import { validateSystemSearch } from "./pages/systemSearch";
 
@@ -92,6 +94,7 @@ export const PAGES: Record<string, () => ReactNode> = {
   "/": Home,
   "/fleet": Fleet,
   "/autopilot": Autopilot,
+  "/trees": Trees,
   "/waiting": Waiting,
   "/runs": Runs,
   "/analytics": Analytics,
@@ -133,63 +136,28 @@ const SEARCH_VALIDATORS: Record<string, (search: Record<string, unknown>) => obj
 /**
  * The routes that are not navigation items.
  *
- * `/runs/$runId` is the first of them, and the shape is the general one: a
- * detail is reached *from* a list rather than from the rail, so it has no place
- * in the nav table and must be added here instead. Registered as a sibling of
- * `/runs` and not as its child, because opening a run replaces the index rather
- * than appearing beside it — a nested route would need the list to render an
- * `Outlet` and would keep fifty rows polling behind one open run.
+ * A detail is reached *from* a list rather than from the rail, so it has no place in the nav
+ * table. `/runs/$runId` is a sibling of `/runs`, not its child: opening a run replaces the index,
+ * and a nested route would keep fifty rows polling behind one open run. TanStack spells a
+ * parameter `$runId`; the page reads it back under that name.
  *
- * TanStack spells a parameter `$runId`; the page reads it back under that name.
+ * `/projects/$projectId/$view` carries the mode a project is viewed through (`state`, `map`,
+ * `code`, `workflows`, `authority`; `github` still resolves). It is a path parameter, not a search
+ * param, because it is not a filter: there is exactly one and it always has a value. It has no
+ * validator: `Workspace` answers an unrecognised mode with `state`, so a typo is not a missing page.
+ * The old `estado`, `mapa` and `codigo` segments still resolve through `Workspace`'s `RENAMED` map,
+ * so kept links keep working and the tabs emit the new segment.
  *
- * `/projects/$projectId/$view` is the second, and it carries a parameter that is
- * not an id: the mode a project is being looked at through — `state`, `map`,
- * `code`, `workflows` or `authority` (once `github`, which still resolves). It is in the location rather than in component state
- * because a project somebody is working in should survive a reload and be linkable, and
- * it is **not** a search param because it is not a filter: there is exactly one
- * of it and it always has a value.
+ * `/system/$view` is the same idiom. No `SEARCH_VALIDATORS` entry: its one search param,
+ * `?channel=` (the notifications tab's scope), is validated by the `DETAIL_ROUTES` entry.
  *
- * There is no validator for it. A route parameter is a string, anybody can type
- * one, and `Workspace` answers an unrecognised mode with `state` rather than a
- * dead end — a typo in a path is not a missing page. Registering a validator
- * here would move that decision away from the page that knows what the modes
- * are.
+ * `/team-runs/$runId` is a detail whose first segment is not a nav path (a team run is reached
+ * from inside a department). Nothing else mentions `/team-runs`, so `router.test.tsx` asserts it.
  *
- * These segments were `estado`, `mapa` and `codigo` until 2026-09-02 — the one
- * place in this app where a route segment was not English. This paragraph used
- * to argue for keeping them, and the argument was never that Portuguese was
- * right: it was that *renaming them later would break every link somebody kept*.
- * That is a real cost and it is the only one, so the rename came with the only
- * thing that answers it. `Workspace`'s `RENAMED` map still resolves all three,
- * an old link lands on the mode it always meant, and the tabs emit the new
- * segment so an address corrects itself on the first click. The window is meant
- * to be closed, and the map is where that decision is written down.
- *
- * `/system/$view` is the same idiom again: like `/projects/$projectId/$view`, the
- * view is a path parameter and not a search param — there is exactly one of it, it
- * always has a value, and it is not a filter. No `SEARCH_VALIDATORS` entry: its one search param,
- * `?channel=` (the notifications tab's scope), is validated by the `DETAIL_ROUTES` entry, and the
- * validator serves nothing else.
- *
- * `/team-runs/$runId` is the first detail route whose first segment is not
- * itself a nav path — `/teams/$teamId` is a detail of `/teams`, but a team run
- * is reached from inside a department rather than from its own list page.
- * Nothing else in the tree mentions `/team-runs`, so `router.test.tsx` asserts
- * it by name.
- *
- * `/teams/$teamId` is a `Bench` and NOT a second mounting of `Teams`, which it
- * used to be. That page served both routes at once in the Council pattern —
- * list on screen, detail added below — and the two altitudes turned out to want
- * different things: `/teams` is a console over every department, and a
- * department is a workbench that wants the page to itself. Two components is
- * what makes that possible, and this line is where it is decided.
+ * `/teams/$teamId` is a `Bench`, NOT a second mounting of `Teams`: `/teams` is a console over every
+ * department, a department is a workbench that wants the page to itself.
  */
-/**
- * A detail route may declare a search validator, which the nav-built routes have always been able
- * to. Added when the workspace needed one: the Code mode reviews a *run*, and which run that is
- * belongs in the location — a slot on the State mode links straight to it, and a review somebody
- * is in the middle of survives a reload.
- */
+/** A detail route may declare a search validator, like the nav-built routes; the Code mode reviews a *run*, and which one belongs in the location. */
 /** A search param that is really there. Empty and absent are the same claim. */
 function someText(raw: unknown): string | undefined {
   return typeof raw === "string" && raw !== "" ? raw : undefined;
@@ -204,6 +172,7 @@ const DETAIL_ROUTES: {
   validateSearch?: (search: Record<string, unknown>) => unknown;
 }[] = [
   { path: "/runs/$runId", component: RunDetail },
+  { path: "/agents/$agentId", component: AgentDetail },
   /*
     Adding a project has a route but draws a dialog: the roster, with the wizard on the shared
     `Modal` over it (owner's call 2026-10-09, overriding the earlier page-not-dialog reading of
@@ -230,19 +199,9 @@ const DETAIL_ROUTES: {
   /**
    * The read-only inspector, on a path of its own until the Code mode replaces it.
    *
-   * It used to share `/projects/$projectId/$view` with nothing else, and the
-   * workspace took that path over. Moving it here rather than deleting it is
-   * deliberate: `browse`, `search` and `diff` are superseded by the Code mode
-   * and `rules` is superseded by the config editor, and neither of those exists
-   * yet. Removing a working capability because its replacement is designed is
-   * how a rewrite loses things quietly.
-   *
-   * `/projects` is `Roster` and this is `Projects`, and until 2026-08-24 they
-   * were one component doing both: the roster drew itself above the inspector on
-   * every visit, so choosing a project to look inside meant carrying
-   * twenty-five rows down the page with you. Two questions, two pages. The way
-   * IN is a link from the Código mode, which is where somebody already reading
-   * this project's code would go looking for a file tree.
+   * Moved here rather than deleted: `browse`, `search` and `diff` are superseded by the Code mode
+   * and `rules` by the config editor, neither of which exists yet. `/projects` is `Roster` and this
+   * is `Projects`: two questions, two pages.
    */
   {
     path: "/projects/$projectId/inspect/$view",
@@ -289,7 +248,7 @@ const DETAIL_ROUTES: {
   // The Archive tab of the Web page (Sessions is /web itself); a route of its own so the tab
   // survives a reload.
   { path: "/web/archive", component: WebTabs },
-  // The Sessions tab's address until 2026-10-08, when Sessions became /web; it only forwards.
+  // The Sessions tab's old address; it only forwards.
   { path: "/web/sessions", component: BrowserRedirect },
   // Old bookmarks and feed rows still point at /browser; it now only forwards to the tab.
   { path: "/browser", component: BrowserRedirect },

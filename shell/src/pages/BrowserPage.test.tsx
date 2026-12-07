@@ -13,6 +13,7 @@ import {
 import { NO_PROJECT, addAgentTab, newTab, setTabSessionId } from "../data/browser-tabs";
 import { resetAgentControlState } from "./AgentControlBar";
 import { BrowserPage } from "./BrowserPage";
+import { toastManager } from "../ui";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -47,7 +48,22 @@ vi.mock("@tauri-apps/api/event", () => ({
     return mocks.unlisten;
   }),
 }));
-vi.mock("../ui/overlay", () => ({ useOverlayOpen: () => mocks.overlay.open }));
+// The owner-agent reads need a query client these plain-render tests do not have; the daemon's
+// tab rows are a test input here, and the real hooks are covered in OwnerAgent.test.tsx.
+const owner = vi.hoisted(() => ({
+  rows: [] as import("../data/browser-owner-agent").OwnerTabRow[],
+  mutate: vi.fn(),
+}));
+vi.mock("../data/browser-owner-agent", async (original) => ({
+  ...(await original<typeof import("../data/browser-owner-agent")>()),
+  useOwnerTabs: () => ({ rows: owner.rows, rowOf: (id: string) => owner.rows.find((r) => r.tab === id) }),
+  useBindable: () => ({ data: { conversations: [], trees: [] } }),
+  useOwnerTabActions: () => {
+    const m = { mutate: owner.mutate, isPending: false };
+    return { bind: m, unbind: m, pause: m, resume: m };
+  },
+}));
+vi.mock("../ui/overlay",() => ({ useOverlayOpen: () => mocks.overlay.open }));
 vi.mock("../data/system", () => ({
   useProjects: () => ({ data: mocks.projects }),
 }));
@@ -94,7 +110,10 @@ function state(tabId: string, over: Record<string, unknown> = {}) {
 let stopBridge: () => void = () => {};
 
 beforeEach(() => {
+  toastManager.clear();
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+  owner.rows = [];
+  owner.mutate.mockReset();
   mocks.invoke.mockReset();
   mocks.invoke.mockResolvedValue(undefined);
   mocks.listeners.clear();
@@ -295,7 +314,7 @@ describe("BrowserPage", () => {
     render(<BrowserPage />);
     await waitFor(() => expect(mocks.listeners.size).toBe(6));
     emit("runtime-missing", {});
-    expect(screen.getByText(/WebView2 Runtime is missing/)).toBeTruthy();
+    expect(screen.getByText("WebView2 Runtime missing")).toBeTruthy();
   });
 
   it("hides the old project's tab when switching project", async () => {
@@ -376,7 +395,10 @@ describe("BrowserPage", () => {
     it("shows a quiet notice when the environment is unavailable, owner tabs still work", async () => {
       mocks.ensureAgentEnv.mockResolvedValue({ ok: false, reason: "no chrome" });
       render(<BrowserPage />);
-      expect(await screen.findByText(/Agent browser unavailable: no chrome/)).toBeTruthy();
+      await waitFor(() =>
+        expect(toastManager.snapshot().some((t) => t.description === "no chrome. Your own tabs still work.")).toBe(true),
+      );
+      expect(document.querySelector(".browser-agent-notice")).toBeNull();
       await openTab();
       expect(calls("browser_tab_create")[0]).toMatchObject({ role: "owner" });
     });
@@ -510,6 +532,78 @@ describe("BrowserPage", () => {
       await waitFor(() => expect(mocks.listeners.size).toBe(6));
       emit("new-window", { fromTabId: tabId, url: "https://popup.example/" });
       expect(calls("browser_tab_create")).toHaveLength(1);
+    });
+  });
+
+  describe("an owner tab bound to an agent", () => {
+    function row(tab: string, over: Partial<(typeof owner.rows)[number]> = {}) {
+      return {
+        tab,
+        project: NO_PROJECT,
+        conversation_id: "c1",
+        tree_id: null,
+        title: "Example",
+        url: "https://example.com/",
+        site: "example.com",
+        state: "idle" as const,
+        ...over,
+      };
+    }
+
+    it("a free tab carries no mark and no bar", async () => {
+      render(<BrowserPage />);
+      await openTab();
+      expect(screen.queryByText(/⛓/)).toBeNull();
+      expect(screen.queryByText("Agente a conduzir")).toBeNull();
+    });
+
+    it("a bound idle tab shows the chain mark and keeps the omnibox enabled", async () => {
+      const view = render(<BrowserPage />);
+      const tabId = await openTab();
+      owner.rows = [row(tabId)];
+      view.rerender(<BrowserPage />);
+      expect(await screen.findByText(/⛓/)).toBeDefined();
+      expect(screen.queryByText("Agente a conduzir")).toBeNull();
+      expect((screen.getByLabelText("Address") as HTMLInputElement).disabled).toBe(false);
+    });
+
+    it("a driven tab shows the bar, outlines the webview and locks the omnibox and nav", async () => {
+      const view = render(<BrowserPage />);
+      const tabId = await openTab();
+      owner.rows = [row(tabId, { state: "leased" })];
+      view.rerender(<BrowserPage />);
+      expect(await screen.findByText("Agente a conduzir")).toBeDefined();
+      expect(screen.getByTestId("browser-placeholder").parentElement?.getAttribute("data-driving")).toBe("true");
+      expect((screen.getByLabelText("Address") as HTMLInputElement).disabled).toBe(true);
+      expect((screen.getByRole("button", { name: "Reload" }) as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByLabelText("Agent conversation") as HTMLSelectElement).disabled).toBe(true);
+    });
+
+    it("Retomar asks the daemon to pause; a paused tab offers Devolver", async () => {
+      const view = render(<BrowserPage />);
+      const tabId = await openTab();
+      owner.rows = [row(tabId, { state: "busy" })];
+      view.rerender(<BrowserPage />);
+      fireEvent.click(await screen.findByRole("button", { name: "Retomar" }));
+      expect(owner.mutate).toHaveBeenCalledWith(tabId, expect.anything());
+
+      owner.mutate.mockClear();
+      owner.rows = [row(tabId, { state: "human" })];
+      view.rerender(<BrowserPage />);
+      expect(screen.queryByRole("button", { name: "Retomar" })).toBeNull();
+      fireEvent.click(await screen.findByRole("button", { name: "Devolver" }));
+      expect(owner.mutate).toHaveBeenCalledWith(tabId, expect.anything());
+      expect((screen.getByLabelText("Address") as HTMLInputElement).disabled).toBe(false);
+    });
+
+    it("a hidden driven tab shows an indicator on its tab", async () => {
+      const view = render(<BrowserPage />);
+      const first = await openTab();
+      fireEvent.click(screen.getAllByRole("button", { name: "New tab" })[0]);
+      await waitFor(() => expect(calls("browser_tab_create")).toHaveLength(2));
+      owner.rows = [row(first, { state: "busy" })];
+      view.rerender(<BrowserPage />);
+      expect(await screen.findByRole("img", { name: "Agent is driving this tab" })).toBeDefined();
     });
   });
 
