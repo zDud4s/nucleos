@@ -131,7 +131,7 @@ pub(crate) fn path_rejection(roots: &reconcile::ManagedRoots, path: &FsPath) -> 
 /// The roots as the daemon sees them right now.
 async fn current_roots(state: &AppState) -> Result<reconcile::ManagedRoots, String> {
     Ok(reconcile::ManagedRoots {
-        dev_home: crate::tree_job::machine_dirs::dev_home(),
+        dev_home: crate::tree_job::open::dev_home(),
         data_dir: crate::data_dir::data_dir()?,
         project_roots: reconcile::project_roots(&state.pool).await,
     })

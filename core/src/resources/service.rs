@@ -39,7 +39,7 @@ const PATH_KEYS: [&str; 5] = [
 
 /// The dev home the daemon manages, for the caller that spawns `run` from outside this crate.
 pub fn dev_home() -> PathBuf {
-    crate::tree_job::machine_dirs::dev_home()
+    crate::tree_job::open::dev_home()
 }
 
 /// What one pass did. `reconciled` is `None` when reconciliation was not due (or failed).
