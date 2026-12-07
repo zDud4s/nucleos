@@ -36,6 +36,7 @@ import { Bench } from "./team/Bench";
 import { Voice, validateVoiceSearch } from "./pages/Voice";
 import { validateBrainSearch } from "./brain/search";
 import { Waiting, validateWaitingSearch } from "./pages/Waiting";
+import { WaitingQueue, validateWaitingQueueSearch } from "./pages/WaitingQueue";
 import { Trees } from "./pages/Trees";
 import { BrowserRedirect, WebTabs } from "./pages/WebTabs";
 import { validateSystemSearch } from "./pages/systemSearch";
@@ -253,6 +254,9 @@ const DETAIL_ROUTES: {
   // Old bookmarks and feed rows still point at /browser; it now only forwards to the tab.
   { path: "/browser", component: BrowserRedirect },
   { path: "/system/$view", component: System, validateSearch: validateSystemSearch },
+  // One Waiting queue in full (`$queue` is a `QUEUES` key); `/waiting` shows each queue capped.
+  // The filters (tree/project, kind, age) and `?project=` live in the search.
+  { path: "/waiting/$queue", component: WaitingQueue, validateSearch: validateWaitingQueueSearch },
 ];
 
 /** The quick-capture window's page. Not a nav item: only the window the capture chord opens shows it. */
