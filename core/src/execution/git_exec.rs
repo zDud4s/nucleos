@@ -2203,6 +2203,85 @@ integration_steps:
         );
     }
 
+    /// A run's merge into the branch its own worktree stands on leaves the conflict STAGED there,
+    /// and ends `Blocked` so no resolver is started beside the asker.
+    #[tokio::test]
+    async fn a_conflicted_merge_into_a_runs_own_branch_is_staged_in_its_worktree() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (_container, repo) = init_contained_repo("nucleos-gitexec-ownconflict-");
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+
+        assert!(git_ok(
+            &repo,
+            &[OsStr::new("branch"), OsStr::new("-M"), OsStr::new("master")]
+        ));
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("checkout"),
+                OsStr::new("-b"),
+                OsStr::new("feat/x")
+            ]
+        ));
+        std::fs::write(repo.join("seed.txt"), "theirs\n").expect("write");
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("commit"),
+                OsStr::new("-am"),
+                OsStr::new("theirs")
+            ]
+        ));
+        assert!(git_ok(
+            &repo,
+            &[OsStr::new("checkout"), OsStr::new("master")]
+        ));
+        let own = roots.path().join("own");
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-b"),
+                OsStr::new("node/a"),
+                own.as_os_str()
+            ]
+        ));
+        std::fs::write(own.join("seed.txt"), "ours\n").expect("write");
+        assert!(git_ok(
+            &own,
+            &[OsStr::new("commit"), OsStr::new("-am"), OsStr::new("ours")]
+        ));
+
+        let escalated = compute_merge(&repo, "feat/x", "node/a", deadline())
+            .await
+            .expect_err("a conflict must not produce a merge commit");
+        let outcome =
+            stage_conflict_in_own_worktree(&repo, &own, "feat/x", "node/a", escalated, deadline())
+                .await;
+
+        assert!(
+            matches!(outcome, Outcome::Blocked { .. }),
+            "a staged conflict is the asker's to resolve: {outcome:?}"
+        );
+        let unmerged = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&own)
+            .args(["ls-files", "--unmerged"])
+            .output()
+            .expect("git");
+        assert!(
+            !unmerged.stdout.is_empty(),
+            "the conflict must be staged in the worktree"
+        );
+        assert!(
+            std::fs::read_to_string(own.join("seed.txt"))
+                .expect("read")
+                .contains("<<<<<<<")
+        );
+    }
+
     /// A merge git refused to start is not a conflict: escalating promises a resolution can be
     /// minted, and a branch name that does not exist has nothing staged to resolve. It is `Failed`.
     #[tokio::test]
