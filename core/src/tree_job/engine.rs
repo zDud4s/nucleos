@@ -122,6 +122,32 @@ pub fn may_attach_child(branch: &Branch) -> bool {
     )
 }
 
+/// True when `parent` is parked BECAUSE it waits for `child` (its park record's `waits_for` names
+/// the child by branch name or git branch): the child may attach under it, since that is the only
+/// way the wait can end. A parent parked on a decision, a gate or another branch is not one.
+pub fn parent_waits_for_child(manifest: &Manifest, parent: &str, child: &str) -> bool {
+    let Some(branch) = manifest.branches.get(parent) else {
+        return false;
+    };
+    if branch.state != "parked" {
+        return false;
+    }
+    let Some(target) = branch
+        .park
+        .as_ref()
+        .and_then(|park| park.get(super::waits_for::PARK_KEY))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    target == child
+        || manifest
+            .branches
+            .get(child)
+            .and_then(|found| found.git_branch.as_deref())
+            == Some(target)
+}
+
 /// Only a code branch gets a worktree; a docs branch writes its files under `<state_dir>` in place.
 pub fn needs_worktree(branch: &Branch) -> bool {
     branch.layer != DOCS_LAYER
