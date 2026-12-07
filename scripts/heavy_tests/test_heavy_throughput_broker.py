@@ -249,7 +249,7 @@ class Status(Base):
 
     def test_status_prints_derived_values(self):
         out = self.run_status()
-        self.assertRegex(out, r"suites: 0 held\s+\(cap \d+: derived\)")
+        self.assertRegex(out, r"suites: 0 held\s+\(cap \d+: (?:default|ram-limited)\)")
         self.assertRegex(out, r"ceiling: \d+ \(derived\)")
         self.assertRegex(out, r"settle: \d+(\.\d+)?s")
         self.assertRegex(out, r"cpu share: \d+")
