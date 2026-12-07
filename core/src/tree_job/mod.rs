@@ -32,6 +32,7 @@ mod final_verify;
 mod fix_prompt;
 mod gate;
 mod gate_preexisting;
+mod gate_queue;
 mod gate_summary;
 #[cfg(test)]
 mod gate_tests;
