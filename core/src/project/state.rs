@@ -7,7 +7,8 @@
 //!
 //! # Why not a folder of the project's AI workflow
 //!
-//! They do not live in the project's own `.ai/` folder. That folder belongs to an AI dev workflow,
+//! They do not live in the project's own workflow state dir (`state_dir` in
+//! `.nucleos/workflow/project.json`, formerly `.ai/`). That folder belongs to an AI dev workflow,
 //! not to this product: a project that does not use one has no reason to grow it, and a project
 //! that does has its own files there that this app must not be confused with. NucleOS never
 //! reads or copies anything from it.
