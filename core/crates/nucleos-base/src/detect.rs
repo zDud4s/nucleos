@@ -908,7 +908,8 @@ mod tests {
     }
 
     /// A way of working a project keeps in a folder is recognised rather than asked for again — and
-    /// `.ai/` is not one of those folders: NucleOS's own workflow is a bundle, not a folder.
+    /// The legacy `.ai/` layout is not one of those folders: NucleOS's own workflow is a bundle,
+    /// not a folder.
     #[test]
     fn the_written_down_way_of_working_a_project_already_has_is_recognised() {
         let temp = folder();
@@ -926,7 +927,7 @@ mod tests {
     }
 
     /// The gate is proposed from a conventional name, `test` before `check` — and never from a
-    /// workflow's own `.ai/project.yaml`, which NucleOS does not read.
+    /// workflow's own `project.yaml` (legacy `.ai/project.yaml`), which NucleOS does not read.
     #[test]
     fn the_gate_is_proposed_from_a_conventional_name() {
         let temp = folder();
