@@ -3,6 +3,31 @@
 use super::*;
 
 #[tokio::test]
+async fn the_migrations_give_the_exam_tables_the_specified_columns() {
+    let pool = crate::testdb::fresh_pool().await;
+    // Spec F7, criterion 33. Later migrations add columns, so each list is a lower bound.
+    for (table, wanted) in [
+        (
+            "area_exam_tasks",
+            "id area kind prompt answer_key source_ref created_at retired_at retired_reason",
+        ),
+        (
+            "area_exam_results",
+            "id knowledge_id task_id round condition score run_id created_at",
+        ),
+    ] {
+        let found: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
+            .bind(table)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        for column in wanted.split(' ') {
+            assert!(found.iter().any(|c| c == column), "{table}.{column}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn add_task_rejects_every_malformed_key() {
     let pool = crate::testdb::fresh_pool().await;
     for (kind, key) in [

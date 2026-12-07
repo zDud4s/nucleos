@@ -3083,7 +3083,7 @@ tests:
         // A base the request was not measured from.
         assert!(!cover_for_tree(&f.pool, "alpha", root, &[f.c2.as_str()]).await);
 
-        // The same tree, no longer clean: an untracked file is part of what would be merged.
+        // The same tree, now unclean: an untracked file is part of what would be merged.
         std::fs::write(root.join("py/new.py"), "y = 2\n").unwrap();
         assert!(!cover_for_tree(&f.pool, "alpha", root, &[f.c1.as_str()]).await);
         std::fs::remove_file(root.join("py/new.py")).unwrap();
@@ -4057,7 +4057,7 @@ tests:
         assert_eq!(whole.verdict.as_deref(), Some("passed"), "{whole:?}");
         wait_for_cache(&f.pool).await;
 
-        // A core file changes: the group's content hash, so its fingerprint, is no longer the one
+        // A core file changes: the group's content hash, so its fingerprint, differs from the one
         // the whole green was stored under.
         let root = f.repo.path();
         std::fs::write(root.join("core/a.rs"), "fn a() { let _ = 2; }\n").unwrap();
