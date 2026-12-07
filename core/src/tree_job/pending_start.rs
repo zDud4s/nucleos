@@ -228,7 +228,7 @@ async fn retry_pending_start(
         .get(name)
         .is_none_or(|branch| branch.node_id.is_none());
     if let Some(parent) = record["parent"].as_str().filter(|_| unbound) {
-        match parent_gate(&job.manifest, parent) {
+        match parent_gate(&job.manifest, parent, name) {
             ParentGate::Open => {}
             ParentGate::Waits(parent_state) => {
                 // As for a base: it does not hold the queue back, and it is noted once.
@@ -279,7 +279,10 @@ async fn retry_pending_start(
         // the branch fails with that reason instead of being replayed (and refused) forever. The
         // parent is not reopened: it closed with its own report, and reopening it would rerun
         // work the tree already counted as finished.
-        if parent_is_closed(&caller_node.status, caller == job.root_node_id) {
+        let parent_waits = record["parent"].as_str().is_some_and(|parent| {
+            super::engine::parent_waits_for_child(&job.manifest, parent, name)
+        });
+        if !parent_waits && parent_is_closed(&caller_node.status, caller == job.root_node_id) {
             let reason = format!(
                 "parent node {caller} is already {}; it cannot take new children",
                 caller_node.status
@@ -434,11 +437,15 @@ enum ParentGate {
 
 /// PURE: the gate of the parent branch `parent`. A parked branch resumes, possibly to `queued`,
 /// and a queued one opens; a merged, dropped or missing one never takes a child.
-fn parent_gate(manifest: &Manifest, parent: &str) -> ParentGate {
+fn parent_gate(manifest: &Manifest, parent: &str, child: &str) -> ParentGate {
     let Some(branch) = manifest.branches.get(parent) else {
         return ParentGate::Never(format!("parent branch {parent} is not in this tree"));
     };
     match branch.state.as_str() {
+        // Parked waiting for this very child: the child is what ends the wait, so it starts now.
+        "parked" if super::engine::parent_waits_for_child(manifest, parent, child) => {
+            ParentGate::Open
+        }
         "parked" => ParentGate::Waits("parked"),
         "queued" => ParentGate::Waits("queued"),
         gone @ ("merged" | "dropped") => ParentGate::Never(format!(
@@ -1182,6 +1189,52 @@ mod tests {
         assert!(child.node_id.is_some(), "the child has its node");
     }
 
+    /// Parks branch `api` as a waiting-for park does, naming `waits_for`, with its node closed
+    /// `blocked` as the leaf protocol leaves it.
+    async fn park_api_waiting_for(state: &AppState, node: &str, waits_for: &str) {
+        set_parent(state, node, "parked", "blocked").await;
+        let mut job = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        job.manifest.branches.get_mut("api").unwrap().park =
+            Some(json!({"prev_state": "building", "waits_for": waits_for}));
+        store::update(&state.pool, &job).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pending_start_its_parked_parent_waits_for_is_started_under_the_parked_parent() {
+        let (state, _repo, node) = tree_with_a_pending_child().await;
+        park_api_waiting_for(&state, &node, "api-x").await;
+
+        retry_pending_starts(&state, TREE).await.unwrap();
+
+        let job = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        assert!(!job.manifest.extra.contains_key("pending_starts"));
+        assert_eq!(job.manifest.branches["api"].state, "parked");
+        let child = &job.manifest.branches["api-x"];
+        assert_eq!(child.parent.as_deref(), Some("api"));
+        assert!(child.node_id.is_some(), "the child has its node");
+        let refused = job
+            .manifest
+            .extra
+            .get(super::super::start_log::REFUSALS_KEY);
+        let refused: Vec<&Value> = refused
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter(|row| row["branch"] == "api-x").collect())
+            .unwrap_or_default();
+        assert!(refused.is_empty(), "no refusal is noted: {refused:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pending_start_stays_while_its_parked_parent_waits_for_something_else() {
+        let (state, _repo, node) = tree_with_a_pending_child().await;
+        park_api_waiting_for(&state, &node, "some-other-branch").await;
+
+        retry_pending_starts(&state, TREE).await.unwrap();
+
+        let job = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        assert!(job.manifest.extra["pending_starts"]["api-x"].is_object());
+        assert!(!job.manifest.branches.contains_key("api-x"));
+    }
+
     #[tokio::test]
     async fn a_pending_start_under_a_dropped_parent_fails_for_good() {
         let (state, _repo, node) = tree_with_a_pending_child().await;
@@ -1206,7 +1259,7 @@ mod tests {
         for state in ["parked", "queued", "merged", "dropped", "building"] {
             parent.state = state.to_owned();
             manifest.branches.insert("api".to_owned(), parent.clone());
-            let gate = parent_gate(&manifest, "api");
+            let gate = parent_gate(&manifest, "api", "kid");
             match state {
                 "parked" | "queued" => assert_eq!(gate, ParentGate::Waits(state)),
                 "merged" | "dropped" => assert!(matches!(gate, ParentGate::Never(_))),
@@ -1214,7 +1267,7 @@ mod tests {
             }
         }
         assert!(matches!(
-            parent_gate(&manifest, "gone"),
+            parent_gate(&manifest, "gone", "kid"),
             ParentGate::Never(_)
         ));
     }
