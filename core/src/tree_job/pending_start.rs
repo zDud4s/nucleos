@@ -20,6 +20,15 @@ use super::store::{self, TreeJob};
 use crate::state::AppState;
 use crate::work_nodes;
 
+/// PURE: whether a start is still waiting to be replayed. Its branch may not be in the tree yet.
+pub(crate) fn has_pending_starts(manifest: &Manifest) -> bool {
+    manifest
+        .extra
+        .get("pending_starts")
+        .and_then(Value::as_object)
+        .is_some_and(|pending| !pending.is_empty())
+}
+
 /// Stores a start that there is no room to run now (a slot, the disk, a cap or the account limit)
 /// and answers its caller that it is queued, with the refusal as the reason.
 pub(super) async fn queue_for_room(
