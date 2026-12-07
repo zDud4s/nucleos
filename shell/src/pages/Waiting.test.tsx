@@ -1037,7 +1037,8 @@ describe("Waiting - the sections that are not there", () => {
   it("the queue calls a team a team", async () => {
     daemon.apiFetch.mockImplementation(waitingFetch(waitingWorld()));
 
-    await renderSections();
+    // The absence line is `/waiting`'s own: the full sections a queue page mounts carry none.
+    await renderWaiting();
 
     // The absence is one line; what the two team sections are for rides on their names as tips.
     await waitFor(() => {
