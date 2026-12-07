@@ -3173,7 +3173,8 @@ pub(crate) mod tests {
 
         let notices = owner_notices(&fx).await;
         assert_eq!(notices.len(), 1, "{notices:?}");
-        assert!(notices[0].contains(JOB), "{notices:?}");
+        assert!(notices[0].contains("«Ship it»"), "{notices:?}");
+        assert!(!notices[0].contains(JOB), "{notices:?}");
     }
 
     #[tokio::test]

@@ -311,7 +311,7 @@ pub(super) async fn check(
         if !announced(&job) {
             let line = format!(
                 "{}: the tree has not moved for {minutes} minutes: nothing runs and nobody is asked",
-                job.goal
+                super::store::short_name(pool, &job).await
             );
             if let Err(error) = crate::feed::append(
                 pool,
