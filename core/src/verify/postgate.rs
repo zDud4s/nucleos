@@ -771,11 +771,20 @@ pub async fn settle_covered(
     if done.rows_affected() == 0 {
         return Ok(false);
     }
+    // The caller's `summary` carries the proof (ticket, bases): the log keeps it, the feed gets a
+    // short line.
+    tracing::info!(
+        project_id,
+        target,
+        sha,
+        detail = summary,
+        "post-merge gate covered"
+    );
     crate::feed::append_on(
         &mut tx,
         Some(project_id),
         POSTGATE_HELD_KIND,
-        summary,
+        &format!("post-merge gate on «{target}» skipped: a verify already passed on the same tree"),
         None,
         None,
     )
@@ -783,6 +792,16 @@ pub async fn settle_covered(
     tx.commit().await?;
     crate::execution::vcs::release_awaiting_gate(pool, project_id).await;
     Ok(true)
+}
+
+/// The feed line of a hold for `reason`: short, without the idle command's output, which goes to
+/// the log with the caller's summary.
+fn held_line(target: &str, reason: &str) -> String {
+    match reason {
+        "interval" => format!("post-merge gate on «{target}» held for its minimum interval"),
+        "busy" => format!("post-merge gate on «{target}» held until the machine is idle"),
+        other => format!("post-merge gate on «{target}» held ({other})"),
+    }
 }
 
 /// Records that the start of a gate for `target` is being held for `reason` (`"interval"` or
@@ -811,11 +830,18 @@ pub async fn hold(
     if done.rows_affected() == 0 {
         return Ok(false);
     }
+    tracing::info!(
+        project_id,
+        target,
+        reason,
+        detail = summary,
+        "post-merge gate held"
+    );
     crate::feed::append_on(
         &mut tx,
         Some(project_id),
         POSTGATE_HELD_KIND,
-        summary,
+        &held_line(target, reason),
         None,
         None,
     )
@@ -1923,7 +1949,8 @@ mod tests {
             vec![(
                 Some("p".to_owned()),
                 POSTGATE_HELD_KIND.to_owned(),
-                "tip c1 was not gated".to_owned()
+                "post-merge gate on «main» skipped: a verify already passed on the same tree"
+                    .to_owned()
             )]
         );
 
@@ -2004,6 +2031,15 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(held_lines(&pool).await, 2);
+        // The feed gets a short line of its own, not the caller's detail.
+        let summaries: Vec<String> = feed_lines(&pool).await.into_iter().map(|l| l.2).collect();
+        assert_eq!(
+            summaries,
+            vec![
+                "post-merge gate on «main» held for its minimum interval".to_owned(),
+                "post-merge gate on «main» held until the machine is idle".to_owned(),
+            ]
+        );
         assert!(
             !hold(&pool, "p", "main", "busy", "waiting for an idle machine")
                 .await

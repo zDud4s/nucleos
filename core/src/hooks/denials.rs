@@ -112,7 +112,8 @@ pub(super) async fn count_denial_and_stop_a_prober(
             &state.pool,
             None,
             "run_stopped_probing",
-            &format!("run {run_id} was stopped after {denials} denied actions (last: {tool_name})"),
+            // The run is the line's subject; the summary does not repeat its raw id.
+            &format!("a run was stopped after {denials} denied actions (last: {tool_name})"),
             Some(run_id),
             Some(&crate::feed::run_subject(&state.pool, run_id).await),
         )

@@ -126,6 +126,38 @@ pub async fn load(pool: &SqlitePool, id: &str) -> Result<Option<TreeJob>, StoreE
     super::manifest_cache::load(pool, id).await
 }
 
+/// Longest tree name a one-line message carries, in characters.
+const SHORT_NAME_MAX: usize = 60;
+
+/// The tree's name for a one-line message: the `title` the conductor gave it, or else the first
+/// line of its goal, cut short. Never the goal body, which can be a whole ticket.
+pub fn short_name_of(title: Option<&str>, goal: &str) -> String {
+    let line = title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .or_else(|| goal.lines().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or("tree");
+    let flat = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= SHORT_NAME_MAX {
+        return flat;
+    }
+    let cut: String = flat.chars().take(SHORT_NAME_MAX - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// [`short_name_of`] for `job`, reading its `title` column. A failed read falls back to the goal.
+pub async fn short_name(pool: &SqlitePool, job: &TreeJob) -> String {
+    let title: Option<String> =
+        sqlx::query_scalar::<_, Option<String>>("SELECT title FROM tree_jobs WHERE id = ?")
+            .bind(&job.id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+    short_name_of(title.as_deref(), &job.goal)
+}
+
 #[derive(sqlx::FromRow)]
 struct JobRowWithRev {
     #[sqlx(flatten)]
@@ -515,6 +547,32 @@ mod tests {
         save(&pool, &job).await.unwrap();
 
         assert_eq!(load(&pool, "job-1").await.unwrap(), Some(job));
+    }
+
+    #[test]
+    fn short_name_prefers_the_title_then_the_first_goal_line() {
+        assert_eq!(short_name_of(Some(" Topics "), "Ship it"), "Topics");
+        assert_eq!(
+            short_name_of(None, "\n  Fix ticket #9\n\nThe whole ticket body"),
+            "Fix ticket #9"
+        );
+        let long = short_name_of(Some(""), &"word ".repeat(40));
+        assert_eq!(long.chars().count(), SHORT_NAME_MAX);
+        assert!(long.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn short_name_reads_the_stored_title() {
+        let pool = crate::testdb::fresh_pool().await;
+        let job = sample_job("job-1", "root-1", "open");
+        save(&pool, &job).await.unwrap();
+        assert_eq!(short_name(&pool, &job).await, "Ship it");
+
+        sqlx::query("UPDATE tree_jobs SET title = 'telegram-topicos' WHERE id = 'job-1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(short_name(&pool, &job).await, "telegram-topicos");
     }
 
     #[tokio::test]
