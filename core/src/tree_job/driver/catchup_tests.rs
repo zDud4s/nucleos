@@ -120,3 +120,16 @@ async fn the_same_failed_tests_outside_the_fix_diff_park_instead_of_a_third_fix(
         "{questions:?}"
     );
 }
+
+/// An integration branch with no ref cannot be merged from: the branch is not "behind" it, so no
+/// catch-up from a nonexistent source is queued and the fix path is left open.
+#[tokio::test]
+async fn a_feature_branch_with_no_ref_is_not_behind() {
+    const JOB: &str = "drv-no-feature-ref";
+    let fx = Fixture::new().await;
+    seed(&fx, JOB, red_branch()).await;
+    let mut job = fx.job(JOB).await;
+    let branch = job.manifest.branches["api"].clone();
+    job.manifest.feature_branch = "spec/does-not-exist".to_owned();
+    assert!(!super::catchup::behind_feature(&job, &branch).await);
+}

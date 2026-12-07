@@ -58,6 +58,13 @@ pub(super) async fn behind_feature(job: &TreeJob, branch: &Branch) -> bool {
     if feature.is_empty() {
         return false;
     }
+    // `is_ancestor` reads exit 128 (no such ref) as "not an ancestor": a feature branch with no
+    // ref must be answered "not behind" here, or a merge from a nonexistent source is queued.
+    let feature_ref = git_ref(feature);
+    let verify = ["rev-parse", "--verify", "--quiet", feature_ref.as_str()];
+    if git(&job.manifest.project_root, &verify).await.is_err() {
+        return false;
+    }
     let root = Path::new(&job.manifest.project_root);
     let deadline = std::time::Instant::now() + OPERATION_TIMEOUT;
     matches!(
@@ -90,6 +97,14 @@ pub(super) async fn catch_up(
     if let Some(id) = stored_request_id(branch, REQUEST_KEY) {
         return settle(state, job, name, node, id, parks).await;
     }
+    // `behind_feature` fails open on a missing ref, and a merge of a missing ref would conflict.
+    if let Err(reason) = crate::tree_job::feature_ref::ensure(job).await {
+        parks.push((node.to_owned(), reason));
+        return Ok(Outcome::Handled);
+    }
+    let Some(branch) = job.manifest.branches.get(name) else {
+        return Ok(Outcome::Proceed);
+    };
     if !behind_feature(job, branch).await {
         return Ok(Outcome::Proceed);
     }
@@ -176,6 +191,12 @@ async fn settle(
                 "merging {} into the branch to catch it up failed: {reason}",
                 job.manifest.feature_branch
             );
+            // A resolve-conflict run cannot merge a ref that is gone: park naming it instead.
+            if let Err(missing) = crate::tree_job::feature_ref::ensure(job).await {
+                persist(pool, job).await?;
+                parks.push((node.to_owned(), missing));
+                return Ok(Outcome::Handled);
+            }
             if merge_recovery::resolve_in_tree(state, job, name, node, &reason).await? {
                 persist(pool, job).await?;
             } else {
