@@ -1,7 +1,7 @@
 //! The daemon-side branch budget: the admission book's slots and the measured cost per layer.
 
 use crate::execution::admission::AdmissionBook;
-use crate::tree_job::model::{Manifest, TERMINAL_STATES};
+use crate::tree_job::model::Manifest;
 use serde_json::Value;
 
 /// What an unmeasured layer is assumed to cost, in GB (`seed_gb_per_layer` in the python).
@@ -127,29 +127,10 @@ fn same_root(a: &str, b: &str) -> bool {
     !a.is_empty() && norm(a) == norm(b)
 }
 
-/// The live leaves of one tree for the project-wide leaf limit: code branches in a live state,
-/// without a gate waiting on load, the root, or a parent of an unfinished or queued child. Those
-/// two only wait on children, so counting them could fill the limit for good.
+/// The live leaves of one tree for the project-wide leaf limit. It is the same count as the one of
+/// `max_live_branches_global`.
 pub fn live_leaves_in(manifest: &Manifest) -> usize {
-    let queued = manifest
-        .extra
-        .get("pending_starts")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|starts| starts.values())
-        .filter_map(|record| record["parent"].as_str());
-    let waiting: std::collections::BTreeSet<&str> = manifest
-        .branches
-        .values()
-        .filter(|branch| !TERMINAL_STATES.contains(&branch.state.as_str()))
-        .filter_map(|branch| branch.parent.as_deref())
-        .chain(queued)
-        .collect();
-    super::http::live_code_branches(manifest)
-        .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
-        .filter(|branch| branch.name != super::root::ROOT_BRANCH)
-        .filter(|branch| !waiting.contains(branch.name.as_str()))
-        .count()
+    super::slots::slot_holding_branches(manifest)
 }
 
 /// Live leaves of every tree of `project_root` in `manifests`, except the tree `skip_tree`.
@@ -166,18 +147,29 @@ pub fn live_leaves_elsewhere<'a>(
         .sum()
 }
 
-/// Live leaves across the project's other trees, read from the store. Fails open: an unreadable
-/// store counts as nothing live, so the limit never blocks on a fault.
+/// Live leaves across the project's other trees, read from the store. An unreadable store counts
+/// as the whole limit taken, so a fault never lets leaves past it.
 async fn stored_live_leaves(
     pool: &sqlx::SqlitePool,
     project_root: &str,
     skip_tree: Option<&str>,
+    only_vip: bool,
 ) -> usize {
-    let jobs = super::store::list_non_terminal(pool)
-        .await
-        .unwrap_or_default();
+    let jobs = match super::store::list_non_terminal(pool).await {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            tracing::warn!(%error, "cannot count live leaves; the project counts as full");
+            return if only_vip {
+                super::slots::vip_cap(project_root)
+            } else {
+                max_live_leaves(project_root)
+            };
+        }
+    };
     live_leaves_elsewhere(
-        jobs.iter().map(|job| &job.manifest),
+        jobs.iter()
+            .map(|job| &job.manifest)
+            .filter(|manifest| !only_vip || super::slots::is_vip(manifest)),
         project_root,
         skip_tree,
     )
@@ -189,7 +181,7 @@ pub async fn global_leaves_full(pool: &sqlx::SqlitePool, project_root: &str) -> 
     if project_root.is_empty() {
         return false;
     }
-    let live = stored_live_leaves(pool, project_root, None).await;
+    let live = stored_live_leaves(pool, project_root, None, false).await;
     live >= max_live_leaves(project_root)
 }
 
@@ -197,11 +189,44 @@ pub async fn global_leaves_full(pool: &sqlx::SqlitePool, project_root: &str) -> 
 /// fill `limit`. Docs, the root (the owner's `tree_launch` and the launchers open it) and an
 /// already refused start pass unchanged. The reason is added in front of the others.
 pub fn leaf_limit_verdict(
+    admission: Admission,
+    branch_name: &str,
+    layer: &str,
+    live: usize,
+    limit: usize,
+) -> Admission {
+    limit_verdict(
+        admission,
+        branch_name,
+        layer,
+        live,
+        limit,
+        LEAF_LIMIT_REASON,
+    )
+}
+
+/// Starts every refusal of the VIP leaf limit (`tree.max_live_vip`).
+pub const VIP_LIMIT_REASON: &str = "max_live_vip";
+
+/// [`leaf_limit_verdict`] for a VIP tree: `live` counts only VIP leaves and `limit` is
+/// `tree.max_live_vip`.
+pub fn vip_leaf_limit_verdict(
+    admission: Admission,
+    branch_name: &str,
+    layer: &str,
+    live: usize,
+    limit: usize,
+) -> Admission {
+    limit_verdict(admission, branch_name, layer, live, limit, VIP_LIMIT_REASON)
+}
+
+fn limit_verdict(
     mut admission: Admission,
     branch_name: &str,
     layer: &str,
     live: usize,
     limit: usize,
+    reason: &str,
 ) -> Admission {
     if layer == DOCS_LAYER || branch_name == super::root::ROOT_BRANCH || live < limit {
         return admission;
@@ -209,11 +234,11 @@ pub fn leaf_limit_verdict(
     admission.reasons.insert(
         0,
         format!(
-            "{LEAF_LIMIT_REASON}: {live} leaves are live across the project's trees, the limit is {limit}"
+            "{reason}: {live} leaves are live across the project's trees, the limit is {limit}"
         ),
     );
     // A leaf that ends frees the limit, so it alone is a wait; a refusal that was already not
-    // waitable (the per-tree cap) stays so.
+    // waitable stays so.
     admission.waitable = admission.admit || admission.waitable;
     admission.admit = false;
     admission.disk_only = false;
@@ -232,8 +257,14 @@ pub async fn global_leaf_gate(
     if layer == DOCS_LAYER || branch_name == super::root::ROOT_BRANCH {
         return admission;
     }
-    let others = stored_live_leaves(pool, &manifest.project_root, Some(&manifest.tree_id)).await;
-    let live = others + live_leaves_in(manifest);
+    let vip = super::slots::is_vip(manifest);
+    let others =
+        stored_live_leaves(pool, &manifest.project_root, Some(&manifest.tree_id), vip).await;
+    let live = others.saturating_add(live_leaves_in(manifest));
+    if vip {
+        let limit = super::slots::vip_cap(&manifest.project_root);
+        return vip_leaf_limit_verdict(admission, branch_name, layer, live, limit);
+    }
     let limit = max_live_leaves(&manifest.project_root);
     leaf_limit_verdict(admission, branch_name, layer, live, limit)
 }
@@ -595,6 +626,39 @@ mod tests {
     }
 
     #[test]
+    fn only_working_states_hold_a_leaf() {
+        let mut tree = tree_with_leaves("t1", PROJECT, 0);
+        for state in [
+            "open",
+            "green",
+            "red",
+            "reviewing",
+            "queued",
+            "parked",
+            "building",
+            "gating",
+            "fixing",
+        ] {
+            let mut branch = crate::tree_job::model::Branch::new(state, &[], LAYER, None);
+            branch.state = state.to_owned();
+            tree.branches.insert(state.to_owned(), branch);
+        }
+
+        assert_eq!(live_leaves_in(&tree), 3);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_store_counts_the_project_as_full() {
+        let pool = crate::testdb::fresh_pool().await;
+        pool.close().await;
+        let root = "C:/Projects/unreadable-store";
+
+        assert!(global_leaves_full(&pool, root).await);
+        let live = crate::tree_job::slots::project_live_branches(&pool, root).await;
+        assert!(live >= crate::tree_job::slots::global_cap(root));
+    }
+
+    #[test]
     fn a_leaf_in_one_tree_waits_when_other_trees_fill_the_global_limit() {
         // Each tree is under the per-tree cap of 4; together they hold 4.
         let live = live_leaves_in(&tree_with_leaves("t2", PROJECT, 2))
@@ -616,6 +680,27 @@ mod tests {
         let verdict = leaf_limit_verdict(refused, "next", LAYER, 4, 4);
 
         assert!(!verdict.waitable);
+    }
+
+    #[test]
+    fn a_vip_leaf_is_refused_only_at_the_vip_limit_with_its_own_reason() {
+        let admitted_below = vip_leaf_limit_verdict(admitted(), "next", LAYER, 3, 4);
+        let refused = vip_leaf_limit_verdict(admitted(), "next", LAYER, 4, 4);
+
+        assert_eq!(admitted_below, admitted());
+        assert!(!refused.admit);
+        assert!(refused.waitable);
+        assert!(refused.reasons[0].starts_with(VIP_LIMIT_REASON));
+        assert!(!refused.reasons[0].starts_with(LEAF_LIMIT_REASON));
+    }
+
+    #[test]
+    fn the_vip_limit_leaves_the_root_and_docs_alone() {
+        let root =
+            vip_leaf_limit_verdict(admitted(), crate::tree_job::root::ROOT_BRANCH, LAYER, 9, 4);
+        let docs = vip_leaf_limit_verdict(admitted(), "notes", "docs", 9, 4);
+
+        assert!(root.admit && docs.admit);
     }
 
     #[test]

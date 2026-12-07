@@ -260,6 +260,16 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                             .as_ref()
                             .map(|branch| branch.as_str())
                             .filter(|branch| *branch == target.as_str());
+                        // Master moved since this resolution was gated, and the merge is clean:
+                        // the scope gate also measures the files master changed meanwhile.
+                        let moved = master_delta(
+                            self.pool.as_ref(),
+                            request,
+                            project_root,
+                            &computed.old,
+                            deadline,
+                        )
+                        .await;
                         let measured = match gate_the_merge_into(
                             self.pool.as_ref(),
                             request.id,
@@ -272,6 +282,7 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                             self.verify.as_ref(),
                             !steps.is_empty() && lands_on_the_integration_branch(request, target),
                             Some(target.as_str()),
+                            &moved,
                         )
                         .await
                         {
@@ -360,6 +371,20 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                 fetch(project_root, remote.as_str(), deadline).await
             }
             crate::execution::vcs::Op::BranchDelete { branch } => {
+                if let Some(pool) = self.pool.as_ref()
+                    && let Some(reason) = crate::execution::land::delete_refusal(
+                        pool,
+                        &request.project_id,
+                        branch.as_str(),
+                    )
+                    .await
+                {
+                    return Outcome::Failed {
+                        reason,
+                        exit_code: None,
+                        output_tail: String::new(),
+                    };
+                }
                 let judged_against = request
                     .integration_branch
                     .as_ref()
@@ -856,6 +881,7 @@ pub(super) async fn gate_the_merge(
         verify,
         steps_apply,
         land_target,
+        &MasterDelta::Unmoved,
     )
     .await
 }
@@ -876,6 +902,7 @@ pub(super) async fn gate_the_merge_into(
     verify: Option<&std::sync::Arc<crate::verify::exec::Executor>>,
     steps_apply: bool,
     merge_target: Option<&str>,
+    moved: &MasterDelta,
 ) -> Result<MergeGate, Outcome> {
     let refuse = |reason: String| Outcome::Failed {
         reason,
@@ -929,16 +956,39 @@ pub(super) async fn gate_the_merge_into(
                 vcs_request_id = request_id,
                 "the merge carries no test map the project root vouches for (absent, invalid, or the map or a script its groups run differs from the root's copy); measuring with the full gate"
             );
+        } else if let Some(pool) = pool
+            && crate::verify::cover_for_merge(pool, project_id, integration).await
+        {
+            tracing::info!(
+                vcs_request_id = request_id,
+                "this exact tree already has a green scope verification from the merge's base; not measuring it again"
+            );
+            return Ok(MergeGate::Scope);
+        } else if matches!(moved, MasterDelta::Wide) {
+            tracing::info!(
+                vcs_request_id = request_id,
+                "master moved too far (or unreadably) since this branch was gated; measuring with the full gate"
+            );
         } else {
-            let (ticket, verdict) = crate::verify::gate_scope_ticketed(
+            // A clean merge onto a moved master: the branch's own diff plus the files master changed
+            // meanwhile, so what the new master commits broke in the branch's territory is measured.
+            let extra: &[String] = match moved {
+                MasterDelta::Files(files) => files,
+                MasterDelta::Unmoved | MasterDelta::Wide => &[],
+            };
+            let (ticket, verdict) = crate::verify::gate_scope_with_files(
                 executor,
                 crate::verify::Caller::Merge(request_id),
                 integration,
                 scope_wait,
+                extra,
             )
             .await;
             match verdict {
                 crate::verify::ScopeVerdict::Measured(crate::gate::GateOutcome::Passed)
+                // `NothingRan` also stands on a moved master: the planner selects no unit only when
+                // no group claims a changed path and none is unclaimed (docs-only), and an unclaimed
+                // path widens to every group instead, so the master delta cannot hide a failure.
                 | crate::verify::ScopeVerdict::NothingRan => return Ok(MergeGate::Scope),
                 crate::verify::ScopeVerdict::Measured(crate::gate::GateOutcome::Failed {
                     exit_code,

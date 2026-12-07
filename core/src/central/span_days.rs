@@ -69,7 +69,7 @@ span_day_forms!(
            AND sp.started_at < ?2 AND sp.ended_at > ?1
            AND min(sp.ended_at, ?2) > substr(sp.started_at, 1, 10) || 'T00:00:00.000Z'",
     " AND ss.project_id = ?3",
-    " AND ss.session_id = ?3",
+    " AND sp.session_id = ?3",
     "
          GROUP BY 1, 2, 3, 4, 5, 6, 7
      ),
@@ -135,7 +135,25 @@ pub fn bucket_of(prompt: i64, thresholds: &[u64]) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::bucket_of;
+    use super::{SPAN_DAY_SESSION_SQL, bucket_of};
+
+    #[tokio::test]
+    async fn the_session_read_goes_through_the_session_index() {
+        let pool = crate::testdb::fresh_pool().await;
+        let sql = format!("EXPLAIN QUERY PLAN {SPAN_DAY_SESSION_SQL}");
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind("2026-10-01T00:00:00.000Z")
+            .bind("2026-10-08T00:00:00.000Z")
+            .bind("s1")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.3.contains("idx_devtime_spans_session")),
+            "{plan:?}"
+        );
+    }
 
     #[test]
     fn a_prompt_reaches_every_threshold_at_or_below_it() {

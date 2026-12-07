@@ -32,8 +32,7 @@ import {
   type FeedFilters,
   type FeedSeen,
 } from "../data/feed";
-import { buildSequences, type FeedSequence } from "../lib/sequences";
-import { feedGravityCounts } from "../ui/lanes";
+import { buildSequences, sequenceGravityCounts, type FeedSequence } from "../lib/sequences";
 import { clockText } from "../lib/when";
 import {
   QUIET_GAP,
@@ -399,7 +398,7 @@ export function Feed() {
 
   const now = useFeedNow(searching ? found.data : timeline.data);
   const lookedAt = lookedAtOf(snapshot);
-  const counts = feedGravityCounts(entries);
+  const counts = sequenceGravityCounts(sequences);
 
   const headline = searching
     ? searchHeadline(found.data, filters)

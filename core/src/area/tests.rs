@@ -562,6 +562,13 @@ async fn short_principles_stop_at_the_top_eight() {
     // 8 bodies plus the titles of the 22 remaining.
     assert_eq!(block.text.matches("\n- p").count(), 30);
     assert_eq!(block.text.matches(": short body").count(), AREA_TOP_N);
+    let index = block
+        .text
+        .split_once("More principles (titles only):")
+        .unwrap()
+        .1;
+    assert_eq!(index.matches("\n- p").count(), 22);
+    assert!(!index.contains(':'));
 }
 
 /// F2 acceptance: 30 permanent give exactly the 8 strongest, an index of 22 and at most 3 trial
