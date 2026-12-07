@@ -35,6 +35,10 @@ use super::node_run::{self, NodeRunError};
 use super::open::{self, OpenError};
 use super::partition::Kind;
 use super::pending_start::queue_for_room;
+pub(super) use super::pending_start::{
+    GENERATION_KEY, current_generation, heal_pending_decision, pending_decision_id,
+};
+use super::pending_start::{ask_for_pending, set_decision_id};
 use super::start_log::{self, StartShape};
 use super::store::{self, StoreError, launch_recovering};
 use crate::auth::Scope;
@@ -45,7 +49,7 @@ use crate::tree_cost::budget::{self, Permit};
 use crate::work_nodes::{self, NodeError, NodeLimits, OpenArgs};
 
 /// The layer of a branch started without one (`root.rs` makes the first branch a `code` one).
-const DEFAULT_LAYER: &str = "code";
+pub(super) const DEFAULT_LAYER: &str = "code";
 /// A tree branch's agent acts in its own worktree, so it is a worktree run (never `shadow`, which
 /// launches in plan mode).
 const LAUNCH_MODE: &str = "worktree";
@@ -300,6 +304,7 @@ async fn find_or_open_node(
     paths: &[String],
     pointers: &[String],
     kind: Kind,
+    parent_waits_for_it: bool,
 ) -> Result<(String, bool), Refusal> {
     let lock = job_lock(job_id);
     let _guard = lock.lock().await;
@@ -312,6 +317,8 @@ async fn find_or_open_node(
     // may still wait for its base: the driver's replay (and the owner's start) must still reach it.
     let links = work_nodes::OpenLinks {
         parent_may_be_done: caller == root_id,
+        // A parent branch parked waiting for this very child has closed its node `blocked`.
+        parent_may_be_blocked: parent_waits_for_it,
         ..work_nodes::OpenLinks::default()
     };
     let opened = work_nodes::open_linked(
@@ -478,107 +485,6 @@ pub(super) async fn remember_pending_start(
     {
         tracing::warn!(%error, job = job_id, branch = name, "could not store a pending start's decision id");
     }
-}
-
-/// `manifest.extra` key counting how many pending records of a branch were consumed, plus one: the
-/// generation the next record is written under.
-pub(super) const GENERATION_KEY: &str = "pending_start_generation";
-
-/// The generation a pending record written now gets: the manifest's counter, 1 when it has none.
-pub(super) fn current_generation(extra: &std::collections::BTreeMap<String, Value>) -> u64 {
-    extra
-        .get(GENERATION_KEY)
-        .and_then(Value::as_u64)
-        .unwrap_or(1)
-}
-
-/// The id of the decision that tells the owner a pending start waits: fixed by job, branch name and
-/// generation, so an ask whose id never reached the record is found again, not made twice, while a
-/// later refusal of the same branch (a new generation) is a new question.
-pub(super) fn pending_decision_id(job_id: &str, name: &str, generation: u64) -> String {
-    format!("pending-{job_id}-{name}-{generation}")
-}
-
-/// Opens (insert-or-ignore) the decision of a pending start and returns its id.
-async fn ask_for_pending(
-    pool: &sqlx::SqlitePool,
-    job_id: &str,
-    name: &str,
-    generation: u64,
-    caller: &str,
-    layer: &str,
-) -> Result<String, String> {
-    let question = format!(
-        "Branch {name} (layer {layer}) waits for disk space and starts by itself once there is room."
-    );
-    super::decisions::ask_pending_with_id(
-        pool,
-        job_id,
-        caller,
-        &question,
-        &pending_decision_id(job_id, name, generation),
-    )
-    .await
-    .map(|asked| asked.id)
-    .map_err(|e| e.to_string())
-}
-
-/// Writes `id` as the `decision_id` of the pending record of `name`. False when there is no record.
-fn set_decision_id(job: &mut store::TreeJob, name: &str, id: &str) -> bool {
-    let record = job
-        .manifest
-        .extra
-        .get_mut("pending_starts")
-        .and_then(|held| held.get_mut(name))
-        .and_then(Value::as_object_mut);
-    match record {
-        Some(record) => {
-            record.insert("decision_id".to_owned(), json!(id));
-            job.updated_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-            true
-        }
-        None => false,
-    }
-}
-
-/// A pending record with no `decision_id` (a crash between the record and the ask, or the ask and
-/// the id) asks now, once, and stores the id. Under the job's lock, from a fresh read; the caller
-/// must not hold it. A record that is gone or already has an id is left alone.
-pub(super) async fn heal_pending_decision(
-    state: &AppState,
-    job_id: &str,
-    name: &str,
-) -> Result<(), String> {
-    let lock = job_lock(job_id);
-    let _guard = lock.lock().await;
-    let Some(mut job) = store::load(&state.pool, job_id)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(());
-    };
-    let Some(record) = job
-        .manifest
-        .extra
-        .get("pending_starts")
-        .and_then(|held| held.get(name))
-    else {
-        return Ok(());
-    };
-    if record["decision_id"].as_str().is_some() {
-        return Ok(());
-    }
-    let caller = record["caller"].as_str().unwrap_or_default().to_owned();
-    let layer = record["layer"].as_str().unwrap_or(DEFAULT_LAYER).to_owned();
-    // The record's own generation; one written before generations existed is generation 1.
-    let generation = record["generation"].as_u64().unwrap_or(1);
-    let id = ask_for_pending(&state.pool, job_id, name, generation, &caller, &layer).await?;
-    if set_decision_id(&mut job, name, &id) {
-        store::update(&state.pool, &job)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
 /// [`start_pending_status`] with the refusal folded into one string, for tests that only need to
@@ -936,6 +842,44 @@ async fn start_branch(
     {
         Ok(added) => added,
         Err((status, Json(refusal))) => {
+            // Only an admission refusal carries `reasons`. A branch whose base has not merged could
+            // not open yet anyway, so no cap refuses it, waitable or not: it waits for its base, as
+            // one that was added does below, and the replay asks for room then.
+            if status == StatusCode::CONFLICT
+                && refusal["reasons"].is_array()
+                && layer != "docs"
+                && let Some(base) = base.as_deref()
+                && job
+                    .manifest
+                    .branches
+                    .get(base)
+                    .is_some_and(|base| !matches!(base.state.as_str(), "merged" | "dropped"))
+            {
+                let pending = PendingStart {
+                    caller: &caller,
+                    goal: &goal,
+                    prompt: &prompt,
+                    paths: &paths,
+                    pointers: &pointers,
+                    layer: &layer,
+                    base: Some(base),
+                    waits_for_base: Some(base),
+                    congestion: false,
+                    kind: requested,
+                    estimate,
+                    parent: parent.as_deref(),
+                };
+                remember_pending_start(&state, &id, &name, &pending).await;
+                return Ok(Json(with_shape(
+                    json!({
+                        "branch": name,
+                        "queued": true,
+                        "waiting_for": base,
+                        "replayed": false,
+                    }),
+                    &shape_json,
+                )));
+            }
             // Admission refused it for a slot or the disk, which clear by themselves: the start is
             // queued (FIFO) and the driver replays it when there is room. It is a wait, not a
             // refusal: it answers 200 and is not recorded as a start refusal.
@@ -1083,6 +1027,9 @@ async fn start_branch(
                 &paths,
                 &pointers,
                 kind,
+                parent.as_deref().is_some_and(|parent| {
+                    super::engine::parent_waits_for_child(&job.manifest, parent, &name)
+                }),
             )
             .await;
             if opened.is_err() {
@@ -1767,14 +1714,24 @@ mod tests {
         assert_eq!(count(&state, "work_nodes").await, nodes);
 
         // Still full: the record stays and no start is announced.
-        let feed = count(&state, "feed").await;
+        // Only the pending-start announcements: the root run's own lines (its fake run ends on a
+        // timer, so one may land while this sweep runs) are none of this test's business.
+        let announced = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM feed WHERE kind = 'work_tree_pending'",
+            )
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+        };
+        let feed = announced().await;
         crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
             .await
             .unwrap();
         let mut job = job_of(&state).await;
         assert!(job.manifest.extra["pending_starts"]["late"].is_object());
         assert!(!job.manifest.branches.contains_key("late"));
-        assert_eq!(count(&state, "feed").await, feed);
+        assert_eq!(announced().await, feed);
 
         // The leaves end: the replay starts the branch.
         for name in fillers {
@@ -1871,6 +1828,83 @@ mod tests {
             &["filler"],
         )
         .await;
+    }
+
+    /// A based branch cannot open before its base merges, so full caps (the per-tree one, which
+    /// is not waitable, and the leaf limit) do not refuse it.
+    #[tokio::test]
+    async fn a_based_start_under_full_caps_waits_for_its_base() {
+        let (state, app, caller, repo) = tree().await;
+        std::fs::write(
+            repo.path.join(".nucleos/workflow/speed.yaml"),
+            "tree:\n  floor_gb: 0\n  max_live_branches: 2\n  max_live_branches_global: 12\n  max_live_leaves: 2\n",
+        )
+        .unwrap();
+        let mut job = job_of(&state).await;
+        for name in ["css-split", "filler"] {
+            let mut filler = crate::tree_job::model::Branch::new(name, &[], "core", None);
+            filler.state = "building".to_owned();
+            job.manifest.branches.insert(name.to_owned(), filler);
+        }
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        let nodes = count(&state, "work_nodes").await;
+
+        let body = with(
+            code_body(&caller, "frame", "Build frame", &["frame/**"]),
+            "base",
+            json!("css-split"),
+        );
+        let (status, queued) = post(&app, &uri(), body).await;
+        assert_eq!(status, StatusCode::OK, "{queued:?}");
+        assert_eq!(queued["queued"], true, "{queued:?}");
+        assert_eq!(queued["waiting_for"], "css-split", "{queued:?}");
+        assert_eq!(count(&state, "work_nodes").await, nodes);
+        let mut job = job_of(&state).await;
+        let record = &job.manifest.extra["pending_starts"]["frame"];
+        assert_eq!(record["waits_for_base"], "css-split", "{record:?}");
+        assert_ne!(record["congestion"], true, "{record:?}");
+        assert!(!job.manifest.branches.contains_key("frame"));
+        assert!(
+            !job.manifest
+                .extra
+                .contains_key(crate::tree_job::start_log::REFUSALS_KEY)
+        );
+
+        // The base merges but another leaf took its room: the start stays pending, asking nothing.
+        job.manifest.branches.get_mut("css-split").unwrap().state = "merged".to_owned();
+        let mut other = crate::tree_job::model::Branch::new("other", &[], "core", None);
+        other.state = "building".to_owned();
+        job.manifest.branches.insert("other".to_owned(), other);
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
+            .await
+            .unwrap();
+        let mut job = job_of(&state).await;
+        assert!(job.manifest.extra["pending_starts"]["frame"].is_object());
+        assert!(!job.manifest.branches.contains_key("frame"));
+        assert_eq!(count(&state, "decisions").await, 0);
+
+        // Room frees: the replay starts the branch.
+        for name in ["filler", "other"] {
+            job.manifest.branches.get_mut(name).unwrap().state = "merged".to_owned();
+        }
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
+            .await
+            .unwrap();
+        let job = job_of(&state).await;
+        assert!(
+            job.manifest.branches.contains_key("frame"),
+            "{:?}",
+            job.manifest.branches.keys()
+        );
+        assert!(!job.manifest.extra.contains_key("pending_starts"));
     }
 
     /// Sets the tree's budget row, keyed on its root node id, as `PUT /trees/{id}/budget` does.
@@ -2708,6 +2742,51 @@ mod tests {
                 .contains("notes")
         );
         assert!(job.manifest.branches["notes"].node_id.is_some());
+    }
+
+    /// A node opened for a branch that was dropped before it was bound to it stays `running`, but
+    /// it holds no paths: a new sibling may start on the same ones.
+    #[tokio::test]
+    async fn a_node_of_a_branch_dropped_before_binding_stops_holding_its_paths() {
+        let (state, app, caller, _repo) = tree().await;
+        ghost(&state, &app, Some(&caller), "first", &["core/first/**"]).await;
+        // The node an earlier start opened (step 3) before its binding (step 4) failed.
+        let leaked = work_nodes::open_linked(
+            &state.pool,
+            None,
+            &NodeLimits::default(),
+            &OpenArgs {
+                parent_id: Some(caller.clone()),
+                kind: "leaf".to_owned(),
+                title: "first".to_owned(),
+                goal: "Build it".to_owned(),
+                owned_paths: vec!["core/first/**".to_owned()],
+                ..OpenArgs::default()
+            },
+            work_nodes::OpenLinks::default(),
+        )
+        .await
+        .unwrap();
+        // The branch is dropped while still unbound. (A start's own ghost sweep would keep it, as
+        // it keeps a branch whose node a crashed start made: that node is found again, not leaked.)
+        let mut job = job_of(&state).await;
+        job.manifest.branches.get_mut("first").unwrap().state = "dropped".to_owned();
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+
+        let (status, started) = post(
+            &app,
+            &uri(),
+            code_body(&caller, "second", "Build it", &["core/first/**"]),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{started:?}");
+        let job = job_of(&state).await;
+        assert_eq!(job.manifest.branches["first"].state, "dropped");
+        assert!(job.manifest.branches["first"].node_id.is_none());
+        assert_ne!(started["node_id"].as_str(), Some(leaked.id.as_str()));
     }
 
     /// A tree with room for one leaf (the root is no leaf and takes no slot), so a single leftover fills it.

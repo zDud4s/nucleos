@@ -250,10 +250,11 @@ fn waiting_parents(manifest: &Manifest) -> BTreeSet<&str> {
         .collect()
 }
 
-/// Live leaves of `manifest` that may hold a slot: the root only plans and delegates, so it is not a
+/// Live leaves of `manifest` that hold a slot: the root only plans and delegates, so it is not a
 /// leaf, an orchestrator that only waits for its live children builds nothing (counting it would
-/// deadlock a nested tree), and a gate waiting out a load backoff runs nothing. Whether such a leaf
-/// really consumes anything is [`consumes_capacity`]. Both project caps count with this.
+/// deadlock a nested tree), and a gate waiting out a load backoff runs nothing. A just-opened branch
+/// still waiting for its node is [`reserved`] and holds its slot. Whether a candidate really
+/// consumes anything is [`consumes_capacity`]. Both project caps count with this.
 pub(crate) fn slot_candidates(manifest: &Manifest) -> Vec<&Branch> {
     let parents = waiting_parents(manifest);
     live_code_branches(manifest)
@@ -264,7 +265,7 @@ pub(crate) fn slot_candidates(manifest: &Manifest) -> Vec<&Branch> {
         .collect()
 }
 
-/// [`slot_candidates`] counted, with no look at the database.
+/// [`slot_candidates`] counted, with no look at the database. The per-tree and sync counts use this.
 pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
     slot_candidates(manifest).len()
 }
@@ -302,7 +303,9 @@ async fn node_has_live_run(pool: &sqlx::SqlitePool, node_id: &str) -> bool {
     status.is_some_and(|status| status == "queued" || LIVE_RUN_STATUSES.contains(&status.as_str()))
 }
 
-/// Whether any verify ticket the branch's gate holds exists and is not done yet.
+/// Whether any verify ticket the branch's gate holds exists, is not done yet and has begun: a
+/// ticket whose units are all still queued in the broker runs nothing, so it holds no slot (it
+/// may queue for hours and would fill the cap while nothing starts).
 async fn gate_in_flight(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
     for key in super::gate::TICKET_KEYS {
         let Some(id) = branch
@@ -316,6 +319,7 @@ async fn gate_in_flight(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
         // Read-only: classifying would let a mere count inherit results.
         if let Ok(Some((ticket, _))) = crate::verify::read_ticket_with(pool, None, id, false).await
             && !ticket.done
+            && !(ticket.progress.queued > 0 && ticket.progress.running.is_empty())
         {
             return true;
         }
