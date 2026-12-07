@@ -19,10 +19,11 @@ pub(super) const MASTER_MOVED_KEY: &str = "land_master_moved";
 /// counter of the failure can compare it with what landed since.
 pub(super) const FAILED_REQUEST_KEY: &str = "land_failed_id";
 
-/// `status, settled_at, from_resolution, resolution_run_id, resolution_attempts` of a vcs request.
+/// A `vcs_requests` row as `resolver_owns` reads it: status, settled_at, from_resolution,
+/// resolution_run_id, resolution_attempts.
 type RequestRow = (String, Option<String>, i64, Option<i64>, i64);
-/// `status, gate_status, successor_run_id` of a run.
-type RunRow = (String, Option<String>, Option<i64>);
+/// A `runs` row as `resolver_owns` reads it: status, gate_status, successor_run_id.
+type RunEndRow = (String, Option<String>, Option<i64>);
 
 /// Whether the resolver loop still owns the request: a resolution run is live, or the loop will
 /// mint (or release for) another attempt. The tree driver then keeps waiting and neither starts
@@ -51,7 +52,7 @@ pub(super) async fn resolver_owns(pool: &SqlitePool, request: i64) -> bool {
     let Some(run) = run else {
         return attempts > 0 && attempts < MAX_RESOLUTION_ATTEMPTS;
     };
-    let ended: sqlx::Result<Option<RunRow>> =
+    let ended: sqlx::Result<Option<RunEndRow>> =
         sqlx::query_as("SELECT status, gate_status, successor_run_id FROM runs WHERE id = ?")
             .bind(run)
             .fetch_optional(pool)
