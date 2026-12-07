@@ -3028,6 +3028,18 @@ def _watch_phase(stats: dict, cb, stop: threading.Event) -> None:
             return
 
 
+def _add_cache_env(env: dict) -> None:
+    """Add the daemon-written cache relocation env (heavy_pool_cap) for keys `env` does not set,
+    unless the project around the cwd opted out. Fail-open: on any error env is untouched."""
+    try:
+        cap = _pool_cap_module()
+        if cap.project_opt_out(Path.cwd()):
+            return
+        env.update(cap.cache_env(cap.load_config(_dev_home()), env))
+    except Exception:
+        pass
+
+
 def run_child(argv: list[str], env: dict | None, job, low: bool = False,
               progress: Path | None = None, yield_check=None,
               on_test_phase=None, tap=None, facts=None, held_dir: Path | None = None,
@@ -3040,6 +3052,8 @@ def run_child(argv: list[str], env: dict | None, job, low: bool = False,
     path, a child whose tree stops using CPU is killed and the exit is EXIT_STALLED (see
     _watch_stall): the exit comes from here because the killed tree's own says nothing."""
     stats = _new_stats()
+    if env is not None:
+        _add_cache_env(env)
     if tap is not None:
         stats["tap"] = tap  # called with every output segment (heavy_failfirst)
     if facts is not None:
@@ -3837,6 +3851,73 @@ def release_slot(directory: Path, lease) -> None:
             _write_slot(directory, k, new)
     except Exception as exc:
         sys.stderr.write(f"heavy: could not release the target slot: {exc}\n")
+        return
+    try:
+        _enforce_pool_cap(directory)
+    except Exception as exc:
+        sys.stderr.write(f"heavy: pool cap not enforced: {exc}\n")
+
+
+def _pool_cap_module():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import heavy_pool_cap  # type: ignore
+
+    return heavy_pool_cap
+
+
+def _enforce_pool_cap(directory: Path) -> None:
+    """Empty unleased target slots over the daemon-written caps (heavy_pool_cap). Runs at most
+    every NUCLEOS_HEAVY_POOL_CAP_EVERY_S seconds (default 600): sizing the slots walks every
+    file in them. Skipped when the state dir was overridden but the td root was not: then the
+    slot records read here do not describe the slots there (a test's temp state over the
+    machine's real pool), and a slot leased elsewhere would look free."""
+    if os.environ.get("NUCLEOS_HEAVY_DIR") and not os.environ.get("NUCLEOS_HEAVY_TD_ROOT"):
+        return
+    every = _env_float("NUCLEOS_HEAVY_POOL_CAP_EVERY_S", 600.0)
+    stamp = directory / "pool-cap.stamp"
+    try:
+        if every > 0 and time.time() - stamp.stat().st_mtime < every:
+            return
+    except OSError:
+        pass
+    stamp.write_text(str(time.time()), encoding="utf-8")
+    cap = _pool_cap_module()
+    cfg = cap.load_config(_dev_home())
+    root = _td_root()
+    ks = sorted(cap.slot_dirs(root))
+    leased: set[int] = set()
+    last_used: dict[int, float] = {}
+    with Mutex(directory):
+        for k in ks:
+            rec = _read_slot(directory, k)
+            if _slot_busy(rec):
+                leased.add(k)
+            last_used[k] = max(float(rec.get("acquired") or 0), float(rec.get("released") or 0))
+
+    def claim(k: int) -> bool:
+        # Lease the slot to this process while it is emptied, so nobody builds into it meanwhile.
+        with Mutex(directory):
+            rec = _read_slot(directory, k)
+            if _slot_busy(rec):
+                return False
+            me = os.getpid()
+            (directory / "target-slots").mkdir(parents=True, exist_ok=True)
+            _write_slot(directory, k, {"pid": me, "ctime": proc_identity(me)[1],
+                                       "last_worktree": None, "acquired": rec.get("acquired")})
+        return True
+
+    def unclaim(k: int) -> None:
+        # Empty now: it ranks as never used, and no fingerprint vouches for its old artifacts.
+        registry_forget(directory, _real(slot_dir(k)))
+        with Mutex(directory):
+            _write_slot(directory, k, {"pid": None, "last_worktree": None,
+                                       "released": time.time()})
+
+    for line in cap.enforce(root, leased, cfg, last_used=last_used, claim=claim,
+                            unclaim=unclaim):
+        sys.stderr.write(f"heavy: pool cap: {line}\n")
 
 
 def prepare_slot(directory: Path, lease, worktree: str, program: str, cwd: str,
