@@ -255,7 +255,7 @@ export function AreaRow({ row, controls }: { row: AreaRowView; controls?: RowCon
       </div>
       <dl className="areas-values">
         <Value name="Shown" value={row.shown_count} />
-        <Value name="Green" value={row.green_count} />
+        {!row.trial && <Value name="Green" value={row.green_count} />}
         <Value name="Outcome" value={row.outcome_count} />
         {row.trial && <Value name="Gain" value={gainLabel(row.exam)} />}
       </dl>

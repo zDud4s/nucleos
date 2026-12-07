@@ -411,6 +411,14 @@ async fn run_due_expires_a_loser() {
         .await,
         1
     );
+    let note: String = sqlx::query_scalar(
+        "SELECT note FROM knowledge_events WHERE knowledge_id = ? AND to_status = 'expired'",
+    )
+    .bind(k)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(note.starts_with("exam: "), "{note}");
 }
 
 #[tokio::test]
