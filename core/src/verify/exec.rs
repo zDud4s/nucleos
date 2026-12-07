@@ -2877,20 +2877,18 @@ mod tests {
         let (argv, via) = unit_argv_for(&[], &unit, wt.path(), 7, true);
         assert!(via);
         assert_eq!(
-            argv[..9],
+            argv[..7],
             strings(&[
                 "python",
                 "scripts/heavy.py",
                 "--agent",
                 "verify-unit-7",
-                "--wait-max",
-                "3600",
                 "--prio",
                 "-1",
                 "--"
             ])[..]
         );
-        assert_eq!(argv[9..], unit[..]);
+        assert_eq!(argv[7..], unit[..]);
         // A configured prefix is the machine's own and stays as it is.
         let prefix = strings(&["python", "heavy.py", "--"]);
         let (argv, _) = unit_argv_for(&prefix, &unit, wt.path(), 7, true);
