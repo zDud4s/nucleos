@@ -371,6 +371,20 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                 fetch(project_root, remote.as_str(), deadline).await
             }
             crate::execution::vcs::Op::BranchDelete { branch } => {
+                if let Some(pool) = self.pool.as_ref()
+                    && let Some(reason) = crate::execution::land::delete_refusal(
+                        pool,
+                        &request.project_id,
+                        branch.as_str(),
+                    )
+                    .await
+                {
+                    return Outcome::Failed {
+                        reason,
+                        exit_code: None,
+                        output_tail: String::new(),
+                    };
+                }
                 let judged_against = request
                     .integration_branch
                     .as_ref()
@@ -942,6 +956,14 @@ pub(super) async fn gate_the_merge_into(
                 vcs_request_id = request_id,
                 "the merge carries no test map the project root vouches for (absent, invalid, or the map or a script its groups run differs from the root's copy); measuring with the full gate"
             );
+        } else if let Some(pool) = pool
+            && crate::verify::cover_for_merge(pool, project_id, integration).await
+        {
+            tracing::info!(
+                vcs_request_id = request_id,
+                "this exact tree already has a green scope verification from the merge's base; not measuring it again"
+            );
+            return Ok(MergeGate::Scope);
         } else if matches!(moved, MasterDelta::Wide) {
             tracing::info!(
                 vcs_request_id = request_id,
