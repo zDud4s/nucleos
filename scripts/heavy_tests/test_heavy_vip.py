@@ -46,6 +46,7 @@ class VipFit(unittest.TestCase):
         for k in ("NUCLEOS_HEAVY_SUITE_CAP", "NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS",
                   "NUCLEOS_HEAVY_DISK_BUSY_PCT"):
             os.environ.pop(k, None)
+        os.environ["NUCLEOS_HEAVY_SUITE_CAP"] = "3"
 
     def test_admitted_at_max_jobs_but_not_above(self):
         self.assertFalse(fit(12)[0])
