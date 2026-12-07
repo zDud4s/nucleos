@@ -145,6 +145,11 @@ async fn a_master_commit_made_after_the_tree_started_reaches_the_leaf_on_catch_u
     let workflow = fx.repo.join(".nucleos/workflow");
     std::fs::create_dir_all(&workflow).unwrap();
     std::fs::write(workflow.join("speed.yaml"), "tree:\n  base_branch: master\n").unwrap();
+    // `commit_file` stages everything: without this the config would be committed on master and
+    // vanish from the working tree on the checkout back, or collide with the later merge.
+    let exclude = fx.repo.join(".git/info/exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(&exclude, "/.nucleos/\n").unwrap();
     assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
     commit_file(&fx.repo, "master-fix.txt", "fixed on master\n", "master fix");
     assert!(git_in(&fx.repo, &["checkout", "-q", "feat/tree"]));
