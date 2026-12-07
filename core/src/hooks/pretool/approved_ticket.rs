@@ -65,6 +65,18 @@ async fn approving_ticket(
         .filter(|(_, path)| classifier::same_approved_path(path, target))
         .map(|(ticket, _)| ticket)
         .collect();
+    bound_ticket(pool, run_id, project_id, &listed).await
+}
+
+/// The live ticket among `listed` that is bound to the run or its tree: held by the run, by its
+/// job or by a tree it belongs to, or named in that tree's goal. A ticket still being probed never
+/// counts. Shared with the leaf's sibling merge (`own_merge`).
+pub(super) async fn bound_ticket(
+    pool: &sqlx::SqlitePool,
+    run_id: i64,
+    project_id: &str,
+    listed: &[i64],
+) -> Result<Option<i64>, Box<dyn std::error::Error + Send + Sync>> {
     if listed.is_empty() {
         return Ok(None);
     }
