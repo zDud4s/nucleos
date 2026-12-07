@@ -1097,6 +1097,15 @@ async fn create_run_with_policy(
         }
         mcp
     });
+    let mut child_env = run_env(
+        &daemon_token,
+        id,
+        node_artifacts.as_deref(),
+        crate::speed::Capacity::solo(),
+    );
+    if let Some(root) = cwd.as_deref() {
+        crate::resources::caches::apply_project_opt_out(&mut child_env, std::path::Path::new(root));
+    }
     spawn_run(
         state,
         runner,
@@ -1112,12 +1121,7 @@ async fn create_run_with_policy(
         gate_config,
         max_attempts,
         tool_policy,
-        run_env(
-            &daemon_token,
-            id,
-            node_artifacts.as_deref(),
-            crate::speed::Capacity::solo(),
-        ),
+        child_env,
         steerable,
         run_timeout_for_mode(state.run_timeout, mode),
         progress_timeout_for_mode(state.progress_timeout, mode),
