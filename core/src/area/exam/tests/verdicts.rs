@@ -140,6 +140,13 @@ fn the_attempt_clock_allows_one_attempt_per_row_per_day() {
 async fn an_exam_expired_area_row_is_tombstoned_for_the_whole_area_through_chunk_02s_function() {
     let pool = crate::testdb::fresh_pool().await;
     let k = trial_row(&pool, "coding", "Name things well").await;
+    // A seeded principle is an area row like any other: `source = 'seed'` is stored and tombstoned.
+    sqlx::query("UPDATE knowledge SET source = ? WHERE id = ?")
+        .bind(crate::area::SEED_SOURCE)
+        .bind(k)
+        .execute(&pool)
+        .await
+        .unwrap();
     crate::knowledge::expire_trial(
         &pool,
         k,

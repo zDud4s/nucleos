@@ -130,7 +130,7 @@ The web is not a trigger. It is a content origin *inside* triggers that already 
 
 **The allowlist is guarded as a permission.** `~/.nucleos/web.yaml` is guarded by `classifier.rs`'s `names_machine_settings` (and its old `.ai/web.yaml` spelling by `SELF_GOVERNING_FILES` as well). Appending to `trusted_hosts` grants trust, and an autonomous run that could add a host it controls would be writing its own permission slip.
 
-**What this does not solve.** A quarantined summary is still text derived from a stranger. The grammar guarantees the SHAPE and never the content — measured in the email pillar, recorded in `.ai/memory.md` — so a local model can be talked into writing an instruction into its own `summary` field. Quarantine reduces the surface from a whole page to a few hundred structured tokens; it does not reach zero. The barrier that does the work is the turn marking, not the summary. Open items for this pillar: gaps 7 to 10.
+**What this does not solve.** A quarantined summary is still text derived from a stranger. The grammar guarantees the SHAPE and never the content — measured in the email pillar, recorded in the workflow's `memory.md` (formerly `.ai/memory.md`) — so a local model can be talked into writing an instruction into its own `summary` field. Quarantine reduces the surface from a whole page to a few hundred structured tokens; it does not reach zero. The barrier that does the work is the turn marking, not the summary. Open items for this pillar: gaps 7 to 10.
 
 ## The browser
 
