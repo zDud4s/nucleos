@@ -184,6 +184,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::tree_cost::http::routes())
         .merge(crate::tree_journal::http::routes())
         .merge(crate::conductor::http::routes())
+        .merge(crate::resources::http::routes())
         .merge(workflows::routes())
         // While the daemon drains for an update, the routes that start work answer 503
         // (`shutdown.rs`). Added before the token check, so it runs inside it: only a caller that
