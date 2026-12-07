@@ -143,7 +143,6 @@ const LANE_OF: Record<string, FeedLane> = {
   vcs_resolution_started: "git",
   vcs_resolution_continued: "git",
   vcs_resolution_cancelled: "git",
-  vcs_resolution_continued: "git",
   vcs_resolution_skipped: "git",
   vcs_resolution_discarded: "git",
   land_resolution_failed: "git",
@@ -318,6 +317,7 @@ const OPEN_KINDS: ReadonlySet<string> = new Set([
   "council_started",
   "council_stage",
   "vcs_resolution_started",
+  "vcs_resolution_continued",
   "judge_correction_started",
 ]);
 
