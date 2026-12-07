@@ -38,25 +38,37 @@ async fn create_area_route(
     let Some(slug) = crate::area::normalise_slug(&body.name) else {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     };
-    let display_name = body.name.trim();
-    let mut connection = state.pool.acquire().await.map_err(|error| {
-        tracing::warn!(%error, "creating an area failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    match crate::area::ensure_area_in(&mut connection, &slug, display_name).await {
-        Ok(created) => {
-            let status = if created {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            };
-            Ok((status, Json(serde_json::json!({ "slug": slug }))))
-        }
-        Err(error) => {
-            tracing::warn!(%slug, %error, "creating an area failed");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
+    let display_name = body.name.trim().to_owned();
+    // Uncancellable: the area row and its first study are one act. A client disconnect between the
+    // insert and the enqueue would otherwise leave an area that never gets studied.
+    uncancellable(async move {
+        let created = {
+            let mut connection = state.pool.acquire().await.map_err(|error| {
+                tracing::warn!(%error, "creating an area failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+            crate::area::ensure_area_in(&mut connection, &slug, &display_name)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%slug, %error, "creating an area failed");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?
+            // The connection drops here, before the enqueue takes its own.
+        };
+        let status = if created {
+            // Best effort: the area exists either way.
+            if let Err(error) =
+                crate::area::study::enqueue_study(&state.pool, &slug, "new_area").await
+            {
+                tracing::warn!(%error, area = %slug, "could not queue the first study of a new area");
+            }
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        };
+        Ok((status, Json(serde_json::json!({ "slug": slug }))))
+    })
+    .await?
 }
 
 async fn get_area_route(
@@ -91,5 +103,51 @@ async fn put_agent_area(
             tracing::warn!(agent_id = %id, %error, "setting the agent's area failed");
             StatusCode::INTERNAL_SERVER_ERROR
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    async fn post_area(state: &AppState, name: &str) -> StatusCode {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/areas")
+            .header("Authorization", "Bearer test-token")
+            .header("Content-Type", "application/json")
+            .body(Body::from(serde_json::json!({ "name": name }).to_string()))
+            .unwrap();
+        build_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    async fn queued(state: &AppState, slug: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM area_study_queue WHERE area = ? AND reason = 'new_area'",
+        )
+        .bind(slug)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_area_queues_one_first_study_and_an_existing_one_queues_none() {
+        let state = super::super::tests::test_state().await;
+        assert_eq!(post_area(&state, "Data Science").await, StatusCode::CREATED);
+        assert_eq!(queued(&state, "data-science").await, 1);
+        assert_eq!(post_area(&state, "Data Science").await, StatusCode::OK);
+        assert_eq!(queued(&state, "data-science").await, 1);
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM area_study_queue")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
     }
 }
