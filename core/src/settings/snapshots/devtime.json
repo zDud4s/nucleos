@@ -1130,11 +1130,22 @@
     "context_fit": {
       "$ref": "#/$defs/DevtimeContextFitConfig",
       "default": {
+        "learn_budget_min_nodes": 10,
+        "learn_max_pointers": 5,
+        "learn_min_nodes": 3,
+        "learn_sample_limit": 300,
+        "learn_small_fit_share": 0.5,
+        "learn_small_peak_percent": 30,
+        "learn_split_share": 0.3,
+        "learn_step_down_percent": 75,
+        "learn_step_up_percent": 125,
+        "learn_window_days": 30,
         "o1_unread_share": 0.5,
         "o2_initial_share": 0.4,
         "o3_min_nodes": 20,
         "o3_pct": 90,
         "o3_window_days": 30,
+        "recompute_batch": 20,
         "s2_handoffs": 2,
         "s5_peak_share": 0.8,
         "u1_reads": 8
