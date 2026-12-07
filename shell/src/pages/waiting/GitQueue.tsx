@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { VCS_LIST_LIMIT, useApproveVcsRequest, useDismissVcsRequest, useRefuseVcsRequest, type VcsRequestSummary } from "../../data/waiting";
-import { ConfirmButton, Count, Quiet, RelativeTime, Row, Rows, Section, StateBadge } from "../../ui";
+import { ConfirmButton, Count, Disclosure, Quiet, RelativeTime, Row, Rows, Section, StateBadge } from "../../ui";
 import type { Reading } from "./reading";
 import { DecisionNotes, QUEUES, Queue, Reasoning, dense, useOrderFreeze } from "./shared";
+import "./git-queue.css";
 
 /* --------------------------------------------------------------- 7. git queue -- */
 
@@ -151,10 +152,11 @@ export function GitQueuePanel({
               not a backlog. Arriving at the cap says the daemon has been running a
               while — it is not a finding and is not drawn as one. */}
           {rows.length >= VCS_LIST_LIMIT && (
-            <p className="waiting-ceiling">
-              the listing stops at {VCS_LIST_LIMIT} rows. This is the queue&apos;s
-              whole history, kept rather than pruned, so a full listing only means
-              the daemon has been running a while
+            <p
+              className="waiting-ceiling"
+              title="This is the queue's whole history, kept rather than pruned, so a full listing only means the daemon has been running a while."
+            >
+              Listing capped at {VCS_LIST_LIMIT}
             </p>
           )}
         </>
@@ -163,6 +165,12 @@ export function GitQueuePanel({
   );
 }
 
+/**
+ * One request as one line: what it is, its state, which branches, its run, its age and its
+ * actions. Everything longer (where it was asked from, what to do next, the conflicted files, the
+ * queue's reason) sits behind the row's own "Details" disclosure, so a long tail never pushes the
+ * next request off the screen.
+ */
 function VcsRow({
   row,
   count,
@@ -171,7 +179,7 @@ function VcsRow({
 }: {
   row: VcsRequestSummary;
   count: number;
-  /** A request somebody is being asked to decide: a card, with a heading focus can land on. */
+  /** A request somebody is being asked to decide: its id is a heading focus can land on. */
   decision?: boolean;
   children?: ReactNode;
 }) {
@@ -180,59 +188,64 @@ function VcsRow({
   // The queue's own reason, when nothing more specific says why. A conflict's reason is written
   // for the agent that asked ("not yours to fix from here") and the files say it better.
   const reason = conflicts.length === 0 ? row.failure_reason : null;
+  const name = `${row.op} #${row.id}`;
   return (
-    <Row className={decision === true ? "waiting-card waiting-item" : "waiting-item"} dense={dense(count)}>
-      <div className="waiting-item-main">
-        <div className="waiting-card-head">
+    <Row className="waiting-item" dense={dense(count)}>
+      <div className="waiting-git-row" data-testid={`git-request-${row.id}`}>
+        <div className="waiting-row-line">
           <span
             className="waiting-card-id"
             tabIndex={decision === true ? -1 : undefined}
             data-waiting-heading={decision === true ? "" : undefined}
           >
-            {row.op} #{row.id}
+            {name}
           </span>
           <StateBadge
             domain="vcs"
             state={row.status === "escalated" && next !== null && !next.yours ? "resolving" : row.status}
           />
+          {/* Which branches: "merge #573" alone does not say what would be merged. */}
+          {row.source != null && row.target != null && (
+            <span className="waiting-git-branches" title={`${row.source} into ${row.target}`}>
+              <code>{row.source}</code>
+              <span aria-hidden="true">{" → "}</span>
+              <span className="sr-only"> into </span>
+              <code>{row.target}</code>
+            </span>
+          )}
           <span className="waiting-meta">{row.project_id}</span>
+          {next?.run !== undefined && (
+            <Link className="waiting-row-link" to="/runs/$runId" params={{ runId: String(next.run) }}>
+              run #{next.run}
+            </Link>
+          )}
           <RelativeTime at={row.created_at} />
+          {children}
         </div>
-        {/* Which branches, first: "merge #573" alone does not say what would be merged. */}
-        {row.source != null && row.target != null && (
-          <p className="waiting-git-branches">
-            <code>{row.source}</code> into <code>{row.target}</code>
-          </p>
-        )}
-        <p className="waiting-meta" title={row.repo_key}>
-          {repoLabel(row.repo_key)}, asked from {row.origin}
-        </p>
-        {conflicts.length > 0 && (
-          <div className="waiting-git-conflicts">
-            <span className="waiting-meta">conflicts in</span>
-            <ul aria-label={`Conflicts in ${row.op} #${row.id}`}>
-              {conflicts.map((file) => (
-                <li key={file}>
-                  <code>{file}</code>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-        {reason != null && reason !== "" && <Reasoning>{reason}</Reasoning>}
-        {/* And what to do about it is its own line, not a third clause on the faint mono one. */}
-        {next !== null && (
-          <p className={next.yours ? "waiting-hint waiting-hint-yours" : "waiting-hint"}>
-            {next.before}
-            {next.run !== undefined && (
-              <Link className="waiting-row-link" to="/runs/$runId" params={{ runId: String(next.run) }}>
-                run #{next.run}
-              </Link>
+        <Disclosure label={conflicts.length > 0 ? `Details · ${conflicts.length} conflicted` : "Details"}>
+          <div className="waiting-git-details">
+            {next !== null && (
+              <p className={next.yours ? "waiting-hint waiting-hint-yours" : "waiting-hint"}>
+                {next.before}
+                {next.run !== undefined ? `run #${next.run}` : ""}
+                {next.after}
+              </p>
             )}
-            {next.after}
-          </p>
-        )}
-        {children}
+            <p className="waiting-meta" title={row.repo_key}>
+              {repoLabel(row.repo_key)}, asked from {row.origin}
+            </p>
+            {conflicts.length > 0 && (
+              <ul className="waiting-git-conflicts" aria-label={`Conflicts in ${name}`}>
+                {conflicts.map((file) => (
+                  <li key={file}>
+                    <code>{file}</code>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {reason != null && reason !== "" && <Reasoning>{reason}</Reasoning>}
+          </div>
+        </Disclosure>
       </div>
     </Row>
   );
