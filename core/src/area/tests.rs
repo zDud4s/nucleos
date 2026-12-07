@@ -560,7 +560,7 @@ async fn short_principles_stop_at_the_top_eight() {
     let block = build_block(&pool, "coding", "anything").await.unwrap();
     assert_eq!(block.shown_ids.len(), AREA_TOP_N);
     // 8 bodies plus the titles of the 22 remaining.
-    assert_eq!(block.text.matches("\n- p").count(), 30);
+    assert_eq!(block.text.matches("\n- p").count(), AREA_TOP_N + 22);
     assert_eq!(block.text.matches(": short body").count(), AREA_TOP_N);
     let index = block
         .text
