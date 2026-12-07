@@ -93,6 +93,7 @@ tests:
         - scripts/build-slot.sh
         - scripts/test-build-slot.py
         - scripts/tests/test_gates_sandbox_group.py
+        - scripts/tests/test_gates_wiring_inline.py
         - scripts/run-daemon.ps1
         - scripts/test-run-daemon.py
         - scripts/refresh-models.py
@@ -163,6 +164,7 @@ tests:
         - scripts/build-slot.sh
         - scripts/test-build-slot.py
         - scripts/tests/test_gates_sandbox_group.py
+        - scripts/tests/test_gates_wiring_inline.py
         - scripts/run-daemon.ps1
         - scripts/test-run-daemon.py
         - scripts/refresh-models.py
@@ -209,6 +211,10 @@ tests:
         - scripts/heavy_failfirst.py
         # Its test, heavy_tests/test_heavy_watch.py, is picked up by the same unittest discovery.
         - scripts/heavy_watch.py
+        - scripts/heavy_warm_evict.py
+        - scripts/heavy_disk.py
+        - scripts/heavy_fastlane.py
+        - scripts/heavy_loadtest.py
         - scripts/tree_view.py
         - scripts/broker_view.py
         - scripts/heavy_tests/
@@ -224,6 +230,10 @@ tests:
         - scripts/heavy_cache_report.py
         - scripts/heavy_failfirst.py
         - scripts/heavy_watch.py
+        - scripts/heavy_warm_evict.py
+        - scripts/heavy_disk.py
+        - scripts/heavy_fastlane.py
+        - scripts/heavy_loadtest.py
         - scripts/tree_view.py
         - scripts/broker_view.py
         - scripts/heavy_tests/
@@ -244,6 +254,7 @@ tests:
   warm:
     NUCLEOS_TARGET_DIR: { dir: target }
     GOCACHE: { dir: 'shared:gocache' }
+    GOTMPDIR: { dir: 'shared:gotmp' }
   full_sweep: [scripts/gates.sh, scripts/gate-diff.sh, .github/workflows/]
   no_test:
     # A measuring tool run by hand before and after a refactor; no gate calls it.
@@ -254,9 +265,6 @@ tests:
     - scripts/leaf_initial_context.py
     - scripts/tree_autonomy_rate.py
     - scripts/metrics_tests/test_metrics_scripts.py
-    # A landing-branch literal scanner run by hand; no gate calls it or its test yet.
-    - scripts/check-landing-branch-literal.py
-    - scripts/test-check-landing-branch-literal.py
     - scripts/stage-bundle-bins.sh
     # Ticket queue helper run by hand; no gate calls it.
     - scripts/queues.py

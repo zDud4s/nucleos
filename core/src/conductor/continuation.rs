@@ -222,12 +222,18 @@ async fn open_sibling(
     let parent = work_nodes::get(pool, parent_id).await.map_err(node_error)?;
     let goal = with_handoff(&source.goal, handoff);
     check_guards(pool, source, &parent, &goal).await?;
+    // The sibling starts from what the source started from, plus the learned pointers when the pair
+    // is live; its scope (`owned_paths`) is the source's, unchanged.
+    let pointers =
+        crate::context_fit::learn::with_learned(pool, &source.owned_paths, source.pointers.clone())
+            .await;
     let args = OpenArgs {
         parent_id: Some(parent.id.clone()),
         kind: source.kind.clone(),
         title: source.title.clone(),
         goal,
         owned_paths: source.owned_paths.clone(),
+        pointers,
         budget_tokens: source.budget_tokens,
         task_id: source.task_id.clone(),
         ..OpenArgs::default()

@@ -101,7 +101,7 @@ describe("AreasView", () => {
     expect(within(permanent).queryByText("Trial principle")).toBeNull();
   });
 
-  it("shows shown/green/outcome and the exam gain for a trial row only", async () => {
+  it("shows the exam gain instead of green on a trial row, green on a permanent one", async () => {
     serve([areaSummary()]);
     await renderWithRouter(<AreasView />);
 
@@ -111,7 +111,7 @@ describe("AreasView", () => {
     expect(trial.textContent).toContain("+0.35");
     expect(trial.textContent).toContain("Gain");
     expect(trial.textContent).toContain("Shown");
-    expect(trial.textContent).toContain("Green");
+    expect(trial.textContent).not.toContain("Green");
     expect(trial.textContent).toContain("Outcome");
     expect(permanent.textContent).not.toContain("Gain");
     expect(permanent.textContent).toContain("Green");
