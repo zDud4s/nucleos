@@ -79,13 +79,19 @@ mod tests {
         assert_eq!(floor_bytes(), 5 * GIB);
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn env_zero_disables_the_floor() {
+    /// Synchronous on purpose: the env lock must cover the check, and a std `MutexGuard` held
+    /// across an `.await` in an async test is refused by clippy (`await_holding_lock`).
+    #[test]
+    fn env_zero_disables_the_floor() {
         let _lock = crate::execution::worktree::test_env_lock();
         let _env = FloorEnv::set(Some("0"));
         assert_eq!(floor_bytes(), 0);
         let dir = tempfile::tempdir().expect("tempdir");
-        assert_eq!(no_room_on_disk(dir.path()).await, None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        assert_eq!(runtime.block_on(no_room_on_disk(dir.path())), None);
     }
 
     #[test]
