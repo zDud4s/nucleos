@@ -58,6 +58,13 @@ pub(super) async fn behind_feature(job: &TreeJob, branch: &Branch) -> bool {
     if feature.is_empty() {
         return false;
     }
+    // `is_ancestor` reads exit 128 (no such ref) as "not an ancestor": a feature branch with no
+    // ref must be answered "not behind" here, or a merge from a nonexistent source is queued.
+    let feature_ref = git_ref(feature);
+    let verify = ["rev-parse", "--verify", "--quiet", feature_ref.as_str()];
+    if git(&job.manifest.project_root, &verify).await.is_err() {
+        return false;
+    }
     let root = Path::new(&job.manifest.project_root);
     let deadline = std::time::Instant::now() + OPERATION_TIMEOUT;
     matches!(
