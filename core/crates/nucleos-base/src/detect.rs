@@ -926,7 +926,7 @@ mod tests {
     }
 
     /// The gate is proposed from a conventional name, `test` before `check` — and never from a
-    /// workflow's own `.ai/project.yaml`, which NucleOS does not read.
+    /// retired `.ai/project.yaml`, which this detection does not read.
     #[test]
     fn the_gate_is_proposed_from_a_conventional_name() {
         let temp = folder();
