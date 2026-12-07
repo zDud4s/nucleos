@@ -1714,14 +1714,24 @@ mod tests {
         assert_eq!(count(&state, "work_nodes").await, nodes);
 
         // Still full: the record stays and no start is announced.
-        let feed = count(&state, "feed").await;
+        // Only the pending-start announcements: the root run's own lines (its fake run ends on a
+        // timer, so one may land while this sweep runs) are none of this test's business.
+        let announced = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM feed WHERE kind = 'work_tree_pending'",
+            )
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+        };
+        let feed = announced().await;
         crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
             .await
             .unwrap();
         let mut job = job_of(&state).await;
         assert!(job.manifest.extra["pending_starts"]["late"].is_object());
         assert!(!job.manifest.branches.contains_key("late"));
-        assert_eq!(count(&state, "feed").await, feed);
+        assert_eq!(announced().await, feed);
 
         // The leaves end: the replay starts the branch.
         for name in fillers {
@@ -2757,6 +2767,13 @@ mod tests {
         )
         .await
         .unwrap();
+        // The branch is dropped while still unbound. (A start's own ghost sweep would keep it, as
+        // it keeps a branch whose node a crashed start made: that node is found again, not leaked.)
+        let mut job = job_of(&state).await;
+        job.manifest.branches.get_mut("first").unwrap().state = "dropped".to_owned();
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
 
         let (status, started) = post(
             &app,
