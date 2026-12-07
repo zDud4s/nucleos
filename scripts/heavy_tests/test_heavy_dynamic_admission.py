@@ -788,6 +788,14 @@ class Pure(unittest.TestCase):
         self.assertEqual(c.dynamic_max_jobs({"logical": 32}), 12)
         self.assertEqual(c.dynamic_max_jobs(None), 12)
         self.assertEqual(c.dynamic_max_jobs(), 12)
+        # No 12 cap any more: a big machine derives min(logical // 2, round(total / 6144)).
+        self.assertEqual(c.dynamic_max_jobs(
+            {"logical": 64, "total_mb": 131072, "avail_mb": 90000, "busy_cores": 2}), 21)
+        # Few cores bound it before the RAM does: 8 logical -> 4 (RAM alone would say 11).
+        self.assertEqual(c.dynamic_max_jobs(
+            {"logical": 8, "total_mb": 65536, "avail_mb": 40000, "busy_cores": 2}), 4)
+        # 12 logical (half = 6) and 32000 MB (round 5.2 = 5): RAM is the tighter bound.
+        self.assertEqual(c.dynamic_max_jobs(self.probe(2)), 5)
         # An explicit env value is used verbatim, whatever the probe.
         os.environ["NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS"] = "9"
         self.assertEqual(c.dynamic_max_jobs(p(16384)), 9)

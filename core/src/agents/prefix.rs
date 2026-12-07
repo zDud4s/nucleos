@@ -116,10 +116,15 @@ pub fn render_json(p: &CodexPrefix) -> String {
 
 /// The project files a prefix may point at, only those that exist: instructions are `AGENTS.md`,
 /// else `CLAUDE.md`; memory and decisions are `<state_dir>/memory.md` and `<state_dir>/decisions.md`
-/// when the workflow pointer names a state directory; with no state copy there is no ref.
+/// when the workflow pointer names a state directory, else the legacy `<root>/.ai/` copies, which
+/// are only ever read.
 pub fn context_refs_for(project_root: &Path) -> ContextRefs {
     let existing = |path: PathBuf| path.is_file().then_some(path);
-    let state = |file: &str| state_dir_for(project_root).and_then(|dir| existing(dir.join(file)));
+    let state = |file: &str| {
+        state_dir_for(project_root)
+            .and_then(|dir| existing(dir.join(file)))
+            .or_else(|| existing(project_root.join(".ai").join(file)))
+    };
     ContextRefs {
         instructions: existing(project_root.join("AGENTS.md"))
             .or_else(|| existing(project_root.join("CLAUDE.md"))),
@@ -617,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_and_decisions_come_only_from_the_state_dir() {
+    fn memory_and_decisions_come_from_the_state_dir_before_the_legacy_copy() {
         let project = tempfile::tempdir().unwrap();
         let state = project.path().join("st");
         std::fs::create_dir_all(&state).unwrap();
@@ -628,8 +633,9 @@ mod tests {
         std::fs::write(project.path().join(".ai").join("decisions.md"), "old").unwrap();
         let refs = context_refs_for(project.path());
         assert_eq!(refs.memory, Some(state.join("memory.md")));
-        // No state copy: the retired `.ai/` file is not pointed at.
-        assert_eq!(refs.decisions, None);
+        // No state copy: the legacy `.ai/` file is still pointed at.
+        let legacy = project.path().join(".ai").join("decisions.md");
+        assert_eq!(refs.decisions, Some(legacy));
     }
 
     #[test]

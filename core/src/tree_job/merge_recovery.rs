@@ -149,7 +149,7 @@ pub(super) async fn on_not_merged(
 /// The prompt suffix of a resolve-conflict run.
 pub(super) fn resolve_suffix(integration: &str, reason: &str) -> String {
     format!(
-        "\n\nYour branch conflicts with `{integration}`, and no conflict resolver took it. This is a resolve-conflict run: in your worktree merge `{integration}` into your branch, resolve every conflict keeping the intent of both sides, make sure the code still builds, commit, and finish the node again so the branch is gated and merged. What the queue said:\n{}",
+        "\n\nYour branch conflicts with `{integration}`, and no conflict resolver took it. This is a resolve-conflict run: in your worktree merge `{integration}` into your branch, resolve every conflict keeping the intent of both sides, make sure the code still builds, commit, and finish the node again so the branch is gated and merged. Run `git merge` and `git commit` each as its own command, never chained with `&&`, `;` or a pipe: the queue guard refuses a merge inside a compound line and nothing on that line runs. What the queue said:\n{}",
         super::rescue::tail(reason, 1500)
     )
 }
@@ -285,5 +285,14 @@ mod tests {
         assert!(suffix.contains("`feat/tree`"), "{suffix}");
         assert!(suffix.contains("CONFLICT in a.rs"), "{suffix}");
         assert!(suffix.contains("resolve-conflict"), "{suffix}");
+    }
+
+    #[test]
+    fn the_resolve_suffix_forbids_chaining_the_merge() {
+        let suffix = resolve_suffix("feat/tree", "CONFLICT in a.rs");
+        assert!(
+            suffix.contains("each as its own command, never chained"),
+            "{suffix}"
+        );
     }
 }

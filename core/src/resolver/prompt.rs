@@ -159,6 +159,8 @@ pub(super) fn resolution_prompt(
          resolution's whole job is that neither side's work is lost.\n\
          2. `git add` what you resolved and `git commit`. Committing on top of what is staged \
          produces the merge commit by itself; you do not have to do anything special to get it.\n\
+         Run `git commit` (and any `git merge`) as its own command, never chained with `&&`, `;` or \
+         a pipe: the queue guard refuses a merge inside a compound line and nothing on it runs.\n\
          3. Stop. You do not land anything: once this run has finished, the daemon hands your merge \
          commit to the queue itself, and the queue decides when it is published.\n\
          \n\
@@ -200,6 +202,105 @@ pub(super) fn resolution_prompt(
         ));
     }
     prompt
+}
+
+/// Most new commits a continuation prompt lists; the rest are only counted.
+const MAX_LISTED_COMMITS: usize = 30;
+
+/// What moved on the target since the resolution being continued was made.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct NewWork {
+    /// `git log --oneline old..new`, newest first: only what the resolution has not seen.
+    pub commits: Vec<String>,
+    /// The files those commits touched.
+    pub files: Vec<String>,
+    /// The files the new target tip conflicts in with the resolution branch; empty when it would
+    /// merge cleanly.
+    pub conflicted: Vec<String>,
+}
+
+/// Asks the repository what `target` gained since `branch` (the earlier resolution) forked from it.
+/// `old` is the merge base, i.e. the target tip the resolution was made against.
+pub(super) async fn gather_new_work(project_root: &str, branch: &str, target: &str) -> NewWork {
+    let root = Path::new(project_root);
+    let Some(old) = first_line(git(root, &["merge-base", target, branch]).await) else {
+        return NewWork::default();
+    };
+    let range = format!("{old}..{target}");
+    let lines = |text: Option<String>| -> Vec<String> {
+        text.unwrap_or_default()
+            .lines()
+            .map(|line| line.trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .collect()
+    };
+    let commits = lines(git(root, &["log", "--oneline", &range]).await);
+    let files = lines(git(root, &["diff", "--name-only", &old, target]).await);
+    let merged = git(
+        root,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            target,
+            branch,
+        ],
+    )
+    .await;
+    NewWork {
+        commits,
+        files,
+        conflicted: merged
+            .as_deref()
+            .map(conflicted_from_merge_tree)
+            .unwrap_or_default(),
+    }
+}
+
+/// PURE: what a CONTINUED resolution session is told. The session already holds the first
+/// prompt and everything it did, so this names only the commits that arrived since and the files
+/// they touched, and never repeats the whole conflict.
+pub(super) fn continuation_prompt(target: &str, work: &NewWork) -> String {
+    let list = |items: &[String]| -> String {
+        if items.is_empty() {
+            return "  (none)\n".to_owned();
+        }
+        items.iter().map(|item| format!("  {item}\n")).collect()
+    };
+    let shown = &work.commits[..work.commits.len().min(MAX_LISTED_COMMITS)];
+    let more = work.commits.len() - shown.len();
+    let tail = if more > 0 {
+        format!("  ... and {more} more\n")
+    } else {
+        String::new()
+    };
+    let state = if work.conflicted.is_empty() {
+        "They merged cleanly into your resolution: check only that the result still builds in the \
+         files above, then commit if git asks for it."
+            .to_owned()
+    } else {
+        format!(
+            "The merge is ALREADY STAGED and conflicts in:\n{}Resolve only those, keeping your \
+             earlier resolution everywhere else, and commit.",
+            list(&work.conflicted)
+        )
+    };
+    format!(
+        "{target} moved while your resolution was being checked, so landing it conflicts again. \
+         Your session is continued as it was: do not start over, and do not redo what you \
+         resolved.\n\
+         \n\
+         The daemon merged the new {target} into this worktree. These commits are the only new \
+         ones:\n{}{tail}\n\
+         Files they touched:\n{}\n\
+         {state}\n\
+         \n\
+         Do not run `git merge` yourself, `cargo fmt` or the tests: the daemon formats and gates \
+         the result.",
+        list(shown),
+        list(&work.files),
+    )
 }
 
 #[cfg(test)]
@@ -266,6 +367,15 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("(unknown)"), "{prompt}");
+    }
+
+    #[test]
+    fn the_prompt_forbids_chaining_the_commit() {
+        let prompt = resolution_prompt("feat/x", "master", &facts(), None);
+        assert!(
+            prompt.contains("as its own command, never chained"),
+            "{prompt}"
+        );
     }
 
     #[test]

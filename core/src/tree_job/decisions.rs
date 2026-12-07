@@ -325,6 +325,8 @@ pub async fn park(
     )
     .await?;
     tx.commit().await?;
+    // The parked branch gave up its slot, and this write did not go through `store::update`.
+    crate::conductor::sweep::wake();
     journal_asked(pool, &decision).await;
     super::journal_facts::park(pool, node_id, &decision.id, question).await;
     Ok(decision)
@@ -569,7 +571,7 @@ async fn ask_root(
     let window_start = Utc::now() - chrono::Duration::minutes(OBSOLETE_SUPPRESS_MINUTES);
     if latest.is_some_and(|(q, status, at)| {
         cause_key(&q) == cause_key(question)
-            && status == STATUS_OBSOLETE
+            && (status == STATUS_OBSOLETE || status == "closed")
             && chrono::DateTime::parse_from_rfc3339(&at)
                 .is_ok_and(|created| created.with_timezone(&Utc) > window_start)
     }) {
@@ -593,6 +595,8 @@ async fn ask_root(
         "{}: blocked — root, decision {} — precisa de: {question}",
         job.goal, decision.id
     );
+    // The same cause asked of this tree within the hour is already on the feed: no second line.
+    let announced = recently_asked(pool, tree_id, question).await?;
     let manifest = serde_json::to_string(&job.manifest).map_err(StoreError::from)?;
 
     // Nothing below may ask the pool for a connection while `tx` holds one.
@@ -612,18 +616,45 @@ async fn ask_root(
     .execute(&mut *tx)
     .await?;
     write_manifest(&mut tx, tree_id, &manifest, &decision.at).await?;
-    crate::feed::append_on(
-        &mut tx,
-        job.project_id.as_deref(),
-        FEED_KIND,
-        &line,
-        None,
-        None,
-    )
-    .await?;
+    if !announced {
+        crate::feed::append_on(
+            &mut tx,
+            job.project_id.as_deref(),
+            FEED_KIND,
+            &line,
+            None,
+            None,
+        )
+        .await?;
+    }
     tx.commit().await?;
     journal_asked(pool, &decision).await;
     Ok(Some(decision))
+}
+
+/// Minutes during which one cause asked of one tree is announced once.
+pub(super) const ANNOUNCE_DEDUP_MINUTES: i64 = 60;
+
+/// Whether `tree_id` already has a decision of the same cause (see [`cause_key`]) created within
+/// the last [`ANNOUNCE_DEDUP_MINUTES`], whatever its status: its line is on the feed already.
+async fn recently_asked(
+    pool: &SqlitePool,
+    tree_id: &str,
+    question: &str,
+) -> Result<bool, DecisionError> {
+    let since = Utc::now() - chrono::Duration::minutes(ANNOUNCE_DEDUP_MINUTES);
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT question, at FROM decisions WHERE tree_id = ? ORDER BY at DESC LIMIT 200",
+    )
+    .bind(tree_id)
+    .fetch_all(pool)
+    .await?;
+    let key = cause_key(question);
+    Ok(rows.into_iter().any(|(q, at)| {
+        cause_key(&q) == key
+            && chrono::DateTime::parse_from_rfc3339(&at)
+                .is_ok_and(|created| created.with_timezone(&Utc) > since)
+    }))
 }
 
 /// Journals that a decision was parked for an answer (a node's own, when it has one). Best effort.
@@ -845,6 +876,8 @@ pub async fn answer_dropping(
             .await?;
     }
     tx.commit().await?;
+    // The dropped branch freed its room, and this write did not go through `store::update`.
+    crate::conductor::sweep::wake();
     journal_answered(pool, &decision, origin, text).await;
     super::journal_facts::abandon_node(
         pool,
@@ -1783,6 +1816,59 @@ mod tests {
 
         assert_eq!(again, None);
         assert_eq!(decision_rows(&pool).await, 1);
+    }
+
+    /// A decision a triage rule closed is suppressed like an obsolete one, or the next tick would
+    /// mint it anew and the rule would close it again, forever.
+    #[tokio::test]
+    async fn ask_root_does_not_remint_a_closed_identical_question() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+        let first = park_or_ask(&pool, TREE, ROOT, QUESTION)
+            .await
+            .unwrap()
+            .expect("a dropped root is asked once");
+        sqlx::query("UPDATE decisions SET status = 'closed' WHERE id = ?")
+            .bind(&first.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let again = park_or_ask(&pool, TREE, ROOT, QUESTION).await.unwrap();
+
+        assert_eq!(again, None);
+        assert_eq!(decision_rows(&pool).await, 1);
+    }
+
+    /// Past the re-mint window the decision is asked again, but the same cause is not put on the
+    /// feed a second time within the hour.
+    #[tokio::test]
+    async fn ask_root_puts_one_feed_line_per_cause_per_hour() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+        let first = park_or_ask(&pool, TREE, ROOT, QUESTION)
+            .await
+            .unwrap()
+            .expect("asked once");
+        let earlier = (Utc::now() - chrono::Duration::minutes(11))
+            .to_rfc3339_opts(SecondsFormat::Secs, false);
+        sqlx::query("UPDATE decisions SET status = 'closed', at = ? WHERE id = ?")
+            .bind(earlier)
+            .bind(&first.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let again = park_or_ask(&pool, TREE, ROOT, QUESTION).await.unwrap();
+
+        assert!(again.is_some(), "the window has passed");
+        assert_eq!(decision_rows(&pool).await, 2);
+        let lines: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM feed WHERE kind = 'work_tree_parked'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(lines, 1, "one line for the one cause");
     }
 
     /// The obsolete guard is a window, not a ban: past 10 minutes the same question is asked again.
