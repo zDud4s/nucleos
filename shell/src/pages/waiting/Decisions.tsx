@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
   decisionFamily,
   decisionKind,
@@ -9,17 +9,18 @@ import {
   useAnswerOwnerDecision,
   useReopenOwnerDecision,
   type DecisionFamily,
+  type DecisionGroup,
   type DecisionKind,
   type OwnerDecision,
 } from "../../data/owner-decisions";
-import { Button, Disclosure, ErrorNote, Modal, RelativeTime, Row, Rows, Segmented, Tip } from "../../ui";
+import { Button, Disclosure, ErrorNote, Modal, RelativeTime, Row, Rows, Segmented } from "../../ui";
 import type { Reading } from "./reading";
 import { QUEUES, Queue } from "./shared";
 
 /* ------------------------------------------------------------ decisions -- */
 
-/** More than this many lines goes behind a `Disclosure`; the log of a failed gate is the usual case. */
-const SHORT_LINES = 3;
+/** How many groups, rows of one group, or handled rows are drawn before "Show more". */
+export const PAGE_SIZE = 20;
 
 type KindFilter = "all" | DecisionKind;
 type FamilyFilter = "all" | DecisionFamily;
@@ -51,25 +52,24 @@ function reasonOf(d: OwnerDecision): string {
   return d.closed_reason ?? d.closed_by ?? "";
 }
 
-/** The question: three lines or fewer shown, anything longer behind a `Disclosure`. */
-function QuestionText({ text }: { text: string }) {
-  const long = text.split("\n").length > SHORT_LINES;
-  const body = (
-    <pre className="text-sm" style={{ maxHeight: "16rem", overflow: "auto", whiteSpace: "pre-wrap" }}>
-      {text}
-    </pre>
-  );
-  if (!long) return body;
-  const first = text.split("\n")[0] ?? "";
-  return (
-    <>
-      <p className="text-sm">{first.length > 160 ? `${first.slice(0, 160)}…` : first}</p>
-      <Disclosure label="Full text">{body}</Disclosure>
-    </>
-  );
+/** The first `PAGE_SIZE` items, and a way to draw the next ones. */
+function usePaged<T>(items: T[]): { shown: T[]; more: ReactNode } {
+  const [limit, setLimit] = useState(PAGE_SIZE);
+  return {
+    shown: items.slice(0, limit),
+    more:
+      items.length > limit ? (
+        <div>
+          <Button onClick={() => setLimit(limit + PAGE_SIZE)}>Show more</Button>
+        </div>
+      ) : null,
+  };
 }
 
+/** One line: question, age, and the small actions. The answer box exists only once asked for. */
 function DecisionRow({ decision }: { decision: OwnerDecision }) {
+  const [expanded, setExpanded] = useState(false);
+  const [answering, setAnswering] = useState(false);
   const [text, setText] = useState("");
   const answer = useAnswerOwnerDecision();
   const answerable = isAnswerable(decision);
@@ -79,33 +79,38 @@ function DecisionRow({ decision }: { decision: OwnerDecision }) {
 
   return (
     <div
-      className={answerable ? "flex flex-col gap-2" : "flex flex-col gap-2 opacity-60"}
+      className={answerable ? "waiting-decision" : "waiting-decision waiting-decision-notice"}
       data-testid={`owner-decision-${decision.id}`}
     >
-      <p className="text-xs text-text-faint" tabIndex={-1} data-waiting-heading>
-        {where === "" ? decision.id : where} · <RelativeTime at={decision.at} />
-        {answerable ? null : " · Notice"}
-      </p>
-      <QuestionText text={decision.question} />
-      {answerable ? (
-        <>
-          <textarea
-            aria-label="Your answer"
-            className="w-full text-sm"
-            rows={2}
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-          />
-          {answer.isError ? <ErrorNote>The answer could not be sent.</ErrorNote> : null}
-          <div className="flex flex-wrap gap-2">
+      <div className="waiting-decision-line">
+        {/* Cut with an ellipsis; a click shows the whole text. */}
+        <button
+          type="button"
+          className="waiting-decision-question"
+          title={decision.question}
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+          data-waiting-heading
+        >
+          {decision.question.split("\n")[0]}
+        </button>
+        <span
+          className="waiting-decision-age"
+          title={[decision.id, where].filter((x) => x !== "").join(" · ")}
+        >
+          {answerable ? null : "Notice · "}
+          <RelativeTime at={decision.at} />
+        </span>
+        {answerable ? (
+          <span className="waiting-decision-actions">
             {proposal === null || proposal === "" ? null : (
-              <span title={citationLine(decision) || "Proposed by triage"}>
+              <span title={`${proposal}\n${citationLine(decision) || "Proposed by triage"}`}>
                 <Button
                   variant="primary"
                   disabled={answer.isPending}
                   onClick={() => answer.mutate({ id: decision.id, answer: proposal })}
                 >
-                  {`Accept: "${proposal}"`}
+                  Accept
                 </Button>
               </span>
             )}
@@ -117,16 +122,32 @@ function DecisionRow({ decision }: { decision: OwnerDecision }) {
                 Widen paths
               </Button>
             )}
-            <Button
-              variant={proposal === null || proposal === "" ? "primary" : undefined}
-              disabled={text.trim() === "" || answer.isPending}
-              onClick={() => answer.mutate({ id: decision.id, answer: text.trim() })}
-            >
-              Send
+            <Button aria-expanded={answering} onClick={() => setAnswering(!answering)}>
+              Answer
             </Button>
-          </div>
-        </>
+          </span>
+        ) : null}
+      </div>
+      {expanded || answering ? <pre className="waiting-decision-full">{decision.question}</pre> : null}
+      {answerable && answering ? (
+        <div className="waiting-decision-answer">
+          <textarea
+            aria-label="Your answer"
+            rows={2}
+            autoFocus
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+          />
+          <Button
+            variant="primary"
+            disabled={text.trim() === "" || answer.isPending}
+            onClick={() => answer.mutate({ id: decision.id, answer: text.trim() })}
+          >
+            Send
+          </Button>
+        </div>
       ) : null}
+      {answer.isError ? <ErrorNote>The answer could not be sent.</ErrorNote> : null}
     </div>
   );
 }
@@ -136,44 +157,46 @@ function HandledRow({ decision }: { decision: OwnerDecision }) {
   const reopen = useReopenOwnerDecision();
   const citation = citationLine(decision);
   const reason = reasonOf(decision);
+  const line = reason === "" ? (decision.question.split("\n")[0] ?? "") : reason;
   return (
-    <div className="flex flex-col gap-1" data-testid={`handled-decision-${decision.id}`}>
-      <p className="text-xs text-text-faint">
-        {decision.id} · {decision.closed_by ?? ""}
-        {decision.closed_at === null ? null : (
-          <>
-            {" · "}
-            <RelativeTime at={decision.closed_at} />
-          </>
-        )}
-      </p>
-      <Tip tip={citation === "" ? reason : `${reason} ${citation}`.trim()}>
-        <p className="text-sm" title={citation === "" ? reason : citation}>
-          {reason === "" ? decision.question.split("\n")[0] : reason}
+    <div className="waiting-decision" data-testid={`handled-decision-${decision.id}`}>
+      <div className="waiting-decision-line">
+        <p className="waiting-decision-text" title={citation === "" ? line : `${line}\n${citation}`}>
+          {line}
         </p>
-      </Tip>
-      {reopen.isError ? <ErrorNote>It could not be reopened.</ErrorNote> : null}
-      <div>
-        <Button disabled={reopen.isPending} onClick={() => reopen.mutate(decision.id)}>
-          Reopen
-        </Button>
+        <span className="waiting-decision-age" title={`${decision.id} · ${decision.closed_by ?? ""}`}>
+          {decision.closed_at === null ? decision.closed_by : <RelativeTime at={decision.closed_at} />}
+        </span>
+        <span className="waiting-decision-actions">
+          <Button disabled={reopen.isPending} onClick={() => reopen.mutate(decision.id)}>
+            Reopen
+          </Button>
+        </span>
       </div>
+      {reopen.isError ? <ErrorNote>It could not be reopened.</ErrorNote> : null}
     </div>
   );
 }
 
-/** Closed by a rule or answered by triage; hidden until asked for. */
+/** Closed by a rule or answered by triage; hidden, and not drawn, until asked for. */
 function AutoHandled({ rows }: { rows: OwnerDecision[] }) {
+  const [open, setOpen] = useState(false);
+  const { shown, more } = usePaged(rows);
   if (rows.length === 0) return null;
   return (
-    <Disclosure label={`Auto-handled (${rows.length})`}>
-      <ul className="flex flex-col gap-3">
-        {rows.map((d) => (
-          <li key={d.id}>
-            <HandledRow decision={d} />
-          </li>
-        ))}
-      </ul>
+    <Disclosure label={`Auto-handled (${rows.length})`} open={open} onOpenChange={setOpen}>
+      {open ? (
+        <div className="waiting-decisions-handled">
+          <Rows label="Auto-handled decisions">
+            {shown.map((d) => (
+              <Row dense key={d.id}>
+                <HandledRow decision={d} />
+              </Row>
+            ))}
+          </Rows>
+          {more}
+        </div>
+      ) : null}
     </Disclosure>
   );
 }
@@ -196,7 +219,7 @@ function AcceptOutcome({ accept }: { accept: ReturnType<typeof useAcceptProposal
     <div role="status" className="text-sm">
       <p>{`Accepted ${result.accepted} · Skipped ${result.skipped} · Failed ${result.failed.length}`}</p>
       {result.failed.length === 0 ? null : (
-        <ul>
+        <ul className="waiting-decisions-failed">
           {result.failed.map((f) => (
             <li key={f.id}>{`${f.id}: ${f.reason}`}</li>
           ))}
@@ -207,9 +230,63 @@ function AcceptOutcome({ accept }: { accept: ReturnType<typeof useAcceptProposal
 }
 
 /**
+ * One group: a header line that opens it, with the bulk accept beside it. Closed until asked for,
+ * and no row is drawn before then; after that the rows stay mounted, so a half-typed answer
+ * survives closing the group.
+ */
+function Group({
+  group,
+  accepting,
+  onAccept,
+}: {
+  group: DecisionGroup;
+  accepting: boolean;
+  onAccept: (rows: OwnerDecision[]) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [opened, setOpened] = useState(false);
+  const { shown, more } = usePaged(group.rows);
+  const proposals = acceptable(group.rows);
+  return (
+    // The accept button sits beside the disclosure, never inside its toggle.
+    <div className="waiting-decisions-group">
+      <div className="waiting-decisions-toggle">
+        <Disclosure
+          label={`${group.name} (${group.rows.length})`}
+          open={open}
+          onOpenChange={(next) => {
+            setOpen(next);
+            if (next) setOpened(true);
+          }}
+        >
+          {opened ? (
+            <div className="waiting-decisions-body">
+              <Rows label={group.name}>
+                {shown.map((d) => (
+                  <Row dense key={d.id}>
+                    <DecisionRow decision={d} />
+                  </Row>
+                ))}
+              </Rows>
+              {more}
+            </div>
+          ) : null}
+        </Disclosure>
+      </div>
+      {proposals.length === 0 ? null : (
+        <Button disabled={accepting} onClick={() => onAccept(proposals)}>
+          {proposalsLabel(proposals.length)}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/**
  * Open decisions, by spec or tree, with kind and family filters. Each row can be answered on its
  * own, and by owner decision a group's proposed answers can also all be accepted in a single
- * action, after a confirmation that lists them.
+ * action, after a confirmation that lists them. The section has a fixed ceiling: the page never
+ * grows with the number of decisions.
  */
 export function DecisionsSection({
   view,
@@ -225,11 +302,11 @@ export function DecisionsSection({
   const [confirming, setConfirming] = useState<OwnerDecision[] | null>(null);
   const accept = useAcceptProposals();
   const rows = (view.rows ?? []).filter((d) => d.status === "open");
-  const shown = rows.filter(
+  const filtered = rows.filter(
     (d) =>
       (kind === "all" || decisionKind(d) === kind) && (family === "all" || decisionFamily(d) === family),
   );
-  const groups = groupDecisions(shown);
+  const { shown: groups, more: moreGroups } = usePaged(groupDecisions(filtered));
 
   return (
     <div>
@@ -242,36 +319,16 @@ export function DecisionsSection({
         says={QUEUES.decisions.says}
         notes={<AcceptOutcome accept={accept} />}
       >
-        <div className="flex flex-wrap gap-3">
+        <div className="waiting-decisions-filters">
           <Segmented label="Kind" value={kind} options={KIND_OPTIONS} onChange={setKind} />
           <Segmented label="Family" value={family} options={FAMILY_OPTIONS} onChange={setFamily} />
         </div>
-        {groups.map((group) => {
-          const proposals = acceptable(group.rows);
-          return (
-            // The accept button sits beside the disclosure, never inside its toggle.
-            <div className="flex items-start gap-2" key={group.key}>
-              <div className="min-w-0 flex-1">
-                <Disclosure label={`${group.name} (${group.rows.length})`} defaultOpen>
-                  <Rows label={group.name}>
-                    {group.rows.map((d) => (
-                      <Row className="waiting-card waiting-item" key={d.id}>
-                        <div className="waiting-item-main">
-                          <DecisionRow decision={d} />
-                        </div>
-                      </Row>
-                    ))}
-                  </Rows>
-                </Disclosure>
-              </div>
-              {proposals.length === 0 ? null : (
-                <Button disabled={accept.isPending} onClick={() => setConfirming(proposals)}>
-                  {proposalsLabel(proposals.length)}
-                </Button>
-              )}
-            </div>
-          );
-        })}
+        <div className="waiting-decisions-scroll">
+          {groups.map((group) => (
+            <Group key={group.key} group={group} accepting={accept.isPending} onAccept={setConfirming} />
+          ))}
+          {moreGroups}
+        </div>
       </Queue>
       <AutoHandled rows={handled} />
       <Modal

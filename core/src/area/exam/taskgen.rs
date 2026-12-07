@@ -6,7 +6,7 @@ use sqlx::SqlitePool;
 
 use super::{
     ANSWER_TOKEN, Check, CheckKind, EXAM_MIN_CHECKS, EXAM_PROTOCOL_VERSION, ExamRunner, Principle,
-    TaskKind, context_hash, exam_subject, parse_checks, retire_task,
+    TaskKind, context_hash, exam_subject, key_is_mechanical, parse_checks, retire_task,
 };
 
 /// Most tasks one generator run may write.
@@ -69,6 +69,21 @@ pub struct Candidate {
     pub prompt: String,
     pub checks: Vec<Check>,
     pub question: DecisionQuestion,
+    /// What the task is stored with: the test cases of a coding task, else an empty object.
+    pub answer_key: serde_json::Value,
+}
+
+/// The key of a coding candidate. `None` when `coding.rs` could not score it: malformed test
+/// cases, or fewer gradable items than [`EXAM_MIN_CHECKS`].
+fn coding_key(item: &serde_json::Value, checks: &[Check]) -> Option<serde_json::Value> {
+    let tests = item.get("tests")?.as_array()?;
+    let others = checks
+        .iter()
+        .filter(|c| c.kind != CheckKind::TestCase)
+        .count();
+    let key = serde_json::json!({"language": "python", "tests": tests});
+    (key_is_mechanical(TaskKind::Coding, &key) && tests.len() + others >= EXAM_MIN_CHECKS)
+        .then_some(key)
 }
 
 /// Lowercase with whitespace collapsed.
@@ -122,7 +137,7 @@ fn valid_question(q: &DecisionQuestion) -> bool {
             .any(|letter| letter == q.principle_option)
 }
 
-fn candidate(item: &serde_json::Value, named: &str) -> Option<Candidate> {
+fn candidate(item: &serde_json::Value, named: &str, kind: TaskKind) -> Option<Candidate> {
     let prompt = item.get("prompt")?.as_str()?.trim();
     let checks = parse_checks(&item.get("checks")?.to_string())?;
     let question: DecisionQuestion = serde_json::from_value(item.get("question")?.clone()).ok()?;
@@ -135,30 +150,42 @@ fn candidate(item: &serde_json::Value, named: &str) -> Option<Candidate> {
     {
         return None;
     }
+    let answer_key = match kind {
+        TaskKind::Coding => coding_key(item, &checks)?,
+        TaskKind::Review | TaskKind::Research => serde_json::json!({}),
+    };
     Some(Candidate {
         prompt: prompt.to_string(),
         checks,
         question,
+        answer_key,
     })
 }
 
 /// The first [`GEN_CANDIDATES`] valid candidates; each is judged on its own (design D13).
-pub fn parse_candidates(generator_output: &str, principle_line: &str) -> Vec<Candidate> {
+pub fn parse_candidates(
+    generator_output: &str,
+    principle_line: &str,
+    kind: TaskKind,
+) -> Vec<Candidate> {
     let named = collapse(principle_line);
     first_array(generator_output)
         .iter()
-        .filter_map(|item| candidate(item, &named))
+        .filter_map(|item| candidate(item, &named, kind))
         .take(GEN_CANDIDATES)
         .collect()
 }
 
 fn check_vocabulary(kind: TaskKind) -> String {
     match kind {
-        TaskKind::Coding => {
+        TaskKind::Coding => format!(
             "The tasks are coding tasks in Python. Use test_case checks (spec: the \
-             id of a test case), and regex or not_regex checks on the code."
-                .to_string()
-        }
+             id of a test case), and regex or not_regex checks on the code. Every task prompt asks \
+             for one complete Python program that reads stdin and prints to stdout, given in a \
+             single fenced code block. Every task has `tests`: each one is the text given on stdin \
+             (input) and the exact text the program must print (expected). The number of tests plus \
+             the number of checks other than test_case must be at least {EXAM_MIN_CHECKS}."
+        ),
         TaskKind::Review => "The tasks are review tasks: the prompt holds the work to review. Use \
              regex checks (spec: a pattern the answer must match) and not_regex checks (spec: a \
              pattern it must not match)."
@@ -174,6 +201,10 @@ fn check_vocabulary(kind: TaskKind) -> String {
 
 /// What the generator run is asked (design D13).
 pub fn generator_prompt(kind: TaskKind, principle_line: &str) -> String {
+    let tests = match kind {
+        TaskKind::Coding => ", \"tests\": [{\"input\": \"...\", \"expected\": \"...\"}]",
+        TaskKind::Review | TaskKind::Research => "",
+    };
     format!(
         "{GENERATOR_PROMPT_HEAD}\n\n{principle_line}\n\n\
          Write up to {GEN_CANDIDATES} self-contained tasks where following it changes what a good \
@@ -186,7 +217,7 @@ pub fn generator_prompt(kind: TaskKind, principle_line: &str) -> String {
          Reply with only a JSON array, each element shaped as:\n\
          {{\"prompt\": \"...\", \"checks\": [{{\"kind\": \"regex\", \"spec\": \"...\"}}], \
          \"question\": {{\"text\": \"...\", \"options\": [\"...\", \"...\", \"...\"], \
-         \"principle_option\": \"B\"}}}}",
+         \"principle_option\": \"B\"}}{tests}}}",
         vocabulary = check_vocabulary(kind),
     )
 }
@@ -236,12 +267,32 @@ async fn status_of(
     Ok(status.as_deref().and_then(SetStatus::parse))
 }
 
-/// The status of the set written for the principle's CURRENT text.
+/// The status of the set written for the principle's CURRENT text. A set holding a task that can
+/// never be scored reads as superseded, whatever is stored, so the exam writes it again.
 pub async fn set_status(pool: &SqlitePool, knowledge_id: i64) -> sqlx::Result<Option<SetStatus>> {
     let Some(principle) = principle_row(pool, knowledge_id).await? else {
         return Ok(None);
     };
-    status_of(pool, knowledge_id, &principle_text_hash(&principle.line())).await
+    let hash = principle_text_hash(&principle.line());
+    let status = status_of(pool, knowledge_id, &hash).await?;
+    if status.is_none() {
+        return Ok(None);
+    }
+    let area: Option<String> = sqlx::query_scalar(
+        "SELECT scope_id FROM knowledge
+         WHERE id = ? AND scope_kind = 'area' AND status = 'active' AND trial = 1",
+    )
+    .bind(knowledge_id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(area) = area
+        && !unscorable_tasks(pool, &area, knowledge_id, &hash)
+            .await?
+            .is_empty()
+    {
+        return Ok(Some(SetStatus::Superseded));
+    }
+    Ok(status)
 }
 
 /// Retires the tasks and sets written for any other text of the principle. The tasks go first, so
@@ -276,6 +327,67 @@ async fn supersede_other_texts(
     Ok(())
 }
 
+/// An area is named after its kind of work; any other area is examined as research.
+fn area_kind(area: &str) -> TaskKind {
+    TaskKind::parse(area).unwrap_or(TaskKind::Research)
+}
+
+/// The unretired coding tasks of a coding area's set that no test run can score (sets stored
+/// without their test cases).
+async fn unscorable_tasks(
+    pool: &SqlitePool,
+    area: &str,
+    knowledge_id: i64,
+    hash: &str,
+) -> sqlx::Result<Vec<i64>> {
+    if area_kind(area) != TaskKind::Coding {
+        return Ok(Vec::new());
+    }
+    let live: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, answer_key FROM area_exam_tasks
+         WHERE knowledge_id = ? AND principle_hash = ? AND kind = 'coding' AND retired_at IS NULL",
+    )
+    .bind(knowledge_id)
+    .bind(hash)
+    .fetch_all(pool)
+    .await?;
+    Ok(live
+        .into_iter()
+        .filter(|(_, key)| {
+            !serde_json::from_str(key).is_ok_and(|key| key_is_mechanical(TaskKind::Coding, &key))
+        })
+        .map(|(id, _)| id)
+        .collect())
+}
+
+/// Retires the unscorable tasks and supersedes their set. The set goes first: an interrupted pass
+/// still finds the tasks.
+async fn retire_unscorable(
+    pool: &SqlitePool,
+    area: &str,
+    knowledge_id: i64,
+    hash: &str,
+) -> sqlx::Result<()> {
+    let broken = unscorable_tasks(pool, area, knowledge_id, hash).await?;
+    if broken.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE area_exam_task_sets SET status = ?, updated_at = ?
+         WHERE knowledge_id = ? AND principle_hash = ?",
+    )
+    .bind(SetStatus::Superseded.as_str())
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(knowledge_id)
+    .bind(hash)
+    .execute(pool)
+    .await?;
+    for task in broken {
+        retire_task(pool, task, "unscorable").await?;
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum GenOutcome {
     Generated {
@@ -301,6 +413,7 @@ pub async fn ensure_task_set(
     let line = principle.line();
     let hash = principle_text_hash(&line);
     supersede_other_texts(pool, knowledge_id, &hash).await?;
+    retire_unscorable(pool, area, knowledge_id, &hash).await?;
     if status_of(pool, knowledge_id, &hash)
         .await?
         .is_some_and(|s| s != SetStatus::Superseded)
@@ -310,8 +423,7 @@ pub async fn ensure_task_set(
     let Some(subject) = exam_subject(pool, area).await? else {
         return Ok(GenOutcome::NotNeeded);
     };
-    // An area is named after its kind of work; any other area is examined as research.
-    let kind = TaskKind::parse(area).unwrap_or(TaskKind::Research);
+    let kind = area_kind(area);
     let output = match runner
         .run(&subject, None, &generator_prompt(kind, &line))
         .await
@@ -319,7 +431,7 @@ pub async fn ensure_task_set(
         Ok(output) => output,
         Err(why) => return Ok(GenOutcome::Infra(why)),
     };
-    let candidates = parse_candidates(&output.text, &line);
+    let candidates = parse_candidates(&output.text, &line, kind);
     if candidates.is_empty() {
         return Ok(GenOutcome::Infra(
             "the generator wrote no valid task".to_string(),
@@ -368,11 +480,12 @@ pub async fn ensure_task_set(
             "INSERT INTO area_exam_tasks
                (area, kind, prompt, answer_key, created_at, knowledge_id, principle_hash, checks,
                 decision_question)
-             VALUES (?, ?, ?, '{}', ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(area)
         .bind(kind.as_str())
         .bind(&c.prompt)
+        .bind(c.answer_key.to_string())
         .bind(&now)
         .bind(knowledge_id)
         .bind(&hash)

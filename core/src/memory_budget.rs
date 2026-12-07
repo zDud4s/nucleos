@@ -1,5 +1,5 @@
 //! Keeps a project's `memory.md` and `decisions.md` (in the state dir) inside a token budget, in
-//! code rather than prose (spec 2026-11-08-workflow-auto-afinacao-design, section 4 and phase 3).
+//! code rather than prose (spec workflow-auto-afinacao-design, section 4 and phase 3).
 //!
 //! **Budget.** Per file, in estimated tokens (`plan::estimate_tokens`, 4 bytes a token). The value
 //! is a declared parameter the caller reads and passes in (`run::resolve_budget`); this module

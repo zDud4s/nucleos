@@ -175,21 +175,25 @@ pub async fn enqueue(
         }
     };
     let at = stamp(now);
-    let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO session_wakes
-            (tree_id, event, event_key, session_id, project_id, message, state, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(tree_id)
-    .bind(event.as_str())
-    .bind(event_key)
-    .bind(session_id)
-    .bind(project_id)
-    .bind(text)
-    .bind(state)
-    .bind(&at)
-    .bind(&at)
-    .execute(pool)
+    // Safe to retry: one statement, and `OR IGNORE` keeps one row per `(tree, event key)`.
+    let inserted = crate::storage::retry_write(|| {
+        sqlx::query(
+            "INSERT OR IGNORE INTO session_wakes
+                (tree_id, event, event_key, session_id, project_id, message, state, created_at,
+                 updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(tree_id)
+        .bind(event.as_str())
+        .bind(event_key)
+        .bind(session_id)
+        .bind(project_id)
+        .bind(text)
+        .bind(state)
+        .bind(&at)
+        .bind(&at)
+        .execute(pool)
+    })
     .await?;
     if inserted.rows_affected() == 0 {
         return Ok(Enqueued::Duplicate);

@@ -21,6 +21,17 @@ pub(super) fn default_broker_prefix(
     worktree: &Path,
     unit: i64,
 ) -> Option<Vec<String>> {
+    default_broker_prefix_for(argv, worktree, unit, false)
+}
+
+/// [`default_broker_prefix`] for a unit of a VIP tree (`vip`): the broker is also given
+/// `--prio -1`, so the unit jumps the queue.
+pub(super) fn default_broker_prefix_for(
+    argv: &[String],
+    worktree: &Path,
+    unit: i64,
+    vip: bool,
+) -> Option<Vec<String>> {
     if weight_of(argv, i64::MAX) != 2 || !worktree.join("scripts").join("heavy.py").is_file() {
         return None;
     }
@@ -35,22 +46,40 @@ pub(super) fn default_broker_prefix(
                 format!("verify-unit-{unit}"),
                 "--wait-max".to_owned(),
                 "3600".to_owned(),
-                "--".to_owned(),
             ])
+            .chain(
+                vip.then(|| ["--prio".to_owned(), "-1".to_owned()])
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(["--".to_owned()])
             .collect(),
     )
 }
 
 /// The argv that runs a unit and whether it runs behind a broker: the configured prefix, else the
 /// default one for a cargo unit ([`default_broker_prefix`]), so every cargo unit goes through it.
+#[cfg(test)]
 pub(super) fn unit_argv(
     prefix: &[String],
     argv: &[String],
     worktree: &Path,
     unit: i64,
 ) -> (Vec<String>, bool) {
+    unit_argv_for(prefix, argv, worktree, unit, false)
+}
+
+/// [`unit_argv`] for a unit that may belong to a VIP tree: the default broker prefix carries
+/// `--prio -1` then. A configured `broker_prefix` is the machine's own and is left untouched.
+pub(super) fn unit_argv_for(
+    prefix: &[String],
+    argv: &[String],
+    worktree: &Path,
+    unit: i64,
+    vip: bool,
+) -> (Vec<String>, bool) {
     if prefix.is_empty()
-        && let Some(default) = default_broker_prefix(argv, worktree, unit)
+        && let Some(default) = default_broker_prefix_for(argv, worktree, unit, vip)
     {
         return (final_argv(&default, argv), true);
     }

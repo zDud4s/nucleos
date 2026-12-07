@@ -11,8 +11,7 @@ use super::budget::Admission;
 use super::decisions;
 use super::driver::{now, persist};
 use super::http::{
-    DOCS_LAYER, admission_book, apply_global_cap, branch_admission, global_cap, job_lock,
-    live_sizes_gb, project_live_branches, tree_limits,
+    DOCS_LAYER, admission_book, branch_admission, job_lock, live_sizes_gb, tree_limits,
 };
 use super::model::{JOB_TERMINAL_STATE, Manifest};
 use super::store::{self, TreeJob};
@@ -25,6 +24,10 @@ use crate::work_nodes;
 /// owner. The parent already closed: the branch fails with that reason. Any other failed replay
 /// backs off exponentially per branch.
 pub(super) async fn retry_pending_starts(state: &AppState, job_id: &str) -> Result<(), String> {
+    // Before any attempt: a start stuck in backoff or behind a base is surfaced too.
+    if let Err(error) = super::pending_order::note_stale(&state.pool, job_id).await {
+        tracing::warn!(job = job_id, %error, "could not surface a stale pending start");
+    }
     let Some(job) = store::load(&state.pool, job_id)
         .await
         .map_err(|e| e.to_string())?
@@ -44,6 +47,7 @@ pub(super) async fn retry_pending_starts(state: &AppState, job_id: &str) -> Resu
     };
     // First come, first served: the oldest record is tried first, and the first one the admission
     // still refuses ends the sweep, so a later (smaller or luckier) start never jumps the queue.
+    // Across the project's trees the same order is kept by `pending_order`.
     let names: Vec<String> = fifo_order(pending)
         .into_iter()
         .map(|(name, _)| name.clone())
@@ -102,7 +106,7 @@ pub(super) fn take_queue_seq(extra: &mut std::collections::BTreeMap<String, Valu
 
 /// PURE: the pending records oldest first: by `queued_at`, ties by `queue_seq`, then by name. A
 /// record written before the queue existed has neither and goes first.
-fn fifo_order(pending: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)> {
+pub(super) fn fifo_order(pending: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)> {
     let mut ordered: Vec<_> = pending.iter().collect();
     ordered.sort_by(|(a_name, a), (b_name, b)| {
         let key = |name: &String, record: &Value| {
@@ -121,8 +125,8 @@ fn fifo_order(pending: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)
 enum Replay {
     /// Started, failed for good, dropped or waiting on its base: the next record may be tried.
     Settled,
-    /// Admission still refuses it (a slot, the disk or a project-wide cap): the records behind it
-    /// wait too.
+    /// Admission still refuses it (a slot, the disk or a project-wide cap), or an older start of
+    /// another tree takes the slot: the records behind it wait too.
     Refused,
 }
 
@@ -134,6 +138,12 @@ async fn current_admission(
     manifest: &Manifest,
     layer: &str,
 ) -> Result<Admission, String> {
+    let admission = tree_admission(manifest, layer).await?;
+    Ok(super::http::apply_project_cap(pool, manifest, admission, layer).await)
+}
+
+/// [`current_admission`] without the project-wide caps: what the tree's own cap and disk say.
+pub(super) async fn tree_admission(manifest: &Manifest, layer: &str) -> Result<Admission, String> {
     let (floor_gb, max_live) = tree_limits(&manifest.project_root);
     let free_disk_gb = if layer == DOCS_LAYER {
         0.0
@@ -142,7 +152,7 @@ async fn current_admission(
             .map_err(|error| format!("could not read the free disk space: {error}"))?
     };
     let sizes = live_sizes_gb(manifest).await;
-    let admission = branch_admission(
+    Ok(branch_admission(
         &admission_book(),
         manifest,
         layer,
@@ -150,10 +160,7 @@ async fn current_admission(
         floor_gb,
         max_live,
         &sizes,
-    );
-    let project_live = project_live_branches(pool, &manifest.project_root).await;
-    let cap = global_cap(&manifest.project_root);
-    Ok(apply_global_cap(admission, layer, project_live, cap))
+    ))
 }
 
 /// The drains of different trees run in parallel: one replay at a time checks the project cap and
@@ -180,8 +187,9 @@ async fn retry_pending_start(
     {
         // The base was dropped (or left the tree): it will never merge, so the waiting branch is
         // dropped with the base named, instead of staying queued behind a start nobody retries.
+        // One that was never added is added as dropped, so its own dependents see it go.
         let reason = format!("base branch {base} was dropped");
-        return drop_waiting_branch(pool, &job.id, name, &reason, None)
+        return drop_waiting_branch(pool, &job.id, name, &reason, Some(record))
             .await
             .map(|()| Replay::Settled);
     }
@@ -220,6 +228,7 @@ async fn retry_pending_start(
             // A record from before congestion waits (it has a decision, or crashed before it) asks
             // now, once. A congestion record never asks anybody.
             if admission.disk_only
+                && waits_for_base.is_none()
                 && record["congestion"] != json!(true)
                 && record["decision_id"].as_str().is_none()
             {
@@ -230,6 +239,10 @@ async fn retry_pending_start(
             // slot would strand the whole subtree behind it.
             return Ok(Replay::Refused);
         }
+    }
+    // The slot goes to the oldest start of the project that can take it: this one waits.
+    if super::pending_order::older_takes_the_slot(pool, job, name, record).await {
+        return Ok(Replay::Refused);
     }
     let body = match super::branch_start::start_pending_status(state, &job.id, name, record).await {
         Ok(body) => body,
@@ -344,13 +357,54 @@ async fn set_waits_for_base(
     persist(pool, &mut job).await
 }
 
-/// PURE: whether `base` is a branch of the tree that has not merged. A base the tree does not know
-/// does not hold a start back (as in `open_branch`).
-fn base_still_unmerged(manifest: &Manifest, base: &str) -> bool {
+/// PURE: the stored start of `name` when it has no branch yet. A branch takes precedence over a
+/// record of the same name.
+pub(super) fn pending_record<'a>(manifest: &'a Manifest, name: &str) -> Option<&'a Value> {
+    if manifest.branches.contains_key(name) {
+        return None;
+    }
+    manifest.extra.get("pending_starts")?.get(name)
+}
+
+/// PURE: the base a queued branch waits on: named, in the tree and not merged yet. The same test
+/// `open_branch` applies before it refuses with `BaseNotMerged`.
+pub(super) fn unmerged_base<'m>(
+    manifest: &'m Manifest,
+    branch: &'m super::model::Branch,
+) -> Option<&'m str> {
+    let base = branch.base.as_deref()?;
     manifest
         .branches
         .get(base)
-        .is_some_and(|branch| branch.state != "merged")
+        .is_some_and(|base_branch| base_branch.state != "merged")
+        .then_some(base)
+}
+
+/// Whether a start of `name` on `base` has to be stored whole because `base` is itself a pending
+/// start, from a fresh read of the manifest.
+pub(super) async fn starts_behind_pending_base(
+    pool: &SqlitePool,
+    job_id: &str,
+    name: &str,
+    base: &str,
+) -> Result<bool, super::branch_start::Refusal> {
+    let job = store::load(pool, job_id)
+        .await
+        .map_err(super::branch_start::store_refusal)?;
+    Ok(job.is_some_and(|job| {
+        base != name
+            && !job.manifest.branches.contains_key(name)
+            && pending_record(&job.manifest, base).is_some()
+    }))
+}
+
+/// PURE: whether `base` is a branch that has not merged, or a start still pending. A base the tree
+/// does not know does not hold a start back (as in `open_branch`).
+pub(super) fn base_still_unmerged(manifest: &Manifest, base: &str) -> bool {
+    match manifest.branches.get(base) {
+        Some(branch) => branch.state != "merged",
+        None => pending_record(manifest, base).is_some(),
+    }
 }
 
 /// PURE: why a start is still queued behind `base`, with the decision the base is parked on if known.
@@ -424,17 +478,17 @@ async fn note_waiting(
     persist(pool, &mut job).await
 }
 
-/// The base a pending start waits for was dropped, or is no longer in the tree.
-fn base_is_gone(manifest: &Manifest, base: &str) -> bool {
-    manifest
-        .branches
-        .get(base)
-        .is_none_or(|branch| branch.state == "dropped")
+/// The base a pending start waits for was dropped, or is neither in the tree nor pending.
+pub(super) fn base_is_gone(manifest: &Manifest, base: &str) -> bool {
+    match manifest.branches.get(base) {
+        Some(branch) => branch.state == "dropped",
+        None => pending_record(manifest, base).is_none(),
+    }
 }
 
 /// PURE: whether a node in `status` can no longer take children. The tree's own root is exempt (its
 /// dispatch report closes it as `done` while its starts may still wait), as in `find_or_open_node`.
-fn parent_is_closed(status: &str, is_tree_root: bool) -> bool {
+pub(super) fn parent_is_closed(status: &str, is_tree_root: bool) -> bool {
     !is_tree_root && ["done", "failed", "handoff", "blocked"].contains(&status)
 }
 
@@ -539,7 +593,7 @@ fn backoff_secs(attempts: u64) -> i64 {
 }
 
 /// PURE: whether the record's backoff window is over. No (or an unreadable) stamp is due.
-fn is_due(record: &Value) -> bool {
+pub(super) fn is_due(record: &Value) -> bool {
     record["next_attempt_at"]
         .as_str()
         .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
@@ -773,6 +827,20 @@ mod tests {
         let created: Value = serde_json::from_slice(&bytes).unwrap();
         let root = created["root_node_id"].as_str().unwrap().to_owned();
         (state, container, root)
+    }
+
+    #[test]
+    fn a_pending_base_is_neither_merged_nor_gone() {
+        let mut manifest = Manifest::new("job-1", "feat/tree", "Ship it", "C:/p", &[]);
+        manifest
+            .extra
+            .insert("pending_starts".to_owned(), json!({ "api": {} }));
+        assert!(base_still_unmerged(&manifest, "api"));
+        assert!(!base_is_gone(&manifest, "api"));
+
+        manifest.extra.remove("pending_starts");
+        assert!(!base_still_unmerged(&manifest, "api"));
+        assert!(base_is_gone(&manifest, "api"));
     }
 
     #[test]

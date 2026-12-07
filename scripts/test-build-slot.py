@@ -310,6 +310,12 @@ def test_gates_wraps_only_the_building_steps() -> None:
         # "core: test" appears twice on purpose: cargo nextest when installed, cargo test otherwise.
         want = 2 if label == "core: test" else 1
         assert len([r for r in runs if r.startswith(f'run "{label}"')]) == want, label
+    # The shell/src-tauri compile steps build into one shared dir, never the worktree's own
+    # shell/src-tauri/target (~4.5 GB per worktree, measured 2026-12-05).
+    for r in runs:
+        if r.startswith('run "shell/src-tauri: ') and (" cargo clippy" in r or " cargo test" in r):
+            assert '"${tauri_td[@]}"' in r, r
+    assert "gate_tauri_target()" in text and '--target-dir "$d"' in text
 
 
 def fake_main(work: Path, with_classify: bool = True) -> tuple[Path, Path]:

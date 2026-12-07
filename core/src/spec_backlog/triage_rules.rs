@@ -19,8 +19,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
+use super::dep_path;
 use super::model::SpecStatus;
 use super::store::{StoreError, normalize_question};
+use crate::tree_job::branch_dropped;
 
 /// Why a rule closed a row. The wire spelling is `as_str`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,6 +34,8 @@ pub enum Reason {
     QueueLandConflict,
     InfraGate,
     WaitsForSibling,
+    DependencyResolved,
+    BranchDropped,
 }
 
 impl Reason {
@@ -44,12 +48,19 @@ impl Reason {
             Reason::QueueLandConflict => "queue_land_conflict",
             Reason::InfraGate => "infra_gate",
             Reason::WaitsForSibling => "waits_for_sibling",
+            Reason::DependencyResolved => "dependency_resolved",
+            Reason::BranchDropped => "branch_dropped",
         }
     }
 
-    /// The name a close is attributed to: `rule:<name>`.
+    /// The name a close is attributed to: `rule:<name>`. The name is the reason's own spelling,
+    /// except for the `dep_path_form` rule.
     fn actor(self) -> String {
-        format!("rule:{}", self.as_str())
+        let name = match self {
+            Reason::DependencyResolved => "dep_path_form",
+            other => other.as_str(),
+        };
+        format!("rule:{name}")
     }
 }
 
@@ -136,7 +147,7 @@ pub struct RunReport {
 }
 
 impl RunReport {
-    fn closed(&mut self, reason: Reason) {
+    pub(super) fn closed(&mut self, reason: Reason) {
         *self.closed.entry(reason.as_str().to_owned()).or_default() += 1;
     }
 
@@ -164,7 +175,7 @@ async fn has_decisions(pool: &SqlitePool) -> Result<bool, StoreError> {
     Ok(n > 0)
 }
 
-async fn close_question(
+pub(super) async fn close_question(
     pool: &SqlitePool,
     run_id: &str,
     id: &str,
@@ -267,8 +278,12 @@ pub async fn run_rules(pool: &SqlitePool, backlog_cleanup: bool) -> Result<RunRe
         ..RunReport::default()
     };
     close_questions_of_finished_specs(pool, &mut report).await?;
+    dep_path::close_resolved(pool, &mut report).await?;
     dedup_questions(pool, &mut report).await?;
     if has_decisions(pool).await? {
+        for _ in 0..branch_dropped::close_dropped(pool, &report.run_id).await? {
+            report.closed(Reason::BranchDropped);
+        }
         triage_decisions(pool, backlog_cleanup, &mut report).await?;
     }
     Ok(report)
@@ -614,6 +629,51 @@ mod tests {
         .fetch_one(pool)
         .await
         .unwrap()
+    }
+
+    async fn dep_question(pool: &SqlitePool, id: &str, spec_id: &str, path: &str) {
+        let text = format!(
+            "Depends on `{path}`, which is not a known spec: does it exist, or is the path wrong?"
+        );
+        raw_question(pool, id, spec_id, &text, "2026-01-01T00:00:00Z").await;
+    }
+
+    #[tokio::test]
+    async fn dep_path_form_closes_a_known_target_and_records_the_edge() {
+        let pool = crate::testdb::fresh_pool().await;
+        let asking = spec(&pool, "<state_dir>/specs/asking.md").await;
+        let target = spec(&pool, "<state_dir>/specs/target.md").await;
+        dep_question(&pool, "sq-dep", &asking, r".ai\specs\target.md").await;
+        dep_question(&pool, "sq-self", &asking, "specs/asking.md").await;
+        dep_question(&pool, "sq-ghost", &asking, "specs/ghost.md").await;
+
+        let report = run_rules(&pool, false).await.unwrap();
+
+        assert_eq!(report.closed.get("dependency_resolved"), Some(&2));
+        let by: (String, String) = sqlx::query_as(
+            "SELECT closed_reason, closed_by FROM spec_questions WHERE id = 'sq-dep'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            by,
+            (
+                "dependency_resolved".to_owned(),
+                "rule:dep_path_form".to_owned()
+            )
+        );
+        assert_eq!(status_of(&pool, "spec_questions", "sq-ghost").await, "open");
+        let edges: Vec<(String, String)> =
+            sqlx::query_as("SELECT spec_id, depends_on FROM spec_deps")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(edges, vec![(asking, target)]);
+
+        reopen(&pool, "sq-dep", "owner").await.unwrap();
+        run_rules(&pool, false).await.unwrap();
+        assert_eq!(status_of(&pool, "spec_questions", "sq-dep").await, "open");
     }
 
     #[test]
