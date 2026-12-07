@@ -1051,6 +1051,8 @@ the contract, not a snapshot.
 | `tree_job/fix_prompt.rs` | The prompt of a gate-fix relaunch: the findings of a branch's last red gate and the suffix that tells the node what to do about them (a formatter failure gets its `cargo fmt` command). |
 | `tree_job/gate.rs` | The production gate of a tree branch: at most one verify ticket per branch and HEAD, remembered on the branch and read or awaited by the next gate instead of submitting again. |
 | `tree_job/gate_preexisting.rs` | A red that is not the branch's: its groups are already red on the base and nothing in it names a file the branch changed, so no fix relaunch is spent on it. |
+| `tree_job/gate_queue.rs` | Admission of tree gates: at most `max_inflight` branches have a gate in progress; the rest wait with no process alive, ordered by priority with ageing. |
+| `tree_job/gate_queue_tests.rs` | Test-only: tests for the gate admission queue (`gate_queue.rs`). |
 | `tree_job/gate_summary.rs` | What the owner's inbox shows about a stopped branch: the failing lines of a gate log (taken from the whole log, not its tail) and the reason a node gave for stopping (taken from its report). |
 | `tree_job/gate_tests.rs` | Test-only: tests for the per-branch gate ticket dedupe (`gate.rs`). |
 | `tree_job/ghosts.rs` | The branches a refused start left behind: `is_ghost_of` (PURE), `same_shape`, and `clear_ghosts`, which takes them out of the way of a later start by the same caller. |
