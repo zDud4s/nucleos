@@ -159,11 +159,11 @@ class Modes(Base):
         for n in ("suite_cap", "max_jobs", "target_slots", "cap_max"):
             self.assertEqual(hc.auto_mode(n), "fixed")
         self.assertEqual(hc.suite_cap(), 3)
-        self.assertEqual(heavy.target_slots(), 4)
+        self.assertEqual(heavy.target_slots(), heavy.target_slots_fixed())
         self.assertEqual(heavy.cap_max(), 2)
         self.ticks(IDLE, 200)  # a snapshot exists, but the mode is fixed
         self.assertEqual(hc.suite_cap(), 3)
-        self.assertEqual(heavy.target_slots(), 4)
+        self.assertEqual(heavy.target_slots(), heavy.target_slots_fixed())
 
     def test_env_and_config_modes(self):
         os.environ["NUCLEOS_HEAVY_SUITE_CAP_MODE"] = "auto"
@@ -227,7 +227,7 @@ class FailSafe(Base):
 
     def test_absent_snapshot_is_fixed(self):
         self.assertEqual(hc.suite_cap(), 3)
-        self.assertEqual(heavy.target_slots(), 4)
+        self.assertEqual(heavy.target_slots(), heavy.target_slots_fixed())
 
     def test_stale_snapshot_is_fixed(self):
         self.good()
@@ -236,7 +236,7 @@ class FailSafe(Base):
         d["ts"] -= 3600
         p.write_text(json.dumps(d))
         self.assertEqual(hc.suite_cap(), 3)
-        self.assertEqual(heavy.target_slots(), 4)
+        self.assertEqual(heavy.target_slots(), heavy.target_slots_fixed())
 
     def test_corrupt_snapshot_is_fixed(self):
         self.good()
