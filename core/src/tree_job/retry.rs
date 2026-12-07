@@ -136,6 +136,42 @@ pub(super) fn is_load_reason(reason: &str) -> bool {
     .any(|marker| reason.contains(marker))
 }
 
+/// The summary header `scripts/gates.sh print_summary` writes before its failed steps. It names the
+/// failure, it is not a diagnostic of one.
+fn is_gates_header(line: &str) -> bool {
+    line.trim() == "gates FAILED:"
+}
+
+/// The failed steps under the `gates FAILED:` header, each as its label and evidence text joined
+/// (label at two spaces of indent, evidence at six; the section ends at the first unindented line).
+/// Empty when the output has no such header.
+fn gate_steps(output: &str) -> Vec<String> {
+    let mut steps: Vec<String> = Vec::new();
+    let mut in_section = false;
+    for line in output.lines() {
+        if is_gates_header(line) {
+            in_section = true;
+            continue;
+        }
+        if !in_section || line.trim().is_empty() {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            in_section = false;
+            continue;
+        }
+        let is_label = line.starts_with("  ") && !line.starts_with("   ");
+        match steps.last_mut() {
+            Some(step) if !is_label => {
+                step.push('\n');
+                step.push_str(line);
+            }
+            _ => steps.push(line.to_owned()),
+        }
+    }
+    steps
+}
+
 /// Whether a failed unit's output is infrastructure, not the branch's: cargo says it could not
 /// compile and that a process did not exit successfully, but neither rustc nor a test runner said
 /// anything about the code (no `error[..]` or other `error:` line, no failed or panicked test).
@@ -146,6 +182,9 @@ pub(crate) fn infrastructure_failure(output: &str) -> Option<String> {
         return None;
     }
     let diagnosed = output.lines().any(|line| {
+        if is_gates_header(line) {
+            return false;
+        }
         let line = line.trim_start();
         line.starts_with("error[")
             || line.contains("panicked at")
@@ -155,6 +194,15 @@ pub(crate) fn infrastructure_failure(output: &str) -> Option<String> {
                 && !line.contains("process didn't exit successfully"))
     });
     if diagnosed {
+        return None;
+    }
+    // Every step gates.sh lists as failed must itself show the crash; one that does not (a fmt diff,
+    // a step with no output) is a real red sitting beside it.
+    let crashed = |evidence: &String| {
+        evidence.contains("could not compile")
+            && evidence.contains("process didn't exit successfully")
+    };
+    if !gate_steps(output).iter().all(crashed) {
         return None;
     }
     Some(
@@ -195,23 +243,35 @@ pub(crate) fn is_infra_findings(findings: &str) -> bool {
         return true;
     }
     let diagnosed = findings.lines().any(|line| {
+        if is_gates_header(line) {
+            return false;
+        }
         let line = line.trim_start();
         line.starts_with("error[") || line.contains("panicked at") || line.contains("FAILED")
     });
     if diagnosed {
         return false;
     }
-    let lower = findings.to_ascii_lowercase();
-    [
-        "pool timed out",
-        "broker gave up its queue wait",
-        "broker killed a stalled command",
-        "(exit 75)",
-        "(exit 76)",
-        "infrastructure failure",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
+    let unmeasured = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        [
+            "pool timed out",
+            "broker gave up its queue wait",
+            "broker killed a stalled command",
+            "(exit 75)",
+            "(exit 76)",
+            "infrastructure failure",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    };
+    // Under a gates.sh header every failed step must be unmeasured, not just one of them.
+    let steps = gate_steps(findings);
+    if steps.is_empty() {
+        unmeasured(findings)
+    } else {
+        steps.iter().all(|step| unmeasured(step))
+    }
 }
 
 /// What the driver does with a red branch whose findings may be infrastructure.
@@ -588,6 +648,12 @@ pub(super) async fn count_land_attempt(
     reason: &str,
     parks: &mut Vec<Park>,
 ) -> Result<(), String> {
+    // The request this failure belongs to, read once so a stale id never outlives its failure.
+    let failed = job
+        .manifest
+        .extra
+        .remove(super::land_resolver::FAILED_REQUEST_KEY)
+        .and_then(|id| id.as_i64());
     // A red final verify is about a tip that has not changed: trying again repeats it, so the
     // landing is not counted. A fix run of the integrated tip is asked for instead, and the owner
     // only once the ladder's rungs for it are spent (`final_verify::step`).
@@ -611,6 +677,14 @@ pub(super) async fn count_land_attempt(
                 .insert(LAND_GONE_FREE_KEY.to_owned(), json!(free + 1));
             return persist(pool, job).await;
         }
+    }
+    // A conflict that came back only because the integration branch moved since the last
+    // resolution is not a failure of the tree's: bounded by `MASTER_MOVED_FREE`.
+    if let Some(failed) = failed
+        && super::land_resolver::master_moved(pool, failed, reason).await
+        && super::land_resolver::take_free_move(job, failed)
+    {
+        return persist(pool, job).await;
     }
     let mut count = land_record(job)
         .get("count")
@@ -684,6 +758,9 @@ pub(super) async fn land_allowed(
             Some(_) if super::decisions::owner_answered(pool, &asked).await? => {
                 job.manifest.extra.remove(LAND_ATTEMPTS_KEY);
                 job.manifest.extra.remove(LAND_GONE_FREE_KEY);
+                job.manifest
+                    .extra
+                    .remove(super::land_resolver::MASTER_MOVED_KEY);
                 // The answer is a fresh allowance for the fix of the integrated tip too.
                 job.manifest.extra.remove(FINAL_FIX_KEY);
                 // ... and for the grace of the next escalated landing: the grace of the answered
@@ -1061,6 +1138,52 @@ mod tests {
         ));
         assert!(!is_infra_findings("thread 'x' panicked at src/lib.rs:1"));
         assert!(!is_infra_findings("failure: boom"));
+    }
+
+    const CRASH_EVIDENCE: &str = "      error: could not compile `darling_core` (lib)\n      \n      Caused by:\n        process didn't exit successfully: `sccache rustc --crate-name darling_core` (exit status: 2)";
+
+    fn gates_output(steps: &[(&str, &str)]) -> String {
+        let mut out = String::from("== shell (scope)\n\ngates FAILED:\n");
+        for (label, evidence) in steps {
+            out.push_str(&format!("  {label}\n{evidence}\n"));
+        }
+        out
+    }
+
+    #[test]
+    fn a_gates_sh_crash_alone_is_infrastructure() {
+        let out = gates_output(&[("shell/src-tauri: clippy", CRASH_EVIDENCE)]);
+        assert!(infrastructure_failure(&out).is_some());
+        assert!(is_infra_findings(&out));
+        let two = gates_output(&[("a: clippy", CRASH_EVIDENCE), ("b: clippy", CRASH_EVIDENCE)]);
+        assert!(is_infra_findings(&two));
+    }
+
+    #[test]
+    fn a_real_failure_beside_a_gates_sh_crash_stays_red() {
+        let unittest = "      Ran 3 tests in 0.1s\n      FAILED (failures=1)";
+        let fmt = "      Diff in src/lib.rs:1:\n      -let a=1;\n      +let a = 1;";
+        let others = [
+            unittest,
+            fmt,
+            "      error[E0308]: mismatched types",
+            "      thread 'x' panicked at src/lib.rs:1",
+        ];
+        for other in others {
+            let out = gates_output(&[("a: clippy", CRASH_EVIDENCE), ("b: other", other)]);
+            assert!(infrastructure_failure(&out).is_none(), "{other}");
+            assert!(!is_infra_findings(&out), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_gates_sh_header_is_not_a_diagnostic_for_broker_markers() {
+        let broker = "      the broker gave up its queue wait (exit 75)";
+        assert!(is_infra_findings(&gates_output(&[("a: test", broker)])));
+        assert!(!is_infra_findings(&gates_output(&[
+            ("a: test", broker),
+            ("b: fmt", "      Diff in src/lib.rs:1:")
+        ])));
     }
 
     #[test]
