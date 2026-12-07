@@ -96,9 +96,12 @@ async fn base_ahead_of_feature(job: &TreeJob) -> Option<String> {
     }
     for name in [base.as_str(), feature] {
         let reference = git_ref(name);
-        if git(root, &["rev-parse", "--verify", "--quiet", reference.as_str()])
-            .await
-            .is_err()
+        if git(
+            root,
+            &["rev-parse", "--verify", "--quiet", reference.as_str()],
+        )
+        .await
+        .is_err()
         {
             return None;
         }
@@ -119,11 +122,7 @@ async fn base_ahead_of_feature(job: &TreeJob) -> Option<String> {
 
 /// Brings the integration branch into the feature branch through the queue. `Ok(true)` = a merge is
 /// queued or still running and the tick is spent; `Ok(false)` = nothing (more) to do, carry on.
-async fn catch_up_feature(
-    state: &AppState,
-    job: &mut TreeJob,
-    name: &str,
-) -> Result<bool, String> {
+async fn catch_up_feature(state: &AppState, job: &mut TreeJob, name: &str) -> Result<bool, String> {
     let pool = &state.pool;
     let Some(branch) = job.manifest.branches.get(name) else {
         return Ok(false);
