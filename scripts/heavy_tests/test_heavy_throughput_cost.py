@@ -45,30 +45,18 @@ class Base(unittest.TestCase):
 
 
 class SuiteCapDerived(Base):
-    def test_base_is_logical_over_8_floor_2(self):
-        # CPU fully busy: no doubling, so the base shows.
-        for logical, want in ((64, 8), (32, 4), (24, 3), (16, 2), (8, 2), (4, 2)):
-            self.assertEqual(hc.suite_cap(probe(logical=logical, busy=float(logical))), want, logical)
-        # No probe at all: the base from os.cpu_count().
-        with mock.patch.object(hc.os, "cpu_count", return_value=24):
+    def test_default_is_3_whatever_cpus_and_idleness(self):
+        for logical in (4, 16, 32, 64):
+            for busy in (0.0, float(logical)):
+                self.assertEqual(hc.suite_cap(probe(logical, busy=busy, avail=60000)), 3)
+        with mock.patch.object(hc.os, "cpu_count", return_value=64):
             self.assertEqual(hc.suite_cap(), 3)
             self.assertEqual(hc.suite_cap(None), 3)
-        with mock.patch.object(hc.os, "cpu_count", return_value=4):
-            self.assertEqual(hc.suite_cap(), 2)
+        self.assertEqual(hc.suite_cap_source(probe(avail=60000)), (3, "default"))
 
-    def test_doubles_when_cpu_quiet_and_ram_free(self):
-        self.assertEqual(hc.suite_cap(probe(32, busy=2.0)), 8)
-        self.assertEqual(hc.suite_cap(probe(16, busy=2.0)), 4)
-        self.assertEqual(hc.suite_cap(probe(64, busy=10.0, avail=60000, total=131072)), 16)
-        # Exactly half busy still counts as quiet (busy <= 50% of logical).
-        self.assertEqual(hc.suite_cap(probe(32, busy=16.0)), 8)
-
-    def test_no_doubling_when_busy_or_ram_low(self):
-        self.assertEqual(hc.suite_cap(probe(32, busy=17.0)), 4)  # over half busy
-        self.assertEqual(hc.suite_cap(probe(32, busy=30.0)), 4)
-        # RAM: 10000 MB free leaves 3856 MB above the 6144 MB floor, under two job budgets.
-        self.assertEqual(hc.suite_cap(probe(32, busy=2.0, avail=10000)), 4)
-        self.assertEqual(hc.suite_cap(probe(32, busy=2.0, avail=6144)), 4)
+    def test_free_ram_never_lowers_it(self):
+        for avail in (60000, 10000, 1000):
+            self.assertEqual(hc.suite_cap_source(probe(avail=avail)), (3, "default"))
 
     def test_env_verbatim_and_zero_off_and_garbage_derives(self):
         p = probe(32, busy=2.0)
@@ -79,22 +67,22 @@ class SuiteCapDerived(Base):
         self.assertEqual(hc.suite_cap(p), 0)
         for bad in ("lots", "-1", "", "2.5"):
             os.environ["NUCLEOS_HEAVY_SUITE_CAP"] = bad
-            self.assertEqual(hc.suite_cap(p), 8, bad)  # derived, not the old constant 4
+            self.assertEqual(hc.suite_cap(probe(32, busy=2.0, avail=60000)), 3, bad)
 
     def test_dynamic_fit_denies_at_derived_cap_and_names_it(self):
-        p = probe(32, busy=2.0)  # derived cap 8
-        ok, adm = hc.dynamic_fit(8, p, 999.0, 12, True, head_cls=SUITE, suites_held=8)
+        p = probe(32, busy=2.0, avail=60000)  # default cap 3
+        ok, adm = hc.dynamic_fit(3, p, 999.0, 12, True, head_cls=SUITE, suites_held=3)
         self.assertFalse(ok)
         self.assertEqual(adm["rule"], "suite_cap")
         self.assertEqual(adm["why"], ["suite_cap"])
-        self.assertEqual((adm["suites_held"], adm["suite_cap"]), (8, 8))
-        ok, adm = hc.dynamic_fit(7, p, 999.0, 12, True, head_cls=SUITE, suites_held=7)
+        self.assertEqual((adm["suites_held"], adm["suite_cap"]), (3, 3))
+        ok, adm = hc.dynamic_fit(2, p, 999.0, 12, True, head_cls=SUITE, suites_held=2)
         self.assertTrue(ok, adm)
         self.assertEqual(adm["rule"], "room")
-        # The held-jobs ceiling still bounds it: ceiling 3 caps the 8 at 3.
-        ok, adm = hc.dynamic_fit(3, p, 999.0, 3, True, head_cls=SUITE, suites_held=3)
+        # The held-jobs ceiling still bounds it: ceiling 2 caps the 3 at 2.
+        ok, adm = hc.dynamic_fit(2, p, 999.0, 2, True, head_cls=SUITE, suites_held=2)
         self.assertFalse(ok)
-        self.assertEqual((adm["rule"], adm["suite_cap"]), ("suite_cap", 3))
+        self.assertEqual((adm["rule"], adm["suite_cap"]), ("suite_cap", 2))
         # Another class is never capped by it.
         ok, _ = hc.dynamic_fit(9, p, 999.0, 12, True, head_cls="cargo|check|ws|a|c", suites_held=9)
         self.assertTrue(ok)

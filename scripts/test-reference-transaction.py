@@ -36,6 +36,38 @@ def hook_text():
     return "".join(lines[start:end])
 
 
+MIN_FREE_BYTES = 64 * 1024 * 1024
+_FALLBACK_BASE = None
+
+
+def _usable(base):
+    """True when `base` exists, is writable and has room for the temp repositories."""
+    try:
+        base = Path(base)
+        base.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(base).free < MIN_FREE_BYTES:
+            return False
+        probe = tempfile.mkdtemp(dir=base)
+        os.rmdir(probe)
+        return True
+    except OSError:
+        return False
+
+
+def choose_temp_base():
+    """Keep the default temp dir when it works; otherwise fall back to a scratch dir in the
+    worktree (target/ is gitignored) or the home directory. Point `tempfile` at it so every
+    TemporaryDirectory below lands there and is removed on exit."""
+    global _FALLBACK_BASE
+    if _usable(tempfile.gettempdir()):
+        return
+    for candidate in (ROOT / "target" / "reftx-tmp", Path.home() / ".nucleos-reftx-tmp"):
+        if _usable(candidate):
+            _FALLBACK_BASE = candidate
+            tempfile.tempdir = str(candidate)
+            return
+
+
 failures = []
 
 # Variables that would change what the hook or git sees; the tests set them explicitly.
@@ -472,9 +504,14 @@ def test_pack_refs_passes_and_delete_stays_refused():
 
 
 if __name__ == "__main__":
-    for name, test in list(globals().items()):
-        if name.startswith("test_") and callable(test):
-            test()
+    choose_temp_base()
+    try:
+        for name, test in list(globals().items()):
+            if name.startswith("test_") and callable(test):
+                test()
+    finally:
+        if _FALLBACK_BASE is not None:
+            shutil.rmtree(_FALLBACK_BASE, ignore_errors=True)
     if failures:
         print("\n".join(failures))
         sys.exit(1)
