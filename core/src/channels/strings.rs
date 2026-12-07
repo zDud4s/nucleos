@@ -133,16 +133,9 @@ pub enum Text {
     DecisionWrongChannel,
 }
 
-/// The name a category's topic is created with, in the owner's language.
+/// The name a category's topic is created with: `Category::name`.
 pub fn topic_name(category: Category) -> &'static str {
-    match category {
-        Category::Geral => "Geral",
-        Category::Trabalho => "Trabalho",
-        Category::Verificacao => "Verificação",
-        Category::Limpeza => "Limpeza",
-        Category::Falhas => "Falhas",
-        Category::Outros => "Outros",
-    }
+    category.name()
 }
 
 /// Longest progress snippet, in chars; keeps the whole message far below any channel's piece limit.

@@ -198,7 +198,8 @@ pub struct Capabilities {
     pub threads: bool,
     #[serde(default)]
     pub reply_to: bool,
-    /// The adapter can create a topic (`create_topic`); without it the núcleo never emits one.
+    /// The adapter can create and rename a topic (`create_topic`, `rename_topic`); without it the
+    /// núcleo never emits either.
     #[serde(default)]
     pub topics: bool,
     pub max_text: u32,
@@ -410,6 +411,14 @@ pub enum OutAction {
     CreateTopic {
         id: i64,
         conversation: String,
+        name: String,
+    },
+    /// Renames the topic `thread_id` (a decimal string) of the chat `conversation` (a ref without
+    /// a thread) to `name`. Never creates one; a name already in place is an `ok`. Never degraded.
+    RenameTopic {
+        id: i64,
+        conversation: String,
+        thread_id: String,
         name: String,
     },
 }
