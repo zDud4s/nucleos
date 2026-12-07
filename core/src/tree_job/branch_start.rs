@@ -2734,6 +2734,44 @@ mod tests {
         assert!(job.manifest.branches["notes"].node_id.is_some());
     }
 
+    /// A node opened for a branch that was dropped before it was bound to it stays `running`, but
+    /// it holds no paths: a new sibling may start on the same ones.
+    #[tokio::test]
+    async fn a_node_of_a_branch_dropped_before_binding_stops_holding_its_paths() {
+        let (state, app, caller, _repo) = tree().await;
+        ghost(&state, &app, Some(&caller), "first", &["core/first/**"]).await;
+        // The node an earlier start opened (step 3) before its binding (step 4) failed.
+        let leaked = work_nodes::open_linked(
+            &state.pool,
+            None,
+            &NodeLimits::default(),
+            &OpenArgs {
+                parent_id: Some(caller.clone()),
+                kind: "leaf".to_owned(),
+                title: "first".to_owned(),
+                goal: "Build it".to_owned(),
+                owned_paths: vec!["core/first/**".to_owned()],
+                ..OpenArgs::default()
+            },
+            work_nodes::OpenLinks::default(),
+        )
+        .await
+        .unwrap();
+
+        let (status, started) = post(
+            &app,
+            &uri(),
+            code_body(&caller, "second", "Build it", &["core/first/**"]),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{started:?}");
+        let job = job_of(&state).await;
+        assert_eq!(job.manifest.branches["first"].state, "dropped");
+        assert!(job.manifest.branches["first"].node_id.is_none());
+        assert_ne!(started["node_id"].as_str(), Some(leaked.id.as_str()));
+    }
+
     /// A tree with room for one leaf (the root is no leaf and takes no slot), so a single leftover fills it.
     async fn one_slot_tree() -> (AppState, Router, String, Repo) {
         let (state, app, caller, repo) = tree().await;
