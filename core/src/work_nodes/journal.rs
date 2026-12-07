@@ -72,14 +72,16 @@ pub(super) async fn check_log(
 }
 
 /// The tree job a node belongs to; `None` for a node of the legacy `tree.py` route or a plain node.
+/// Takes any executor, so a caller holding a transaction reads on it instead of asking the pool
+/// for a second connection.
 pub(super) async fn tree_job_id_of(
-    pool: &SqlitePool,
+    executor: impl sqlx::SqliteExecutor<'_>,
     id: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     let job: Option<Option<String>> =
         sqlx::query_scalar("SELECT tree_job_id FROM work_nodes WHERE id = ?")
             .bind(id)
-            .fetch_optional(pool)
+            .fetch_optional(executor)
             .await?;
     Ok(job.flatten())
 }
