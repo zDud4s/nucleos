@@ -1,10 +1,5 @@
-//! Items passed without a gate (`gate_after_each_item` off) keep their work.
-//!
-//! Job 1 (2026-11-04): items 0-3 passed unmeasured with no checkpoint, the last item's gate went
-//! red past its retries, and `settle_revert` reset the branch to `jobs.head_sha` — the nearest
-//! footing — destroying every earlier item's finished edits. These pin the fix: an ungated item is
-//! checkpointed, so a revert takes off the failing item's own changes and nothing else, and an item
-//! that changed nothing is not called `passed`.
+//! Items passed without a gate (`gate_after_each_item` off) keep their work: an ungated item is checkpointed, so a revert takes off only the failing item's
+//! own changes, and an item that changed nothing is not called `passed`.
 
 use super::tests::{seed_job, seed_worktree, test_pool, test_state};
 use super::*;
@@ -93,8 +88,9 @@ async fn a_red_last_item_reverts_only_its_own_work_after_ungated_items() {
         );
     }
     // The checkpoint says in git that no gate agreed with it.
-    let subject = git(checkout.path(), &["log", "-1", "--format=%s"]);
-    assert!(subject.contains("no gate"), "{subject}");
+    let message = git(checkout.path(), &["log", "-1", "--format=%B"]);
+    assert!(message.contains("no gate measured"), "{message}");
+    assert!(message.contains("Nucleos-Checkpoint: ungated"), "{message}");
 
     std::fs::write(checkout.path().join("item3.txt"), "broken\n").unwrap();
     let red = crate::gate::GateOutcome::Failed {

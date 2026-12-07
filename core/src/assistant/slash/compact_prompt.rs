@@ -1,10 +1,7 @@
-//! The text a `/compact` turn sends the model (spec §7.2): a versioned prompt asking for a
-//! `nucleos-compact v1` handoff document and nothing else.
-//!
-//! Adapted from the owner's `nucleos-compact` skill with three changes: no file is written (the
-//! answer itself is the handoff), the header names the format version, and the skill's "Then"
-//! part is gone. Every engine receives the same text. The version string is stored on each
-//! `chat_compactions` row, so a changed prompt must come with a new version.
+//! The text a `/compact` turn sends the model: a versioned prompt asking for a `nucleos-compact v1`
+//! handoff document and nothing else. No file is written (the answer is the handoff). Every engine
+//! receives the same text. The version string is stored on each `chat_compactions` row, so a
+//! changed prompt must come with a new version.
 
 /// The format a compaction written with [`COMPACT_PROMPT_V1`] follows.
 pub const COMPACT_PROMPT_VERSION: &str = "nucleos-compact v1";

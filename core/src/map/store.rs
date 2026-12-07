@@ -2,18 +2,14 @@
 //!
 //! Where the intention layer's rows live.
 //!
-//! Separate from `map/intent.rs` for the same reason that module knows no SQL: the prompt and the
-//! parse are the part worth testing without a database, and this is the part worth testing without
-//! a model. Slices 4 and 5 add `map_stamps` and `map_triage` beside this table, and the SQL of the
-//! three wants to be together and far from `http.rs`, which is already 19,000 lines.
+//! Separate from `map/intent.rs`, which knows no SQL, so the prompt and parse can be tested
+//! without a database and this without a model. It holds the SQL of `map_decisions`, `map_stamps`,
+//! `map_triage` and `map_anchors`, kept out of `http.rs`.
 //!
-//! **Three tables, three axes, and this module is where they are kept from becoming one.** A
-//! decision carries what the code says about it (`map_join`), what its owner said (`map_stamps`) and
-//! what the triager thought (`map_triage`), and §5 forbids flattening them — *"achatá-las numa só
-//! punha o triador e o dono a falar pela mesma boca"*. Nothing here joins the three into a single
-//! state; each reader answers about one axis and the caller pairs them. That is deliberate, and it
-//! is why [`stamps`] and [`judgements`] are two functions returning two shapes rather than one
-//! returning a verdict.
+//! **Three axes, never flattened into one state.** A decision carries what the code says about it
+//! (`map_join`), what its owner said (`map_stamps`) and what the triager thought (`map_triage`).
+//! Each reader answers about one axis and the caller pairs them, so [`stamps`] and [`judgements`]
+//! are two functions returning two shapes.
 
 use crate::chats::Brain;
 use crate::map::intent::{Extracted, Kind};
@@ -38,43 +34,14 @@ pub struct Decision {
 /// Write one extraction's worth of proposals, all unapproved, and retire the pile the last
 /// extraction of this spec left unread.
 ///
-/// One timestamp for the whole batch rather than one per row: they were proposed together, the
-/// owner reads them together, and `UNIQUE (project_id, spec_slug, ordinal, extracted_at)` uses it
-/// to keep two extractions of one spec from colliding on ordinal. The same instant is what the
-/// superseded rows are retired at, so the retirement and the extraction that caused it read as one
-/// event rather than two that happened to be close.
+/// One timestamp covers the batch: `UNIQUE (project_id, spec_slug, ordinal, extracted_at)` uses it
+/// to keep two extractions of one spec from colliding on ordinal.
 ///
-/// **Superseding was promised by `0117` and never implemented, and the gap had a cost.** That
-/// migration's `retired_at` column says in its own comment: *"Set when the owner says no, **or when
-/// a later extraction supersedes this one**."* Only the first half existed, so re-extracting a spec
-/// left both lists live, and approving the second put two copies of every decision into the map —
-/// two model calls per line in triage, two rows against every count, and no way for the owner to
-/// tell which copy they were reading. The `UPDATE` below is that sentence, finally written.
-///
-/// **It retires only what is still PENDING** — `approved_at IS NULL AND retired_at IS NULL` — and
-/// the restriction is the important half of this function, not a caution:
-///
-/// - **An approved row is the owner's act, and this is a model's.** §4 and §6 reserve approval to a
-///   human; an extractor that could take it back would be the model recovering, through a side door,
-///   the one authority the whole design removes from it. That the taking-back would be well
-///   intentioned is exactly why it has to be refused here rather than judged case by case.
-/// - **`map_stamps.decision_id` and `map_triage.decision_id` point at those rows.** Retiring one
-///   drops it out of [`approved`], so its stamps and its judgements go on existing in their tables
-///   while vanishing from every reader — the owner's verdict erased by a re-extraction they would
-///   never connect to it. Neither foreign key cascades, on purpose, so nothing would even error.
-///
-/// **So a duplicate can still arise, and this is a known gap rather than a solved problem:** extract,
-/// approve, extract again, approve again, and the spec has two live copies of a line. The honest
-/// repair is not here — it is for the extract route to tell the owner how many approved decisions
-/// from an earlier extraction of that spec are still live and let them decide what becomes of them.
-/// This function must not make that choice silently, and a later reader reaching for `OR approved_at
-/// IS NOT NULL` to "finish the job" would be making it for them.
-///
-/// **It does not break §5.3's header**, and that is worth writing down so nobody repairs arithmetic
-/// that is not broken. The duplicates are distinct `decision_id`s, each with exactly one standing and
-/// at most one current judgement, so `map_stamp::StampCounts`' five categories still reconcile to the
-/// number of decisions. What is wrong is the number of decisions itself — duplication on screen, not
-/// a total that stops adding up.
+/// **It retires only what is still pending** (`approved_at IS NULL AND retired_at IS NULL`).
+/// Approval is the owner's act and a model must not take it back, and `map_stamps` and
+/// `map_triage` point at approved rows without cascading, so retiring one would erase a verdict.
+/// Re-extracting after approving can therefore leave two live copies of a line: the extract route
+/// must tell the owner, and this function must not choose silently.
 pub async fn record(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -84,10 +51,9 @@ pub async fn record(
 ) -> sqlx::Result<usize> {
     let now = chrono::Utc::now().to_rfc3339();
 
-    // One `UPDATE` before the loop and inside this same function, so the retirement and the write
-    // that supersedes cannot drift the way a check in a handler drifts from the write it guards —
-    // the argument [`decide`] already makes about `project_id`. Scoped to one spec of one project:
-    // a second document's pending pile has nothing to do with this one having been re-read.
+    // One `UPDATE` before the loop and inside this function, so the retirement cannot drift from
+    // the write it guards. Scoped to one spec of one project: another document's pending pile is
+    // unaffected by this one being re-read.
     sqlx::query(
         "UPDATE map_decisions SET retired_at = ?
           WHERE project_id = ? AND spec_slug = ?
@@ -125,13 +91,8 @@ pub async fn record(
 ///
 /// Six of the nine are `TEXT` in one tuple, so a `SELECT` that reordered two of them would still
 /// typecheck and the mistake would surface as a decision whose section is somehow the name of a
-/// brain. This alias and the `SELECT`s below are one thing written three times; changing any of
-/// them without the others is what it exists to make visible. The house shape — see `Row` in
-/// `project/commands.rs`, a row of this size read the same way.
-///
-/// `approved_at` is the one column a reorder cannot swallow, being the only nullable one and so the
-/// only `Option<String>` in the tuple. That is luck rather than design, and it is worth saying
-/// because the same column is the one this row got wrong for longest — see [`from_row`].
+/// brain. This alias and the `SELECT`s below are one thing written several times; change them
+/// together.
 type DecisionRow = (
     i64,
     String,
@@ -150,15 +111,8 @@ type DecisionRow = (
 /// argument `Kind::from_wire` makes, and a row that reaches here unreadable is a row nobody can act
 /// on either way.
 ///
-/// **`approved_at` is read off the row and is no longer asserted here.** It used to be hardcoded to
-/// `None`, which was true of every row [`pending`] can return — its own `WHERE` says
-/// `approved_at IS NULL` — and was therefore a fact that query already stated. Restating it in the
-/// mapping quietly turned it into a property of *the type* instead of a property of *that query*,
-/// so the next reader would have inherited a field that is permanently `None` whatever the table
-/// holds. A caller filtering on it — the junction is built from approved decisions and nothing
-/// else — would then have produced an empty map for every project, with a header reading zeros:
-/// silently wrong, on the one screen that exists to stop exactly that. [`pending`] still answers
-/// `None` here, now because the row says so rather than because this function does.
+/// `approved_at` is read off the row, not assumed `None`: a caller filtering on it (the junction
+/// is built from approved decisions) would otherwise get an empty map for every project.
 fn from_row(
     (id, spec_slug, section, ordinal, text, kind, brain, extracted_at, approved_at): DecisionRow,
 ) -> Option<Decision> {
@@ -195,44 +149,18 @@ pub async fn pending(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Result<
 
 /// What the owner said yes to, in this project.
 ///
-/// The mirror of [`pending`], and the two must never become one query with a flag. §4 says an
-/// extraction nobody has approved is a pile apart, counted apart from the real decisions, and one
-/// query with a boolean is how those two counts come to share a call site and then a number. They
-/// also answer different questions: `pending` is a queue somebody works through and orders by
-/// arrival, this is the material the map is made of and orders by document.
+/// The mirror of [`pending`], and the two must never become one query with a flag: an extraction
+/// nobody has approved is a pile apart, counted apart from the real decisions.
 ///
-/// `retired_at IS NULL` excludes exactly ONE thing: a line the owner rejected when it was put in
-/// front of them, which was never approved and never entered the map (§4). Nothing else.
+/// `retired_at IS NULL` excludes exactly one thing: a line the owner rejected when it was proposed.
+/// **A withdrawn decision stays here**: `Verdict::Withdrawn` keeps `approved_at` set and
+/// `retired_at` NULL, so the map goes on showing a document that claims something its owner
+/// abandoned instead of letting it disappear in silence. [`stamps`] repeats this filter so the
+/// two readers cannot disagree.
 ///
-/// **Corrected 2026-08-26, when slice 4 landed.** This said the clause excluded two things, the
-/// second being a decision withdrawn under §5.2's *mudei de ideias* — approved once, later stood
-/// down, and held out here so it would stop driving the map. It does not do that and must not,
-/// because §5.2 spells out what withdrawing is: *"Fica retirada, com o spec marcado por actualizar.
-/// Pára de te chatear sem desaparecer em silêncio."* Setting `retired_at` drops the row out of this
-/// query, so [`crate::map::join::join`] never sees it, so the map never mentions it again — which is
-/// disappearing in silence, the one outcome that sentence forbids. And *com o spec marcado por
-/// actualizar* needs a row somebody still reads: a decision that has left every reader cannot mark
-/// its own document as claiming something abandoned.
-///
-/// So the two mechanisms stay apart, and each keeps one meaning. `retired_at` is **no at approval
-/// time** — [`decide`] with `approved: false`, which is the only thing 0117's header describes.
-/// `map_stamp::Verdict::Withdrawn` is **yes, and then a change of mind**: `approved_at` stays set,
-/// `retired_at` stays NULL, the row stays here and in the junction, and its derived standing says
-/// the document still claims something its owner abandoned.
-///
-/// The cost of the wrong reading, had a handler implemented withdrawal the way this comment
-/// described: the withdrawn decision leaves this query, so it leaves [`stamps`] too — which repeats
-/// this filter on purpose, so the two readers cannot disagree — and `Verdict::Withdrawn` becomes a
-/// variant no read can ever return, with its count permanently zero. §5.2 spends a paragraph on why
-/// the third verdict is not a convenience; the map would have deleted it silently and gone on
-/// nagging forever about work its owner had explicitly abandoned.
-///
-/// Ordered `spec_slug, ordinal, id`, which is the order [`crate::map::join::join`] sorts into
-/// anyway. Stated here rather than left to the caller because `(spec_slug, ordinal)` is not a total
-/// order: `UNIQUE (project_id, spec_slug, ordinal, extracted_at)` lets two extractions of one spec
-/// both hold ordinal 1 and both be approved. Without the third key the order is whatever plan
-/// SQLite chose, and a map that changes shape between two reads for no reason anybody can see is
-/// the portrait decision 1 refuses.
+/// Ordered `spec_slug, ordinal, id`: `(spec_slug, ordinal)` alone is not a total order, since two
+/// extractions of one spec can both hold ordinal 1 and both be approved, and the map must not
+/// change shape between two reads.
 pub async fn approved(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Result<Vec<Decision>> {
     let rows = sqlx::query_as::<_, DecisionRow>(
         "SELECT id, spec_slug, section, ordinal, text, kind, brain, extracted_at, approved_at
@@ -249,24 +177,13 @@ pub async fn approved(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Result
 
 /// Every document this project has decided anything about, whatever is on disk today.
 ///
-/// **The filesystem is not the register of which documents a project has, and treating it as one is
-/// what makes this feature rot.** `map_intent::specs_in` answers *which files are in the project's
-/// spec folders right now* — a question about folders the owner archives, renames and reorganises,
-/// and whose contents are gitignored working material by standing policy. A decision row, by
-/// contrast, copied its slug, its heading and its text at extraction and keeps them for as long as
-/// the row exists. So the durable answer to *which documents does this project have* is here, in
-/// the table, and the folder is a second source that can only ever add to it.
+/// **The table, not the filesystem, is the register of a project's documents.** `specs_in` answers
+/// which files are in the spec folders now; a renamed file keeps its old slug on every approved
+/// decision, so a slug list read off the disk would stop telling documents apart. The folder can
+/// only add to this list.
 ///
-/// Concretely, the failure this replaces: `spec_slug` is a filename without its extension and these
-/// filenames carry dates. Rename `2026-08-24-mapa-do-projeto-design.md` and every approved decision
-/// keeps the old slug for ever, while a slug list read off the disk holds only the new one — so
-/// `map_join::evidence` stops being able to tell one document from another, every anchor degrades,
-/// and nothing on screen says why. Read from here, the rename costs nothing.
-///
-/// **Every row and not only the approved ones**, because the question is which documents exist and
-/// not which decisions stand. A rejected line is still evidence that this project extracted from
-/// that document, and `evidence` uses the list only to refuse a citation that names a document
-/// other than the one being asked about — a use that wants the widest true list.
+/// Every row counts, rejected ones too: `evidence` uses the list to refuse a citation naming
+/// another document, which wants the widest true list.
 pub async fn slugs(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Result<Vec<String>> {
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT DISTINCT spec_slug FROM map_decisions WHERE project_id = ? ORDER BY spec_slug",
@@ -281,19 +198,14 @@ pub async fn slugs(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Result<Ve
 /// The owner's answer to one line, and whether it landed on anything.
 ///
 /// Approving stamps `approved_at`; rejecting stamps `retired_at`, which is what stops the line
-/// being proposed for that spec again and is also the only record that somebody looked and said no.
+/// being proposed for that spec again and is the only record that somebody looked and said no.
 ///
-/// `project_id` is in the `WHERE` and not checked by the caller. The id is a global integer, so the
-/// project is the only thing standing between one project's owner and another project's pile — and
-/// a check that lives in a handler is a check the second caller forgets. `false` means no row
-/// changed: a wrong project, an id that does not exist, or a line somebody already answered. All
-/// three are the same answer to whoever asked, and none of them is a failure of this daemon.
+/// `project_id` is in the `WHERE`, not checked by the caller: the id is a global integer, so the
+/// project is all that separates one owner from another's pile. `false` means no row changed (a
+/// wrong project, a missing id, or a line already answered), and none of those is a daemon failure.
 ///
-/// `AssertSqlSafe` because sqlx 0.9 only trusts `&'static str` by default, and `column` is chosen
-/// at runtime. Safe here by construction and not by review: `column` comes from a `bool` and from
-/// nothing else, so it is always exactly one of the two literals below and never anything a caller
-/// supplies. If `column` ever starts coming from outside this function, that guarantee is gone and
-/// the two queries must separate.
+/// `AssertSqlSafe` because `column` is chosen at runtime; it comes only from the `bool`, so it is
+/// always one of the two literals. If it ever comes from outside, the queries must separate.
 pub async fn decide(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -320,11 +232,8 @@ pub async fn decide(
 
 /// One stamp, as it sits in the table.
 ///
-/// No `id` and no `project_id`, and neither is an omission. The id is never needed by a caller,
-/// because §9.2 makes the current state "the last row" and nothing addresses an individual stamp;
-/// exposing it would invite the update this table exists to refuse. The project is a fact about the
-/// decision rather than about the stamp, and a second copy of it here would be a second place for
-/// it to be wrong.
+/// No `id` and no `project_id`, deliberately: the current state is the last row so nothing
+/// addresses one stamp, and the project is a fact about the decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Stamp {
     pub decision_id: i64,
@@ -333,64 +242,29 @@ pub struct Stamp {
     /// The anchor code as it stood when this was written, in `map_stamp`'s canonical form.
     ///
     /// Three states, and flattening any two of them is the bug this field exists to prevent.
-    /// `None` is *nobody could compute one* — **git is there and would not answer**, which is a fact
-    /// about this daemon at that moment and is transient. `Some("")` is *computed, and there is
-    /// nothing here to watch*, which is a fact about the decision or about its project, is
-    /// permanent, and is what makes a stamp that can never expire. `Some(text)` is the digest. An
-    /// `unwrap_or_default()` anywhere downstream turns the first into the second and mints a green
-    /// that never comes back to ask; `0124`'s CHECK stops `settled` reaching the table as `None` at
-    /// all, and this type is what keeps the other two apart afterwards.
-    ///
-    /// **A project with no git repository writes `Some("")` and not `None`**, and the reason is
-    /// §11: such a project is not broken, and with no repository there is genuinely nothing that
-    /// could ever move — so refusing the stamp, or storing it as *could not compute* and telling its
-    /// owner to try again for ever, would both be answers about a fault that does not exist. Which
-    /// of the silences a `Some("")` came from is deliberately not recorded here:
-    /// [`crate::map::stamp::standing`] re-derives it on every read from what the project looks like
-    /// now, and a copy in this column would be a second place for it to be wrong — and the one that
-    /// goes stale, because a project can gain a repository and this row cannot notice.
-    ///
-    /// **`0124`'s header briefly listed *no repository* among the things NULL means, which A6 made
-    /// wrong; it says `''` now.** Editing an applied migration is normally forbidden — `sqlx::migrate!`
-    /// checksums the file byte for byte and one that has already run panics with
-    /// `Migrate(VersionMismatch)`, the trap `.gitattributes` and `0115`'s header both describe, and
-    /// which this feature has already sprung twice on the numbering alone. It was safe here only
-    /// because `0124` had **never been applied**: checked against
-    /// `%LOCALAPPDATA%\nucleos\NucleOS\data\nucleos.db` on 2026-08-26, whose `_sqlx_migrations`
-    /// stopped at `117 map decisions`. `0117` is applied and must never be touched. **Check before
-    /// editing any migration; do not infer from this one that it is allowed.**
+    /// `None` is *git would not answer* (transient); `Some("")` is *computed, nothing to watch*
+    /// (permanent, including a project with no repository); `Some(text)` is the digest. An
+    /// `unwrap_or_default()` downstream would turn the first into the second and mint a green
+    /// that never expires. Which silence a `Some("")` came from is re-derived on every read, not
+    /// stored.
     pub code_digest: Option<String>,
     pub note: Option<String>,
 }
 
 /// Append one stamp, and say whether it landed on anything.
 ///
-/// **Never an UPDATE.** §9.2: re-carimbar acrescenta uma linha. A writer that replaced the previous
-/// row would erase the evidence that this decision had once been settled, and that evidence is
-/// precisely what the owner comes looking for when the doubt returns.
+/// **Never an UPDATE**: re-stamping appends a row, because replacing one would erase the evidence
+/// that this decision had once been settled.
 ///
-/// The ownership check is inside the INSERT rather than beside it, and that is the point of the
-/// `INSERT ... SELECT`. The alternative — read the decision, check three things in Rust, then write
-/// — is two statements that agree only as long as somebody keeps them agreeing, and it is the same
-/// check-in-the-handler that [`decide`] argues against. Here the row is written *from* the decision
-/// it is a verdict on, so a stamp for a decision that fails the `WHERE` cannot be constructed at
-/// all.
+/// The ownership check is inside the `INSERT ... SELECT`, so a stamp for a decision that is
+/// another project's, still pending or retired cannot be constructed. `false` means no row was
+/// written; an `Err` is the table refusing the row (a bug in the caller), and is not flattened
+/// into `false`.
 ///
-/// `code_digest` is `None` only when git was there and would not answer, and `Some("")` when the
-/// anchor set came back empty — including in a project with no repository at all. The table refuses
-/// the first for `settled`: §7.1 makes *está como quero* the
-/// only verdict the code moving can falsify, so it is the only one that may not be recorded without
-/// knowing what it is anchored to. A caller that has no digest for a green must fail the request —
-/// `503`, because it is this machine that is unable, not the owner who is wrong — rather than store
-/// a stamp nothing will ever expire. Amber and a withdrawal take `None` without complaint, neither
-/// having any expiry the code can reach.
-///
-/// `false` means no row was written, and it covers four things that are one answer to whoever
-/// asked: an id that names nothing, a decision belonging to another project, a line still waiting in
-/// the pile (§4 — nothing reaches the map unapproved), and a line already retired. None of them is a
-/// failure of this daemon. An `Err`, by contrast, is the table refusing the row itself — an amber
-/// with no note is the case that exists today — and that one is a bug in the caller, so it is not
-/// flattened into `false` where it would look like a missing decision.
+/// `code_digest` is `None` only when git would not answer, and `Some("")` when the anchor set was
+/// empty. The table refuses `None` for `settled`, the only verdict the code moving can falsify:
+/// a caller with no digest for a green must fail the request (`503`, this machine is unable)
+/// rather than store a stamp nothing will expire.
 pub async fn stamp(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -425,10 +299,8 @@ type StampRow = (i64, String, String, Option<String>, Option<String>);
 /// The single place a row becomes a [`Stamp`].
 ///
 /// `None` for a verdict this module cannot read, which drops the stamp and so leaves the decision
-/// among the ones nobody has looked at. Unreachable while the `CHECK` in `0124` stands — it admits
-/// exactly the three [`Verdict::from_wire`] accepts — and written anyway, because the alternative to
-/// dropping is defaulting, and every default here is a sentence put in the owner's mouth. Visible
-/// debt is the honest failure; a green nobody gave is the one this map exists to prevent.
+/// among the ones nobody has looked at. Unreachable while the `CHECK` in `0124` stands, and
+/// written anyway because defaulting would put a sentence in the owner's mouth.
 fn stamp_from_row(
     (decision_id, verdict, stamped_at, code_digest, note): StampRow,
 ) -> Option<Stamp> {
@@ -443,28 +315,15 @@ fn stamp_from_row(
 
 /// The current verdict on each of one project's approved decisions.
 ///
-/// One row per decision at most, and decisions nobody has stamped are simply absent — the caller
-/// pairs this against [`approved`] and what is missing is §5.3's `K nunca vistas`, which is debt
-/// and is meant to be large on day one. Returning a placeholder for them would make the absence
-/// something a reader has to interpret instead of something they can count.
+/// One row per decision at most, and decisions nobody has stamped are simply absent, so the
+/// caller pairs this against [`approved`] and counts what is missing.
 ///
-/// The JOIN is load-bearing rather than decorative. `map_stamps` carries no `project_id`, so it
-/// reaches one only through its decision, and this is where one owner's pile is kept out of
-/// another's. `approved_at IS NOT NULL AND retired_at IS NULL` repeats [`approved`]'s filter
-/// verbatim, and the repetition is the point: the two readers are paired against each other by every
-/// caller — a decision here and not there, or there and not here, is a count that does not
-/// reconcile. What it holds out is a line the owner rejected when it was proposed, and only that.
-/// A decision withdrawn under §5.2 keeps `retired_at` NULL and is still returned by both, carrying
-/// `Verdict::Withdrawn`; [`approved`]'s doc comment says why, and says what the other reading would
-/// have cost.
+/// The `JOIN` is load-bearing: `map_stamps` has no `project_id`, so it reaches one only through
+/// its decision. The `approved_at`/`retired_at` filter repeats [`approved`]'s verbatim so the two
+/// readers reconcile.
 ///
-/// **The subquery picks a row id and not a maximum timestamp, and the tie-break is why.**
-/// `stamped_at` comes from `chrono::Utc::now().to_rfc3339()`, which is a clock and not a counter:
-/// two stamps written close enough together share an instant, and a test that stamps twice in a row
-/// does it easily. `MAX(stamped_at)` would then match both rows, and which one came back would be
-/// whichever plan SQLite happened to choose — so a decision's verdict could change between two reads
-/// with nothing having happened, which is the portrait this map refuses to be. `id DESC` breaks it
-/// on insertion order, which is the order the owner actually stamped in.
+/// The subquery picks a row id, not a maximum timestamp: `stamped_at` is a clock, two stamps can
+/// share an instant, and `id DESC` breaks the tie on insertion order.
 pub async fn stamps(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Result<Vec<Stamp>> {
     let rows = sqlx::query_as::<_, StampRow>(
         "SELECT s.decision_id, s.verdict, s.stamped_at, s.code_digest, s.note
@@ -490,15 +349,11 @@ pub async fn stamps(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Result<V
 /// How a decision's anchor set came to be written down.
 ///
 /// **Two, and they are not the same claim.** A stamp records whatever the `§` comments produced at
-/// the moment the owner gave a verdict — which, while §8 is unfixed, is a set of guesses about
-/// which document a bare `§` meant. The owner pointing at files is a choice. Storing them alike
-/// would let a guess be read back as a decision, and that collapse is the disease this whole
-/// feature treats.
+/// the moment of a verdict (guesses about which document a bare `§` meant); the owner pointing at
+/// files is a choice. Storing them alike would let a guess be read back as a decision.
 ///
-/// Two wire forms read as two, exactly as [`crate::map::stamp::Verdict`] insists: [`Self::as_str`]
-/// is the STORAGE form and what `map_anchors.source`'s `CHECK` admits; the derived `Serialize` is
-/// the JSON form the window speaks. They spell alike today by accident of English and not by
-/// guarantee.
+/// [`Self::as_str`] is the STORAGE form (what `map_anchors.source`'s `CHECK` admits); the derived
+/// `Serialize` is the JSON form. They spell alike by accident, not by guarantee.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnchorSource {
@@ -521,9 +376,7 @@ impl AnchorSource {
     ///
     /// `Option` and not a fallback, following [`crate::map::stamp::Verdict::from_wire`] rather than
     /// [`crate::chats::Brain::from_wire`]. Defaulting to `Owner` would invent a deliberate choice
-    /// nobody made; defaulting to `Stamp` would quietly demote one somebody did. A record that
-    /// cannot be read is therefore no record, which lands the decision back among the ones whose
-    /// anchor is only what the comments say — visible, and the one answer that claims nothing.
+    /// nobody made, and to `Stamp` would demote one somebody did; an unreadable record is no record.
     pub fn from_wire(value: &str) -> Option<Self> {
         match value {
             "stamp" => Some(Self::Stamp),
@@ -537,17 +390,14 @@ impl AnchorSource {
 ///
 /// **The whole point is that this survives the `§` comment being deleted.** Every other anchor in
 /// this map is recomputed from the working tree on every read and has no memory; this one is the
-/// memory. A comment that disappears afterwards stops being a silent fall into *declarado, sem
-/// código* and becomes a named alarm: these files were this decision's, and nothing says so any
-/// more.
+/// memory, so a deleted comment becomes a named alarm instead of a silent *declared, no code*.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AnchorRecord {
     /// Sorted, deduplicated, forward slashes — the spelling `project_map::structure` produces.
     ///
     /// **Empty is legal and is not the same as absent.** *These files were this decision's and now
-    /// none are* is an assertion the owner can make about code that was genuinely removed; no
-    /// record at all is the absence of any assertion. A caller that read the two alike would turn
-    /// a deliberate withdrawal into an oversight.
+    /// none are* is an assertion about code that was genuinely removed; no record at all is no
+    /// assertion, and reading the two alike would turn a withdrawal into an oversight.
     pub paths: Vec<String>,
     pub source: AnchorSource,
     pub recorded_at: String,
@@ -561,14 +411,11 @@ type AnchorRow = (i64, String, String, String);
 /// Write down which files are one decision's.
 ///
 /// **Canonicalised here and not by the caller**, because the only reader that matters is a set
-/// difference and two records of the same set must compare equal. Sorted and deduplicated, so a
-/// caller handing the paths in the order a UI listed them cannot produce a record that looks
-/// different from one that says exactly the same thing.
+/// difference and two records of the same set must compare equal. Sorted and deduplicated, so the
+/// order a UI listed the paths in cannot change the record.
 ///
-/// The guard is [`stamp`]'s verbatim — the decision must belong to this project and be approved and
-/// not retired — and it lives in the `WHERE` rather than in a handler, which is the argument
-/// [`decide`] makes about checks a second caller forgets. `false` means no row matched, and the
-/// three reasons it can mean that are deliberately one answer for [`decide`]'s reason.
+/// The guard is [`stamp`]'s: the decision must belong to this project and be approved and not
+/// retired, in the `WHERE` and not in a handler. `false` means no row matched.
 pub async fn record_anchor(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -602,17 +449,11 @@ pub async fn record_anchor(
 
 /// The current anchor record for each of one project's approved decisions.
 ///
-/// One row per decision at most, and decisions nobody has recorded anything for are simply absent —
-/// [`stamps`]' shape and for its reason: the absence is countable rather than something a reader has
-/// to interpret. On day one that is every decision, which is the honest starting point.
+/// One row per decision at most, and decisions nobody has recorded anything for are simply absent,
+/// as in [`stamps`], so the absence is countable.
 ///
-/// **The subquery picks a row id and not a maximum timestamp**, which is [`stamps`]' argument
-/// verbatim: `recorded_at` is a clock rather than a counter, two records written in the same second
-/// tie, and a set that changed between two reads with nothing having happened is the portrait this
-/// map refuses to be.
-///
-/// The JOIN is load-bearing exactly as [`stamps`]' is — `map_anchors` carries no `project_id` and
-/// reaches one only through its decision.
+/// The subquery picks a row id, not a maximum timestamp, and the `JOIN` is how `map_anchors` (no
+/// `project_id`) reaches a project: both for [`stamps`]' reasons.
 pub async fn anchors(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -658,34 +499,23 @@ pub async fn anchors(
 /// One triage judgement, as it sits in the table.
 ///
 /// No `id` and no `project_id`, for the two reasons [`Stamp`] gives: the current answer is the last
-/// row, so nothing addresses an individual judgement, and the project is a fact about the decision
-/// rather than about the judgement.
+/// row, so nothing addresses an individual judgement, and the project is a fact about the decision.
 ///
-/// **`inputs_digest` is on the row and is not compared here**, which is the same split slice 4 made
-/// with [`crate::map::stamp::standing`] and is worth saying out loud because the tempting shape is a
-/// reader that answers only *current* judgements. Deciding staleness needs the digest of the inputs
-/// **as they are now** — the decision's text, its anchor set, the anchor blobs — and computing that
-/// means reading the repository, which is exactly what this module is kept away from so its SQL
-/// stays exercisable with no git anywhere near it. So [`judgements`] returns the latest row whatever
-/// its digest says, and whoever holds the current reading compares.
-///
-/// Dropping the field and returning only fresh rows would also have been wrong in a quieter way: a
-/// judgement that went stale would become indistinguishable from one that never happened, and the
-/// silenced pile §6.2 requires to be *sempre acessível* would lose exactly the rows most worth
-/// looking at — the ones whose reason was written about code that has since moved.
+/// **`inputs_digest` is on the row and is not compared here.** Staleness needs the digest of the
+/// inputs as they are now, which means reading the repository, and this module is kept away from
+/// git. [`judgements`] returns the latest row whatever its digest says and whoever holds the
+/// current reading compares; dropping stale rows would hide the ones most worth looking at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Judged {
     pub decision_id: i64,
     /// Flagged or silenced, and never a third thing. See [`Judgement`], and `0125`'s CHECK, which is
     /// the copy of that rule a caller cannot go round.
     pub judgement: Judgement,
-    /// Why, in the triager's own words. Never empty — the table refuses it — because §6.2 makes the
-    /// readable reason the only mitigation §13 has for a triager that silences what it should have
-    /// shown.
+    /// Why, in the triager's own words. Never empty (the table refuses it): the readable reason
+    /// is the only mitigation for a triager that silences what it should have shown.
     pub reason: String,
-    /// Which brain answered, as `Brain::as_str` spells it. The other half of §6.2: the repair for a
-    /// triager that silences too much is to stop using that triager, and that is not a decision
-    /// anybody can take about a pile that will not say who filled it.
+    /// Which brain answered, as `Brain::as_str` spells it, so a triager that silences too much can
+    /// be identified and replaced.
     pub model: String,
     pub computed_at: String,
     /// What the triager looked at, hashed. Compared against a freshly computed digest by whoever has
@@ -693,55 +523,25 @@ pub struct Judged {
     pub inputs_digest: String,
     /// This sentence was written by the daemon rather than by a model.
     ///
-    /// **Not a column, and the one field here that is derived** — which is exactly why it belongs on
-    /// the row rather than on whatever a caller happens to build out of it. [`Self::model`] names
-    /// the brain that ANSWERED, and that stays true of an answer nobody could read: the only
-    /// producer of such a sentence is [`crate::map::triage::unreadable_flag`], which records the
-    /// failure as a flag so a confused model costs a look instead of disappearing. A client handed
-    /// `reason` under `model` with nothing else has no way to tell a machine's note about a failure
-    /// from a model's opinion about the code, and that attribution is the whole of §6.2.
-    ///
-    /// **Computed in [`judged_from_row`], which is the only place a `Judged` comes into existence**,
-    /// so no reader of this table can be handed the sentence without the answer to *whose is it*.
-    /// The alternative shipped for one slice and was backwards: the field sat on the silenced pile's
-    /// row, where [`crate::map::triage::unreadable_flag`] makes it provably `false`, while the pile
-    /// that can actually carry the mark had nothing — and the client duly re-spelled
-    /// [`crate::map::triage::DAEMON_MARK`] in TypeScript to work around it, which is the second
-    /// spelling of a convention that the constant exists to prevent.
+    /// **Not a column, and the one field here that is derived**, in [`judged_from_row`], the only
+    /// place a `Judged` is built. [`Self::model`] names the brain that ANSWERED; the sole producer
+    /// of a machine-written sentence is [`crate::map::triage::unreadable_flag`], so without this
+    /// a client cannot tell a machine's note about a failure from a model's opinion.
     pub machine_written: bool,
 }
 
 /// Append one triage judgement, and say whether it landed on anything.
 ///
-/// **Never an UPDATE**, for `map_stamps`' reason and for one of its own. §13 rates *o triador
-/// silencia o que devia mostrar* a real residual risk whose only mitigation is that the pile stays
-/// visible with its reasons — so the row proving a silence happened IS the mitigation, and a writer
-/// that replaced the previous row would delete it. A triager that flagged something last week and
-/// silences it today is exactly the case somebody will want to read back.
+/// **Never an UPDATE**: a silencing is only auditable while the row proving it stays, so replacing
+/// the previous judgement would delete the evidence.
 ///
-/// The ownership check is inside the INSERT rather than beside it, which is the whole point of the
-/// `INSERT ... SELECT`: the row is written *from* the decision it is a judgement on, so a judgement
-/// for a decision that fails the `WHERE` cannot be constructed at all. The alternative — read,
-/// check three things in Rust, then write — is two statements that agree only while somebody keeps
-/// them agreeing, and it is the check-in-the-handler [`decide`] already argues against.
+/// The ownership check is inside the `INSERT ... SELECT`, with [`approved`]'s filter verbatim, so a
+/// judgement on a decision that is another project's, still pending or retired cannot be written:
+/// the triager must never pass judgement on a line the owner has not approved.
 ///
-/// `approved_at IS NOT NULL AND retired_at IS NULL` is [`approved`]'s filter verbatim, repeated for
-/// the reason [`stamps`] repeats it: two readers of one pile that disagree produce counts that do
-/// not reconcile. It is also §4's rule reappearing — triaging a line still waiting would have the
-/// model pass judgement on something the owner never agreed exists, which is the authority §6 takes
-/// away from it arriving back through a different door.
-///
-/// **`model` and `inputs_digest` are `&str` rather than typed**, and that is where this function is
-/// weakest: `record` takes a `Brain` and writes `Brain::as_str()`, while this takes whatever the
-/// caller has. The reason is that §6.2 asks for *o modelo*, which is not always the same thing as
-/// the brain — a brain resolves to a model name, and the pile is more useful naming the one that
-/// actually answered. `0125` refuses both columns blank, which is the floor the type would have
-/// given for free and is why the looser signature costs nothing that matters.
-///
-/// `false` means no row was written, and it covers the four things [`stamp`] lists, which are one
-/// answer to whoever asked. An `Err` is the table refusing the row itself — a blank reason, a blank
-/// model, a blank digest — and that is a bug in the caller, so it is not flattened into `false`
-/// where it would look like a missing decision.
+/// `model` and `inputs_digest` are `&str`, not typed, because the model that answered need not be
+/// the brain; the table refuses blank values. `false` means no row was written (as in [`stamp`]);
+/// an `Err` is the table refusing the row, a bug in the caller.
 pub async fn triage(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -778,11 +578,9 @@ type JudgedRow = (i64, String, String, String, String, String);
 /// The single place a row becomes a [`Judged`].
 ///
 /// `None` for a verdict this module cannot read, which drops the judgement and so leaves the
-/// decision *not looked at*. Unreachable while `0125`'s CHECK stands — it admits exactly the two
-/// [`Judgement::from_wire`] accepts — and written anyway, because the alternative to dropping is
-/// defaulting, and both defaults are worse than the absence: silencing a row nobody could read would
-/// clear a decision out of the owner's queue on the strength of a parse failure, and flagging it
-/// would raise an alarm the reason column cannot explain.
+/// decision *not looked at*. Unreachable while `0125`'s CHECK stands, and written anyway: silencing
+/// an unreadable row would clear a decision from the owner's queue on a parse failure, and
+/// flagging it would raise an alarm with no explanation.
 fn judged_from_row(
     (decision_id, verdict, reason, model, computed_at, inputs_digest): JudgedRow,
 ) -> Option<Judged> {
@@ -804,30 +602,14 @@ fn judged_from_row(
 /// The latest judgement per decision, for one project's approved decisions.
 ///
 /// Decisions the triager has never looked at are simply absent, as unstamped ones are from
-/// [`stamps`]: the caller pairs this against [`approved`], and the third pile — *not looked at* — is
-/// what is missing from both. A placeholder would make the absence something a reader has to
-/// interpret rather than something they can count, and §5.3 requires these categories to add up.
+/// [`stamps`], so the caller pairs this against [`approved`] and counts what is missing.
 ///
-/// **Returned whether or not the judgement is still about the same thing.** `inputs_digest` comes
-/// back on the row and is not compared here — see [`Judged`], which argues why the comparison
-/// belongs to whoever holds the current reading of the repository, and what returning only fresh
-/// rows would have cost the silenced pile §6.2 requires to be *sempre acessível*.
+/// **Returned whether or not the judgement is still current**: see [`Judged`] for why staleness is
+/// not decided here. The subquery picks a row id, not a maximum timestamp, and the tie-break
+/// matters more than for stamps: a run judges a whole batch in one instant, so equal
+/// `computed_at` is the ordinary case, and `MAX` would flip a verdict between refreshes.
 ///
-/// The JOIN is load-bearing rather than decorative. `map_triage` carries no `project_id`, so it
-/// reaches one only through its decision, and this is what keeps one owner's pile out of another's.
-///
-/// **The subquery picks a row id and not a maximum timestamp, and the tie-break matters more here
-/// than it did for stamps.** `computed_at` is a clock and not a counter, and a triage run sweeps a
-/// project's whole *never seen* pile in one batch — so judgements sharing an instant are the
-/// ordinary case rather than the contrived one. `MAX(computed_at)` would match several rows and let
-/// SQLite's plan choose the winner, which is a decision that reads silenced on one refresh and
-/// flagged on the next with nothing having happened. `id DESC` breaks it on insertion order, which
-/// is the order the triager actually answered in.
-///
-/// **The reader of *what is true now*, and [`silencings`] is the reader of *what happened*.** This
-/// one answers `GET /map`, which needs one judgement per decision so §5.3's numbers can reconcile;
-/// that one answers §6.2's pile, which needs every row and drops none of the filters. Two readers
-/// of one table, and the pair is deliberate — see [`silencings`], which argues the other side.
+/// This is the reader of *what is true now*; [`silencings`] reads *what happened*.
 pub async fn judgements(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Result<Vec<Judged>> {
     let rows = sqlx::query_as::<_, JudgedRow>(
         "SELECT t.decision_id, t.verdict, t.reason, t.model, t.computed_at, t.inputs_digest
@@ -850,15 +632,11 @@ pub async fn judgements(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Resu
     Ok(rows.into_iter().filter_map(judged_from_row).collect())
 }
 
-/// One silencing, with the decision it was about — the whole row §6.2's pile is made of.
+/// One silencing, with the decision it was about.
 ///
 /// **Carries the decision's own words and not merely its id**, because the pile is read by somebody
-/// who does not have the map open beside it. §6.2 asks for the reason and the model; §1 says the
-/// gesture the owner cannot perform is cross-referencing three hundred rows by hand, and a pile of
-/// ids would ask for exactly that.
-///
-/// No `inputs_digest`. This type is the record of what the triager DID, and staleness is a question
-/// about what is true now — [`Judged`] carries the digest for the reader that asks it.
+/// who does not have the map open beside it. There is no `inputs_digest`: this records what the
+/// triager did, and staleness is a question about now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Silencing {
     pub decision_id: i64,
@@ -867,18 +645,14 @@ pub struct Silencing {
     pub text: String,
     /// Why the triager silenced it, in its own words. Never empty — `0125` refuses it.
     pub reason: String,
-    /// Which brain or model answered. §6.2 names it: the repair for a triager that silences too
-    /// much is to stop using that triager, and that is not a decision anybody can take about a pile
-    /// that will not say who filled it.
+    /// Which brain or model answered, so a triager that silences too much can be identified.
     pub model: String,
     pub computed_at: String,
     /// The decision has since been retired — the owner said no, or a later extraction superseded it.
     ///
     /// **On the row rather than filtered out of the query**, which is the whole point of [`silencings`]
-    /// not repeating [`approved`]'s `retired_at IS NULL`. A reader auditing the triager does not
-    /// care whether the decision survived; hiding the silencing because the decision was later
-    /// withdrawn deletes exactly the evidence §13's mitigation rests on. What the flag buys is that
-    /// the pile can say *this decision is gone* while still showing what was said about it.
+    /// not repeating [`approved`]'s `retired_at IS NULL`. An audit of the triager does not care
+    /// whether the decision survived, and hiding the silencing would delete the evidence.
     pub retired: bool,
 }
 
@@ -886,25 +660,15 @@ pub struct Silencing {
 ///
 /// **The one question the other three readers of this table cannot answer, and the panel was
 /// reduced to guessing at it.** [`judgements`] returns what still describes the map and
-/// [`silencings`] returns the silences; a run that flagged everything and whose answers have all
-/// since gone stale leaves both empty, which is indistinguishable from a project nobody ever pressed
-/// the button on. The panel had to hedge — *as far as this map can see, it has never run* — and a
-/// hedge is what an honest surface writes when the daemon will not answer a question it could.
+/// [`silencings`] the silences; a run whose answers have all gone stale leaves both empty, which
+/// would look like a project nobody ever ran.
 ///
-/// **Unfiltered by staleness and by standing, on purpose, because the question is whether a run
-/// HAPPENED and not whether anything it produced is still true.** Filtering either way would make
-/// `None` mean *nothing it said still stands*, which is a different sentence and one the panel
-/// already says elsewhere with numbers.
+/// Unfiltered by staleness and standing, because the question is whether a run HAPPENED.
+/// `approved_at IS NOT NULL` is kept (a judgement on an unapproved decision is a defect) and
+/// `retired_at` is not, as in [`silencings`].
 ///
-/// `approved_at IS NOT NULL` is kept and `retired_at` is deliberately not, which is [`silencings`]'
-/// split verbatim: §4 and §6 mean the triager never sees an unapproved decision, so a judgement
-/// against one is a defect rather than a record — while a run that judged decisions the owner has
-/// since retired is a run that happened.
-///
-/// `MAX` over an empty set is one row holding NULL rather than no rows at all, so this is a
-/// `fetch_one` of an `Option` and never a `fetch_optional`: reading it the other way would have made
-/// *no such project* and *never run* the same answer, which is the pair
-/// [`get_project_map_decisions`] refuses to collapse one route over.
+/// `MAX` over an empty set is one row holding NULL, so this is a `fetch_one` of an `Option`:
+/// `fetch_optional` would make *no such project* and *never run* the same answer.
 pub async fn last_triaged(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -923,39 +687,19 @@ pub async fn last_triaged(
     Ok(when)
 }
 
-/// How many silencings one read of §6.2's pile carries.
+/// How many silencings one read of the silenced pile carries.
 ///
-/// **§6.2 asks for *sempre acessível*, which is not *all at once*.** `map_triage` is append-only by
-/// design — a triager that silenced something it should not have is a bug, and the row proving it
-/// did IS §13's mitigation — so this table only ever grows, and it grows by up to
-/// `MAX_TRIAGE_BATCH` rows every time somebody presses the button this feature exists to encourage.
-/// The window reads that route on every open of the map mode. Uncapped, the payload of a read grows
-/// without bound with the number of presses, which is the one axis nothing else here is bounded on:
-/// the write side was capped at twenty and the read side at nothing.
-///
-/// **Two hundred, argued from what is on the other end of it rather than rounded.** A run silences
-/// at most `MAX_TRIAGE_BATCH` = 20 decisions, so this is ten saturated runs of history — well past
-/// the point where an older silencing is being read as evidence rather than skimmed as a list. The
-/// panel draws twelve rows at a time and filters the rest against the judgements the map is still
-/// holding, so the cap has to clear the whole currently-silenced set with room over it, and this
-/// repository's approved population is ~80 decisions today against the ~350 §10 predicts. And a row
-/// is not small: the decision's own text travels with it, deliberately, because a pile of ids would
-/// ask for the cross-reference §1 says the owner cannot perform — call it ~400 bytes, so two hundred
-/// rows is ~80 KB on a route the window performs per open, the same order as
-/// [`crate::map::recency::WINDOW`]'s measured git walk on the same request.
-///
-/// **What the cap does NOT do is hide that it happened.** [`SilencedPile::total`] is counted over
-/// the uncapped set, so the remainder is always available to be said out loud — a pile that quietly
-/// stopped is the same defect as a batch that quietly truncated, which is the whole reason
-/// `TriageReport::left_over` exists one route over.
+/// `map_triage` is append-only and grows with every triage run (up to `MAX_TRIAGE_BATCH` = 20
+/// rows), and the window reads this on every open of the map mode, so the read side needs a bound.
+/// Two hundred is ten saturated runs of history, well over the currently silenced set, at roughly
+/// 80 KB. The cap does not hide itself: [`SilencedPile::total`] counts the uncapped set.
 pub const SILENCED_PAGE: usize = 200;
 
-/// §6.2's pile as one read of it: the newest rows, and how many there are altogether.
+/// The silenced pile as one read of it: the newest rows, and how many there are altogether.
 ///
-/// **The total is the count of the uncapped set and never `rows.len()`.** That is the entire point
-/// of returning a struct rather than a `Vec`: a capped list whose length is the only number
-/// available reads as the whole pile, and its reader has no way to learn otherwise. Same shape and
-/// same argument as `TriageReport::left_over`.
+/// **The total is the count of the uncapped set and never `rows.len()`.** That is the point of
+/// returning a struct rather than a `Vec`: a capped list whose length is the only number reads
+/// as the whole pile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SilencedPile {
     /// The newest [`SILENCED_PAGE`] of them, newest first.
@@ -967,37 +711,21 @@ pub struct SilencedPile {
 /// Every silencing this project's triager has ever written, newest first.
 ///
 /// **Every row and not the latest judgement per decision, which is the difference from
-/// [`judgements`] and the reason `map_triage` was made append-only in the first place.** §6.2 asks
-/// for *"a razão de **cada** silenciamento e o modelo que o produziu"*, and a reader that returned
-/// one row per decision would lose the case the requirement most obviously covers: a decision
-/// silenced last week and flagged today has a silencing in the table and none in the pile. Nothing
-/// was reading the history until this function; the table's append-only discipline was a promise
-/// with no reader to keep it for.
+/// [`judgements`]**: a decision silenced last week and flagged today still has a silencing in the
+/// pile.
 ///
-/// **`retired_at` is deliberately NOT in the `WHERE`, and `approved_at IS NOT NULL` deliberately
-/// is.** They look like one filter and are two different claims. A retired decision is out of the
-/// map and its silencing is still a thing the triager did — §6.2's *sempre acessível* has no
-/// exception for a decision somebody later withdrew, and the retirement is reported on the row as
-/// [`Silencing::retired`] instead. An UNAPPROVED decision is different: §4 and §6 mean the triager
-/// never sees one, so a judgement against one is not a record to preserve, it is a defect, and a
-/// reader that quietly displayed it would be the place that defect went unnoticed.
+/// **`retired_at` is deliberately NOT in the `WHERE`, and `approved_at IS NOT NULL` is.** A
+/// retired decision's silencing is still something the triager did (the row carries
+/// [`Silencing::retired`]); a judgement on an unapproved decision is a defect, not a record.
 ///
-/// **The verdict is compared against [`Judgement::Silenced`]'s own storage form** rather than the
-/// literal `'silenced'`, so the word has one owner. `0125`'s CHECK admits exactly two values and
-/// `Judgement::as_str` writes them; a third spelling here would be a filter that silently matched
-/// nothing the day either changed.
-///
-/// **Newest first, tie-broken by `id DESC` and never by `decision_id`.** A sweep silences a batch
-/// inside one instant — `computed_at` is a clock and not a counter — so ties are the ordinary case,
-/// and insertion order is the order the triager actually answered in. Ordering by decision id would
-/// interleave two runs of one project and make the last press impossible to read off the top of the
-/// pile, which is what somebody opens this for.
+/// The verdict is compared against [`Judgement::Silenced`]'s storage form so the word has one
+/// owner. Newest first, tie-broken by `id DESC` and not `decision_id`: a sweep writes a batch in
+/// one instant, and decision order would interleave two runs.
 pub async fn silencings(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Result<SilencedPile> {
     // `COUNT(*) OVER ()` rather than a second `SELECT COUNT(*)`, because a window function is
     // evaluated before `LIMIT` and inside the same statement: the total and the rows are then one
     // answer about one instant. Two statements would let a run land between them and report a
-    // remainder that was never true — small, and exactly the kind of quietly wrong number this
-    // feature exists against.
+    // remainder that was never true.
     let rows = sqlx::query_as::<_, SilencingRow>(
         "SELECT t.decision_id, d.spec_slug, d.section, d.text, t.reason, t.model, t.computed_at,
                 CASE WHEN d.retired_at IS NULL THEN 0 ELSE 1 END,
@@ -1055,14 +783,6 @@ pub async fn silencings(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Resu
 /// The columns [`silencings`] selects, named once for [`JudgedRow`]'s reason and with the same
 /// hazard: six of the nine are `String`, so a `SELECT` that swapped any pair would still typecheck
 /// and surface as a pile whose reasons are all section headings.
-///
-/// The retirement flag is an `i64` and not a `bool` because the expression producing it is a SQL
-/// `CASE`, and a `CASE` returning 0/1 is the portable spelling — `d.retired_at IS NOT NULL` decodes
-/// too, and leaves a reader wondering which of SQLite's truthiness rules is in play.
-///
-/// The last is `COUNT(*) OVER ()`, repeated identically on every row of the answer: the size of the
-/// pile before [`SILENCED_PAGE`] cut it. It rides on the row because that is what makes it one
-/// answer with the rows rather than a second question asked a moment later.
 type SilencingRow = (
     i64,
     String,
@@ -1274,8 +994,7 @@ mod tests {
     /// A record comes back canonical, whatever order it was handed in.
     ///
     /// Sorted and deduplicated by the writer and not by the caller, because the only reader that
-    /// matters is a set difference: two records of the same set must compare equal, or a stamp
-    /// would lapse over a list that was reordered by a UI.
+    /// matters is a set difference: two records of the same set must compare equal.
     #[tokio::test]
     async fn a_record_comes_back_canonical_whatever_order_it_arrived_in() {
         let pool = test_pool().await;
@@ -1303,11 +1022,10 @@ mod tests {
         assert_eq!(record.source, AnchorSource::Owner);
     }
 
-    /// Append-only, and the last row is the answer (§9.2).
+    /// The latest record is the one the map anchors to, and earlier ones stay as history.
     ///
-    /// Asserted through the reader rather than by counting rows, because the property that matters
-    /// is which set the map anchors to — and the earlier rows staying in the table is what somebody
-    /// reads when they are trying to work out whether a comment went on purpose.
+    /// Asserted through the reader rather than by counting rows alone, because the property that
+    /// matters is which set the map anchors to.
     #[tokio::test]
     async fn the_latest_record_is_the_one_the_map_anchors_to() {
         let pool = test_pool().await;
@@ -1350,9 +1068,7 @@ mod tests {
     /// **An empty record is an assertion and never an absence**, and the two must not read alike.
     ///
     /// *These files were this decision's and now none are* is what somebody says about code they
-    /// genuinely removed. *Nobody has written anything down* is the day-one state of every decision
-    /// in the project. A reader that collapsed them would turn a deliberate withdrawal into an
-    /// oversight, which is the silent wrong answer this whole feature refuses.
+    /// genuinely removed. *Nobody has written anything down* is the day-one state of every decision.
     #[tokio::test]
     async fn an_empty_record_is_an_assertion_and_not_an_absence() {
         let pool = test_pool().await;
@@ -1371,8 +1087,7 @@ mod tests {
 
     /// One project cannot write down anchors for another's decision.
     ///
-    /// The guard is in the `WHERE` and not in the handler, which is [`decide`]'s argument about
-    /// checks a second caller forgets — and this is the test that keeps it there.
+    /// The guard is in the `WHERE` and not in the handler, and this test keeps it there.
     #[tokio::test]
     async fn a_neighbours_decision_is_not_ours_to_anchor() {
         let pool = test_pool().await;
@@ -1394,9 +1109,8 @@ mod tests {
 
     /// A decision nobody approved cannot be anchored either.
     ///
-    /// [`stamp`]'s filter verbatim, and repeated for its reason: a line still sitting in the pile
-    /// waiting to be answered is not in the map, and anchoring it would put a file on a map that
-    /// does not have the decision it belongs to.
+    /// [`stamp`]'s filter verbatim: a line still waiting in the pile is not in the map, and
+    /// anchoring it would put a file on a map that does not contain it.
     #[tokio::test]
     async fn a_line_nobody_has_answered_yet_cannot_be_anchored() {
         let pool = test_pool().await;
@@ -1421,11 +1135,7 @@ mod tests {
     /// The two, and nothing else.
     ///
     /// **A unit test and not a round trip through the table, because the `CHECK` makes the round
-    /// trip unreachable** — `source` admits exactly `'stamp'` and `'owner'`, and `PRAGMA
-    /// writable_schema` does not turn a constraint off. The branch in [`anchors`] that drops such a
-    /// row is therefore defensive rather than exercised, and it stays: a restored backup, a
-    /// hand-edited database and a later migration are all ways a third word arrives, and the
-    /// alternative to dropping the row is guessing which of the two claims it was making.
+    /// trip unreachable**: `source` admits exactly `'stamp'` and `'owner'`.
     #[test]
     fn a_source_nobody_can_read_is_not_guessed_at() {
         assert_eq!(AnchorSource::from_wire("stamp"), Some(AnchorSource::Stamp));
@@ -1473,11 +1183,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_extraction_supersedes_the_pile_nobody_had_read() {
-        // `0117`'s `retired_at` column says it is set "when the owner says no, **or when a later
-        // extraction supersedes this one**", and only the first half was ever written. Without the
-        // second, re-reading a spec left both lists live and approving the new one put two copies of
-        // every line into the map — two model calls per line in triage, and no way for the owner to
-        // tell which copy they were looking at.
+        // Re-extracting a spec retires the previous unread pile, or approving the second list
+        // would put two copies of every line into the map.
         let pool = test_pool().await;
         record(&pool, "alpha", "design", Brain::Local, &two_decisions())
             .await
@@ -1503,18 +1210,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_extraction_leaves_an_approved_decision_alone() {
-        // **The half that must never be "tidied up" into the half above**, and the two reasons are
-        // the whole of why the `UPDATE` says `approved_at IS NULL`.
-        //
-        // First, approval is the owner's act and §4 and §6 reserve it to a human; an extractor that
-        // could take it back would be the model recovering the one authority this design removes
-        // from it, through a door nobody is watching.
-        //
-        // Second, and this is the one that would go unnoticed: `map_stamps.decision_id` and
-        // `map_triage.decision_id` point at approved rows. Retiring one drops it out of `approved`,
-        // so the owner's verdict and the triager's judgement go on existing in their tables while
-        // vanishing from every reader — erased by a re-extraction nobody would connect to it. This
-        // test stamps the decision first precisely so that is what it is asserting.
+        // The half that must never be "tidied up" into the half above: an approved row is the
+        // owner's act, and its stamps and judgements would vanish with it (no cascade).
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
         assert!(
@@ -1543,8 +1240,8 @@ mod tests {
             1,
             "and its stamp is still reachable, which is what retiring it would have broken"
         );
-        // The line that was still waiting when the re-read happened IS superseded — this test is
-        // about the approved row and not about weakening the rule above it.
+        // The line still waiting when the re-read happened IS superseded; this test is about the
+        // approved row, not about weakening that rule.
         assert_eq!(
             retired_texts(&pool, "alpha").await,
             vec!["Beta.".to_owned()]
@@ -1553,10 +1250,8 @@ mod tests {
 
     #[tokio::test]
     async fn superseding_is_scoped_to_one_spec_and_one_project() {
-        // A second document being re-read has nothing to do with this one, and another owner's pile
-        // has nothing to do with either. `map_decisions.id` is a global integer, so the project is
-        // the only thing standing between two owners — the argument `decide` already makes, owed
-        // again by every statement that writes without being handed an id.
+        // Re-reading one document leaves another document's pile alone, and another project's too:
+        // `map_decisions.id` is a global integer, so the project is all that separates two owners.
         let pool = test_pool().await;
         record(&pool, "alpha", "design", Brain::Local, &two_decisions())
             .await
@@ -1606,8 +1301,7 @@ mod tests {
 
     #[tokio::test]
     async fn approving_one_line_leaves_the_others_where_they_were() {
-        // The list is approved line by line and never in one gesture. A button that took all of
-        // them would be the thousand-line plan again, wearing a smaller shape.
+        // The list is approved line by line, never in one gesture.
         let pool = test_pool().await;
         record(&pool, "alpha", "design", Brain::Local, &two_decisions())
             .await
@@ -1624,7 +1318,7 @@ mod tests {
     #[tokio::test]
     async fn an_approved_decision_comes_back_and_a_pending_one_does_not() {
         // The two readers are mirrors, and the pile the owner has not read must never be counted
-        // among the decisions the map is made of (§4).
+        // as decisions.
         let pool = test_pool().await;
         record(&pool, "alpha", "design", Brain::Local, &two_decisions())
             .await
@@ -1649,11 +1343,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejected_decision_never_comes_back() {
-        // A `no` is retired rather than deleted, so the row is still there and must be invisible to
-        // both readers: it is not waiting to be answered and it is not something the map is made
-        // of. The same clause also holds out §5.2's *mudei de ideias*, which is a decision the owner
-        // stood down after approving — kept in the table precisely so it stops mattering without
-        // vanishing.
+        // A `no` is retired rather than deleted, so the row is still there and must be invisible
+        // to both readers: it is not waiting to be answered and it is not part of the map.
         let pool = test_pool().await;
         record(&pool, "alpha", "design", Brain::Local, &two_decisions())
             .await
@@ -1663,9 +1354,8 @@ mod tests {
         assert!(decide(&pool, "alpha", waiting[0].id, false).await.unwrap());
         assert!(decide(&pool, "alpha", waiting[1].id, true).await.unwrap());
 
-        // Both halves asserted, because only the pair is discriminating: a reader that answered
-        // nothing at all would satisfy the absence on its own, and the failure this guards against
-        // is a `WHERE` that keeps every answered line rather than one that keeps none.
+        // Both halves asserted: a reader that answered nothing would satisfy the absence alone,
+        // and the failure guarded against is a `WHERE` that keeps every answered line.
         let said_yes = approved(&pool, "alpha").await.unwrap();
         assert_eq!(said_yes.len(), 1, "the yes landed and the no did not");
         assert_eq!(said_yes[0].text, "Beta.");
@@ -1677,9 +1367,8 @@ mod tests {
 
     #[tokio::test]
     async fn another_project_s_approvals_are_not_mine() {
-        // `decide` puts `project_id` in its own `WHERE` rather than trusting a handler to check it,
-        // and a reader owes the same guarantee for the same reason: the id is a global integer, so
-        // the project is the only thing between one owner and another owner's decisions.
+        // A reader owes the same guarantee as `decide`: the id is a global integer, so the
+        // project is all that separates one owner's decisions from another's.
         let pool = test_pool().await;
         record(&pool, "alpha", "design", Brain::Local, &two_decisions())
             .await
@@ -1693,13 +1382,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_approved_decision_carries_the_moment_it_was_approved() {
-        // The test that would have caught it. `from_row` hardcoded `approved_at: None` — true of
-        // every row `pending` can return, since its own `WHERE` says so, and a lie the moment a
-        // second reader existed. Nothing asserted the field because nothing could: the only reader
-        // was the one whose answer was `None` either way. A caller filtering on it — the junction
-        // is built from approved decisions and nothing else — would have seen an empty map for
-        // every project and a header of zeros, which is silently wrong on the one screen built to
-        // stop exactly that.
+        // `from_row` must read `approved_at` off the row: a hardcoded `None` is true of `pending`
+        // and a lie for `approved`, and a caller filtering on it would see an empty map.
         let pool = test_pool().await;
         record(&pool, "alpha", "design", Brain::Local, &two_decisions())
             .await
@@ -1730,8 +1414,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejected_line_is_retired_and_never_proposed_for_that_spec_again() {
-        // §4: a rejected line does not come back. Retired rather than deleted, because a row that
-        // is gone cannot say that somebody once looked at it and said no.
+        // Retired, not deleted: a row that is gone cannot say that somebody once looked at it and
+        // said no, and the line must not be proposed for that spec again.
         let pool = test_pool().await;
         record(&pool, "alpha", "design", Brain::Local, &two_decisions())
             .await
@@ -1758,9 +1442,8 @@ mod tests {
 
     #[tokio::test]
     async fn answering_a_line_of_another_project_answers_nothing() {
-        // The id is a global integer, so the project is the only thing standing between one
-        // project's owner and another project's pile. A check that lived in the HTTP handler is a
-        // check the second caller forgets, so it lives here.
+        // The id is a global integer, so the project is all that separates one project's pile from
+        // another's; the check lives in the query, not the HTTP handler.
         let pool = test_pool().await;
         record(&pool, "alpha", "design", Brain::Local, &two_decisions())
             .await
@@ -1791,11 +1474,9 @@ mod tests {
 
     #[tokio::test]
     async fn re_stamping_adds_a_row_and_the_last_one_is_what_is_read() {
-        // Append-only is §9.2, and it is not an implementation detail: a *mudei de ideias* that
-        // overwrote would erase the proof that this decision had once been settled, which is
-        // exactly what somebody wants to see when the doubt comes back. Both halves are asserted,
-        // because only the pair is discriminating — a table that kept everything and a reader that
-        // showed everything would be a map with two answers for one decision.
+        // Re-stamping appends: overwriting would erase the proof that this decision had once been
+        // settled. Both halves are asserted, because a table that kept everything and a reader
+        // that returned everything would each fail one of them.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
 
@@ -1830,12 +1511,9 @@ mod tests {
         );
         assert_eq!(latest[0].verdict, Verdict::Withdrawn);
 
-        // The tie, and why `MAX(stamped_at)` alone would not settle it. This row is given the
-        // timestamp of the one before it, which is what two stamps written inside one tick of the
-        // clock look like — `stamp` reads `Utc::now()` itself and so cannot be asked to collide on
-        // purpose. Without the `id DESC` tie-break the winner here is whichever row SQLite reached
-        // first, and a decision whose verdict changes between two reads for no reason anybody can
-        // see is the portrait this map refuses to be.
+        // The tie: this row is given the previous timestamp, as two stamps inside one clock tick
+        // would have (`stamp` reads `Utc::now()` itself, so it cannot collide on purpose). Without
+        // the `id DESC` tie-break the winner would be whichever row SQLite reached first.
         let when = latest[0].stamped_at.clone();
         sqlx::query(
             "INSERT INTO map_stamps (decision_id, verdict, stamped_at, code_digest, note)
@@ -1857,11 +1535,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_amber_stamp_without_a_note_is_refused_by_the_table() {
-        // §5.2 makes the note the entire point of amber — *falta migrar as páginas de pilar* is
-        // worth more than the colour is — so an empty *a meio* is a row that should not exist
-        // rather than a row a handler remembers to reject. Refused by the CHECK, because a handler
-        // is a check the second caller forgets: the argument `decide` already makes about
-        // `project_id`, owed here for the same reason.
+        // The note is worth more than the colour, so an amber without one is a row that should
+        // not exist; the CHECK refuses it rather than a handler remembering to.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
 
@@ -1883,10 +1558,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_settled_stamp_needs_no_note_and_neither_does_a_withdrawal() {
-        // The CHECK guards one verdict and must not spread to the other two. §7 says the note is
-        // obligatory on *a meio* and optional on the others, and a constraint that asked for one
-        // everywhere would make the cheapest verdict — *está como quero*, which should be a single
-        // click — cost a sentence nobody has to write.
+        // The note is obligatory on amber and optional on the others; demanding one everywhere
+        // would make the cheapest verdict, a single click, cost a sentence.
         let pool = test_pool().await;
         let alfa = an_approved_decision(&pool, "alpha").await;
         let beta = pending(&pool, "alpha").await.unwrap()[0].id;
@@ -1917,8 +1590,7 @@ mod tests {
             "a note nobody wrote comes back as None and not as an empty sentence"
         );
 
-        // Optional and not forbidden. Withdrawing is an assertion rather than a forgetting (§5.2),
-        // and the owner is allowed to say what they changed their mind about.
+        // An optional note is still stored when given: the owner may say what changed.
         assert!(
             stamp(
                 &pool,
@@ -1945,10 +1617,8 @@ mod tests {
 
     #[tokio::test]
     async fn one_project_s_stamps_never_reach_another_project_s_map() {
-        // `map_stamps` has no `project_id`; it reaches one only through `decision_id`, so the JOIN
-        // is the whole of what stands between two owners' piles. The id is a global integer, and a
-        // check that lived in the HTTP handler is a check the second caller forgets — the argument
-        // `decide` makes, owed by both the reader and the writer here.
+        // `map_stamps` has no `project_id`; it reaches one only through `decision_id`, so the
+        // JOIN is all that separates two owners' piles, for both the reader and the writer.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
         assert!(
@@ -1978,10 +1648,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_decision_nobody_approved_cannot_be_stamped() {
-        // The other two clauses of the same `WHERE`, and neither is ceremony. A stamp on a line
-        // still waiting in the pile would be a verdict on something the owner never agreed exists
-        // (§4), which is the model being handed back the authority §6 took from it. A stamp on a
-        // retired one would put a verdict on a decision somebody explicitly stood down.
+        // The other two clauses of the same `WHERE`. A stamp on a line still waiting would be a
+        // verdict on something the owner never agreed exists, and on a retired one a verdict on a
+        // decision somebody explicitly stood down.
         let pool = test_pool().await;
         record(&pool, "alpha", "design", Brain::Local, &two_decisions())
             .await
@@ -2026,15 +1695,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_settled_stamp_whose_digest_could_not_be_computed_is_refused_by_the_table() {
-        // Name the row this refuses, because it is the whole reason the column is nullable: a green
-        // on a decision with perfectly good anchor files, recorded at a moment when `git` did not
-        // answer, and therefore anchored to nothing anybody can compare against. Nothing would ever
-        // expire it. Nobody would ever learn why. It is §1's false confidence manufactured by the
-        // feature built to cure it, and it would have looked exactly like a stamp that was working.
-        //
-        // The table and not the handler, for the reason the note CHECK gives one screen up. The
-        // route answers `503` — this machine is unable, the owner is not wrong — and this is what
-        // keeps that true for the second caller.
+        // A green recorded while `git` did not answer is anchored to nothing anybody can compare
+        // against, so nothing would ever expire it.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
 
@@ -2048,9 +1710,8 @@ mod tests {
             "and it left no row behind"
         );
 
-        // The same green with a digest that was computed and came back empty is allowed. That is a
-        // decision with no readable anchor, which is a true thing about the decision and is the one
-        // §7 requires be SHOWN rather than refused — slice 6 is what starts giving these anchors.
+        // The same green with a digest that was computed and came back empty is allowed: it is a
+        // true fact about a decision with no readable anchor.
         assert!(
             stamp(&pool, "alpha", id, Verdict::Settled, Some(""), None)
                 .await
@@ -2060,10 +1721,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_amber_stamp_records_no_digest_without_complaint() {
-        // §7.1: neither *a meio* nor *mudei de ideias* expires by the code moving — one expires by
-        // time and the other never — so a digest nobody could compute costs them nothing, and a
-        // CHECK that demanded one would refuse two honest rows to guard a rule that does not apply
-        // to them. The constraint is narrow on purpose, and this is the half of it that says so.
+        // Partial and withdrawn stamps never need a digest, so the CHECK must not demand one: the
+        // constraint is narrow on purpose, and this is the half that says so.
         let pool = test_pool().await;
         let alfa = an_approved_decision(&pool, "alpha").await;
         let beta = pending(&pool, "alpha").await.unwrap()[0].id;
@@ -2091,16 +1750,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_digest_that_came_back_empty_is_not_one_nobody_could_read() {
-        // The distinction the whole amendment is for, pinned at the only place it can be pinned:
-        // through the column and back. `Some("")` is *computed, and this decision has no readable
-        // anchor* — permanent, a property of the decision, and correctly a stamp that never
-        // expires. `None` is *this daemon could not compute one* — transient, a property of the
-        // moment, and no statement about the code at all.
-        //
-        // A single `unwrap_or_default()` between here and the panel collapses the second into the
-        // first and turns every failed `git` call into a permanent green. It would break nothing
-        // that compiles and no other test, which is why this one asserts the two values rather than
-        // asserting that both rows merely exist.
+        // `Some("")` means computed, and the decision has no readable anchor: permanent, so the
+        // stamp never expires. `None` means this daemon could not compute one: transient.
         let pool = test_pool().await;
         let empty = an_approved_decision(&pool, "alpha").await;
         let unknown = pending(&pool, "alpha").await.unwrap()[0].id;
@@ -2136,10 +1787,7 @@ mod tests {
 
     /// Every judgement ever recorded on one decision, oldest first, straight off the table.
     ///
-    /// [`judgements`] answers with the last one only, so the history it holds back can be asserted
-    /// from nowhere else — and that history is not bookkeeping. §13 rates *o triador silencia o que
-    /// devia mostrar* a **real** residual risk whose only mitigation is that the pile stays visible
-    /// with its reasons, so the row proving a silence happened is the whole of the cure.
+    /// [`judgements`] answers with the last one only, so the history is asserted through this.
     async fn every_judgement(pool: &sqlx::SqlitePool, decision_id: i64) -> Vec<String> {
         sqlx::query_scalar::<_, String>(
             "SELECT verdict FROM map_triage WHERE decision_id = ? ORDER BY id",
@@ -2152,10 +1800,7 @@ mod tests {
 
     /// One judgement written past [`triage`] and straight at the table.
     ///
-    /// Necessary rather than convenient: [`Judgement`] has two variants and no third, so a test
-    /// going through [`triage`] could only ever assert that a Rust enum is a Rust enum. What is
-    /// being asked here is what the **table** admits, and that answer has to hold for the caller
-    /// who never touches the enum — which is the only caller the CHECK exists for.
+    /// [`Judgement`] has two variants, so only a raw insert can probe what the CHECK refuses.
     async fn raw_triage(
         pool: &sqlx::SqlitePool,
         decision_id: i64,
@@ -2176,22 +1821,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_triage_verdict_the_model_is_not_allowed_to_reach_is_refused_by_the_table() {
-        // §6's table names exactly one thing the triager is forbidden to do — **Aprovar** — and a
-        // prohibition written in a comment, a handler and a Rust enum is a prohibition with three
-        // ways round it. The column is the one that survives a caller who reaches for none of the
-        // three, and this test is that boundary written down where it cannot be forgotten.
+        // A prohibition written only in a comment, a handler and a Rust enum has three ways
+        // round it; the column CHECK survives a caller who uses none of them.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
 
-        // `approved` is §6's forbidden word verbatim. `settled` is worse, and is the reason this
-        // list is not one item long: it is the word that actually turns something green in this
-        // codebase, and it is what a caller reaching for `map_stamps`' vocabulary would write —
-        // §6.1's *devolvida pela porta da renderização*, arriving through the column instead. The
-        // two tables share a column NAME and may never share a VALUE. `FLAGGED` is the same
-        // mistake a third way: SQLite compares text case-sensitively, the storage form is lower
-        // case, and `Judgement::from_wire` reads nothing else — so such a row would be a judgement
-        // no reader can ever return, leaving the decision among the ones nobody looked at while a
-        // row in the table insists somebody did.
+        // The list includes `settled`, the word that turns something green, which a caller using
+        // `map_stamps`' vocabulary would write.
         for verdict in ["approved", "settled", "partial", "withdrawn", "FLAGGED", ""] {
             assert!(
                 raw_triage(&pool, id, verdict, "porque sim").await.is_err(),
@@ -2217,19 +1853,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_silencing_with_no_reason_is_refused() {
-        // §6.2 keeps the silenced pile readable *com a razão de cada silenciamento*, because *um
-        // triador que silencia o que não devia é um bug do triador, e um bug só é corrigível se
-        // for visível*. §13 rates that bug a real residual risk and names this pile as its only
-        // mitigation — so a silence carrying nothing to read deletes the mitigation one row at a
-        // time, and the table is what refuses to let it.
-        //
-        // Required on a flag too, and that is not symmetry for its own sake: a flag with no reason
-        // is a nag the owner cannot answer, and a nag nobody can answer is one they stop reading —
-        // which costs the same trust the silent green costs, from the other side.
-        //
-        // A tab is whitespace too, and bare `trim` in SQLite strips spaces and nothing else, so
-        // `0125` names the characters it must actually see through. The same hole `0124`'s note
-        // CHECK already argues, owed here twice over.
+        // A triager that silences what it should not is a bug, and it is fixable only if the
+        // reason is on record; a silence with nothing to read removes that, one row at a time.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
 
@@ -2251,18 +1876,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_judgement_that_names_no_model_or_looked_at_nothing_is_refused() {
-        // The other half of §6.2, which asks for the reason *e o modelo que o produziu*: a pile
-        // that cannot say which brain silenced a row is a pile nobody can act on, because the
-        // repair for a triager that silences too much is to stop using that triager.
-        //
-        // `inputs_digest` is refused blank for a sharper reason, and it is the one place in this
-        // table where an empty value is not merely unreadable but actively wrong. Staleness is
-        // decided by comparing the stored digest against the one computed now; a hash is never
-        // empty, so a stored `''` can only have come from a caller that failed to compute one —
-        // and if a reader ever computes `''` the same way, the two compare EQUAL and a judgement
-        // about a decision that has since changed is presented as current. That is `0124`'s
-        // collapse of *could not compute* into *nothing to watch*, reappearing one table over and
-        // one slice later, and it is refused here for the reason it is refused there.
+        // A judgement that cannot say which brain made it is a pile nobody can act on, because
+        // the repair for a triager that silences too much is to stop using it.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
 
@@ -2301,14 +1916,8 @@ mod tests {
 
     #[tokio::test]
     async fn re_triaging_adds_a_row_and_the_last_one_is_read() {
-        // Append-only, as `map_stamps` is, and for a reason of its own: a triager that silenced
-        // something it should have shown is a bug, and the row recording that it did so is the
-        // only way anybody finds it (§13). A writer that replaced the previous row would erase
-        // exactly the evidence the risk table names as that bug's own mitigation.
-        //
-        // Both halves are asserted, because only the pair discriminates — a table that kept
-        // everything and a reader that showed everything would be a map with two answers for one
-        // decision.
+        // Append-only, as `map_stamps` is: a triager that silenced something it should have shown
+        // is a bug, and the row recording that is the evidence for fixing it.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
 
@@ -2355,13 +1964,9 @@ mod tests {
         assert_eq!(latest[0].model, "local");
         assert_eq!(latest[0].inputs_digest, "d2");
 
-        // The tie, and why `MAX(computed_at)` alone would not settle it. This row is given the
-        // timestamp of the one before it, which is what two judgements written inside one tick of
-        // the clock look like — and a triage run sweeps a project's whole *never seen* pile in a
-        // batch, so the collision is the ordinary case here rather than the contrived one. Without
-        // the `id DESC` tie-break the winner is whichever row SQLite reached first, and a decision
-        // that is silenced on one read and flagged on the next with nothing having happened is the
-        // portrait this map refuses to be.
+        // The tie: this row gets the previous timestamp, as two judgements inside one clock tick
+        // would, and a triage run sweeps a whole pile in a batch so collisions are ordinary.
+        // Without the `id DESC` tie-break the winner would be arbitrary.
         let when = latest[0].computed_at.clone();
         sqlx::query(
             "INSERT INTO map_triage
@@ -2384,16 +1989,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_judgement_whose_inputs_moved_still_comes_back_for_the_caller_to_judge() {
-        // The split slice 4 already made with `standing`, owed again here. Deciding whether a
-        // judgement is stale needs the digest of the inputs **as they are now**, and computing
-        // that means reading the repository — which is exactly what this module is kept away from
-        // so that its SQL stays testable without one. So the row comes back whatever its digest
-        // says, and the caller compares.
-        //
-        // What this pins is the direction of the omission: `inputs_digest` is ON the returned row.
-        // A reader that dropped it would leave the caller unable to tell a current judgement from
-        // a stale one, at which point every stale silence reads as a current one — a claim about
-        // code nobody has looked at since it changed, which is the silent wrong this map refuses.
+        // Deciding a judgement is stale needs the inputs' digest as they are now, which means
+        // reading the repository; this module stays away from that, so the row comes back
+        // whatever its digest and the caller judges.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
 
@@ -2420,10 +2018,8 @@ mod tests {
 
     #[tokio::test]
     async fn one_project_s_triage_never_reaches_another_project_s_map() {
-        // `map_triage` has no `project_id`; it reaches one only through `decision_id`, so the JOIN
-        // is the whole of what stands between two owners' piles. The id is a global integer, and a
-        // check that lived in the HTTP handler is a check the second caller forgets — the argument
-        // `decide` makes, owed by both the reader and the writer here.
+        // `map_triage` has no `project_id`; it reaches one only through `decision_id`, so the
+        // JOIN is all that separates two owners' piles, for both the reader and the writer.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
         assert!(
@@ -2465,11 +2061,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_decision_nobody_approved_cannot_be_triaged() {
-        // The other two clauses of the same `WHERE`, and neither is ceremony. Triaging a line
-        // still waiting in the pile would have the model pass judgement on something the owner
-        // never agreed exists — §4 reserves *deciding that a decision exists* to the owner, and
-        // this is that authority arriving back through the triager instead. Triaging a retired one
-        // would nag about a line somebody explicitly stood down.
+        // The other two clauses of the same `WHERE`. Triaging a line still waiting would have the
+        // model judge something the owner never agreed exists, and a retired one something
+        // somebody stood down.
         let pool = test_pool().await;
         record(&pool, "alpha", "design", Brain::Local, &two_decisions())
             .await
@@ -2524,12 +2118,8 @@ mod tests {
 
     #[tokio::test]
     async fn every_silencing_is_in_the_pile_and_not_only_the_latest_judgement() {
-        // **§6.2 asks for *"a razão de CADA silenciamento"*, and `judgements` answers with one row
-        // per decision.** A decision silenced last week and flagged today therefore had a silencing
-        // in the table and none in the pile — the append-only discipline `map_triage` was given for
-        // exactly this, with nothing reading it. §13 rates the triager silencing what it should have
-        // shown a **real** residual risk whose only mitigation is the pile, and a mitigation that
-        // loses the row the moment the triager changes its mind is not one.
+        // The pile reads every silencing, not one per decision: a decision silenced last week and
+        // flagged today must still show last week's silencing, which append-only storage keeps.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
         assert!(
@@ -2592,8 +2182,7 @@ mod tests {
         assert_eq!(pile[0].model, "cloud");
         assert_eq!(pile[1].reason, "nada de estranho na primeira leitura");
         assert_eq!(pile[1].model, "local");
-        // The decision's own words travel with each row, or the pile is a list of ids and the
-        // reader has to do the cross-reference §1 says they cannot.
+        // The decision's own words travel with each row, or the pile is only a list of ids.
         assert_eq!(pile[0].text, two_decisions()[0].text);
         assert_eq!(pile[0].section, two_decisions()[0].section);
         assert_eq!(pile[0].spec_slug, "design");
@@ -2606,12 +2195,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_silenced_pile_is_capped_and_still_says_how_big_it_is() {
-        // **§6.2 says *sempre acessível*, which is not *all at once*.** This table is append-only
-        // and grows by up to a batch per press of the button the feature exists to encourage, on a
-        // route the window performs every time the map opens — so an uncapped read grows without
-        // bound with how often somebody uses the thing. The cap is admissible only because the
-        // uncapped size comes back with it: a pile that quietly stopped is the same defect as a
-        // batch that quietly truncated, which is the whole reason `TriageReport::left_over` exists.
+        // The pile grows by up to a batch per triage run and is read every time the map opens, so
+        // an uncapped read grows without bound; the cap is admissible only because the total is
+        // reported alongside it.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
 
@@ -2639,10 +2225,8 @@ mod tests {
             pile.total, written,
             "and the number it was cut from is on the answer, or the reader has no way to learn              that anything was cut at all"
         );
-        // **The cap drops the OLDEST, which is the end it has to drop.** A sweep writes the newest
-        // rows, the current silencings are the newest per decision, and §6.2's pile is opened to
-        // read what the triager did lately. Cutting from the other end would take the rows the
-        // panel joins against the map and leave the history nobody asked for.
+        // The cap drops the oldest: the newest rows are what somebody reads to see what the
+        // triager did lately, and cutting the other end would leave only old history.
         assert_eq!(
             pile.rows[0].reason,
             format!("silenciamento {}", written - 1)
@@ -2655,13 +2239,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_reason_the_daemon_wrote_comes_back_marked_and_a_model_s_does_not() {
-        // **`model` names the brain that ANSWERED, and that stays true of an answer nobody could
-        // read.** `map_triage::unreadable_flag` records such a failure as a flag rather than
-        // dropping it, so the sentence in `reason` is sometimes this daemon's note about a model and
-        // not a model's note about the code — and a reader handed the two under one name is being
-        // shown a machine's failure as an opinion, which is the attribution §6.2 exists to protect,
-        // inverted. Computed here rather than by whoever draws the pile, because a convention spelled
-        // in two languages is one that has already stopped working somewhere.
+        // `model` names the brain that answered, even when nobody could read the answer.
+        // `map_triage::unreadable_flag` records that as a flag, so `reason` is sometimes the
+        // daemon's note about a model, and a reader given both under one name would be misled.
         let pool = test_pool().await;
         let mine = an_approved_decision(&pool, "alpha").await;
         let theirs = pending(&pool, "alpha").await.unwrap()[0].id;
@@ -2717,11 +2297,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_project_nobody_triaged_has_no_last_run_and_one_that_was_has_one() {
-        // **The question is whether a run HAPPENED**, which neither of the other two readers can
-        // answer: `judgements` returns what still describes the map and `silencings` returns the
-        // silences, so a run that flagged everything and whose answers later went stale comes back
-        // empty from both — indistinguishable from a project nobody ever pressed the button on. The
-        // panel was reduced to hedging over exactly that gap.
+        // The question is whether a run happened, which neither other reader can answer: a run
+        // whose answers later went stale comes back empty from both, like a project never run.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
         let _ = an_approved_decision(&pool, "beta").await;
@@ -2755,9 +2332,8 @@ mod tests {
             "and it reaches one project only, through the JOIN that is the whole isolation"
         );
 
-        // **Unfiltered by standing and by retirement, because the run still happened.** Filtering
-        // would make `None` mean *nothing it said still stands*, which is a different sentence and
-        // one the counts already carry.
+        // Unfiltered by standing and retirement, because the run still happened; filtering would
+        // make `None` mean "nothing it said still stands", which the counts already carry.
         sqlx::query("UPDATE map_decisions SET retired_at = ? WHERE id = ?")
             .bind("2026-08-26T12:00:00+00:00")
             .bind(id)
@@ -2777,16 +2353,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_silencing_survives_the_decision_being_retired() {
-        // **`retired_at` is deliberately absent from this reader's `WHERE`, and that is the one
-        // clause it does not copy from [`approved`].** A silencing of a decision the owner later
-        // said no to — or that a re-extraction superseded — is still a thing the triager did, and
-        // hiding it deletes the bug report by way of its own subject. §6.2's *sempre acessível* has
-        // no exception for a decision somebody withdrew.
-        //
-        // What IS copied is `approved_at IS NOT NULL`, and the two are different claims: the
-        // triager never sees an unapproved line (§4, §6), so a judgement against one is not a
-        // record to preserve, it is a defect, and a reader that displayed it is where that defect
-        // would go unnoticed.
+        // `retired_at` is deliberately absent from this reader's `WHERE`, the one clause it does
+        // not copy from [`approved`]: a silencing of a decision later retired is still something
+        // the triager did.
         let pool = test_pool().await;
         let id = an_approved_decision(&pool, "alpha").await;
         assert!(
@@ -2814,8 +2383,8 @@ mod tests {
 
         assert_eq!(pile.len(), 1, "{pile:?}");
         assert_eq!(pile[0].reason, "nada de estranho");
-        // **Reported and not hidden**, so the pile can say the decision is gone while still showing
-        // what was said about it.
+        // Reported, not hidden: the pile says the decision is gone while still showing what was
+        // said about it.
         assert!(
             pile[0].retired,
             "a reader that could not tell would present a withdrawn decision as a live one"

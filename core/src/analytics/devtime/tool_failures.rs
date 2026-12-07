@@ -1,10 +1,10 @@
-//! Metric 7 of the devtime overview (spec 2026-10-17-analytics-devtime §3, §6.1 and §8): the
+//! Metric 7 of the devtime overview: the
 //! current window's tool attempts folded into a failure rate, by error class and by tool/program.
 //!
 //! No SQL: a pure fold over `store::attempt_failure_rows`. The denominator is the attempts that
 //! completed (`ok`, `error`, `launched`); `interrupted` (the owner stopped it, metric 5 already
 //! counts it) and `unknown` (no result seen yet) are reported beside it and are in no denominator.
-//! Programs are redacted here, at display (§8 "program name, not arguments"): the parser keeps a
+//! Programs are redacted here, at display (program name, not arguments): the parser keeps a
 //! second word, which for an interpreter is a script name or path. Stored data is untouched.
 
 use std::collections::BTreeMap;
@@ -96,7 +96,7 @@ fn is_subcommand(word: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// A stored program reduced to what §8 allows ("program name, not the arguments"): the first
+/// A stored program reduced to the program name, not the arguments: the first
 /// word's basename, plus the second word only when it looks like a subcommand and the program is
 /// not a script runner; at most 48 chars. `None` if empty.
 pub(crate) fn program_label(raw: &str) -> Option<String> {
@@ -470,6 +470,7 @@ mod tests {
             scope,
             Window::new(7, now).unwrap(),
             now,
+            None,
         )
         .await
         .unwrap()

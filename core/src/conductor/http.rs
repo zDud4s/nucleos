@@ -177,6 +177,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_route_of_an_unknown_session_is_a_conflict() {
+        let state = crate::channels::testkit::state().await;
+        crate::assistant_types::RecordingTurns::install(&state);
+
+        let (status, _) = request(
+            &app(&state),
+            "POST",
+            "/conductor/resume",
+            json!({ "session_id": "no-such-session" }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn resume_route_with_no_turns_wired_is_unavailable() {
+        let state = crate::channels::testkit::state().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        crate::governance::autopilot::wire_classifier_hook(dir.path()).unwrap();
+        let chat = crate::chats::create(
+            &state.pool,
+            crate::chats::Brain::Cloud,
+            Some(&crate::sessions::had_in(
+                dir.path().to_str().unwrap(),
+                "session-1",
+            )),
+        )
+        .await
+        .unwrap();
+        assert!(!chat.is_empty());
+
+        let (status, _) = request(
+            &app(&state),
+            "POST",
+            "/conductor/resume",
+            json!({ "session_id": "session-1" }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn resume_route_answers_the_chat_it_started_a_turn_in() {
+        let state = crate::channels::testkit::state().await;
+        let recorder = crate::assistant_types::RecordingTurns::install(&state);
+        let dir = tempfile::TempDir::new().unwrap();
+        crate::governance::autopilot::wire_classifier_hook(dir.path()).unwrap();
+        let chat = crate::chats::create(
+            &state.pool,
+            crate::chats::Brain::Cloud,
+            Some(&crate::sessions::had_in(
+                dir.path().to_str().unwrap(),
+                "session-1",
+            )),
+        )
+        .await
+        .unwrap();
+
+        let (status, body) = request(
+            &app(&state),
+            "POST",
+            "/conductor/resume",
+            json!({ "session_id": "session-1" }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["chat_id"], json!(chat));
+        assert_eq!(recorder.calls().len(), 1);
+    }
+
+    #[tokio::test]
     async fn feed_route_accepts_a_hook_line() {
         let state = state().await;
 

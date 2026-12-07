@@ -245,14 +245,44 @@ class CacheTests(unittest.TestCase):
         p.write_text(json.dumps(rec), encoding="utf-8")
         self.assertEqual(self.run_cmd(self.ARGV)[3], 1, "past the TTL")
 
-    def test_other_worktree_misses(self) -> None:
+    def test_other_worktree_with_the_same_tree_hits(self) -> None:
         self.run_cmd(self.ARGV)
+        rc, _, err, ran = self.run_cmd(self.ARGV, cwd=self.repo2)
+        self.assertEqual((rc, ran), (0, 0), "same argv and same git tree in another worktree")
+        self.assertIn("CACHED", err)
+
+    def test_other_worktree_with_a_different_tree_misses(self) -> None:
+        self.run_cmd(self.ARGV)
+        edited = self.repo2 / "core" / "src" / "main.rs"
+        edited.write_text(edited.read_text(encoding="utf-8") + "// edit\n", encoding="utf-8")
         self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2)[3], 1)
+
+    def test_other_target_dir_still_hits(self) -> None:
+        self.run_cmd(self.ARGV)
+        self.assertEqual(self.run_cmd(self.ARGV, CARGO_TARGET_DIR=str(self.tmp / "td2"))[3], 0,
+                         "the pooled target dir differs per worktree and is not a result input")
+        self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2,
+                                      CARGO_TARGET_DIR=str(self.tmp / "td3"))[3], 0)
+
+    def test_rustflags_change_still_misses(self) -> None:
+        self.run_cmd(self.ARGV, RUSTFLAGS="-Dwarnings")
+        self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2, RUSTFLAGS="-Dwarnings")[3], 0)
+        self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2, RUSTFLAGS="-Cdebuginfo=2")[3], 1)
+        self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2)[3], 1)
+
+    def test_env_value_containing_the_worktree_path_is_normalized(self) -> None:
+        flags = "--remap-path-prefix={}=/w"
+        self.run_cmd(self.ARGV, RUSTFLAGS=flags.format(self.repo))
+        self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2,
+                                      RUSTFLAGS=flags.format(self.repo2))[3], 0,
+                         "the worktree path inside an env value is a placeholder in the key")
+        self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2,
+                                      RUSTFLAGS="--remap-path-prefix=/other=/w")[3], 1,
+                         "a value without the worktree path stays distinct")
 
     def test_other_argv_and_env_miss(self) -> None:
         self.run_cmd(self.ARGV)
         self.assertEqual(self.run_cmd(["cargo", "test", "-p", "y"])[3], 1)
-        self.assertEqual(self.run_cmd(self.ARGV, CARGO_TARGET_DIR=str(self.tmp / "td2"))[3], 1)
         self.assertEqual(self.run_cmd(self.ARGV, RUSTFLAGS="-Dwarnings")[3], 1)
         self.assertEqual(self.run_cmd(self.ARGV)[3], 0)
 
@@ -302,10 +332,31 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(r.get("src_state"), tree, r)
 
     def test_state_cost_is_small(self) -> None:
-        t = time.time()
+        # Cost is counted in git invocations (load-independent), not wall time: a fixed
+        # handful, never one per file or per entry. git is faked: a real call returns None past
+        # its timeout on a loaded machine. The index path does not exist, so this is the longest
+        # path (with read-tree).
+        calls: list[tuple] = []
+        replies = {
+            ("rev-parse", "--show-toplevel"): str(self.repo).encode("utf-8") + b"\n",
+            ("rev-parse", "HEAD"): b"a" * 40 + b"\n",
+            ("rev-parse", "--path-format=absolute", "--git-path", "index"):
+                str(self.tmp / "no-index").encode("utf-8") + b"\n",
+            ("read-tree", "HEAD"): b"",
+            ("add", "-A"): b"",
+            ("write-tree",): b"b" * 40 + b"\n",
+        }
+
+        def fake(cwd, *args, **kw):
+            calls.append(args)
+            return replies.get(args)
+
+        self.addCleanup(setattr, hc, "_git", hc._git)
+        hc._git = fake
         st = hc.source_state(str(self.repo))
-        self.assertIsNotNone(st)
-        self.assertLess(time.time() - t, 5)
+        self.assertEqual(st, ("b" * 40, "a" * 40))
+        self.assertIn(("read-tree", "HEAD"), calls)
+        self.assertLessEqual(len(calls), 6, calls)
 
     def test_store_is_bounded(self) -> None:
         old = hc.MAX_ENTRIES

@@ -1,21 +1,11 @@
 //! How a project leaves the núcleo, and what it leaves behind.
 //!
-//! **One project could be added and none could leave.** Every other pillar of this app has both
-//! directions — a command can be deleted, a workflow ejected, a proposal answered — and the roster
-//! had only the one. So it accumulated: a folder somebody moved, a repository they finished with, a
-//! project added to try something once. They stay on the roster, they are polled every few seconds,
-//! and on a page ordered by trouble they sit near the top for ever.
+//! Removing a project and deleting its folder are two separate acts. Removal takes the project off
+//! the roster, touches nothing on disk and is undone by adding the folder again; deleting the folder
+//! is irreversible, so it has its own route rather than a flag on the first.
 //!
-//! **Removing a project and deleting its folder are two acts and this module only does the first.**
-//! Taking a project off the roster touches nothing on the disk and is undone by adding the folder
-//! again; deleting the folder is the one thing this app could ever do that nothing undoes. Giving
-//! them one route with a flag would be giving them one weight, and the flag would eventually be
-//! passed by something that meant the other one.
-//!
-//! What the record is for: the owner's standing decision is that history is kept unless somebody
-//! says otherwise, at the moment they say it. A checkbox reading "forget the history too" over a
-//! number nobody can see is not a decision — so `record` counts what is actually there first, and
-//! the shell shows it beside the checkbox.
+//! History is kept unless the owner says otherwise at the moment of removal, so `record` counts what
+//! is actually there first and the shell shows it beside the "forget the history" checkbox.
 
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -33,18 +23,15 @@ const CHAT_OBSERVATIONS: &str = "SELECT id FROM knowledge
 
 /// Every table in this database that carries a `project_id`, minus `autopilot_state` itself.
 ///
-/// **Written out, and held honest by a test rather than by a loop.** Deriving this from
-/// `sqlite_master` at runtime would delete out of a table nobody had ever considered — a schema
-/// change would silently widen what "forget the history" means, which is the one thing about a
-/// destructive operation that must never move without somebody agreeing to it. So the list is
-/// explicit, and `every_project_scoped_table_is_listed` reads the live schema and fails the day a
-/// migration adds the twenty-second. The fix then is a person deciding whether the new table is
-/// part of a project's history, which is exactly the decision that should not be automatic.
+/// Written out on purpose, not derived from `sqlite_master`: a schema change must not silently widen
+/// what "forget the history" deletes. `every_project_scoped_table_is_listed` reads the live schema
+/// and fails when a migration adds a table, so a person decides whether it is project history.
 ///
-/// `autopilot_state` is absent because it is not history: it is the roster row, and it goes whether
-/// or not the history does.
+/// `autopilot_state` is absent because it is the roster row, which goes whether or not the history
+/// does.
 const PROJECT_SCOPED: &[&str] = &[
     "attention_heartbeats",
+    "automation_firings",
     "browser_profiles",
     "browser_sessions",
     "browser_sites",
@@ -53,56 +40,45 @@ const PROJECT_SCOPED: &[&str] = &[
     "capture_requests",
     // `capture_digests` has no `project_id`: it is not here on purpose; `remove` deletes it
     // through `json_each(job_ids)`.
-    // Dev time is project history, and it goes with the project. Its file offsets in
-    // `devtime_files` are deliberately KEPT (owner's decision, 2026-10-05): re-adding the folder
-    // then counts time from that moment on, instead of resurrecting the old time from transcripts
-    // that still exist on disk.
+    "ci_watch",
+    "context_entries",
+    "context_file_state",
+    "context_files",
+    "context_quarantine",
+    // Dev time goes with the project. Its file offsets in `devtime_files` are deliberately KEPT:
+    // re-adding the folder then counts time from that moment on, instead of resurrecting old time
+    // from transcripts that still exist on disk.
     "devtime_cwd_map",
-    // What the rule catalogue concluded about the project's sessions (migration 0171): derived from
-    // the sessions below, so it goes with them.
     "devtime_findings",
     // The parent of six session-keyed tables; those are written out in `remove`, ahead of the loop.
     "devtime_sessions",
-    // What the automatic actions decided, or would have decided, about the project's sessions, and
-    // what the owner said of it (migration 0260): derived from the project's dev time, so it goes with
-    // it. `devtime_action_state` has no `project_id`: the on/shadow/live state is per (action, rule) for
+    // `devtime_action_state` has no `project_id`: the on/shadow/live state is per (action, rule) for
     // the whole machine, and it stays.
     "devtime_shadow",
     "devtime_turn_stats",
-    // Pending distillations are the project's history; a forgotten project must not be distilled later.
+    // A forgotten project must not be distilled later.
     "distill_queue",
     "feed",
     "fleet_exclusions",
     "jobs",
-    // One row per lineage that got its correction (spec B D6). It is the guard that makes a lineage's
-    // correction happen once, so it is part of the project's run history and goes with it: a project
-    // forgotten and added back starts with no lineage, and a stale guard would only point at runs
-    // that no longer exist.
+    // The guard that makes a lineage's correction happen once: a stale guard in a re-added project
+    // would only point at runs that no longer exist.
     "judge_corrections",
     "map_decisions",
-    // Derived baseline + owner moves: the history of how the project was layered.
     "map_layer_imports",
     "map_layer_modules",
     "map_layer_overrides",
-    // The post-merge gate's state (migration 0180): last green sha, the running gate, red groups.
-    // Derived per-project state like `verify_cache`; a re-added folder must start with no gate
-    // verdict inherited from a repository the user no longer has on record.
+    // A re-added folder must start with no gate verdict inherited from a repository no longer on record.
     "postgate_state",
-    // Every change of that gate's colour (migration 0207). The table has no foreign key, so a plain
-    // removal keeps a project's health history; forgetting the history is the one act that should
-    // take it, and a re-added folder must not show red streaks from a repository nobody has now.
+    // No foreign key, so a plain removal keeps a project's health history; forgetting takes it.
     "postgate_transitions",
     "project_commands",
-    // The same species as its neighbours, and the resurrection argument below bites hardest here:
-    // a row in this table is a standing grant to perform a git operation — a push, a merge — for an
-    // autonomous run without asking anybody. Forgetting a project and adding the folder back must
-    // not hand its runs that authority again on the strength of a decision nobody remembers making.
+    "project_descriptors",
+    // A row here is a standing grant to push or merge for an autonomous run without asking. Forgetting
+    // a project and re-adding the folder must not hand its runs that authority again.
     "project_git_ops",
     "project_github_ops",
-    // Per-project configuration, the same species as its three neighbours here: which brain judges
-    // what the rules did not recognise, on this project. It is history in the sense this list means
-    // — forgetting a project and then adding the folder back must not silently resurrect a judge
-    // somebody configured and has since forgotten choosing.
+    // Same resurrection argument: a forgotten judge choice must not come back on re-adding.
     "project_judge",
     "project_land_targets",
     "project_shell_rules",
@@ -112,47 +88,43 @@ const PROJECT_SCOPED: &[&str] = &[
     "run_presets",
     "runs",
     "scheduler_state",
-    // The daily rollup of a project's shadow decisions and the actions its owner already reviewed
-    // (migration 0291): the project's history once the raw rows are pruned, so it goes with it.
+    // Pending and past wake-ups owed to the sessions that launched the project's trees (migration
+    // 0353): the project's working history, so forgetting the project takes them and no session is
+    // woken for it later. Rows of a tree with no project carry `project_id` '' and never match a
+    // project id, so they stay.
+    "session_wakes",
     "shadow_decision_days",
     "shadow_reviewed_actions",
-    // Slot occupancy over time (migrations 0205, 0206): the project's rows are its history. The
-    // house's rows (`project_id` NULL raw, '' daily) never match a project id, so they stay.
+    // The house's rows (`project_id` NULL raw, '' daily) never match a project id, so they stay.
     "slot_samples",
     "slot_samples_daily",
     "spec_finish_intents",
-    // The registry of the project's spec files (migration 0264). Only the registry row goes: the
-    // files on disk are not touched. Specs with no project (`project_id` NULL) never match a
-    // project id, so they stay. `spec_criteria`, `spec_deps` and `spec_questions` have no `project_id`
-    // and no foreign key, so neither this list nor VIA_PARENT reaches them: they are written out in
-    // `remove`, ahead of the loop.
+    "spec_finish_spec_intents",
+    // Only the registry row goes: the files on disk are not touched. Specs with no project never
+    // match. `spec_criteria`, `spec_deps` and `spec_questions` have no `project_id` and no foreign
+    // key, so neither this list nor VIA_PARENT reaches them: they are written out in `remove`,
+    // ahead of the loop.
     "specs",
-    // The last integration-branch tip the daemon accounted for, per target (migration 0298): a
-    // project that is forgotten has no branch left to watch.
     "target_watch",
-    // The project's unresolved and past task claims (migration 0250) and the sessions registered for it:
-    // working history, so forgetting the project takes them. Their event log hangs off task_claims
-    // (VIA_PARENT below).
+    // Their event log hangs off task_claims (VIA_PARENT below).
     "task_claims",
+    // The project's task metrics (migration 0386): per-project history. The owner's interventions
+    // hang off them and are deleted in `remove`, ahead of the loop.
+    "task_metrics",
     "task_sessions",
-    // A tree job (migration 0262) is the project's work history, like the `work_nodes` it drives. Jobs
-    // with no project (`project_id` NULL) never match a project id, so they stay. `tree_transitions`
-    // and `tree_budgets` have no `project_id` and no foreign key, so neither this list nor VIA_PARENT
-    // reaches them: they are written out in `remove`, ahead of the loop.
+    // Jobs with no project never match. `tree_transitions` and `tree_budgets` have no `project_id`
+    // and no foreign key, so neither this list nor VIA_PARENT reaches them: they are written out
+    // in `remove`, ahead of the loop.
     "tree_jobs",
     "tree_launches",
     "vcs_requests",
-    // What a project's verification asked, cached, did and observed is its history.
     "verification_observations",
     "verify_cache",
     "verify_requests",
     "verify_runs",
     "webhook_deliveries",
-    // The orchestration tree a project's work was decomposed into (migration 0216): its roots,
-    // children, decisions and summaries are that project's work history. Roots opened with no
-    // project (`project_id` NULL) never match a project id, so they stay.
+    // Roots opened with no project never match, so they stay.
     "work_nodes",
-    // The workflow ledgers a project's tasks wrote are that project's history too.
     "workflow_param_history",
     "workflow_records",
     "worktree_touched_paths",
@@ -163,47 +135,37 @@ const PROJECT_SCOPED: &[&str] = &[
 ///
 /// `(child, its column, the project-scoped parent)`, joined on the parent's `id`.
 ///
-/// **This list exists because the schema-honesty test above found it missing.** `map_stamps` and
-/// `map_triage` were written into `PROJECT_SCOPED` from a scan of the migrations, and both of them
-/// say, in a comment on the column: *this table has no `project_id`, and that is on purpose — a
-/// decision already belongs to exactly one project and a second copy of that fact is a second place
-/// for it to be wrong*. The consequence they name is exactly this one: every read, and every
-/// delete, has to go through `map_decisions` to know whose it is.
-///
-/// Had `foreign_keys` been off, forgetting a project's history would have deleted the decisions and
-/// left every stamp and every triage verdict behind, pointing at rows that no longer exist. It is
-/// on — `storage.rs` sets it — so the real outcome was a refused DELETE rather than a silent
-/// orphan, which is the better failure and still a failure.
+/// Tables like `map_stamps` and `map_triage` have no `project_id` on purpose (a decision already
+/// belongs to one project), so every read and delete goes through `map_decisions`. With
+/// `foreign_keys` off (it is on, see `storage.rs`) a forget would orphan them silently; on, a missed
+/// entry is a refused DELETE.
 const VIA_PARENT: &[(&str, &str, &str)] = &[
     ("job_nodes", "job_id", "jobs"),
     ("job_notes", "job_id", "jobs"),
     ("map_anchors", "decision_id", "map_decisions"),
     ("map_stamps", "decision_id", "map_decisions"),
     ("map_triage", "decision_id", "map_decisions"),
-    // A run's briefing trail. It belongs to the project through its run and through nothing else,
-    // which is enough: a trace row only exists if there is a run, and every run of this project is
-    // being deleted in this same transaction.
-    //
-    // Its sibling `knowledge_events` is NOT here and could not be: this list joins on the `id` of a
-    // parent that is itself project-scoped, and `knowledge` is not — the store keeps its scope in
-    // two columns. See the two statements written out in `remove`.
+    // A run's briefing trail, owned through its run. Its sibling `knowledge_events` is NOT here and
+    // could not be: this list joins on the `id` of a project-scoped parent, and `knowledge` is not
+    // (its scope is two columns). See the statements written out in `remove`.
     ("run_knowledge", "run_id", "runs"),
-    // A run's frozen tool loadout (migration 0190). It belongs to the project through its run only,
-    // exactly like `run_knowledge`; the CASCADE would take it anyway, listing it keeps the forget explicit.
+    // The CASCADE would take it anyway; listing it keeps the forget explicit.
     ("run_loadout", "run_id", "runs"),
-    // A task claim's event log (migration 0250): who held it, and when. It belongs to the project only
-    // through its task, like the two run tables above.
+    // The owner's path approvals on a ticket (migration 0383). The CASCADE would take them too.
+    ("task_approved_merges", "task_id", "task_claims"),
+    ("task_approved_paths", "task_id", "task_claims"),
+    // A task claim's event log, owned through its task.
     ("task_claim_events", "task_id", "task_claims"),
-    // The reports filed on a task (migration 0286): same ownership as its event log.
     ("task_claim_reports", "task_id", "task_claims"),
+    // The append-only facts journal of a tree job (migration 0356): owned by the project through its
+    // tree job only, like the claim logs above.
+    ("tree_journal", "tree_job_id", "tree_jobs"),
 ];
 
 /// What a project has on record, in the nouns somebody would recognise.
 ///
-/// Not every table the forget clears: `scheduler_state` and
-/// `repo_trigger_state` are bookkeeping nobody has ever seen a screen for, and a count of them
-/// would be a number that makes the decision harder rather than easier. These seven are the ones
-/// this app has surfaces for, so each one is a thing the reader can picture losing.
+/// Not every table the forget clears: bookkeeping with no screen (`scheduler_state`,
+/// `repo_trigger_state`) is left out. These seven are the ones the app surfaces.
 #[derive(Debug, Default, Serialize, sqlx::FromRow)]
 pub struct Forgets {
     pub runs: i64,
@@ -217,20 +179,15 @@ pub struct Forgets {
 
 /// What is still going on in this project right now.
 ///
-/// **A different question from `Forgets`, and kept in a different struct for that reason.** One is
-/// what a removal would erase and the other is what stops it happening at all; flattening them into
-/// one bag of numbers would make a screen read "312 runs, 1 slot" as if those were the same kind of
-/// fact, and only one of them is a reason the button will refuse.
+/// Kept apart from `Forgets`: that is what a removal would erase, this is what makes it refuse.
 #[derive(Debug, Default, Serialize, sqlx::FromRow)]
 pub struct Holds {
     /// Slots taken right now — a run, a job or one of a job's items, working here.
     pub slots: i64,
     /// Worktrees still checked out on the disk: a row in `worktrees` with no `removed_at`.
     ///
-    /// Counted separately from the slots because the two come apart in both directions. A run can
-    /// hold a slot before it has checked anything out, and a worktree can outlive the work that made
-    /// it — and a removal that forgot the second kind would strand a directory that nothing in this
-    /// app can find again, which is a worse outcome than the removal being refused.
+    /// Counted apart from slots: a worktree can outlive its work, and removing the project would
+    /// strand a directory nothing in the app can find again.
     pub worktrees: i64,
 }
 
@@ -258,14 +215,8 @@ pub enum Removed {
 
 /// One read of everything a removal would touch, or `None` for a project nobody registered.
 ///
-/// **The roster row is asked for first, and not inferred from the counts.** A project with no
-/// history and a project that does not exist both count zero of everything, and only one of them
-/// has a remove control that could ever work — a screen that could not tell them apart would offer
-/// to remove something that was never there and report success.
-///
-/// Scalar subqueries in a single statement rather than seven round trips, for the reason
-/// `autopilot::shadow_readiness` gives about its own: a per-table query would turn one panel into
-/// seven.
+/// The roster row is checked first, not inferred from the counts: an empty project and a missing one
+/// both count zero. Scalar subqueries keep it to one statement instead of seven round trips.
 pub async fn record(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Option<ProjectRecord>> {
     let registered: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM autopilot_state WHERE project_id = ?)")
@@ -302,8 +253,7 @@ pub async fn record(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Option<
 
 /// The two counts that decide whether a removal is allowed at all.
 ///
-/// Its own function because `remove` runs it a second time inside the write transaction, and a
-/// check written twice is a check that eventually disagrees with itself.
+/// Its own function because `remove` runs it again inside the write transaction.
 async fn holds<'e, E>(executor: E, project_id: &str) -> sqlx::Result<Holds>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
@@ -320,20 +270,14 @@ where
 
 /// Take a project off the roster, optionally forgetting everything it did.
 ///
-/// **The delete happens before the check, and that ordering is the whole guard.** SQLite hands out
-/// the write lock on the first statement that writes, so deleting the roster row first is what stops
-/// a run claiming a slot in the window between "nothing is in flight" and "the project is gone".
-/// Checked first and deleted after, this would have a race that shows up as a slot held by a project
-/// that no longer exists — rare, unreproducible, and permanent. Held, the transaction rolls back and
-/// the row is still there.
+/// **The delete happens before the check, and that ordering is the guard.** SQLite takes the write
+/// lock on the first writing statement, so deleting the roster row first stops a run claiming a slot
+/// between "nothing is in flight" and "the project is gone". If held, the transaction rolls back.
 ///
-/// **`defer_foreign_keys` is what makes the forget expressible at all.** `storage.rs` runs with
-/// `foreign_keys` on, and a project's own history references itself in both directions — a run
-/// naming its successor, a job naming the runs that are its items — so there is no order in which
-/// the immediate deletes all succeed. Deferred, the checks all happen at `COMMIT`, by which
-/// point everything that had to go has gone. It also means the one failure left is the honest one:
-/// something OUTSIDE this project's history still points into it, and the commit refuses rather than
-/// leaving a dangling reference.
+/// `defer_foreign_keys` makes the forget expressible: the project's history references itself in
+/// both directions (a run naming its successor, a job naming its item runs), so no immediate-delete
+/// order succeeds. The checks run at `COMMIT`; the one failure left is something OUTSIDE the
+/// project's history pointing into it, and the commit then refuses.
 pub async fn remove(
     pool: &SqlitePool,
     project_id: &str,
@@ -362,43 +306,28 @@ pub async fn remove(
 
     let mut forgotten = 0;
     if forget_history {
-        // Every table name below is interpolated and every value is bound, which is the only shape
-        // available: a table name cannot be a parameter in SQLite. `AssertSqlSafe` because sqlx
-        // otherwise takes only `&'static str`, and the audit it asks for is short — every name comes
-        // from the two consts at the top of this file, no caller reaches either with a string of its
-        // own, and the one value that does come from a caller is the bound `?`.
+        // Table names are interpolated and every value is bound: a table name cannot be a SQLite
+        // parameter. `AssertSqlSafe` is justified because every name comes from the two consts at
+        // the top of this file and the one caller-supplied value is the bound `?`.
         //
-        // Two shapes neither list can express, and both are this store's. The scope is two columns,
-        // so `PROJECT_SCOPED`'s `WHERE project_id = ?` does not reach it; and a job-scoped row names
-        // its job in a polymorphic TEXT column with no foreign key, so `VIA_PARENT`'s join on a
-        // parent's `id` does not either. Written out here rather than bent into a list, because a
-        // list entry that means something different from its neighbours is a list nobody can read.
+        // Two shapes neither list can express: the knowledge scope is two columns, and a job-scoped
+        // row names its job in a polymorphic TEXT column with no foreign key. Written out here
+        // rather than bent into a list.
         //
-        // **BEFORE the two loops, and that position is load-bearing.** `defer_foreign_keys` makes
-        // the order indifferent to the foreign-key CHECKS, and it does nothing at all for a
-        // statement that READS a table another statement deletes: `jobs` is in `PROJECT_SCOPED`, so
-        // run after that loop these two find no jobs, match no rows, and leave every job-scoped row
-        // behind — silently, and for ever. Measured, not reasoned: written after the loop, both
-        // `forgetting_a_project_also_takes_the_knowledge_of_its_jobs` and
-        // `forgetting_a_project_leaves_no_history_of_the_knowledge_it_took` failed with alpha's job
-        // row still on record.
+        // **BEFORE the two loops, and that position is load-bearing.** `defer_foreign_keys` does
+        // nothing for a statement that READS a table another statement deletes: `jobs` is in
+        // `PROJECT_SCOPED`, so run after that loop these find no jobs and silently leave every
+        // job-scoped row behind. `knowledge_events` goes before `knowledge`, and
+        // `knowledge_embeddings` before both (it reads `knowledge` to find its rows), for the same reason.
         //
-        // `knowledge_events` before `knowledge` for the same reason one step down: it reads the
-        // rows the next statement deletes.
+        // The CAST is required: `jobs.id` is INTEGER and `scope_id` is TEXT, so comparing without it
+        // matches NOTHING.
         //
-        // CAST, and it is not decoration. `jobs.id` is INTEGER (`0042_jobs.sql:5`) and `scope_id` is
-        // TEXT, so comparing them without it matches NOTHING — the same silent nothing as the wrong
-        // position above, arriving by a different route.
-        //
-        // `knowledge_embeddings` first of the three: a vector derives from the text of its row and
-        // cannot outlive it, and it reads `knowledge` to find its rows, so it goes before that
-        // table does.
-        //
-        //
-        // Derived (a), spec 9: the general lessons whose `knowledge` evidence is ALL this project's rows.
-        // Chosen into a temp table BEFORE the statements below, which delete the very rows this one reads;
-        // `note` references have no project and do not make the evidence mixed. Ids compare by equality, never
-        // LIKE. The observation arm is `<project>:chat:<n>` by `substr`, since a project id may hold a LIKE wildcard.
+        // The general lessons whose `knowledge` evidence is ALL this project's rows, chosen into a
+        // temp table BEFORE the statements below delete the rows this one reads. `note` references
+        // have no project and do not make the evidence mixed. Ids compare by equality, never LIKE;
+        // the observation arm is `<project>:chat:<n>` by `substr`, since a project id may hold a
+        // LIKE wildcard.
         sqlx::query("CREATE TEMP TABLE forgotten_lessons (id INTEGER PRIMARY KEY)")
             .execute(&mut *tx)
             .await?;
@@ -420,13 +349,12 @@ pub async fn remove(
         .bind(project_id)
         .execute(&mut *tx)
         .await?;
-        // Derived (b) + (d), spec 2026-10-22 section 9: the themes. They read the knowledge rows the
-        // statements below delete, so they run first, for the reason given above. A theme that loses a
-        // knowledge member keeps living with a NULL centroid (recomputed next run) and without the
-        // synthesis built on that member; a `proposed` theme left with fewer than 3 members is deleted
-        // with them. Notes have no project and keep counting as live members.
-        // Also the project's chat observations and the general lessons about to go (`forgotten_lessons`,
-        // chosen above): `themes::candidates` takes `observed` and `distiller` rows as members too.
+        // The themes read the knowledge rows the statements below delete, so they run first. A theme
+        // that loses a knowledge member keeps living with a NULL centroid (recomputed next run) and
+        // without the synthesis built on that member; a `proposed` theme left with fewer than 3
+        // members is deleted. Notes have no project and keep counting as live members. The chat
+        // observations and `forgotten_lessons` count too: `themes::candidates` takes `observed` and
+        // `distiller` rows as members.
         let gone = format!(
             "SELECT id FROM knowledge
               WHERE (scope_kind = 'project' AND scope_id = ?1)
@@ -494,8 +422,7 @@ pub async fn remove(
             .execute(&mut *tx)
             .await?;
 
-        // `machine` appears in none of the statements, and that is correct: machine rows are not a
-        // project's.
+        // `machine` appears in none of the statements on purpose: machine rows are not a project's.
         forgotten += sqlx::query(
             "DELETE FROM knowledge_embeddings
               WHERE knowledge_id IN (
@@ -509,8 +436,7 @@ pub async fn remove(
         .await?
         .rows_affected();
 
-        // `knowledge_embed_failures` with it and for the same reason: a failure mark names a row's
-        // text, and a forgotten row's id must not stay marked when the id is reused.
+        // A forgotten row's id must not stay marked as a failure when the id is reused.
         forgotten += sqlx::query(
             "DELETE FROM knowledge_embed_failures
               WHERE knowledge_id IN (
@@ -548,8 +474,7 @@ pub async fn remove(
         .await?
         .rows_affected();
 
-        // The project's chat observations, children first and the rows last, like the statements
-        // above (and before the `PROJECT_SCOPED` loop for the same reason).
+        // The project's chat observations: children first, rows last, before the loops.
         for table in [
             "knowledge_embeddings",
             "knowledge_embed_failures",
@@ -574,11 +499,9 @@ pub async fn remove(
         .rows_affected();
 
         // The devtime children hang off `devtime_sessions` by `session_id` (TEXT, no foreign key, and
-        // the parent's key is `session_id`, not `id`), which `VIA_PARENT`'s join cannot express.
-        // BEFORE the `PROJECT_SCOPED` loop for the reason given above: the subquery reads
-        // `devtime_sessions`, which that loop deletes. `devtime_files` and `devtime_ingest_status`
-        // are deliberately not touched: the offsets are what stop a re-added folder from being
-        // re-ingested from the start.
+        // not `id`), which `VIA_PARENT` cannot express. BEFORE the `PROJECT_SCOPED` loop, which
+        // deletes `devtime_sessions`. `devtime_files` and `devtime_ingest_status` are deliberately
+        // not touched: the offsets stop a re-added folder from being re-ingested from the start.
         for child in [
             "devtime_turns",
             "devtime_messages",
@@ -597,10 +520,9 @@ pub async fn remove(
             .rows_affected();
         }
 
-        // The owner's feedback on a finding is not derived — it survives every recompute — but it is
-        // still this project's dev time, and the rule above says that goes with the project. A mark
-        // names its session when it has one; a cross-session mark is found through the finding it
-        // judged. Before the loop, which deletes both `devtime_sessions` and `devtime_findings`.
+        // Owner feedback survives every recompute but is still this project's dev time. A mark names
+        // its session when it has one; a cross-session mark is found through the finding it judged.
+        // Before the loop, which deletes both `devtime_sessions` and `devtime_findings`.
         forgotten += sqlx::query(
             "DELETE FROM devtime_feedback
               WHERE session_id IN (SELECT session_id FROM devtime_sessions WHERE project_id = ?1)
@@ -637,11 +559,9 @@ pub async fn remove(
         // exactly the tables that have one, so they are written out here. BEFORE the `PROJECT_SCOPED`
         // loop, which deletes the `specs`, `work_nodes` and `tree_jobs` these read.
         //
-        // A dependency goes if either end does: an edge from a surviving spec to a forgotten one
-        // points at nothing. A transition is recorded per node, and a job's root or linked node may
-        // carry no `project_id`, so the job reaches it too. A budget is per tree, keyed on the root
-        // (0265), so only a root of this project takes it: a node of this project inside another
-        // project's tree does not (`work_nodes` lets a child name its own project).
+        // A dependency goes if either end does. A job's root or linked node may carry no
+        // `project_id`, so the job reaches its transitions too. A budget is keyed on the root, so
+        // only a root of this project takes it (`work_nodes` lets a child name its own project).
         for sql in [
             "DELETE FROM spec_criteria
               WHERE spec_id IN (SELECT id FROM specs WHERE project_id = ?1)",
@@ -662,6 +582,9 @@ pub async fn remove(
                     SELECT id FROM work_nodes WHERE project_id = ?1 AND id = root_id
                     UNION
                     SELECT root_node_id FROM tree_jobs WHERE project_id = ?1)",
+            // The owner's interventions on a task (migration 0386): no foreign key, like the above.
+            "DELETE FROM task_interventions
+              WHERE task_id IN (SELECT id FROM task_metrics WHERE project_id = ?1)",
         ] {
             forgotten += sqlx::query(sql)
                 .bind(project_id)
@@ -670,12 +593,10 @@ pub async fn remove(
                 .rows_affected();
         }
 
-        // The project's configuration documents (migration 0257): `settings` keys them by the text
-        // scope `project:<id>`, not by a `project_id` column, so the loop below does not see them,
-        // and the schema-honesty test cannot either. Their history goes too, or a re-added project
-        // would pick its version numbers up from a project nobody remembers. The machine documents
-        // (`scope = 'machine'`) are not a project's to forget. The caller reloads the settings
-        // snapshot after this commits.
+        // `settings` keys project documents by the text scope `project:<id>`, not a `project_id`
+        // column, so neither the loop nor the schema-honesty test sees them. Their history goes too,
+        // or a re-added project would inherit old version numbers. Machine documents stay. The
+        // caller reloads the settings snapshot after this commits.
         for table in ["settings", "settings_history"] {
             forgotten += sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE scope = 'project:' || ?"
@@ -686,8 +607,7 @@ pub async fn remove(
             .rows_affected();
         }
 
-        // Children first. The deferral above means it would work in any order, and doing it in the
-        // order the rows actually depend on keeps the statement log readable when one of them fails.
+        // Children first, which keeps the statement log readable when one fails.
         for (child, key, parent) in VIA_PARENT {
             forgotten += sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {child}
@@ -709,10 +629,9 @@ pub async fn remove(
         }
     }
 
-    // Where every deferred check lands. A failure here is one specific thing — something outside
-    // this project's history still points into it, a team that directed one of its runs being the
-    // case that exists — and it is worth its own answer rather than a 500: the escape is to remove
-    // the project and keep the history, which is a checkbox away and is the default besides.
+    // Where every deferred check lands. A failure here means something outside this project's
+    // history still points into it (e.g. a team that directed one of its runs); it gets its own
+    // answer rather than a 500, since removing without forgetting still works.
     match tx.commit().await {
         Ok(()) => Ok(Removed::Done { forgotten }),
         Err(error) if is_foreign_key_violation(&error) => Ok(Removed::Referenced),
@@ -722,9 +641,7 @@ pub async fn remove(
 
 /// SQLite's `SQLITE_CONSTRAINT_FOREIGNKEY`, which is `787` and reaches us as a string.
 ///
-/// Matched on the extended code rather than on the message, because the message is prose that has
-/// been reworded between SQLite releases and a `contains("FOREIGN KEY")` would go quiet the first
-/// time it was.
+/// Matched on the code, not the message: SQLite rewords its messages between releases.
 fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(db) if db.code().as_deref() == Some("787"))
 }
@@ -733,8 +650,7 @@ fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
 
 /// Why a folder may not be deleted, in the words the screen will use.
 ///
-/// **Every one of these is checked before anything is touched**, and every one names what to do
-/// instead. A refusal somebody cannot act on is a refusal they work around.
+/// Every one is checked before anything is touched, and every one names what to do instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unsafe {
     /// The project has no folder recorded, so there is nothing on a disk to delete.
@@ -782,16 +698,13 @@ impl Unsafe {
 
 /// A path this app will not delete, whatever it is asked.
 ///
-/// **Two normal components, minimum.** A drive root, `/`, and `C:\repos` are all refused;
-/// `C:\repos\alpha` is not. The rule is deliberately blunt and deliberately strict: the cost of
-/// refusing a legitimate `D:\work` is one sentence telling somebody to delete it themselves, and
-/// the cost of the other mistake is a disk. A relative path is refused outright — there is nothing
-/// to resolve it against here, and removing a relative path removes it relative to whatever the
-/// daemon's working directory happens to be.
+/// **Two normal components, minimum.** A drive root, `/`, and `C:\repos` are refused;
+/// `C:\repos\alpha` is not. Deliberately blunt: wrongly refusing `D:\work` costs one sentence,
+/// the opposite mistake costs a disk. A relative path is refused outright, since it would resolve
+/// against the daemon's working directory.
 fn too_big_to_delete(root: &Path) -> bool {
-    // `dirs` is not a dependency here and does not need to be: these two are what every shell on
-    // both platforms sets, and a machine that sets neither falls through to the component rule
-    // rather than to a delete.
+    // `dirs` is not a dependency here: these two variables are what every shell sets, and a
+    // machine that sets neither falls through to the component rule rather than to a delete.
     let homes = ["USERPROFILE", "HOME"]
         .into_iter()
         .filter_map(|variable| std::env::var(variable).ok());
@@ -800,10 +713,8 @@ fn too_big_to_delete(root: &Path) -> bool {
 
 /// The rule itself, with the home directories handed in.
 ///
-/// Split from the reader above so a test can state which homes it is reasoning about. The
-/// alternative is mutating the process environment inside a test, which is unsound with a
-/// multi-threaded runner and is exactly the shape `nothing_sets_the_worktree_root_without_restoring
-/// _it` exists elsewhere in this crate to catch.
+/// Split from the reader above so tests can pass homes in instead of mutating the process
+/// environment, which is unsound under a multi-threaded runner.
 fn too_big_beside(root: &Path, homes: impl IntoIterator<Item = String>) -> bool {
     use std::path::Component;
 
@@ -817,9 +728,8 @@ fn too_big_beside(root: &Path, homes: impl IntoIterator<Item = String>) -> bool 
     if normal < 2 {
         return true;
     }
-    // The home directory, and everything it is inside. Both directions matter and only one is
-    // obvious: `~` itself is the obvious one, and `C:/Users` is the one that gets missed — and that
-    // one takes every account on the machine with it.
+    // The home directory, and everything it is inside: `C:/Users` is the one that gets missed, and
+    // it takes every account on the machine with it.
     for home in homes {
         let home = PathBuf::from(home);
         if home.as_os_str().is_empty() {
@@ -835,8 +745,7 @@ fn too_big_beside(root: &Path, homes: impl IntoIterator<Item = String>) -> bool 
 /// Whether this project's folder may be deleted, and why not when it may not.
 ///
 /// Its own function because the screen asks it before drawing the control and the route asks it
-/// again before acting: a guard the caller is trusted to have run is a guard the second caller
-/// forgets.
+/// again before acting.
 pub async fn folder_check(
     pool: &SqlitePool,
     project_id: &str,
@@ -850,10 +759,8 @@ pub async fn folder_check(
         return Ok(Err(Unsafe::TooBig(root.to_string_lossy().into_owned())));
     }
 
-    // A project registered inside this one. Cheap — the roster is tens of rows — and it is the
-    // mistake nothing else would catch: a monorepo registered alongside one of its own packages,
-    // where deleting the outer one takes the inner one's folder with it and leaves its roster row
-    // pointing at nothing.
+    // A project registered inside this one (a monorepo beside one of its packages): deleting the
+    // outer folder would leave the inner roster row pointing at nothing.
     let others: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT project_id, project_root FROM autopilot_state WHERE project_id != ?",
     )
@@ -891,15 +798,11 @@ pub enum Deleted {
 
 /// Delete a project's folder, and take it off the roster.
 ///
-/// **The roster row goes first and the folder second, and the order is chosen rather than
-/// incidental.** Off the roster nothing schedules work into this folder — `autopilot_projects`
-/// selects on `mode IN ('shadow','active')`, and there is no row left to select — so the directory
-/// is not being written to while it is being removed. The other order has the failure that matters:
-/// a removal that stops halfway leaves a half-deleted repository that a live project is still
-/// pointed at, and the next tick runs a gate inside it.
-///
-/// The price is `Partial`, which is a real outcome and is reported as one. A row removed and a
-/// folder that would not go is recoverable by hand and is visible; the reverse is neither.
+/// **The roster row goes first and the folder second, on purpose.** Off the roster nothing
+/// schedules work into the folder (`autopilot_projects` selects on `mode IN ('shadow','active')`).
+/// The other order could leave a half-deleted repository that a live project still points at.
+/// The price is `Partial`: a removed row with a folder that would not go is visible and recoverable
+/// by hand.
 pub async fn delete_folder(
     pool: &SqlitePool,
     project_id: &str,
@@ -914,8 +817,7 @@ pub async fn delete_folder(
         return Ok(Deleted::NotRegistered);
     };
 
-    // The recorded root, and never a path from the request. There is no argument to this function
-    // that could name a directory, which is the property that makes the guards worth having.
+    // The recorded root, never a path from the request: no argument can name a directory.
     let root = match folder_check(pool, project_id, recorded.as_deref()).await? {
         Ok(root) => root,
         Err(refusal) => return Ok(Deleted::Refused(refusal)),
@@ -945,22 +847,15 @@ pub async fn delete_folder(
 
 /// A recursive removal, with the two things the standard one does not do on this machine.
 ///
-/// **Permissions in the way.** Which permission blocks a removal is a platform question, and the
-/// answer on one platform is wrong on the other. On Windows the obstacle is the read-only ATTRIBUTE
-/// of the file: git marks everything under `.git/objects` read-only, and a plain removal refuses
-/// such a file with `Access is denied`, so the attribute is cleared on the way down. On Unix a
-/// file's own write bit is never consulted by `unlink` — the write bit of the DIRECTORY holding the
-/// entry is — so clearing the file's would buy no deletion at all. What has to be widened there is
-/// a directory missing its owner-write bit, `0o555` being how Go's module cache ships its
-/// directories. Both halves live in `prepare_for_removal`, which is called on the way down. A
-/// repository is the overwhelmingly common case here, which makes this the ordinary path rather
-/// than an edge one.
+/// **Permissions in the way.** On Windows the obstacle is the read-only ATTRIBUTE: git marks
+/// everything under `.git/objects` read-only and a plain removal fails with `Access is denied`, so
+/// it is cleared on the way down. On Unix `unlink` consults the write bit of the DIRECTORY, not the
+/// file, so only a directory missing its owner-write bit (`0o555`, as Go's module cache ships them)
+/// needs widening. Both halves live in `prepare_for_removal`. A repository is the ordinary case.
 ///
-/// **Junctions and symlinks.** `symlink_metadata` rather than `metadata`, and a link is unlinked
-/// rather than descended into. Not hypothetical in this repository: `nucleos/target` is a junction
-/// to the shared `C:/Projects/.cargo-target` that every crate on this machine builds into.
-/// Following it would delete twenty other projects' build output — and would do it while reporting
-/// that it had deleted one project's folder.
+/// **Junctions and symlinks.** `symlink_metadata` rather than `metadata`, and a link is unlinked,
+/// never descended into: a `target` junction to a shared build dir would otherwise delete other
+/// projects' build output while reporting one project's folder deleted.
 fn remove_tree(path: &Path) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
 
@@ -986,21 +881,14 @@ fn remove_tree(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Widens exactly what the removal underneath needs, which is not the same permission on the two
-/// platforms.
+/// Widens exactly what the removal needs, which differs by platform.
 ///
-/// On Windows the read-only attribute belongs to the entry itself and a removal refuses while it is
-/// set, so it is cleared — the arm below is that rule and nothing else.
+/// On Windows the read-only attribute blocks removal while set, so it is cleared.
 ///
-/// On Unix the same gesture would be a leak in exchange for nothing. `set_readonly(false)` grants
-/// write to the owner, the group AND everybody else — `0o444` becomes `0o666` — which is precisely
-/// why clippy ships `permissions_set_readonly_false` as a lint. And it buys no deletion: `unlink`
-/// never consults the FILE's write bit, only the write bit of the DIRECTORY the entry lives in. So
-/// files are left exactly as they are. A directory is the one thing that can genuinely stand in the
-/// way: `0o555` grants read and execute, which is enough to walk it and not enough to unlink
-/// anything inside it, and that is the mode Go's module cache writes for every directory it
-/// creates. The grant is the owner's three bits and stops there; the group and the world need
-/// nothing, because the process doing the deleting is the owner.
+/// On Unix `set_readonly(false)` would grant write to owner, group AND everybody (`0o444` becomes
+/// `0o666`; clippy's `permissions_set_readonly_false`) and buys no deletion, since `unlink` only
+/// consults the DIRECTORY's write bit. Files are left alone. A `0o555` directory can be walked but
+/// not emptied, so it gets the owner's bits only; the process doing the deleting is the owner.
 fn prepare_for_removal(path: &Path, meta: &std::fs::Metadata) {
     #[cfg(windows)]
     {
@@ -1028,12 +916,8 @@ fn prepare_for_removal(path: &Path, meta: &std::fs::Metadata) {
 mod tests {
     use super::*;
 
-    /// **`foreign_keys` on, because `storage.rs` runs with it on.**
-    ///
-    /// SQLite's default is off, and a pool built without this would be testing a different database
-    /// from the one the daemon opens — one where deleting a decision quietly orphans its stamps
-    /// instead of refusing. Every claim this module makes about what a forget can and cannot do
-    /// depends on the setting being the real one.
+    /// `foreign_keys` on, because `storage.rs` runs with it on: SQLite's default is off, which would
+    /// test a different database from the daemon's.
     async fn pool() -> SqlitePool {
         // One database every connection shares, with foreign keys on — what `email::test_pool`
         // learned to ask for, and what `fresh_shared_pool` gives.
@@ -1057,12 +941,9 @@ mod tests {
             > 0
     }
 
-    /// **The list is the destructive part, so the schema is what holds it honest.**
-    ///
-    /// A migration that adds a table keyed on `project_id` and does not touch this file leaves a
-    /// "forget the history" that quietly keeps some of it — and nobody would find out, because the
-    /// only symptom is a row surviving in a table nobody looked at. This fails on the day the
-    /// migration lands, while somebody is still holding the reason for it.
+    /// The list is the destructive part, so the schema holds it honest: a migration adding a table
+    /// keyed on `project_id` without touching this file would leave a forget that quietly keeps
+    /// some history. This fails the day the migration lands.
     #[tokio::test]
     async fn every_project_scoped_table_is_listed() {
         let pool = pool().await;
@@ -1088,16 +969,10 @@ mod tests {
         );
     }
 
-    /// **And the tables that belong to a project through a parent, which is the harder half.**
-    ///
-    /// `map_stamps` and `map_triage` carry no `project_id` at all, on purpose — 0124 spends a
-    /// paragraph on why, and names this join as the price. A list built by scanning for the column
-    /// misses them, and the forget then deletes their parent decisions and leaves them behind. This
-    /// asks the schema which tables point at a project-scoped parent and requires every one of them
-    /// to have been considered.
-    ///
-    /// Self-references are excluded — a run naming its successor, one thing known naming what it
-    /// supersedes — because the parent is already going and the child is the same table.
+    /// The tables that belong to a project through a parent. `map_stamps` and `map_triage` carry no
+    /// `project_id` on purpose, so a column scan misses them and the forget would leave them behind.
+    /// This asks the schema which tables point at a project-scoped parent and requires each to
+    /// have been considered. Self-references are excluded: the child is the same table as the parent.
     #[tokio::test]
     async fn every_child_of_a_project_scoped_table_is_listed() {
         let pool = pool().await;
@@ -1131,10 +1006,9 @@ mod tests {
         }
 
         // What the list holds, plus what it deliberately does not. `team_runs.director_run_id` and
-        // `team_items.run_id` point INTO this history from outside it: a team is not a project's,
-        // and a run it once directed is. They are the case `Removed::Referenced` exists for, and
-        // they are named here rather than quietly passing a subset check — a new table appearing on
-        // this side is a new way for a forget to be refused, and somebody should have to say so.
+        // `team_items.run_id` point INTO this history from outside it (a team is not a project's):
+        // the case `Removed::Referenced` exists for. They are named so that a new table on this side,
+        // a new way for a forget to be refused, has to be acknowledged.
         let listed: Vec<&str> = VIA_PARENT
             .iter()
             .map(|(child, _, _)| *child)
@@ -1179,8 +1053,6 @@ mod tests {
     /// A project, a job of that project, a run of that job, and one thing known at each of the two
     /// scopes the forget has to reach — plus the trail that says the run was briefed.
     ///
-    /// One helper and not four seeded blocks, because the four tests below differ in what they
-    /// assert and not in what they are about: forgetting a project that used the store.
     async fn briefed_project(pool: &SqlitePool, project_id: &str) -> (i64, i64) {
         register(pool, project_id).await;
         let job: i64 = sqlx::query_scalar(
@@ -1243,11 +1115,9 @@ mod tests {
         sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
     }
 
-    /// Forgetting a project whose runs received a briefing must not fail at COMMIT. Before
-    /// `run_knowledge` joined `VIA_PARENT` this presented as `Removed::Referenced` — "something
-    /// outside this project's history still points into it" — the right message for the wrong
-    /// mechanism. And `every_project_scoped_table_is_listed` structurally cannot catch it: its query
-    /// filters on `c.name = 'project_id'`, and this table has no such column.
+    /// Forgetting a project whose runs received a briefing must not fail at COMMIT with
+    /// `Removed::Referenced`. `every_project_scoped_table_is_listed` cannot catch this: it filters on
+    /// `c.name = 'project_id'`, which `run_knowledge` lacks.
     #[tokio::test]
     async fn forgetting_a_project_whose_runs_were_briefed_does_not_fail_at_commit() {
         let pool = pool().await;
@@ -1265,8 +1135,8 @@ mod tests {
         );
     }
 
-    /// The scope lives in two columns now, so `DELETE ... WHERE project_id = ?` no longer reaches
-    /// it. And machine-scoped rows are not a project's to forget.
+    /// The scope lives in two columns, so `DELETE ... WHERE project_id = ?` does not reach it.
+    /// Machine-scoped rows are not a project's to forget.
     #[tokio::test]
     async fn forgetting_a_project_takes_its_project_scope_and_leaves_the_machine_alone() {
         let pool = pool().await;
@@ -1313,11 +1183,9 @@ mod tests {
         );
     }
 
-    /// The leak the spec found on its fourth pass: every `working` row is `scope_kind='job'`,
-    /// `scope_id` is polymorphic and therefore has no FK, and neither list can say "delete where the
-    /// job belongs to this project". Without a third form of DELETE, forgetting a project leaves the
-    /// knowledge of its jobs behind FOR EVER — and the test first prescribed passed while the leak
-    /// existed, because it only compared `project` against `machine`.
+    /// Every `working` row is `scope_kind='job'`, `scope_id` is polymorphic (no FK), and neither list
+    /// can say "delete where the job belongs to this project". Without a third form of DELETE the
+    /// knowledge of a forgotten project's jobs stays for ever.
     #[tokio::test]
     async fn forgetting_a_project_also_takes_the_knowledge_of_its_jobs() {
         let pool = pool().await;
@@ -1504,8 +1372,8 @@ mod tests {
         .unwrap();
     }
 
-    /// A vector derives from the text of its knowledge row and cannot outlive it: the table has no
-    /// `project_id` and no FK, so nothing but the forget itself removes it.
+    /// A vector cannot outlive its knowledge row: the table has no `project_id` and no FK, so only
+    /// the forget removes it.
     #[tokio::test]
     async fn forgetting_a_project_deletes_the_vectors_of_its_knowledge() {
         let pool = pool().await;
@@ -1707,10 +1575,8 @@ mod tests {
         );
     }
 
-    /// And the history of those rows goes with them. Asserted rather than left to surface as a
-    /// dangling-FK commit failure: the deferred check would catch it, but it would present as
-    /// `Removed::Referenced` — the one message this whole task exists to stop meaning the wrong
-    /// thing.
+    /// The history of those rows goes with them. Asserted directly: a miss would otherwise surface as
+    /// a dangling-FK commit failure presenting as `Removed::Referenced`.
     #[tokio::test]
     async fn forgetting_a_project_leaves_no_history_of_the_knowledge_it_took() {
         let pool = pool().await;
@@ -1919,8 +1785,7 @@ mod tests {
         .unwrap();
         assert_eq!(land_targets, 0);
 
-        // The other project is untouched, which is the property a `WHERE project_id = ?` written
-        // thirty times has to get right thirty times.
+        // The other project is untouched.
         let theirs: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE project_id = 'bravo'")
                 .fetch_one(&pool)
@@ -2105,6 +1970,24 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+            sqlx::query(
+                "INSERT INTO task_metrics
+                     (id, project_id, source, size_class, requested_at, created_at, updated_at)
+                 VALUES (?, ?, 'tree', 'small', 'x', 'x', 'x')",
+            )
+            .bind(format!("m-{project}"))
+            .bind(project)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO task_interventions (task_id, kind, at, source, source_ref)
+                 VALUES (?, 'correction', 'x', 'prompt', 'r')",
+            )
+            .bind(format!("m-{project}"))
+            .execute(&pool)
+            .await
+            .unwrap();
         }
 
         remove(&pool, "alpha", true).await.unwrap();
@@ -2113,6 +1996,8 @@ mod tests {
             ("task_claims", 1_i64),
             ("task_claim_events", 1),
             ("task_sessions", 1),
+            ("task_metrics", 1),
+            ("task_interventions", 1),
         ] {
             let left: i64 =
                 sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
@@ -2124,6 +2009,42 @@ mod tests {
                 "{table}: alpha's rows must go and bravo's must stay"
             );
         }
+        for sql in [
+            "SELECT id FROM task_metrics",
+            "SELECT task_id FROM task_interventions",
+        ] {
+            let kept: String = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+            assert_eq!(kept, "m-bravo", "{sql}: the surviving row must be bravo's");
+        }
+    }
+
+    /// Wake-ups owed to a project's launching sessions are its working history: forgetting the project
+    /// takes them, and leaves another project's and the project-less ones.
+    #[tokio::test]
+    async fn forgetting_a_project_takes_its_session_wakes() {
+        let pool = pool().await;
+        register(&pool, "alpha").await;
+        register(&pool, "bravo").await;
+        for (tree, project) in [("t-alpha", "alpha"), ("t-bravo", "bravo"), ("t-house", "")] {
+            sqlx::query(
+                "INSERT INTO session_wakes (tree_id, event, event_key, session_id, project_id, message, created_at, updated_at)
+                 VALUES (?1, 'landed', 'landed', 's', ?2, 'm', 'x', 'x')",
+            )
+            .bind(tree)
+            .bind(project)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        remove(&pool, "alpha", true).await.unwrap();
+
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT tree_id FROM session_wakes ORDER BY tree_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(left, ["t-bravo", "t-house"]);
     }
 
     /// None of these tables can name a project, so each is reached through a parent: a spec, a node,
@@ -2342,10 +2263,8 @@ mod tests {
         assert!(on_roster(&pool, "alpha").await);
     }
 
-    /// A checkout still on the disk is the one this cannot afford to forget.
-    ///
-    /// Deleting the `worktrees` row would leave a directory that nothing in this app can name any
-    /// more — no run owns it, no project lists it, and the janitor reads that table to find it.
+    /// A checkout still on disk is a hold: deleting the `worktrees` row would strand a directory the
+    /// janitor (which reads that table) could no longer find.
     #[tokio::test]
     async fn a_project_with_a_live_worktree_is_not_removed() {
         let pool = pool().await;
@@ -2376,13 +2295,8 @@ mod tests {
         ));
     }
 
-    /// **A stamp goes with the decision it was put on, and neither is left behind.**
-    ///
-    /// This is the case the schema-honesty test above found: `map_stamps` has no `project_id`, so a
-    /// forget built from a column scan deleted the decision and left the stamp pointing at nothing.
-    /// With `foreign_keys` on the real symptom was a refused DELETE rather than an orphan, which is
-    /// the better failure and still a failure — and either way the owner's verdict on a decision
-    /// they asked to forget would have outlived it.
+    /// A stamp goes with the decision it was put on: `map_stamps` has no `project_id`, so a forget
+    /// built from a column scan would delete the decision and leave (or choke on) the stamp.
     #[tokio::test]
     async fn forgetting_takes_the_stamps_that_hang_off_a_decision() {
         let pool = pool().await;
@@ -2456,12 +2370,8 @@ mod tests {
 
     /* --------------------------------------------------------------- the folder -- */
 
-    /// **The blunt rule, and it is meant to be blunt.**
-    ///
-    /// The cost of refusing a legitimate `D:\work` is one sentence telling somebody to delete it
-    /// themselves. The cost of the other mistake is a disk. A relative path is in here because
-    /// removing one removes it relative to whatever the daemon's working directory happens to be,
-    /// which on this app is wherever the tray icon was launched from.
+    /// The blunt rule, meant to be blunt: refusing a legitimate `D:\work` costs a sentence, the
+    /// other mistake costs a disk. A relative path resolves against the daemon's working directory.
     #[test]
     fn a_path_near_the_top_of_a_disk_is_never_deleted() {
         let nowhere = || Vec::<String>::new();
@@ -2472,11 +2382,8 @@ mod tests {
         #[cfg(windows)]
         assert!(!too_big_beside(Path::new("C:/repos/alpha"), nowhere()));
 
-        // **A POSIX path is not absolute on Windows**, and that is the platform's answer rather
-        // than this rule's: `Path::is_absolute` wants a drive or UNC prefix here, so `/home/me/x`
-        // falls out at the first check as if it were relative. Which is the safe direction, and is
-        // why this assertion is written per platform instead of being deleted — a root spelt that
-        // way is a root on Linux and nowhere to delete from on Windows.
+        // A POSIX path is not absolute on Windows (`Path::is_absolute` wants a drive or UNC prefix),
+        // so it is refused as if relative, which is the safe direction. The assertion is per platform.
         assert_eq!(
             too_big_beside(Path::new("/home/me/alpha"), nowhere()),
             cfg!(windows)
@@ -2493,13 +2400,8 @@ mod tests {
 
     /// The home directory, and everything it is inside.
     ///
-    /// Both directions matter and only one is obvious. `~` itself is the obvious one; `C:/Users` is
-    /// the one that gets missed, and it takes every account on the machine with it.
-    ///
-    /// The home is handed in rather than read: the machine running this has one somewhere nobody
-    /// here can predict, and asserting about the real one would pass vacuously wherever the
-    /// variable is unset. Setting it for the test is worse still — mutating the environment under a
-    /// multi-threaded runner is unsound.
+    /// `C:/Users` is the one that gets missed, and it takes every account with it. The home is
+    /// handed in: the real one is unpredictable and mutating the environment is unsound.
     #[cfg(windows)]
     #[test]
     fn the_home_directory_and_its_parents_are_never_deleted() {
@@ -2518,11 +2420,8 @@ mod tests {
         assert!(!too_big_beside(Path::new("/home/someone/repos"), home()));
     }
 
-    /// **A project registered inside another one, which nothing else would catch.**
-    ///
-    /// A monorepo and one of its own packages, both on the roster. Deleting the outer folder takes
-    /// the inner project's code with it and leaves that project's roster row pointing at nothing —
-    /// a row the app would go on polling, and a folder nobody asked to delete.
+    /// A monorepo and one of its own packages, both on the roster: deleting the outer folder would
+    /// leave the inner roster row pointing at nothing.
     async fn assert_a_folder_holding_another_project_is_refused(outer: &str, inner: &str) {
         let pool = pool().await;
         sqlx::query(
@@ -2545,8 +2444,7 @@ mod tests {
         let refused = folder_check(&pool, "outer", Some(outer)).await.unwrap();
         assert_eq!(refused, Err(Unsafe::HoldsAnother("inner".into())));
 
-        // And the inner one is deletable on its own, which is the half that must not be broken by
-        // the check above: the outer project is not inside it.
+        // The inner one is still deletable on its own: the outer project is not inside it.
         assert!(
             folder_check(&pool, "inner", Some(inner))
                 .await
@@ -2577,10 +2475,8 @@ mod tests {
 
     /// The real thing, on a real directory, including the file kind that defeats the standard call.
     ///
-    /// Git marks everything under `.git/objects` read-only, so a repository is the ordinary case
-    /// here rather than an edge one — and `remove_dir_all` refuses a read-only file on Windows with
-    /// `Access is denied`. Without the attribute being cleared on the way down, deleting a project
-    /// folder would fail on nearly every project this app has.
+    /// Git marks everything under `.git/objects` read-only and `remove_dir_all` refuses such a file
+    /// on Windows, so without clearing the attribute nearly every project folder would fail.
     #[tokio::test]
     async fn deleting_a_folder_takes_the_read_only_files_with_it() {
         let pool = pool().await;
@@ -2605,10 +2501,7 @@ mod tests {
         assert!(!on_roster(&pool, "alpha").await);
     }
 
-    /// Held means nothing happened — including to the folder, which is the half worth asserting.
-    ///
-    /// Deleting a directory under a running agent is how a machine ends up with half a repository
-    /// and a process still writing into it.
+    /// Held means nothing happened, including to the folder (no deleting under a running agent).
     #[tokio::test]
     async fn a_folder_is_not_deleted_under_work_that_is_still_running() {
         let pool = pool().await;
@@ -2655,9 +2548,7 @@ mod tests {
 
     /// A project with nothing on record and a project that does not exist are different answers.
     ///
-    /// Both count zero of everything, so nothing in the numbers separates them — which is why the
-    /// roster row is asked for rather than inferred. A screen that read the first as the second
-    /// would offer to remove something that had never been added, and report that it worked.
+    /// Both count zero of everything, which is why the roster row is asked for rather than inferred.
     #[tokio::test]
     async fn a_project_with_no_history_is_not_a_project_that_does_not_exist() {
         let pool = pool().await;
@@ -2670,15 +2561,9 @@ mod tests {
         assert!(record(&pool, "ghost").await.unwrap().is_none());
     }
 
-    /// **Unlinking needs the parent directory's write bit, never the file's.**
-    ///
-    /// Clearing the read-only attribute is a Windows necessity that Unix answers far too
-    /// generously: `set_readonly(false)` on a `0o444` file writes `0o666`, handing write to the
-    /// group and to everybody else in exchange for nothing at all. The removal underneath it would
-    /// have succeeded either way, because what `unlink` consults is the mode of the DIRECTORY the
-    /// entry lives in and never the mode of the file itself. So the widening buys no deletion and
-    /// leaks a permission on every file of every project folder this app has ever deleted — on
-    /// paths whose names are already known, for as long as the walk takes to reach them.
+    /// Unlinking needs the parent directory's write bit, never the file's: `set_readonly(false)` on
+    /// a `0o444` file writes `0o666` (write for group and world) and buys no deletion, so files
+    /// must be left exactly as they are.
     #[cfg(unix)]
     #[test]
     fn preparing_a_read_only_file_never_widens_it() {
@@ -2696,14 +2581,8 @@ mod tests {
         assert_eq!(mode, 0o444, "got {mode:o}");
     }
 
-    /// **A locked directory is the one thing that cannot be emptied without its owner bits.**
-    ///
-    /// Go's module cache ships its directories `0o555`, and a project folder that has ever built Go
-    /// code holds thousands of them. Read and execute are enough to walk such a directory and not
-    /// enough to unlink anything inside it, so this is the single case on Unix where the walk must
-    /// widen something before it can descend. It widens it for the owner and stops there: `0o755`,
-    /// not the `0o777` that `set_readonly(false)` would write, because the group and the world need
-    /// nothing here and the process doing the deleting is the owner.
+    /// A `0o555` directory (Go's module cache ships thousands) can be walked but not emptied, so
+    /// the walk widens it for the owner only: `0o755`, not the `0o777` of `set_readonly(false)`.
     #[cfg(unix)]
     #[test]
     fn preparing_a_locked_directory_grants_only_its_owner() {
@@ -2723,11 +2602,8 @@ mod tests {
 
     /// Both halves at once, on a real tree: the narrow grant still deletes.
     ///
-    /// A `0o444` file inside a `0o555` directory is what a Go module cache looks like on disk, and
-    /// it is the shape that would appear to justify widening the file — it is read-only, and the
-    /// tree must go. It does not justify it: the directory's new owner-write bit is the whole of
-    /// what lets the entry be unlinked, and the file's own bits are never consulted. Asserting that
-    /// the tree is gone is what separates a permission left alone from a deletion left undone.
+    /// A `0o444` file inside a `0o555` directory (a Go module cache) does not justify widening the
+    /// file: the directory's owner-write bit is all unlinking needs.
     #[cfg(unix)]
     #[test]
     fn a_locked_tree_of_read_only_files_is_still_deleted() {
@@ -2784,9 +2660,8 @@ mod tests {
         )
     }
 
-    /// A note reference has no project, so it never makes a lesson's `knowledge` evidence mixed: the lesson
-    /// whose knowledge evidence is all alpha's goes with alpha even with a note beside it; its twin that also
-    /// rests on bravo stays.
+    /// A note reference has no project, so it never makes a lesson's evidence mixed: a lesson all
+    /// alpha's goes with alpha even with a note beside it; its twin that also rests on bravo stays.
     #[tokio::test]
     async fn forgetting_a_project_deletes_a_lesson_whose_knowledge_evidence_is_all_its_own_even_with_note_refs()
      {
@@ -2856,9 +2731,9 @@ mod tests {
         assert!(synthesis.is_none());
     }
 
-    /// Derived (a), spec 9: a general lesson whose `knowledge` evidence is ALL the forgotten project's goes with it;
-    /// one that also rests on another project stays (the owner approved its text). The lesson is selected BEFORE its
-    /// evidence rows are deleted: afterwards every id would look foreign and the lesson would read as mixed.
+    /// A general lesson whose `knowledge` evidence is ALL the forgotten project's goes with it; one
+    /// that also rests on another project stays. The lesson is selected BEFORE its evidence rows are
+    /// deleted: afterwards every id would look foreign and the lesson would read as mixed.
     #[tokio::test]
     async fn forgetting_a_project_selects_its_general_lessons_before_deleting_their_evidence() {
         let pool = pool().await;

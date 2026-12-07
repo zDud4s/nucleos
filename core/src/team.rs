@@ -95,7 +95,7 @@ static TEAM_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Ceilings the daemon imposes on what a team may declare, whatever the owner types.
 ///
-/// The roster is static and written by the owner (design §1.1), so what is left to bound is how far
+/// The roster is static and written by the owner, so what is left to bound is how far
 /// the director may run with it: rounds times parallelism is the multiplier on the bill.
 pub const MAX_ROUNDS_CEILING: i64 = 6;
 pub const MAX_PARALLEL_CEILING: i64 = 8;
@@ -185,7 +185,7 @@ pub struct Team {
     pub updated_at: String,
 }
 
-/// A team with its roster and its alçada, which is how the shell reads one: the membership and what
+/// A team with its roster and its authority, which is how the shell reads one: the membership and what
 /// it may ask for ARE the team.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TeamView {
@@ -214,7 +214,7 @@ pub struct TeamRequest {
     #[serde(default)]
     pub members: Vec<String>,
     /// Replaced wholesale, exactly as `members` is, and for the same reason: the editor sends the
-    /// alçada as the owner left it, and a merge would make revoking one impossible through the only
+    /// authority as the owner left it, and a merge would make revoking one impossible through the only
     /// surface that edits it.
     #[serde(default)]
     pub grants: Vec<TeamGrant>,
@@ -344,7 +344,7 @@ fn files_root(state: &AppState) -> Result<std::path::PathBuf, String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Alçada: what a department asks for, and what the core does about it
+// Authority: what a department asks for, and what the core does about it
 // ---------------------------------------------------------------------------------------------
 
 /// Which node of a team run is calling, and what it is.
@@ -508,7 +508,7 @@ mod tests {
     // The vocabulary three readers share
     // -----------------------------------------------------------------------------------------
 
-    /// The two lists partition the state machine of the design's §3 — every state is in exactly one
+    /// The two lists partition the state machine — every state is in exactly one
     /// of them.
     ///
     /// Written against the transition table rather than against the constants, so that adding a
@@ -1082,7 +1082,7 @@ mod tests {
         }
     }
 
-    /// Section 5.2: the team's value is `normal`, `fast` doubles it, and a serial team stays serial.
+    /// The team's value is `normal`, `fast` doubles it, and a serial team stays serial.
     #[tokio::test]
     async fn fast_widens_a_round_and_never_a_serial_team() {
         let (state, _root) = state_with_root().await;
@@ -1154,10 +1154,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------------------------
-    // Alçada
+    // Authority
     // -----------------------------------------------------------------------------------------
 
-    /// Grants a team an alçada and starts a run, returning that run's id.
+    /// Grants a team an authority and starts a run, returning that run's id.
     async fn team_with_grant(state: &AppState, kind: &str, mode: &str) -> String {
         marketing(state).await;
         sqlx::query("INSERT INTO team_grants (team_id, kind, mode) VALUES ('marketing', ?, ?)")
@@ -1778,18 +1778,11 @@ mod tests {
         (director_run, specialist_run)
     }
 
-    /// A department that used its alçada can still be deleted afterwards.
+    /// A department that used its authority can still be deleted afterwards.
     ///
-    /// **A pre-existing bug, found by reading the schema while designing `team_notes`.**
-    /// `team_actions.team_run_id` is `TEXT NOT NULL REFERENCES team_runs(id)` (0086), `storage.rs`
-    /// runs with `foreign_keys` ON, and `delete_team_run` deletes `team_items` and `team_runs` and
-    /// nothing else — so the DELETE fails with `FOREIGN KEY constraint failed` and the owner gets a
-    /// 500 naming nothing. It bites only a run that actually asked for something, which is why it
-    /// went unnoticed: a department that never used its alçada deletes fine.
-    ///
-    /// `team_notes` was designed around this rather than repeating it: it carries the same NOT NULL
-    /// reference AND `delete_team_run` clears it, which is the whole bargain — the constraint is
-    /// what makes forgetting loud, and it is only worth having if somebody remembers.
+    /// `team_actions.team_run_id` is `TEXT NOT NULL REFERENCES team_runs(id)` and `storage.rs` runs
+    /// with `foreign_keys` ON, so `delete_team_run` must clear every table that references a run
+    /// (`team_notes` too), or the DELETE fails with `FOREIGN KEY constraint failed`.
     ///
     /// The proposal is left behind on purpose, exactly as `runs.team_run_id` is nulled rather than
     /// cascaded: what a person was asked to approve is a fact about that person's queue, and it does
@@ -1800,7 +1793,7 @@ mod tests {
         let id = team_with_grant(&state, "send_email", "propose").await;
         ask(&state, &id, "send_email", an_email())
             .await
-            .expect("the alçada was granted");
+            .expect("the authority was granted");
 
         // Only a finished run may be deleted, which is the route's own first check.
         sqlx::query("UPDATE team_runs SET state = 'done' WHERE id = ?")
@@ -1813,7 +1806,7 @@ mod tests {
 
         assert!(
             outcome.is_ok(),
-            "a department that used its alçada could not be deleted: {:?}",
+            "a department that used its authority could not be deleted: {:?}",
             outcome.err()
         );
         let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM team_runs WHERE id = ?")
@@ -1869,7 +1862,7 @@ mod tests {
         assert_eq!(actions, 1, "the earlier statements rolled back with it");
     }
 
-    /// Spec §4.4: `context_refs` is polymorphic (`owner_kind`, `owner_id`), so no foreign key can
+    /// `context_refs` is polymorphic (`owner_kind`, `owner_id`), so no foreign key can
     /// cascade it and deleting a team has to clear its own rows. A reference owned by one of its
     /// members is that agent's, and stays.
     #[tokio::test]
@@ -2268,11 +2261,11 @@ mod tests {
     /// than on the tool**, because the marking is what `hooks::team_decision` reads and the tool
     /// refusal is tested there. Writing a note is `WritesOwn` so a specialist that read the web can
     /// still tell a colleague what it found; the taint travels WITH the words and lands here. The
-    /// cost is real and deliberate: this node has lost its alçada for this turn.
+    /// cost is real and deliberate: this node has lost its authority for this turn.
     ///
     /// The second half — a node with no mail is untouched — is the more important of the two. Every
     /// department that never uses this feature has to keep the authority it has today, and a
-    /// marking applied unconditionally would take the alçada away from all of them.
+    /// marking applied unconditionally would take the authority away from all of them.
     #[tokio::test]
     async fn a_node_handed_a_colleagues_words_is_born_having_read_them() {
         let (state, _root) = state_with_root().await;
@@ -2311,7 +2304,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             clean, 0,
-            "a department that leaves no notes lost its alçada anyway"
+            "a department that leaves no notes lost its authority anyway"
         );
 
         // Then: the same agent, with a colleague's words waiting.
@@ -2617,6 +2610,61 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_specialist_with_no_area_gets_exactly_todays_prompt_and_one_with_an_area_gets_the_block()
+     {
+        let (state, _root) = state_with_root().await;
+        marketing(&state).await;
+        let id = start(&state, "marketing", "write the launch post", None)
+            .await
+            .unwrap();
+        let run = load_run(&state, &id).await;
+        let item = TeamItem {
+            ordinal: 1,
+            round: 0,
+            agent_id: "copywriter".to_owned(),
+            description: "draft the post".to_owned(),
+            state: "pending".to_owned(),
+            run_id: None,
+            output_path: None,
+        };
+
+        let plain = specialist_prompt(&state, &run, "sell the thing", &item).await;
+        assert!(!plain.contains("Craft principles"), "{plain}");
+        assert!(plain.contains("researcher") && plain.contains("send_team_note"));
+
+        for title in ["first rule", "second rule"] {
+            sqlx::query(
+                "INSERT INTO knowledge
+                   (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at)
+                 VALUES ('semantic', 'area', 'coding', 'seed', 'memory', ?, 'do it well', 'active', 0,
+                         '2026-11-30T00:00:00+00:00')",
+            )
+            .bind(title)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+        crate::area::set_agent_area(&state.pool, "copywriter", Some("coding"))
+            .await
+            .unwrap();
+        let (with_area, ids) =
+            specialist_prompt_with_area(&state, &run, "sell the thing", &item).await;
+        assert_eq!(ids.len(), 2);
+        let block_at = with_area.find("Craft principles for your area").unwrap();
+        let dept_at = with_area
+            .find("You are working inside a department")
+            .unwrap();
+        assert!(block_at < dept_at, "{with_area}");
+
+        sqlx::query("DELETE FROM knowledge")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (again, ids) = specialist_prompt_with_area(&state, &run, "sell the thing", &item).await;
+        assert!(!again.contains("Craft principles") && ids.is_empty());
+    }
+
     fn a_lawyer() -> RecruitRequest {
         RecruitRequest {
             name: "Contracts lawyer".to_owned(),
@@ -2627,6 +2675,7 @@ mod tests {
             tool_policy: None,
             why: "the launch has a distribution agreement nobody here can read".to_owned(),
             suggest_only: false,
+            area: "coding".to_owned(),
         }
     }
 
@@ -2791,6 +2840,281 @@ mod tests {
             );
             assert!(sent.try_recv().is_err(), "the adviser was asked");
         }
+    }
+
+    /// A marketing department mid-run: the scope and the director's node header.
+    async fn director_of_marketing(state: &AppState) -> (Scope, axum::http::HeaderMap) {
+        marketing(state).await;
+        let run_id = start(state, "marketing", "prepare the launch", None)
+            .await
+            .unwrap();
+        let (director_run, _) = director_and_specialist(state, &run_id).await;
+        (Scope::TeamRun(run_id), as_node(director_run))
+    }
+
+    /// Files a recruit as the director of a fresh marketing run and hands back its proposal id.
+    async fn file_recruit(state: &AppState, request: &RecruitRequest) -> Result<i64, RecruitError> {
+        let (scope, headers) = director_of_marketing(state).await;
+        propose_teammate(state, &scope, &headers, request)
+            .await
+            .map(|filed| filed.proposal_id)
+    }
+
+    async fn area_count(state: &AppState, slug: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM areas WHERE slug = ?")
+            .bind(slug)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_recruit_without_an_area_is_refused() {
+        let (state, _root) = state_with_root().await;
+        let request = RecruitRequest {
+            area: String::new(),
+            ..a_lawyer()
+        };
+        let result = file_recruit(&state, &request).await;
+        assert!(
+            matches!(&result, Err(RecruitError::Invalid(why)) if why.contains("coding")),
+            "got {result:?}"
+        );
+    }
+
+    /// A deterministic embedder: "programming" and "coding" point one way, "legal" another, the
+    /// rest a third, so a legal area is unlike every seeded one.
+    struct AreaStub;
+
+    #[async_trait::async_trait]
+    impl crate::embed::Embedder for AreaStub {
+        fn model(&self) -> &str {
+            "stub"
+        }
+        async fn embed(&self, text: &str) -> std::io::Result<Vec<f32>> {
+            let text = text.to_lowercase();
+            Ok(if text.contains("coding") || text.contains("programming") {
+                vec![1.0, 0.0, 0.0]
+            } else if text.contains("legal") {
+                vec![0.0, 0.0, 1.0]
+            } else {
+                vec![0.0, 1.0, 0.0]
+            })
+        }
+    }
+
+    /// The embedder is passed in rather than installed: `embed::install` is process-global and
+    /// would leak into every other test.
+    #[tokio::test]
+    async fn a_near_duplicate_area_resolves_to_the_existing_one() {
+        let pool = crate::testdb::fresh_pool().await;
+        let stub = AreaStub;
+        let (slug, is_new) = recruit::resolve_area_with(&pool, Some(&stub), "programming")
+            .await
+            .unwrap();
+        assert_eq!((slug.as_str(), is_new), ("coding", false));
+        let (slug, is_new) = recruit::resolve_area_with(&pool, Some(&stub), "Legal Drafting")
+            .await
+            .unwrap();
+        assert_eq!((slug.as_str(), is_new), ("legal-drafting", true));
+    }
+
+    #[tokio::test]
+    async fn a_new_area_is_created_once_on_approval_and_not_on_proposal() {
+        let (state, _root) = state_with_root().await;
+        let request = RecruitRequest {
+            area: "legal-drafting".to_owned(),
+            ..a_lawyer()
+        };
+        let first = file_recruit(&state, &request).await.unwrap();
+        assert_eq!(area_count(&state, "legal-drafting").await, 0);
+
+        let hired = approve_recruit(&state.pool, first, None).await.unwrap();
+        assert_eq!(area_count(&state, "legal-drafting").await, 1);
+        assert_eq!(
+            crate::area::area_of(&state.pool, &hired)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legal-drafting")
+        );
+
+        // A second agent in the same area: still one row, and the area already exists.
+        let second_request = RecruitRequest {
+            name: "Tax adviser".to_owned(),
+            area: "legal-drafting".to_owned(),
+            ..a_lawyer()
+        };
+        let (scope, headers) = {
+            // The same run: the director files a second recruit.
+            let run_id: String = sqlx::query_scalar("SELECT id FROM team_runs LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+            let director: i64 =
+                sqlx::query_scalar("SELECT director_run_id FROM team_runs WHERE id = ?")
+                    .bind(&run_id)
+                    .fetch_one(&state.pool)
+                    .await
+                    .unwrap();
+            (Scope::TeamRun(run_id), as_node(director))
+        };
+        let second = propose_teammate(&state, &scope, &headers, &second_request)
+            .await
+            .unwrap()
+            .proposal_id;
+        let hired = approve_recruit(&state.pool, second, None).await.unwrap();
+        assert_eq!(area_count(&state, "legal-drafting").await, 1);
+        assert_eq!(
+            crate::area::area_of(&state.pool, &hired)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legal-drafting")
+        );
+    }
+
+    async fn study_rows(state: &AppState, slug: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM area_study_queue WHERE area = ?")
+            .bind(slug)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn recruiting_into_a_new_area_enqueues_exactly_one_study() {
+        let (state, _root) = state_with_root().await;
+        let request = RecruitRequest {
+            area: "legal-drafting".to_owned(),
+            ..a_lawyer()
+        };
+        let first = file_recruit(&state, &request).await.unwrap();
+        // A proposal alone leaves nothing behind.
+        assert_eq!(study_rows(&state, "legal-drafting").await, 0);
+        approve_recruit(&state.pool, first, None).await.unwrap();
+        assert_eq!(study_rows(&state, "legal-drafting").await, 1);
+
+        // A second hire into the now-existing area queues nothing more.
+        let second_request = RecruitRequest {
+            name: "Tax adviser".to_owned(),
+            area: "legal-drafting".to_owned(),
+            ..a_lawyer()
+        };
+        let run_id: String = sqlx::query_scalar("SELECT id FROM team_runs LIMIT 1")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        let director: i64 =
+            sqlx::query_scalar("SELECT director_run_id FROM team_runs WHERE id = ?")
+                .bind(&run_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        let second = propose_teammate(
+            &state,
+            &Scope::TeamRun(run_id.clone()),
+            &as_node(director),
+            &second_request,
+        )
+        .await
+        .unwrap()
+        .proposal_id;
+        approve_recruit(&state.pool, second, None).await.unwrap();
+        assert_eq!(study_rows(&state, "legal-drafting").await, 1);
+
+        // An area that already existed (`coding`) is not studied on a hire.
+        let existing = RecruitRequest {
+            name: "Staff engineer".to_owned(),
+            area: "coding".to_owned(),
+            ..a_lawyer()
+        };
+        // `file_recruit` would create the Marketing team a second time: reuse the run above.
+        let existing = propose_teammate(
+            &state,
+            &Scope::TeamRun(run_id),
+            &as_node(director),
+            &existing,
+        )
+        .await
+        .unwrap()
+        .proposal_id;
+        approve_recruit(&state.pool, existing, None).await.unwrap();
+        assert_eq!(study_rows(&state, "coding").await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_existing_area_recruit_sets_agents_area_and_creates_nothing() {
+        let (state, _root) = state_with_root().await;
+        let before = crate::area::list_areas(&state.pool).await.unwrap().len();
+        let id = file_recruit(&state, &a_lawyer()).await.unwrap();
+        let hired = approve_recruit(&state.pool, id, None).await.unwrap();
+        assert_eq!(
+            crate::area::area_of(&state.pool, &hired)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("coding")
+        );
+        assert_eq!(
+            crate::area::list_areas(&state.pool).await.unwrap().len(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn an_area_override_assigns_the_existing_area_and_skips_the_proposed_new_one() {
+        let (state, _root) = state_with_root().await;
+        let request = RecruitRequest {
+            area: "legal-drafting".to_owned(),
+            ..a_lawyer()
+        };
+        let id = file_recruit(&state, &request).await.unwrap();
+        let hired = approve_recruit_in_area(&state.pool, id, None, Some("coding"))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::area::area_of(&state.pool, &hired)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("coding")
+        );
+        assert_eq!(area_count(&state, "legal-drafting").await, 0);
+        assert_eq!(study_rows(&state, "legal-drafting").await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_area_override_is_refused_and_leaves_the_proposal_pending() {
+        let (state, _root) = state_with_root().await;
+        let id = file_recruit(&state, &a_lawyer()).await.unwrap();
+        let result = approve_recruit_in_area(&state.pool, id, None, Some("no-such-area")).await;
+        assert!(matches!(result, Err(HireError::Refused(_))), "{result:?}");
+        assert_eq!(area_count(&state, "no-such-area").await, 0);
+        assert_eq!(
+            crate::proposals::get(&state.pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_proposal_leaves_no_area() {
+        let (state, _root) = state_with_root().await;
+        let request = RecruitRequest {
+            area: "legal-drafting".to_owned(),
+            ..a_lawyer()
+        };
+        let id = file_recruit(&state, &request).await.unwrap();
+        assert!(
+            crate::proposals::transition(&state.pool, id, "rejected", "not hired")
+                .await
+                .unwrap()
+        );
+        assert_eq!(area_count(&state, "legal-drafting").await, 0);
     }
 
     /// **The test that proves the director check works without inventing a scope.**
@@ -3671,7 +3995,7 @@ mod tests {
         }
     }
 
-    /// R3 supersedes D15 here: a department agent's briefing is traced like any other run's.
+    /// A department agent's briefing is traced like any other run's.
     #[tokio::test]
     async fn a_department_agent_is_told_what_the_house_knows_and_leaves_a_trace() {
         let (mut state, _root) = state_with_root().await;
@@ -4178,8 +4502,8 @@ mod tests {
         (claude, codex, sent)
     }
 
-    /// Spec 2026-10-20 section 8: a `codex` member used to run on the daemon's own (Claude) runner.
-    /// It launches on the Codex runner, with the flags of its derived policy, and asks nobody.
+    /// A `codex` member must not run on the daemon's own (Claude) runner:
+    /// it launches on the Codex runner, with the flags of its derived policy, and asks nobody.
     #[tokio::test]
     async fn a_codex_team_member_launches_in_the_codex_runner_with_its_policy() {
         let (mut state, _root) = state_with_root().await;
@@ -4879,7 +5203,7 @@ mod tests {
         );
     }
 
-    /// §*Cancellation safety*: a cancelled run leaves nothing in flight spending.
+    /// Cancellation safety: a cancelled run leaves nothing in flight spending.
     #[tokio::test]
     async fn cancelling_leaves_no_run_still_spending() {
         let (state, _root) = state_with_root().await;
@@ -4971,6 +5295,41 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(open_items, 0, "a finished department left open items");
+    }
+
+    /// A run that ends leaves exactly one distillation row, however many times it is finished.
+    #[tokio::test]
+    async fn finish_enqueues_once_and_a_second_finish_does_not() {
+        let (state, _root) = state_with_root().await;
+        marketing(&state).await;
+        sqlx::query("UPDATE agents SET area = 'marketing' WHERE id = 'copywriter'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let id = start(&state, "marketing", "write the launch post", None)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO team_items (team_run_id, ordinal, round, agent_id, description, state)
+             VALUES (?, 1, 0, 'copywriter', 'work', 'running')",
+        )
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        let run = fetch_run(&state, &id).await;
+        finish(&state, &run, "failed", "boom").await.unwrap();
+        finish(&state, &run, "done", "again").await.unwrap();
+
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM distill_queue WHERE cause = 'team_run_ended' AND team_run_id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
     }
 
     /// A delivery that cannot be written must end the run, not fail the same way every tick while
@@ -5156,8 +5515,7 @@ mod tests {
         );
     }
 
-    /// The column migration 0084 adds, doing the job it was added for: the director's own nodes are
-    /// part of what the run cost.
+    /// The director's own nodes are part of what the run cost (`runs.team_run_id`).
     #[tokio::test]
     async fn a_runs_spend_counts_the_directors_nodes_and_not_another_runs() {
         let (state, _root) = state_with_root().await;
@@ -5545,7 +5903,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Spec §4.4: deleting a team archives the memory that was scoped to it, in the same
+    /// Deleting a team archives the memory that was scoped to it, in the same
     /// transaction, and touches nothing else. The `agent` row carrying the team's id proves the
     /// scope kind is honoured and not only the id; the `rejected` row proves a row that is already
     /// out of candidacy keeps the status it earned.
@@ -5606,7 +5964,7 @@ mod tests {
         }
     }
 
-    /// Spec §4.4: the archive rides the same transaction as the delete, so a refused delete leaves
+    /// The archive rides the same transaction as the delete, so a refused delete leaves
     /// the memory exactly as it was, with no event written.
     #[tokio::test]
     async fn a_team_with_runs_on_record_keeps_its_memory() {

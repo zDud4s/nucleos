@@ -152,10 +152,8 @@ export function runReadPrefixes(projectId: string, run: number): (readonly unkno
 /**
  * Read this run again, now — the one way these reads are ever repeated.
  *
- * The answer to "never polled" above is not "never fresh": a run keeps writing files after the
- * page opened, and a review that could only be refreshed by leaving and coming back would sit
- * saying "changed nothing yet" long after that stopped being true. So it is read when the page
- * opens and again when somebody asks, which is the inspector's policy too.
+ * A run keeps writing files after the page opened, so the reads are repeated on request (the
+ * inspector's policy too), not polled.
  */
 export function useRefreshRunReads(projectId: string, run: number | null): () => Promise<void> {
   const queryClient = useQueryClient();
@@ -170,14 +168,12 @@ export function useRefreshRunReads(projectId: string, run: number | null): () =>
 /**
  * A repository-relative path, made absolute against a worktree.
  *
- * The editor's URL handler takes a full path and nothing else, and the shell holds neither half on
- * its own: the daemon reports paths relative to the repository, and a run's worktree is not under
- * the project root but beside it. A link built from the relative half alone opens nothing and says
- * nothing about why — which is the worst way for a seam to fail, so this is a function with a test
- * rather than a template literal at four call sites.
+ * The editor's URL handler takes a full path only; the daemon reports paths relative to the
+ * repository, and a run's worktree is beside the project root, not under it. A link built from the
+ * relative half alone opens nothing, silently.
  *
- * The separator is a forward slash whichever way the worktree spells its own, because `vscodeUrl`
- * normalises them anyway and mixing them here would only make the result harder to read in a test.
+ * The separator is a forward slash whichever way the worktree spells its own (`vscodeUrl`
+ * normalises them anyway).
  */
 export function absolutePath(worktree: string | undefined, rel: string): string | null {
   if (worktree === undefined || worktree === "") return null;
@@ -189,9 +185,7 @@ export function absolutePath(worktree: string | undefined, rel: string): string 
  * A changed-file list as a tree, one level at a time.
  *
  * Directories with a single child are collapsed into their parent — `core/src/http.rs` reads as one
- * row and not as three — because a review of twelve files should not be twenty rows of scaffolding.
- * That is the one thing this does beyond grouping, and it is why it is a function with a test
- * rather than a `reduce` inside the component.
+ * row and not as three.
  */
 export interface TreeNode {
   /** What is shown: the collapsed path segment, or the file name. */

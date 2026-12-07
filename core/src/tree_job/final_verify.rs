@@ -2,16 +2,15 @@
 //!
 //! The tree's landing goes through the merge queue, and with the project's `gate_before_publish`
 //! the queue measures the computed merge (every group, never narrowed) before it publishes
-//! anything. So the whole verify before the land already exists, at the very commit that would
-//! land, and a second one here would only measure the same tree twice. What this module adds is
+//! anything. So the verify already runs at the very commit that would land; this module only adds
 //! what the driver does with the queue's answer:
 //!
 //! - a red there is a verdict about an unchanged tip, so retrying the landing would repeat it:
-//!   instead of asking the owner at once (autonomy-trees spec B3), the root node is started again
-//!   with the failing tests as a "fix the integrated tip" run, and when it ends the landing runs
-//!   the final verify again. The runs are counted on the ladder (`Kind::FinalFix`: its retries,
-//!   then one rescue run, then the park), and only the park asks the owner, with the failing tests;
-//! - an errored gate, or any other failure, stays a counted attempt as before.
+//!   the root node is started again with the failing tests as a "fix the integrated tip" run, and
+//!   when it ends the landing runs the final verify again. The runs are counted on the ladder
+//!   (`Kind::FinalFix`: its retries, then one rescue run, then the park), and only the park asks
+//!   the owner, with the failing tests;
+//! - an errored gate, or any other failure, stays a counted attempt.
 //!
 //! The state lives in `manifest.extra.final_fix`: `{state, retries, diagnosed, failing}`, with the
 //! state `requested` (a red was seen, no run started), `running` (the fix run is on), `settled`
@@ -135,7 +134,7 @@ fn fix_suffix(failing: &str) -> String {
 }
 
 /// Whether the root node's run is on.
-async fn root_run_live(pool: &SqlitePool, root: &str) -> Result<bool, String> {
+pub(super) async fn root_run_live(pool: &SqlitePool, root: &str) -> Result<bool, String> {
     let node = work_nodes::get(pool, root)
         .await
         .map_err(|e| e.to_string())?;

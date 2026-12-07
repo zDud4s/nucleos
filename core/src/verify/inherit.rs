@@ -1,4 +1,4 @@
-//! Telling an inherited red from the session's own (task-claims spec 2026-10-22, section 3 Verify).
+//! Telling an inherited red from the session's own.
 //!
 //! The pure half (`decide`) is below; the half that reads git and the claims store (`apply`,
 //! `ensure_fresh`, `refresh_master_red`) follows it.
@@ -262,10 +262,12 @@ impl Classification {
             .iter()
             .map(|entry| entry.class.clone())
             .collect();
-        let clean = ticket
-            .units
-            .iter()
-            .all(|unit| !matches!(unit.status.as_str(), "errored" | "unknown"));
+        let clean = ticket.units.iter().all(|unit| {
+            !matches!(
+                unit.status.as_str(),
+                "errored" | "infra" | "unknown" | "superseded"
+            )
+        });
         if clean && only_inherited(&classes) {
             ticket.verdict = Some("inherited".to_owned());
             let ids: Vec<String> = inherited.iter().map(|id| format!("#{id}")).collect();
@@ -591,14 +593,29 @@ async fn contains(
     }
     let hex = (7..=40).contains(&sha.len()) && sha.chars().all(|c| c.is_ascii_hexdigit());
     let found = if hex {
-        resolve::is_ancestor(worktree, sha, "HEAD", deadline)
-            .await
-            .ok()?
+        ancestry(worktree, sha, deadline).await?
     } else {
         false
     };
     stored.contains.insert(sha.to_owned(), found);
     Some(found)
+}
+
+/// The least time one ancestry probe gets, whatever is left of the shared deadline: under load the
+/// earlier git reads of the same classification can eat the whole budget, and an unreadable answer
+/// is taken as "the branch predates the break", which blames the branch for master's red.
+const ANCESTRY_FLOOR: Duration = Duration::from_secs(15);
+
+/// `is_ancestor(sha, HEAD)` with its own time floor and one retry after a failed attempt (a git
+/// timeout on a loaded machine is transient). `None` only when both attempts failed.
+async fn ancestry(worktree: &Path, sha: &str, deadline: Instant) -> Option<bool> {
+    for _ in 0..2 {
+        let own = deadline.max(Instant::now() + ANCESTRY_FLOOR);
+        if let Ok(found) = resolve::is_ancestor(worktree, sha, "HEAD", own).await {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// A tree branch's gate (`tree_job::gate`): the note naming the live `master-red` incident when
@@ -628,10 +645,12 @@ pub async fn inherited_red(
 fn failed_test_ids(ticket: &Ticket) -> Option<BTreeSet<String>> {
     if !ticket.done
         || ticket.verdict.as_deref() != Some("failed")
-        || ticket
-            .units
-            .iter()
-            .any(|unit| matches!(unit.status.as_str(), "errored" | "unknown"))
+        || ticket.units.iter().any(|unit| {
+            matches!(
+                unit.status.as_str(),
+                "errored" | "infra" | "unknown" | "superseded"
+            )
+        })
     {
         return None;
     }
@@ -651,9 +670,12 @@ async fn master_red_note(pool: &SqlitePool, ticket: &Ticket, now: DateTime<Utc>)
     let units = &ticket.units;
     if !ticket.done
         || ticket.verdict.as_deref() != Some("failed")
-        || units
-            .iter()
-            .any(|unit| matches!(unit.status.as_str(), "errored" | "unknown"))
+        || units.iter().any(|unit| {
+            matches!(
+                unit.status.as_str(),
+                "errored" | "infra" | "unknown" | "superseded"
+            )
+        })
     {
         return None;
     }
@@ -1097,7 +1119,7 @@ mod pure_tests {
     #[test]
     fn a_branch_from_before_the_red_was_proven_is_not_inherited_and_says_so() {
         // `red_since_sha` is the head the red was first proven at: a session branched earlier does
-        // not contain it. Spec section 3 Verify: its failure, with a rebase note.
+        // not contain it: its failure, with a rebase note.
         let ids = failed(&["a::boom"]);
         let inc = incident(
             Status::Claimed,
@@ -1149,6 +1171,13 @@ mod pure_tests {
         // The branch predates the break.
         let note = task_note(decide(&facts("core", &none, true), Some(&inc), Some(false)));
         assert!(note.contains("rebase"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_shared_deadline_still_gets_an_ancestry_answer() {
+        // The deadline is already spent (earlier git reads ate it): the probe still gets its floor.
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(ancestry(here, "HEAD", Instant::now()).await, Some(true));
     }
 
     #[test]

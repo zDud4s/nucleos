@@ -15,9 +15,7 @@ export interface SelectProps extends Omit<ComponentPropsWithoutRef<"select">, "c
 /**
  * One choice from a short list: the native `<select>`, dressed once.
  *
- * Every page used to dress its own (`.teams-select`, `.sy-notify-select`, `.unified-scope`, …),
- * each a near copy of the field input with its own border token, radius and focus ring. This is
- * the one. It stays the native element on purpose: the keyboard, the type-ahead, the OS popup
+ * It stays the native element on purpose: the keyboard, the type-ahead, the OS popup
  * list and `userEvent.selectOptions` in tests are the browser's, and `color-scheme` (in
  * `ui.css`) themes the popup and the arrow it draws.
  *

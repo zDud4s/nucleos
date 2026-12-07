@@ -1,5 +1,5 @@
 // Pure adapters for the devtime agent-effectiveness panel (metric 10, follow-up C). The daemon sends an
-// agent type, its role and counts, never a session, an agent id, a worktree or a prompt (spec analytics-devtime §8).
+// agent type, its role and counts, never a session, an agent id, a worktree or a prompt.
 import type { AgentTypeRow, AgentVerification, DevtimeAgents } from "../data/devtime";
 import { percentText } from "../lib/format";
 import { plural } from "../lib/plural";

@@ -178,7 +178,7 @@ describe("the Code mode", () => {
     expect(line.getAttribute("href")).toBe("vscode://file/C:/Projects/nucleos-run-41/core/src/http.rs:3");
   });
 
-  /** The path of the last run opened the next one on a 404, which read as a fault in the daemon. */
+  /** The path of the last run must not be reused for the next one: a 404 read as a daemon fault. */
   it("forgets the open file when another run is picked", async () => {
     await open(reviewState([41, 42]), "/projects/nucleos/code?run=41");
     fireEvent.click(await screen.findByRole("button", { name: "core/src/http.rs" }));

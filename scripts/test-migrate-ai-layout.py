@@ -309,28 +309,139 @@ def test_everything_else_is_archived_preserving_tree():
         assert summary(lines) == (0, len(rels), 0), f"summary: {summary(lines)}"
 
 
-def test_memory_and_decisions_are_archived_with_a_diff_and_state_copy_untouched():
+STATE_MEMORY = (
+    "# Project Memory\n\nCanonical — write only these:\n\n```\nbuild  core\n```\n\n## Entries\n\n"
+    "- 2026-01-01 [core] already known\n"
+)
+AI_MEMORY_REJECTED = {
+    "- 2026-02-01 [core] already   known": "already in <state_dir>",
+    "- 2026-02-02 [core] a false claim": "retracted: it was false",
+    "- 2026-02-03 [core] an archived claim": "superseded",
+    "- 2026-02-04 [core] this one is obsolete": "obsolete",
+    "- 2026-02-05 [core] handoffs live in `.ai/handoffs`": "retired .ai layout",
+    "- 2026-02-06 [runner] a legacy tag": "closed list",
+    "- no date here": "format",
+}
+VALID_LINE = "- 2026-03-01 [build] the web app is at claude.ai, which supersedes nothing"
+
+
+def decision(date, text, extra=""):
+    return (
+        f"- Date: {date}\n- Decision: {text}\n- Why: because\n{extra}"
+        "- Consequence: none\n- Revisit conditions: never"
+    )
+
+
+def context_layout(tmp):
+    lay = Layout(tmp)
+    lay.state_file("memory.md", STATE_MEMORY)
+    lay.state_file("memory-archive.md", "- 2026-02-03 [core] an archived claim\n")
+    lay.ai_file(
+        "memory-retractions.jsonl",
+        "# comment\n"
+        + json.dumps({"line": "- 2026-02-02 [core] a false claim", "reason": "it was false"})
+        + "\n",
+    )
+    entries = [VALID_LINE, VALID_LINE] + list(AI_MEMORY_REJECTED)
+    lay.ai_file("memory.md", "# memory\n\n## Entries\n\n" + "\n".join(entries) + "\n")
+    lay.state_file("decisions.md", "# Decisions\n\n" + decision("2026-01-01", "keep sqlite") + "\n")
+    blocks = [
+        decision("2026-02-01", "keep   sqlite"),
+        decision("2026-02-02", "an undone one", "- Superseded: the same day\n"),
+        decision("2026-02-03", "write notes in .ai/notes"),
+        "## A heading of the next block",
+        decision("2026-03-01", "use tauri"),
+    ]
+    lay.ai_file("decisions.md", "# Decisions\n\n- Date:\n\n" + "\n\n".join(blocks) + "\n")
+    return lay
+
+
+def test_context_dry_run_lists_what_passes_and_why_not_and_changes_nothing():
     with tempfile.TemporaryDirectory() as tmp:
-        lay = Layout(tmp)
-        lay.ai_file("memory.md", "# memory\n- old ai entry\n")
-        lay.state_file("memory.md", "# memory\n- state entry\n")
-        lay.ai_file("decisions.md", "# decisions\n- ai decision\n")
+        lay = context_layout(tmp)
+        before = snapshot(tmp)
         rc, lines = run(lay.argv(), isolated_env(tmp))
-        assert rc == 0, f"memory/decisions must not refuse: {rc}: {lines!r}"
-        archives = action_lines(lines, "archive")
-        assert any("memory.md" in line for line in archives), lines
-        assert any("decisions.md" in line for line in archives), lines
-        assert not action_lines(lines, "move"), f"memory/decisions must never move: {lines!r}"
-        assert has_diff(lines, "old ai entry"), f"no unified diff for memory.md: {lines!r}"
-        assert any(
-            re.search(r"no .* copy", line) for line in lines
-        ), f"decisions.md without a state copy not reported: {lines!r}"
+        assert rc == 0, f"dry run: {rc}: {lines!r}"
+        assert snapshot(tmp) == before, "dry run changed the filesystem"
+        assert any(line == f"  carry: {VALID_LINE}" for line in lines), lines
+        assert any(line == "  carry: 2026-03-01 use tauri" for line in lines), lines
+        for entry, why in AI_MEMORY_REJECTED.items():
+            assert any(
+                line.startswith("  not carried [") and why in line and line.endswith(entry)
+                for line in lines
+            ), f"{entry!r} not listed with {why!r}: {lines!r}"
+        assert "memory.md: 1 carried over, 8 not carried" in lines, lines
+        assert "decisions.md: 1 carried over, 3 not carried" in lines, lines
+
+
+def test_context_apply_appends_only_valid_entries_and_archives_the_originals():
+    with tempfile.TemporaryDirectory() as tmp:
+        lay = context_layout(tmp)
+        originals = {n: read(lay.at(lay.ai, n)) for n in ("memory.md", "decisions.md")}
+        state_before = {n: read(lay.at(lay.state, n)) for n in originals}
         rc, lines = run(lay.argv("--apply"), isolated_env(tmp))
         assert rc == 0, f"apply: {rc}: {lines!r}"
-        assert read(lay.at(lay.state, "memory.md")) == b"# memory\n- state entry\n", "state memory touched"
-        assert not os.path.exists(lay.at(lay.state, "decisions.md")), "decisions.md copied to state"
-        assert read(lay.at(lay.archive, "memory.md")) == b"# memory\n- old ai entry\n"
-        assert read(lay.at(lay.archive, "decisions.md")) == b"# decisions\n- ai decision\n"
+        memory = read(lay.at(lay.state, "memory.md"))
+        assert memory == state_before["memory.md"] + f"{VALID_LINE}\n".encode(), memory
+        decisions = read(lay.at(lay.state, "decisions.md"))
+        expected = "\n" + decision("2026-03-01", "use tauri") + "\n"
+        assert decisions == state_before["decisions.md"] + expected.encode(), decisions
+        for name, data in originals.items():
+            assert read(lay.at(lay.archive, name)) == data, f"{name} not archived whole"
+        report = read(lay.at(lay.archive, "carry-over-report.txt")).decode()
+        assert VALID_LINE in report and "not carried [retracted" in report, report
+        assert not os.path.exists(lay.ai), ".ai still present"
+
+
+def test_context_rerun_does_not_duplicate_entries():
+    with tempfile.TemporaryDirectory() as tmp:
+        lay = context_layout(tmp)
+        originals = {n: read(lay.at(lay.ai, n)) for n in ("memory.md", "decisions.md")}
+        rc, lines = run(lay.argv("--apply"), isolated_env(tmp))
+        assert rc == 0, f"apply: {rc}: {lines!r}"
+        after = {n: read(lay.at(lay.state, n)) for n in originals}
+        for name, data in originals.items():  # an old checkout brings the files back
+            lay.ai_file(name, data)
+        again = lay.argv("--apply")
+        again[again.index("--archive") + 1] = os.path.join(tmp, "archive-2")
+        rc, lines = run(again, isolated_env(tmp))
+        assert rc == 0, f"second apply: {rc}: {lines!r}"
+        for name, data in after.items():
+            assert read(lay.at(lay.state, name)) == data, f"{name} changed on re-run"
+
+
+def test_context_missing_state_files_are_created_with_a_header():
+    with tempfile.TemporaryDirectory() as tmp:
+        lay = Layout(tmp)
+        lay.ai_file("memory.md", "- 2026-03-01 [core] a fact\n")
+        lay.ai_file("decisions.md", decision("2026-03-01", "use tauri") + "\n")
+        rc, lines = run(lay.argv("--apply"), isolated_env(tmp))
+        assert rc == 0, f"apply: {rc}: {lines!r}"
+        memory = read(lay.at(lay.state, "memory.md")).decode()
+        assert memory.startswith("# Project Memory"), memory
+        assert memory.endswith("## Entries\n\n- 2026-03-01 [core] a fact\n"), memory
+        decisions = read(lay.at(lay.state, "decisions.md")).decode()
+        assert decisions.startswith("# Architecture Decisions"), decisions
+        assert decisions.endswith(decision("2026-03-01", "use tauri") + "\n"), decisions
+
+
+def test_context_is_not_appended_when_anything_refuses():
+    with tempfile.TemporaryDirectory() as tmp:
+        lay = context_layout(tmp)
+        lay.ai_file("specs/a.md", "ai\n")
+        lay.state_file("specs/a.md", "state\n")
+        before = snapshot(tmp)
+        rc, lines = run(lay.argv("--apply"), isolated_env(tmp))
+        assert rc == 1, f"collision: {rc}: {lines!r}"
+        assert snapshot(tmp) == before, "a refused run changed the filesystem"
+
+
+def test_archive_default_without_dev_home():
+    module = _load()
+    with mock.patch.dict(os.environ, {"NUCLEOS_DEV_HOME": ""}):
+        assert module._default_archive() == os.path.join(
+            "C:\\nucleos-dev", "archive", "ai-layout-2026-11-09"
+        )
 
 
 def test_memory_archive_and_retractions_move_to_state_root_when_absent():
@@ -572,7 +683,12 @@ TESTS = [
     test_different_same_name_refuses_and_touches_nothing,
     test_identical_same_name_is_archived_not_duplicated,
     test_everything_else_is_archived_preserving_tree,
-    test_memory_and_decisions_are_archived_with_a_diff_and_state_copy_untouched,
+    test_context_dry_run_lists_what_passes_and_why_not_and_changes_nothing,
+    test_context_apply_appends_only_valid_entries_and_archives_the_originals,
+    test_context_rerun_does_not_duplicate_entries,
+    test_context_missing_state_files_are_created_with_a_header,
+    test_context_is_not_appended_when_anything_refuses,
+    test_archive_default_without_dev_home,
     test_memory_archive_and_retractions_move_to_state_root_when_absent,
     test_memory_archive_differing_is_archived_with_diff_not_refused,
     test_existing_archive_destination_refuses,

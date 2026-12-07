@@ -1,11 +1,6 @@
 //! The council: N seats answer one question, critique and rank each other blind, and a chairman
 //! synthesises.
 //!
-//! Ported from `.ai/scripts/council_run.py`, which ran three phases over `claude` and `codex`
-//! subprocesses from outside the product. What it did was worth more than where it lived: asking
-//! several models the same thing and being told where they disagree is a capability the owner
-//! wants, and nothing in the núcleo could offer it.
-//!
 //! The shape of the deliberation lives here and nothing else does. How one talks to a model is
 //! `runner.rs` and `local_agent.rs`; whether there is money to spend is `budget.rs`; what a seat is
 //! allowed to call is `hooks.rs`. This module decides who answers, who ranks whom, and in what
@@ -45,14 +40,11 @@ use rows::{
 ///
 /// `~/.nucleos` and not the app's data directory, for the reason `workflows::library_root` argues
 /// at length where it made the same choice: a file a person is meant to open, read and edit is the
-/// opposite kind of thing to a database, and putting it where only the app can find it is putting
-/// it where nobody edits it.
+/// opposite kind of thing to a database.
 ///
-/// And not `.ai/council.yaml`, which is where this started. `.ai/` is the agent harness's own
-/// directory inside one checkout, so the roster only existed for a daemon started from that
-/// directory, and every worktree on this machine was a council that had to be written again. The
-/// pillar is the product's, not the harness's; the file follows. Every other machine setting
-/// followed it later, which is why the directory is now [`crate::machine_config::root`].
+/// And not `.ai/council.yaml`: the workflow state dir (and the legacy `.ai/`) lives inside one
+/// checkout, so the roster would exist only per worktree. The directory is
+/// [`crate::machine_config::root`].
 pub fn config_path() -> Option<PathBuf> {
     crate::machine_config::root().map(|root| root.join(crate::machine_config::COUNCIL_FILE))
 }
@@ -85,7 +77,7 @@ pub const SEAT_SKIPPED: &str = "skipped";
 /// gives: it is the same request the MCP subprocess makes, through the same handler, with the same
 /// authorisation — so a local seat and a cloud seat cannot diverge in what a tool DOES, only in
 /// which tools they are offered.
-/// Where this daemon is reached. A function and not a `const`, because the port is no longer a
+/// Where this daemon is reached. A function and not a `const`, because the port is not a
 /// compile-time fact: a second instance binds its own (`daemon_client::PORT_VAR`), and a const
 /// would send its runs to whichever daemon happens to hold the default.
 fn daemon_url() -> String {
@@ -95,7 +87,7 @@ fn daemon_url() -> String {
 /// The `runs.mode` every seat invocation is recorded under.
 ///
 /// A plain string like every other mode, and deliberately not a value `runs.mode` is constrained to
-/// — that column carries no CHECK, which is how `'assistant'` arrived and how this does.
+/// — that column carries no CHECK.
 pub const COUNCIL_MODE: &str = "council";
 
 /// What a seat may see of its peers, and which peer each label stands for.
@@ -128,8 +120,7 @@ pub fn label_for(position: usize) -> String {
 /// A 64-bit hash of the seed string, so a uuid becomes a number a generator can start from.
 ///
 /// FNV-1a, written out rather than pulled in. The requirement is that the same seed always produces
-/// the same shuffle, not that it agrees with any other implementation — the Python this was ported
-/// from used Mersenne Twister, which no Rust crate reproduces bit-for-bit anyway.
+/// the same shuffle, not that it agrees with any other implementation.
 fn seed_from(seed: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in seed.as_bytes() {
@@ -424,14 +415,10 @@ pub const TERMINAL_COUNCIL_STATUSES: [&str; 3] = [STATUS_DONE, STATUS_ERROR, STA
 /// How long a finished council stays in the record.
 ///
 /// Ninety days, matching the FEED rather than the thirty a run keeps its transcript, and the gap
-/// between the two windows is the point. A council's bulk was never in these tables: the answers
-/// live in the transcripts of the `runs` rows the seats opened, and those are emptied on their own
-/// window by `runs::prune_transcripts`. So a council past a month is ALREADY a question, a
-/// leaderboard and a set of seats whose `answer` reads `null` — one short line about a deliberation
-/// that happened, which is what a feed entry is and why it gets a feed entry's window.
-///
-/// A bound at all, because this was the one table that grew with use and freed nothing: every
-/// council ever asked, plus a row per seat, kept for as long as the install exists.
+/// between the two windows is the point. A council's bulk is not in these tables: the answers
+/// live in the transcripts of the `runs` rows the seats opened, emptied on their own window by
+/// `runs::prune_transcripts`. So a council past a month is already a question, a leaderboard and
+/// seats whose `answer` reads `null` — which is what a feed entry is and why it gets its window.
 pub const DEFAULT_COUNCIL_RETENTION_DAYS: i64 = 90;
 
 /// The window, overridable the way `runs`, `feed` and `worktree` allow theirs to be.
@@ -476,8 +463,8 @@ pub async fn prune(
     // `2026-05-10T12:00:00+00:00`, `datetime()` returns `2026-05-10 12:00:00`, and TEXT comparison
     // puts `T` (0x54) after the space (0x20) — so within the cutoff's own day a council hours too
     // old compares as newer and survives every sweep for ever.
-    // `council_retention_is_exact_at_the_boundary` is the test that fails if this is ever changed
-    // back; the coarse one beside it would not notice.
+    // `council_retention_is_exact_at_the_boundary` fails if this is changed; the coarse test
+    // beside it would not notice.
     let cutoff = (now - chrono::Duration::days(retain_days)).to_rfc3339();
 
     // Aged from `created_at` because a council has no `completed_at` and does not earn a column for
@@ -736,10 +723,9 @@ mod tests {
 
     // ── The three phases, driven end to end ──────────────────────────────────────────────────
     //
-    // Against a runner that answers by PHASE rather than by call order, which is what the Python
-    // this was ported from did in its own harness: the phase a prompt belongs to is legible from
-    // the prompt, and keying on it makes a test that reads like the thing it describes rather than
-    // like a queue somebody has to count.
+    // Against a runner that answers by PHASE rather than by call order: the phase a prompt belongs
+    // to is legible from the prompt, and keying on it makes a test that reads like the thing it
+    // describes rather than like a queue somebody has to count.
 
     /// What one scripted seat does.
     #[derive(Clone)]
@@ -1136,11 +1122,10 @@ mod tests {
         assert!(row.chairman_run_id.is_some());
     }
 
-    /// The bug this was filed over, reproduced at a council seat: a seat that answers once and then
-    /// dies at its turn ceiling is a non-zero exit, same as `Fails` above — and that branch's own
-    /// `UPDATE` bound `cost_usd` but not `num_turns` or the token columns, silently dropping numbers
-    /// `RunOutcome` actually carried. `RunDetail.tsx` reads this seat's row exactly as it reads any
-    /// other run's, so what is missing here is the same "none recorded" the owner reported.
+    /// A seat that answers once and then dies at its turn ceiling is a non-zero exit, same as
+    /// `Fails` above; the failure branch's `UPDATE` must still record `cost_usd`, `num_turns` and
+    /// the token columns `RunOutcome` carried. `RunDetail.tsx` reads this seat's row exactly as it
+    /// reads any other run's, so a missing value shows as "none recorded".
     #[tokio::test]
     async fn a_seat_that_dies_at_the_ceiling_still_reports_the_turn_before_it() {
         let runner = std::sync::Arc::new(ScriptedRunner::default());
@@ -1972,7 +1957,7 @@ mod tests {
         );
     }
 
-    /// The structural decision of this slice, asserted from both ends.
+    /// The structural decision, asserted from both ends.
     ///
     /// `load_council_config` is pure and runs at startup, so it checks the FORM and accepts a roster
     /// naming an agent nobody has created. `start` checks the REFERENCE against a catalogue the
@@ -2124,7 +2109,7 @@ mod tests {
         assert!(seen[0].mcp_config.is_none());
     }
 
-    /// Spec 2026-10-20 R3: a package agent has no engine until the router picks one, and a seat's
+    /// A package agent has no engine until the router picks one, and a seat's
     /// kind is decided at load, so a package agent is refused as a seat.
     #[tokio::test]
     async fn a_package_agent_is_refused_as_a_council_seat() {
@@ -2293,8 +2278,8 @@ mod tests {
         }
     }
 
-    /// The regression that says this slice is not a migration in disguise: a roster written the way
-    /// every roster was written yesterday behaves exactly as it did, down to the columns.
+    /// A roster written the plain way (no agent) behaves as a plain-model roster, down to the
+    /// columns.
     #[tokio::test]
     async fn a_roster_of_plain_models_runs_with_no_agent_anywhere_on_the_record() {
         let runner = std::sync::Arc::new(ScriptedRunner::default());
@@ -2422,10 +2407,10 @@ mod tests {
 
     /// The roster is the product's file, so it sits where the workflow library sits.
     ///
-    /// This asserts the absence as hard as the presence. `.ai/` is the agent harness's directory
-    /// inside one checkout, and a daemon that reads its roster from there has a different council
-    /// per working copy and none at all when started from anywhere else — which is what this move
-    /// ended. A later refactor that reaches back for a repo-relative path fails here.
+    /// This asserts the absence as hard as the presence. The workflow state dir (and the
+    /// legacy `.ai/`) is inside one checkout, and a daemon that reads its roster from there has a
+    /// different council per working copy and none at all when started from anywhere else. A
+    /// refactor that reaches for a repo-relative path fails here.
     #[test]
     fn the_roster_lives_beside_the_workflow_library_and_not_in_ai() {
         let Some(path) = config_path() else {
@@ -2841,20 +2826,14 @@ mod tests {
     /// The one thing the stub above cannot say: whether a REAL frontier MoE, served by a real
     /// OpenAI-compatible server on this machine, actually answers a council seat end to end.
     ///
-    /// Without it, every claim this module makes about the OpenAI transport rests on a stub that
-    /// answers instantly, in one exchange, out of a body this repository wrote itself — and the
-    /// three things a real server does differently (a first token that arrives only once the
-    /// weights are paged in, a `/chat/completions` body assembled by somebody else's template, a
-    /// model that may answer with a tool call the council's own box has to refuse) are exactly the
-    /// three a stub cannot produce.
+    /// A stub answers instantly, in one exchange, out of a body this repository wrote itself; a
+    /// real server differs in three ways a stub cannot produce: a first token that arrives only
+    /// once the weights are paged in, a `/chat/completions` body assembled by somebody else's
+    /// template, and a model that may answer with a tool call the council's own box has to refuse.
     ///
-    /// `#[ignore]` for hardware and not for taste, and the reason is worth stating plainly: the
-    /// owner's machine has 15.8 GB of RAM, a frontier MoE's expert pool does not fit in it, and so
-    /// the server this test dials cannot be started here at all. That is a fact about this desk
-    /// rather than about this crate — the same kind of caveat
-    /// `capabilities::um_ollama_real_declara_um_array_de_capacidades` carries for its own live
-    /// Ollama — so the body below is written as a test that WOULD pass the day the hardware
-    /// exists, never as a `todo!()` standing in for one.
+    /// `#[ignore]` for hardware: a frontier MoE's expert pool does not fit in the owner's 15.8 GB
+    /// of RAM, so the server this test dials cannot be started there. The body is a real test that
+    /// would pass where the hardware exists, not a `todo!()`.
     ///
     /// Run it deliberately, from the repository root, with the server already serving the model:
     ///   cargo test -p nucleos-core -- --ignored --nocapture council::tests::a_real_frontier_moe_answers_a_council_seat
@@ -3622,7 +3601,7 @@ mod tests {
     }
 
     /// With no readable `synthesis_json` — a council recorded before it existed, or one whose
-    /// column will not parse — the synthesis is the chairman run's transcript, as it always was;
+    /// column will not parse — the synthesis is the chairman run's transcript;
     /// and with no chairman run, or one that wrote nothing, there is none at all.
     #[tokio::test]
     async fn view_synthesis_of_falls_back_to_the_transcript_and_then_none() {
@@ -3676,10 +3655,10 @@ mod tests {
 
     // ---- P6: the round driver — answer, critique, structured chairman ----
     //
-    // Written first (RED). The driver these bind to: `start_with(state, question, roster, rounds,
-    // roles)`, one `council_rounds` step per (seat, round, phase) written through `store`, the
-    // chairman's synthesis parsed and validated with ONE retry, and cancel/reconcile settling the
-    // steps as well as the council.
+    // The driver these bind to: `start_with(state, question, roster, rounds, roles)`, one
+    // `council_rounds` step per (seat, round, phase) written through `store`, the chairman's
+    // synthesis parsed and validated with ONE retry, and cancel/reconcile settling the steps as
+    // well as the council.
 
     /// Every step of a council, as stored.
     async fn steps_for(state: &crate::state::AppState, id: &str) -> Vec<store::StepRow> {
@@ -3783,7 +3762,7 @@ mod tests {
                 "a seat's ballot keeps only the labels it was shown"
             );
         }
-        // No revise in this packet, whatever the round count.
+        // No revise here, whatever the round count.
         assert!(steps.iter().all(|step| step.phase != store::PHASE_REVISE));
 
         // Every critique prompt shows the two peers' answers and never the reader's own.
@@ -4208,8 +4187,8 @@ mod tests {
         assert_eq!(row.rounds, i64::from(crate::config::DEFAULT_COUNCIL_ROUNDS));
     }
 
-    /// The config is written before the council row exists, so a write that fails can no longer
-    /// strand a `running` council; the helper is what reports it.
+    /// The config is written before the council row exists, so a write that fails cannot strand a
+    /// `running` council; the helper is what reports it.
     #[test]
     fn an_unwritable_mcp_config_is_an_error_not_a_panic() {
         let dir = std::env::temp_dir().join(format!("nucleos-mcp-blocked-{}", std::process::id()));

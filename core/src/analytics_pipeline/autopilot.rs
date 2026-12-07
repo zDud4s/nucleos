@@ -1,6 +1,6 @@
-//! Metric 9, the autopilot (spec analytics-pipeline §6.1 "9. Classificador"): how often the
+//! Metric 9, the autopilot: how often the
 //! classifier and the judge agree with a person, what the judge costs, and which actions were
-//! refused. Current window only; the spec gives this metric no previous figures.
+//! refused. Current window only; this metric has no previous figures.
 //!
 //! `shadow_decisions` and `judge_verdicts` have no `project_id`: the project comes through
 //! `runs`. Both joins are LEFT, so the global figure keeps a decision whose run was deleted.
@@ -52,7 +52,7 @@ pub(crate) const JUDGE_SQL: &str =
 /// The judge's agreement with a person over the window, in the unit the promotion gate counts in:
 /// distinct actions `(tool_name, tool_input_digest)`, by `band`. The arithmetic is
 /// `judge::review`'s `READINESS_SELECT` itself - one fragment for both callers, so this figure and
-/// D11's `readiness_on` cannot drift - and only the window and the project filter are added. The
+/// `readiness_on` cannot drift - and only the window and the project filter are added. The
 /// opposite-band check inside the fragment looks at the project's whole history, as the gate does.
 /// The key does not carry the project, so with no project filter an identical action in two
 /// projects is one action.
@@ -298,7 +298,7 @@ mod tests {
         read(pool, project, window).await.unwrap()
     }
 
-    /// Spec §11: agreement per class across projects, through `runs`, with `AGREE_CASE`'s
+    /// Agreement per class across projects, through `runs`, with `AGREE_CASE`'s
     /// asymmetric rule; unreviewed rows count as pending, not as disagreement.
     #[tokio::test]
     async fn classifier_agreement_aggregates_across_projects_through_runs() {
@@ -523,7 +523,7 @@ mod tests {
         .unwrap();
     }
 
-    /// D11 measures the judge's opinion, not its effect: an allow the cap turned into a question
+    /// The readiness figure measures the judge's opinion, not its effect: an allow the cap turned into a question
     /// still agrees with a person who approved it.
     #[tokio::test]
     async fn a_capped_allow_counts_as_an_agreeing_allow() {
@@ -602,7 +602,7 @@ mod tests {
         );
     }
 
-    /// Spec §11: refused actions by whatever statuses exist, no fixed list.
+    /// Refused actions by whatever statuses exist, no fixed list.
     #[tokio::test]
     async fn refused_actions_group_by_whatever_status_values_exist() {
         let pool = crate::testdb::fresh_pool().await;

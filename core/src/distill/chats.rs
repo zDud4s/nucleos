@@ -1,5 +1,5 @@
 //! Conversations as a distiller source: scope ids of a chat, the window of exchanges one queue row
-//! reads, and the owner's explicit ingestion mark. Spec 2026-10-22 4.1, B8, B14.
+//! reads, and the owner's explicit ingestion mark.
 
 use super::sources::{self, CHAT_KEY};
 use super::{
@@ -215,7 +215,9 @@ pub async fn sweep(
     }
     let idle_before = (now - chrono::Duration::minutes(IDLE_MINUTES)).to_rfc3339();
     let chats: Vec<String> = sqlx::query_scalar(
-        "SELECT chat_id FROM runs
+        // `INDEXED BY`: with no statistics the planner prefers the `status` index and walks every
+        // completed run; the partial index (0351) holds only these candidates, already grouped.
+        "SELECT chat_id FROM runs INDEXED BY runs_chat_exchanges
           WHERE chat_id IS NOT NULL AND mode = 'assistant' AND status = 'completed'
             AND from_relay_id IS NULL AND stdout <> ''
           GROUP BY chat_id
@@ -361,15 +363,7 @@ pub(super) async fn process(
     let known_titles: Vec<String> = if row.project_id.is_empty() {
         Vec::new()
     } else {
-        match sqlx::query_scalar(
-            "SELECT title FROM knowledge
-              WHERE scope_kind = 'project' AND scope_id = ? AND status IN ('active', 'proposed')
-              ORDER BY id DESC LIMIT 50",
-        )
-        .bind(&row.project_id)
-        .fetch_all(pool)
-        .await
-        {
+        match super::known::titles(pool, &row.project_id).await {
             Ok(titles) => titles,
             Err(_) => {
                 fail(pool, row, "db", "reading the chat failed", now).await;

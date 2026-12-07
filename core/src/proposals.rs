@@ -30,8 +30,8 @@ pub struct Proposal {
     pub read_from: Option<String>,
     pub created_at: String,
     pub decided_at: Option<String>,
-    /// Joined in only by `list_skipped_items`; `None` elsewhere means that query did not ask.
-    /// There, `None` means the run or item can no longer be resolved because runs are pruned.
+    /// Joined in by `list_skipped_items` and `list_pending`; `None` elsewhere means that query did
+    /// not ask. Where it is asked, `None` means the run is not a job's, or the run or item can no longer be resolved because runs are pruned.
     pub job_id: Option<i64>,
     pub run_stage: Option<String>,
     pub item_ordinal: Option<i64>,
@@ -69,6 +69,42 @@ pub struct Proposal {
     pub job_low_task: Option<String>,
     #[sqlx(default)]
     pub job_high_task: Option<String>,
+    /// What the classifier said when it parked the line, as `pause_for_approval` stored it. `None`
+    /// on a row written before migration 0311, and from every query but `list_pending`.
+    #[sqlx(default)]
+    pub action_class: Option<String>,
+    #[sqlx(default)]
+    pub culprit_segment: Option<String>,
+    #[sqlx(default)]
+    pub culprit_reason: Option<String>,
+    /// The stored JSON text; `segments` is the same thing parsed, and is what is served.
+    #[sqlx(default)]
+    #[serde(skip)]
+    pub segments_json: Option<String>,
+    #[sqlx(skip)]
+    pub segments: Option<Vec<String>>,
+    /// Where the asking run works, as `list_pending` joins it. All `None` for a pruned run.
+    #[sqlx(default)]
+    pub run_mode: Option<String>,
+    #[sqlx(default)]
+    pub run_title: Option<String>,
+    #[sqlx(default)]
+    pub node_id: Option<String>,
+    #[sqlx(default)]
+    pub branch: Option<String>,
+    #[sqlx(default)]
+    pub worktree_path: Option<String>,
+    #[sqlx(default)]
+    pub project_target: Option<String>,
+}
+
+/// What the classifier concluded about a parked action, to be stored beside the proposal.
+#[derive(Debug, Clone, Default)]
+pub struct ParkContext {
+    pub action_class: Option<String>,
+    pub culprit_segment: Option<String>,
+    pub culprit_reason: Option<String>,
+    pub segments: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -93,12 +129,44 @@ pub async fn create_action_approval(
     reasoning: &str,
     tool_input: Option<&str>,
 ) -> sqlx::Result<i64> {
+    create_action_approval_with_context(
+        pool,
+        run_id,
+        session_id,
+        project_id,
+        tool_name,
+        reasoning,
+        tool_input,
+        &ParkContext::default(),
+    )
+    .await
+}
+
+/// `create_action_approval` that also stores what the classifier said. An empty split is stored as
+/// `NULL`, not `[]`, so "no split" and "not recorded" read the same.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_action_approval_with_context(
+    pool: &SqlitePool,
+    run_id: i64,
+    session_id: Option<&str>,
+    project_id: Option<&str>,
+    tool_name: &str,
+    reasoning: &str,
+    tool_input: Option<&str>,
+    park: &ParkContext,
+) -> sqlx::Result<i64> {
     let now = chrono::Utc::now().to_rfc3339();
+    let segments_json = if park.segments.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&park.segments).ok()
+    };
     let mut transaction = pool.begin().await?;
     let result = sqlx::query(
         "INSERT INTO proposals
-         (kind, status, run_id, session_id, project_id, tool_name, reasoning, tool_input, created_at, decided_at)
-         VALUES ('action-approval', 'pending', ?, ?, ?, ?, ?, ?, ?, NULL)",
+         (kind, status, run_id, session_id, project_id, tool_name, reasoning, tool_input, created_at,
+          decided_at, action_class, culprit_segment, culprit_reason, segments_json)
+         VALUES ('action-approval', 'pending', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
     )
     .bind(run_id)
     .bind(session_id)
@@ -107,6 +175,10 @@ pub async fn create_action_approval(
     .bind(reasoning)
     .bind(tool_input)
     .bind(&now)
+    .bind(&park.action_class)
+    .bind(&park.culprit_segment)
+    .bind(&park.culprit_reason)
+    .bind(&segments_json)
     .execute(&mut *transaction)
     .await?;
     let proposal_id = result.last_insert_rowid();
@@ -128,38 +200,31 @@ pub async fn create_action_approval(
 
 /// An action the injection barrier refused, kept where a person can read it.
 ///
-/// The fifth `kind`, and it exists because of what `approve` means. §6 closes acting tools once a
-/// turn has read a stranger's words — which is every turn that did any research.
-/// Until this row existed the refusal was the end of the line: the model was stopped and the owner
-/// never learned what it had wanted to do, so a turn could spend an afternoon finding the right
-/// answer and have no way to say so.
+/// The fifth `kind`, and it exists because of what `approve` means: acting tools close once a turn
+/// has read a stranger's words, which is every turn that did any research. This row lets the owner
+/// learn what the model wanted to do.
 ///
-/// **Not `action-approval`, and the reason is mechanical rather than aesthetic.** Approving one of
-/// those calls `runs::resume_approved_run`, which looks up a live worktree for the paused run and
-/// answers `NotResumable` without one. A chat turn has no worktree and was never paused — it was
-/// denied and carried on. Filed as an action approval, this would appear under a button that cannot
-/// work, which is worse than appearing under none.
+/// **Not `action-approval`, and the reason is mechanical.** Approving one of those calls
+/// `runs::resume_approved_run`, which looks up a live worktree for the paused run and answers
+/// `NotResumable` without one. A chat turn has no worktree and was never paused — it was denied and
+/// carried on. Filed as an action approval, this would appear under a button that cannot work.
 ///
-/// So nothing resumes here either, exactly as for [`create_skipped_item`]. What the record buys is
-/// that somebody finds out: they do the thing themselves, or they ask again, and the new
-/// turn starts clean and may act. The door is a person, not a button.
+/// So nothing resumes here either, exactly as for [`create_skipped_item`]. Somebody does the thing
+/// themselves, or asks again, and the new turn starts clean and may act. The door is a person, not
+/// a button.
 ///
-/// **`read_from` is what makes that door usable rather than merely open.** Deciding whether to do
-/// the thing yourself means deciding whether the idea was the agent's or the page's, and the row
-/// could not answer that: it said what was going to happen and never where it came from. An email
-/// to accounts asking for the bank details to change reads identically either way. It is a copy and
-/// not a join because `runs` rows are pruned, and `None` means nothing was recorded — which is the
-/// normal state for the OTHER refusal this kind carries, where a turn was stopped for whose work
-/// it is rather than for anything it read.
+/// **`read_from` is what makes that door usable.** Deciding whether to do the thing yourself means
+/// deciding whether the idea was the agent's or the page's (an email to accounts asking for the
+/// bank details to change reads identically either way). It is a copy and not a join because `runs`
+/// rows are pruned, and `None` means nothing was recorded — the normal state for the OTHER refusal
+/// this kind carries, where a turn was stopped for whose work it is rather than for anything it
+/// read.
 ///
-/// **`project_id` is the run's, read inside the INSERT.** Until 2026-09-14 the row carried none,
-/// although every refusal names its run and a run knows its project: job 26 on 2026-09-13 left six
-/// of them, job 27 the next day one, and nothing could say which project any of them belonged to.
-/// A subquery rather than a ninth argument, because every caller holds the run id and nothing else,
-/// and an argument is one more thing a caller can get wrong. A run with no project — a chat, a
-/// department — leaves it NULL, which is the truth about it. Carrying a project is what
-/// put this kind in reach of the per-project WIP brake, which is why `wip::open_proposals_term` now
-/// names it among the kinds it does not count.
+/// **`project_id` is the run's, read inside the INSERT.** A subquery rather than a ninth argument,
+/// because every caller holds the run id and nothing else, and an argument is one more thing a
+/// caller can get wrong. A run with no project — a chat, a department — leaves it NULL. Carrying a
+/// project is what put this kind in reach of the per-project WIP brake, which is why
+/// `wip::open_proposals_term` names it among the kinds it does not count.
 pub async fn create_refused_action(
     pool: &SqlitePool,
     run_id: i64,
@@ -231,9 +296,8 @@ pub async fn list_refused_actions(pool: &SqlitePool) -> sqlx::Result<Vec<Proposa
 ///
 /// `tool_input` carries what the item was about to do when it asked, so a person reading this in the
 /// morning can tell an item worth picking up from one worth dropping. **Resuming from it is
-/// deliberately out of scope for v1** — the tree has moved under it by then, which is the same class
-/// of risk as a catch-up run and deserves the same deliberate decision, taken with a real case in
-/// hand rather than now.
+/// deliberately unsupported** — the tree has moved under it by then, the same class of risk as a
+/// catch-up run.
 pub async fn create_skipped_item(
     pool: &SqlitePool,
     run_id: i64,
@@ -318,9 +382,8 @@ pub async fn create_contact_merge(
 
 /// A proposal to set aside time for a message that needs work.
 ///
-/// The third kind this table carries, and the second that touches no run at all. It exists because
-/// the `action` triage class — "needs something, but not today" — had nowhere to go: the agent can
-/// see that a message needs an hour and could not previously say so anywhere durable.
+/// The third kind this table carries, and the second that touches no run at all. It is where the
+/// `action` triage class — "needs something, but not today" — goes.
 ///
 /// The agent never writes the event itself. This row is the whole mechanism: a human approves, and
 /// only then does `calendar_events` gain a row. That keeps the roadmap's "draft yes, send never"
@@ -430,7 +493,7 @@ pub async fn create_github_action(
 /// The fifth `kind`, the third that touches no run, and the first that is filed by an agent about
 /// an action the AGENT will not perform. Approving it does not resume anything and does not act:
 /// it marks the proposal, and `team_tick` picks the action up on its next pass. That separation is
-/// the point — see `team::execute_due_actions` and the design's #7.
+/// the point — see `team::execute_due_actions`.
 ///
 /// **Written inside the caller's transaction, on purpose.** `team.rs` writes the `team_actions` row
 /// and this proposal together or writes neither: an action with no proposal is an action nobody
@@ -479,9 +542,8 @@ pub async fn create_team_action_in_transaction(
 /// A director found a gap in its roster and is asking for somebody to fill it.
 ///
 /// The sixth `kind`, and the third application of the shape `create_calendar_event` established:
-/// the agent never writes the `agents` row. A catalogue that a director could write into directly
-/// would be permanent house staff created from a sentence a model wrote mid-round, and in a month
-/// nobody knows who is who — which is the problem the catalogue was built to solve.
+/// the agent never writes the `agents` row. A catalogue a director could write into directly
+/// would hold permanent staff created from a sentence a model wrote mid-round.
 ///
 /// **Not a `GRANTABLE_ACTIONS` entry**, deliberately, for the reason `list_skipped_items` gives
 /// about sharing a door: approving an action means *do that*, approving a recruitment means *keep
@@ -536,16 +598,34 @@ pub async fn create_agent_recruit(
     Ok(proposal_id)
 }
 
+/// A project as a wheel request names it: `&str`, or `Option<&str>` where `None` is no project.
+pub trait WheelProject {
+    fn project(&self) -> Option<&str>;
+}
+
+impl WheelProject for &str {
+    fn project(&self) -> Option<&str> {
+        Some(self)
+    }
+}
+
+impl WheelProject for Option<&str> {
+    fn project(&self) -> Option<&str> {
+        *self
+    }
+}
+
 /// Everything a wheel request has to say, as one value.
 ///
 /// A struct rather than seven arguments, and the grouping is not only length: three of these are
 /// `&str` and one of them is the thing the person will read and decide on. Two same-typed arguments
 /// swapped in a call would compile, and the swap that mattered would put the wrong host in the
-/// dialogue — which is exactly the failure spec §5.2's measures exist to prevent.
+/// dialogue — exactly the confused-deputy failure the dialogue facts below exist to prevent.
 #[derive(Debug, Clone, Copy)]
-pub struct WheelAsk<'a> {
+pub struct WheelAsk<'a, P = &'a str> {
     pub run_id: Option<i64>,
-    pub project_id: &'a str,
+    /// `&str` or `Option<&str>`; `None` is a session with no project and is stored as NULL.
+    pub project_id: P,
     /// The row in `browser_sessions` this is about.
     pub session_id: i64,
     pub requested_url: &'a str,
@@ -555,18 +635,17 @@ pub struct WheelAsk<'a> {
     pub reasoning: &'a str,
 }
 
-/// An agent hit a wall and is asking for the wheel (spec §4.4 rule 3).
+/// An agent hit a wall and is asking for the wheel.
 ///
-/// It lands here and not in `attention.rs` for a reason the spec calls out by name: that module is
-/// the owner-presence brake, and what it holds expires in two minutes — the exact opposite of what
-/// this needs. A wheel request has to survive the shell being closed, the run ending, and the person
-/// going away for a day. **It never expires**, because §4.4 rule 2 says the wheel does not come back
-/// by time; only a person decides.
+/// It lands here and not in `attention.rs`: that module is the owner-presence brake, and what it
+/// holds expires in two minutes — the opposite of what this needs. A wheel request has to survive
+/// the shell being closed, the run ending, and the person going away for a day. **It never
+/// expires**: the wheel does not come back by time; only a person decides.
 ///
 /// # What goes into `tool_input`, and why each field is there
 ///
-/// The three measures of spec §5.2 against the confused deputy are all dialogue content, and this is
-/// where the dialogue gets its facts:
+/// The measures against the confused deputy are all dialogue content, and this is where the
+/// dialogue gets its facts:
 ///
 /// - `origin` is the **complete and literal** origin, in the punycode form the policy stored, never
 ///   abbreviated. `xn--exemp1o-...` is the information; prettifying it is the attack.
@@ -575,7 +654,10 @@ pub struct WheelAsk<'a> {
 ///   only way for a person to tell is to be shown both.
 /// - `session_id` is the row in `browser_sessions`, so accepting can find the session without the
 ///   caller naming it — and so a proposal cannot be pointed at a different session after the fact.
-pub async fn create_wheel_request(pool: &SqlitePool, ask: WheelAsk<'_>) -> sqlx::Result<i64> {
+pub async fn create_wheel_request(
+    pool: &SqlitePool,
+    ask: WheelAsk<'_, impl WheelProject>,
+) -> sqlx::Result<i64> {
     let WheelAsk {
         run_id,
         project_id,
@@ -585,6 +667,7 @@ pub async fn create_wheel_request(pool: &SqlitePool, ask: WheelAsk<'_>) -> sqlx:
         origin,
         reasoning,
     } = ask;
+    let project_id: Option<&str> = project_id.project();
     let now = chrono::Utc::now().to_rfc3339();
     let tool_input = serde_json::json!({
         "session_id": session_id,
@@ -802,12 +885,41 @@ pub async fn count_pending(pool: &SqlitePool) -> sqlx::Result<usize> {
 }
 
 pub async fn list_pending(pool: &SqlitePool) -> sqlx::Result<Vec<Proposal>> {
+    let mut rows = list_pending_rows(pool).await?;
+    for row in &mut rows {
+        row.segments = row
+            .segments_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok());
+    }
+    Ok(rows)
+}
+
+/// The worktree a run works in: its own, else its node's, else its job's, whichever is still live.
+const LIVE_WORKTREE: &str = "SELECT {col} FROM worktrees w
+         WHERE w.removed_at IS NULL
+           AND ((w.owner_kind = 'run' AND w.owner_id = r.id)
+             OR (w.owner_kind = 'item' AND w.owner_id = r.item_id)
+             OR (w.owner_kind = 'job' AND w.owner_id = r.job_id))
+         ORDER BY CASE w.owner_kind WHEN 'run' THEN 0 WHEN 'item' THEN 1 ELSE 2 END LIMIT 1";
+
+async fn list_pending_rows(pool: &SqlitePool) -> sqlx::Result<Vec<Proposal>> {
+    let worktree_path = LIVE_WORKTREE.replace("{col}", "w.path");
+    let worktree_branch = LIVE_WORKTREE.replace("{col}", "w.branch");
+    let worktree_root = LIVE_WORKTREE.replace("{col}", "w.project_root");
     sqlx::query_as::<_, Proposal>(sqlx::AssertSqlSafe(format!(
         // LEFT so a pruned run still lists. The prompt is cut to its opening, which is where a
         // task says what it is; the steps are the last few, each detail cut to a line or two.
         "SELECT p.id, p.kind, p.status, p.run_id, p.session_id, p.project_id, p.tool_name,
                 p.reasoning, p.tool_input, p.read_from, p.created_at, p.decided_at,
-                NULL AS job_id, NULL AS run_stage, NULL AS item_ordinal, NULL AS item_description,
+                r.job_id AS job_id, NULL AS run_stage, NULL AS item_ordinal, NULL AS item_description,
+                p.action_class, p.culprit_segment, p.culprit_reason, p.segments_json,
+                r.mode AS run_mode,
+                COALESCE(n.description, substr(r.prompt, 1, 120)) AS run_title,
+                n.node_id AS node_id,
+                ({worktree_branch}) AS branch,
+                ({worktree_path}) AS worktree_path,
+                COALESCE(j.project_root, ({worktree_root})) AS project_target,
                 r.status AS run_status, r.cwd AS run_cwd, substr(r.prompt, 1, 600) AS run_prompt,
                 CASE WHEN json_valid(r.tools_used) THEN (
                     SELECT json_group_array(json_object(
@@ -820,6 +932,8 @@ pub async fn list_pending(pool: &SqlitePool) -> sqlx::Result<Vec<Proposal>> {
                 ) END AS run_recent
          FROM proposals p
          LEFT JOIN runs r ON r.id = p.run_id
+         LEFT JOIN job_nodes n ON n.id = r.item_id
+         LEFT JOIN jobs j ON j.id = r.job_id
          WHERE {PENDING_APPROVAL_WHERE}
          ORDER BY p.id ASC"
     )))
@@ -869,9 +983,8 @@ const DISMISSABLE_KINDS: [&str; 2] = ["skipped-item", "refused-action"];
 
 /// Puts a skipped item away once it has been read.
 ///
-/// Without it the listing above only ever grows: nothing else moves a `skipped-item` off `pending`,
-/// so a week of night jobs would bury the one item that mattered, and a list that cannot be cleared
-/// stops being read — which is the same outcome as having no route at all, arrived at more slowly.
+/// Nothing else moves a `skipped-item` off `pending`, so without this the listing above only ever
+/// grows and a list that cannot be cleared stops being read.
 ///
 /// `dismissed`, not `rejected` or `approved`: neither of those is true. Nothing was proposed, so
 /// there is nothing to refuse, and nothing runs on the way out — where `reject_proposal` also
@@ -894,10 +1007,10 @@ pub async fn dismiss_skipped_item(pool: &SqlitePool, id: i64) -> Result<(), Reje
 
 /// Add a line to a proposal's history without changing its status.
 ///
-/// For the case spec §4.4a describes: a wheel request that was accepted and whose window then failed
-/// to open. The proposal is no longer pending, so `transition` cannot carry the news, and the person
-/// needs to be told why the window they asked for is not there. The event is written with the same
-/// status on both sides, which is what says "nothing was decided here, something happened".
+/// For a wheel request that was accepted and whose window then failed to open. The proposal is no
+/// longer pending, so `transition` cannot carry the news, and the person needs to be told why the
+/// window is not there. The event is written with the same status on both sides, which says
+/// "nothing was decided here, something happened".
 pub async fn note(pool: &SqlitePool, id: i64, note: &str) -> sqlx::Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     let Some(proposal) = get(pool, id).await? else {
@@ -970,13 +1083,11 @@ pub async fn transition_in_transaction(
     Ok(true)
 }
 
-/// Spec A D14 (2026-09-26-autopilot-modo-juiz-design.md): the approval a stopped run was waiting
-/// on, closed by nobody's decision.
+/// The approval a stopped run was waiting on, closed by nobody's decision.
 ///
-/// `expired` and not `rejected`, and the difference is what made the owner's answers useless as a
-/// label: measured on 2026-09-27, the 20 rejections in the ledger were the owner clearing proposals
-/// of runs that had already stopped, and read as "this action, no" they scored an AUC of 0.48. A
-/// rejection has to mean the action; a run that went away means nothing about it.
+/// `expired` and not `rejected`: rejections are used as labels ("this action, no"), and owners
+/// clearing proposals of runs that had already stopped would poison them. A rejection has to mean
+/// the action; a run that went away means nothing about it.
 ///
 /// The status column has no CHECK (`0010_proposals.sql`), so this needs no migration. Guarded on
 /// `pending` like `transition`, so an answer that landed first keeps the last word.
@@ -998,8 +1109,8 @@ pub async fn expire_for_run(pool: &SqlitePool, run_id: i64, note: &str) -> sqlx:
 }
 
 /// The same close, at startup, for approvals whose run is no longer waiting on them — rows a
-/// release or a job cancel left before `expire_for_run` existed, or that a crash left between the
-/// run's status write and the proposal's.
+/// release or a job cancel left, or that a crash left between the run's status write and the
+/// proposal's.
 pub async fn expire_orphaned_approvals(pool: &SqlitePool) -> sqlx::Result<u64> {
     let now = chrono::Utc::now().to_rfc3339();
     let mut transaction = pool.begin().await?;
@@ -1052,9 +1163,9 @@ pub async fn reject_proposal(pool: &SqlitePool, id: i64) -> Result<(), RejectErr
         return Err(RejectError::NotPending);
     }
     // `transition` is a compare-and-set and returns false when the proposal is no longer pending.
-    // Discarding that answered 204 No Content to a rejection that had lost the race to a concurrent
-    // approve: the user was told their refusal landed while the resume run was already executing
-    // the action they refused. Report the loss instead of hiding it.
+    // Ignoring that would answer 204 to a rejection that lost the race to a concurrent approve,
+    // telling the user their refusal landed while the resume run executes the action they refused.
+    // Report the loss instead of hiding it.
     if !transition(pool, id, "rejected", "rejected by user").await? {
         return Err(RejectError::NotPending);
     }
@@ -1110,25 +1221,22 @@ pub async fn grant_action(
 /// `=` never matches NULL, so a pre-0055 grant — minted under the tool_input rule, unable to say
 /// which class it stood for — authorizes nothing at all.
 ///
-/// The §8.4 invariant is unchanged: this never lifts a `deny`, because the caller only reaches it
-/// for a `pending_approval`.
+/// Invariant: this never lifts a `deny`, because the caller only reaches it for a
+/// `pending_approval`.
 ///
 /// `queued_request_id IS NULL` excludes the rows that record a TAKEOVER (migration 0054) rather than
-/// an authorization, and the class rule is what makes that exclusion matter more than it did. A
-/// takeover row was already forbidden to authorize the one action it names; covering a class for the
-/// rest of the run, it would authorize an open-ended number of them — every merge the run cared to
-/// attempt, off the back of a row minted to say the queue had taken merging away from it.
+/// an authorization. Covering a class for the rest of the run, a takeover row would authorize an
+/// open-ended number of actions — every merge the run cared to attempt, off the back of a row
+/// minted to say the queue had taken merging away from it.
 /// The authorization this run was resumed with and never used, if there is one.
 ///
 /// A resume exists to carry out one action a human agreed to. `grant_covers_class` stamps
 /// `consumed_at` the first time that action is attempted, so a grant still NULL when the run reaches
 /// its end says the run finished without ever doing the thing it was resumed for.
 ///
-/// **Measured 2026-08-17** (`.ai/eval/ABLATION.md`, T1×H3): two resumed runs refused the instruction
-/// they were given, answered with a question nobody was there to read, and were recorded
-/// `completed`, `exit_code: 0`, `gate_status: passed` — the gate green precisely because the tree was
-/// untouched. The run that did continue (900270) consumed its grant; the two that did not never
-/// touched it. The distinction the record was missing is already in this table.
+/// A resumed run can refuse the instruction it was given, ask a question nobody reads, and still be
+/// recorded `completed`, `exit_code: 0`, `gate_status: passed` — green precisely because the tree
+/// was untouched. A run that continued consumed its grant; one that did not never touched it.
 ///
 /// A takeover row (`queued_request_id IS NOT NULL`) authorizes nothing and is never consumed by
 /// design, so it is excluded — otherwise every queued merge would report itself as work not done.
@@ -1166,7 +1274,7 @@ pub async fn grant_covers_class(
     Ok(result.rows_affected() == 1)
 }
 
-/// Spec B D12: the key a person's "not this action" is stored under — SHA-256 of the tool's name
+/// The key a person's "not this action" is stored under — SHA-256 of the tool's name
 /// and of what the action DOES, not of every byte the agent sent. The input arrives as the hook
 /// serialises it (`payload.tool_input.to_string()`), which is the same text `pause_for_approval`
 /// stores on the proposal, so the decline and the hook start from the same bytes.
@@ -1175,8 +1283,7 @@ pub async fn grant_covers_class(
 /// is the input without its `description` key, as canonical JSON (`serde_json` is built without
 /// `preserve_order`, so `Value`'s map is a `BTreeMap` and `to_string()` writes sorted keys). The
 /// agent rewrites `description` on every attempt ("Push the branch", then "Push again"), so a
-/// hash over it would almost never match a real retry — the same reason spec A's judge strips it
-/// before asking. An input that is not JSON is hashed as it came. A unit separator between name
+/// hash over it would almost never match a real retry (the judge strips it for the same reason). An input that is not JSON is hashed as it came. A unit separator between name
 /// and key, so no split of the two can produce another pair's bytes.
 pub fn action_hash(tool_name: &str, tool_input: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -1202,7 +1309,7 @@ fn action_key(tool_name: &str, tool_input: &str) -> String {
     value.to_string()
 }
 
-/// Spec B D12: records the decline inside the transaction that continues the run. `OR IGNORE`
+/// Records the decline inside the transaction that continues the run. `OR IGNORE`
 /// because the only way to meet the UNIQUE is a second decline of the same action in the same
 /// lineage, and the mark it would write is the one already there.
 pub async fn record_declined_action_on(
@@ -1225,7 +1332,7 @@ pub async fn record_declined_action_on(
     Ok(())
 }
 
-/// Spec B D12: whether a person already declined this exact action in this lineage. One read by
+/// Whether a person already declined this exact action in this lineage. One read by
 /// the unique index, on the hook's path. The same `action_hash` as the decline, so a retry whose
 /// `description` changed is still the same action.
 pub async fn declined_in_lineage(
@@ -1251,12 +1358,11 @@ pub async fn declined_in_lineage(
 /// identically however many times a run asks. A run that gets a different answer on its second
 /// attempt would be one that could wait out the refusal.
 ///
-/// Keyed on the exact `tool_input`, and deliberately NOT moved to the class key that `action_grants`
-/// otherwise took (migration 0055). The two keys answer different questions. A class is the right
-/// scope for "what did the human agree to", because they agreed to a kind of action. It is the wrong
-/// scope for "where did this action go": one merge was queued as one request, and answering for the
-/// whole class would tell a run attempting a SECOND merge that it is already queued as #77 when
-/// nothing of the sort happened — sending it on believing work is in hand that nobody has.
+/// Keyed on the exact `tool_input`, and deliberately NOT on the class key that `action_grants`
+/// uses (migration 0055). A class is the right scope for "what did the human agree to", because
+/// they agreed to a kind of action. It is the wrong scope for "where did this action go": one
+/// merge was queued as one request, and answering for the whole class would tell a run attempting
+/// a SECOND merge that it is already queued when nothing of the sort happened.
 ///
 /// **The two must never both match the same row**, which is what the `IS NULL` / `IS NOT NULL` pair
 /// buys: the row minted to record the takeover would otherwise be a grant authorising the very
@@ -1310,8 +1416,7 @@ mod tests {
         (run_id, proposal_id)
     }
 
-    /// Spec B D12: rejecting still ends the run; only the new door continues it. A regression
-    /// guard: it passes before the door exists.
+    /// Rejecting still ends the run; only the decline door continues it.
     #[tokio::test]
     async fn rejecting_still_ends_the_run() {
         let pool = test_pool().await;
@@ -1343,7 +1448,7 @@ mod tests {
         assert_eq!(status, "cancelled");
     }
 
-    /// Spec B D12 (plan review 2026-09-27): the agent rewrites `description` on every attempt,
+    /// The agent rewrites `description` on every attempt,
     /// so the mark ignores it — for a shell tool only the command counts, for any other tool the
     /// input without `description`, whatever the key order.
     #[test]
@@ -1383,7 +1488,7 @@ mod tests {
         );
     }
 
-    /// Spec A D14: a run released while it waited leaves no pending approval behind, and the
+    /// A run released while it waited leaves no pending approval behind, and the
     /// event log says why it closed.
     #[tokio::test]
     async fn a_released_run_expires_its_pending_approval() {
@@ -1440,9 +1545,9 @@ mod tests {
 
     /// The distinction the run record was missing: resumed and acted, against resumed and did not.
     ///
-    /// Both runs end `completed` with exit 0, and no field on `runs` separates them. This one does,
-    /// and it was already being written — `grant_covers_class` stamps `consumed_at` on the first
-    /// attempt, so a grant still NULL at the end is a resume that never carried out its work.
+    /// Both runs end `completed` with exit 0, and no field on `runs` separates them. The grant does:
+    /// `grant_covers_class` stamps `consumed_at` on the first attempt, so a grant still NULL at the
+    /// end is a resume that never carried out its work.
     #[tokio::test]
     async fn a_grant_the_resumed_run_never_used_is_reported_and_one_it_used_is_not() {
         let pool = test_pool().await;
@@ -1667,6 +1772,115 @@ mod tests {
 
     /// An approval is decided on what the action is for, so the queue carries the run behind it:
     /// its state, its directory, how its prompt opens, and its last three steps in order.
+    #[tokio::test]
+    async fn a_parked_line_stores_its_culprit_and_lists_it_with_the_run_context() {
+        let pool = test_pool().await;
+        sqlx::query(
+            "INSERT INTO jobs (id, project_id, project_root, status, max_items, created_at)
+             VALUES (7, 'p', 'C:/repo', 'implementing', 3, '2026-11-12T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO job_nodes (id, job_id, node_id, ordinal, description, status)
+             VALUES (5, 7, 'implement', 1, 'wire the store', 'running')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let run_id = sqlx::query(
+            "INSERT INTO runs (project_id, prompt, status, mode, created_at, job_id, item_id)
+             VALUES ('p', 'do it', 'awaiting_approval', 'worktree', '2026-11-12T00:00:00Z', 7, 5)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        sqlx::query(
+            "INSERT INTO worktrees (owner_kind, owner_id, project_id, project_root, path, branch, created_at)
+             VALUES ('job', 7, 'p', 'C:/repo', 'C:/repo/.wt/job-7', 'job/7', '2026-11-12T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let park = ParkContext {
+            action_class: Some("git-push".into()),
+            culprit_segment: Some("git push origin main".into()),
+            culprit_reason: Some("pushes to a remote".into()),
+            segments: vec!["cargo fmt".into(), "git push origin main".into()],
+        };
+
+        create_action_approval_with_context(
+            &pool,
+            run_id,
+            Some("s"),
+            Some("p"),
+            "Bash",
+            "held",
+            None,
+            &park,
+        )
+        .await
+        .unwrap();
+
+        let listed = list_pending(&pool).await.unwrap();
+        let json = serde_json::to_value(&listed[0]).unwrap();
+        assert_eq!(json["action_class"], "git-push");
+        assert_eq!(json["culprit_segment"], "git push origin main");
+        assert_eq!(json["culprit_reason"], "pushes to a remote");
+        assert_eq!(
+            json["segments"],
+            serde_json::json!(["cargo fmt", "git push origin main"])
+        );
+        assert_eq!(json["run_mode"], "worktree");
+        assert_eq!(json["run_title"], "wire the store");
+        assert_eq!(json["job_id"], 7);
+        assert_eq!(json["node_id"], "implement");
+        assert_eq!(json["branch"], "job/7");
+        assert_eq!(json["worktree_path"], "C:/repo/.wt/job-7");
+        assert_eq!(json["project_target"], "C:/repo");
+        assert!(json.get("segments_json").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_old_row_lists_with_nulls_for_the_new_fields() {
+        let pool = test_pool().await;
+        let run_id = sqlx::query(
+            "INSERT INTO runs (project_id, prompt, status, mode, created_at)
+             VALUES ('p', 'old', 'awaiting_approval', 'worktree', '2026-09-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        sqlx::query(
+            "INSERT INTO proposals (kind, status, run_id, tool_name, reasoning, created_at)
+             VALUES ('action-approval', 'pending', ?, 'Bash', 'old', '2026-09-01T00:00:00Z')",
+        )
+        .bind(run_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let listed = list_pending(&pool).await.unwrap();
+        let json = serde_json::to_value(&listed[0]).unwrap();
+
+        for field in [
+            "action_class",
+            "culprit_segment",
+            "culprit_reason",
+            "segments",
+            "job_id",
+            "node_id",
+            "branch",
+            "worktree_path",
+            "project_target",
+        ] {
+            assert!(json[field].is_null(), "{field} should be null: {json}");
+        }
+    }
+
     #[tokio::test]
     async fn the_approval_queue_says_what_the_run_was_doing() {
         let pool = test_pool().await;
@@ -1899,10 +2113,8 @@ mod tests {
 
     /// A refusal names the project of the run that hit it, and no project when that run had none.
     ///
-    /// Job 26 on 2026-09-13 left six refused actions and not one said which project it belonged to,
-    /// although each named its run and every run of that job named the project. The second half is
-    /// the case that must not be invented: a chat's run has no project, and neither does its
-    /// refusal.
+    /// The second half is the case that must not be invented: a chat's run has no project, and
+    /// neither does its refusal.
     #[tokio::test]
     async fn a_refused_action_belongs_to_its_runs_project_and_to_none_without_one() {
         let pool = test_pool().await;

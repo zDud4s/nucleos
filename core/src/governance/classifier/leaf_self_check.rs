@@ -1,0 +1,238 @@
+//! The self-check a tree leaf may run before closing, each form wrapped by
+//! `python scripts/heavy.py`: the formatter, the invariant checker and (only with the setting on)
+//! a crate check. PURE form checks plus one comparison of the scripts with the main checkout's
+//! copies.
+
+use std::path::Path;
+
+use super::shell_shape::program_name;
+use super::write_guards::{heavy_wrapper_arguments, main_checkout_of, split_first_token};
+
+/// PURE: whether `command` is exactly one of the self-check forms, each wrapped by
+/// `python scripts/heavy.py`: `cargo fmt -p <crate>`, `python scripts/check_invariants.py`, and
+/// (only with `self_check`) `cargo check -p <crate> --tests`. Any metacharacter, quote or other
+/// shape is `false`. Script trust is `leaf_self_check_scripts_intact`'s job.
+pub fn leaf_self_check_form(command: &str, self_check: bool) -> bool {
+    // Harmless dressing (`timeout N`, `2>&1`, `| tail -N`, `; echo rc=$?`) is parsed as whole
+    // pieces, so the core below still sees no metacharacter.
+    let mut pieces = command.split(';');
+    let main = pieces.next().unwrap_or("");
+    let dressing_ok = pieces.all(|piece| {
+        let words: Vec<&str> = piece.split_whitespace().collect();
+        matches!(
+            words.as_slice(),
+            ["echo", "rc=$?"] | ["git", "status"] | ["git", "status", "--short" | "-s"]
+        )
+    });
+    if !dressing_ok {
+        return false;
+    }
+    let is_count = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit());
+    let mut stages = main.split('|');
+    let core = stages.next().unwrap_or("");
+    let cut_ok = match (stages.next(), stages.next()) {
+        (None, _) => true,
+        (Some(cut), None) => {
+            let words: Vec<&str> = cut.split_whitespace().collect();
+            match words.as_slice() {
+                ["tail" | "head", n] => n.strip_prefix('-').is_some_and(is_count),
+                ["tail" | "head", "-n", n] => is_count(n),
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    if !cut_ok {
+        return false;
+    }
+    let mut core_words: Vec<&str> = core.split_whitespace().collect();
+    if core_words.last() == Some(&"2>&1") {
+        core_words.pop();
+    }
+    if core_words.first() == Some(&"timeout") && core_words.get(1).is_some_and(|n| is_count(n)) {
+        core_words.drain(..2);
+    }
+    leaf_self_check_core(&core_words.join(" "), self_check)
+}
+
+/// PURE: the bare wrapped form, with no dressing around it. See `leaf_self_check_form`.
+fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
+    const FORBIDDEN: &[char] = &[
+        ';', '|', '&', '<', '>', '$', '`', '\n', '\r', '(', ')', '{', '}', '*', '?', '~', '!', '#',
+        '\'', '"',
+    ];
+    if command.contains(FORBIDDEN) {
+        return false;
+    }
+    let script_is = |token: &str, name: &str| {
+        let token = token.replace('\\', "/");
+        token.strip_prefix("./").unwrap_or(&token) == name
+    };
+    let is_python = |token: &str| {
+        let program = program_name(token).to_ascii_lowercase();
+        program.starts_with("python") || program == "py"
+    };
+    let Some((program, rest)) = split_first_token(command) else {
+        return false;
+    };
+    let Some((script, rest)) = split_first_token(rest) else {
+        return false;
+    };
+    if !is_python(&program) || !script_is(&script, "scripts/heavy.py") {
+        return false;
+    }
+    let Some(wrapped) = heavy_wrapper_arguments(rest) else {
+        return false;
+    };
+    let words: Vec<&str> = wrapped.split_whitespace().collect();
+    let crate_name_ok = |name: &str| {
+        !name.starts_with('-')
+            && !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    match words.as_slice() {
+        ["cargo", "fmt", "-p", name] => crate_name_ok(name),
+        ["cargo", "check", "-p", name, "--tests"] => self_check && crate_name_ok(name),
+        [py, script] => is_python(py) && script_is(script, "scripts/check_invariants.py"),
+        _ => false,
+    }
+}
+
+/// Whether the scripts a self-check would run are byte-identical to the main checkout's, or else
+/// the copy the tree inherited from the trunk (see `inherited_from_trunk`); the worktree's copy
+/// could have been rewritten by the run: the broker, every `heavy_*` module it
+/// imports, directly or through another, and the checker, route index gate and module map fixer
+/// when `command` names them (the fixer loads the checker, so naming it compares both). A
+/// `heavy_*.py` nothing imports is not run, so it is not compared: the main checkout may sit on a branch that
+/// changed one. Any failure to resolve or read is `false`.
+pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
+    let Some(main) = main_checkout_of(cwd) else {
+        return false;
+    };
+    let Some(tree) = cwd.ancestors().find(|a| a.join(".git").exists()) else {
+        return false;
+    };
+    let (main_scripts, tree_scripts) = (Path::new(&main).join("scripts"), tree.join("scripts"));
+    let mut names = vec!["heavy.py".to_owned()];
+    let fixes_map = command.contains("fix_module_map");
+    if fixes_map {
+        names.push("fix_module_map.py".to_owned());
+    }
+    if fixes_map || command.contains("check_invariants") {
+        names.push("check_invariants.py".to_owned());
+    }
+    if command.contains("route_index_gate") {
+        names.push("route_index_gate.py".to_owned());
+    }
+    // The list grows while it is walked, so an imported module's own imports are compared too.
+    let mut next = 0;
+    while let Some(name) = names.get(next) {
+        let (Ok(a), Ok(b)) = (
+            std::fs::read(main_scripts.join(name)),
+            std::fs::read(tree_scripts.join(name)),
+        ) else {
+            return false;
+        };
+        if a != b && !inherited_from_trunk(tree, Path::new(&main), name, &b) {
+            return false;
+        }
+        for import in heavy_imports(&String::from_utf8_lossy(&b)) {
+            if !names.contains(&import) {
+                names.push(import);
+            }
+        }
+        next += 1;
+    }
+    true
+}
+
+/// Whether the tree's copy of `scripts/<name>` (`tree_bytes`) is the one it inherited from the
+/// trunk: unmodified in its working tree relative to its own HEAD, and equal to the blob at the
+/// merge-base of the tree's HEAD and the main checkout's HEAD. That admits a tree cut before the
+/// trunk changed the script, and refuses a script the leaf edited or committed a change to. Any git
+/// failure is `false`.
+fn inherited_from_trunk(tree: &Path, main: &Path, name: &str, tree_bytes: &[u8]) -> bool {
+    let path = format!("scripts/{name}");
+    let Some(clean) = git_stdout(tree, &["status", "--porcelain", "--", &path]) else {
+        return false;
+    };
+    if !clean.stdout.is_empty() {
+        return false;
+    }
+    let (Some(tree_head), Some(main_head)) = (
+        git_stdout(tree, &["rev-parse", "HEAD"]),
+        git_stdout(main, &["rev-parse", "HEAD"]),
+    ) else {
+        return false;
+    };
+    let (tree_head, main_head) = (text_of(&tree_head), text_of(&main_head));
+    if tree_head.is_empty() || main_head.is_empty() {
+        return false;
+    }
+    let Some(base) = git_stdout(tree, &["merge-base", &tree_head, &main_head]) else {
+        return false;
+    };
+    let base = text_of(&base);
+    if base.is_empty() {
+        return false;
+    }
+    git_stdout(tree, &["show", &format!("{base}:{path}")])
+        .is_some_and(|blob| blob.stdout == tree_bytes)
+}
+
+/// The captured stdout of a successful git run.
+struct GitOut {
+    stdout: Vec<u8>,
+}
+
+fn text_of(out: &GitOut) -> String {
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Runs `git -C <dir> <args>` synchronously with the repository-redirecting environment cleared;
+/// `None` when it cannot start or exits non-zero.
+fn git_stdout(dir: &Path, args: &[&str]) -> Option<GitOut> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    output.status.success().then_some(GitOut {
+        stdout: output.stdout,
+    })
+}
+
+/// PURE: the files of the `heavy_*` modules a Python source imports, wherever the statement sits
+/// (the broker imports them inside functions).
+fn heavy_imports(source: &str) -> Vec<String> {
+    let module = |text: &str| {
+        let name: String = text
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        name.starts_with("heavy_").then(|| format!("{name}.py"))
+    };
+    let mut files = Vec::new();
+    for line in source.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        for statement in code.split([';', ':']).map(str::trim) {
+            if let Some(rest) = statement.strip_prefix("from ") {
+                files.extend(module(rest));
+            } else if let Some(rest) = statement.strip_prefix("import ") {
+                files.extend(rest.split(',').filter_map(module));
+            }
+        }
+    }
+    files
+}
+
+#[cfg(test)]
+mod tests;

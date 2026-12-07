@@ -18,22 +18,18 @@ import {
 import { DAEMON_NAME } from "../copy";
 import { plural } from "../lib/plural";
 import { useWaitingCount } from "../data/waiting";
-import { ErrorNote, Meter, PageHeader, Skeleton, StaleNote, StatCard, Term, ceilingShare, usd, usePaletteGroup } from "../ui";
+import { ErrorNote, Meter, PageHeader, Panel, Skeleton, StaleNote, StatCard, Term, ceilingShare, usd, usePaletteGroup, useDelayedLoading } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
 
 /**
  * The first screen: what needs you, whether the machine is well, and what it has spent.
  *
- * Home is a *reading*, not a console — nothing on this page mutates anything.
- * That is a deliberate constraint rather than an accident of what has been
- * built: the screen the app opens on is the one people look at while doing
- * something else, and a stop/start control on it would eventually be pressed by
- * someone who was looking at the state of five seconds ago. Every action lives
- * one click away, on the page that also shows you what you are acting on — and each
- * reading here is a link to that page, which navigates and mutates nothing.
+ * Home is a *reading*, not a console: nothing on this page mutates anything, deliberately. A
+ * stop/start control here would eventually be pressed by someone looking at the state of five
+ * seconds ago. Every action lives one click away, on the page that shows what is acted on, and
+ * each reading here links to it.
  *
- * All four queries run at the fast cadence, because all four are answers to
- * "what is the machine doing right now".
+ * All four queries run at the fast cadence ("what is the machine doing right now").
  */
 /** Hovering "Home" warms the two readings the cards are built from, under the keys their hooks read. */
 registerPrefetcher("/", (qc) =>
@@ -52,7 +48,7 @@ registerPrefetcher("/", (qc) =>
 );
 
 export function Home() {
-  // #3/#4: the three places the machine is driven from, one key each. Home itself mutates nothing.
+  // The three places the machine is driven from, one key each. Home itself mutates nothing.
   const navigate = useNavigate();
   const go = (to: "/chats" | "/runs" | "/fleet") => () => void navigate({ to });
   usePaletteGroup({
@@ -168,9 +164,6 @@ export function Home() {
             <Cell stale={false} pending loading="Loading projects">{null}</Cell>
             <Cell stale={false} pending loading="Loading shadow decisions">{null}</Cell>
           </div>
-          <div className="app-home-cell app-home-spend" aria-hidden="true">
-            <Skeleton label="Loading spend" />
-          </div>
         </div>
       ) : (
       <div className="app-home-stats">
@@ -262,17 +255,116 @@ export function Home() {
           </Cell>
         </div>
 
-        <Cell stale={budgetStale}>
-          <SpendRow spend={spend} read={budget} />
-        </Cell>
       </div>
       )}
 
       {/* What has actually happened, which is the question the figures above raise
           and none of them answers. Five lines, not the cockpit's ten: this is the last
           block of the first screen, not a feed reader. */}
-      <FeedEmbed lines={5} />
+      <div className="app-home-body">
+        <FeedEmbed lines={8} />
+        <div className="app-home-side">
+          <Cell stale={budgetStale}>
+            <SpendRow spend={spend} read={budget} />
+          </Cell>
+          <SubsystemsCard subsystems={subsystems} pending={health.isPending} />
+          <ProjectsCard roster={roster} pending={projects.isPending} />
+        </div>
+      </div>
     </>
+  );
+}
+
+/** The word a subsystem row ends in. Words, not colour alone: the dot only repeats it. */
+const STATUS_WORD: Record<SubsystemReadout["status"], string> = {
+  ok: "ok",
+  degraded: "degraded",
+  down: "down",
+  disabled: "off",
+};
+
+/** One line per subsystem: the worst first, so a fault is never below the fold of the card. */
+function SubsystemsCard({
+  subsystems,
+  pending,
+}: {
+  subsystems: SubsystemReadout[] | undefined;
+  pending: boolean;
+}) {
+  const showSkeleton = useDelayedLoading(pending && subsystems === undefined);
+  const order = { down: 0, degraded: 1, ok: 2, disabled: 3 } as const;
+  // Only what is not well is listed; the healthy ones are one count, which is the signal anyway.
+  const rows = [...(subsystems ?? [])]
+    .filter((row) => row.status !== "ok")
+    .sort((a, b) => order[a.status] - order[b.status]);
+  const okCount = (subsystems ?? []).length - rows.length;
+  return (
+    <Panel
+      title="Subsystems"
+      aside={
+        <Link className="ap-link" to="/system">
+          Inspect
+        </Link>
+      }
+    >
+      {subsystems === undefined ? (
+        showSkeleton ? <Skeleton label="Loading subsystems" variant="row" count={4} /> : null
+      ) : (
+        <ul className="app-home-list" aria-label="Subsystems">
+          {rows.map((row, i) => (
+            <li key={row.name} className="app-home-li ui-enter" style={{ ["--i" as string]: i }}>
+              <span className="app-home-dot" data-status={row.status} aria-hidden="true" />
+              <span className="app-home-li-name">{displayName(row.name)}</span>
+              <span className="app-home-li-val" data-status={row.status}>
+                {STATUS_WORD[row.status]}
+              </span>
+            </li>
+          ))}
+          {okCount > 0 && (
+            <li className="app-home-li ui-enter" style={{ ["--i" as string]: rows.length }}>
+              <span className="app-home-dot" data-status="ok" aria-hidden="true" />
+              <span className="app-home-li-name">healthy</span>
+              <span className="app-home-li-val">{okCount}</span>
+            </li>
+          )}
+        </ul>
+      )}
+    </Panel>
+  );
+}
+
+/** The projects, with how many shadow decisions each holds. */
+function ProjectsCard({
+  roster,
+  pending,
+}: {
+  roster: ProjectSummary[] | undefined;
+  pending: boolean;
+}) {
+  const showSkeleton = useDelayedLoading(pending && roster === undefined);
+  return (
+    <Panel
+      title="Projects"
+      aside={
+        <Link className="ap-link" to="/projects">
+          All
+        </Link>
+      }
+    >
+      {roster === undefined ? (
+        showSkeleton ? <Skeleton label="Loading project list" variant="row" count={3} /> : null
+      ) : (
+        <ul className="app-home-list" aria-label="Projects">
+          {roster.map((project, i) => (
+            <li key={project.project_id} className="app-home-li ui-enter" style={{ ["--i" as string]: i }}>
+              <span className="app-home-dot" data-mode={project.mode} aria-hidden="true" />
+              <span className="app-home-li-name">{project.project_id}</span>
+              <span className="app-home-li-val">{project.mode}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Panel>
   );
 }
 
@@ -394,27 +486,18 @@ function SpendRow({
 /**
  * One derived sentence about the state of the machine — the worst thing first.
  *
- * Not a description of the page: the title already says what this is. This is the
- * line that changes, and it is the reason the shell can be glanced at rather than
- * read. Which is why the order it picks in is a ladder and not a preference:
+ * The order it picks in is a ladder, not a preference:
  *
  *   1. the worst live fact about the machine — a subsystem down, or degraded;
  *   2. a ceiling holding autonomous work, or about to;
  *   3. the modes the projects are in.
  *
- * A subsystem being down outranks a ceiling holding work because one says the
- * machine is broken and the other says it is being restrained, and both outrank a
- * count of who is acting, which is only news while nothing is wrong.
+ * A subsystem being down outranks a ceiling holding work because one says the machine is broken
+ * and the other that it is being restrained; both outrank a count of who is acting.
  *
- * The wrong-fact clause is a **link**, and that is the substance of it rather than
- * decoration. `/system` is where the answer to *which one, and why* is kept, so a
- * sentence that names a problem and then goes nowhere leaves the reader to carry
- * the fact across the window by hand — and a reader who has had to do that twice
- * stops reading the sentence. Naming a problem with no door to it is the exact
- * failure this page is being repaired for.
- *
- * `ReactNode` and not `string` because of that link; this is the only headline in
- * the app that is not a string.
+ * The wrong-fact clause is a **link** to `/system`, where *which one, and why* is kept: a sentence
+ * that names a problem and goes nowhere leaves the reader to carry the fact across by hand.
+ * `ReactNode` and not `string` because of that link.
  */
 function headline(
   roster: ProjectSummary[] | undefined,

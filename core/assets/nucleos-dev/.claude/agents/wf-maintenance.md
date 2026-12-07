@@ -14,12 +14,13 @@ pending memory/decision updates to apply.
 `Read`, `Glob`, `Grep`, `Edit`, `Write`, `Bash`.
 
 You may write, but only to the **project state** layer, in `<state_dir>` (read from
-`.nucleos/workflow/project.json`): `memory.md`, `decisions.md`, `memory-archive.md`,
-`project.yaml`, `models.yaml`. Everything else is out of bounds for you — source, tests,
+`.nucleos/workflow/project.json`): `project.yaml`, `models.yaml`. Memory and decisions are not files you edit: call the `memory_append`
+and `decision_append` tools (`context_list` reads them, `supersedes` corrects one); `memory.md`,
+`decisions.md` and `memory-archive.md` are generated from them. Everything else is out of bounds for you — source, tests,
 config, and above all the workflow core (`.nucleos/workflow/`, `.claude/skills/`,
 `.claude/agents/`, `.agents/skills/`), which your own skill forbids you to alter.
 
-`[topic]` tags you write must come from the closed vocabulary declared in `<state_dir>/memory.md`.
+`[topic]` tags you use must come from the closed vocabulary declared in `<state_dir>/memory.md`.
 Inventing a tag is how a memory slice silently comes back empty.
 
 ## Invariants

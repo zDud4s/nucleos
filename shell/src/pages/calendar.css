@@ -126,53 +126,6 @@
   margin-inline: calc(-1 * var(--space-1));
 }
 
-/* A segmented pair rather than two loose buttons: they are one choice, and the
-   shared border is what says so. Its frame, radius and metrics are `.ui-button`'s
-   — it sat in the same row as Prev, Today and Next on a thinner border, a smaller
-   radius and a shorter line, and read as a different kind of control. */
-.calendar-views {
-  display: flex;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-md);
-  overflow: hidden;
-}
-
-/* `base.css` resets only `font` and `color` on a button and deliberately never
-   `background`, so every control here brings its own ground. */
-.calendar-view {
-  padding: 0.34rem var(--space-3);
-  border: 0;
-  background: var(--surface);
-  color: var(--text-muted);
-  font-family: var(--font-body);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-  line-height: 1.4;
-  cursor: pointer;
-  transition:
-    background-color var(--dur-quick) var(--ease),
-    color var(--dur-quick) var(--ease);
-}
-
-.calendar-view + .calendar-view {
-  border-left: 1px solid var(--border-strong);
-}
-
-.calendar-view:hover {
-  background: var(--surface-raised);
-  color: var(--text);
-}
-
-.calendar-view:focus-visible {
-  outline-offset: -2px;
-}
-
-.calendar-view-on,
-.calendar-view-on:hover {
-  background: var(--solid);
-  color: var(--solid-ink);
-}
-
 /* ============================================================ month grid == */
 
 .calendar-month {
@@ -909,12 +862,6 @@ span.calendar-skeleton-event {
   width: 4.5rem;
 }
 
-.calendar-draft-repeats input {
-  margin: 0;
-  /* Ink, as every other checkbox in the shell: cyan is reserved for links. */
-  accent-color: var(--text);
-}
-
 /*
   One control recipe for the sheet's two forms, the draft and the "Move to" in
   an open occurrence: sized to sit level with a `Button` beside it, on the sunken
@@ -936,14 +883,6 @@ span.calendar-skeleton-event {
   color-scheme: dark;
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .calendar-draft input:not([type="checkbox"]),
-  :root:not([data-theme="dark"]) .calendar-move input {
-    color-scheme: light;
-  }
-}
-
-/* An explicit choice of the light theme wins over the system's preference. */
 :root[data-theme="light"] .calendar-draft input:not([type="checkbox"]),
 :root[data-theme="light"] .calendar-move input {
   color-scheme: light;
@@ -977,9 +916,9 @@ span.calendar-skeleton-event {
 
 .calendar-notification {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: 9rem minmax(0, 1fr) auto;
   align-items: baseline;
-  gap: var(--space-2);
+  gap: var(--space-3);
 }
 
 .calendar-notification-kind {
@@ -993,5 +932,8 @@ span.calendar-skeleton-event {
   font-size: var(--text-sm);
   line-height: var(--leading-snug);
   color: var(--text-muted);
-  overflow-wrap: anywhere;
+  /* One line; the full summary is in the title. */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

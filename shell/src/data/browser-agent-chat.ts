@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { UseQueryResult } from "@tanstack/react-query";
 import { apiFetch } from "./client";
 import { scopeProject } from "./browser-tabs";
+import { tabBind } from "./browser-owner-agent";
 import { keys } from "./keys";
 import { POLL } from "./poll";
 
@@ -56,7 +57,7 @@ export interface BrowserTaskStarted {
 }
 
 /**
- * The query keys of this file, kept local rather than in `keys.ts` (contract E3(a)).
+ * The query keys of this file, kept local rather than in `keys.ts`.
  * Everything sits under one root so a link change can refresh both reads at once.
  */
 export const browserAgentKeys = {
@@ -102,7 +103,11 @@ async function postLink(childChatId: string, parentChatId: string | null): Promi
  * archived (best effort; archiving also closes its link) so it does not linger as the scope's newest
  * browser conversation, and the original error is rethrown for the caller to show.
  */
-export async function createBrowserTask(text: string, cwd: string | null): Promise<BrowserTaskStarted> {
+export async function createBrowserTask(
+  text: string,
+  cwd: string | null,
+  bindTo?: { tabId: string; project: string; url: string },
+): Promise<BrowserTaskStarted> {
   const opened = await apiFetch<{ chat_id: string }>("/assistant/chats", {
     method: "POST",
     body: JSON.stringify({}),
@@ -115,6 +120,12 @@ export async function createBrowserTask(text: string, cwd: string | null): Promi
     // Linked before the first message, so the run the message starts already knows it reports to
     // the panel rather than to nobody.
     await postLink(opened.chat_id, null);
+    // Writing on a tab of a bound project with no conversation: the new chat is bound to that tab
+    // before the first message, so the run it starts can already drive the tab. A refused bind
+    // lands in the catch below, which archives the chat.
+    if (bindTo !== undefined) {
+      await tabBind({ ...bindTo, conversationId: opened.chat_id });
+    }
     const sent = await apiFetch<{ turn_id?: number; queued?: boolean }>("/assistant/message", {
       method: "POST",
       body: JSON.stringify({ chat_id: opened.chat_id, text, images: [], wait_if_busy: true }),
@@ -158,7 +169,7 @@ export function useLastBrowserChat(scope: string): UseQueryResult<BrowserAgentCh
   return useQuery({
     queryKey: browserAgentKeys.last(scope),
     queryFn: async () => {
-      // The scope key never reaches the wire as such: no project is `no_project=1` (contract E-D1).
+      // The scope key never reaches the wire as such: no project is `no_project=1`.
       const project = scopeProject(scope);
       const params = new URLSearchParams({ limit: "20" });
       if (project === null) params.set("no_project", "1");

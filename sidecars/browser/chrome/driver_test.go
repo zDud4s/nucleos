@@ -55,10 +55,8 @@ func autoAttachOnCreate(fake *cdptest.Browser) {
 		}()
 		return map[string]any{"targetId": "T1"}, nil
 	})
-	// Where the target actually ended up. The fake answers with a DIFFERENT url from the one Open
-	// asked for, because that is the case spec §5.3's conjunction exists for: a driver that echoed
-	// back the requested url would look right in every test and make the redirect decision
-	// impossible to take.
+	// Where the target actually ended up: a DIFFERENT url from the one Open asked for, so a driver
+	// that echoed the requested url cannot pass the redirect decision.
 	fake.Handle("Target.getTargetInfo", func(cdptest.Call) (any, error) {
 		return map[string]any{"targetInfo": map[string]any{
 			"targetId": "T1",
@@ -70,9 +68,8 @@ func autoAttachOnCreate(fake *cdptest.Browser) {
 
 // TestConnectAttachesTheFenceBeforeAnythingElse.
 //
-// This is spec §6.2a as an ordering assertion. Both calls happening is not enough — a driver that
-// created a target first and armed afterwards would pass a "did it call Fetch.enable" test while
-// leaving a window in which a page runs unfenced.
+// An ordering assertion: a driver that created a target first and armed afterwards would still call
+// Fetch.enable, yet leave a window in which a page runs unfenced.
 func TestConnectAttachesTheFenceBeforeAnythingElse(t *testing.T) {
 	fake, conn := dial(t)
 	if _, err := Connect(context.Background(), conn, projectPolicy()); err != nil {
@@ -111,7 +108,7 @@ func TestTheFenceGoesOnTheBrowserSession(t *testing.T) {
 }
 
 // TestAutoAttachPausesNewTargets. Without waitForDebuggerOnStart there is a TOCTOU window in which
-// a new target navigates before the interception is on it (spec §5.4).
+// a new target navigates before the interception is on it.
 func TestAutoAttachPausesNewTargets(t *testing.T) {
 	fake, conn := dial(t)
 	if _, err := Connect(context.Background(), conn, projectPolicy()); err != nil {
@@ -136,10 +133,8 @@ func TestAutoAttachPausesNewTargets(t *testing.T) {
 	t.Fatal("no auto-attach call")
 }
 
-// TestAFenceThatWillNotArmRefusesToProduceADriver.
-//
-// The whole point of Connect being the only constructor: if interception cannot be turned on, there
-// is no Driver, so there is nothing that could navigate.
+// TestAFenceThatWillNotArmRefusesToProduceADriver. Connect is the only constructor: no
+// interception, no Driver, nothing that could navigate.
 func TestAFenceThatWillNotArmRefusesToProduceADriver(t *testing.T) {
 	fake, conn := dial(t)
 	fake.Handle("Fetch.enable", func(cdptest.Call) (any, error) {
@@ -309,14 +304,12 @@ func TestDriverSatisfiesTheContract(t *testing.T) {
 	var _ browser.Driver = (*Driver)(nil)
 }
 
-// TestActIsRefusedFromTheMomentTheWheelIsAskedFor — spec §4.4 rule 1, and the word "asked" is the
-// whole of it.
+// TestActIsRefusedFromTheMomentTheWheelIsAskedFor — "asked" is the whole of it.
 //
-// An earlier reading refused only once the person was driving. But the handover kills one process
-// and starts another (§4.2), which is not atomic, and an act landing in that gap would touch a page
-// the person is about to inherit — after the headless browser it was aimed at had already been shut
-// down. So the refusal starts at the REQUEST, and it is a refusal rather than a queue: a queued
-// click lands somewhere the person has already navigated away from.
+// The handover kills one process and starts another, which is not atomic, and an act landing
+// in that gap would touch a page the person is about to inherit. So the refusal starts at the
+// REQUEST, and it is a refusal rather than a queue: a queued click lands somewhere the person has
+// already navigated away from.
 func TestActIsRefusedFromTheMomentTheWheelIsAskedFor(t *testing.T) {
 	fake, conn := dial(t)
 	autoAttachOnCreate(fake)

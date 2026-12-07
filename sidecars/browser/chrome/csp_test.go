@@ -22,11 +22,9 @@ func refusedBy(what, url, directive string) map[string]any {
 	}}
 }
 
-// formActionDirective is the form-action clause exactly as the fence sends it.
-//
-// Read from fence.Directives rather than written out, because `violation` matches the whole
-// `directive value` pair against what the fence actually ships: a literal here would keep passing
-// after someone changed the policy, asserting a route for a sentence Chromium would never print.
+// formActionDirective is the form-action clause exactly as the fence sends it. It is read from
+// fence.Directives because `violation` matches the whole `directive value` pair: a literal here
+// would keep passing after the policy changed.
 func formActionDirective() string {
 	for _, one := range strings.Split(fence.Directives, ";") {
 		if trimmed := strings.TrimSpace(one); strings.HasPrefix(trimmed, "form-action") {
@@ -45,12 +43,9 @@ func snapshotOf(t *testing.T, driver *Driver, id browser.SessionID) browser.Snap
 	return snapshot
 }
 
-// TestAPageThatCouldNotFetchItsContentSaysSoOnTheReading.
-//
-// The whole reason this file exists. `connect-src 'none'` is enforced in the renderer, so no request
-// is ever made, so the interception never pauses one and the fence has nothing to report. A page
-// that arrives empty and fills itself from an API renders a shell — and a shell is a CORRECT reading
-// of an empty page, which is why nothing anywhere used to contradict it.
+// TestAPageThatCouldNotFetchItsContentSaysSoOnTheReading. `connect-src 'none'` is enforced in the
+// renderer, so no request is made and the interception never pauses one; only the log entry says the
+// empty shell is not the whole page.
 func TestAPageThatCouldNotFetchItsContentSaysSoOnTheReading(t *testing.T) {
 	fake, driver := connected(t)
 	session := opened(t, driver)
@@ -73,10 +68,8 @@ func TestAPageThatCouldNotFetchItsContentSaysSoOnTheReading(t *testing.T) {
 	}
 }
 
-// TestAPageLeftAloneSaysNothing.
-//
-// The field has to be absent on the ordinary page, or its presence stops meaning anything and the
-// agent learns to skip it.
+// TestAPageLeftAloneSaysNothing. The field must be absent on an ordinary page, or the agent learns
+// to skip it.
 func TestAPageLeftAloneSaysNothing(t *testing.T) {
 	_, driver := connected(t)
 	session := opened(t, driver)
@@ -86,12 +79,8 @@ func TestAPageLeftAloneSaysNothing(t *testing.T) {
 	}
 }
 
-// TestAPolicyThisFenceDidNotSendIsNotAttributedToIt.
-//
-// A site may ship a CSP of its own, and what that stops is the site's business. Reporting it here
-// would tell the agent that this machine refused something when what happened is that the page
-// refused itself — and the agent's next move differs: one is "ask a person", the other is "this
-// page is like this".
+// TestAPolicyThisFenceDidNotSendIsNotAttributedToIt. A site's own CSP is the site's business;
+// reporting it as ours would send the agent to "ask a person" when the page simply is like this.
 func TestAPolicyThisFenceDidNotSendIsNotAttributedToIt(t *testing.T) {
 	fake, driver := connected(t)
 	session := opened(t, driver)
@@ -106,11 +95,9 @@ func TestAPolicyThisFenceDidNotSendIsNotAttributedToIt(t *testing.T) {
 	}
 }
 
-// TestABlockedWebSocketKeepsItsOwnName.
-//
-// `ws:` is refused by the proxy under this name and `wss:` is invisible to both other layers, so it
-// reaches the agent only through here. Two names for one channel depending on which layer caught it
-// would be the vocabulary lying about the machine.
+// TestABlockedWebSocketKeepsItsOwnName. `ws:` is refused by the proxy under this name and `wss:` is
+// invisible to both other layers, so it reaches the agent only through here; one channel must not
+// have two names.
 func TestABlockedWebSocketKeepsItsOwnName(t *testing.T) {
 	fake, driver := connected(t)
 	session := opened(t, driver)
@@ -127,19 +114,10 @@ func TestABlockedWebSocketKeepsItsOwnName(t *testing.T) {
 	}
 }
 
-// TestAFormTheCSPStoppedReachesTheActThatCausedIt.
-//
-// This is the one that used to come back as "done". A POST was stopped twice — by the method rule
-// and by `form-action 'none'` — and the two raced inside Chrome; when the CSP won there was no
-// request, so nothing to report. The gate test that should have caught it had its assertion removed,
-// with a comment recording exactly this. A form submission is always caused by an act, so it belongs
-// on the act and not on the reading.
-//
-// The directive is no longer 'none' (fence/csp.go), so the race that produced the bug is gone and
-// what remains here is the ROUTE: a form-action violation lands on the act. It fires for a form
-// aimed somewhere off the network now — blob:, in practice — which is rare and is exactly why the
-// path needs a test rather than a witness. The value is taken from the real one so that changing
-// the directive cannot leave this asserting a string Chromium will never print.
+// TestAFormTheCSPStoppedReachesTheActThatCausedIt. A form submission is always caused by an act, so
+// a form-action violation (a form aimed off the network, blob: in practice) is reported on the act
+// and not on the reading. It is rare, hence a test of the ROUTE; the directive comes from the real
+// policy (fence/csp.go).
 func TestAFormTheCSPStoppedReachesTheActThatCausedIt(t *testing.T) {
 	fake, driver := connected(t)
 	id := withRef(t, fake, driver)
@@ -156,7 +134,7 @@ func TestAFormTheCSPStoppedReachesTheActThatCausedIt(t *testing.T) {
 		t.Fatal("a submission the fence stopped came back as done")
 	}
 	if result.Refusal.Consequence != browser.ConsequenceForm {
-		t.Errorf("named %q rather than the consequence §6.2 already gave it", result.Refusal.Consequence)
+		t.Errorf("named %q rather than the consequence the fence already gave it", result.Refusal.Consequence)
 	}
 
 	// And not on the reading as well: one thing that happened, reported once.
@@ -165,10 +143,8 @@ func TestAFormTheCSPStoppedReachesTheActThatCausedIt(t *testing.T) {
 	}
 }
 
-// TestWhatTheLastPageBlockedIsNotCountedAgainstThisOne.
-//
-// The count answers "is what I am reading the whole page". An answer carried over from the previous
-// document does not answer that about this one.
+// TestWhatTheLastPageBlockedIsNotCountedAgainstThisOne. The count says whether the reading is the
+// whole page, so it must not carry over from the previous document.
 func TestWhatTheLastPageBlockedIsNotCountedAgainstThisOne(t *testing.T) {
 	fake, driver := connected(t)
 	id := withRef(t, fake, driver)
@@ -178,8 +154,7 @@ func TestWhatTheLastPageBlockedIsNotCountedAgainstThisOne(t *testing.T) {
 	if snapshotOf(t, driver, id).Blocked == nil {
 		t.Fatal("nothing was recorded to begin with")
 	}
-	// Re-minted, because that snapshot replaced the session's ref table with what it found — and
-	// against a fake with no accessibility tree, what it found is nothing.
+	// Re-minted: the snapshot replaced the ref table, and the fake has no accessibility tree.
 	driver.sessions[id].refs["e1"] = nodeKey{session: "S1", backend: 42}
 
 	fake.Handle("Runtime.callFunctionOn", func(cdptest.Call) (any, error) {

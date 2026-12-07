@@ -1,4 +1,4 @@
-//! The `master-red` incident of the post-merge gate (spec 2026-10-22 task-claims §3 Postgate).
+//! The `master-red` incident of the post-merge gate.
 //!
 //! The gate owns the red; this module only mirrors it in `task_claims` so that sessions, runs and
 //! the land gate can see it. Every write here is fail-open: a claims error is logged and the gate
@@ -42,7 +42,7 @@ pub(super) fn holder_of(row: &TaskRow) -> Option<Holder> {
     })
 }
 
-/// The failing tests and files the gate's ticket named (chunk 4, Tasks 1-2: `UnitReport.failed_tests`
+/// The failing tests and files the gate's ticket named (`UnitReport.failed_tests`
 /// and `failed_files`). Empty when the runner printed no ids, which is a real and common case.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct RedFailures {
@@ -100,7 +100,7 @@ pub(super) fn red_patch(
 }
 
 /// The `detail` of an incident the gate creates: the patch, with `red_tests` an empty list when the
-/// runner named none (chunk 4 reads an empty `red_tests` as "re-prove by group").
+/// runner named none (an empty `red_tests` reads as "re-prove by group").
 pub(super) fn new_incident_detail(
     target: &str,
     red_since_sha: Option<&str>,
@@ -190,7 +190,7 @@ async fn store_detail(
 }
 
 /// What the failed units of the gate's ticket name. Read from the ticket's `failed_tests` and
-/// `failed_files` (chunk 4, Tasks 1-2), never from `output_tail`.
+/// `failed_files`, never from `output_tail`.
 pub(super) fn failures_of_ticket(ticket: &crate::verify::plan::Ticket) -> RedFailures {
     fold_failures(
         ticket
@@ -313,7 +313,7 @@ pub(super) async fn ensure_incident(
 }
 
 /// The postgate proved `red_groups` failing at `red_sha`, so that is the incident's `checked_sha`
-/// (spec: "último sha do master em que os `red_tests` foram provados a falhar"). Without it every
+/// (the last master sha at which the `red_tests` were proven failing). Without it every
 /// verify reads the incident as stale and re-proves, under the probe lease, the very red the
 /// postgate is bisecting. Written through `finish_reprobe` (still red), which also clears
 /// `probe_lease_until`: so it is skipped while a verify's re-proof is in flight -- that re-proof
@@ -342,7 +342,7 @@ async fn store_checked_sha(pool: &sqlx::SqlitePool, row: &mut TaskRow, red_sha: 
 }
 
 /// Writes the bisection's verdict into the incident: the culprit (and so `hint_paths`, the files
-/// of the culprit commit) or the candidates. `hint_paths` never block anything (spec §3 Land).
+/// of the culprit commit) or the candidates. `hint_paths` never block anything.
 pub(super) async fn record_verdict(
     pool: &sqlx::SqlitePool,
     mut row: TaskRow,
@@ -381,8 +381,8 @@ pub(super) enum RevertRight {
     /// Another live holder has it; nothing is reverted while that holds.
     HeldBy { incident: i64, who: String },
     /// The claims store failed (or the row could not be had even after one retry). **The only path
-    /// on which the daemon reverts without holding the incident**, on purpose: claims are fail-open
-    /// (spec §3), a database glitch must not stop the revert the owner switched on. The land gate
+    /// on which the daemon reverts without holding the incident**, on purpose: claims are fail-open, so
+    /// a database glitch must not stop the revert the owner switched on. The land gate
     /// then sees an unclaimed incident, so the gate's own revert still passes (it is an `Op::Revert`,
     /// never gated), and a later pass reclaims.
     Unknown,
@@ -571,7 +571,7 @@ pub(super) async fn settle_after_revert(pool: &sqlx::SqlitePool, project_id: &st
 }
 
 /// Closes the live `master-red` incident when the gate is green on a descendant of the sha the red
-/// began at (spec §3 Postgate, "Fecho"). It reads the gate's colour, not the event that turned it:
+/// began at. It reads the gate's colour, not the event that turned it:
 /// a gate pass, a covered tip and a flake clear all end here, and so does a restart in between.
 /// `Closer::Green` records the previous holder, which is how a session owner is told (`Notice`).
 pub(super) async fn close_if_green(
@@ -770,6 +770,8 @@ mod tests {
             fix_branch: None,
             fix_run_id: None,
             covered_sha: None,
+            green_targets: None,
+            running_targets: None,
             held_note: None,
             unmeasured_runs: 0,
         }

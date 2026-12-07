@@ -10,7 +10,7 @@ import {
 } from "react";
 import { X } from "lucide-react";
 import type { ProjectMap } from "../data/project-map";
-import { IconButton } from "../ui";
+import { IconButton, Panel, Tip } from "../ui";
 import {
   drawColumn,
   neighbours,
@@ -31,8 +31,8 @@ import {
  * the rest, and opens the folder in a panel over the canvas.
  *
  * **A canvas and not a column of the page.** The drawing is wider and taller than any page it sits
- * in, and laid inline it was cut, wrapped and scrolled past. It now fills the screen below the tabs
- * and moves instead: drag to pan, scroll to zoom, and it opens fitted to the frame.
+ * in, so it fills the screen below the tabs and moves instead: drag to pan, scroll to zoom, and it
+ * opens fitted to the frame.
  */
 export function Atlas({ data, atlas }: { data: ProjectMap; atlas: AtlasModel }) {
   const seam = seamSummary(data.seam);
@@ -54,12 +54,9 @@ export function Atlas({ data, atlas }: { data: ProjectMap; atlas: AtlasModel }) 
   if (atlas.columns.length === 0) {
     return (
       <div className="ws-group ws-empty">
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <p className="m-0 text-sm font-medium text-text">No code this map can read</p>
-          <p className="m-0 text-sm text-text-muted">
-            The map reads Rust and TypeScript. What it could not read is under &ldquo;Not
-            read&rdquo;.
-          </p>
+        <div className="ws-map-empty">
+          <p className="ws-map-empty-title">No code this map can read</p>
+          <p className="ws-map-note">The map reads Rust and TypeScript.</p>
         </div>
       </div>
     );
@@ -257,9 +254,9 @@ function Canvas({
         {children}
       </div>
 
-      <p className="ws-canvas-hint">
-        Folders use the ones below them. Drag to move, scroll to zoom, choose a folder to open it.
-      </p>
+      <span className="ws-canvas-hint">
+        <Tip tip="Drag to move, scroll to zoom, choose a folder to open it." name="Canvas help" />
+      </span>
 
       <div className="ws-canvas-tools" role="group" aria-label="Zoom">
         <button type="button" className="hit-area" aria-label="Zoom out" onClick={() => zoomCentre(1 / 1.25)}>
@@ -302,25 +299,23 @@ function scrollParent(node: HTMLElement): HTMLElement {
 export function NotRead({ atlas }: { atlas: AtlasModel }) {
   const rest =
     atlas.notCode === 0 ? null : (
-      <p className="m-0 text-sm text-text-faint">
+      <p className="ws-map-note">
         Not code, so not drawn: <span className="tabular-nums">{atlas.notCode}</span> files (
         {atlas.notCodeKinds.slice(0, 5).join(", ")}
-        {atlas.notCodeKinds.length > 5 ? ", …" : ""}). Build output is left out.
+        {atlas.notCodeKinds.length > 5 ? ", …" : ""}).
       </p>
     );
   if (atlas.unread.length === 0) {
     return (
-      <div className="flex flex-col gap-2">
-        <p className="m-0 text-sm text-text-muted">
-          The map reads every source file in this folder.
-        </p>
+      <Panel title="Unread by folder">
+        <p className="ws-map-quiet">The map reads every source file in this folder.</p>
         {rest}
-      </div>
+      </Panel>
     );
   }
   return (
-    <div className="flex flex-col gap-2">
-      <p className="m-0 text-sm text-text-muted">
+    <Panel title="Unread by folder" aside={<span className="ws-figure">{atlas.unreadFiles}</span>}>
+      <p className="ws-map-note">
         <span className="tabular-nums">{atlas.unreadFiles}</span> source files in languages the map
         cannot follow, by folder.
       </p>
@@ -334,7 +329,7 @@ export function NotRead({ atlas }: { atlas: AtlasModel }) {
         ))}
       </ul>
       {rest}
-    </div>
+    </Panel>
   );
 }
 
@@ -583,9 +578,9 @@ function Neighbours({
 }) {
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <p className="m-0 text-xs font-medium text-text-faint">{title}</p>
+      <p className="ws-eyebrow">{title}</p>
       {rows.length === 0 ? (
-        <p className="m-0 text-sm text-text-faint">{empty}</p>
+        <p className="ws-map-note">{empty}</p>
       ) : (
         <ul className="m-0 flex list-none flex-col p-0">
           {rows.map(([block, count]) => (
@@ -611,7 +606,7 @@ function SeamDetail({ data }: { data: ProjectMap }) {
       <header className="flex flex-col gap-1">
         <h3 className="m-0 text-base font-semibold text-text">The boundary</h3>
         <p className="m-0 max-w-prose text-sm text-text-muted">
-          The sides share no source; they talk over HTTP. The daemon serves{" "}
+          The daemon serves{" "}
           <span className="tabular-nums">{seam.served.length}</span> routes and the screens make{" "}
           <span className="tabular-nums">{seam.calls}</span> calls, of which{" "}
           <span className="tabular-nums">{seam.matched}</span> reach a route.
@@ -619,7 +614,7 @@ function SeamDetail({ data }: { data: ProjectMap }) {
       </header>
       {seam.unmatched.length > 0 ? (
         <div className="flex flex-col gap-1">
-          <p className="m-0 text-xs font-medium text-tone-danger-fg">
+          <p className="ws-eyebrow" style={{ color: "var(--tone-danger-fg)" }}>
             Calls to a route nobody serves
           </p>
           <ul className="ws-atlas-files">
@@ -634,7 +629,7 @@ function SeamDetail({ data }: { data: ProjectMap }) {
           </ul>
         </div>
       ) : (
-        <p className="m-0 text-sm text-text">Every call that could be read reaches a route.</p>
+        <p className="ws-map-note" data-ink="">Every call that could be read reaches a route.</p>
       )}
       {seam.uncalled.length > 0 ? (
         <details className="ws-disclosure">

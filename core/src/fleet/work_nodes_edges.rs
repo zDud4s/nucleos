@@ -1,5 +1,4 @@
-//! `work_nodes`: an `EdgeSource` over the `work_nodes` table (migration 0216; spec 2026-10-20 §4,
-//! item 4). A work node's `parent_id` says "this unit of delegated work belongs under that one";
+//! `work_nodes`: an `EdgeSource` over the `work_nodes` table (migration 0216). A work node's `parent_id` says "this unit of delegated work belongs under that one";
 //! the fleet tree gets an edge when both ends resolve to nodes some source sights, even when they
 //! are two processes of two harnesses with nothing in common on disk.
 //!
@@ -18,7 +17,7 @@
 //! no source sights (contract rule 3). Pairs where both ends are the same node are not emitted
 //! (an orchestrator's children usually run in its own session).
 //!
-//! **One query per pass** (contract amendment 12): the run sessions and the chat turns are read by
+//! **One query per pass**: the run sessions and the chat turns are read by
 //! `LEFT JOIN`s in the query that reads the node pairs, never by a query per row.
 
 use std::collections::HashSet;
@@ -30,7 +29,7 @@ use sqlx::SqlitePool;
 use super::model::{NodeKey, Timestamp};
 use super::source::{Edge, EdgeSource, SourceResult};
 
-/// The native harnesses a bare session id may belong to (contract §2 labels).
+/// The native harnesses a bare session id may belong to.
 const SESSION_HARNESSES: [&str; 2] = ["claude-code", "codex-cli"];
 /// The label `daemon_runs` gives runs that have no native adapter or no session id.
 const DAEMON_HARNESS: &str = "daemon";
@@ -81,7 +80,7 @@ fn dedup_keys(keys: &mut Vec<NodeKey>) {
 }
 
 /// A work node and its parent, side by side (one row per child that has a parent), with the run
-/// sessions and chat turns of both ends already joined in (contract amendment 12).
+/// sessions and chat turns of both ends already joined in.
 #[derive(sqlx::FromRow)]
 struct PairRow {
     status: String,

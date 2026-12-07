@@ -258,8 +258,11 @@
    because `base.css` gives controls a font and a colour and never a background. */
 .learned-scope-chooser {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .learned-scope-chooser input {
@@ -275,6 +278,9 @@
 
 .learned-scope-chooser input {
   width: 10rem;
+  min-width: 0;
+  flex: 1 1 6rem;
+  box-sizing: border-box;
 }
 
 .learned-scope-chooser input::placeholder {
@@ -287,8 +293,79 @@
   outline-offset: 1px;
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .learned-scope-chooser input {
-    color-scheme: light;
-  }
+:root[data-theme="light"] .learned-scope-chooser input {
+  color-scheme: light;
+}
+
+/* The compact variant: a section of a panel that stacks several, headed by `SectionHead`. */
+.learned-group.learned-section {
+  margin-top: 0;
+  gap: var(--space-1);
+}
+
+.learned-waiting {
+  font-size: var(--text-xs);
+}
+
+/* The Brain's per-area library: the chooser bar and the figures of a row. */
+.areas-view {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.areas-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.areas-studying,
+.areas-last-study {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.areas-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.areas-value {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.areas-value dt {
+  color: var(--text-faint);
+}
+
+.areas-value dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.areas-evidence {
+  margin: var(--space-1) 0 0;
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.areas-create {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.areas-actions {
+  display: flex;
+  gap: 4px;
 }

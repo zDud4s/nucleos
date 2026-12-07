@@ -769,13 +769,10 @@
 }
 
 /**
- * The box a row is picked with. `accent-color` and not the bare default: an unstyled checkbox
- * draws the UA's blue, a colour this app does not own and which reads as the accent it is not.
- * `browser.css` settles the same question the same way. `align-self` because the head is
- * baseline-aligned text and a box has no baseline worth aligning to.
+ * The box a row is picked with (the shared `Checkbox`, which draws itself). `align-self` because
+ * the head is baseline-aligned text and a box has no baseline worth aligning to.
  */
 .waiting-select {
-  accent-color: var(--text);
   align-self: center;
 }
 
@@ -831,6 +828,11 @@
   gap: var(--space-3);
 }
 
+/* Grid items default to `min-width: auto`, which let the Speciality input push past its track. */
+.waiting-recruit-form > * {
+  min-width: 0;
+}
+
 .waiting-recruit-span-2 {
   grid-column: span 2;
 }
@@ -854,6 +856,8 @@
 .waiting-recruit-form .ui-field :is(input, textarea) {
   min-width: 0;
   width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .waiting-recruit-form .ui-field textarea {
@@ -938,4 +942,325 @@
 
 .waiting-approval-label {
   margin: 0 0 var(--space-1);
+}
+
+/* ============================================================ B2: instrument == */
+
+/* The map under the header: short pills of one width, a hairline each, no sentence. */
+.waiting-index {
+  margin: 0 0 var(--space-5);
+}
+
+.waiting-index-list {
+  gap: var(--space-2);
+}
+
+.waiting-index-list > li + li::before {
+  content: none;
+}
+
+.waiting-index-link {
+  justify-content: center;
+  min-width: 10.5rem;
+  padding: 0 var(--space-3);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.waiting-index-link:hover {
+  border-color: var(--border-strong);
+  text-decoration: none;
+}
+
+/* Air between the sections, and calmer rows. */
+.waiting-sections {
+  gap: var(--space-6);
+}
+
+.ui-rows-row.waiting-item {
+  padding-block: var(--space-4);
+  gap: var(--space-4) var(--space-6);
+}
+
+/* One-line identity row: id, verb, run, project and age on a single line, the verb giving way first. */
+.waiting-card-head {
+  flex-wrap: nowrap;
+  align-items: center;
+  min-width: 0;
+  gap: var(--space-3);
+}
+
+.waiting-card-head > * {
+  flex: 0 0 auto;
+}
+
+.waiting-card-head > .waiting-card-title {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+.waiting-card-head .waiting-meta {
+  max-width: 10rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Labels over values are quiet captions. */
+.waiting-approval-label,
+.waiting-provenance-head {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.waiting-input,
+.waiting-payload-raw {
+  /* Terminal-like well: the darkest surface, mono, a hairline all round. */
+  background: var(--surface-sunken);
+  font-family: var(--font-mono);
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+/* Context: label left, one-line value right, hairlines between, as the run page's facts. */
+.waiting-item-context {
+  gap: 0;
+}
+
+.waiting-item-context .waiting-provenance {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-3);
+  padding-block: var(--space-2);
+  border-bottom: var(--hairline) solid var(--border);
+}
+
+.waiting-item-context .waiting-provenance:last-child {
+  border-bottom: 0;
+}
+
+.waiting-item-context .waiting-provenance-head {
+  margin: 0;
+}
+
+.waiting-item-context .waiting-reasoning,
+.waiting-item-context .waiting-meta,
+.waiting-item-context .waiting-provenance-detail {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+}
+
+.waiting-item-context .waiting-provenance-line {
+  min-width: 0;
+}
+
+.waiting-item-context .waiting-provenance-list {
+  min-width: 0;
+}
+
+/* Decisions: one cluster, one grammar, equal-width buttons, hairline above. */
+.waiting-item-actions {
+  padding-top: var(--space-3);
+  border-top: var(--hairline) solid var(--border);
+}
+
+.waiting-cluster {
+  gap: var(--space-2);
+  padding-top: 0;
+}
+
+.waiting-cluster .ui-button {
+  min-width: 11.5rem;
+  justify-content: center;
+}
+
+.waiting-card-head > .waiting-card-title {
+  flex: 0 1 auto;
+}
+
+.waiting-item-context .waiting-reasoning-block {
+  min-width: 0;
+  align-items: stretch;
+}
+
+.waiting-item-context .waiting-provenance > * {
+  min-width: 0;
+}
+
+.waiting-item-context .waiting-provenance {
+  grid-template-columns: 12rem minmax(0, 1fr);
+}
+
+.waiting-item-context .waiting-provenance-head {
+  white-space: nowrap;
+}
+
+/* ============================================================ bounded height == */
+
+/* Nothing on this page grows without limit: past its cap a list or a well scrolls inside itself. */
+.waiting-queue .ui-rows {
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.waiting-git-group > .ui-section > .ui-rows {
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.waiting-queue .ui-rows > * {
+  flex-shrink: 0;
+}
+
+.waiting-input,
+.waiting-payload-raw,
+.waiting-provenance-list,
+.waiting-paths,
+.waiting-addresses,
+.waiting-git-conflicts ul,
+.waiting-segments,
+.waiting-culprit-segment,
+.waiting-reasoning-block {
+  max-height: 16rem;
+  overflow-y: auto;
+}
+
+/* ---------------------------------------------------------------- decisions -- */
+
+.waiting-decisions-filters {
+  display: flex;
+  gap: var(--space-3);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.waiting-decisions-filters > * {
+  flex-shrink: 0;
+}
+
+.waiting-decisions-scroll {
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.waiting-decisions-group {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding-block: var(--space-1);
+  border-bottom: var(--hairline) solid var(--border);
+}
+
+.waiting-decisions-toggle {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.waiting-decisions-body,
+.waiting-decisions-handled {
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+/* The wrapper above scrolls, "Show more" included; the list inside must not scroll a second time. */
+.waiting-queue .waiting-decisions-body .ui-rows,
+.waiting-decisions-handled .ui-rows {
+  max-height: none;
+  overflow: visible;
+}
+
+.waiting-decision {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.waiting-decision-notice {
+  opacity: 0.6;
+}
+
+.waiting-decision-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.waiting-decision-question,
+.waiting-decision-text {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  color: var(--text);
+  text-align: left;
+}
+
+.waiting-decision-question {
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+.waiting-decision-age {
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.waiting-decision-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: var(--space-1);
+}
+
+.waiting-decision-actions .ui-button {
+  font-size: var(--text-xs);
+}
+
+.waiting-decision-full {
+  max-height: 12rem;
+  margin: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.waiting-decision-answer {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+.waiting-decision-answer textarea {
+  flex: 1;
+  min-width: 0;
+  max-height: 12rem;
+  font-size: var(--text-sm);
+}
+
+.waiting-decisions-failed {
+  max-height: 8rem;
+  overflow-y: auto;
 }

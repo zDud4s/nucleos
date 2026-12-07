@@ -50,9 +50,8 @@ function held(overrides: Partial<Held> = {}): Held {
     model: "cloud",
     computed_at: "2026-08-26T09:00:00Z",
     inputs_digest: "abc123",
-    // Computed by the núcleo, in the one place a row of `map_triage` becomes a value — so a fixture
-    // sets it rather than deriving it from `reason`, which is exactly the second spelling of
-    // `DAEMON_MARK` this field exists to remove.
+    // Computed by the núcleo; a fixture sets it rather than deriving it from `reason`, which would
+    // be a second spelling of `DAEMON_MARK`.
     machine_written: false,
     checked: true,
     ...overrides,
@@ -106,15 +105,12 @@ function junction(decisions: Anchored[]): Junction {
 }
 
 /**
- * §5.3's `K` and `J`, **tallied from the judgements the fixture actually holds** and never handed
+ * The `K` and `J` counts, **tallied from the judgements the fixture actually holds** and never handed
  * in.
  *
- * This mirrors `map_triage::reconcile`, which the núcleo asserts reconciles by construction:
- * every decision nobody has stamped falls in exactly one of `flagged`, `silenced` and `untriaged`,
- * and `unseen` is the last two added up. A fixture free to write a disagreeing tally would let the
- * panel pass while showing numbers no daemon could ever send — and it would make the debt test
- * below prove nothing at all, since the number it watches would be the fixture's opinion rather
- * than the arithmetic §5.3 fixed.
+ * This mirrors `map_triage::reconcile`: every decision nobody has stamped falls in exactly one of
+ * `flagged`, `silenced` and `untriaged`, and `unseen` is the last two added up. A free-form tally
+ * would make the debt test below prove nothing.
  */
 function tally(rows: Row[], lapsed = 0): TriageCounts {
   const judgements = rows.flatMap((pair) => (pair.held === undefined ? [] : [pair.held]));
@@ -142,15 +138,14 @@ interface Open {
   rows?: Row[];
   /** Which window the walk saw, and where each decision fell in it. */
   recency?: Recency;
-  /** §6.2's pile, as its own route answers it. */
+  /** The full pile of silencings, as its own route answers it. */
   pile?: Silencing[];
   /**
-   * The uncapped size of that pile. Defaults to what was handed in, which is the honest default:
-   * every fixture below writes fewer rows than the daemon's cap, so a total that differs has to be
-   * asked for explicitly.
+   * The uncapped size of that pile. Defaults to what was handed in: every fixture writes fewer
+   * rows than the daemon's cap, so a differing total has to be asked for.
    */
   pileTotal?: number;
-  /** When the triager last answered here. `null` is *never run*, and it is now a fact rather than an inference. */
+  /** When the triager last answered here. `null` is *never run*. */
   lastTriagedAt?: string | null;
   /** What the run comes back with when the button is pressed. */
   answer?: TriageReport;
@@ -200,7 +195,7 @@ function open(options: Open = {}) {
 
 /** The run, pressed and waited for — every report assertion needs it first. */
 async function run() {
-  fireEvent.click(screen.getByRole("button", { name: /run the triager with the cloud brain/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Run the triager with the cloud brain/ }));
   await waitFor(() => expect(screen.getByLabelText("What the run did")).toBeTruthy());
 }
 
@@ -208,11 +203,8 @@ const moved = (at: number): Age => ({ state: "moved", at });
 
 describe("what the triager thought, and what it never gets to decide", () => {
   /**
-   * §5.1 names four derived states and this panel owns two of them. They have to be told apart on
-   * screen, and — the half §6.1 spends a paragraph on — *silenciado* may never read as done:
-   * *"se colapsassem, a autoridade que foi retirada ao modelo era-lhe devolvida pela porta da
-   * renderização."* The other two states are the junction's and are drawn by `JunctionPanel`; two panels
-   * answering one question is the confusion this mode removes.
+   * There are four derived states and this panel owns two of them. They are told apart on screen
+   * and *silenciado* may never read as done. The other two are drawn by `JunctionPanel`.
    */
   it("draws flagged and silenced apart, and never draws a silence as done", () => {
     open({
@@ -236,21 +228,17 @@ describe("what the triager thought, and what it never gets to decide", () => {
     expect(within(flagged).queryByText(/§8 A ancora/)).toBeNull();
     expect(within(silenced).queryByText(/§6 O papel do modelo/)).toBeNull();
 
-    // A silence is a claim about the triager and never about the code, and the panel has to say
-    // so in words rather than leaving it to a colour nobody can name.
-    expect(screen.getByText(/Nobody looked/)).toBeTruthy();
+    // A silence is a claim about the triager and never the code; say so in words, not a colour.
+    expect(screen.getByTitle(/nobody looked/)).toBeTruthy();
     expect(screen.getByText(/not green/i)).toBeTruthy();
-    // No word on this panel may report a silence as a verdict. `settled`, `done` and `checked` are
-    // the three a later tidy-up reaches for.
+    // No word on this panel may report a silence as a verdict.
     const silencedText = silenced.textContent ?? "";
     expect(silencedText).not.toMatch(/\bdone\b|\bsettled\b|\bapproved\b/i);
   });
 
   /**
-   * §6.2: the pile is readable *"com a razão de cada silenciamento e o modelo que o produziu"*,
-   * because *"um triador que silencia o que não devia é um bug do triador, e um bug só é corrigível
-   * se for visível"*. §13 rates that a **real** residual risk whose only mitigation is this. A
-   * reason behind a hover is a bug report nobody reads.
+   * The pile is readable with each silencing's reason and model; a triager bug is only
+   * fixable if visible. A reason behind a hover is a bug report nobody reads.
    */
   it("puts the reason and the model on the row, with nothing to click", () => {
     const { container } = open({
@@ -270,11 +258,9 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * A reason opening `nucleos:` was written by this daemon and not by a model: it is the record of
-   * an answer nobody could parse, flagged rather than dropped. `map_triage.model` names the brain
-   * that **answered**, which stays true of an unreadable answer — so presenting the sentence under
-   * that name, unqualified, is a machine's failure note wearing a model's opinion, which is the
-   * attribution §6.2 exists to protect, inverted.
+   * A reason opening `nucleos:` was written by this daemon, not a model: the record of an answer
+   * nobody could parse. `map_triage.model` names the brain that **answered**, so presenting the
+   * sentence under that name unqualified would attribute a failure note to the model.
    */
   it("says when the daemon wrote a reason, and never attributes it to the model", () => {
     open({
@@ -293,17 +279,15 @@ describe("what the triager thought, and what it never gets to decide", () => {
 
     const row = within(screen.getByLabelText("Decisions the triager flagged")).getByRole("listitem");
     expect(within(row).getByText(/written by NucleOS/i)).toBeTruthy();
-    // The model is still named — it is the machine that was asked — but never as the author.
-    expect(within(row).getByText(/cloud/)).toBeTruthy();
+    // The model is still named (in the title), but never as the author.
+    expect(within(row).getByTitle(/cloud brain answered/)).toBeTruthy();
     expect(row.textContent ?? "").not.toMatch(/cloud said/i);
   });
 
   /**
-   * `checked: false` means the digest could not be **computed**, never that it failed to match: git
-   * would not say what the anchor code is. That is neither *this answer still stands* nor *this
-   * answer has expired*, and guessing either is the error. Dropping the row is the worse of the two
-   * guesses — it turns a judgement somebody's model actually gave into a claim that nobody ever
-   * looked, over the whole project at once, every time git hiccups.
+   * `checked: false` means the digest could not be **computed**, never that it failed to match.
+   * That is neither *still stands* nor *has expired*; dropping the row is the worse guess, since
+   * it turns a real judgement into "nobody ever looked" whenever git hiccups.
    */
   it("says a judgement could not be re-checked, and neither hides it nor shows it as verified", () => {
     open({
@@ -322,10 +306,8 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * §10 offers this ordering as *um facto do git*, and the honest way to keep that true is to say
-   * how far the git looked. A decision whose anchors last moved a thousand commits ago and one
-   * whose anchors never moved sort the same here, and an unannounced approximation presented with
-   * the confidence of a ranking is the false confidence of §1 arriving through the ordering.
+   * The ordering is offered as a fact of git, so say how far git looked: anchors last moved a
+   * thousand commits ago and anchors that never moved sort the same.
    */
   it("says how far back the ordering can see", () => {
     open({
@@ -337,12 +319,9 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * Measured against this repository: 71 of 80 decisions land inside the window carrying 19
-   * distinct timestamps between them, and **the top eighteen share one**. A flat ranked list would
-   * imply an ordering that is not there. The cause is §8 — while every citation is ambiguous a
-   * decision's anchor set is every module citing that section *number* across all forty documents,
-   * so the most recent of forty-two files in a repository committing thirty-five times a day is
-   * this morning — and slice 6 is what narrows it, so this panel is honest about it meanwhile.
+   * Many decisions share one timestamp, and a flat ranked list would imply an ordering that is not
+   * there. The cause: while citations are ambiguous an anchor set is every module citing that
+   * section *number* across all documents, so the newest of many files is always recent.
    */
   it("draws a tie in recency as a tie", () => {
     open({
@@ -357,16 +336,14 @@ describe("what the triager thought, and what it never gets to decide", () => {
       },
     });
 
-    // The two that moved together are announced as tied, and the sentence says the panel is not
-    // ordering them — not that they happen to be adjacent.
+    // The two that moved together are announced as tied, not as merely adjacent.
     expect(screen.getByText(/2 .*moved at the same moment/)).toBeTruthy();
-    expect(screen.getByText(/nothing here orders/i)).toBeTruthy();
+    expect(screen.getByTitle(/Nothing here orders them/)).toBeTruthy();
   });
 
   /**
    * `ForeignOnly` is *no readable module names this, and code this map cannot parse does*. It must
-   * not read as *nothing implements this* — that is the failure `Structure::foreign` was added to
-   * prevent, on a new axis, and six section numbers in this repository are in that state today.
+   * not read as *nothing implements this* (the failure `Structure::foreign` exists to prevent).
    */
   it("does not read a decision only the sidecars name as one nothing implements", () => {
     open({
@@ -386,10 +363,8 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * `left_over` is the field the report exists for. The batch is capped and this repository
-   * normally saturates it — 17 of the 109 `§`-naming files were touched in the last 20 commits, and
-   * an anchor set is several files — so a run that truncated and said nothing reads as *covered
-   * everything* when it did not: §1's failure, produced by the feature built to cure it.
+   * `left_over` is the field the report exists for. The batch is capped and normally saturated, so
+   * a run that truncated silently would read as *covered everything*.
    */
   it("states what the run left over, whether or not anything was left over", async () => {
     open({ answer: report({ in_scope: 40, judged: 20, left_over: 17 }) });
@@ -404,9 +379,8 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * *"Corri o triador e não aconteceu nada"* and *"corri o triador e estava tudo em dia"* are
-   * different facts about a project, and a run reporting only its successes makes the second look
-   * like the first.
+   * "Nothing happened" and "everything was up to date" are different facts about a project; a
+   * run reporting only its successes makes the second look like the first.
    */
   it("tells a run that found nothing stale apart from a run with nothing to look at", async () => {
     const current = open({ answer: report({ in_scope: 12, already_current: 12 }) });
@@ -421,21 +395,16 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * **The line this whole slice turns on.** §5.1: silenced is *"o triador não viu nada estranho.
-   * Ninguém olhou. Não é verde."* — so a silence is still debt nobody has given a verdict on, and
-   * §5.3 authorises exactly one departure from `K`, which is about the flagged. A triager that
-   * silences three hundred decisions and drives the debt figure to zero is §1's false confidence
-   * manufactured by the cure's own arithmetic, on the one line that exists to be uncomfortable.
+   * **The line the triage feature turns on.** A silence is still debt nobody has given a
+   * verdict on, and there is exactly one departure from `K`, about the flagged.
    *
-   * The two fixtures differ **only** in whether the triager silenced, and the number the panel
-   * prints may not move between them. A panel printing `untriaged` instead of `unseen` fails here
-   * and looks entirely correct on screen.
+   * The two fixtures differ **only** in whether the triager silenced, and the printed number may
+   * not move. A panel printing `untriaged` instead of `unseen` fails here and looks correct on
+   * screen.
    */
   it("does not shrink the number nobody has looked at when the triager silences", () => {
-    // Read off the one sentence that carries the debt, and not off the whole panel: a silenced
-    // pile prints its own count three lines up, so a regex over the section text matches that one
-    // and passes against a panel printing `untriaged` here. Measured — the first version of this
-    // test did exactly that and let the wrong field through.
+    // Read off the one sentence that carries the debt, not the whole panel: a silenced pile prints
+    // its own count above, and a regex over the section text would match that one instead.
     const debt = () => screen.getByText(/nobody has ever given a verdict on/).textContent ?? "";
 
     const backlog = [1, 2, 3, 4, 5].map((id) => ({ row: anchored({ decision_id: id }) }));
@@ -453,10 +422,9 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * `unchecked` is a subset of `flagged + silenced` and not of the debt, so a project whose every
-   * judgement is a flag has nothing in `unseen` and can still be holding judgements this reading
-   * could not re-verify. That number is what says how much of the panel rests on an answer nobody
-   * could test, and it may not vanish because a different number happens to be zero.
+   * `unchecked` is a subset of `flagged + silenced`, not of the debt, so a project whose every
+   * judgement is a flag has `unseen` at zero and can still hold judgements nobody could re-verify.
+   * That number may not vanish because a different one is zero.
    */
   it("still says how many judgements went unchecked when there is no debt at all", () => {
     open({
@@ -472,10 +440,8 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * §12 refuses coverage as a percentage outright — *"um número único é exactamente o colapso que o
-   * §5 proíbe"* — and this panel is tempted by it: it holds three buckets of one population and a
-   * report of seven counts, which is everything a ratio needs. A bar or a ring is the same collapse
-   * with no digits.
+   * Coverage as a percentage is refused outright; a bar or a ring is the same collapse with no
+   * digits.
    */
   it("shows no percentage, no bar and no score", async () => {
     const { container } = open({
@@ -499,7 +465,7 @@ describe("what the triager thought, and what it never gets to decide", () => {
 
   /**
    * An empty pile under a heading is indistinguishable from a pile the triager looked at and found
-   * nothing in, and reading the first as the second is the false confidence this mode cures.
+   * nothing in; say it never ran.
    */
   it("says plainly when the triager has never run here", async () => {
     open({ rows: [{ row: anchored({ decision_id: 1 }) }], lastTriagedAt: null });
@@ -512,29 +478,25 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * **The correction the núcleo half of this round bought, and the reason it was worth a route
-   * change.** `triage` and its counts both describe what is true NOW: a run that flagged everything
-   * and whose answers have since gone stale empties them, and a panel inferring *never run* from
-   * that would say nobody had ever looked at a project triaged this morning. `last_triaged_at` is
-   * unfiltered by staleness on purpose, so the two fixtures below differ in nothing a reader can
-   * see except that one has been run — and the panel has to tell them apart.
+   * `triage` and its counts both describe what is true NOW: a run whose answers have since gone
+   * stale empties them, and inferring *never run* from that would be wrong. `last_triaged_at` is
+   * unfiltered by staleness on purpose, so the panel can tell the two fixtures apart.
    */
   it("does not call a project with nothing current un-triaged", async () => {
     const never = open({ rows: [{ row: anchored({ decision_id: 1 }) }], lastTriagedAt: null });
     expect(screen.getByText(/The triager has never run on this project/)).toBeTruthy();
     never.unmount();
 
-    // Same empty piles — every answer that run gave has since gone stale — and a different fact.
+    // Same empty piles (every answer has gone stale), different fact.
     open({ rows: [{ row: anchored({ decision_id: 1 }) }], lastTriagedAt: "2026-08-26T09:00:00Z" });
     expect(screen.queryByText(/The triager has never run on this project/)).toBeNull();
     expect(screen.getByText(/The triager last answered/)).toBeTruthy();
   });
 
   /**
-   * §6.2 asks for *"a razão de **cada** silenciamento"*, and the map's own `triage` deliberately
-   * drops three kinds of them: a decision stamped since, code moved since, a decision retired. Each
-   * of those is a silencing worth **more** afterwards, not less — the stamp is the evidence the
-   * silence was premature — so the pile has a door of its own and the panel walks through it.
+   * The reason of **every** silencing is wanted, and the map's own `triage` deliberately drops
+   * three kinds: decision stamped since, code moved since, decision retired. Each is worth
+   * **more** afterwards, so the pile has its own route and the panel reads it.
    */
   it("shows a silencing the map itself no longer holds, and says why it is there", async () => {
     open({
@@ -550,11 +512,9 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * **The daemon caps this pile, and a cap nobody is told about is the same defect as a batch that
-   * truncates in silence.** §6.2 asks for *sempre acessível*, which is not *all at once* — the table
-   * is append-only and grows with every press of the button the feature exists to encourage — so the
-   * route answers the newest page and the uncapped total beside it. The remainder is what makes the
-   * page honest, and it is said whether or not there is one.
+   * **The daemon caps this pile, and a cap nobody is told about is a silent truncation.** The
+   * table is append-only, so the route answers the newest page and the uncapped total; the
+   * remainder is said whether or not there is one.
    */
   it("says how much of the record this reading is not", async () => {
     open({
@@ -572,14 +532,12 @@ describe("what the triager thought, and what it never gets to decide", () => {
       pile: [silencing({ decision_id: 9 })],
     });
 
-    expect(await screen.findByText(/nothing was left behind by the daemon/)).toBeTruthy();
+    expect(await screen.findByText(/All of them are on this reading/)).toBeTruthy();
   });
 
   /**
-   * §5.2 has three verdicts and there is not a fourth. A flag the owner has read and decided is
-   * noise leaves through *a meio, e eu sei* — *"converte um não sabia num sabia, que é metade da
-   * cura"* — with a note saying so. A dismiss button would be the *não sabia* this map exists to
-   * convert, kept and made quiet.
+   * There are three verdicts and no fourth. A flag the owner decided is noise leaves through *a
+   * meio, e eu sei* with a note; a dismiss button would keep the *não sabia* and make it quiet.
    */
   it("offers the stamp as the way out of a flag, and no dismiss", () => {
     open({
@@ -591,6 +549,6 @@ describe("what the triager thought, and what it never gets to decide", () => {
       within(row).getByRole("button", { name: /stamp .* as part-way/ }),
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: /dismiss|ignore|not now/i })).toBeNull();
-    expect(screen.getByText(/half the cure/)).toBeTruthy();
+    expect(screen.getByTitle(/There is no dismiss/)).toBeTruthy();
   });
 });

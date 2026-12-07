@@ -9,18 +9,16 @@ pub struct FeedEntry {
     pub run_id: Option<i64>,
     /// What this line is about, as a [`Subject::key`] — `job:57`, `run:900598` — or `None`.
     ///
-    /// Serialized as `null` rather than omitted: a reader grouping lines into stories has to tell
-    /// "this line has no subject" from "this daemon predates subjects", and only an explicit `null`
-    /// beside the other fields says the first.
+    /// Serialized as `null` rather than omitted, so a reader can tell "no subject" from "this daemon
+    /// predates subjects".
     pub subject: Option<String>,
     pub created_at: String,
 }
 
 /// The thing a feed line is about, so lines about the same thing can be read together.
 ///
-/// An enum rather than a free string at the call sites, because the key is a contract with a reader
-/// that groups on it by exact match: `job:57` and `Job:57` are two stories, and a typo in one writer
-/// would split a job in half with nothing failing. The vocabulary lives here, spelled once.
+/// An enum rather than a free string, because the key is a contract with a reader that groups on
+/// it by exact match: `job:57` and `Job:57` are two stories. The vocabulary lives here, spelled once.
 ///
 /// The ids are each family's own primary key, never a number read out of a summary. Councils and
 /// team runs are keyed by UUID, which is why those two carry a `String`.
@@ -51,13 +49,11 @@ impl Subject {
 
 /// The subject of a line about run `run_id`: the job or team run it is a node of, else the run.
 ///
-/// A job's item runs are chapters of the job's story, not stories of their own — "run 900598 failed
-/// its gate" is read as "job 57's item failed its gate", and keying it by the run would put it in a
-/// row nobody opened. The same holds for a department's runs and their team run.
+/// A job's item runs are chapters of the job's story, not stories of their own; the same holds for
+/// a department's runs and their team run.
 ///
-/// Never an error. A feed line is best-effort, and a lookup that fails (or finds no row) still has
-/// an exact answer to give: the run itself. That can put a job's line under its run, which the
-/// reader shows as a row of one; refusing to write the line would show nothing.
+/// Never an error. A feed line is best-effort, and a failed lookup still has an exact answer: the
+/// run itself (shown as a row of one; refusing to write the line would show nothing).
 pub async fn run_subject(pool: &sqlx::SqlitePool, run_id: i64) -> Subject {
     let owner: Option<(Option<i64>, Option<String>)> =
         sqlx::query_as("SELECT job_id, team_run_id FROM runs WHERE id = ?")
@@ -98,10 +94,8 @@ use crate::search::escape_like;
 
 /// Writes one line.
 ///
-/// `subject` is a required argument, not a sibling entry point, although most call sites pass
-/// `None`: the question "what is this line about" has to be answered by every writer, and a
-/// parameter is what makes a new writer answer it; a subject left out by accident is a line the
-/// replay cannot group.
+/// `subject` is a required argument, not a sibling entry point, so every new writer has to answer
+/// what the line is about; a subject left out by accident is a line the replay cannot group.
 pub async fn append(
     pool: &sqlx::SqlitePool,
     project_id: Option<&str>,
@@ -182,9 +176,8 @@ pub async fn list_feed(
 
 /// The newest `kind` row for `run_id` whose summary starts with `summary_prefix`, or `None`.
 ///
-/// For a writer that reports the same condition on every pass and needs to ask what it said last
-/// time. It exists because a feed row is a notification the Telegram sidecar forwards unread, so
-/// "don't repeat yourself" has to be decided before the row is written, not filtered afterwards.
+/// For a writer that reports the same condition on every pass. A feed row is a notification the
+/// Telegram sidecar forwards unread, so "don't repeat yourself" is decided before the row is written.
 pub async fn latest_summary(
     pool: &sqlx::SqlitePool,
     kind: &str,
@@ -237,10 +230,8 @@ pub async fn search(
         query.push(" AND kind = ").push_bind(kind);
     }
     if let Some(q) = &filter.q {
-        // Both, joined by OR, exactly as `runs::search` does it. The index answers by word, which is
-        // what makes an entry findable without recalling its phrasing; LIKE answers by substring,
-        // which is what still finds `nucleos-core` for somebody who types `leos-co`. Dropping either
-        // loses searches the other cannot do.
+        // Both, joined by OR, as `runs::search` does it. The index answers by word; LIKE answers by
+        // substring (`leos-co` still finds `nucleos-core`). Dropping either loses searches.
         let fts = crate::search::fts_query(q);
         query
             .push(" AND (summary LIKE ")
@@ -277,17 +268,14 @@ pub async fn search(
 
 /// The most lines one timeline answer carries.
 ///
-/// A ceiling rather than a page size: the reader asks for a window of time, not for N lines, and a
-/// normal day is a few hundred. Five thousand is a day on which something looped — and on that day
-/// the answer still arrives, cut and saying so, instead of a month of a runaway writer serialized
-/// into one response.
+/// A ceiling rather than a page size: the reader asks for a window of time, and a normal day is a
+/// few hundred lines. Past this the answer still arrives, cut and saying so.
 pub const TIMELINE_MAX: i64 = 5000;
 
 /// The widest window a timeline may ask for, in days.
 ///
-/// A month is the widest view the page offers. Without a bound, `since=1970` is a full scan of
-/// ninety days of feed ordered in memory, and the cap above would only decide how much of it is
-/// thrown away afterwards.
+/// A month is the widest view the page offers. Without a bound, `since=1970` is a full scan of the
+/// feed ordered in memory.
 pub const TIMELINE_WINDOW_MAX_DAYS: i64 = 31;
 
 /// One window of the feed, oldest first.
@@ -331,10 +319,8 @@ pub fn timeline_window(
 /// whole; the scoped readers above are still where a single owner's lines come from.
 ///
 /// When more than `cap` match it is the NEWEST `cap` that come back, still ascending, with
-/// `truncated` set. That is why the query reads newest-first and the result is reversed here: the
-/// reader opened the page to see what just happened, so if something has to be dropped it is the
-/// start of the window. Asking for one row past the cap is how "exactly the cap" and "more than
-/// the cap" are told apart without a second COUNT query.
+/// `truncated` set (the query reads newest-first and is reversed here). Asking for one row past the
+/// cap tells "exactly the cap" from "more" without a second COUNT query.
 ///
 /// Bounds go through `to_rfc3339` for the reason `search` does: `created_at` is compared as TEXT,
 /// and a bound spelled `Z` against rows spelled `+00:00` is wrong for every row in its own second.
@@ -408,15 +394,13 @@ pub async fn seen(pool: &sqlx::SqlitePool) -> sqlx::Result<Seen> {
 
 /// Moves the read marker to `through`, forward only, and never past the newest line.
 ///
-/// Forward only because two windows can be open on the same feed, and the one that read less must
-/// not unread what the other read. Never past the newest line because a marker ahead of the feed
-/// would pre-read lines that do not exist yet — the next ones written would arrive already seen.
-/// On an empty feed that clamp is 0, which is below every id AUTOINCREMENT will ever hand out.
+/// Forward only because two windows can be open on the same feed. Never past the newest line,
+/// because a marker ahead of the feed would pre-read lines not yet written. On an empty feed that
+/// clamp is 0, below every id AUTOINCREMENT hands out.
 ///
-/// One statement, so two windows marking at once cannot interleave a read and a write and lose the
-/// higher of the two. `seen_at` moves on every call, including one that leaves `through` where it
-/// was: it records when somebody last looked, not what they found. A negative `through` is the
-/// caller's to refuse; here it simply cannot lower anything.
+/// One statement, so two windows marking at once cannot lose the higher of the two. `seen_at` moves
+/// on every call, including one that leaves `through` where it was: it records when somebody last
+/// looked. A negative `through` is the caller's to refuse; here it cannot lower anything.
 pub async fn mark_seen(
     pool: &sqlx::SqlitePool,
     through: i64,
@@ -438,9 +422,8 @@ pub async fn mark_seen(
 
 /// How long an activity entry stays readable.
 ///
-/// Longer than a run keeps its transcript, deliberately: an entry is one short line, and "what was
-/// this daemon doing in June" is a question people actually ask. It still needs a bound — every run,
-/// every gate, every worktree collected and every startup recovery writes one, for ever.
+/// Longer than a run keeps its transcript, deliberately: an entry is one short line. It still needs
+/// a bound, since every run, gate, collected worktree and startup recovery writes one.
 pub const DEFAULT_RETENTION_DAYS: i64 = 90;
 
 /// The window, overridable the same way `runs` and `worktree` allow theirs to be.
@@ -501,8 +484,7 @@ mod tests {
         }
     }
 
-    /// What the index buys over the substring match that was here alone: a word out of the middle,
-    /// in any order, without recalling how the line was phrased.
+    /// What the index buys over the substring match: a word out of the middle, in any order.
     #[tokio::test]
     async fn an_entry_is_found_by_its_words_in_any_order() {
         let pool = test_pool().await;
@@ -546,9 +528,8 @@ mod tests {
         assert_eq!(search(&pool, &query("leos-co")).await.unwrap().len(), 1);
     }
 
-    /// The reason this migration carries a delete trigger at all. `feed::prune` runs hourly, and an
-    /// index that keeps the terms of a pruned entry is the bug the previous commit on this branch
-    /// was written to fix, one table over.
+    /// The reason this migration carries a delete trigger: `feed::prune` runs hourly, and an index
+    /// that keeps the terms of a pruned entry is a leak.
     #[tokio::test]
     async fn a_pruned_entry_leaves_the_index_with_it() {
         let pool = test_pool().await;
@@ -604,9 +585,8 @@ mod tests {
             .unwrap()
             .with_timezone(&chrono::Utc);
         for created_at in [
-            // Two the wrong side of a 90-day cutoff, and one a second inside it. The boundary case
-            // is the one that matters: `created_at` is RFC 3339 and SQLite's `datetime()` is not,
-            // and comparing the two as TEXT spares a day's worth of rows on every sweep for ever.
+            // Two the wrong side of a 90-day cutoff, and one a second inside it. `created_at` is
+            // RFC 3339 and SQLite's `datetime()` is not, and comparing the two as TEXT is wrong.
             "2026-01-01T00:00:00+00:00",
             "2026-05-10T11:59:59+00:00",
             "2026-05-10T12:00:01+00:00",
@@ -941,8 +921,8 @@ mod tests {
 
     /// The aggregate keeps aggregating: `All` still means everything.
     ///
-    /// `Global` narrowing and `All` narrowing with it would be the same bug in the other direction
-    /// — a machine-wide view that quietly stopped showing a whole class of work.
+    /// `All` narrowing along with `Global` would be a machine-wide view that quietly stopped showing
+    /// a whole class of work.
     #[tokio::test]
     async fn the_aggregate_carries_every_scope() {
         let pool = test_pool().await;
@@ -1473,9 +1453,8 @@ mod tests {
         assert!(newest > gone);
     }
 
-    /// Migration `0153` removes what the errands feature left in the database. It is reached by
-    /// stopping the chain at 148, seeding every shape the feature wrote, and finishing the chain,
-    /// because a fresh database has none of these rows and the migration's `DELETE`s would never run.
+    /// Migration `0153` removes what the errands feature left in the database. Reached by stopping
+    /// the chain at 148, seeding, and finishing the chain: a fresh database has none of these rows.
     #[tokio::test]
     async fn migration_0153_removes_what_errands_left_in_the_database() {
         let pool = crate::testdb::pool_migrated_through(148).await;

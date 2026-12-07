@@ -1,4 +1,4 @@
-//! Media bytes, transcription and turn input (flow B). The two routes at the top only decode,
+//! Media bytes, transcription and turn input. The two routes at the top only decode,
 //! authorise and answer; `store` and `open` are the logic.
 
 use std::path::PathBuf;
@@ -20,10 +20,10 @@ use crate::channels::contract::{ErrorResponse, InPart, MediaCreated};
 use crate::channels::registry;
 use crate::state::AppState;
 
-/// Routes of D.9, literal paths (no `nest`) so `map::seam` can read them.
+/// The media routes, literal paths (no `nest`) so `map::seam` can read them.
 pub fn routes() -> Router<AppState> {
     // The layer lifts axum's 2 MB default to the largest manifest limit. The handler reads the body
-    // by hand and enforces the channel's OWN limit, so the 413 carries the JSON body of T9 (R14)
+    // by hand and enforces the channel's OWN limit, so the 413 carries the JSON error body
     // instead of the layer's bare one.
     let ceiling = registry::all()
         .iter()
@@ -38,7 +38,7 @@ pub fn routes() -> Router<AppState> {
         .route("/channels/{channel}/media/{media_id}", get(get_media))
 }
 
-/// One half of a mime type, `^[a-z0-9][a-z0-9.+-]*$` (T7).
+/// One half of a mime type, `^[a-z0-9][a-z0-9.+-]*$`.
 fn mime_half(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
@@ -72,7 +72,7 @@ fn too_large(limit: usize) -> Response {
     )
 }
 
-/// `POST /channels/{channel}/media` (section 5.2): raw bytes, `Content-Type` is the mime.
+/// `POST /channels/{channel}/media`: raw bytes, `Content-Type` is the mime.
 async fn post_media(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,
@@ -327,7 +327,7 @@ pub async fn open(
     })
 }
 
-// For `outbox` degradation; it moved down into `nucleos-core` with it, and stays nameable here.
+// For `outbox` degradation; it lives in `nucleos-core` and stays nameable here.
 pub use super::display_name;
 
 /// Housekeeping hook called hourly by `run_housekeeping`. TTL of `channel_media` is 7 days; the
@@ -374,7 +374,7 @@ fn remove_media_file(root: &std::path::Path, relative: &str) {
     }
 }
 
-/// What a message becomes for the turn (§7.1 `media.rs`).
+/// What a message becomes for the turn.
 #[derive(Debug, Default)]
 pub struct TurnInput {
     /// Text parts, captions, transcripts and "file at <path>" lines, in order.
@@ -849,7 +849,7 @@ mod tests {
         assert_eq!(prune(&state.pool, root.as_deref(), now).await.unwrap(), 1);
     }
 
-    // ---- the routes (RA) ------------------------------------------------------------------
+    // ---- the routes ------------------------------------------------------------------
 
     async fn route_key(state: &AppState, channel: &'static str) -> String {
         crate::auth::mint_service_token(&state.pool, crate::auth::Service::Channel(channel))

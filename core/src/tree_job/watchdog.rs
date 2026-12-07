@@ -1,17 +1,15 @@
 //! Tree-job node watchdog: a running node always has a session, or somebody is asked why not.
 //!
-//! `wrap` relaunches a node whose run died and `root` retries a root whose start failed, but a
-//! branch node bound to its branch whose launch never produced a run (the branch was not admitted,
-//! the daemon stopped between the two steps) had no run for either to look at and stayed `running`
-//! forever. A run whose row says live while nothing has moved for hours was never noticed either.
-//! This module closes both gaps and counts the relaunches that fail:
+//! `wrap` relaunches a node whose run died and `root` retries a root whose start failed; neither
+//! sees a branch node whose launch never produced a run, or a run that says live but has not moved
+//! for hours. This module covers both and counts the relaunches that fail:
 //!
 //! - an orphan (a running branch node or leaf with no run) is started again from its stored launch
-//!   (a leaf only once it is [`ORPHAN_GRACE_SECS`] old, and a leaf that keeps failing fails, as it has
+//!   (a leaf only once it is [`ORPHAN_GRACE_SECS`] old; a leaf that keeps failing fails, as it has
 //!   no branch to park);
 //! - a live run whose lease (its last sign of life) is older than [`LEASE_TTL_SECS`] is ended as
-//!   `interrupted`, so `wrap` starts the node again under its own `watchdog-` chain (a hang is not
-//!   a death: it spends nothing of the `died-` cap). The lease is renewed by `heartbeat`;
+//!   `interrupted`, so `wrap` starts the node again under its own `watchdog-` chain (a hang spends
+//!   nothing of the `died-` cap). The lease is renewed by `heartbeat`;
 //! - a relaunch that fails (here or in `wrap`) sets a backoff (60 s, doubling, at most 30 min) during
 //!   which the node is left alone, and the failure that ends the ladder's retries
 //!   (`ladder::Kind::WatchdogFailure`) parks the branch with an owner decision
@@ -33,7 +31,7 @@ use super::relaunch::{budget_refusal, refusal_question};
 use super::store;
 
 /// A live run with no sign of life for this long has lost its session. Safe to keep short because
-/// the lease is renewed from the run's own events and every hook call (`heartbeat`, spec B5).
+/// the lease is renewed from the run's own events and every hook call (`heartbeat`).
 pub(super) const LEASE_TTL_SECS: i64 = 30 * 60;
 /// The `tree_transitions` row (`key` = the run) that says the watchdog ended that run.
 const ENDED_TRANSITION: &str = "watchdog_end";
@@ -49,7 +47,7 @@ pub(super) fn backoff(failures: i64) -> Duration {
 
 /// Whether a failed root start recorded in `manifest.extra` (`root::ROOT_START_KEY`) must still wait
 /// before its next try. Only an admission refusal waits (the cause, a full disk say, does not go
-/// away in a tick); any other failure is retried at once, as before.
+/// away in a tick); any other failure is retried at once.
 pub(super) fn root_start_waits(record: &Value) -> bool {
     let refused = record["error"]
         .as_str()
@@ -81,7 +79,7 @@ pub async fn beat(pool: &SqlitePool, node_id: &str) -> Result<(), sqlx::Error> {
 }
 
 /// Whether the watchdog is what ended `run_id` of `node_id`. `wrap` relaunches such a run under its
-/// own chain, so a hang does not spend the `DIED` cap of real deaths (spec B5).
+/// own chain, so a hang does not spend the `DIED` cap of real deaths.
 pub(super) async fn ended_by_watchdog(pool: &SqlitePool, node_id: &str, run_id: &str) -> bool {
     sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM tree_transitions WHERE node_id = ? AND transition = ? AND key = ?",
@@ -173,8 +171,19 @@ async fn reset_if_answered(pool: &SqlitePool, node_id: &str) -> Result<(), Strin
         .fetch_optional(pool)
         .await
         .map_err(|e| e.to_string())?;
-    if status.as_deref() != Some(decisions::STATUS_OPEN) {
+    if status.as_deref() == Some(decisions::STATUS_OPEN) {
+        return Ok(());
+    }
+    if decisions::owner_answered(pool, &decision_id).await? {
         record_success(pool, node_id).await;
+    } else {
+        // Gone, stale or answered automatically: the failures stay where they were. Only the dead
+        // decision is forgotten, so the ladder asks again when it is spent.
+        sqlx::query("UPDATE node_watchdog SET decision_id = NULL WHERE node_id = ?")
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -221,10 +230,9 @@ pub(super) async fn record_failure(
     .execute(pool)
     .await
     .map_err(|e| e.to_string())?;
-    // A permanent spawn error (`os error 206`/`267`) repeats on every try, so it is not given the
-    // second chance a passing fault gets: the branch parks on its first occurrence, with the reason.
-    // `failures` counts the first try, so the retries so far are one fewer. A relaunch that cannot
-    // even spawn has no agent to diagnose it: the diagnose rung is a park.
+    // A permanent spawn error (`os error 206`/`267`) repeats on every try: the branch parks on its
+    // first occurrence. `failures` counts the first try, so retries so far are one fewer. A node
+    // that cannot spawn has no agent to diagnose it: the diagnose rung is a park.
     let step = ladder::next_step(
         Kind::WatchdogFailure,
         Spent {
@@ -244,8 +252,7 @@ pub(super) async fn record_failure(
         "Node {node_id} could not be started again {failures} times in a row (last error: \
          {error}). Fix the cause and answer to try again, or say how the branch should go on."
     );
-    // Starting the node again with fresh context is the one safe default for a node that would
-    // not start (spec B2): nothing is thrown away and nothing unverified is merged.
+    // A fresh-context relaunch is the one safe default: nothing is thrown away or merged unverified.
     let evidence = format!("{failures} failed relaunches in a row, last error: {error}");
     let asked = super::auto_default::park_or_ask_with_default(
         pool,
@@ -271,6 +278,9 @@ pub(super) async fn record_failure(
 /// One pass over the running branch nodes of unfinished jobs. A failure on one node is logged and
 /// stops no other. Safe to call again at any time.
 pub async fn sweep(state: &AppState) {
+    // A park the driver can settle itself (a locked database, a stale base) is answered before
+    // the owner would see it; the node it relaunches is then looked at below.
+    super::retry::resolve_all_open_parks(state).await;
     let rows: Result<Vec<(String, String)>, _> = sqlx::query_as(
         "SELECT n.id, n.tree_job_id FROM work_nodes n JOIN tree_jobs j ON j.id = n.tree_job_id \
          WHERE n.status = 'running' AND j.state <> ? ORDER BY n.created_at, n.id",
@@ -311,7 +321,7 @@ async fn check_node(state: &AppState, node_id: &str, job_id: &str) -> Result<(),
             return Ok(());
         }
         Some(_) => {}
-        // The root has the lease too (spec B6); its start and relaunches stay with `wrap` and
+        // The root has the lease too; its start and relaunches stay with `wrap` and
         // `root::retry_failed_starts`, so only a live run is looked at below.
         None if job.root_node_id == node_id => {}
         // A leaf (a node that tops no branch) is looked after here too.
@@ -433,7 +443,7 @@ async fn opened_within(pool: &SqlitePool, node_id: &str, secs: i64) -> bool {
 /// the reason, and the sweep's feed announces it.
 async fn fail_leaf(pool: &SqlitePool, node_id: &str, reason: &str) -> Result<(), String> {
     let now = Utc::now().to_rfc3339();
-    sqlx::query(
+    let changed = sqlx::query(
         "UPDATE work_nodes SET status = 'failed', summary = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status = 'running'",
     )
     .bind(format!("Watchdog: the leaf has no run and could not be started: {reason}"))
@@ -442,8 +452,12 @@ async fn fail_leaf(pool: &SqlitePool, node_id: &str, reason: &str) -> Result<(),
     .bind(node_id)
     .execute(pool)
     .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+    if changed == 1 {
+        crate::work_nodes::journal_daemon_close(pool, node_id).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -650,15 +664,47 @@ mod tests {
         let state = state().await;
         seed_node(&state, None).await;
         fail_until_parked(&state).await;
-        sqlx::query("UPDATE decisions SET status = 'answered', answer = 'retry' WHERE node_id = ?")
-            .bind(NODE)
-            .execute(&state.pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE decisions SET status = 'answered', answer = 'retry', origin = 'shell' \
+             WHERE node_id = ?",
+        )
+        .bind(NODE)
+        .execute(&state.pool)
+        .await
+        .unwrap();
 
         sweep(&state).await;
 
         assert_eq!(failures(&state).await, 0);
+    }
+
+    /// A decision that went stale, was deleted or was answered automatically is not the owner's
+    /// answer: the failures stay where they were.
+    #[tokio::test]
+    async fn a_decision_nobody_answered_by_hand_leaves_the_failures_alone() {
+        for update in [
+            "UPDATE decisions SET status = 'obsolete' WHERE node_id = ?",
+            "UPDATE decisions SET status = 'answered', answer = 'retry', origin = 'auto' \
+             WHERE node_id = ?",
+            "UPDATE decisions SET status = 'answered', answer = 'retry', origin = 'driver' \
+             WHERE node_id = ?",
+            "DELETE FROM decisions WHERE node_id = ?",
+        ] {
+            let state = state().await;
+            seed_node(&state, None).await;
+            fail_until_parked(&state).await;
+            let before = failures(&state).await;
+            assert!(before > 0, "{update}");
+            sqlx::query(update)
+                .bind(NODE)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+
+            sweep(&state).await;
+
+            assert!(failures(&state).await >= before, "{update}");
+        }
     }
 
     #[tokio::test]
@@ -750,7 +796,7 @@ mod tests {
         assert_eq!(leaf_row(&state).await.1, None);
     }
 
-    /// The lease is half an hour now that something really renews it (spec B5).
+    /// The lease is half an hour.
     #[tokio::test]
     async fn the_lease_is_half_an_hour_and_the_end_it_causes_is_marked_as_the_watchdogs() {
         assert_eq!(LEASE_TTL_SECS, 30 * 60);

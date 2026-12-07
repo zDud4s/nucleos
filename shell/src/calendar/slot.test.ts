@@ -4,13 +4,11 @@ import { compareOccurrences, dateKeyOf, groupByLocalDay, placementOf, slotStamp 
 import type { EventOccurrence } from "../data/calendar";
 
 /**
- * Where an occurrence is DRAWN, which the page got wrong.
+ * Where an occurrence is DRAWN.
  *
- * Every test here is pinned to Lisbon, because the whole subject is the
- * difference between a local wall clock, an instant, and this machine's idea
- * of what that instant is called. A suite that ran under whatever zone the
- * machine happened to have would pass in London and fail in Lisbon for
- * reasons that look like the code's.
+ * Pinned to Lisbon: the subject is the difference between a local wall clock,
+ * an instant, and this machine's name for that instant, so another zone would
+ * pass or fail for reasons that look like the code's.
  */
 beforeAll(() => {
   vi.stubEnv("TZ", "Europe/Lisbon");

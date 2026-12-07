@@ -12,34 +12,30 @@ import (
 	"nucleosbrowser/cdp"
 )
 
-// Service workers are the one thing a page can leave behind (spec §5.8).
+// Service workers are the one thing a page can leave behind.
 //
 // A registered worker runs after its page closes, can fetch in the background, and lives IN THE
-// PROFILE — so it survives the headless→headful→headless cycle of §4.2 and comes back next time.
-// That makes it the only hole in this pillar whose damage outlives the session that opened it.
+// PROFILE, so it survives the headless-headful-headless cycle. It is the only hole whose damage
+// outlives the session that opened it.
 //
-// Two mechanisms, and they are not redundant. Refusing the script fetch (fence.Decide) stops a NEW
-// registration. Sweeping stops an OLD one — something the person registered in their headful window,
-// where there is no fence because they are the one acting. Neither covers the other's case.
+// Two non-redundant mechanisms: refusing the script fetch (fence.Decide) stops a NEW registration;
+// sweeping stops an OLD one (registered by the person in their unfenced headful window).
 //
-// The sweep runs at open and not at close, deliberately: closing is where a crash loses the work,
-// and the state that matters is what is in the profile when the AGENT starts, not what was there
-// when it stopped.
+// The sweep runs at open, not at close: a crash loses close-time work, and what matters is the
+// profile's state when the AGENT starts.
 
 // sweepWindow is how long the browser is given to report the registrations it already has.
 //
-// ServiceWorker.enable replays existing registrations as events rather than answering with a list,
-// so there is no completion to wait for — only a window. Shortening it can make the sweep miss a
-// registration; it cannot open the fence, because the fence against NEW workers is the refused
-// script fetch and not this.
+// ServiceWorker.enable replays existing registrations as events, so there is no completion to wait
+// for, only a window. Shortening it can miss a registration but cannot open the fence against NEW
+// workers (that is the refused script fetch).
 const sweepWindow = 500 * time.Millisecond
 
 // startSweep clears the profile of registered workers, in the background.
 //
 // Background, with Open waiting on it, rather than inside Connect: the requirement is that nothing
-// NAVIGATES before the profile is clean, which is where the risk actually is. Blocking Connect would
-// buy nothing extra and would put half a second on the front of every browser that never opens a
-// page.
+// NAVIGATES before the profile is clean; blocking Connect would only delay browsers that never open
+// a page.
 func (d *Driver) startSweep() {
 	go func() {
 		defer close(d.swept)
@@ -51,9 +47,8 @@ func (d *Driver) startSweep() {
 
 // waitForSweep blocks until the profile is clean, and refuses if it could not be.
 //
-// The refusal is ErrFenceNotAttached and not a plain error, because that is what it is: spec §5.8
-// makes the sweep part of the fence, and a browser that could not do it is a browser with somebody
-// else's code running in the profile it is about to navigate.
+// The refusal is ErrFenceNotAttached, not a plain error: the sweep is part of the fence, and a
+// browser that could not do it has somebody else's code running in the profile it navigates.
 func (d *Driver) waitForSweep(ctx context.Context) error {
 	select {
 	case <-d.swept:
@@ -75,15 +70,12 @@ type workerRegistration struct {
 
 // sweepServiceWorkers clears the profile, from a scratch page.
 //
-// MEASURED, and it cost a gate run: ServiceWorker.enable does NOT exist on the browser session —
-// real Chrome answers -32601, "wasn't found". The unit tests passed anyway because a fake browser
-// answers everything, which is the failure mode gate/domains_test.go now exists to catch. So the
-// sweep opens a blank page it owns, enables the domain there, and closes it again.
+// ServiceWorker.enable does NOT exist on the browser session (real Chrome answers -32601), though a
+// fake browser answers everything (gate/domains_test.go catches this). So the sweep opens a blank
+// page it owns, enables the domain there, and closes it again.
 //
-// Note the asymmetry with the rest of the fence, because it is easy to read as an inconsistency: the
-// INTERCEPTION must be on the browser session (a page-session Fetch never sees a worker's script
-// fetch at all), and the SWEEP must be on a page session (the domain is not there otherwise). Both
-// are measurements, and they point in opposite directions.
+// Asymmetry, not inconsistency: the INTERCEPTION must be on the browser session (a page-session
+// Fetch never sees a worker's script fetch) and the SWEEP must be on a page session.
 func (d *Driver) sweepServiceWorkers(ctx context.Context) error {
 	targetID, session, err := d.createPage(ctx)
 	if err != nil {
@@ -139,9 +131,8 @@ func (d *Driver) sweepServiceWorkers(ctx context.Context) error {
 		if _, err := d.conn.Call(ctx, session, "ServiceWorker.unregister", map[string]any{
 			"scopeURL": scope,
 		}); err != nil {
-			// One that will not go is a fence failure, not a warning. The alternative is a browser
-			// that navigates with a stranger's code already running in the profile — and reports
-			// success while doing it.
+			// One that will not go is a fence failure, not a warning: otherwise the browser navigates
+			// with a stranger's code running in the profile and reports success.
 			return fmt.Errorf("unregistering %s: %w", scope, err)
 		}
 		d.recordSessionRefusal("", browser.ConsequenceServiceWorker,

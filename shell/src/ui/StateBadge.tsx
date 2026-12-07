@@ -11,13 +11,12 @@ export interface StateBadgeProps {
  * A domain state, rendered through the one non-collapsing map.
  *
  * Pages never pick a tone for a status themselves — they name the domain and
- * hand over the literal. That is what keeps the fourteen §7 distinctions from
- * being re-decided, differently, on every page that happens to show a run.
+ * hand over the literal, so the state distinctions are never re-decided per page.
  *
  * A state the map has no reading for is shown *as itself* in Switched Off Grey,
  * the tone with the least claim in it, with the ignorance stated in the tooltip. The alternative
  * — falling back to a plausible-looking tone — would be the app asserting a
- * meaning it does not have, which is the precise failure §7 exists to prevent.
+ * meaning it does not have.
  * An absent state with no per-domain reading renders nothing: there is no fact
  * to show, and an empty badge is not a fact.
  */

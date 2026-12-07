@@ -110,6 +110,9 @@
 }
 
 .voice-config-prompt-label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
   margin: 0 0 var(--space-1);
   color: var(--text-faint);
   font-size: var(--text-xs);
@@ -365,11 +368,16 @@
  * a 78rem measure with padding, which is right for a list and wrong for a stage. Reached with `:has()`
  * from here so the other pages pay nothing for it.
  */
-.app-main:has(> .app-page > .voice-room) {
+.app-main:has(> .app-page > .ui-page-transition > .voice-room) {
   overflow: hidden;
 }
 
-.app-page:has(> .voice-room) {
+.app-page:has(> .ui-page-transition > .voice-room) > .ui-page-transition {
+  height: 100%;
+  min-height: 0;
+}
+
+.app-page:has(> .ui-page-transition > .voice-room) {
   max-width: none;
   height: 100%;
   min-height: 0;
@@ -377,7 +385,7 @@
 }
 
 /* No notch strip on this route either: the room runs to the window's edge. */
-.app-main-notched:has(> .app-page > .voice-room) {
+.app-main-notched:has(> .app-page > .ui-page-transition > .voice-room) {
   padding-right: 0;
 }
 
@@ -557,7 +565,7 @@
   right: 0;
   bottom: 0;
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: 1fr auto auto;
   align-items: end;
   gap: var(--space-3);
   padding: var(--space-4) var(--space-5);
@@ -571,7 +579,8 @@
 .voice-dock-talk {
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-end;
+  align-self: end;
   gap: var(--space-2);
 }
 
@@ -586,6 +595,25 @@
 .voice-dock-capture .voice-capture-buttons {
   margin-bottom: 0;
   justify-content: flex-end;
+}
+
+/* The group's label, its Tip right after it, and the phase on the far side: one line. */
+.voice-capture-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+}
+
+.voice-capture-head > :last-child {
+  margin-left: auto;
+}
+
+.voice-capture-label {
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
 }
 
 .voice-capture-hint {

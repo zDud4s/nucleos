@@ -788,6 +788,7 @@ mod tests {
             agents: Vec::new(),
             append_system_prompt: None,
             denied_tools: Vec::new(),
+            schema_diet: Vec::new(),
             session_name: None,
             context_window: None,
             messages: None,
@@ -817,7 +818,7 @@ mod tests {
         assert_eq!(claude, openrouter, "claude vs openrouter");
     }
 
-    // ---- Phase b: the state-bearing built-ins ----
+    // ---- the state-bearing built-ins ----
     //
     // The contract these fix, for the GREEN step to meet:
     // - a notice is `{"kind":"card","card":{"kind":"notice","data":{"text":..}}}`;

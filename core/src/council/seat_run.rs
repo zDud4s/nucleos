@@ -179,7 +179,7 @@ impl Driver {
         with_tools: bool,
     ) -> SeatOutcome {
         // Section 6 gives council seats machine knowledge only. Append it to the prompt because
-        // state.runner may be Codex, and leave no trace because a seat is not an outcome (D15).
+        // state.runner may be Codex, and leave no trace because a seat is not an outcome.
         let prompt = match crate::brief::for_prompt(
             &self.state.pool,
             &crate::knowledge::Context::for_project(None),
@@ -200,6 +200,7 @@ impl Driver {
                 run_id,
                 None,
                 crate::speed::Capacity::solo(),
+                false,
             ),
             // An empty folder of the council's own, so a seat never inherits the daemon's checkout.
             cwd: seat_cwd(&self.id),
@@ -252,6 +253,7 @@ impl Driver {
             agents: Vec::new(),
             append_system_prompt: None,
             denied_tools: Vec::new(),
+            schema_diet: Vec::new(),
             session_name: None,
             context_window: None,
             // The wildcard: a seat's `mcp_config` is written per council and already advertises
@@ -341,7 +343,7 @@ impl Driver {
                     // exactly as a successful one's is. The council counts against the budget, and
                     // a failed seat that cost nothing on paper would understate what was spent.
                     //
-                    // `num_turns` and the token columns travel here too, and did not used to: a
+                    // `num_turns` and the token columns travel here too: a
                     // seat that answers once and then dies at its turn ceiling —
                     // `crate::execution::runner::TURN_CEILING_EXIT_CODE`, a non-zero exit, so it lands in
                     // THIS arm — carries the completed turn's own count and usage in `RunOutcome`

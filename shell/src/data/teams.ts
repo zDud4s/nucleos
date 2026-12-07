@@ -17,9 +17,8 @@ import type { Proposal } from "./system";
  * The departments pillar — teams, their runs, the actions they ask for and the rules that start
  * them.
  *
- * Every shape below was read off `core/src/team.rs`, `core/src/team/trigger.rs` and the routes
- * `core/src/http.rs:105-160` mounts. Where the design's §6.9 disagrees, the daemon is what this
- * file follows.
+ * Every shape below mirrors `core/src/team.rs`, `core/src/team/trigger.rs` and the routes
+ * `core/src/http.rs` mounts. Where the design disagrees, the daemon is what this file follows.
  *
  * There are no query parameters anywhere in this pillar. `GET /team-runs` is a hard `LIMIT 100`,
  * newest first, with no paging and no total; `GET /team-actions` is filtered server-side to
@@ -203,20 +202,22 @@ export interface StartedRun {
 /** `POST /proposals/{id}/approve` for a recruitment. The corrections travel under `hire`. */
 export interface HireBody {
   hire: AgentRequest;
+  /** An existing area slug overriding the proposed one; absent keeps the proposal's. */
+  area?: string;
 }
 
 /* --------------------------------------------------------- constants and helpers -- */
 
-/** `core/src/team.rs:38`. */
+/** Mirrors `core/src/team.rs`. */
 export const TEAM_LIVE_STATES = ["planning", "working", "delivering"] as const;
 
-/** `core/src/team.rs:368` — the only three kinds a department may ever be granted. */
+/** The only three kinds a department may ever be granted. */
 export const GRANTABLE_ACTIONS = ["calendar_event", "file_document", "send_email"] as const;
 
-/** `core/src/team.rs:375`. There is no `deny`: a kind with no row is a kind the team may not ask for. */
+/** There is no `deny`: a kind with no row is a kind the team may not ask for. */
 export const GRANT_MODES = ["propose", "allow"] as const;
 
-/** `core/src/team/trigger.rs:51`. */
+/** Mirrors `core/src/team/trigger.rs`. */
 export const TRIGGER_SOURCES = ["cron", "team_finished", "email_triaged"] as const;
 
 /** The daemon's own hard cap on `GET /team-runs`, with no way to page past it. */
@@ -231,7 +232,7 @@ export function teamRunIsAlive(state: string): boolean {
  *
  * A refused action is stored `state = 'failed', error = 'rejected'` — the
  * daemon has no `rejected` state and says why it does not
- * (`core/src/team.rs:1952`). Reading that pair back as `failed` would tell the
+ * (`core/src/team.rs`). Reading that pair back as `failed` would tell the
  * owner something broke when what happened is that they said no, so this is
  * where the pair becomes the `rejected` key the state map carries.
  */
@@ -325,13 +326,12 @@ function combineRuns(results: Array<UseQueryResult<TeamRunView>>) {
 /**
  * Every live run of one department, merged.
  *
- * `useQueries` and not the row-scoped hook pattern the bench uses elsewhere (`Work.tsx:169`,
- * `pages/Teams.tsx:239`, `Routines.tsx:172`): those rows draw independently of one another, and
- * the org chart has to hold every item before it can place a single box. A hook cannot be called
- * in a loop over a list whose length changes, so this is the honest shape rather than a clever one.
+ * `useQueries` and not the row-scoped hook pattern the bench uses elsewhere: those rows draw
+ * independently of one another, and the org chart has to hold every item before it can place a
+ * single box. A hook cannot be called in a loop over a list whose length changes.
  *
  * Bounded by the daemon: `max_live_runs` is validated into `1..=MAX_LIVE_TEAM_RUNS`
- * (`core/src/team.rs:254`, `core/src/team/trigger.rs:48`), so this is at most four requests — the
+ * (`core/src/team.rs`, `core/src/team/trigger.rs`), so this is at most four requests — the
  * same four the Work tab makes, against the same keys, so nothing is fetched twice.
  */
 export function useLiveTeamRuns(ids: string[]) {
@@ -573,10 +573,20 @@ export function useApproveTeamAction() {
 export function useHireRecruit() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ proposalId, hire }: { proposalId: number; hire: AgentRequest }) =>
+    mutationFn: ({
+      proposalId,
+      hire,
+      area,
+    }: {
+      proposalId: number;
+      hire: AgentRequest;
+      area?: string;
+    }) =>
       apiFetch<{ agent_id: string }>(`/proposals/${proposalId}/approve`, {
         method: "POST",
-        body: JSON.stringify({ hire } satisfies HireBody),
+        body: JSON.stringify(
+          (area === undefined ? { hire } : { hire, area }) satisfies HireBody,
+        ),
       }),
     retry: false,
     onSettled: () => {

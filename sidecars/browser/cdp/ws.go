@@ -6,9 +6,8 @@
 //
 // CDP is text frames over one long-lived socket, and this package needs exactly that: no
 // compression, no subprotocols, no fragmentation of our own. A dependency would bring a general
-// WebSocket implementation to do one specific thing, in the process whose whole job is to be the
-// narrow place where a hostile page meets our code. The spike proved this framing works against
-// Chrome 151 before a line of it was written here.
+// WebSocket implementation into the process whose whole job is to be the narrow place where a
+// hostile page meets our code.
 package cdp
 
 import (

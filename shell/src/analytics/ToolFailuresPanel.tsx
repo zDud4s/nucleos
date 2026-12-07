@@ -1,4 +1,5 @@
 import type { DevtimeToolFailures } from "../data/devtime";
+import { THIS_MACHINE_ONLY } from "../copy";
 import { percentText } from "../lib/format";
 import { plural } from "../lib/plural";
 import { ShareBar, Table, Td, Th } from "../ui";
@@ -6,7 +7,7 @@ import { classShares, errorClassLabel, programText, topTools } from "./tool-fail
 
 /**
  * Tool failures (metric 7, follow-up A): which tool calls of the owner's sessions failed, by class and
- * by tool. Programs only — never full arguments, a worktree or a session (spec analytics-devtime §8).
+ * by tool. Programs only — never full arguments, a worktree or a session.
  */
 export function ToolFailuresPanel({ failures }: { failures: DevtimeToolFailures }) {
   const tools = topTools(failures.by_tool);
@@ -16,7 +17,7 @@ export function ToolFailuresPanel({ failures }: { failures: DevtimeToolFailures 
   ].filter((clause) => clause !== "");
   return (
     <section aria-label="Tool failures">
-      <p className="an-dt-share-title">Tool failures</p>
+      <p className="an-dt-share-title" title={THIS_MACHINE_ONLY}>Tool failures</p>
       {failures.failures === 0 ? (
         <p className="an-note">{failures.attempts > 0 ? "No failed tool calls in this window" : "No finished tool calls in this window"}</p>
       ) : (

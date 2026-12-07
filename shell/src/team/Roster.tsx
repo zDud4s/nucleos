@@ -27,14 +27,11 @@ import {
  * nothing here writes, and the only thing it can be clicked into is the task a piece of work
  * belongs to.
  *
- * **The structure is drawn whether or not anything is running.** The first version made live work
- * the third and last rank, so an idle department drew three boxes and the sentence "nothing in
- * flight" — a picture of the absence of work rather than of how the department is put together.
- * The standing facts now have ranks of their own; work is the rank that comes and goes.
+ * **The structure is drawn whether or not anything is running.** The standing facts have ranks
+ * of their own; work is the rank that comes and goes.
  *
- * **Why a graph when `RosterMatrix.tsx` decided a roster is a matrix.** That decision was about
- * the whole house — a membership across nine specialists and six departments, which reads better
- * as a grid, and the console still draws it that way. One department is a containment: it holds a
+ * **Why a graph when `RosterMatrix.tsx` draws a matrix.** The matrix is a membership across the
+ * whole house, which reads better as a grid. One department is a containment: it holds a
  * director, who holds a roster, whose members hold work. Containment is a tree.
  *
  * **SVG by hand, and `roster-graph.ts` for everything that is not drawing** — the interesting half is
@@ -42,8 +39,8 @@ import {
  */
 
 /**
- * The chart is laid out in 13px units and drawn a little larger. It is the tab's only content, and
- * at 1:1 a small department sat in the top-left corner of an empty page.
+ * The chart is laid out in 13px units and drawn a little larger, so a small department does not
+ * sit in the corner of an empty tab.
  */
 const SCALE = 1.2;
 
@@ -67,15 +64,19 @@ export function Roster({ team, runs, onOpenCharter }: RosterProps) {
   const teams = useTeams();
 
   const catalogue = agents.data;
+  /*
+    Live runs whose `GET` has not come back. Only while the fan-out is still pending: a run whose
+    request failed is not "being read", and saying so forever would be a lie.
+  */
+  const pendingIds = flight.pending
+    ? live.filter((id) => !flight.runs.some((loaded) => loaded.id === id))
+    : [];
+  const pendingKey = pendingIds.join("\0");
+
   const model = useMemo(
     () =>
-      buildRoster({
-        team,
-        agents: catalogue ?? [],
-        teams: teams.data ?? [],
-        runs: flight.runs,
-      }),
-    [team, catalogue, teams.data, flight.runs],
+      buildRoster(team, catalogue ?? [], teams.data ?? [], flight.runs, pendingKey === "" ? [] : pendingKey.split("\0")),
+    [team, catalogue, teams.data, flight.runs, pendingKey],
   );
 
   /*
@@ -89,7 +90,7 @@ export function Roster({ team, runs, onOpenCharter }: RosterProps) {
   );
   // `shape` is the real dependency: same ids, same labels, same parents, same picture.
 
-  const view = useMemo(() => placeRoster(model.nodes), [shape]);
+  const view = useMemo(() => placeRoster(model), [shape]);
 
   const by = new Map(model.nodes.map((node) => [node.id, node]));
   const at = new Map(view.boxes.map((box) => [box.id, box]));
@@ -101,7 +102,15 @@ export function Roster({ team, runs, onOpenCharter }: RosterProps) {
   const headless = !model.nodes.some((node) => node.layer === 1);
   const alone = !model.nodes.some((node) => node.layer === 2);
   const inFlight = model.nodes.some((node) => node.layer === 3);
-  const waiting = live.length > 0 && flight.pending && flight.runs.length === 0;
+  const waiting = pendingIds.length > 0 && flight.runs.length === 0;
+
+  /* The picture as a sentence, for whoever cannot see it. */
+  const people = model.nodes.filter((node) => node.layer === 2).length;
+  const work = model.nodes.filter((node) => node.layer === 3 && node.href !== null).length;
+  const summary =
+    `${team.name} has ${headless ? "no director" : "a director"} and ${people} ` +
+    `${people === 1 ? "specialist" : "specialists"} on the roster; ` +
+    (waiting ? "reading the work in flight." : `${work} ${work === 1 ? "item" : "items"} in flight.`);
 
   return (
     <div className="teams-org">
@@ -123,7 +132,10 @@ export function Roster({ team, runs, onOpenCharter }: RosterProps) {
           viewBox={`0 0 ${view.width} ${view.height}`}
           width={Math.round(view.width * SCALE)}
           height={Math.round(view.height * SCALE)}
+          aria-labelledby="teams-org-title teams-org-desc"
         >
+          <title id="teams-org-title">{`${team.name} org chart`}</title>
+          <desc id="teams-org-desc">{summary}</desc>
           <g className="teams-org-edges">
             {view.edges.map((edge) => {
               const from = at.get(edge.from);
@@ -181,9 +193,8 @@ export function Roster({ team, runs, onOpenCharter }: RosterProps) {
         />
       ) : alone ? (
         <Quiet says="Nobody on the roster yet." />
-      ) : waiting ? (
-        <Quiet says="Reading the work…" />
       ) : (
+        // While the work is still being read the work rank itself says so ("reading the work…").
         !inFlight && <Quiet says="Nothing in flight." />
       )}
       </div>
@@ -269,6 +280,7 @@ function Box({ node, box }: { node: RosterNode; box: RosterBox }) {
     <g
       className={`teams-org-node ${KIND[node.layer]}${tone}${gone}`}
       transform={`translate(${box.x}, ${box.y})`}
+      role="group"
       aria-label={`${node.label}: ${spoken(node)}`}
     >
       {node.href === null ? (

@@ -15,13 +15,13 @@
  * widened `string[]` loses the literal types that let TypeScript catch a
  * typo'd key at the call site.
  *
- * **The whole Operate namespace lands at once**, ahead of the pages that read
- * most of it. Not speculation: the alternative is each page of the slice
- * editing this file as it arrives, and a file six pages edit in sequence is a
- * file where the seventh quietly spells `["jobs","live"]` as `["live-jobs"]`.
- * Declaring the namespace once, from the routes `core/src/http.rs` actually
- * mounts, makes the shape a decision rather than an accumulation.
+ * **A namespace is declared whole, ahead of the pages that read it**, from the routes
+ * `core/src/http.rs` actually mounts: a namespace grown page by page is one where a later
+ * page quietly spells `["jobs","live"]` as `["live-jobs"]`.
  */
+/** The machine filter as a key tail: nothing for every machine, so the unfiltered keys are unchanged. */
+const machineKey = (machine: string | undefined): string[] => (machine === undefined ? [] : [machine]);
+
 export const keys = {
   /** Unauthenticated liveness. Its own root: it answers before a token exists. */
   health: ["health"] as const,
@@ -45,16 +45,18 @@ export const keys = {
   /** How much of each assistant's usage window is gone — `GET /quota`. */
   quota: ["quota"] as const,
   /**
-   * Windowed series (spec analytics-fundacao §6). The window is part of the key: switching from 30
+   * Windowed series. The window is part of the key: switching from 30
    * to 7 days is a different answer, and keeping both cached makes switching back instant. A
    * project's analytics live under `projects` instead, beside its readings.
    */
   analytics: {
-    global: (days: number) => ["analytics", "global", days] as const,
-    quota: (days: number) => ["analytics", "quota", days] as const,
-    /** Pipeline blocks (spec analytics-pipeline §5.2). No `global` in it: F1's stale refetch matches on that word. */
+    global: (days: number, machine?: string) => ["analytics", "global", days, ...machineKey(machine)] as const,
+    quota: (days: number, machine?: string) => ["analytics", "quota", days, ...machineKey(machine)] as const,
+    /** Pipeline blocks. No `global` in it: the stale refetch matches on that word. */
     pipeline: (days: number) => ["analytics", "pipeline", days] as const,
-    devtime: (days: number) => ["analytics", "devtime", days] as const,
+    devtime: (days: number, machine?: string) => ["analytics", "devtime", days, ...machineKey(machine)] as const,
+    /** Context fit per tree node (global only). */
+    contextFit: (days: number) => ["analytics", "context-fit", days] as const,
     devtimeFindings: (days: number, order: string, cursor: string) =>
       ["analytics", "devtime-findings", days, order, cursor] as const,
     /** The automatic actions' pairs with their promotion reports (not windowed by `days`). */
@@ -84,7 +86,7 @@ export const keys = {
     judgeOpinions: (ids: readonly number[]) => ["autopilot", "judge-opinions", ids.join(",")] as const,
     /** Every verdict of one run (`GET /runs/{id}/judge-verdicts`). */
     runJudgeOpinions: (runId: number) => ["autopilot", "run-judge-opinions", runId] as const,
-    /** One project's resolver setting (`GET /autopilot/judge-resolve`) — spec B, apart from the judge's. */
+    /** One project's resolver setting (`GET /autopilot/judge-resolve`) — apart from the judge's. */
     judgeResolve: (projectId: string) => ["autopilot", "judge-resolve", projectId] as const,
     /** One project's resolver review queue (`GET /judge-resolutions/unreviewed`). */
     judgeResolutions: (projectId: string) => ["autopilot", "judge-resolutions", projectId] as const,
@@ -171,6 +173,12 @@ export const keys = {
     seen: ["feed", "seen"] as const,
   },
 
+  central: {
+    projects: ["central", "projects"] as const,
+    machines: ["central", "machines"] as const,
+    cloneDefault: ["central", "clone-default"] as const,
+  },
+
   notifications: {
     pending: ["notifications", "pending"] as const,
   },
@@ -191,11 +199,13 @@ export const keys = {
     diff: (projectId: string, path: string) => ["projects", projectId, "diff", path] as const,
     readings: (projectId: string) => ["projects", projectId, "readings"] as const,
     /** The project's analytics for one window — `GET /projects/{id}/analytics?days=`. */
-    analytics: (projectId: string, days: number) => ["projects", projectId, "analytics", days] as const,
+    analytics: (projectId: string, days: number, machine?: string) =>
+      ["projects", projectId, "analytics", days, ...machineKey(machine)] as const,
     /** The project's pipeline analytics — `GET /projects/{id}/analytics/pipeline?days=`. */
     analyticsPipeline: (projectId: string, days: number) =>
       ["projects", projectId, "analytics-pipeline", days] as const,
-    devtime: (projectId: string, days: number) => ["projects", projectId, "devtime", days] as const,
+    devtime: (projectId: string, days: number, machine?: string) =>
+      ["projects", projectId, "devtime", days, ...machineKey(machine)] as const,
     devtimeFindings: (projectId: string, days: number, order: string, cursor: string) =>
       ["projects", projectId, "devtime-findings", days, order, cursor] as const,
     /**
@@ -229,9 +239,9 @@ export const keys = {
     /** The decisions waiting to be read. A table, unlike `map`, which is derived. */
     mapDecisions: (projectId: string) => ["projects", projectId, "map", "decisions"] as const,
     /**
-     * Everything this project's triager has ever silenced (§6.2).
+     * Everything this project's triager has ever silenced.
      *
-     * Its own key because it is its own route, and its own route because §6.2 says the pile is
+     * Its own key because it is its own route, and its own route because the pile must be
      * *sempre acessível* — a pile reachable only as a slice of the map is one that disappears
      * whenever the map's own reading fails. It is a table, like the pile above and unlike `map`.
      */
@@ -279,6 +289,9 @@ export const keys = {
     /** One workflow's graph, overlay already painted on by the núcleo. */
     workflowGraph: (projectId: string, name: string) =>
       ["projects", projectId, "workflows", name, "graph"] as const,
+    /** One workflow's raw editable source (graph, bodies, revision) — the editor's baseline. */
+    workflowSource: (projectId: string, name: string) =>
+      ["projects", projectId, "workflows", name, "source"] as const,
     /**
      * What is in a folder nobody has registered yet — `GET /projects/detect`.
      *
@@ -380,6 +393,13 @@ export const keys = {
     observations: ["knowledge", "observations"] as const,
     /** `GET /knowledge?scope_kind=&scope_id=` — one agent's or team's rows, every status. */
     scope: (kind: string, id: string) => ["knowledge", "scope", kind, id] as const,
+  },
+
+  /** Per-area principles — `GET /areas` and `GET /areas/{slug}`. */
+  areas: {
+    all: ["areas"] as const,
+    list: ["areas", "list"] as const,
+    one: (slug: string) => ["areas", "one", slug] as const,
   },
 
   /**
@@ -568,18 +588,10 @@ export const keys = {
 
   /**
    * The Pillars namespace — mail, contacts, calendar, voice, web, browser,
-   * files — landing together for the reason the top of this file gives: seven
-   * pillars arrive across seven slices, and a namespace built one page at a
-   * time is a namespace where the seventh page spells its own key for a route
-   * the first page's slice already named.
+   * files — declared together for the reason the top of this file gives.
    *
    * Every child below was read off the route it will serve, whether or not a
-   * hook reads it yet in this slice. `mail` is filled in against
-   * `core/src/http.rs`'s `/email/*` routes for the slice that builds it here;
-   * `contacts.merges` and `browser.sessions` are two keys that already had a
-   * reader — `data/waiting.ts`'s local `WAITING_KEYS`, retired in this same
-   * slice in favour of these. The rest carry the shape their own route
-   * answers with and wait for the slice that reads them.
+   * hook reads it yet.
    */
   mail: {
     all: ["mail"] as const,
@@ -595,8 +607,7 @@ export const keys = {
   contacts: {
     all: ["contacts"] as const,
     /**
-     * `GET /contacts/merges` — already live, previously read through
-     * `WAITING_KEYS.contactMerges`. That constant is gone as of this slice.
+     * `GET /contacts/merges`.
      */
     merges: ["contacts", "merges"] as const,
   },
@@ -638,9 +649,8 @@ export const keys = {
   browser: {
     all: ["browser"] as const,
     /**
-     * `GET /browser/sessions` — already live, previously read through
-     * `WAITING_KEYS.wheelRequests`. The route answers every open session and
-     * the wheel-request filter still happens in `select`, at the call site.
+     * `GET /browser/sessions`. The route answers every open session and
+     * the wheel-request filter happens in `select`, at the call site.
      */
     sessions: ["browser", "sessions"] as const,
     sites: (projectId: string) => ["browser", "sites", projectId] as const,
@@ -653,12 +663,8 @@ export const keys = {
      */
     writes: (projectId: string) => ["browser", "writes", projectId] as const,
     /**
-     * Health used to live here as `browser.health`, its own cache entry. It is
-     * `keys.system.health` now — the ONE health query in the app, not one per
-     * pillar — the same retirement `WAITING_KEYS.contactMerges` and
-     * `WAITING_KEYS.wheelRequests` went through when `contacts.merges` and
-     * `sessions` above got their real homes: a route's local key retires in
-     * the slice that gives it a real home.
+     * There is no `browser.health`: `keys.system.health` is the ONE health query in the
+     * app, not one per pillar.
      */
   },
 
@@ -713,6 +719,8 @@ export const keys = {
     captureConfig: ["system", "captureConfig"] as const,
     /** `GET /config/embedding` — which Ollama model embeds knowledge rows. */
     embedding: ["system", "embedding"] as const,
+    /** `GET /config/local-models` — the Ollama models installed on this machine. */
+    localModels: ["system", "localModels"] as const,
     /** The credentials this machine holds, by presence only -- `GET /config/secrets`. */
     secrets: ["system", "secrets"] as const,
   },
@@ -722,11 +730,24 @@ export const keys = {
     all: ["channels"] as const,
     identities: (channel: string) => ["channels", channel, "identities"] as const,
     pairing: (channel: string) => ["channels", channel, "pairing"] as const,
+    topics: (channel: string) => ["channels", channel, "topics"] as const,
   },
 
   /** The owner decisions inbox -- `GET /decisions?status=open`. */
   ownerDecisions: {
     open: ["owner-decisions", "open"] as const,
+    /** Closed by a rule or answered by triage: the "Auto-handled" list. */
+    handled: ["owner-decisions", "handled"] as const,
+    /** Prefix of both, for invalidating them together. */
+    all: ["owner-decisions"] as const,
+  },
+
+  /** The trees screen and the briefing -- `GET /journal/trees`, `GET /journal/briefing`. */
+  trees: {
+    all: ["trees"] as const,
+    briefing: ["trees", "briefing"] as const,
+    snapshot: (id: number) => ["trees", "briefing", id] as const,
+    diff: (id: string, branch: string) => ["trees", "diff", id, branch] as const,
   },
 
   /** Settings documents kept in the núcleo's database — `GET /settings…`. */

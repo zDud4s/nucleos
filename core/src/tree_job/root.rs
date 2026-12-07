@@ -85,12 +85,15 @@ new agent continues from your report. If you cannot proceed, report Status `bloc
 /// The prompt of the root run: the goal, then the protocol, then the ids the report header needs.
 fn root_prompt(job: &TreeJob) -> String {
     format!(
-        "{}\n\n{}\n\n{ROOT_PROTOCOL}\n\n{}\n\n{}\n\n{}\n\nYour Node ID and your Root ID are both {}. The tree job id is {}: pass it as `id` to `tree_branch_start` (not your Node ID), with your Node ID as `node_id`.",
+        "{}\n\n{}\n\n{ROOT_PROTOCOL}\n\n{}\n\n{}\n\n{}\n\n{}\n\nYour Node ID and your Root ID are both {}. The tree job id is {}: pass it as `id` to `tree_branch_start` (not your Node ID), with your Node ID as `node_id`.",
         super::node_run::HEADLESS_PREAMBLE,
         job.goal,
         super::node_run::TICKET_RULES,
         super::node_run::FORMAT_RULES,
         super::node_run::ORCHESTRATOR_READING_RULES,
+        super::autonomy_rules::autonomy_block(
+            super::autonomy_rules::spec_path_from_goal(&job.goal).as_deref()
+        ),
         job.root_node_id,
         job.id
     )
@@ -238,6 +241,20 @@ pub async fn retry_failed_starts(state: &AppState) {
     }
 }
 
+/// Whether the failed root start of `job` used up its allowance (or waits on a decision): its
+/// retries then belong to `retry_failed_starts`, which asks the owner, not to a blind sweep.
+pub(super) fn start_exhausted(job: &TreeJob) -> bool {
+    let Some(record) = job.manifest.extra.get(ROOT_START_KEY) else {
+        return false;
+    };
+    if record.get("decision_id").is_some() {
+        return true;
+    }
+    let attempts = record["attempts"].as_u64().unwrap_or(0);
+    let error = record["error"].as_str().unwrap_or("unknown");
+    attempts >= super::root_disk::start_cap(error, ROOT_START_CAP)
+}
+
 async fn retry_failed_start(state: &AppState, job: &TreeJob, record: &Value) -> Result<(), String> {
     let pool = &state.pool;
     let run: Option<Option<String>> =
@@ -268,18 +285,31 @@ async fn retry_failed_start(state: &AppState, job: &TreeJob, record: &Value) -> 
         if status.as_deref() == Some(decisions::STATUS_OPEN) {
             return Ok(());
         }
-        // Answered: a fresh allowance of attempts.
-        edit_start_record(state, &job.id, |extra| {
-            match extra.get_mut(ROOT_START_KEY).and_then(Value::as_object_mut) {
-                Some(record) => {
-                    record.remove("decision_id");
-                    record.insert("attempts".to_owned(), json!(0));
-                    true
+        if decisions::owner_answered(pool, decision).await? {
+            // The owner answered: a fresh allowance of attempts.
+            edit_start_record(state, &job.id, |extra| {
+                match extra.get_mut(ROOT_START_KEY).and_then(Value::as_object_mut) {
+                    Some(record) => {
+                        record.remove("decision_id");
+                        record.insert("attempts".to_owned(), json!(0));
+                        true
+                    }
+                    None => false,
                 }
-                None => false,
-            }
-        })
-        .await;
+            })
+            .await;
+        } else {
+            // Gone, stale or answered automatically: the attempts stay where they were. The
+            // record forgets the dead decision, so the cap asks the owner again.
+            edit_start_record(state, &job.id, |extra| {
+                match extra.get_mut(ROOT_START_KEY).and_then(Value::as_object_mut) {
+                    Some(record) => record.remove("decision_id").is_some(),
+                    None => false,
+                }
+            })
+            .await;
+            return Ok(());
+        }
     } else {
         let attempts = record["attempts"].as_u64().unwrap_or(0);
         let error = record["error"].as_str().unwrap_or("unknown");
@@ -325,7 +355,7 @@ async fn start_steps(state: &AppState, job: &TreeJob) -> Result<i64, String> {
         _ => false,
     };
     if queued {
-        super::root_orphan::clear(&job.manifest.project_root, id, &config.links).await;
+        super::root_orphan::clear(&job.manifest.project_root, id).await;
     }
     let opened = match open::open_branch(&state.pool, id, ROOT_BRANCH, &config).await {
         Ok(opened) => opened,
@@ -419,6 +449,8 @@ mod tests {
         let body = json!({
             "id": TREE,
             "goal": GOAL,
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": "feat/tree",
             "project_root": repo.to_string_lossy().replace('\\', "/"),
             "project_id": "project-0",
@@ -656,6 +688,38 @@ mod tests {
     /// The root agent must be told the tree job's id (not only its root node uuid), or it passes the
     /// node uuid as `id` to `tree_branch_start` and the door answers 403.
     #[test]
+    fn the_root_prompt_carries_the_autonomy_block_and_the_spec_line() {
+        let goal = "Finish the spec at C:/state/specs/s.md (T). Do it.";
+        let job = super::TreeJob {
+            id: "job-a".to_owned(),
+            root_node_id: "root-a".to_owned(),
+            project_id: None,
+            feature_branch: Some("feat/tree".to_owned()),
+            goal: goal.to_owned(),
+            state: "open".to_owned(),
+            manifest: crate::tree_job::model::Manifest::new(
+                "job-a",
+                "feat/tree",
+                goal,
+                "C:/Projects/nucleos",
+                &[],
+            ),
+            contract: None,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+
+        let prompt = super::root_prompt(&job);
+
+        assert!(
+            prompt.contains(crate::tree_job::autonomy_rules::AUTONOMY_RULES),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Spec: C:/state/specs/s.md"), "{prompt}");
+        assert!(!prompt.contains("exceeded the leaf budget"), "{prompt}");
+    }
+
+    #[test]
     fn the_root_prompt_names_its_tree_job_id() {
         let job = super::TreeJob {
             id: "proof-slugify-3".to_owned(),
@@ -711,6 +775,8 @@ mod tests {
         let body = json!({
             "id": "job-1",
             "goal": GOAL,
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": "feat/tree",
             "project_root": repo.to_string_lossy().replace('\\', "/"),
             "project_id": "project-0",
@@ -811,6 +877,43 @@ mod tests {
         assert!(run.is_some(), "the sweep started the root");
     }
 
+    /// A daemon that died (or a launch that failed) after `bind_branch` left the root `building`
+    /// with its node bound and no run: the start replays and launches, and makes one run only.
+    #[tokio::test]
+    async fn root_start_replays_when_branch_is_already_building_without_run() {
+        let container = space_free_tempdir("tree-root-building-");
+        let repo = container.path().join("repo");
+        let (state, _runner) = start_tree(&repo, Some(Duration::from_secs(5))).await;
+        let (root, run) = root_run(&state).await;
+        assert_eq!(run, None, "no repository yet: the start failed");
+
+        tree_repo(&container);
+        let job = crate::tree_job::store::load(&state.pool, TREE)
+            .await
+            .unwrap()
+            .unwrap();
+        super::add_root_branch(&state, TREE).await.unwrap();
+        let config = crate::tree_job::open::open_config(&job.manifest.project_root).await;
+        crate::tree_job::open::open_branch(&state.pool, TREE, super::ROOT_BRANCH, &config)
+            .await
+            .unwrap();
+        crate::tree_job::open::bind_branch(&state.pool, TREE, super::ROOT_BRANCH, &root)
+            .await
+            .unwrap();
+        let (_, run) = root_run(&state).await;
+        assert_eq!(run, None, "bound, but nothing launched");
+
+        super::start(&state, &job).await.expect("the start replays");
+
+        let (_, run) = root_run(&state).await;
+        assert!(run.is_some(), "the root run was launched");
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 1, "one run, never a second");
+    }
+
     /// A root that keeps failing to start is not retried forever in silence: past a cap the owner
     /// is asked once, and an answer is a fresh allowance of retries.
     #[tokio::test]
@@ -844,5 +947,113 @@ mod tests {
 
         let (_, run) = root_run(&state).await;
         assert!(run.is_some(), "the answer gave the start a fresh try");
+    }
+
+    /// The attempts of the root's recorded start failure.
+    async fn start_attempts(state: &AppState) -> u64 {
+        let job = crate::tree_job::store::load(&state.pool, TREE)
+            .await
+            .unwrap()
+            .unwrap();
+        job.manifest.extra[super::ROOT_START_KEY]["attempts"]
+            .as_u64()
+            .unwrap()
+    }
+
+    /// Only an answer by hand is a fresh allowance of start attempts: a decision answered
+    /// automatically (or one that vanished) leaves the count where it was.
+    #[tokio::test]
+    async fn only_an_owner_answer_resets_the_root_start_attempts() {
+        for origin in [Some("auto"), Some("driver"), None] {
+            let container = space_free_tempdir("tree-root-auto-answer-");
+            let missing = container.path().join("repo");
+            let (state, _runner) = start_tree(&missing, Some(Duration::from_secs(5))).await;
+            for _ in 0..10 {
+                age_start_record(&state).await;
+                crate::tree_job::wrap::tick(&state).await;
+            }
+            let (root, _) = root_run(&state).await;
+            let asked = open_decisions(&state, &root).await;
+            assert_eq!(asked.len(), 1, "{origin:?}");
+            let spent = start_attempts(&state).await;
+            assert!(spent > 0, "{origin:?}");
+
+            match origin {
+                Some(origin) => {
+                    crate::tree_job::decisions::answer(&state.pool, &asked[0].0, "x", origin)
+                        .await
+                        .unwrap();
+                }
+                None => {
+                    sqlx::query("DELETE FROM decisions WHERE id = ?")
+                        .bind(&asked[0].0)
+                        .execute(&state.pool)
+                        .await
+                        .unwrap();
+                }
+            }
+            age_start_record(&state).await;
+            crate::tree_job::wrap::tick(&state).await;
+
+            assert!(start_attempts(&state).await >= spent, "{origin:?}");
+        }
+    }
+
+    /// The same sequence answered by hand does reset the count.
+    #[tokio::test]
+    async fn an_owner_answer_resets_the_root_start_attempts() {
+        let container = space_free_tempdir("tree-root-owner-answer-");
+        let missing = container.path().join("repo");
+        let (state, _runner) = start_tree(&missing, Some(Duration::from_secs(5))).await;
+        for _ in 0..10 {
+            age_start_record(&state).await;
+            crate::tree_job::wrap::tick(&state).await;
+        }
+        let (root, _) = root_run(&state).await;
+        let asked = open_decisions(&state, &root).await;
+        let spent = start_attempts(&state).await;
+
+        crate::tree_job::decisions::answer(&state.pool, &asked[0].0, "x", "shell")
+            .await
+            .unwrap();
+        age_start_record(&state).await;
+        crate::tree_job::wrap::tick(&state).await;
+
+        assert!(start_attempts(&state).await < spent);
+    }
+
+    /// Past its allowance (or once the owner is asked) a failed root start is exhausted, so
+    /// `root_pending::retry` leaves it to `retry_failed_starts` instead of retrying blindly.
+    #[tokio::test]
+    async fn start_exhausted_is_true_past_the_cap_or_once_asked() {
+        let container = space_free_tempdir("tree-root-exhausted-");
+        let missing = container.path().join("repo");
+        let (state, _runner) = start_tree(&missing, Some(Duration::from_secs(5))).await;
+        let load = || async {
+            crate::tree_job::store::load(&state.pool, TREE)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+        let mut job = load().await;
+        job.manifest.extra.remove(super::ROOT_START_KEY);
+        assert!(!super::start_exhausted(&job), "no failed start recorded");
+        job.manifest.extra.insert(
+            super::ROOT_START_KEY.to_owned(),
+            serde_json::json!({"attempts": 1, "error": "boom"}),
+        );
+        assert!(!super::start_exhausted(&job), "attempts left");
+        job.manifest.extra.insert(
+            super::ROOT_START_KEY.to_owned(),
+            serde_json::json!({"attempts": super::ROOT_START_CAP, "error": "boom"}),
+        );
+        assert!(super::start_exhausted(&job), "cap reached");
+
+        for _ in 0..10 {
+            age_start_record(&state).await;
+            crate::tree_job::wrap::tick(&state).await;
+        }
+        assert!(super::start_exhausted(&load().await), "owner asked");
     }
 }

@@ -1,4 +1,4 @@
-//! The normalised model the núcleo hands the shell. No type here names a harness (spec §3).
+//! The normalised model the núcleo hands the shell. No type here names a harness.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,10 @@ pub struct FleetNode {
     pub done_omitted: u32,
     pub project: Option<String>,
     pub run_id: Option<i64>,
+    /// The engine's own session/thread id (the node key's native id), `None` for a run the
+    /// daemon never saw an engine session for. `harness` already names the engine.
+    #[serde(default)]
+    pub engine_session_id: Option<String>,
     pub capabilities: Capabilities,
 }
 
@@ -91,20 +95,20 @@ pub struct TermLine {
     pub text: String,
 }
 
-/// Whitespace runs and newlines become one space and the ends are trimmed (contract amendment 7).
+/// Whitespace runs and newlines become one space and the ends are trimmed.
 /// `TermLine::new` and the adapters' transcript builders both use it, so the uncut transcript text
 /// and the cut terminal line collapse identically.
 pub fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The one cleaning order for any short text that leaves an adapter (contract amendment 18):
+/// The one cleaning order for any short text that leaves an adapter:
 /// collapse whitespace, REDACT, then cut to `max_chars` characters on a char boundary, ending in
 /// '…' when cut. Redacting before cutting means a token straddling the cut can never survive
 /// half-redacted. `TermLine::new` is this with `LINE_CHARS`; adapters build every
-/// `Sighting.label` through it. The hub redacts again (amendment 10) as defence in depth.
+/// `Sighting.label` through it. The hub redacts again as defence in depth.
 pub fn clean_label(s: &str, max_chars: usize) -> String {
-    // collapse -> redact -> cut (contract amendment 18).
+    // collapse -> redact -> cut.
     let redacted = redact_secrets(&collapse_ws(s));
     if redacted.chars().count() > max_chars {
         // One character is spent on the ellipsis, so the result is never longer than the limit.

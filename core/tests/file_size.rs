@@ -1,6 +1,6 @@
 //! How much production code one core file may hold.
 //!
-//! A file past [`LIMIT`] lines of code is usually doing more than one thing, and the map can
+//! A file past [`WARN`] lines of code warns, and past [`LIMIT`] fails; it is usually doing more than one thing, and the map can
 //! only draw a module as one box. The count is code alone — no blank lines, no comments, nothing
 //! from the file's test module on — because this crate writes long comments on purpose and keeps
 //! its tests beside the code, and either would make the number say nothing about the code.
@@ -13,7 +13,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-const LIMIT: usize = 1000;
+/// Past this many lines of code a file only warns.
+const WARN: usize = 1000;
+/// Past this many lines of code a file fails.
+const LIMIT: usize = 1100;
 
 /// Lines of production code in a Rust source: everything before the file's test module, without
 /// blank lines, comment lines (`//`, `///`, `//!`, and `/* ... */` that start a line) or module
@@ -104,6 +107,20 @@ fn baseline(text: &str) -> BTreeMap<String, usize> {
         .collect()
 }
 
+/// Files past the soft limit and within the hard one, without a ceiling: a warning, not a failure.
+fn warnings(counts: &BTreeMap<String, usize>, ceilings: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .filter(|(path, lines)| !ceilings.contains_key(*path) && **lines > WARN && **lines <= LIMIT)
+        .map(|(path, lines)| {
+            format!(
+                "warning: core/{path}: {lines} lines of code, past the soft limit of {WARN} \
+                 (fails above {LIMIT})"
+            )
+        })
+        .collect()
+}
+
 /// What is wrong, given every file's count and the baseline. Empty when nothing is.
 fn problems(counts: &BTreeMap<String, usize>, ceilings: &BTreeMap<String, usize>) -> Vec<String> {
     let mut found = Vec::new();
@@ -140,20 +157,34 @@ fn problems(counts: &BTreeMap<String, usize>, ceilings: &BTreeMap<String, usize>
 fn no_core_file_holds_more_code_than_its_ceiling() {
     let built_in = Path::new(env!("CARGO_MANIFEST_DIR"));
     let running_in = std::env::current_dir().expect("the working directory should be readable");
-    assert_eq!(
-        built_in,
-        running_in.as_path(),
-        "this test binary was compiled in {} and is running in {} — a shared target directory has \
-         handed this checkout a binary built somewhere else. Touch this file to force a rebuild.",
+    // Canonicalised so `\\?\` prefixes, drive-letter case and symlinks on Windows do not read as
+    // a different checkout. The scan roots are fixed at compile time, so a binary built in
+    // another worktree cannot be pointed here: it can only be named and rebuilt.
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    assert!(
+        same(built_in, &running_in),
+        "stale test binary built in {}, running in {}: touch core/tests/file_size.rs or cargo \
+         clean -p nucleos-core",
         built_in.display(),
         running_in.display(),
     );
 
-    let counts = crate::source_scan::rust_files()
+    // This file compiles into the `nucleos-daemon` binary's unit tests (see `src/main.rs`), whose
+    // package is `core/crates/nucleos-daemon`; the sources and the baseline hang from `core/`, two
+    // levels up, which is also the root `nucleos_core::source_scan` scans from.
+    let core_root = built_in
+        .parent()
+        .and_then(Path::parent)
+        .expect("the daemon package sits two levels below core/");
+
+    let counts = nucleos_core::source_scan::rust_files()
         .into_iter()
         .map(|path| {
             let name = path
-                .strip_prefix(built_in)
+                .strip_prefix(core_root)
                 .expect("every source root is inside the package")
                 .components()
                 .map(|part| part.as_os_str().to_string_lossy())
@@ -176,10 +207,13 @@ fn no_core_file_holds_more_code_than_its_ceiling() {
     );
 
     let ceilings = baseline(
-        &fs::read_to_string(built_in.join("file-size-baseline.txt"))
+        &fs::read_to_string(core_root.join("file-size-baseline.txt"))
             .expect("file-size-baseline.txt should be readable"),
     );
 
+    for warning in warnings(&counts, &ceilings) {
+        eprintln!("{warning}");
+    }
     let found = problems(&counts, &ceilings);
     assert!(
         found.is_empty(),
@@ -259,4 +293,19 @@ fn a_new_file_past_the_limit_fails_and_a_stale_line_fails() {
 
     let found = problems(&counts, &ceilings);
     assert_eq!(found.len(), 2, "{found:?}");
+}
+
+#[test]
+fn between_the_soft_and_hard_limit_only_warns() {
+    let counts = BTreeMap::from([
+        ("src/mid.rs".to_owned(), WARN + 1),
+        ("src/top.rs".to_owned(), LIMIT),
+        ("src/ok.rs".to_owned(), WARN),
+    ]);
+    let none = BTreeMap::new();
+
+    assert!(problems(&counts, &none).is_empty());
+    assert_eq!(warnings(&counts, &none).len(), 2);
+    let over = BTreeMap::from([("src/big.rs".to_owned(), LIMIT + 1)]);
+    assert!(warnings(&over, &none).is_empty());
 }

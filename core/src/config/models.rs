@@ -12,11 +12,12 @@ pub struct ModelsConfig {
     /// Absent keeps the established CLI path active, which lets local triage ship dark until an
     /// operator explicitly names a model that can keep message bodies on the machine.
     #[serde(default, deserialize_with = "deserialize_optional_model")]
-    #[schemars(extend("x-widget" = "model-picker"))]
+    #[schemars(extend("x-widget" = "local-model"))]
     pub local_triage_model: Option<String>,
     /// Absent leaves voice cleanup unarmed, so a transcript is delivered raw rather than not at all.
     /// Named here rather than in `~/.nucleos/voice.yaml` because pinning models is this file's whole job.
     #[serde(default, deserialize_with = "deserialize_optional_model")]
+    #[schemars(extend("x-widget" = "local-model"))]
     pub voice_cleanup_model: Option<String>,
     /// The cheap model background one-shots (the rotation compactor) ask the runner for. Absent
     /// picks the active runner's own default (`model_catalog::utility_default`), so a file written
@@ -52,6 +53,7 @@ pub struct ModelsConfig {
     /// either: this key changes the behaviour of a channel already in daily use, so an upgrade must
     /// change nothing at all until somebody asks for it by name.
     #[serde(default, deserialize_with = "deserialize_optional_model")]
+    #[schemars(extend("x-widget" = "local-model"))]
     pub local_assistant_model: Option<String>,
     /// Which model a hosted chat turn is sent to over OpenRouter — `openai_compatible.rs`'s
     /// `OpenAiCompatibleChat`, the second `LocalChat` implementation beside `runner::OllamaChat`. Not the
@@ -102,13 +104,18 @@ pub struct ModelsConfig {
     /// engines nothing can discover it: Ollama answers `/api/show`, and an OpenAI-compatible
     /// `/v1/models` states no window at all.
     ///
+    /// With the Ollama engine (`local_engine` absent or `ollama`) it ALSO sets the one `num_ctx`
+    /// every local Ollama call sends (default 8192, clamped to the smallest probed model window);
+    /// read once at startup. With `openai_compatible` it keeps only the meaning above: that
+    /// server's window, and the Ollama `num_ctx` stays at its default.
+    ///
     /// Absent stays `None` and nothing invents a number. A guessed window is not a harmless default
     /// — it is a figure the daemon would then act on when deciding what fits in a turn — which is
     /// the argument `AssistantChoice::tools` makes for never marking `Some(false)` on a guess,
     /// arriving here as a count instead of a flag.
     #[serde(default)]
     pub local_context_tokens: Option<usize>,
-    /// The Ollama model that embeds knowledge rows (spec 5.4, D6). Embeddings are always local:
+    /// The Ollama model that embeds knowledge rows. Embeddings are always local:
     /// no text of a project leaves the machine for this.
     #[serde(default = "default_embedding_model")]
     pub embedding_model: String,
@@ -133,7 +140,7 @@ pub struct ModelsConfig {
     /// When the vendors' price pages were last read (`YYYY-MM-DD`), or `None` when they never have
     /// been. Written by the daemon's own price refresh ([`crate::price_refresh`]), the only writer
     /// of the prices since `scripts/refresh-models.py` stopped writing them. Shown beside every
-    /// estimated cost so its age is visible (spec devtime §4.4).
+    /// estimated cost so its age is visible.
     #[serde(default)]
     pub prices_as_of: Option<String>,
     /// Whether the daemon refreshes `prices_as_of` and `model_prices` by itself: when they go stale,
@@ -146,12 +153,12 @@ pub struct ModelsConfig {
     #[serde(default = "default_auto_refresh_prices")]
     pub auto_refresh_prices: bool,
     /// Vendor-published prices, USD per million tokens, keyed by normalised model id. Written by the
-    /// daemon's price refresh, never by hand: there is no hand-kept price catalogue (owner,
-    /// 2026-10-17). Read per request like the rest of this document, so a refresh needs no restart.
+    /// daemon's price refresh, never by hand: there is no hand-kept price catalogue (owner decision).
+    /// Read per request like the rest of this document, so a refresh needs no restart.
     ///
     /// Any shape is accepted, and converted entry by entry: a wrong type in one price costs that
-    /// entry and never the document, because model routing must not depend on it (owner,
-    /// 2026-10-18). See [`PriceTable`].
+    /// entry and never the document, because model routing must not depend on it (owner decision).
+    /// See [`PriceTable`].
     #[serde(default)]
     #[schemars(with = "serde_json::Value")]
     pub model_prices: PriceTable,
@@ -321,7 +328,7 @@ pub struct ModelsConfigProblem {
 
 #[cfg(test)]
 impl ModelsConfigProblem {
-    /// The legacy file reader's problem (tests only, until chunk 6 removes the YAML loaders).
+    /// The legacy file reader's problem (tests only).
     fn new(error: &std::io::Error, path: &Path, kept_last_good: bool) -> Self {
         Self {
             path: path.display().to_string(),
@@ -349,7 +356,7 @@ pub fn models_config_problem() -> Option<ModelsConfigProblem> {
 
 /// A parsed file and the (path, length, mtime) it was parsed at.
 ///
-/// Legacy file reader, kept for its own tests only until the YAML loaders go (chunk 6).
+/// Legacy file reader, kept for its own tests only.
 #[cfg(test)]
 struct ModelsConfigCache {
     path: std::path::PathBuf,
@@ -400,7 +407,7 @@ fn cached_models_config(
     (config, problem)
 }
 
-/// The legacy file loader's decision, apart from the file so a test can drive it (chunk 6 removes it).
+/// The legacy file loader's decision, apart from the file so a test can drive it.
 #[cfg(test)]
 pub(super) fn resolve_models_config(
     loaded: std::io::Result<ModelsConfig>,
@@ -455,6 +462,16 @@ const GEMINI_API_MODELS: [&str; 4] = [
     "gemini-3.5-flash-lite",
 ];
 
+impl AssistantChoice {
+    /// The runner this choice belongs to; an absent or unknown name falls to the default runner.
+    pub fn runner_id(&self) -> &'static str {
+        crate::engines::runner_id_in(
+            crate::engines::TABLE,
+            self.runner.as_deref().unwrap_or_default(),
+        )
+    }
+}
+
 impl ModelsConfig {
     /// Returns the CLI configured for a cloud model id.
     pub fn runner_of(&self, id: &str) -> Option<&'static str> {
@@ -481,10 +498,18 @@ impl ModelsConfig {
     /// defaults to `claude-sonnet-5` while the catalogue offers the alias `sonnet`, and listing
     /// both would put one model on the menu twice under two names.
     pub fn configured_model(&self) -> &str {
-        if self.active_runner() == "codex" {
-            &self.codex_model
-        } else {
-            &self.claude_model
+        let default = crate::engines::runner_id_in(crate::engines::TABLE, "");
+        self.model_of(self.active_runner())
+            .or_else(|| self.model_of(default))
+            .unwrap_or(&self.claude_model)
+    }
+
+    /// The model this file pins for a runner, or `None` for one it holds no model for.
+    pub fn model_of(&self, runner: &str) -> Option<&str> {
+        match runner {
+            crate::engines::CLAUDE => Some(&self.claude_model),
+            crate::engines::CODEX => Some(&self.codex_model),
+            _ => None,
         }
     }
 
@@ -494,8 +519,8 @@ impl ModelsConfig {
     /// Delegates to `catalogue_with_installed(&[])` rather than keeping a second copy of this
     /// logic -- "an empty installed list behaves exactly as today" is then true by construction,
     /// not by two implementations happening to agree, and
-    /// `um_api_tags_mudo_degrada_para_o_configurado_e_nunca_para_um_menu_vazio` /
-    /// `sem_modelo_local_configurado_os_instalados_nao_entram_no_menu` both lean on that.
+    /// `a_silent_api_tags_degrades_to_the_configured_model_and_never_to_an_empty_menu` /
+    /// `with_no_local_model_configured_the_installed_ones_do_not_enter_the_menu` both lean on that.
     pub fn catalogue(&self) -> Vec<AssistantChoice> {
         self.catalogue_with_installed(&[])
     }
@@ -548,9 +573,7 @@ impl ModelsConfig {
         // Cloud only. The local route is the same whichever CLI is configured, so filtering it by
         // the runner would hide a working model for a reason that has nothing to do with it.
         choices.retain(|choice| {
-            choice.brain != "cloud"
-                || every_runner
-                || choice.runner.as_deref().unwrap_or("claude") == active
+            choice.brain != "cloud" || every_runner || choice.runner_id() == active
         });
         // A file that says nothing about the running CLI would otherwise produce an empty menu.
         // The configured model always works — it is what the runner was built with.
@@ -776,6 +799,14 @@ impl ModelsConfig {
         levels
     }
 
+    /// The `local_context_tokens` that sets the shared Ollama `num_ctx`: only on the Ollama engine.
+    pub fn ollama_num_ctx_declaration(&self) -> Option<usize> {
+        crate::models::local_ctx::declared_ollama_num_ctx(
+            self.local_engine.as_deref(),
+            self.local_context_tokens,
+        )
+    }
+
     /// PURE: which local server a local turn is sent to, or why the route may not run at all.
     ///
     /// Sync, and it touches no network: `catalogue()` is sync and pure and this is what it asks, so
@@ -955,13 +986,14 @@ impl Default for ModelsConfig {
             assistant_choices: default_assistant_choices(),
             prices_as_of: None,
             auto_refresh_prices: default_auto_refresh_prices(),
+            // OWNER DECISION: seed gpt-5.6-* prices (input/cached/output USD per 1M) here.
             model_prices: PriceTable::default(),
         }
     }
 }
 
 /// The small Ollama embedding model an untouched install uses.
-pub const DEFAULT_EMBEDDING_MODEL: &str = "nomic-embed-text";
+pub const DEFAULT_EMBEDDING_MODEL: &str = "qwen3-embedding:0.6b";
 
 pub(super) fn default_embedding_model() -> String {
     DEFAULT_EMBEDDING_MODEL.to_string()
@@ -998,7 +1030,7 @@ pub const MODELS_CONFIG_DISPLAY_PATH: &str = "~/.nucleos/nucleos-models.yaml";
 /// kind make the model "unpriced", never priced at zero.
 ///
 /// The top-level rates are the base tier, which is all `price_of` callers that predate tiers see.
-/// The rest is what the vendors' tables say beyond one flat rate (read 2026-10-18):
+/// The rest is what the vendors' tables say beyond one flat rate:
 /// - `tiers`: Anthropic prices Claude Haiku 5.5 at $0.10 in / $0.50 out up to 100,000 prompt tokens
 ///   and $0.50 / $2.50 above, cache rates scaling with it. The tier keys on ONE request's prompt
 ///   length (input + cache reads + cache writes) and the higher price applies to the whole request.
@@ -1090,7 +1122,7 @@ impl ModelPrice {
     /// Fast replaces input and output and scales the cache rates by the same factor; residency then
     /// multiplies everything. A mode the entry has no price for answers every rate `None`: billing a
     /// fast or US-resident request at the standard rate is a wrong cost, and a wrong cost is worse
-    /// than none (spec devtime §4.4).
+    /// than none.
     pub fn rates_for(&self, prompt_tokens: u64, fast: bool, geo_us: bool) -> Rates {
         let mut rates = Rates {
             input: self.input,
@@ -1218,14 +1250,14 @@ fn convert_model_prices(
         };
         // A wrong or unreadable price is a wrong cost. It drops that one model's entry (so the model
         // reads "unpriced") and nothing else: one bad line must not take model routing down with it
-        // (owner, 2026-10-18).
+        // (owner decision).
         tracing::warn!(model = %id, %reason, "model_prices entry unreadable; entry dropped");
         dropped.push(format!("{id}: {reason}"));
     }
     (prices, dropped)
 }
 
-/// The second lookup `price_of` tries, and the key the script writes (spec devtime §4.4): lowercase,
+/// The second lookup `price_of` tries, and the key the script writes: lowercase,
 /// no `[..]` context suffix, no `-YYYYMMDD`, no `-latest`, `.` -> `-` in `claude-*` ids. Mirrored by
 /// `normalise_id` in `scripts/refresh-models.py`; change both or neither.
 pub fn normalise_model_id(id: &str) -> String {
@@ -1252,7 +1284,7 @@ pub fn normalise_model_id(id: &str) -> String {
 
 impl ModelsConfig {
     /// Exact id, then normalised id. Never a prefix: a neighbour's price is a wrong cost, and a wrong
-    /// cost is worse than none (spec devtime §4.4). An unversioned alias (`sonnet`) has no price.
+    /// cost is worse than none. An unversioned alias (`sonnet`) has no price.
     pub fn price_of(&self, model: &str) -> Option<&ModelPrice> {
         self.model_prices
             .get(model)
@@ -1464,8 +1496,7 @@ mod snapshot_tests {
     }
 }
 
-/// What the chat menu and the router's allowed models offer of agy (plan Node 2, test 36). RED:
-/// `catalogue_scoped` does not add the agy rows yet, and `RunnerKind::Agy` does not exist.
+/// What the chat menu and the router's allowed models offer of agy.
 #[cfg(test)]
 mod agy_catalogue_tests {
     use super::*;
@@ -1532,7 +1563,7 @@ mod agy_catalogue_tests {
         assert!(allowed.iter().all(|id| !id.is_empty()), "{allowed:?}");
     }
 
-    /// RED (plan Node 3, test 5; contract E1/E22). The Gemini API rows are `gemini-api/<model>`,
+    /// The Gemini API rows are `gemini-api/<model>`,
     /// listed only while a key is stored, kept apart from the `agy/<model>` rows of the same models,
     /// and flagged with their route. The key is simulated through
     /// `engines::gemini_test_support::gemini_gate` (named by the engines.rs RED too), so the
@@ -1622,5 +1653,23 @@ mod agy_catalogue_tests {
         let chat = ModelsConfig::default().catalogue_for_chat(&[]);
         assert!(agy_ids(&chat).is_empty(), "{chat:?}");
         assert!(chat.iter().all(|c| !c.id.starts_with("agy/")), "{chat:?}");
+    }
+}
+
+#[cfg(test)]
+mod ollama_num_ctx_declaration_tests {
+    use super::*;
+
+    #[test]
+    fn the_key_sets_the_shared_num_ctx_only_on_the_ollama_engine() {
+        let mut config = ModelsConfig {
+            local_context_tokens: Some(32768),
+            ..ModelsConfig::default()
+        };
+        assert_eq!(config.ollama_num_ctx_declaration(), Some(32768));
+        config.local_engine = Some("ollama".to_string());
+        assert_eq!(config.ollama_num_ctx_declaration(), Some(32768));
+        config.local_engine = Some("openai_compatible".to_string());
+        assert_eq!(config.ollama_num_ctx_declaration(), None);
     }
 }

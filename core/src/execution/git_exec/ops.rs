@@ -37,11 +37,9 @@ pub(super) async fn abort_restores(
 
 /// Rebases `branch` onto `onto` INSIDE `worktree`, the requester's own checkout that holds it.
 ///
-/// Reached only when the project has declared `rebase-own-worktree` and the holder is the
-/// requester's worktree. The promise is that this never leaves that directory worse than it found
-/// it: a dirty tree or a rebase/merge already in progress is `Blocked` before any command that
-/// writes; a rebase that fails is aborted and HEAD is verified back at the original sha, and the
-/// failure names the conflicting files.
+/// Never leaves that directory worse than found: a dirty tree or a rebase/merge in progress is
+/// `Blocked` before anything writes; a failed rebase is aborted and HEAD verified back at the
+/// original sha.
 async fn rebase_in_own_worktree(
     worktree: &Path,
     branch: &str,
@@ -184,23 +182,9 @@ async fn rebase_in_own_worktree(
 
 /// Replays `branch` onto `onto`, on a detached HEAD in the integration worktree.
 ///
-/// **Two modes, per project.** Without the `rebase-own-worktree` grant, `own_worktree` is `None` and
-/// the paragraphs below are the whole story. With it, `own_worktree` is the checkout the requester
-/// asked from, and when THAT is the worktree holding `branch` the rebase runs there
-/// (`rebase_in_own_worktree`) instead of being blocked — the requester owns that directory. A
-/// holder that is any other worktree is blocked in both modes.
-///
-/// **The holder check comes FIRST, before anything is computed, and that ordering is the operation
-/// rather than an optimisation.** Every other executor here computes and then discovers whether it
-/// can publish; this one cannot publish to a held branch at all — `Op::Rebase` argues why at length,
-/// and the short version is that no git command moves a checkout across a divergence while refusing
-/// to destroy. So a computed rebase nobody could publish would be minutes of work and a pile of
-/// unreferenced objects, thrown away to say something that was knowable before it started.
-///
-/// `Blocked` rather than `Failed` for that case, and it is the one place in this module where
-/// `Blocked`'s terminal-ness is exactly right: nothing about the repository will change on its own to
-/// make this publishable. A person has to check that branch out somewhere else, and until they do a
-/// retry would fail identically.
+/// The holder check comes first, before anything is computed: a branch held by another worktree
+/// cannot be published to, so it is `Blocked` (only a person can check it out elsewhere). With the
+/// `rebase-own-worktree` grant and `own_worktree` holding the branch, the rebase runs there.
 pub(super) async fn rebase(
     project_root: &Path,
     branch: &str,
@@ -291,10 +275,8 @@ pub(super) async fn rebase(
     }
 
     // Asked again, because the rebase took time and somebody may have checked the branch out in the
-    // meantime: moving the ref under that checkout would leave its files describing the old commit,
-    // which reads as a dirty tree full of changes nobody made. This narrows the window to the
-    // instant between this answer and the compare-and-swap; it cannot close it, since git offers no
-    // ref update that is conditional on no worktree holding the branch.
+    // meantime: moving the ref under that checkout would leave its files describing the old commit.
+    // This narrows the window but cannot close it: git has no ref update conditional on no holder.
     match worktree_holding(project_root, branch, deadline).await {
         Ok(Some(holder)) => {
             return Outcome::Blocked {
@@ -329,14 +311,7 @@ pub(super) async fn rebase(
 
 /// Fetches from `remote`, using whatever refspec that remote is configured with.
 ///
-/// The shortest executor here, and the only one that resolves nothing first — there is no object id
-/// to record, because a fetch moves however many tracking refs the remote had news about. Its
-/// `Succeeded` therefore carries `None`, which is what made `Outcome::Succeeded::sha` optional.
-///
-/// What it still needs from everything above it is the part that does not show in these seven lines:
-/// this is the operation that hands git an ssh and a credential helper, so it depends on
-/// `run_git`'s tree-kill, its `GIT_TERMINAL_PROMPT=0` and its drain grace exactly as `push` does. A
-/// fetch against a dead network is the case spec §7's hung-command row was written about.
+/// `Succeeded` carries no sha, since a fetch moves any number of tracking refs.
 pub(super) async fn fetch(
     project_root: &Path,
     remote: &str,
@@ -366,27 +341,9 @@ pub(super) async fn fetch(
 
 /// Deletes `branch`, in the spelling that refuses to lose unmerged work.
 ///
-/// **The sha is read BEFORE the delete and recorded, and that ordering is the operation's whole
-/// value beyond running the command.** Afterwards the ref is gone and nothing can answer what it
-/// pointed at; the row is then the only place holding the one string that undoes this
-/// (`git branch <name> <sha>`). Every other executor here resolves first for a different reason — so
-/// that what it publishes is a value rather than a re-read — and this one does it so that what it
-/// destroys is recoverable.
-///
-/// `--delete` and never `-D`, which `vcs::branch_delete_from_command` argues at length: the refusal
-/// on unmerged commits is git's own, computed from the commit graph, and it is what lets the queue
-/// offer this without owning the question of what is safe to lose. A branch checked out in some
-/// worktree is refused by git too, with `Cannot delete branch … used by worktree` — a guard this
-/// module would otherwise have to reproduce against `worktree list`, and get wrong.
-///
-/// **Merged into what is `judged_against`, the project's integration branch, and never the main
-/// checkout's HEAD.** `--delete` compares a branch with its upstream, and with HEAD only when it has
-/// none. HEAD is the project root's, so a main checkout parked on a feature branch used to refuse
-/// every landed branch that feature branch did not contain. So a branch with no upstream borrows
-/// the integration branch as one for exactly as long as the delete takes. The judgement is still
-/// git's, computed from the same commit graph, and so is the refusal of a checked-out branch; only
-/// what it is compared with changes. A branch that already tracks something keeps it, because its
-/// owner chose that comparison and it is not this queue's to replace.
+/// The sha is read before the delete and recorded, so the row holds what undoes it. It uses
+/// `--delete`, never `-D`: git itself refuses unmerged or worktree-held branches. A branch with no
+/// upstream is judged against `judged_against` (the integration branch), not the main checkout's HEAD.
 pub(super) async fn branch_delete(
     project_root: &Path,
     branch: &str,
@@ -427,7 +384,22 @@ pub(super) async fn branch_delete(
                     Err(outcome) => return outcome,
                 };
                 if !set.succeeded() {
-                    return failed(format!("could not judge {branch} against {target}"), &set);
+                    // `output_tail` is already git's bounded tail (`transport::tail`); its last lines
+                    // carry the real cause (e.g. `could not lock config file`).
+                    let lines: Vec<&str> = set
+                        .output_tail
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .collect();
+                    let last = &lines[lines.len().saturating_sub(3)..];
+                    let detail: String = last.join(" | ").chars().take(400).collect();
+                    let reason = if detail.is_empty() {
+                        format!("could not judge {branch} against {target}")
+                    } else {
+                        format!("could not judge {branch} against {target}: {detail}")
+                    };
+                    return failed(reason, &set);
                 }
                 true
             } else {
@@ -471,28 +443,8 @@ pub(super) async fn branch_delete(
 
 /// Creates a lightweight tag at the tip of `at`.
 ///
-/// The sha is resolved first and the tag written AT that object id rather than at the branch name,
-/// for the reason `push` gives at length: what the row records has to be a statement about what
-/// happened, not a re-reading of a ref that other queued operations are moving. Here it buys one
-/// thing more — the tag and the row cannot disagree even if the branch advances between the two git
-/// commands, which on a busy repository is a window this queue exists to have opinions about.
-///
-/// **No `-f`, ever, and a tag that already exists is git's refusal to report rather than ours to
-/// overrule.** Moving an existing tag is the tag-shaped force push: it invalidates what everybody who
-/// already fetched believes, and unlike a branch there is no expectation that it ever moves. So the
-/// row comes back `Failed` carrying git's own `tag 'v1' already exists`.
-///
-/// `Failed` rather than `Blocked` for every refusal, on `publish_by_fast_forward`'s reasoning:
-/// `Blocked` is terminal and means a human must clear something out of the way here and now, which
-/// describes none of the ways this can fail.
-///
-/// **`--end-of-options` earns its place HERE, unlike in `push` where it is labelled unobservable —
-/// measured, both ways.** Everything after it is a positional, so a flag that reached this argv
-/// would be read as a tag name rather than as a flag: moving `-f` from before it to after it turns a
-/// silent `Updated tag 'v1.0' (was 129eccf)` — somebody's release tag relocated — into
-/// `fatal: too many arguments`. The difference from `push` is the argv shape rather than the care
-/// taken: `git push <remote> <refspec>` has no option that could masquerade as either, and
-/// `git tag -f <name>` is one keystroke from the operation this performs.
+/// The tag is written at the resolved sha and never forced: an existing tag is `Failed` with git's
+/// own message. `--end-of-options` keeps a flag-like name from being read as `-f`.
 pub(super) async fn tag(
     project_root: &Path,
     name: &str,
@@ -501,8 +453,7 @@ pub(super) async fn tag(
 ) -> Outcome {
     // `refs/heads/<at>` rather than `<at>` bare, which is what makes `at` a BRANCH rather than a
     // commit-ish the type merely calls one. A sha, a tag or `HEAD~1` fails here, naming the ref it
-    // could not resolve — a refusal the caller can read, rather than a tag quietly written somewhere
-    // the row's own type says it could not have been.
+    // could not resolve, rather than a tag quietly written somewhere else.
     let sha = match revision(project_root, &format!("refs/heads/{at}"), deadline).await {
         Ok(sha) => sha,
         Err(outcome) => return outcome,
@@ -533,30 +484,8 @@ pub(super) async fn tag(
 
 /// Publishes `branch` to `remote`, by object id rather than by name.
 ///
-/// **The sha is resolved first and then pushed as `<sha>:refs/heads/<branch>`, which is the whole
-/// design of this function rather than a flourish.** Pushing the NAME would publish whatever the
-/// branch points at in the instant git gets round to reading it, which is not necessarily what it
-/// pointed at when the operation was admitted — the queue exists precisely because other things are
-/// moving refs. Pushing the id makes the row's `result_sha` a statement about what is on the remote
-/// instead of a guess, and it is what lets a human read the queue backwards afterwards.
-///
-/// A branch that does not exist fails at the `rev-parse`, before anything reaches the network, with a
-/// message naming the ref rather than git's `src refspec … does not match any`.
-///
-/// **`--end-of-options` is here rather than argued away, and NO TEST CAN SEE IT — measured, not
-/// assumed.** `Merge`'s arguments survive without one by a chain of accidents `Op` documents; none of
-/// that chain is about `push`, whose argv is a different shape, so the flag was written rather than
-/// reasoned around. Deleting it leaves every push test green, and that is not a coverage gap to be
-/// filled: `Remote` and `Branch` both refuse a leading dash and the third argument is hexadecimal, so
-/// there is no input that reaches here and needs it. It is the second lock on a door whose first lock
-/// cannot be picked — worth having for the day a third argv shape arrives with a looser type, and
-/// worth labelling as unobservable so nobody later mistakes its survival for dead weight.
-///
-/// **A rejected push is `Failed`, never `Blocked`.** `Blocked` is terminal and means the user's own
-/// work is in the way here and now; a non-fast-forward means the remote moved, which is fixed by
-/// bringing it in and resubmitting — and which the next queued operation may already be about to do.
-/// `publish_by_fast_forward` makes the same call for the same reason: `Blocked` is the wrong way to
-/// be wrong, because it needs a human to notice before anything can proceed.
+/// The sha is resolved first and pushed as `<sha>:refs/heads/<branch>`, so the row records what was
+/// pushed rather than a ref that may have moved. A rejected push is `Failed`, never `Blocked`.
 pub(super) async fn push(
     project_root: &Path,
     remote: &str,
@@ -604,4 +533,61 @@ pub(super) async fn push_sha(
         sha: Some(sha),
         output_tail: pushed.output_tail,
     }
+}
+
+/// How an automation's push of one sha ended, for the firing log and the incident.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PushVerdict {
+    /// The remote branch now points at the sha.
+    Pushed,
+    /// Git refused a non-fast-forward, and one side contains the other: the remote moved on (or
+    /// already holds the sha). Nothing for a person to settle; the next green pushes again.
+    Rejected,
+    /// Neither the remote tip nor the sha contains the other: two lines of history. The owner decides.
+    Diverged { remote_sha: String },
+    /// Anything else: the network, credentials, a remote that does not exist, the deadline.
+    Other,
+}
+
+/// Pushes `sha` to `<remote>/<branch>` as a fast-forward and classifies a refusal.
+///
+/// Never forced (no `--force`, no `+` refspec). The classification only reads git after a refusal
+/// and never writes the remote.
+pub(super) async fn push_sha_ff(
+    project_root: &Path,
+    remote: &str,
+    branch: &str,
+    sha: String,
+    deadline: std::time::Instant,
+) -> (Outcome, PushVerdict) {
+    let outcome = push_sha(project_root, remote, branch, sha.clone(), deadline).await;
+    let output = match &outcome {
+        Outcome::Succeeded { .. } => return (outcome, PushVerdict::Pushed),
+        Outcome::Failed { output_tail, .. } => output_tail.to_ascii_lowercase(),
+        _ => return (outcome, PushVerdict::Other),
+    };
+    let refused = ["rejected", "non-fast-forward", "fetch first"]
+        .iter()
+        .any(|marker| output.contains(marker));
+    if !refused {
+        return (outcome, PushVerdict::Other);
+    }
+    if !matches!(
+        fetch(project_root, remote, deadline).await,
+        Outcome::Succeeded { .. }
+    ) {
+        return (outcome, PushVerdict::Other);
+    }
+    let tracking = format!("refs/remotes/{remote}/{branch}");
+    let Ok(remote_sha) = revision(project_root, &tracking, deadline).await else {
+        return (outcome, PushVerdict::Other);
+    };
+    let remote_ahead = is_ancestor(project_root, &sha, &remote_sha, deadline).await;
+    let local_ahead = is_ancestor(project_root, &remote_sha, &sha, deadline).await;
+    let verdict = match (remote_ahead, local_ahead) {
+        (Ok(true), _) | (_, Ok(true)) => PushVerdict::Rejected,
+        (Ok(false), Ok(false)) => PushVerdict::Diverged { remote_sha },
+        _ => PushVerdict::Other,
+    };
+    (outcome, verdict)
 }

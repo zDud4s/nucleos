@@ -12,22 +12,17 @@ import (
 // TestOpenRequestNamesOnlyTheUrlAndThePlacement is the guard on the boundary this whole pillar
 // holds.
 //
-// The agent chooses WHAT to look at; the núcleo chooses WHERE it happens (spec §5.3, §6.1), and the
-// two live in different fields so that the second can be attached downstream of the first. What must
-// never appear is a THIRD way to say where — a UserDataDir, an Identity, a Cookies — because a
-// request carrying both a placement and a directory has two answers to "as whom", and the loser of
-// that tie is decided by whichever line of the driver runs last.
-//
-// An earlier version of this test forbade a profile field outright. That was the right rule when
-// there was nowhere for the núcleo's decision to go, and it stopped being the rule when the decision
-// had to travel; the property that survived the change is this one.
+// The agent chooses WHAT to look at; the núcleo chooses WHERE it happens, and the two live in
+// different fields so that the second can be attached downstream of the first. What must never
+// appear is a THIRD way to say where — a UserDataDir, an Identity, a Cookies — because a request
+// carrying both a placement and a directory has two answers to "as whom".
 func TestOpenRequestNamesOnlyTheUrlAndThePlacement(t *testing.T) {
 	want := map[string]bool{"URL": true, "Placement": true}
 	typ := reflect.TypeOf(OpenRequest{})
 	for i := range typ.NumField() {
 		if !want[typ.Field(i).Name] {
 			t.Fatalf(
-				"OpenRequest has field %q: only the url and the núcleo's placement belong here (spec §5.3, §6.1)",
+				"OpenRequest has field %q: only the url and the núcleo's placement belong here",
 				typ.Field(i).Name,
 			)
 		}
@@ -37,9 +32,8 @@ func TestOpenRequestNamesOnlyTheUrlAndThePlacement(t *testing.T) {
 	}
 }
 
-// TestAPlacementNobodyFilledInIsNotUsable. The fail-closed half of the boundary above: with a field
-// to carry the decision there is also a zero value for it, and a zero value that resolved to
-// something would be the default nobody chose — which for this field means an identity nobody chose.
+// TestAPlacementNobodyFilledInIsNotUsable. The fail-closed half of the boundary above: a zero
+// Placement that resolved to something would be an identity nobody chose.
 func TestAPlacementNobodyFilledInIsNotUsable(t *testing.T) {
 	var placement Placement
 	if err := placement.Profile.Validate(); err == nil {
@@ -50,8 +44,8 @@ func TestAPlacementNobodyFilledInIsNotUsable(t *testing.T) {
 	}
 }
 
-// TestOpenFailsClosedWithoutFence pins spec §6.2a: "se o interceptor não estiver atado, o separador
-// não navega". The zero-value Fake has no fence, and must refuse rather than browse.
+// TestOpenFailsClosedWithoutFence pins "if the interceptor is not attached, the tab does not
+// navigate". The zero-value Fake has no fence, and must refuse rather than browse.
 func TestOpenFailsClosedWithoutFence(t *testing.T) {
 	var driver Fake // deliberately unconfigured
 	_, err := driver.Open(context.Background(), OpenRequest{URL: "https://example.org/"})
@@ -66,10 +60,8 @@ func TestOpenFailsClosedWithoutFence(t *testing.T) {
 // TestUnavailableRefusesEverything: the stand-in driver answers closed on every verb. A single one
 // that answered "fine" would be a hole open exactly when nothing is set up.
 //
-// Enumerated by hand below rather than reflected over, which means a verb ADDED to Driver has to be
-// added here too — and the compiler does not say so, because a missing case is simply a case nobody
-// wrote. That is the cost of the shape; the guard against it is that Driver is a small interface
-// somebody reads in full before adding to.
+// Enumerated by hand below rather than reflected over, so a verb ADDED to Driver has to be added
+// here too; the compiler does not say so.
 func TestUnavailableRefusesEverything(t *testing.T) {
 	var driver Driver = Unavailable{}
 	ctx := context.Background()
@@ -94,10 +86,9 @@ func TestUnavailableRefusesEverything(t *testing.T) {
 	}
 }
 
-// TestRefusalIsAnAnswerNotAnError is the second contract property from spec §14.2 step A. A fence
-// refusal must reach the agent as a value it can read and move on from. If it arrived as an error
-// it would be indistinguishable from a crashed browser, and the agent would retry the one thing it
-// must not.
+// TestRefusalIsAnAnswerNotAnError: a fence refusal must reach the agent as a value it can read and
+// move on from. As an error it would be indistinguishable from a crashed browser, and the agent
+// would retry the one thing it must not.
 func TestRefusalIsAnAnswerNotAnError(t *testing.T) {
 	driver := &Fake{
 		FenceAttached: true,
@@ -152,8 +143,8 @@ func TestActResultValidity(t *testing.T) {
 	}
 }
 
-// TestSessionReportsBothUrls: the trust decision is a conjunction over requested and final (spec
-// §5.3). A driver that reported only one of them would make that decision impossible to take.
+// TestSessionReportsBothUrls: the trust decision is a conjunction over requested and final, so a
+// driver must report both.
 func TestSessionReportsBothUrls(t *testing.T) {
 	driver := &Fake{FenceAttached: true, FinalURL: "https://elsewhere.example/landed"}
 	session, err := driver.Open(context.Background(), OpenRequest{URL: "https://example.org/start"})

@@ -684,7 +684,7 @@ def test_composition_of_accepted_parts_and_closing_tails():
             f"{G} status | cat",
             f"{G} log | tail -n 5 | cat",
             f"{G} log | tail -f x",
-            f"{G} log | tail -n 5 && {G} status",
+            f"{G} log | sh && {G} status",
             f"{G} log | head -n 5 > out.txt",
             f"{G} status || true",
             f"{G} status && {G} status || true",
@@ -949,7 +949,6 @@ def test_shell_reads_that_write_chain_or_leave_state_stay_refused():
             ("Bash", "cat .nucleos/workflow/project.json; rm y"),
             ("Bash", "cat .nucleos/workflow/project.json | tee y"),
             ("Bash", "cat .nucleos/x core/src/lib.rs"),
-            ("Bash", "cat core/src/lib.rs"),
             ("Bash", "cat .nucleos/../core/src/lib.rs"),
             ("Bash", "cat .nucleos/*"),
             ("Bash", "cat"),
@@ -957,12 +956,98 @@ def test_shell_reads_that_write_chain_or_leave_state_stay_refused():
             ("Bash", f"cat '{_tool_results('s.jsonl')}'"),
             ("PowerShell", f"Get-Content '{result}' | Set-Content y"),
             ("PowerShell", f"Get-Content -Wait '{result}'"),
-            ("PowerShell", "(Get-Content -Raw 'core/src/lib.rs').Substring(0, 10)"),
             ("PowerShell", f"(Get-Content -Raw '{result}').Remove(0)"),
             ("PowerShell", "Select-String -Pattern x"),
             ("PowerShell", "Select-String fn core/src/lib.rs"),
         ):
             deny(fx.verdict(tool, {"command": command}), f"{tool}: {command!r}")
+
+
+def test_plain_read_only_shell_allowed():
+    with fixture("on") as fx:
+        os.makedirs(fx.path("core", "src"))
+        with open(fx.path("core", "src", "lib.rs"), "w", encoding="utf-8") as handle:
+            handle.write("fn main() {}\n")
+        for tool, command in (
+            ("Bash", "ls"),
+            ("Bash", "ls -la core/src"),
+            ("Bash", "ls .ai/scripts/usage_audit.py; ls ~/.claude/scripts/usage/; cat core/src/lib.rs | head -20"),
+            ("Bash", "pwd"),
+            ("Bash", "cat core/src/lib.rs | wc -l"),
+            ("Bash", "head -n 5 core/src/lib.rs | tail -2"),
+            ("Bash", f"{G} log --oneline | head -5"),
+            ("Bash", f"{G} branch"),
+            ("Bash", f"{G} branch --show-current"),
+            ("Bash", f"{G} status | grep -i modified"),
+            ("Bash", "wc -l core/src/lib.rs"),
+            ("PowerShell", "Get-ChildItem core/src"),
+            ("PowerShell", "Get-ChildItem -Path core -Force"),
+            ("PowerShell", "Get-Content core/src/lib.rs -TotalCount 5"),
+            ("PowerShell", "Get-Content core/src/lib.rs | Select-Object -First 3"),
+            ("PowerShell", "Get-Location"),
+        ):
+            allow(fx.verdict(tool, {"command": command}), f"{tool}: {command!r}")
+
+
+def test_plain_shell_reads_that_write_run_or_overflow_stay_refused():
+    with fixture("on") as fx:
+        os.makedirs(fx.path("core", "src"))
+        with open(fx.path("core", "src", "lib.rs"), "w", encoding="utf-8") as handle:
+            handle.write("fn main() {}\n")
+        with open(fx.path("big.txt"), "wb") as handle:
+            handle.write(b"x" * 100000)
+        for tool, command in (
+            ("Bash", "ls -R"),
+            ("Bash", "ls > out.txt"),
+            ("Bash", "ls | tee out.txt"),
+            ("Bash", "ls | xargs rm"),
+            ("Bash", "ls | sh"),
+            ("Bash", "cat core/src/lib.rs | python -"),
+            ("Bash", "cat core/src/lib.rs | grep -f pats x"),
+            ("Bash", "cat core/src/lib.rs | head -n 5 core/src/lib.rs"),
+            ("Bash", "cat core/src/*.rs"),
+            ("Bash", "cat big.txt"),
+            ("Bash", "cat missing.txt"),
+            ("Bash", "tail -f core/src/lib.rs"),
+            ("Bash", "ls || rm x"),
+            ("Bash", "ls |"),
+            ("Bash", f"{G} branch new-branch"),
+            ("Bash", f"{G} branch -D x"),
+            ("Bash", f"{G} branch -a new-branch"),
+            ("Bash", "pwd x"),
+            ("PowerShell", "Get-ChildItem -Recurse"),
+            ("PowerShell", "Get-ChildItem | Remove-Item"),
+            ("PowerShell", "Select-String fn core/src/lib.rs"),
+        ):
+            deny(fx.verdict(tool, {"command": command}), f"{tool}: {command!r}")
+
+
+def test_edit_outside_the_project_is_refused_with_a_clear_reason():
+    with fixture("on") as fx:
+        _project(fx)
+        outside = os.path.join(os.path.dirname(fx.cwd), "elsewhere", "settings.json")
+        reason = deny(
+            fx.verdict("Edit", {"file_path": outside, "old_string": "a", "new_string": "b"}), "outside"
+        )["reason"]
+        if "inside the project" not in reason:
+            raise AssertionError(f"the refusal should say edits are limited to the project, got {reason!r}")
+
+
+def test_session_start_tells_a_conductor_what_it_may_do_by_hand():
+    with fixture("on") as fx:
+        payload = {"hook_event_name": "SessionStart", "session_id": "s", "cwd": fx.cwd}
+        with mock.patch.dict(os.environ, {"NUCLEOS_CONDUCTOR_STATE_DIR": fx.state_dir}):
+            line = _need("conductor_context")(payload)
+            if "Conductor session" not in line or "\n" in line:
+                raise AssertionError(f"expected one conductor line, got {line!r}")
+            if _need("conductor_context")({**payload, "hook_event_name": "UserPromptSubmit"}):
+                raise AssertionError("only SessionStart carries the line")
+            if _need("conductor_context")({**payload, "agent_id": "a1"}):
+                raise AssertionError("a subagent gets no line")
+        fx.set_mode("off")
+        with mock.patch.dict(os.environ, {"NUCLEOS_CONDUCTOR_STATE_DIR": fx.state_dir}):
+            if _need("conductor_context")(payload):
+                raise AssertionError("mode off carries no line")
 
 
 def test_refusal_says_what_the_root_may_do_itself():
@@ -986,7 +1071,7 @@ def test_refusal_says_what_the_root_may_do_itself():
         ):
             if needle not in reason:
                 raise AssertionError(f"the refusal should mention {needle!r}, got {reason!r}")
-        if reason.count("\n") > 1 or len(reason) > 700:
+        if reason.count("\n") > 1 or len(reason) > 760:
             raise AssertionError(f"the refusal should stay compact, got {len(reason)} characters")
 
 
@@ -1130,6 +1215,79 @@ def test_plain_manual_is_still_one_prompt():
         allow(fx.verdict("Read", source), "manual: opens the prompt")
         _prompt(fx, "the next one")
         deny(fx.verdict("Read", source), "and the next prompt closes it")
+
+
+def _write_config(fx, **keys):
+    with open(os.path.join(fx.state_dir, "conductor.json"), "w", encoding="utf-8") as handle:
+        json.dump(keys, handle)
+
+
+def test_conductor_json_escape_prefix_replaces_manual():
+    with fixture("on") as fx:
+        _write_config(fx, mode="on", escape_prefix="Hands:")
+        source = {"file_path": fx.path("core", "src", "lib.rs")}
+        _prompt(fx, "manual: not the prefix any more")
+        deny(fx.verdict("Read", {"file_path": _sized(fx, "big.rs", 80000)}), "manual: no longer escapes")
+        _prompt(fx, "hands: do it")
+        allow(fx.verdict("Read", {"file_path": _sized(fx, "big.rs", 80000)}), "custom prefix escapes")
+        _prompt(fx, "next")
+        deny(fx.verdict("Read", {"file_path": _sized(fx, "big.rs", 80000)}), "and closes on the next prompt")
+        del source
+
+
+def test_conductor_json_allow_commands_and_read_roots():
+    with fixture("on") as fx:
+        outside = os.path.join(os.path.dirname(fx.cwd), "extra-notes")
+        os.makedirs(outside, exist_ok=True)
+        note = os.path.join(outside, "n.md")
+        with open(note, "w", encoding="utf-8") as handle:
+            handle.write("x" * 80000)  # over the small-read budget, so only a root lets it through
+        deny(fx.verdict("Bash", {"command": "make status"}), "control: command")
+        deny(fx.verdict("Read", {"file_path": note}), "control: read root")
+        _write_config(fx, mode="on", allow_commands=["make status"], allow_read_roots=[outside])
+        allow(fx.verdict("Bash", {"command": "make status --short"}), "allowed command with args")
+        deny(fx.verdict("Bash", {"command": "make status && rm x"}), "chained is never allowed")
+        deny(fx.verdict("Bash", {"command": "make statusx"}), "prefix must end at a word")
+        allow(fx.verdict("Read", {"file_path": note}), "allowed read root")
+        deny(
+            fx.verdict("Write", {"file_path": note, "content": "y"}),
+            "a read root is not a place to write",
+        )
+        deny(
+            fx.verdict("Bash", {"command": "NUCLEOS_CONDUCTOR=off make status"}),
+            "the env escape stays refused",
+        )
+
+
+def test_conductor_json_bad_keys_are_ignored():
+    with fixture("on") as fx:
+        _write_config(fx, mode="on", escape_prefix=5, allow_commands="make", allow_read_roots=[1, None])
+        deny(fx.verdict("Bash", {"command": "make"}), "malformed allow_commands")
+        _prompt(fx, "manual: still works")
+        allow(fx.verdict("Bash", {"command": "make"}), "default prefix remains")
+
+
+def test_user_prompt_submit_injects_the_conductor_reminder():
+    with fixture("on") as fx:
+        payload = {"hook_event_name": "UserPromptSubmit", "session_id": "sess-1", "cwd": fx.cwd, "prompt": "do it"}
+        reminder = _need("conductor_prompt_reminder")
+        text = reminder(payload, fx.state)
+        for needle in ("conductor", "wf-leaf", "orchestrate", "tree_launch", "spec_finish"):
+            if needle not in text:
+                raise AssertionError(f"reminder lacks {needle!r}: {text!r}")
+        if reminder({**payload, "agent_id": "a1"}, fx.state):
+            raise AssertionError("a subagent gets no reminder")
+        if reminder({**payload, "hook_event_name": "SessionStart"}, fx.state):
+            raise AssertionError("only UserPromptSubmit carries it")
+        if reminder({**payload, "prompt": "manual: by hand"}, fx.state) != text:
+            raise AssertionError("conductor_prompt has not run yet, so the reminder still shows")
+        _prompt(fx, "manual: by hand")
+        if reminder(payload, fx.state):
+            raise AssertionError("a manual: prompt carries no reminder")
+        fx.set_mode("off")
+        _prompt(fx, "next")
+        if reminder(payload, fx.state):
+            raise AssertionError("mode off carries no reminder")
 
 
 def test_agent_cannot_write_manual_flag():
@@ -1330,6 +1488,45 @@ def test_probe_writes_payload_keys():
         fx.run_interactive(payload)
         if os.path.exists(other):
             raise AssertionError("the probe wrote without NUCLEOS_HOOK_PROBE")
+
+
+# --- docs and mirrors (spec 2.4) ----------------------------------------------------------------
+
+BUNDLE_SKILLS = os.path.join(ROOT, "core", "assets", "nucleos-dev", ".claude", "skills")
+CONDUCTOR_LINE = "the top-level session does not execute"
+
+
+def _read_bytes(path):
+    with open(path, "rb") as handle:
+        return handle.read().replace(b"\r\n", b"\n")
+
+
+def test_hook_mirror_is_identical():
+    if _read_bytes(HOOK) != _read_bytes(os.path.join(ROOT, ".claude", "hooks", "ask_daemon.py")):
+        raise AssertionError(".claude/hooks/ask_daemon.py differs from core/hooks/ask_daemon.py")
+
+
+def test_skills_open_with_the_conductor_line():
+    # Only the bundle copies are checked. `.claude/skills` and `.agents/skills` are gitignored,
+    # installed from whatever bundle the machine last materialized, and absent from a fresh
+    # checkout: no commit can bring them into agreement, so they are not this suite's to assert.
+    for name in ("orchestrate", "orchestrate-tdd", "orchestrate-node", "conduct"):
+        path = os.path.join(BUNDLE_SKILLS, name, "SKILL.md")
+        text = _read_bytes(path).decode("utf-8")
+        body = text.split("\n---\n", 1)[1] if text.startswith("---") else text
+        opening = body.lower()
+        index = opening.find(CONDUCTOR_LINE)
+        if index < 0 or index > 800:
+            raise AssertionError(f"{name}/SKILL.md must open with 'the top-level session does not execute'")
+
+
+def test_decision_table_in_agents_block_and_conduct_skill():
+    block = _read_bytes(os.path.join(ROOT, "core", "assets", "nucleos-dev", "agents-block.md")).decode("utf-8")
+    skill = _read_bytes(os.path.join(BUNDLE_SKILLS, "conduct", "SKILL.md")).decode("utf-8")
+    for label, text in (("agents-block.md", block), ("conduct skill", skill)):
+        for needle in ("wf-leaf", "orchestrate", "tree_launch", "spec_finish", "manual:"):
+            if needle not in text:
+                raise AssertionError(f"{label} lacks {needle!r} in the decision table")
 
 
 # --- small bounded reads by the root ------------------------------------------------------------
@@ -1598,6 +1795,13 @@ TESTS = [
     test_refusal_says_what_the_root_may_do_itself,
     test_notifications_neither_set_nor_clear_manual,
     test_notifications_do_not_reset_the_edit_budget,
+    test_conductor_json_escape_prefix_replaces_manual,
+    test_conductor_json_allow_commands_and_read_roots,
+    test_conductor_json_bad_keys_are_ignored,
+    test_user_prompt_submit_injects_the_conductor_reminder,
+    test_hook_mirror_is_identical,
+    test_skills_open_with_the_conductor_line,
+    test_decision_table_in_agents_block_and_conduct_skill,
 ]
 
 

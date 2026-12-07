@@ -5,7 +5,7 @@
 // Like the web and email sidecars this process holds no config file of its own and stores nothing on
 // disk. The owner's settings live in `~/.nucleos/browser.yaml`, are read by the núcleo, and arrive here as
 // variables — so there is exactly one place where the pillar is configured, and it is the one the
-// classifier guards (spec §3.5, §8).
+// classifier guards.
 package config
 
 import (
@@ -24,26 +24,24 @@ type Config struct {
 	DaemonToken string
 	// Addr is the loopback address this sidecar serves the núcleo on. Its only inbound surface.
 	Addr string
-	// Driver names the implementation behind browser.Driver. Left deliberately open: the spike of
-	// 2026-08-15 changed the answer twice without touching the contract, and it is not settled
-	// until the second gate of spec §14.1a runs.
+	// Driver names the implementation behind browser.Driver. Left deliberately open: the
+	// implementation has changed without touching the contract.
 	Driver string
 	// OpenTimeout bounds one navigation end to end.
 	OpenTimeout time.Duration
 	// MaxSessions caps how many browsers may be alive at once. A browser is hundreds of megabytes
-	// of RAM and a GPU consumer; spec §9.6 wants a ceiling rather than a machine on its knees.
+	// of RAM and a GPU consumer; a ceiling beats a machine on its knees.
 	MaxSessions int
 
-	// Root is the install root of spec §5.6 — the pinned Chromium and the profiles, side by side.
+	// Root is the install root — the pinned Chromium and the profiles, side by side.
 	Root string
 	// ExecutablePath overrides which browser is launched. Empty means the pinned one under Root,
 	// which is the only thing the daemon ever sets; the override exists because a machine that has
 	// not downloaded 300MB yet can still be developed on, and because the gate runs against a system
 	// Chrome of the same major version.
 	ExecutablePath string
-	// CacheMB, MaxProfiles and DiskBudgetMB are spec §8's ceilings, read by the núcleo from
-	// `~/.nucleos/browser.yaml`. They arrive here as numbers because this process has no config file: one
-	// place is configured, and it is the one the classifier guards.
+	// CacheMB, MaxProfiles and DiskBudgetMB are ceilings read by the núcleo from
+	// `~/.nucleos/browser.yaml` and passed in as numbers.
 	CacheMB      int
 	MaxProfiles  int
 	DiskBudgetMB int64
@@ -52,7 +50,7 @@ type Config struct {
 // DefaultAddr follows the daemon (8791), echo (8792), email attachments (8793) and web (8794).
 const DefaultAddr = "127.0.0.1:8795"
 
-// The defaults match the `~/.nucleos/browser.yaml` spec §8 ships, so a sidecar started with nothing but a
+// The defaults match the shipped `~/.nucleos/browser.yaml`, so a sidecar started with nothing but a
 // token behaves the way the documented configuration says it does.
 const (
 	defaultOpenTimeout  = 30 * time.Second
@@ -155,7 +153,7 @@ func Load() (Config, error) {
 	}, nil
 }
 
-// defaultRoot is spec §5.6's layout. LOCALAPPDATA rather than APPDATA: these are hundreds of
+// defaultRoot is the install root. LOCALAPPDATA rather than APPDATA: these are hundreds of
 // megabytes of browser and cache, and a roaming profile that carried them between machines would
 // copy the owner's cookie jars along with them.
 func defaultRoot() string {
@@ -163,8 +161,7 @@ func defaultRoot() string {
 		return filepath.Join(local, "NucleOS", "browser")
 	}
 	// Off Windows the same argument picks the user CACHE directory (~/Library/Caches on macOS,
-	// XDG_CACHE_HOME or ~/.cache on Linux): the pinned Chromium can be downloaded again. The old
-	// ~/.local/share fallback ignored XDG_DATA_HOME and was the wrong place on macOS.
+	// XDG_CACHE_HOME or ~/.cache on Linux): the pinned Chromium can be downloaded again.
 	if cache, err := os.UserCacheDir(); err == nil {
 		return filepath.Join(cache, "nucleos", "browser")
 	}
