@@ -1,0 +1,59 @@
+{
+ "format": "capacity_auto vectors v1. Each case: params {fixed, H, tau_s, rise_interval_s, rise_f, fall_f}; steps [[t_seconds, f or null]] in order, starting from the initial state (value=fixed, no EMA); expect [value] after each step. Semantics: ema=f at the first step, else ema += (1-exp(-dt/tau))*(f-ema); goal=max(fixed,min(H,floor(H*ema+0.5))); top=max(fixed,H) and value stays in [fixed, top]; f<fall_f: value-1 (not below fixed) and the calm interval is dropped; f>rise_f: the calm interval starts at t (or continues) and once t-calm_since>=rise_interval_s and value<goal, value+1 and a new calm interval starts at t; fall_f<=f<=rise_f: hold, calm interval dropped; f null or not finite: value=fixed and the state resets (next step is a first step). Read by the Python broker tests (scripts/test_heavy_auto.py) and by the Rust daemon tests.",
+ "cases": [
+  {
+   "name": "slow_rise: one step per 30 s interval, never faster",
+   "params": {"fixed": 3, "H": 7, "tau_s": 90.0, "rise_interval_s": 30.0, "rise_f": 0.5, "fall_f": 0.3},
+   "steps": [[0.0, 0.9], [10.0, 0.9], [20.0, 0.9], [30.0, 0.9], [40.0, 0.9], [50.0, 0.9], [60.0, 0.9], [70.0, 0.9], [80.0, 0.9], [90.0, 0.9], [100.0, 0.9], [110.0, 0.9], [120.0, 0.9], [130.0, 0.9], [140.0, 0.9], [150.0, 0.9]],
+   "expect": [3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6]
+  },
+  {
+   "name": "fast_fall: one step per tick below 0.3, down to the floor",
+   "params": {"fixed": 3, "H": 7, "tau_s": 90.0, "rise_interval_s": 30.0, "rise_f": 0.5, "fall_f": 0.3},
+   "steps": [[0.0, 0.9], [10.0, 0.9], [20.0, 0.9], [30.0, 0.9], [40.0, 0.9], [50.0, 0.9], [60.0, 0.9], [70.0, 0.9], [80.0, 0.9], [90.0, 0.9], [100.0, 0.9], [110.0, 0.9], [120.0, 0.9], [130.0, 0.1], [140.0, 0.1], [150.0, 0.1], [160.0, 0.1], [170.0, 0.1], [180.0, 0.1], [190.0, 0.1], [200.0, 0.1]],
+   "expect": [3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 6, 5, 4, 3, 3, 3, 3, 3, 3]
+  },
+  {
+   "name": "no_oscillation_in_band: f between 0.3 and 0.5 changes nothing",
+   "params": {"fixed": 3, "H": 7, "tau_s": 90.0, "rise_interval_s": 30.0, "rise_f": 0.5, "fall_f": 0.3},
+   "steps": [[0.0, 0.9], [10.0, 0.9], [20.0, 0.9], [30.0, 0.9], [40.0, 0.9], [50.0, 0.9], [60.0, 0.9], [70.0, 0.9], [80.0, 0.9], [90.0, 0.9], [100.0, 0.35], [110.0, 0.45], [120.0, 0.35], [130.0, 0.45], [140.0, 0.35], [150.0, 0.45], [160.0, 0.35], [170.0, 0.45], [180.0, 0.35], [190.0, 0.45], [200.0, 0.35], [210.0, 0.45]],
+   "expect": [3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6]
+  },
+  {
+   "name": "floor_at_fixed: f=0 never goes below fixed",
+   "params": {"fixed": 4, "H": 8, "tau_s": 90.0, "rise_interval_s": 30.0, "rise_f": 0.5, "fall_f": 0.3},
+   "steps": [[0.0, 0.0], [10.0, 0.0], [20.0, 0.0], [30.0, 0.0], [40.0, 0.0], [50.0, 0.0], [60.0, 0.0], [70.0, 0.0], [80.0, 0.0], [90.0, 0.0], [100.0, 0.0]],
+   "expect": [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]
+  },
+  {
+   "name": "ceiling_at_H: f=1 for long never passes H",
+   "params": {"fixed": 2, "H": 5, "tau_s": 90.0, "rise_interval_s": 30.0, "rise_f": 0.5, "fall_f": 0.3},
+   "steps": [[0.0, 1.0], [10.0, 1.0], [20.0, 1.0], [30.0, 1.0], [40.0, 1.0], [50.0, 1.0], [60.0, 1.0], [70.0, 1.0], [80.0, 1.0], [90.0, 1.0], [100.0, 1.0], [110.0, 1.0], [120.0, 1.0], [130.0, 1.0], [140.0, 1.0], [150.0, 1.0], [160.0, 1.0], [170.0, 1.0], [180.0, 1.0], [190.0, 1.0], [200.0, 1.0]],
+   "expect": [2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]
+  },
+  {
+   "name": "fixed_above_H: fixed wins when it is above H",
+   "params": {"fixed": 8, "H": 6, "tau_s": 90.0, "rise_interval_s": 30.0, "rise_f": 0.5, "fall_f": 0.3},
+   "steps": [[0.0, 1.0], [30.0, 1.0], [60.0, 1.0], [90.0, 1.0], [120.0, 1.0], [150.0, 0.0], [180.0, 1.0]],
+   "expect": [8, 8, 8, 8, 8, 8, 8]
+  },
+  {
+   "name": "dip_resets_interval: a tick in the band restarts the interval",
+   "params": {"fixed": 3, "H": 7, "tau_s": 90.0, "rise_interval_s": 30.0, "rise_f": 0.5, "fall_f": 0.3},
+   "steps": [[0.0, 0.9], [10.0, 0.9], [20.0, 0.9], [25.0, 0.45], [35.0, 0.9], [45.0, 0.9], [55.0, 0.9], [65.0, 0.9], [75.0, 0.9], [85.0, 0.9], [95.0, 0.9]],
+   "expect": [3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 5]
+  },
+  {
+   "name": "ema_goal_limits_rise: f above the rise threshold stops at the EMA goal",
+   "params": {"fixed": 2, "H": 10, "tau_s": 90.0, "rise_interval_s": 30.0, "rise_f": 0.5, "fall_f": 0.3},
+   "steps": [[0.0, 0.6], [30.0, 0.6], [60.0, 0.6], [90.0, 0.6], [120.0, 0.6], [150.0, 0.6], [180.0, 0.6], [210.0, 0.6]],
+   "expect": [2, 3, 4, 5, 6, 6, 6, 6]
+  },
+  {
+   "name": "unreadable_f_gives_fixed: null f resets to fixed",
+   "params": {"fixed": 3, "H": 7, "tau_s": 90.0, "rise_interval_s": 30.0, "rise_f": 0.5, "fall_f": 0.3},
+   "steps": [[0.0, 0.9], [10.0, 0.9], [20.0, 0.9], [30.0, 0.9], [40.0, 0.9], [50.0, 0.9], [60.0, 0.9], [70.0, 0.9], [80.0, 0.9], [90.0, 0.9], [100.0, 0.9], [110.0, null], [120.0, 0.9]],
+   "expect": [3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 3, 3]
+  }
+ ]
+}

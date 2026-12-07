@@ -712,6 +712,7 @@ async fn post_branch(
         match job.manifest.branches.get(parent) {
             Some(found) if super::engine::may_attach_child(found) => {}
             Some(found) if queued && found.state == "parked" => {}
+            Some(_) if super::engine::parent_waits_for_child(&job.manifest, parent, &name) => {}
             Some(found) => {
                 return Err(refuse(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -1877,7 +1878,7 @@ mod tests {
         let state = test_state().await;
         let fixing = with_node(branch(BRANCH, "fixing", CORE, &[CODE_PATH], None), NODE);
         seed_job(&state.pool, JOB, "open", vec![fixing], &[]).await;
-        // Its run ended: the node still names it, and that run is not live.
+        // Its run ended: the node still names it, but the run is not live.
         give_node_a_run(&state.pool, NODE, "completed").await;
 
         let live = project_live_branches(&state.pool, &project_root()).await;
@@ -1898,9 +1899,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_gating_branch_with_a_ticket_in_flight_holds_a_global_slot() {
+    async fn a_gating_branch_with_a_queued_only_gate_holds_no_global_slot() {
+        // The enqueued gate run has not started: it waits in the broker and consumes nothing.
+        assert_eq!(live_with_gate_unit("queued").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_gating_branch_with_a_running_gate_holds_a_global_slot() {
+        assert_eq!(live_with_gate_unit("running").await, 1);
+    }
+
+    /// What the project counts for one gating leaf with no live run whose gate ticket's only unit
+    /// has the `verify_runs` status `status`.
+    async fn live_with_gate_unit(status: &str) -> usize {
         let state = test_state().await;
         let ticket = in_flight_ticket(&state.pool).await;
+        sqlx::query("UPDATE verify_runs SET status = ?")
+            .bind(status)
+            .execute(&state.pool)
+            .await
+            .unwrap();
         let mut gating = with_node(branch(BRANCH, "gating", CORE, &[CODE_PATH], None), NODE);
         gating.extra.insert(
             "gate_ticket".to_owned(),
@@ -1910,9 +1928,7 @@ mod tests {
         // Its run ended, the gate is what still consumes capacity.
         give_node_a_run(&state.pool, NODE, "completed").await;
 
-        let live = project_live_branches(&state.pool, &project_root()).await;
-
-        assert_eq!(live, 1);
+        project_live_branches(&state.pool, &project_root()).await
     }
 
     #[test]
