@@ -539,6 +539,8 @@ describe("Waiting - git requests", () => {
     const card = cardOf("merge #573");
     expect(within(card).getByText("master")).toBeDefined();
     expect(within(card).getByText("feat/agent-loadout-preview")).toBeDefined();
+    // The conflicted files sit behind the row's own Details, which names how many there are.
+    fireEvent.click(within(card).getByRole("button", { name: "Details · 1 conflicted" }));
     const files = within(card).getByRole("list", { name: "Conflicts in merge #573" });
     expect(within(files).getByText("shell/src/preview/daemon.ts")).toBeDefined();
     expect(within(card).getByRole("link", { name: "run #900623" })).toBeDefined();
