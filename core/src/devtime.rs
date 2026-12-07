@@ -28,6 +28,7 @@ pub mod precision;
 pub mod rules;
 pub mod store;
 pub mod unexplained;
+mod walk;
 
 use crate::config::DevtimeConfig;
 use crate::devtime::actions as devtime_actions;
@@ -44,10 +45,11 @@ use crate::devtime::store::{
 use serde_json::{Value, json};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use walk::{CwdCache, Found, settled_links, walk};
 
 /// The most bytes one transaction covers. This bounds how long one chunk holds the write lock.
 const CHUNK_BYTES: u64 = 1024 * 1024;
@@ -62,8 +64,6 @@ const SLOW_CHUNK: Duration = Duration::from_secs(1);
 const BATCH_ITEMS: usize = 8;
 /// The most source bytes one write transaction covers.
 const BATCH_BYTES: u64 = 64 * 1024;
-/// How far into a transcript the first record carrying a `cwd` is looked for.
-const CWD_SCAN_BYTES: u64 = 1024 * 1024;
 /// A tool input string longer than this cannot be a task id and is not kept for comparison.
 const MAX_INPUT_VALUE: usize = 64;
 
@@ -105,193 +105,6 @@ fn mtime_text(time: SystemTime) -> String {
     chrono::DateTime::<chrono::Utc>::from(time)
         .format("%Y-%m-%dT%H:%M:%S%.9fZ")
         .to_string()
-}
-
-// ---- walking ---------------------------------------------------------------------------------
-
-struct AgentMeta {
-    tool_use_id: Option<String>,
-    agent_type: Option<String>,
-}
-
-/// One transcript file found under the projects directory.
-struct Found {
-    path: PathBuf,
-    /// The session's main transcript, which exists or not; where the session's cwd is looked for.
-    main: PathBuf,
-    session: String,
-    /// `main` or `agent:<id>`.
-    lane: String,
-    meta: Option<AgentMeta>,
-}
-
-fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
-    let mut entries: Vec<PathBuf> = match std::fs::read_dir(dir) {
-        Ok(read) => read
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    entries.sort();
-    entries
-}
-
-/// Agent files whose launch link already sits on its attempt row, by [`path_key`]. Such a file needs
-/// neither its meta read again nor the link re-applied. Without this every agent file would re-read
-/// its meta and re-run the UPDATE on every cycle.
-fn settled_links() -> &'static Mutex<HashSet<String>> {
-    static SETTLED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    SETTLED.get_or_init(Mutex::default)
-}
-
-fn link_settled(key: &str) -> bool {
-    settled_links()
-        .lock()
-        .is_ok_and(|settled| settled.contains(key))
-}
-
-fn read_meta(path: &Path) -> Option<AgentMeta> {
-    let value: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
-    Some(AgentMeta {
-        tool_use_id: text("toolUseId"),
-        agent_type: text("agentType"),
-    })
-}
-
-/// `projects_dir/*/<session>.jsonl` and `projects_dir/*/<session>/subagents/agent-<id>.jsonl`;
-/// everything else is ignored. A session's main file sorts before its agent files.
-fn walk(projects_dir: &Path) -> Vec<Found> {
-    let mut found = Vec::new();
-    for project in sorted_entries(projects_dir) {
-        if !project.is_dir() {
-            continue;
-        }
-        for entry in sorted_entries(&project) {
-            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if entry.is_dir() {
-                let subagents = entry.join("subagents");
-                let main = project.join(format!("{name}.jsonl"));
-                for file in sorted_entries(&subagents) {
-                    let Some(id) = file
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .and_then(|n| n.strip_prefix("agent-"))
-                        .and_then(|n| n.strip_suffix(".jsonl"))
-                    else {
-                        continue;
-                    };
-                    if !file.is_file() {
-                        continue;
-                    }
-                    let meta = if link_settled(&path_key(&file)) {
-                        None
-                    } else {
-                        read_meta(&subagents.join(format!("agent-{id}.meta.json")))
-                    };
-                    found.push(Found {
-                        lane: format!("agent:{id}"),
-                        path: file,
-                        main: main.clone(),
-                        session: name.to_owned(),
-                        meta,
-                    });
-                }
-            } else if let Some(session) = name.strip_suffix(".jsonl")
-                && entry.is_file()
-            {
-                found.push(Found {
-                    session: session.to_owned(),
-                    lane: "main".to_owned(),
-                    main: entry.clone(),
-                    path: entry,
-                    meta: None,
-                });
-            }
-        }
-    }
-    found.sort_by(|a, b| {
-        (&a.main, a.lane != "main", &a.path).cmp(&(&b.main, b.lane != "main", &b.path))
-    });
-    found
-}
-
-/// The first `cwd` in the first megabyte of a transcript.
-fn cwd_in(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::new(file.take(CWD_SCAN_BYTES));
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line).ok()? == 0 {
-            return None;
-        }
-        let Ok(Value::Object(record)) = serde_json::from_slice::<Value>(&line) else {
-            continue;
-        };
-        if let Some(cwd) = record.get("cwd").and_then(Value::as_str)
-            && !cwd.is_empty()
-        {
-            return Some(cwd.to_owned());
-        }
-    }
-}
-
-/// What a past scan of one transcript's head learned. A found `cwd` never changes, so it is kept
-/// for good; a miss is only valid for the file length it was made at (the file may grow a `cwd`).
-#[derive(Clone)]
-enum CwdMemo {
-    Found(String),
-    Missing { len: u64 },
-}
-
-/// Process-level memory of the head scans, so an idle cycle does not reopen and re-parse up to a
-/// megabyte of every transcript it walks past.
-#[derive(Default)]
-struct CwdCache {
-    memo: std::sync::Mutex<HashMap<PathBuf, CwdMemo>>,
-    /// How many head scans actually ran; the tests read it.
-    scans: std::sync::atomic::AtomicUsize,
-}
-
-impl CwdCache {
-    fn global() -> &'static CwdCache {
-        static CACHE: std::sync::OnceLock<CwdCache> = std::sync::OnceLock::new();
-        CACHE.get_or_init(CwdCache::default)
-    }
-
-    /// The first `cwd` among the candidates, scanning one only when the cache cannot answer for it.
-    fn find(&self, paths: &[PathBuf]) -> Option<String> {
-        for path in paths {
-            let len = std::fs::metadata(path).map_or(0, |m| m.len());
-            let known = self
-                .memo
-                .lock()
-                .ok()
-                .and_then(|memo| memo.get(path).cloned());
-            match known {
-                Some(CwdMemo::Found(cwd)) => return Some(cwd),
-                Some(CwdMemo::Missing { len: seen }) if seen == len => continue,
-                _ => {}
-            }
-            self.scans
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let found = cwd_in(path);
-            if let Ok(mut memo) = self.memo.lock() {
-                let entry = match &found {
-                    Some(cwd) => CwdMemo::Found(cwd.clone()),
-                    None => CwdMemo::Missing { len },
-                };
-                memo.insert(path.clone(), entry);
-            }
-            if found.is_some() {
-                return found;
-            }
-        }
-        None
-    }
 }
 
 /// True when the stored state says this transcript was fully ingested at exactly this size and
@@ -2379,6 +2192,130 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(plain, 0, "a daemon run with no node stays skipped");
+    }
+
+    /// Criterion 12: a tick that also ingests tree-node runs (a `runs`/`work_node_runs` lookup per
+    /// daemon-worktree transcript) costs at most 20% more than the same sessions ingested plain.
+    /// Best of three runs each, with a small absolute slack so scheduler noise cannot fail it.
+    #[tokio::test]
+    async fn ingesting_tree_node_runs_costs_at_most_a_fifth_more() {
+        async fn tick(bound: bool) -> std::time::Duration {
+            let h = harness(&[]).await;
+            for n in 0..12_i64 {
+                let sid = format!("s-perf-{bound}-{n}");
+                let file = write_rules_session(&h, &sid, 10);
+                if !bound {
+                    continue;
+                }
+                let run = 100 + n;
+                let body = std::fs::read_to_string(&file).unwrap().replace(
+                    &format!("\"cwd\":\"{ROOT}\""),
+                    &format!("\"cwd\":\"{ROOT}/.nucleos/worktrees/run-{run}\""),
+                );
+                std::fs::write(&file, body).unwrap();
+                sqlx::query(
+                    "INSERT INTO runs (id, project_id, prompt, status, session_id, created_at)
+                     VALUES (?, 'p1', 'x', 'completed', ?, '2026-11-12T00:00:00.000Z')",
+                )
+                .bind(run)
+                .bind(&sid)
+                .execute(&h.pool)
+                .await
+                .unwrap();
+                sqlx::query("INSERT INTO work_node_runs (node_id, run_id) VALUES (?, ?)")
+                    .bind(format!("n-{n}"))
+                    .bind(run)
+                    .execute(&h.pool)
+                    .await
+                    .unwrap();
+            }
+            let started = std::time::Instant::now();
+            let stats = ingest_cycle(&h.pool, &cycle_config(), &h.projects).await;
+            let took = started.elapsed();
+            assert_eq!(stats.files_failed, 0);
+            took
+        }
+        let (mut plain, mut bound) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..3 {
+            plain = plain.min(tick(false).await);
+            bound = bound.min(tick(true).await);
+        }
+        let slack = std::time::Duration::from_millis(50);
+        assert!(
+            bound <= plain.mul_f64(1.2) + slack,
+            "tree-node ingestion {bound:?} vs plain {plain:?}"
+        );
+    }
+
+    /// The stamp is rule-agnostic: the context-waste detectors' findings (D1, D3, D7, D8, D9, D14)
+    /// of a node's session carry its run and node, and a session without a node leaves them NULL.
+    #[tokio::test]
+    async fn context_waste_findings_of_a_node_session_carry_run_and_node() {
+        let pool = crate::testdb::fresh_pool().await;
+        for (session, run, node) in [
+            ("s-node", Some(7_i64), Some("n-leaf")),
+            ("s-own", None, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO devtime_sessions (session_id, project_id, parser_version, updated_at, run_id, node_id)
+                 VALUES (?, 'p', 1, '2026-11-12T00:00:00.000Z', ?, ?)",
+            )
+            .bind(session)
+            .bind(run)
+            .bind(node)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let head = devtime_store::SessionHead {
+                session_id: session.to_owned(),
+                project_id: "p".to_owned(),
+                updated_at: "2026-11-12T00:00:00.000Z".to_owned(),
+                dirty: 1,
+                ..Default::default()
+            };
+            let rules = ["D1", "D3", "D7", "D8", "D9", "D14"];
+            let findings = rules
+                .iter()
+                .map(|rule| devtime_store::FindingRow {
+                    finding_key: format!("{session}:{rule}"),
+                    project_id: "p".to_owned(),
+                    session_id: session.to_owned(),
+                    scope: "session".to_owned(),
+                    rule_id: (*rule).to_owned(),
+                    rule_version: 1,
+                    level: "base".to_owned(),
+                    waste: "avoidable".to_owned(),
+                    lever: "context".to_owned(),
+                    confidence: "exact".to_owned(),
+                    lane: "main".to_owned(),
+                    attempt_ids: "[]".to_owned(),
+                    sessions: "[]".to_owned(),
+                    rules_version: "t".to_owned(),
+                    parser_version: 1,
+                    ..Default::default()
+                })
+                .collect();
+            let write = devtime_store::RuleWrite {
+                findings,
+                ..Default::default()
+            };
+            devtime_store::write_rule_results(&pool, &head, &write, "fp")
+                .await
+                .unwrap();
+            let rows: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+                "SELECT rule_id, run_id, node_id FROM devtime_findings WHERE session_id = ?",
+            )
+            .bind(session)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), rules.len(), "{rows:?}");
+            assert!(
+                rows.iter()
+                    .all(|(_, r, n)| *r == run && n.as_deref() == node),
+                "{rows:?}"
+            );
+        }
     }
 
     #[tokio::test]
