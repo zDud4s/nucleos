@@ -25,14 +25,14 @@ fn six_ready_branches_only_three_run_and_the_fourth_starts_on_release() {
     let mut rxs: Vec<_> = (0..6)
         .map(|i| q.enqueue(k(&i.to_string()), GateClass::Owner, 0))
         .collect();
-    let first = rxs.iter_mut().filter(|r| granted(r)).count();
+    let first = rxs.iter_mut().map(granted).filter(|g| *g).count();
     assert_eq!(first, 3);
     assert_eq!(q.inflight(), 3);
     assert_eq!(q.waiting_keys().len(), 3);
     q.release(1);
     assert_eq!(q.inflight(), 3);
     // try_recv on an already-consumed receiver errs, so only the new grant counts.
-    let second = rxs.iter_mut().filter(|r| granted(r)).count();
+    let second = rxs.iter_mut().map(granted).filter(|g| *g).count();
     assert_eq!(second, 1);
 }
 
