@@ -133,3 +133,42 @@ async fn a_feature_branch_with_no_ref_is_not_behind() {
     job.manifest.feature_branch = "spec/does-not-exist".to_owned();
     assert!(!super::catchup::behind_feature(&job, &branch).await);
 }
+
+/// A fix lands on the integration branch after the tree opened: the feature branch lacks it, and a
+/// leaf cannot merge it itself. The catch-up first merges the integration branch into the feature
+/// branch through the queue, then the feature branch into the leaf, and no fix is counted.
+#[tokio::test]
+async fn a_master_commit_made_after_the_tree_started_reaches_the_leaf_on_catch_up() {
+    const JOB: &str = "drv-catchup-base";
+    let fx = Fixture::new().await;
+    // The main checkout stands on `feat/tree`, which would read as the integration branch.
+    let workflow = fx.repo.join(".nucleos/workflow");
+    std::fs::create_dir_all(&workflow).unwrap();
+    std::fs::write(workflow.join("speed.yaml"), "tree:\n  base_branch: master\n").unwrap();
+    assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
+    commit_file(&fx.repo, "master-fix.txt", "fixed on master\n", "master fix");
+    assert!(git_in(&fx.repo, &["checkout", "-q", "feat/tree"]));
+    seed(&fx, JOB, red_branch()).await;
+    let gate = FakeGate::answering(vec![]);
+
+    fx.tick(JOB, &gate).await;
+    assert_eq!(fx.requests().await, 1, "master is merged into the feature branch first");
+    assert_eq!(fx.launches(NODE, "fix-").await, 0, "no fix was started");
+    fx.drain().await;
+    assert!(
+        git_in(&fx.repo, &["merge-base", "--is-ancestor", "master", "feat/tree"]),
+        "the feature branch now holds master's head"
+    );
+
+    fx.tick(JOB, &gate).await;
+    assert_eq!(fx.requests().await, 2, "the feature branch is then merged into the leaf");
+    fx.drain().await;
+    fx.tick(JOB, &gate).await;
+
+    assert_eq!(fx.branch(JOB, "api").await.state, "fixing");
+    assert_eq!(fx.launches(NODE, "fix-").await, 0, "the fix counter is unchanged");
+    assert!(
+        git_in(&fx.repo, &["merge-base", "--is-ancestor", "master", "tree/api"]),
+        "tree/api holds the master commit"
+    );
+}
