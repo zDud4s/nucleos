@@ -186,7 +186,7 @@ mod measure_tests {
     async fn agent(pool: &SqlitePool, id: &str, area: &str) {
         sqlx::query(
             "INSERT INTO agents (id, name, speciality, prompt, engine, capabilities, source, area, created_at, updated_at)
-             VALUES (?, ?, 's', 'p', NULL, '[]', 'owner', ?, 't', 't')",
+             VALUES (?, ?, 's', 'p', NULL, '[]', 'user', ?, 't', 't')",
         )
         .bind(id)
         .bind(id)
