@@ -321,6 +321,10 @@ async fn find_or_open_node(
         parent_may_be_blocked: parent_waits_for_it,
         ..work_nodes::OpenLinks::default()
     };
+    // Same rule as `POST /nodes`: learned pointers join only when the pointer pair is live, and
+    // never touch `owned_paths`.
+    let pointers =
+        crate::context_fit::learn::with_learned(&state.pool, paths, pointers.to_vec()).await;
     let opened = work_nodes::open_linked(
         &state.pool,
         None,
@@ -331,7 +335,7 @@ async fn find_or_open_node(
             title: name.to_owned(),
             goal: goal.to_owned(),
             owned_paths: paths.to_vec(),
-            pointers: pointers.to_vec(),
+            pointers,
             ..OpenArgs::default()
         },
         links,
