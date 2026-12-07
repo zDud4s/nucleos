@@ -699,7 +699,9 @@ pub const TREE_WIDEN_NOTICE: &str = "owned_paths was updated, but the tree's pat
      (decision_answer with a `widen` list).";
 
 /// Drops the nodes of branches the tree has released (`merged` or `dropped`): a node that stayed
-/// `running` after its branch ended is no sibling that holds paths or a width slot.
+/// `running` after its branch ended is no sibling that holds paths or a width slot. A branch
+/// dropped before it was bound to its node (`node_id` null) is matched to the node by name
+/// (the node's title is the branch name) within the same tree.
 async fn without_released(
     conn: &mut SqliteConnection,
     siblings: Vec<NodeRow>,
@@ -707,7 +709,10 @@ async fn without_released(
     let mut live = Vec::with_capacity(siblings.len());
     for sibling in siblings {
         let released: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM work_nodes n, tree_jobs t, json_each(t.manifest, '$.branches') b              WHERE n.id = ? AND t.id = n.tree_job_id              AND json_extract(b.value, '$.node_id') = n.id              AND json_extract(b.value, '$.state') IN ('merged', 'dropped') LIMIT 1",
+            "SELECT 1 FROM work_nodes n, tree_jobs t, json_each(t.manifest, '$.branches') b              WHERE n.id = ? AND (t.id = n.tree_job_id OR t.root_node_id = n.root_id) \
+              AND (json_extract(b.value, '$.node_id') = n.id \
+                   OR (json_extract(b.value, '$.node_id') IS NULL AND b.key = n.title)) \
+              AND json_extract(b.value, '$.state') IN ('merged', 'dropped') LIMIT 1",
         )
         .bind(&sibling.id)
         .fetch_optional(&mut *conn)
