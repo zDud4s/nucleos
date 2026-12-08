@@ -88,6 +88,9 @@ pub struct SearchFilter {
     pub since: Option<chrono::DateTime<chrono::Utc>>,
     pub until: Option<chrono::DateTime<chrono::Utc>>,
     pub limit: i64,
+    /// Only lines whose run (`run_id`) or, for a line with no run, job (subject `job:N`) carries
+    /// this origin (`runs.origin`, `jobs.origin`). A line with neither never matches.
+    pub origin: Option<String>,
 }
 
 use crate::search::escape_like;
@@ -258,6 +261,17 @@ pub async fn search(
         query
             .push(" AND created_at <= ")
             .push_bind(until.to_rfc3339());
+    }
+    if let Some(origin) = &filter.origin {
+        // In SQL, before the LIMIT: filtering the page afterwards would answer `limit=50` with the
+        // three voice lines that happened to be among the newest fifty.
+        query
+            .push(" AND (run_id IN (SELECT id FROM runs WHERE origin = ")
+            .push_bind(origin)
+            .push(") OR (run_id IS NULL AND subject LIKE 'job:%' AND CAST(substr(subject, 5) AS INTEGER) IN ")
+            .push("(SELECT id FROM jobs WHERE origin = ")
+            .push_bind(origin)
+            .push(")))");
     }
     query
         .push(" ORDER BY created_at DESC, id DESC LIMIT ")
@@ -470,6 +484,7 @@ mod tests {
             since: None,
             until: None,
             limit: 50,
+            origin: None,
         }
     }
 
@@ -481,6 +496,7 @@ mod tests {
             since: None,
             until: None,
             limit: 50,
+            origin: None,
         }
     }
 
@@ -1094,6 +1110,7 @@ mod tests {
             since: None,
             until: None,
             limit: 50,
+            origin: None,
         }
     }
 

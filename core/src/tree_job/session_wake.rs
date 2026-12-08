@@ -286,7 +286,7 @@ fn clip(text: &str, max: usize) -> String {
 pub async fn scan(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<usize> {
     let mut written = 0;
     let finished: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM tree_jobs WHERE state = ? ORDER BY updated_at DESC LIMIT 50",
+        "SELECT id FROM tree_jobs WHERE state = ? ORDER BY updated_at DESC, id DESC LIMIT 50",
     )
     .bind(JOB_TERMINAL_STATE)
     .fetch_all(pool)
@@ -321,7 +321,7 @@ pub async fn scan(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<usize> 
         "SELECT d.id, d.tree_id, d.node_id, d.question, d.at FROM decisions d
            JOIN tree_jobs t ON t.id = d.tree_id
           WHERE d.status = ? AND t.state != ?
-          ORDER BY d.at DESC LIMIT 50",
+          ORDER BY d.at DESC, d.id DESC LIMIT 50",
     )
     .bind(STATUS_OPEN)
     .bind(JOB_TERMINAL_STATE)
@@ -667,6 +667,7 @@ mod tests {
 
         scan(&pool, at()).await.unwrap();
 
+        // scan order between trees with equal `updated_at` is unspecified
         let mut keys: Vec<String> = rows(&pool).await.into_iter().map(|r| r.1).collect();
         keys.sort();
         assert_eq!(keys, ["abandoned", "held"]);

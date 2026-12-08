@@ -57,6 +57,26 @@ the head it gets ONE reserved slot above the ceiling (NUCLEOS_HEAVY_DYNAMIC_MAX_
 more) and ignores the suite cap and the disk-busy rule; the RAM, idle-core and settle checks still
 apply, so a VIP never starves the machine. `status` marks its entries `VIP`.
 
+Auto capacity limits (spec 2026-11-28-limites-auto-capacidade-design; logic in heavy_cost.py
+`auto_*`, shared with the Rust daemon through core/tests/vectors/capacity_auto.json). suite_cap,
+max_jobs, TARGET_SLOTS and CAP_MAX each have a mode, `fixed` (default, behaviour unchanged) or
+`auto`: config.json `<name>_mode` (suite_cap_mode, max_jobs_mode, target_slots_mode,
+cap_max_mode) or env NUCLEOS_HEAVY_<NAME>_MODE. In auto the configured number is the floor and
+the value floats up to a hardware ceiling H following the live slack f. Any failure gives `fixed`.
+`<state dir>/headroom.json`, written atomically (tmp + replace) on each dynamic admission sample
+(at most 1/s per process) and by `heavy.py probe` (one-shot, fail-open, always exit 0):
+  {"v": 1, "ts": <epoch s>, "ram_avail_gb", "ram_total_gb", "logical", "idle_cores",
+   "disk_busy_pct", "disk_queue", "write_mb" (the last three null when unknown),
+   "f": <slack 0..1>, "auto": {<number>: {"H", "f", "fixed", "last_change", "reason"}},
+   "ceiling_suite_cap", "ceiling_max_jobs", "ceiling_target_slots": <int>}
+`ceiling_*` is the controller's current value (>= fixed). A reader treats the file as unreadable,
+and every number as `fixed`, when it is absent, corrupt, lacks a numeric `ts`, or `ts` is older
+than 30 s. The controller state lives next to it in `auto.json` (broker-owned).
+
+NUCLEOS_HEAVY_MIN_FREE_GB (default 30, 0 = off; default 0 when NUCLEOS_HEAVY_TD_ROOT is set):
+free-space floor of the target-dir pool. Before cargo runs in a leased slot, below the floor the
+broker reclaims incremental dirs, then whole free slots (see heavy_disk.py), and builds anyway.
+
 Standard library only. Never `os.kill(pid, 0)` on Windows: CPython maps it to
 TerminateProcess.
 """
@@ -118,7 +138,7 @@ GDB_FIXED_PATH = r"C:\Projects\mingw64\bin\gdb.exe"
 GDB_DEFAULT_TIMEOUT_S = 120.0
 GDB_MAX_PROCESSES = 6
 
-SUBCOMMANDS = ("status", "report", "hold-worktree", "warm", "idle", "gc", "config")
+SUBCOMMANDS = ("status", "report", "hold-worktree", "warm", "idle", "gc", "config", "probe")
 SWEEP_EVERY_S = 3600.0
 PROGRESS_LEGACY_STALE_S = 86400.0
 TMP_STALE_S = 3600.0
@@ -246,6 +266,11 @@ def _alive_c(pid, ctime=None) -> bool:
 # The mutex dirs this process holds right now; an owner record naming this process for a dir
 # not in here is a leftover of its own (see Mutex._stale).
 _MUTEX_HELD: set[str] = set()
+# Makes "the dir changes" and "_MUTEX_HELD changes" one step for the threads of this process:
+# mkdir+add (acquire), remove+discard (release), and _stale's owner read + set test (with the
+# stale rmtree). Without it a thread could mkdir between another's remove and discard, lose its
+# entry to that discard, and a third thread would call the live mutex its own leftover.
+_HELD_LOCK = threading.RLock()
 
 
 class _NoMutex:
@@ -362,6 +387,10 @@ class Mutex:
         self._trace(row)
 
     def _stale(self) -> bool:
+        with _HELD_LOCK:
+            return self._stale_locked()
+
+    def _stale_locked(self) -> bool:
         try:
             age = time.time() - self.path.stat().st_mtime
         except OSError:
@@ -394,8 +423,9 @@ class Mutex:
                 pass
             return False
         try:
-            if self._stale():
-                shutil.rmtree(self.path, ignore_errors=True)
+            with _HELD_LOCK:  # verdict and removal as one step against this process's threads
+                if self._stale():
+                    shutil.rmtree(self.path, ignore_errors=True)
             return True
         finally:
             shutil.rmtree(brk, ignore_errors=True)
@@ -409,7 +439,9 @@ class Mutex:
         perm_streak = 0
         while True:
             try:
-                self.path.mkdir()
+                with _HELD_LOCK:
+                    self.path.mkdir()
+                    _MUTEX_HELD.add(str(self.path))
                 break
             except (FileExistsError, PermissionError) as exc:
                 # Windows answers a mkdir on a directory whose delete is still pending
@@ -443,7 +475,6 @@ class Mutex:
         self.held = True
         global MUTEX_ACQUIRES
         MUTEX_ACQUIRES += 1
-        _MUTEX_HELD.add(str(self.path))
         hw = _wait_mod()
         if hw is not None:
             try:
@@ -467,8 +498,9 @@ class Mutex:
             self.held = False
             held = time.time() - self.t_held
             self.mark("release")
-            self._remove()
-            _MUTEX_HELD.discard(str(self.path))
+            with _HELD_LOCK:  # no thread may mkdir between the removal and the discard
+                self._remove()
+                _MUTEX_HELD.discard(str(self.path))
             if self._boost is not None:
                 hw = _wait_mod()
                 if hw is not None:
@@ -781,14 +813,15 @@ def capacity() -> int:
 
 
 def wait_max_s(opt, agent) -> float:
-    """--wait-max > NUCLEOS_HEAVY_WAIT_MAX > 540 s with an agent, 3600 s without."""
+    """--wait-max > NUCLEOS_HEAVY_WAIT_MAX > unbounded (inf). AGENT_WAIT_MAX_S and
+    CALLER_WAIT_MAX_S stay as constants for importers; they are no longer the default cap."""
     for raw in (opt, os.environ.get("NUCLEOS_HEAVY_WAIT_MAX")):
         try:
             if raw not in (None, "") and float(raw) > 0:
                 return float(raw)
         except ValueError:
             pass
-    return AGENT_WAIT_MAX_S if agent else CALLER_WAIT_MAX_S
+    return float("inf")
 
 
 def _unlink(path: Path) -> None:
@@ -929,7 +962,7 @@ def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, aliv
         step = QUEUE_AGE_STEP_S
     now = time.time_ns()  # once per call, so every entry is aged against the same instant
 
-    def key(it: tuple[Path, dict]) -> tuple[int, int]:
+    def base(it: tuple[Path, dict]) -> tuple[int, int]:
         prio = eff.get(it[0].name, _int_prio(it[1].get("prio")))
         arrival = _epoch_ns(it[0])
         # Aging comes after priority inheritance: the lifted priority is what ages.
@@ -937,7 +970,34 @@ def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, aliv
             prio = max(0, prio - int(max(0, now - arrival) / 1e9 // step))
         return prio, arrival
 
-    return sorted(items, key=key)
+    # Round-robin across trees: inside one effective priority, an entry's rank is its position
+    # among its own tree's entries (by arrival), so trees alternate and none can monopolise.
+    keyed = {id(it): base(it) for it in items}
+    rank: dict[int, int] = {}
+    seen: dict[tuple, int] = {}
+    for it in sorted(items, key=lambda i: (keyed[id(i)], i[0].name)):
+        grp = (keyed[id(it)][0], _tree_key(it[1]))
+        rank[id(it)] = seen.get(grp, 0)
+        seen[grp] = rank[id(it)] + 1
+    return sorted(items, key=lambda it: (keyed[id(it)][0], rank[id(it)], keyed[id(it)][1]))
+
+
+def _tree_key(rec: dict) -> str | None:
+    """The tree a queue record belongs to: its tree id when it has one, else its worktree
+    path cut at `.claude/worktrees/<name>`, else None (one shared group)."""
+    tree = rec.get("tree")
+    if tree:
+        return str(tree)
+    wt = rec.get("worktree")
+    if not wt:
+        return None
+    norm = str(wt).replace("\\", "/").rstrip("/")
+    marker = "/.claude/worktrees/"
+    i = norm.find(marker)
+    if i >= 0:
+        rest = norm[i + len(marker):].split("/", 1)[0]
+        return "wt:" + norm[: i + len(marker)] + rest
+    return "wt:" + norm
 
 
 def _disk_sample(hc, directory: Path, force: bool = False) -> dict | None:
@@ -1009,6 +1069,22 @@ def _write_shared_probe(directory: Path, p: dict, ts: float | None = None) -> No
             tmp.unlink()
         except OSError:
             pass
+
+
+_LAST_SNAPSHOT = [0.0]
+
+
+def _auto_snapshot(hc, directory: Path, p: dict, dk: dict | None, force: bool = False):
+    """Write headroom.json (and advance the auto controllers) from one sample, at most once a
+    second per process unless `force`. Fail-open: returns the snapshot or None."""
+    try:
+        now = time.time()
+        if not force and now - _LAST_SNAPSHOT[0] < _env_float("NUCLEOS_HEAVY_SNAPSHOT_MIN_S", 1.0):
+            return None
+        _LAST_SNAPSHOT[0] = now
+        return hc.auto_tick(directory, p, dk)
+    except Exception:
+        return None
 
 
 def _poll_probe(hc, directory: Path, was_head: bool) -> tuple[dict | None, bool]:
@@ -1433,6 +1509,8 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
             pr, probed = (_poll_probe(hc, directory, last_pos <= 1 or cand) if dyn and need
                           else (None, False))
             dk = (_disk_sample(hc, directory, force=lqueued > 1) if probed else None)
+            if probed and pr is not None:
+                _auto_snapshot(hc, directory, pr, dk)
             with (Mutex(directory) if need else _NoMutex()) as mx:
               if need:
                 q_ents = _entries(queue_dir, alive=_alive_c)
@@ -3304,6 +3382,29 @@ def apply_cargo_jobs(env: dict | None, argv: list[str], pred_cores,
         return None
 
 
+def apply_test_threads(env: dict | None, cls, logical: int, suites_held: int) -> int | None:
+    """Give a full-suite child its share of the CPUs through the environment: NEXTEST_TEST_THREADS
+    and RUST_TEST_THREADS = max(2, logical // suites_held), plus NUCLEOS_HEAVY_CPU_SHARE for the
+    record. A variable already in `env` is never overridden; NUCLEOS_HEAVY_CPU_SHARE=0 turns the
+    whole thing off. Returns the share, or None when nothing was set. Never raises."""
+    try:
+        if env is None:
+            return None
+        hc = _cost_mod()
+        if hc is None or not hc.is_suite_class(cls):
+            return None
+        if env.get("NUCLEOS_HEAVY_CPU_SHARE") == "0" or os.environ.get("NUCLEOS_HEAVY_CPU_SHARE") == "0":
+            return None
+        n = int(hc.cpu_share(logical, suites_held))
+        for k in ("NEXTEST_TEST_THREADS", "RUST_TEST_THREADS"):
+            if not env.get(k):
+                env[k] = str(n)
+        env.setdefault("NUCLEOS_HEAVY_CPU_SHARE", str(n))
+        return n
+    except Exception:
+        return None
+
+
 SCCACHE_DEFAULT_PORT = "4226"  # sccache's own default, pinned so every job meets one server
 
 
@@ -3726,6 +3827,41 @@ def _own_target_dir_config(argv: list[str], root: str, cwd: str | None) -> bool:
             return False
 
 
+MIN_FREE_GB_DEFAULT = 20.0  # gate_seed.py seeds from 10 GB; a debug build needs more headroom
+
+
+def disk_floor_check(argv: list[str], root: str | None = None) -> str | None:
+    """Free-disk preflight (#680): a cargo build/test job whose target dir sits on a drive with
+    less than NUCLEOS_HEAVY_MIN_FREE_GB (default 20, 0 = off) free must not start: it died
+    half-way with os error 112 / Errno 28 and corrupted the broker's own writes. Returns the
+    one-line refusal, or None. NUCLEOS_HEAVY_FAKE_FREE_GB fakes the free space (tests). Fails
+    open: a drive that cannot be measured never blocks."""
+    try:
+        if not _is_cargo(argv) or _cargo_subcommand(argv) in _NO_TD_SUBCOMMANDS:
+            return None
+        raw = os.environ.get("NUCLEOS_HEAVY_MIN_FREE_GB")
+        floor = float(raw) if raw not in (None, "") else MIN_FREE_GB_DEFAULT
+        if floor <= 0:
+            return None
+        flagged = _flag_values(_cargo_args(argv), "--target-dir")
+        td = ((flagged[-1] if flagged else None) or os.environ.get("CARGO_TARGET_DIR")
+              or os.environ.get("CARGO_BUILD_TARGET_DIR")
+              or injected_target_dir(argv, root or os.getcwd()) or os.getcwd())
+        probe = Path(td).absolute()
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        fake = os.environ.get("NUCLEOS_HEAVY_FAKE_FREE_GB")
+        free = float(fake) if fake else shutil.disk_usage(str(probe)).free / 1024 ** 3
+        if free >= floor:
+            return None
+        drive = probe.drive or str(probe)
+        return (f"heavy: only {free:.1f} GB free on {drive} (target dir {td}), below the "
+                f"{floor:g} GB floor; nothing was compiled - free space or set "
+                "NUCLEOS_HEAVY_MIN_FREE_GB (0 = off)")
+    except Exception:
+        return None
+
+
 def injected_target_dir(argv: list[str], root: str, cwd: str | None = None) -> str | None:
     """Whether a cargo child that named no target dir gets one from the broker's pool: the
     root the pool dirs live in when it does, else None. WHICH pool dir is decided by a lease
@@ -3755,17 +3891,50 @@ def injected_target_dir(argv: list[str], root: str, cwd: str | None = None) -> s
 # in the broker's state dir, never under the td root.
 
 
-def target_slots() -> int:
+def _derived_slots() -> int:
     try:
-        return max(1, int(os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS") or 4))
-    except ValueError:
+        return int(_cost_mod().derived_target_slots(os.cpu_count() or 1))
+    except Exception:
         return 4
 
 
+def _auto_value(name: str, fixed: int) -> tuple[int, dict | None]:
+    """(effective value, info) of an auto number: `fixed` when its mode is fixed or anything
+    fails (see heavy_cost.auto_effective)."""
+    try:
+        hc = _cost_mod()
+        if hc is not None:
+            return hc.auto_effective(name, fixed, state_dir())
+    except Exception:
+        pass
+    return fixed, None
+
+
+def target_slots_fixed() -> int:
+    try:
+        return max(1, int(os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS") or _derived_slots()))
+    except ValueError:
+        return _derived_slots()
+
+
+def target_slots() -> int:
+    """Pool slots in use: the fixed count (NUCLEOS_HEAVY_TARGET_SLOTS, default derived), or in
+    mode `auto` (config `target_slots_mode` / NUCLEOS_HEAVY_TARGET_SLOTS_MODE) the live value,
+    never below the fixed count, its ceiling H(max_jobs)."""
+    return _auto_value("target_slots", target_slots_fixed())[0]
+
+
 def target_slots_source() -> str:
-    """Where `target_slots()` read its value: `default` or `env NUCLEOS_HEAVY_TARGET_SLOTS=<raw>`."""
+    """Where `target_slots()` read its value: `derived` (from the CPU count) or
+    `env NUCLEOS_HEAVY_TARGET_SLOTS=<raw>`."""
     raw = os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS")
-    return f"env NUCLEOS_HEAVY_TARGET_SLOTS={raw}" if raw else "default"
+    if raw:
+        try:
+            int(raw)
+            return f"env NUCLEOS_HEAVY_TARGET_SLOTS={raw}"
+        except ValueError:
+            pass
+    return "derived"
 
 
 def _wait_split(wait_token: float, wait_slot: float) -> dict:
@@ -4153,6 +4322,19 @@ def registry_write(directory: Path, target_dir: str, fingerprint: str, worktree:
     os.replace(tmp, path)
 
 
+def _ensure_disk_floor(directory: Path, lease) -> None:
+    """Reclaim pool disk below the free-space floor (heavy_disk.py). Fail-open."""
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import heavy_disk  # type: ignore
+
+        heavy_disk.ensure_floor(directory, lease, globals())
+    except Exception as exc:
+        sys.stderr.write(f"heavy: disk floor check skipped: {exc}\n")
+
+
 def registry_forget(directory: Path, target_dir: str) -> None:
     try:
         _td_path(directory, target_dir).unlink()
@@ -4401,7 +4583,20 @@ def cap_prefix() -> str:
 
 
 def cap_max() -> int:
-    """Most concurrent brokers one prefix may have in flight; 0 turns the cap off."""
+    """Most concurrent brokers one prefix may have in flight; 0 turns the cap off. In mode `auto`
+    (config `cap_max_mode` / NUCLEOS_HEAVY_CAP_MAX_MODE) it follows the effective suite_cap - 1,
+    never below the fixed value: the last suite place stays free for the gate."""
+    fx = cap_max_fixed()
+    try:
+        hc = _cost_mod()
+        if fx > 0 and hc is not None and hc.auto_mode("cap_max") == "auto":
+            return max(fx, hc.suite_cap() - 1)
+    except Exception:
+        pass
+    return fx
+
+
+def cap_max_fixed() -> int:
     try:
         return max(0, int(os.environ.get("NUCLEOS_HEAVY_CAP_MAX", DEFAULT_CAP_MAX)))
     except ValueError:
@@ -4581,6 +4776,10 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     if not argv:
         sys.stderr.write("heavy: no command given\n")
         return 2
+    refusal = disk_floor_check(argv)
+    if refusal:
+        sys.stderr.write(refusal + "\n")
+        return EXIT_QUEUE_TIMEOUT  # transient: the gate requeues the unit instead of failing it
     env = None
     warm = os.environ.get("NUCLEOS_HEAVY_WARM") == "1"
 
@@ -4645,6 +4844,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         rec = {
             "pid": os.getpid(), "ctime": ctime, "weight": weight, "prio": prio,
             "agent": agent, "worktree": os.getcwd(), "argv": argv,
+            "tree": os.environ.get("NUCLEOS_TREE_ID") or None,
         }
         # Claude Code exports its session id to every command it runs; heavy_watch turns it
         # into the session's title. Absent for a terminal, the daemon's own gates, CI.
@@ -4890,6 +5090,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             try:
                 prepare_slot(directory, lease, wt, cargo_argv[0] if cargo_argv else "cargo",
                              os.getcwd(), cargo_argv or argv)
+                _ensure_disk_floor(directory, lease)
                 inject = lease[1]
                 if crate is not None and not nested and not held and (
                         fp is None or fp[1] != _real(inject)):
@@ -5019,6 +5220,16 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             if cj is not None:
                 held_extra = {"cargo_jobs": cj}
                 row["cargo_jobs"] = cj
+            try:
+                hc_t = _cost_mod()
+                if hc_t is not None and hc_t.is_suite_class(rec.get("cls")):
+                    n_suites = hc_t.held_suites(_entries(directory / "held", reap=False))
+                    share = apply_test_threads(env, rec.get("cls"), hc_t.logical_of(None),
+                                               n_suites)
+                    if share is not None:
+                        row["cpu_share"] = share
+            except Exception:
+                pass  # fail-open: no share, the child runs as before
         sc_before = sccache_counters(env) if env is not None and _is_cargo(argv) else None
         code, stats = run_child(run_argv, env, job, low=warm,
                                 progress=directory / "progress" / str(os.getpid()),
@@ -5082,8 +5293,11 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         row.pop("cls", None)
     # Register and log BEFORE releasing: the lock's next owner reads the registry the moment
     # it holds the lock, and must see what this run just built.
-    if fp is not None:
-        _record_fingerprint(directory, fp, root, code, stats)
+    try:
+        if fp is not None:
+            _record_fingerprint(directory, fp, root, code, stats)
+    except Exception as exc:  # a full disk must never change the job's exit code
+        sys.stderr.write(f"heavy: could not record the fingerprint: {exc}\n")
     append_log(row, directory)
     _release_all(directory, lock_hash, holding, lease)
     try:
@@ -5353,6 +5567,47 @@ def cmd_status_json() -> int:
     return 0
 
 
+def _auto_status_lines(d: Path) -> list[str]:
+    """One line per auto number: effective value, mode, H, f, last change and reason. Reads the
+    snapshot only (status never samples). Never raises."""
+    out: list[str] = []
+    try:
+        hc = _cost_mod()
+        fx = hc.auto_fixed_values()
+        fx["cap_max"] = cap_max_fixed()
+        eff = {"suite_cap": hc.suite_cap(), "max_jobs": hc.dynamic_max_jobs(),
+               "target_slots": target_slots(), "cap_max": cap_max()}
+        for n in ("suite_cap", "max_jobs", "target_slots", "cap_max"):
+            if n == "cap_max":
+                m = hc.auto_mode(n)
+                info = {"mode": m, "H": None, "f": None, "last_change": None,
+                        "reason": "suite_cap - 1" if m == "auto" else "fixed mode"}
+            else:
+                _v, info = hc.auto_effective(n, fx[n], d)
+            lc = info.get("last_change")
+            when = f"{max(0, int(time.time() - lc))}s ago" if isinstance(lc, (int, float)) else "never"
+            f = info.get("f")
+            out.append(f"auto {n}: {eff[n]}  mode={info['mode']} fixed={fx[n]} H={info.get('H', '-')} "
+                       f"f={'-' if f is None else f} last change {when}  reason: {info['reason']}")
+    except Exception as exc:
+        out.append(f"auto: unreadable ({exc})")
+    return out
+
+
+def cmd_probe() -> int:
+    """One-shot: sample the machine, write headroom.json, print it. Fail-open: always exit 0, a
+    failed sample writes nothing (the old snapshot goes stale and every number is fixed)."""
+    try:
+        hc = _cost_mod()
+        p = hc.dynamic_probe()
+        dk = _disk_sample(hc, state_dir(), force=True)
+        snap = _auto_snapshot(hc, state_dir(), p, dk, force=True) if p else None
+        print(json.dumps(snap) if snap else "heavy: probe unavailable, auto limits stay fixed")
+    except Exception as exc:
+        print(f"heavy: probe failed ({exc}), auto limits stay fixed")
+    return 0
+
+
 def cmd_status() -> int:
     d = state_dir()
     print(f"state: {d}  capacity: {capacity()}")
@@ -5388,11 +5643,33 @@ def cmd_status() -> int:
         print(f"disk: unreadable ({exc})")
     try:
         hc = _cost_mod()
-        cap_n = hc.suite_cap()
-        state = "off" if cap_n <= 0 else f"rule suite_cap, max {cap_n}"
-        print(f"suites: {hc.held_suites(held)} held  ({state})")
+        cap_n, cap_src = hc.suite_cap_source(hc.dynamic_probe())
+
+        def _int_env(name: str, lo: int) -> bool:
+            try:
+                return int(os.environ.get(name, "")) >= lo
+            except ValueError:
+                return False
+
+        state = f"cap {cap_n}: {cap_src}" if cap_n > 0 else f"off, {cap_src}"
+        n_suites = hc.held_suites(held)
+        print(f"suites: {n_suites} held  ({state})")
+        if hc.config_max_jobs(d) is not None:
+            ceil_src = "file"
+        elif _int_env("NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS", 1):
+            ceil_src = "env"
+        else:
+            ceil_src = "derived"
+        print(f"ceiling: {hc.dynamic_max_jobs()} ({ceil_src})")
+        print(f"settle: {hc.settle_window(None, None):g}s")
+        if os.environ.get("NUCLEOS_HEAVY_CPU_SHARE") == "0":
+            print("cpu share: off")
+        else:
+            print(f"cpu share: {hc.cpu_share(hc.logical_of(None), max(1, n_suites))}")
     except Exception as exc:
         print(f"suites: unreadable ({exc})")
+    for line in _auto_status_lines(d):
+        print(line)
     light_runs = _entries(d / "light", reap=False)
     print(f"light: {len(light_runs)}")
     for f, rec in light_runs:
@@ -5695,6 +5972,8 @@ def main(argv: list[str]) -> int:
     try:
         if argv and argv[0] == "status":
             return cmd_status_json() if argv[1:] == ["--json"] else cmd_status()
+        if argv and argv[0] == "probe":
+            return cmd_probe()
         if argv and argv[0] == "report":
             return cmd_report(argv[1:])
         if argv and argv[0] == "warm":
