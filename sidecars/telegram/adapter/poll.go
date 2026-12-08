@@ -104,7 +104,7 @@ func Poll(ctx context.Context, bot PollBot, att Attacher, sink Poster, offsetPat
 //
 // A reply to a capture request is an ordinary event: Inbound carries the replied-to message id as
 // reply_to and the core matches it to the request it sent, checks access and refuses non-text
-// answers (spec 2026-10-19 §7.1, §10: capture logic left the sidecar).
+// answers (canais-de-mensagens spec §7.1, §10: capture logic lives in the core).
 func handleUpdate(ctx context.Context, att Attacher, sink Poster, u telegram.Update) (advance bool, err error) {
 	var (
 		ev         contract.Event
