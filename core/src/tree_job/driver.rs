@@ -569,6 +569,10 @@ async fn at_work(
             return Ok(());
         }
     }
+    // The deletions the leaf listed are carried out before the checkpoint commits its worktree.
+    if let Some(branch) = job.manifest.branches.get(name) {
+        super::pending_deletions::apply_for_branch(pool, branch).await;
+    }
     // Rust the branch owns is formatted before its gate, so a rustfmt red does not happen.
     let owned_ctx = super::checkpoint_ctx::for_branch(job, name, false);
     if let Some(branch) = job.manifest.branches.get(name)
