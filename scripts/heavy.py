@@ -57,6 +57,10 @@ the head it gets ONE reserved slot above the ceiling (NUCLEOS_HEAVY_DYNAMIC_MAX_
 more) and ignores the suite cap and the disk-busy rule; the RAM, idle-core and settle checks still
 apply, so a VIP never starves the machine. `status` marks its entries `VIP`.
 
+NUCLEOS_HEAVY_MIN_FREE_GB (default 30, 0 = off; default 0 when NUCLEOS_HEAVY_TD_ROOT is set):
+free-space floor of the target-dir pool. Before cargo runs in a leased slot, below the floor the
+broker reclaims incremental dirs, then whole free slots (see heavy_disk.py), and builds anyway.
+
 Standard library only. Never `os.kill(pid, 0)` on Windows: CPython maps it to
 TerminateProcess.
 """
@@ -4265,6 +4269,19 @@ def registry_write(directory: Path, target_dir: str, fingerprint: str, worktree:
     os.replace(tmp, path)
 
 
+def _ensure_disk_floor(directory: Path, lease) -> None:
+    """Reclaim pool disk below the free-space floor (heavy_disk.py). Fail-open."""
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import heavy_disk  # type: ignore
+
+        heavy_disk.ensure_floor(directory, lease, globals())
+    except Exception as exc:
+        sys.stderr.write(f"heavy: disk floor check skipped: {exc}\n")
+
+
 def registry_forget(directory: Path, target_dir: str) -> None:
     try:
         _td_path(directory, target_dir).unlink()
@@ -5007,6 +5024,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             try:
                 prepare_slot(directory, lease, wt, cargo_argv[0] if cargo_argv else "cargo",
                              os.getcwd(), cargo_argv or argv)
+                _ensure_disk_floor(directory, lease)
                 inject = lease[1]
                 if crate is not None and not nested and not held and (
                         fp is None or fp[1] != _real(inject)):

@@ -40,6 +40,14 @@ fn quiet(job: &TreeJob, now: DateTime<Utc>) -> bool {
         .is_ok_and(|at| now - at.with_timezone(&Utc) >= chrono::Duration::seconds(STALL_SECS))
 }
 
+/// Whether the tree only waits to be admitted: a branch start is queued for room, or the root run
+/// has not started yet (`root_pending`). The driver replays both each sweep without rewriting the
+/// job, so its quiet time grows; that is waiting, and spends no nudge, diagnose run or question.
+fn waits_on_admission(job: &TreeJob) -> bool {
+    super::pending_start::has_pending_starts(&job.manifest)
+        || job.manifest.extra.contains_key(super::root_pending::MARKER)
+}
+
 /// The nudges already spent. A record whose `at` is not the job's `updated_at` was written before
 /// the job moved again: that stall is over and the count starts from nothing.
 fn nudges_spent(job: &TreeJob) -> i64 {
@@ -295,6 +303,7 @@ pub(super) async fn check(
         }
         if job.state == JOB_TERMINAL_STATE
             || super::after::is_waiting(&job)
+            || waits_on_admission(&job)
             || !quiet(&job, now)
             || has_live_run(state, &job).await?
             || has_open_decision(state, &job).await?
@@ -725,6 +734,77 @@ mod tests {
         assert_eq!(fx.launches("stall-api", "rescue-").await, 1);
         assert_eq!(fx.open_questions(JOB, "stall-api").await.len(), 1);
         assert_eq!(feed_lines(&fx).await, 1, "one line for the whole episode");
+    }
+
+    /// A quiet tree whose dead node could get a diagnose run; `extra` goes on its manifest.
+    async fn quiet_tree_with(fx: &Fixture, extra: Option<(&str, serde_json::Value)>) {
+        fx.seed_job(
+            JOB,
+            vec![code_branch("api", "green", Some("stall-api"))],
+            None,
+        )
+        .await;
+        fx.add_node(JOB, "stall-api", "leaf").await;
+        fx.save_launch("stall-api").await;
+        fx.run_ended("stall-api", None).await;
+        if let Some((key, value)) = extra {
+            let mut job = fx.job(JOB).await;
+            job.manifest.extra.insert(key.to_owned(), value);
+            store::update(&fx.state.pool, &job).await.unwrap();
+        }
+    }
+
+    /// Walks the whole ladder (nudges, diagnose, question) and asserts none of it happened.
+    async fn assert_never_stalled(fx: &Fixture) {
+        let mut at = Utc::now();
+        for _ in 0..8 {
+            at += chrono::Duration::minutes(STALL_SECS / 60 + 1);
+            check(&fx.state, JOB, at).await.unwrap();
+        }
+        assert_eq!(
+            feed_lines(fx).await,
+            0,
+            "waiting for admission is not a stall"
+        );
+        assert_eq!(nudges_spent(&fx.job(JOB).await), 0);
+        assert_eq!(
+            fx.launches("stall-api", "rescue-").await,
+            0,
+            "no diagnose run"
+        );
+        assert!(fx.open_questions(JOB, "stall-api").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_quiet_tree_with_only_pending_starts_is_not_stalled_and_starts_no_diagnose_run() {
+        let fx = Fixture::new().await;
+        let pending = json!({ "web": { "reason": "no free slot" } });
+        quiet_tree_with(&fx, Some(("pending_starts", pending))).await;
+
+        assert_never_stalled(&fx).await;
+    }
+
+    #[tokio::test]
+    async fn a_quiet_root_pending_tree_is_not_stalled() {
+        let fx = Fixture::new().await;
+        let marker = json!({ "reason": "disk", "since": "2026-12-07T00:00:00Z" });
+        quiet_tree_with(&fx, Some((super::super::root_pending::MARKER, marker))).await;
+
+        assert_never_stalled(&fx).await;
+    }
+
+    #[tokio::test]
+    async fn a_quiet_tree_with_no_pending_start_and_no_live_run_is_still_stalled() {
+        let fx = Fixture::new().await;
+        // An emptied queue waits on nothing.
+        quiet_tree_with(&fx, Some(("pending_starts", json!({})))).await;
+
+        check(&fx.state, JOB, later(STALL_SECS / 60 + 1))
+            .await
+            .unwrap();
+
+        assert_eq!(feed_lines(&fx).await, 1);
+        assert_eq!(nudges_spent(&fx.job(JOB).await), 1);
     }
 
     /// A verify ticket with one unit, queued; answers `(ticket id, run id)`.
