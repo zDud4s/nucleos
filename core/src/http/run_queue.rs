@@ -1229,7 +1229,14 @@ mod feed_origin_tests {
         let one = get_json(&state, "/feed?scope=all&origin=voice&limit=1").await;
         assert_eq!(one.as_array().unwrap().len(), 1);
         // Without it, every line is still there.
-        assert_eq!(get_json(&state, "/feed?scope=all").await.as_array().unwrap().len(), 5);
+        assert_eq!(
+            get_json(&state, "/feed?scope=all")
+                .await
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
     }
 
     async fn message_origins(state: &AppState, run: i64) -> Vec<String> {
@@ -1255,14 +1262,10 @@ mod feed_origin_tests {
         if let Some(origin) = origin {
             request = request.header(runs::ORIGIN_HEADER, origin);
         }
-        app.oneshot(
-            request
-                .body(Body::from(r#"{"message":"go on"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
-        .status()
+        app.oneshot(request.body(Body::from(r#"{"message":"go on"}"#)).unwrap())
+            .await
+            .unwrap()
+            .status()
     }
 
     #[tokio::test]
@@ -1280,15 +1283,24 @@ mod feed_origin_tests {
             tokio::sync::mpsc::unbounded_channel::<crate::execution::runner::LaterTurn>();
         state.run_messages.lock().unwrap().insert(run, sender);
 
-        assert_eq!(post_message(&state, run, Some("voice")).await, StatusCode::ACCEPTED);
+        assert_eq!(
+            post_message(&state, run, Some("voice")).await,
+            StatusCode::ACCEPTED
+        );
         assert_eq!(post_message(&state, run, None).await, StatusCode::ACCEPTED);
-        assert_eq!(post_message(&state, run, Some("shell")).await, StatusCode::ACCEPTED);
+        assert_eq!(
+            post_message(&state, run, Some("shell")).await,
+            StatusCode::ACCEPTED
+        );
         assert_eq!(message_origins(&state, run).await, vec!["voice"]);
         assert_eq!(receiver.recv().await.unwrap().text, "go on");
 
         // A refused message leaves no row: the channel is gone, so the send fails with 409.
         state.run_messages.lock().unwrap().remove(&run);
-        assert_eq!(post_message(&state, run, Some("voice")).await, StatusCode::CONFLICT);
+        assert_eq!(
+            post_message(&state, run, Some("voice")).await,
+            StatusCode::CONFLICT
+        );
         assert_eq!(message_origins(&state, run).await, vec!["voice"]);
     }
 }
