@@ -188,7 +188,38 @@ async fn approved_by_bound_tickets(
     project_id: &str,
 ) -> Result<Vec<(i64, String)>, LookupError> {
     let approved = approved_paths::of_project(pool, project_id).await?;
-    if approved.is_empty() {
+    let listed: Vec<i64> = approved.iter().map(|(ticket, _)| *ticket).collect();
+    let bound = bound_tickets(pool, run_id, project_id, &listed).await?;
+    Ok(approved
+        .into_iter()
+        .filter(|(ticket, _)| bound.contains(ticket))
+        .collect())
+}
+
+/// The first live ticket among `listed` that is bound to the run or its tree (see
+/// `bound_tickets`). Shared with the leaf's sibling merge (`own_merge`).
+pub(super) async fn bound_ticket(
+    pool: &sqlx::SqlitePool,
+    run_id: i64,
+    project_id: &str,
+    listed: &[i64],
+) -> Result<Option<i64>, LookupError> {
+    Ok(bound_tickets(pool, run_id, project_id, listed)
+        .await?
+        .first()
+        .copied())
+}
+
+/// The live tickets among `listed` that are bound to the run or its tree: held by the run, by its
+/// job or by a tree it belongs to, or named in that tree's goal. A ticket still being probed never
+/// counts.
+async fn bound_tickets(
+    pool: &sqlx::SqlitePool,
+    run_id: i64,
+    project_id: &str,
+    listed: &[i64],
+) -> Result<Vec<i64>, LookupError> {
+    if listed.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -210,9 +241,9 @@ async fn approved_by_bound_tickets(
     }
 
     let live = store::list_live(pool, project_id, chrono::Utc::now()).await?;
-    let bound: Vec<i64> = live
+    Ok(live
         .into_iter()
-        .filter(|row| row.status != Status::Probing)
+        .filter(|row| listed.contains(&row.id) && row.status != Status::Probing)
         .filter(|row| {
             named.contains(&row.id)
                 || row.holder().is_some_and(|holder| {
@@ -222,10 +253,6 @@ async fn approved_by_bound_tickets(
                 })
         })
         .map(|row| row.id)
-        .collect();
-    Ok(approved
-        .into_iter()
-        .filter(|(ticket, _)| bound.contains(ticket))
         .collect())
 }
 
@@ -287,50 +314,4 @@ async fn trees_of(
         }
     }
     Ok(trees)
-}
-
-/// The live ticket among `listed` that is bound to the run or its tree: held by the run, by its
-/// job or by a tree it belongs to, or named in that tree's goal. A ticket still being probed never
-/// counts. Used by the leaf's sibling merge (`own_merge`). It repeats the binding rule of the
-/// approved-write lookup above on purpose: kept apart, the two do not edit the same lines.
-pub(super) async fn bound_ticket(
-    pool: &sqlx::SqlitePool,
-    run_id: i64,
-    project_id: &str,
-    listed: &[i64],
-) -> Result<Option<i64>, Box<dyn std::error::Error + Send + Sync>> {
-    if listed.is_empty() {
-        return Ok(None);
-    }
-
-    let job: Option<Option<String>> =
-        sqlx::query_scalar("SELECT CAST(job_id AS TEXT) FROM runs WHERE id = ?")
-            .bind(run_id)
-            .fetch_optional(pool)
-            .await?;
-    let mut holders = vec![(HolderKind::Run, run_id.to_string())];
-    holders.extend(job.flatten().map(|job| (HolderKind::Job, job)));
-    let mut named = std::collections::BTreeSet::new();
-    for tree_id in trees_of(pool, run_id, project_id).await? {
-        if let Some(tree) = crate::tree_job::store::load(pool, &tree_id).await?
-            && tree.project_id.as_deref() == Some(project_id)
-        {
-            named.extend(crate::tree_job::tickets_named(&tree.goal));
-            holders.push((HolderKind::Job, tree_id));
-        }
-    }
-
-    let live = store::list_live(pool, project_id, chrono::Utc::now()).await?;
-    Ok(live
-        .into_iter()
-        .filter(|row| listed.contains(&row.id) && row.status != Status::Probing)
-        .find(|row| {
-            named.contains(&row.id)
-                || row.holder().is_some_and(|holder| {
-                    holders
-                        .iter()
-                        .any(|(kind, id)| *kind == holder.kind && *id == holder.id)
-                })
-        })
-        .map(|row| row.id))
 }
