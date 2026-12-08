@@ -1,6 +1,5 @@
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import {
-  decisionFamily,
   decisionKind,
   fenceParkFiles,
   groupDecisions,
@@ -8,7 +7,6 @@ import {
   useAcceptProposals,
   useAnswerOwnerDecision,
   useReopenOwnerDecision,
-  type DecisionFamily,
   type DecisionGroup,
   type DecisionKind,
   type OwnerDecision,
@@ -16,28 +14,17 @@ import {
 import { Button, Disclosure, ErrorNote, Modal, RelativeTime, Row, Rows, Segmented } from "../../ui";
 import type { Reading } from "./reading";
 import { QUEUES, Queue } from "./shared";
+import "./decisions.css";
 
 /* ------------------------------------------------------------ decisions -- */
 
-/** How many groups, rows of one group, or handled rows are drawn before "Show more". */
-export const PAGE_SIZE = 20;
-
 type KindFilter = "all" | DecisionKind;
-type FamilyFilter = "all" | DecisionFamily;
 
 const KIND_OPTIONS: { value: KindFilter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "spec", label: "Spec" },
   { value: "tree", label: "Tree" },
   { value: "ticket", label: "Ticket" },
-];
-
-const FAMILY_OPTIONS: { value: FamilyFilter; label: string }[] = [
-  { value: "all", label: "All" },
-  { value: "blocked", label: "Blocked" },
-  { value: "gate", label: "Gate" },
-  { value: "land", label: "Land" },
-  { value: "other", label: "Other" },
 ];
 
 /** The citation of an auto-handled row as one line: `path §section "quote"`. */
@@ -52,21 +39,15 @@ function reasonOf(d: OwnerDecision): string {
   return d.closed_reason ?? d.closed_by ?? "";
 }
 
-/** The first `PAGE_SIZE` items, and a way to draw the next ones. */
-function usePaged<T>(items: T[]): { shown: T[]; more: ReactNode } {
-  const [limit, setLimit] = useState(PAGE_SIZE);
-  return {
-    shown: items.slice(0, limit),
-    more:
-      items.length > limit ? (
-        <div>
-          <Button onClick={() => setLimit(limit + PAGE_SIZE)}>Show more</Button>
-        </div>
-      ) : null,
-  };
+function firstLine(text: string): string {
+  return text.split("\n")[0] ?? "";
 }
 
-/** One line: question, age, and the small actions. The answer box exists only once asked for. */
+/**
+ * One line per decision: the question (a click shows it whole), the proposed answer as its value,
+ * the age, and the actions. Ids, places and citations live in titles; the answer box exists only
+ * once asked for.
+ */
 function DecisionRow({ decision }: { decision: OwnerDecision }) {
   const [expanded, setExpanded] = useState(false);
   const [answering, setAnswering] = useState(false);
@@ -76,6 +57,7 @@ function DecisionRow({ decision }: { decision: OwnerDecision }) {
   const widenFiles = answerable ? fenceParkFiles(decision.question) : null;
   const where = [decision.tree_id, decision.node_id].filter((x) => x !== null).join(" / ");
   const proposal = decision.proposed_answer;
+  const hasProposal = proposal !== null && proposal !== "";
 
   return (
     <div
@@ -83,7 +65,6 @@ function DecisionRow({ decision }: { decision: OwnerDecision }) {
       data-testid={`owner-decision-${decision.id}`}
     >
       <div className="waiting-decision-line">
-        {/* Cut with an ellipsis; a click shows the whole text. */}
         <button
           type="button"
           className="waiting-decision-question"
@@ -92,31 +73,39 @@ function DecisionRow({ decision }: { decision: OwnerDecision }) {
           onClick={() => setExpanded(!expanded)}
           data-waiting-heading
         >
-          {decision.question.split("\n")[0]}
+          {firstLine(decision.question)}
         </button>
+        {!answerable ? (
+          <span className="waiting-decision-value">Notice</span>
+        ) : hasProposal ? (
+          <span
+            className="waiting-decision-value"
+            title={`${proposal}\n${citationLine(decision) || "Proposed by triage"}`}
+          >
+            {firstLine(proposal)}
+          </span>
+        ) : null}
         <span
           className="waiting-decision-age"
           title={[decision.id, where].filter((x) => x !== "").join(" · ")}
         >
-          {answerable ? null : "Notice · "}
           <RelativeTime at={decision.at} />
         </span>
         {answerable ? (
           <span className="waiting-decision-actions">
-            {proposal === null || proposal === "" ? null : (
-              <span title={`${proposal}\n${citationLine(decision) || "Proposed by triage"}`}>
-                <Button
-                  variant="primary"
-                  disabled={answer.isPending}
-                  onClick={() => answer.mutate({ id: decision.id, answer: proposal })}
-                >
-                  Accept
-                </Button>
-              </span>
-            )}
+            {hasProposal ? (
+              <Button
+                variant="primary"
+                disabled={answer.isPending}
+                onClick={() => answer.mutate({ id: decision.id, answer: proposal })}
+              >
+                Accept
+              </Button>
+            ) : null}
             {widenFiles === null ? null : (
               <Button
                 disabled={answer.isPending}
+                title={widenFiles.join("\n")}
                 onClick={() => answer.mutate({ id: decision.id, answer: "widen", widen_paths: widenFiles })}
               >
                 Widen paths
@@ -152,20 +141,27 @@ function DecisionRow({ decision }: { decision: OwnerDecision }) {
   );
 }
 
-/** One handled row: what closed it and why, the citation on hover, and the way back. */
+/** One handled line: why it closed, who closed it, when, and the way back. The citation is on hover. */
 function HandledRow({ decision }: { decision: OwnerDecision }) {
   const reopen = useReopenOwnerDecision();
   const citation = citationLine(decision);
   const reason = reasonOf(decision);
-  const line = reason === "" ? (decision.question.split("\n")[0] ?? "") : reason;
+  const line = reason === "" ? firstLine(decision.question) : reason;
+  const question = firstLine(decision.question);
   return (
     <div className="waiting-decision" data-testid={`handled-decision-${decision.id}`}>
       <div className="waiting-decision-line">
-        <p className="waiting-decision-text" title={citation === "" ? line : `${line}\n${citation}`}>
+        <span
+          className="waiting-decision-text"
+          title={[question, citation].filter((x) => x !== "" && x !== line).join("\n") || line}
+        >
           {line}
-        </p>
-        <span className="waiting-decision-age" title={`${decision.id} · ${decision.closed_by ?? ""}`}>
-          {decision.closed_at === null ? decision.closed_by : <RelativeTime at={decision.closed_at} />}
+        </span>
+        {decision.closed_by === null || decision.closed_by === line ? null : (
+          <span className="waiting-decision-value">{decision.closed_by}</span>
+        )}
+        <span className="waiting-decision-age" title={decision.id}>
+          {decision.closed_at === null ? null : <RelativeTime at={decision.closed_at} />}
         </span>
         <span className="waiting-decision-actions">
           <Button disabled={reopen.isPending} onClick={() => reopen.mutate(decision.id)}>
@@ -178,24 +174,20 @@ function HandledRow({ decision }: { decision: OwnerDecision }) {
   );
 }
 
-/** Closed by a rule or answered by triage; hidden, and not drawn, until asked for. */
+/** Closed by a rule or answered by triage; folded away, and not drawn, until asked for. */
 function AutoHandled({ rows }: { rows: OwnerDecision[] }) {
   const [open, setOpen] = useState(false);
-  const { shown, more } = usePaged(rows);
   if (rows.length === 0) return null;
   return (
     <Disclosure label={`Auto-handled (${rows.length})`} open={open} onOpenChange={setOpen}>
       {open ? (
-        <div className="waiting-decisions-handled">
-          <Rows label="Auto-handled decisions">
-            {shown.map((d) => (
-              <Row dense key={d.id}>
-                <HandledRow decision={d} />
-              </Row>
-            ))}
-          </Rows>
-          {more}
-        </div>
+        <Rows label="Auto-handled decisions">
+          {rows.map((d) => (
+            <Row dense key={d.id}>
+              <HandledRow decision={d} />
+            </Row>
+          ))}
+        </Rows>
       ) : null}
     </Disclosure>
   );
@@ -210,7 +202,7 @@ function proposalsLabel(n: number): string {
   return `Accept ${n} ${n === 1 ? "proposal" : "proposals"}`;
 }
 
-/** What the last bulk accept did; it outlives the group it was made on. */
+/** What the last bulk accept did, in one line; it outlives the group it was made on. */
 function AcceptOutcome({ accept }: { accept: ReturnType<typeof useAcceptProposals> }) {
   if (accept.isError) return <ErrorNote>The proposals could not be accepted.</ErrorNote>;
   const result = accept.data;
@@ -219,20 +211,21 @@ function AcceptOutcome({ accept }: { accept: ReturnType<typeof useAcceptProposal
     <div role="status" className="text-sm">
       <p>{`Accepted ${result.accepted} · Skipped ${result.skipped} · Failed ${result.failed.length}`}</p>
       {result.failed.length === 0 ? null : (
-        <ul className="waiting-decisions-failed">
-          {result.failed.map((f) => (
-            <li key={f.id}>{`${f.id}: ${f.reason}`}</li>
-          ))}
-        </ul>
+        <Disclosure label={`Failed (${result.failed.length})`}>
+          <ul className="waiting-decisions-failed">
+            {result.failed.map((f) => (
+              <li key={f.id}>{`${f.id}: ${f.reason}`}</li>
+            ))}
+          </ul>
+        </Disclosure>
       )}
     </div>
   );
 }
 
 /**
- * One group: a header line that opens it, with the bulk accept beside it. Closed until asked for,
- * and no row is drawn before then; after that the rows stay mounted, so a half-typed answer
- * survives closing the group.
+ * One group: a header that folds it, with the bulk accept beside it (never inside the toggle).
+ * Open by default; folding hides the rows without unmounting them, so a half-typed answer survives.
  */
 function Group({
   group,
@@ -243,34 +236,18 @@ function Group({
   accepting: boolean;
   onAccept: (rows: OwnerDecision[]) => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const [opened, setOpened] = useState(false);
-  const { shown, more } = usePaged(group.rows);
   const proposals = acceptable(group.rows);
   return (
-    // The accept button sits beside the disclosure, never inside its toggle.
     <div className="waiting-decisions-group">
       <div className="waiting-decisions-toggle">
-        <Disclosure
-          label={`${group.name} (${group.rows.length})`}
-          open={open}
-          onOpenChange={(next) => {
-            setOpen(next);
-            if (next) setOpened(true);
-          }}
-        >
-          {opened ? (
-            <div className="waiting-decisions-body">
-              <Rows label={group.name}>
-                {shown.map((d) => (
-                  <Row dense key={d.id}>
-                    <DecisionRow decision={d} />
-                  </Row>
-                ))}
-              </Rows>
-              {more}
-            </div>
-          ) : null}
+        <Disclosure label={`${group.name} (${group.rows.length})`} defaultOpen>
+          <Rows label={group.name}>
+            {group.rows.map((d) => (
+              <Row dense key={d.id}>
+                <DecisionRow decision={d} />
+              </Row>
+            ))}
+          </Rows>
         </Disclosure>
       </div>
       {proposals.length === 0 ? null : (
@@ -283,10 +260,9 @@ function Group({
 }
 
 /**
- * Open decisions, by spec or tree, with kind and family filters. Each row can be answered on its
- * own, and by owner decision a group's proposed answers can also all be accepted in a single
- * action, after a confirmation that lists them. The section has a fixed ceiling: the page never
- * grows with the number of decisions.
+ * Open decisions, by spec or tree, as full-page lists. Each row can be answered on its own, and
+ * by owner decision a group's proposed answers can also all be accepted in a single action, after
+ * a confirmation that lists them. The family filter is the page's Kind filter, not repeated here.
  */
 export function DecisionsSection({
   view,
@@ -296,17 +272,13 @@ export function DecisionsSection({
   handled: OwnerDecision[];
 }) {
   const [kind, setKind] = useState<KindFilter>("all");
-  const [family, setFamily] = useState<FamilyFilter>("all");
   // A snapshot taken on click: what is sent is exactly what the confirmation lists, even if a
   // refetch changes the group while it is open.
   const [confirming, setConfirming] = useState<OwnerDecision[] | null>(null);
   const accept = useAcceptProposals();
   const rows = (view.rows ?? []).filter((d) => d.status === "open");
-  const filtered = rows.filter(
-    (d) =>
-      (kind === "all" || decisionKind(d) === kind) && (family === "all" || decisionFamily(d) === family),
-  );
-  const { shown: groups, more: moreGroups } = usePaged(groupDecisions(filtered));
+  const filtered = rows.filter((d) => kind === "all" || decisionKind(d) === kind);
+  const groups = groupDecisions(filtered);
 
   return (
     <div>
@@ -320,15 +292,11 @@ export function DecisionsSection({
         notes={<AcceptOutcome accept={accept} />}
       >
         <div className="waiting-decisions-filters">
-          <Segmented label="Kind" value={kind} options={KIND_OPTIONS} onChange={setKind} />
-          <Segmented label="Family" value={family} options={FAMILY_OPTIONS} onChange={setFamily} />
+          <Segmented label="From" value={kind} options={KIND_OPTIONS} onChange={setKind} />
         </div>
-        <div className="waiting-decisions-scroll">
-          {groups.map((group) => (
-            <Group key={group.key} group={group} accepting={accept.isPending} onAccept={setConfirming} />
-          ))}
-          {moreGroups}
-        </div>
+        {groups.map((group) => (
+          <Group key={group.key} group={group} accepting={accept.isPending} onAccept={setConfirming} />
+        ))}
       </Queue>
       <AutoHandled rows={handled} />
       <Modal
@@ -357,7 +325,7 @@ export function DecisionsSection({
           {(confirming ?? []).map((d) => (
             <li key={d.id}>
               <p className="truncate text-text-faint" title={d.question}>
-                {d.question.split("\n")[0]}
+                {firstLine(d.question)}
               </p>
               <p style={{ whiteSpace: "pre-wrap" }}>{d.proposed_answer}</p>
             </li>
