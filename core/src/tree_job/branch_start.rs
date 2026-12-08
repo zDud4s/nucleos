@@ -559,7 +559,19 @@ async fn post_branch_start(
         .map_err(|rejection| refuse(StatusCode::BAD_REQUEST, rejection.body_text()));
     let asked = body.as_ref().ok().and_then(|body| body.name.clone());
     let outcome = match body {
-        Ok(body) => start_branch(&state, &id, scope.map(|Extension(scope)| scope), body).await,
+        // Ticket #780: past step 5's claim the launch key is reserved with no run until the run
+        // exists. A client that gives up mid-launch must not drop this future there and leave the
+        // key orphaned (409 `Unresolved` to every replay until it is stale), so the work runs to
+        // its end on its own task whatever the connection does.
+        Ok(body) => {
+            let (work_state, work_id) = (state.clone(), id.clone());
+            let scope = scope.map(|Extension(scope)| scope);
+            crate::door::uncancellable(async move {
+                start_branch(&work_state, &work_id, scope, body).await
+            })
+            .await
+            .unwrap_or_else(|status| Err(refuse(status, "the branch start task failed")))
+        }
         Err(refusal) => Err(refusal),
     };
     if let Err((status, Json(refusal))) = &outcome {
