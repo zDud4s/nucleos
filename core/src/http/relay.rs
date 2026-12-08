@@ -2,8 +2,14 @@
 
 use super::*;
 
+// A sibling file under `http/`, declared here: a non-inline `#[path]` resolves from this file's
+// directory.
+#[path = "voice_supervisor.rs"]
+mod voice_supervisor;
+
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .merge(voice_supervisor::routes())
         // Owner-only: in no scope table.
         // `read_context` is the run-side door onto the same refs: it sits in no scope table either
         // and is gated per run by `auth::LOADOUT_ROUTES` (the run's `run_loadout` must list it).
