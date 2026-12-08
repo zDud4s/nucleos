@@ -5,8 +5,11 @@ use super::*;
 mod filter_rewrite;
 mod job_tools;
 mod leaf_self_check;
+mod leaf_tests;
 mod node_context;
 mod own_merge;
+#[cfg(test)]
+mod query_count_tests;
 mod run_cache;
 mod web_builtin;
 
@@ -434,6 +437,12 @@ pub(super) async fn pretooluse_decision_from(
             culprit: None,
             segments: Vec::new(),
         };
+    }
+    // S4: a leaf's test line is refused with the rule that replaces it; never counted (D3).
+    if classification.decision.decision != "deny"
+        && let Some(decision) = leaf_tests::leaf_tests_decision(&state, &payload, run_id).await
+    {
+        return decision;
     }
     tracing::info!(
         tool_name = %payload.tool_name,
@@ -1171,7 +1180,9 @@ pub(super) async fn pretooluse_decision_from(
         return Json(Decision {
             decision: "deny".to_owned(),
             reason: format!(
-                "{} is not available to an autonomous run. Nobody is awake to approve it, so this                  is a refusal and not a pause: do not retry it, and do the work with the tools you                  have.",
+                "{} is not available to an autonomous run. Nobody is awake to approve it, so this \
+                 is a refusal and not a pause: do not retry it, and do the work with the tools you \
+                 have.",
                 payload.tool_name
             ),
         });
