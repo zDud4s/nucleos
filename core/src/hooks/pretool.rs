@@ -432,8 +432,10 @@ pub(super) async fn pretooluse_decision_from(
     );
     // A docs node's writes are fenced to its declared paths, so it never gets the tree-node
     // "confined to the workspace" allowance; an unrecognized command asks a person, which a tree
-    // run turns into a deny.
+    // run turns into a deny. Only the shell tools read `unrecognized`, so any other tool skips the
+    // lookup: a warm `Read` stays within its two-statement budget.
     if unrecognized == classifier::Unrecognized::TreeNode
+        && classifier::reads_github_policy(&payload.tool_name)
         && node_context::is_docs_node(&state, run_id).await
     {
         unrecognized = classifier::Unrecognized::AsksAPerson;
