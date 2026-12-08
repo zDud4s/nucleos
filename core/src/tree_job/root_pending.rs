@@ -4,8 +4,10 @@
 //! floor, a git failure), the job stays `open` and carries a marker in `manifest.extra` with the
 //! reason. The driver retries the start on each sweep until it works; the marker is then cleared.
 
+use std::collections::BTreeMap;
+
 use chrono::{SecondsFormat, Utc};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::http::job_lock;
 use super::model::JOB_TERMINAL_STATE;
@@ -53,20 +55,26 @@ async fn mark(state: &AppState, job_id: &str, reason: &str) -> Result<(), String
         return Ok(());
     };
     let now = stamp();
-    let since = job
-        .manifest
-        .extra
-        .get(MARKER)
-        .and_then(|marker| marker["since"].as_str())
-        .map_or_else(|| now.clone(), str::to_owned);
-    job.manifest.extra.insert(
-        MARKER.to_owned(),
-        json!({ "reason": reason, "since": since, "at": now }),
-    );
+    merge_mark(&mut job.manifest.extra, reason, &now);
     job.updated_at = now;
     store::update(&state.pool, &job)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// PURE: writes the refusal's `reason`, its first `since` and `at` onto the marker, keeping what
+/// `root::start` recorded there in the same key (`attempts`, `error`): the backoff
+/// (`watchdog::root_start_waits`) and the cap (`root::start_exhausted`) read them. Replacing the
+/// marker whole used to reset them on every refusal, so a refused root was retried every sweep.
+fn merge_mark(extra: &mut BTreeMap<String, Value>, reason: &str, now: &str) {
+    let marker = extra.entry(MARKER.to_owned()).or_insert_with(|| json!({}));
+    if !marker.is_object() {
+        *marker = json!({});
+    }
+    let since = marker["since"].as_str().unwrap_or(now).to_owned();
+    marker["reason"] = json!(reason);
+    marker["since"] = json!(since);
+    marker["at"] = json!(now);
 }
 
 async fn clear(state: &AppState, job_id: &str) -> Result<(), String> {
@@ -104,6 +112,16 @@ pub async fn retry(state: &AppState, job_id: &str) -> Result<(), String> {
     if super::root::start_exhausted(&job) {
         return Ok(());
     }
+    // A refused admission (a short disk, no slot) waits out its backoff: no try, no log line. The
+    // record is kept, never parked, and the start goes on once the wait is over and it is admitted.
+    if job
+        .manifest
+        .extra
+        .get(MARKER)
+        .is_some_and(super::watchdog::root_start_waits)
+    {
+        return Ok(());
+    }
     match start(state, &job).await {
         Ok(_) => {
             let line = format!(
@@ -125,4 +143,69 @@ pub async fn retry(state: &AppState, job_id: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REFUSAL: &str = "the branch is not admitted: disk: 1.0 GB free minus 8.0 GB cost is \
+                           below the 15.0 GB floor";
+
+    #[test]
+    fn marking_a_refusal_keeps_the_attempts_the_start_recorded() {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            MARKER.to_owned(),
+            json!({ "attempts": 3, "error": REFUSAL, "at": "2026-12-08T10:00:00Z" }),
+        );
+        merge_mark(&mut extra, REFUSAL, "2026-12-08T10:00:01.000Z");
+        let marker = &extra[MARKER];
+        assert_eq!(marker["attempts"], 3, "{marker}");
+        assert_eq!(marker["error"], REFUSAL);
+        assert_eq!(marker["reason"], REFUSAL);
+        assert_eq!(marker["since"], "2026-12-08T10:00:01.000Z");
+
+        merge_mark(&mut extra, "again", "2026-12-08T11:00:00.000Z");
+        let marker = &extra[MARKER];
+        assert_eq!(
+            marker["since"], "2026-12-08T10:00:01.000Z",
+            "the first since stays"
+        );
+        assert_eq!(marker["at"], "2026-12-08T11:00:00.000Z");
+        assert_eq!(marker["attempts"], 3);
+    }
+
+    #[test]
+    fn a_marked_disk_refusal_waits_out_its_backoff_and_is_never_exhausted() {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            MARKER.to_owned(),
+            json!({ "attempts": 40, "error": REFUSAL, "at": Utc::now().to_rfc3339() }),
+        );
+        merge_mark(&mut extra, REFUSAL, &stamp());
+        assert!(
+            super::super::watchdog::root_start_waits(&extra[MARKER]),
+            "a fresh refusal backs off"
+        );
+        assert!(
+            40 < super::super::root_disk::start_cap(REFUSAL, 5),
+            "a short disk defers, it never parks"
+        );
+    }
+
+    #[test]
+    fn a_marker_that_is_not_an_object_is_replaced() {
+        let mut extra = BTreeMap::new();
+        extra.insert(MARKER.to_owned(), json!("stale"));
+        merge_mark(&mut extra, "refused", "2026-12-08T10:00:00.000Z");
+        assert_eq!(extra[MARKER]["reason"], "refused");
+        assert_eq!(reason_of_extra(&extra), Some("refused"));
+    }
+
+    fn reason_of_extra(extra: &BTreeMap<String, Value>) -> Option<&str> {
+        extra
+            .get(MARKER)
+            .and_then(|marker| marker["reason"].as_str())
+    }
 }

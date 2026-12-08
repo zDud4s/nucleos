@@ -290,12 +290,17 @@ async fn deliver_to_run(state: &AppState, run_id: Option<&str>, text: &str) -> b
         .is_ok()
 }
 
-/// First wait after a failed replay, doubled by each further failure.
-const BACKOFF_BASE_SECS: i64 = 30;
+/// First wait after a failed replay, doubled by each further failure. A minute, so a start that
+/// keeps failing is replayed (and logs its one warning) at 0, 1, 3, 7, 15 and 31 minutes: at most
+/// six times in any hour, the spec's ceiling (A5). Thirty seconds made it seven.
+const BACKOFF_BASE_SECS: i64 = 60;
 /// The longest wait between two replays of one branch.
 const BACKOFF_CAP_SECS: i64 = 3600;
+/// The most replays (each one log line) one branch may make in any hour.
+#[cfg(test)]
+const MAX_REPLAYS_PER_HOUR: usize = 6;
 
-/// PURE: seconds to wait after `attempts` failed replays: 30 s, 60 s, 120 s ... capped at an hour.
+/// PURE: seconds to wait after `attempts` failed replays: 60 s, 120 s, 240 s ... capped at an hour.
 fn backoff_secs(attempts: u64) -> i64 {
     let doubled = BACKOFF_BASE_SECS.saturating_mul(1_i64 << attempts.saturating_sub(1).min(20));
     doubled.min(BACKOFF_CAP_SECS)
@@ -494,6 +499,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_failing_start_is_replayed_at_most_six_times_in_any_hour() {
+        // Replay times of a start that fails every time, over a day.
+        let mut times = vec![0_i64];
+        let mut attempts = 0_u64;
+        while *times.last().unwrap() < 86_400 {
+            attempts += 1;
+            times.push(times.last().unwrap() + backoff_secs(attempts));
+        }
+        for (index, start) in times.iter().enumerate() {
+            let in_window = times[index..]
+                .iter()
+                .take_while(|at| **at < start + 3600)
+                .count();
+            assert!(
+                in_window <= MAX_REPLAYS_PER_HOUR,
+                "{in_window} replays in the hour from {start} s: {times:?}"
+            );
+        }
+        assert_eq!(&times[..6], &[0, 60, 180, 420, 900, 1860]);
+        assert_eq!(backoff_secs(30), BACKOFF_CAP_SECS, "capped at an hour");
+    }
+
+    #[test]
+    fn only_a_closed_node_that_is_not_the_tree_root_refuses_children() {
+        for status in ["done", "failed", "handoff", "blocked"] {
+            assert!(parent_is_closed(status, false), "{status}");
+            assert!(!parent_is_closed(status, true), "the tree root, {status}");
+        }
+        for status in ["running", "planned", "open"] {
+            assert!(!parent_is_closed(status, false), "{status}");
+        }
+    }
+
     /// A tree job over a temp repository with a zero disk floor; answers the state, the repo's
     /// container (kept alive) and the root node id.
     async fn tree() -> (AppState, tempfile::TempDir, String) {
@@ -594,5 +633,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(asked, 1);
+    }
+
+    #[tokio::test]
+    async fn a_pending_start_whose_parent_is_done_fails_once_with_the_reason() {
+        let (state, _repo, root) = tree().await;
+        let child = work_nodes::open(
+            &state.pool,
+            Some("project-0"),
+            &work_nodes::NodeLimits::default(),
+            &work_nodes::OpenArgs {
+                parent_id: Some(root),
+                kind: "leaf".into(),
+                title: "child".into(),
+                goal: "child".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE work_nodes SET status = 'done' WHERE id = ?")
+            .bind(&child.id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let mut job = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        job.manifest.extra.insert(
+            "pending_starts".to_owned(),
+            json!({ "late-child": {
+                "generation": 1,
+                "caller": child.id,
+                "goal": "Too late",
+                "prompt": "Do not run.",
+                "paths": ["docs/**"],
+                "layer": "docs",
+                "base": null,
+                "waits_for_base": null,
+                "kind": "leaf",
+            }}),
+        );
+        store::update(&state.pool, &job).await.unwrap();
+
+        retry_pending_starts(&state, TREE).await.unwrap();
+
+        let job = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        assert!(
+            !job.manifest.extra.contains_key("pending_starts"),
+            "the record is consumed"
+        );
+        let branch = &job.manifest.branches["late-child"];
+        assert_eq!(branch.state, "dropped");
+        let reason = branch.extra["drop_reason"].as_str().unwrap();
+        assert!(reason.contains("cannot take new children"), "{reason}");
+        assert!(reason.contains(&child.id), "{reason}");
+        let status: String = sqlx::query_scalar("SELECT status FROM work_nodes WHERE id = ?")
+            .bind(&child.id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "done", "the parent is not reopened");
+
+        // Once: a second sweep finds nothing to fail again.
+        let branches = job.manifest.branches.len();
+        retry_pending_starts(&state, TREE).await.unwrap();
+        let after = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        assert_eq!(after.manifest.branches.len(), branches);
+        assert_eq!(after.manifest.branches["late-child"].state, "dropped");
     }
 }
