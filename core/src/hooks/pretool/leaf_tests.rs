@@ -129,7 +129,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_leaf_running_tests_is_refused_with_the_s4_rule() {
-        let state = nucleos_core::channels::testkit::state().await;
+        let state = crate::channels::testkit::state().await;
         let leaf = seed(&state, "leaf").await;
         for line in [
             "cargo test -p nucleos-core",
@@ -153,7 +153,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_orchestrator_running_tests_is_not_touched() {
-        let state = nucleos_core::channels::testkit::state().await;
+        let state = crate::channels::testkit::state().await;
         let orchestrator = seed(&state, "orchestrator").await;
         let call = bash(orchestrator, "cargo test -p nucleos-core");
         assert!(
@@ -165,7 +165,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_refusal_does_not_count_toward_the_denial_limit() {
-        let state = nucleos_core::channels::testkit::state().await;
+        let state = crate::channels::testkit::state().await;
         let leaf = seed(&state, "leaf").await;
         for _ in 0..4 {
             let Json(decision) = pretooluse_decision_from(
