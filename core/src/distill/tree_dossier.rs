@@ -426,6 +426,7 @@ mod tests {
             decisions: decisions.iter().map(|d| (*d).to_owned()).collect(),
             files: Vec::new(),
             commands: Vec::new(),
+            pending_deletions: Vec::new(),
             open_items: open_items.to_owned(),
             contract_request: String::new(),
             blocked_reason: blocked_reason.to_owned(),
