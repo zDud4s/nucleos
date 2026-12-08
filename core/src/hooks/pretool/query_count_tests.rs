@@ -108,7 +108,7 @@ async fn read(state: &AppState, run_id: i64) -> PreToolUseAnswer {
 async fn a_warm_read_costs_at_most_two_statements() {
     install();
     run_cache::set_test_ttl(Duration::from_secs(60));
-    let state = nucleos_core::channels::testkit::state().await;
+    let state = crate::channels::testkit::state().await;
     let run_id = seed_leaf_run(&state).await;
     // The cold call fills the cache (and the throttled heartbeat); it is not what F2 bounds.
     assert_eq!(read(&state, run_id).await.decision.decision, "allow");
