@@ -1,4 +1,5 @@
 -- The voice supervisor's answer as two stored fields (voice-supervisor phase 2 spec, section 7).
+-- Renumbered from 0395, which master's `0395_capacity_auto_modes.sql` took first.
 --
 -- `voice_speech` is the two or three sentences meant to be said aloud; `voice_detail` is the long
 -- form, shown on screen and synthesized only when somebody asks for it ("read me that"). They are

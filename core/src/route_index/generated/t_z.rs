@@ -543,6 +543,27 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_memo",
     },
     RouteEntry {
+        method: "DELETE",
+        path: "/voice/supervisor/session",
+        purpose: "Entering mints the session's Admin token (kept in the daemon, never returned); leaving revokes it.",
+        body: Body::None,
+        handler: "delete_session",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/voice/supervisor/session",
+        purpose: "Entering mints the session's Admin token (kept in the daemon, never returned); leaving revokes it.",
+        body: Body::Shapeless("SessionBody"),
+        handler: "post_session",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/voice/supervisor/turn",
+        purpose: "Post turn.",
+        body: Body::Shapeless("TurnRequest"),
+        handler: "post_turn",
+    },
+    RouteEntry {
         method: "POST",
         path: "/voice/turns/synthetic",
         purpose: "Text the core says itself (discard question, `create` confirmation, degradation notice) becomes a turn with no owner question; the speech route above then speaks it.",
