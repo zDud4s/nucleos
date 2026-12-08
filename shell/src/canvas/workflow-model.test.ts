@@ -2,7 +2,16 @@
 import { describe, expect, it } from "vitest";
 import { graphNode } from "../test/harness";
 import type { GraphEdge } from "../data/workflow-graph";
-import { buildWorkflow, inSequence, layerOf, nodeMeaning, nodeShape, placed, SHAPES } from "./workflow-model";
+import {
+  buildWorkflow,
+  inSequence,
+  layerOf,
+  nodeMeaning,
+  nodeShape,
+  placed,
+  problemMaps,
+  SHAPES,
+} from "./workflow-model";
 
 /**
  * The layout, without a canvas.
@@ -166,5 +175,38 @@ describe("buildWorkflow", () => {
       { from: "gate", to: "land", verdict: "fail" },
     ], null);
     expect(new Set(model.edges.map((edge) => edge.id)).size).toBe(2);
+  });
+});
+
+describe("problemMaps", () => {
+  it("sorts problems onto nodes, edges and the general list", () => {
+    const maps = problemMaps(
+      [
+        { node: "a", message: "needs a body" },
+        { edge: 1, message: "bad condition" },
+        { message: "no start" },
+        { message: "no start" },
+      ],
+      2,
+    );
+    expect(maps).toEqual({ nodes: { a: "needs a body" }, edges: { 1: "bad condition" }, general: ["no start"] });
+  });
+
+  it("sends an edge index out of range to its node, or else to the general list", () => {
+    const maps = problemMaps(
+      [
+        { edge: 5, message: "stale edge" },
+        { edge: -1, message: "negative edge" },
+        { edge: 3, node: "b", message: "stale edge of b" },
+      ],
+      2,
+    );
+    expect(maps.edges).toEqual({});
+    expect(maps.nodes).toEqual({ b: "stale edge of b" });
+    expect(maps.general).toEqual(["stale edge", "negative edge"]);
+  });
+
+  it("without an edge count keeps every edge index", () => {
+    expect(problemMaps([{ edge: 9, message: "x" }]).edges).toEqual({ 9: "x" });
   });
 });
