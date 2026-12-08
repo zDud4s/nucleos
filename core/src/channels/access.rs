@@ -80,7 +80,8 @@ pub enum PrimaryError {
 /// Fail-closed: the sender must be an owner (a row of `channel_identities` carries its
 /// `sender_ref`) AND the conversation allowed: its ref is paired, or its `parent` is, or its ref is
 /// a project conversation of the channel yaml. An unknown sender also bumps the in-memory
-/// `Drops::unknown_sender` of the channel.
+/// `Drops::unknown_sender` of the channel; a known owner in a conversation not allowed bumps
+/// `Drops::conversation_not_allowed`.
 pub async fn admit(
     state: &AppState,
     channel: &'static str,
@@ -106,6 +107,10 @@ pub async fn admit(
     if mapped {
         return Ok(Verdict::Admit);
     }
+    state
+        .channels
+        .presence
+        .drop_conversation_not_allowed(channel);
     Ok(Verdict::Drop(DropReason::ConversationNotAllowed))
 }
 
@@ -534,6 +539,24 @@ mod tests {
         .unwrap();
         assert_eq!(verdict, Verdict::Drop(DropReason::UnknownSender));
         assert_eq!(st.channels.presence.drops("telegram").unknown_sender, 1);
+    }
+
+    #[tokio::test]
+    async fn an_owner_in_an_unpaired_unmapped_conversation_is_dropped_and_counted() {
+        let st = state().await;
+        seed(&st.pool, "u1", "c1", "private", true).await;
+        let verdict = admit(
+            &st,
+            "telegram",
+            &conv("g9", ConversationKind::Group, None),
+            &who("u1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(verdict, Verdict::Drop(DropReason::ConversationNotAllowed));
+        let drops = st.channels.presence.drops("telegram");
+        assert_eq!(drops.conversation_not_allowed, 1);
+        assert_eq!(drops.unknown_sender, 0);
     }
 
     #[tokio::test]
