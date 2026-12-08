@@ -659,7 +659,10 @@ pub struct DevtimeActionsConfig {
 impl Default for DevtimeActionsConfig {
     fn default() -> Self {
         let mut pairs = BTreeMap::new();
-        pairs.insert("inject".to_string(), owned(&["D3", "D6", "D4", "D5"]));
+        pairs.insert(
+            "inject".to_string(),
+            owned(&["D3", "D6", "D4", "D5", "CTX"]),
+        );
         pairs.insert(
             "propose".to_string(),
             owned(&["F1", "F2", "E2", "B6", "B2", "B3"]),
@@ -893,7 +896,7 @@ mod actions_tests {
         assert_eq!(a.holdout_fraction, 0.10);
         assert_eq!(a.rollback_window, 30);
         assert_eq!(a.reentry_days, 14);
-        assert_eq!(a.pairs["inject"], vec!["D3", "D6", "D4", "D5"]);
+        assert_eq!(a.pairs["inject"], vec!["D3", "D6", "D4", "D5", "CTX"]);
         assert_eq!(a.pairs["propose"], vec!["F1", "F2", "E2", "B6", "B2", "B3"]);
     }
 
