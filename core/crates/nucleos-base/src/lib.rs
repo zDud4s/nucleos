@@ -28,6 +28,7 @@ pub mod instance_lock;
 pub mod join;
 pub mod keep_awake;
 pub mod logging;
+pub mod maintenance;
 pub mod mentions;
 pub mod notes;
 pub mod notify_policy;
