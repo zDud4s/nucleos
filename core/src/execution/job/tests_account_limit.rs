@@ -44,12 +44,17 @@ const USAGE_LIMIT: &str =
 
 /// One running item whose node failed on the account limit while running on `account`.
 async fn item_that_hit_the_limit(pool: &sqlx::SqlitePool, account: &str) -> i64 {
+    item_that_failed_with(pool, account, USAGE_LIMIT).await
+}
+
+/// One running item whose node failed with `stdout` while running on `account`.
+async fn item_that_failed_with(pool: &sqlx::SqlitePool, account: &str, stdout: &str) -> i64 {
     let worktree = tempfile::tempdir().unwrap();
     let job_id = seed_job(pool, "project-a", "running").await.unwrap();
     seed_worktree(pool, job_id, worktree.path()).await;
     let run_id = seed_node(pool, job_id, "implement", "failed").await;
     sqlx::query("UPDATE runs SET stdout = ?, runner = 'claude', account_id = ? WHERE id = ?")
-        .bind(USAGE_LIMIT)
+        .bind(stdout)
         .bind(account)
         .bind(run_id)
         .execute(pool)
@@ -140,6 +145,58 @@ async fn a_limit_on_the_only_account_parks_the_job_until_the_reset() {
         Brake::Stop { detail } => panic!("expected the job to be parked, got a stop: {detail}"),
         _ => panic!("expected the job to be parked"),
     }
+}
+
+/// B10: a WEEKLY limit on the only account spends no retry, parks the job until the reset the
+/// message names (not the 5-hour fallback), and the job goes again by itself past that reset.
+#[tokio::test]
+async fn a_weekly_limit_parks_until_the_reset_in_the_message_and_spends_no_retry() {
+    let _pool_owner = own_pool_with(&["claude:a"]).await;
+    let pool = test_pool().await;
+    let state = test_state(pool.clone()).await;
+    let reset_day = Utc::now() + chrono::Duration::days(3);
+    let weekly = format!(
+        r#"{{"type":"result","subtype":"success","is_error":true,"result":"You've hit your weekly limit · resets {}, 9am"}}"#,
+        reset_day.format("%b %-d")
+    );
+    let job_id = item_that_failed_with(&pool, "claude:a", &weekly).await;
+    let parsed = crate::execution::runner::usage_limit_reset(&weekly, Utc::now())
+        .flatten()
+        .expect("the weekly message names a reset");
+    assert!(
+        parsed > Utc::now() + chrono::Duration::days(1),
+        "the reset is the message's, not the 5-hour fallback: {parsed}"
+    );
+
+    let mut job = load_job(&pool, job_id).await.unwrap();
+    reconcile_nodes_at(&state, &job, Utc::now()).await.unwrap();
+
+    assert_eq!(
+        item_row(&pool, job_id).await,
+        ("pending".to_owned(), 0, None),
+        "a weekly limit spends no retry attempt"
+    );
+    // Born at the reset, the job's lifetime covers it: the verdict is a park, never a stop.
+    job.created_at = parsed.to_rfc3339();
+    let resumes_at = parsed + RESUME_MARGIN;
+    match account_limit_brake(&job, Utc::now()) {
+        Some(Brake::Park { reason, detail }) => {
+            assert_eq!(reason, WAIT_ACCOUNT_LIMIT);
+            assert!(detail.contains(&resumes_at.to_rfc3339()), "{detail}");
+        }
+        _ => panic!("expected the job to be parked until the weekly reset"),
+    }
+    assert!(
+        matches!(
+            account_limit_brake(&job, resumes_at - chrono::Duration::seconds(5)),
+            Some(Brake::Park { .. })
+        ),
+        "just before the reset plus the margin the job still waits"
+    );
+    assert!(
+        account_limit_brake(&job, resumes_at + chrono::Duration::seconds(5)).is_none(),
+        "past the reset the job goes again with no answer from the owner"
+    );
 }
 
 /// The job resumes by itself once the earliest reset plus the margin has passed, and not a moment
