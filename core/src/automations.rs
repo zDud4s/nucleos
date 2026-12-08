@@ -9,6 +9,7 @@ pub mod ci_incident;
 pub mod ci_watch;
 pub mod dispatch;
 pub mod firings;
+pub mod preconditions;
 #[cfg(test)]
 pub(crate) mod testkit;
 
