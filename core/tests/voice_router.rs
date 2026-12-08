@@ -1,4 +1,5 @@
-//! Fixtures for the pure voice router (spec 2026-10-29 §4, §9).
+//! Fixtures for the pure voice router: ambiguity asks, `correct` inherits or degrades, a missing id
+//! asks aloud, and the confidence threshold is a parameter.
 
 use nucleos_core::config::VoiceConfig;
 use nucleos_core::voice_supervisor::live_state::*;
