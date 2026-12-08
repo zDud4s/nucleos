@@ -1,7 +1,7 @@
 //! The self-check a tree leaf may run before closing, each form wrapped by
 //! `python scripts/heavy.py`: the formatter, the invariant checker and (only with the setting on)
-//! a crate check. PURE form checks plus one comparison of the scripts with the main checkout's
-//! copies.
+//! a crate check (`cargo check -p <crate> --tests` or `cargo clippy -p <crate> --tests`). PURE
+//! form checks plus one comparison of the scripts with the main checkout's copies.
 
 use std::path::Path;
 
@@ -10,8 +10,9 @@ use super::write_guards::{heavy_wrapper_arguments, main_checkout_of, split_first
 
 /// PURE: whether `command` is exactly one of the self-check forms, each wrapped by
 /// `python scripts/heavy.py`: `cargo fmt -p <crate>`, `python scripts/check_invariants.py`, and
-/// (only with `self_check`) `cargo check -p <crate> --tests`. Any metacharacter, quote or other
-/// shape is `false`. Script trust is `leaf_self_check_scripts_intact`'s job.
+/// (only with `self_check`) `cargo check -p <crate> --tests` or `cargo clippy -p <crate> --tests`.
+/// Any metacharacter, quote or other shape is `false`. Script trust is
+/// `leaf_self_check_scripts_intact`'s job.
 pub fn leaf_self_check_form(command: &str, self_check: bool) -> bool {
     // Harmless dressing (`timeout N`, `2>&1`, `| tail -N`, `; echo rc=$?`) is parsed as whole
     // pieces, so the core below still sees no metacharacter.
@@ -81,6 +82,9 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
     if !is_python(&program) || !script_is(&script, "scripts/heavy.py") {
         return false;
     }
+    if leaf_agent_option(rest).is_none() {
+        return false;
+    }
     let Some(wrapped) = heavy_wrapper_arguments(rest) else {
         return false;
     };
@@ -94,10 +98,54 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
     };
     match words.as_slice() {
         ["cargo", "fmt", "-p", name] => crate_name_ok(name),
-        ["cargo", "check", "-p", name, "--tests"] => self_check && crate_name_ok(name),
+        ["cargo", "check" | "clippy", "-p", name, "--tests"] => self_check && crate_name_ok(name),
         [py, script] => is_python(py) && script_is(script, "scripts/check_invariants.py"),
         _ => false,
     }
+}
+
+/// PURE: the `<id>` of the single `--agent leaf-<id>` (or `--agent=leaf-<id>`) among the broker
+/// options before the wrapped argv; `None` when `--agent` is missing, repeated, or not `leaf-`
+/// followed by a non-empty id of ASCII alphanumerics, `-` or `_`. Option shapes beyond that are
+/// `heavy_wrapper_arguments`'s to judge.
+fn leaf_agent_option(mut rest: &str) -> Option<String> {
+    let mut agent = None;
+    let mut seen = 0;
+    while let Some((token, after)) = split_first_token(rest) {
+        if token == "--" {
+            break;
+        }
+        let split = token
+            .starts_with("--")
+            .then(|| token.split_once('='))
+            .flatten();
+        let (name, value, after) = if let Some((name, value)) = split {
+            (name.to_owned(), value.to_owned(), after)
+        } else if matches!(
+            token.as_str(),
+            "--prio" | "--agent" | "--kind" | "--wait-max"
+        ) {
+            let (value, after_value) = split_first_token(after)?;
+            (token.clone(), value, after_value)
+        } else {
+            // The first non-option token starts the wrapped argv.
+            break;
+        };
+        if name == "--agent" {
+            seen += 1;
+            agent = Some(value);
+        }
+        rest = after;
+    }
+    let id = agent
+        .filter(|_| seen == 1)?
+        .strip_prefix("leaf-")?
+        .to_owned();
+    let id_ok = !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    id_ok.then_some(id)
 }
 
 /// Whether the scripts a self-check would run are byte-identical to the main checkout's, or else
