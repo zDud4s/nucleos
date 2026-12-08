@@ -29,6 +29,94 @@ pub fn daemon_args(windows: bool) -> &'static [&'static str] {
     }
 }
 
+/// The directories launchd's default PATH holds; kept last so the system tools stay reachable.
+#[cfg(any(target_os = "macos", test))]
+const SYSTEM_PATH: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// PURE: the PATH the bundled daemon runs with on macOS. Mirrors `daemon_path` in
+/// `nucleos-base/src/autostart.rs` (the LaunchAgent's PATH); the shell does not depend on that crate.
+///
+/// An app started from Finder or at login inherits only `/usr/bin:/bin:/usr/sbin:/sbin`, so `claude`
+/// in `~/.local/bin` and `codex`/`node`/`python3` from Homebrew look missing to the daemon. The user
+/// directories come first, then `extra` in order (the login shell's PATH, then the inherited one),
+/// then the system directories. Empty and relative entries are dropped; the first occurrence wins.
+#[cfg(any(target_os = "macos", test))]
+pub fn daemon_path(home: Option<&str>, extra: &[&str]) -> String {
+    let home_bin = home
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("{}/.local/bin", h.trim_end_matches('/')));
+    let preferred = home_bin
+        .into_iter()
+        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(String::from));
+    let rest = extra
+        .iter()
+        .flat_map(|p| p.split(':'))
+        .map(str::to_owned)
+        .chain(SYSTEM_PATH.map(String::from));
+    let mut entries: Vec<String> = Vec::new();
+    for entry in preferred.chain(rest) {
+        if entry.starts_with('/') && !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+    entries.join(":")
+}
+
+/// PURE: the PATH a login shell printed, i.e. its last non-empty line. A profile may print
+/// banners before it, so only the last line counts.
+#[cfg(any(target_os = "macos", test))]
+pub fn login_path_from_output(output: &str) -> Option<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+/// The login shell's PATH (`$SHELL -l -c`), where Homebrew's `shellenv` usually lives, or `None`
+/// when there is no shell, it fails, or it does not answer within two seconds.
+#[cfg(target_os = "macos")]
+fn login_shell_path() -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty())?;
+    let mut child = Command::new(shell)
+        .args(["-l", "-c", "printf '\\n%s\\n' \"$PATH\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Read on a helper thread: a process the profile backgrounds may hold the pipe open past the
+    // shell's exit, and the timeout must still hold then.
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        if let Some(mut stdout) = stdout {
+            let _ = stdout.read_to_string(&mut out);
+        }
+        let _ = tx.send(out);
+    });
+    let output = rx.recv_timeout(Duration::from_secs(2)).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    login_path_from_output(&output?)
+}
+
+/// The PATH for the bundled daemon on macOS: user dirs, the login shell's PATH, the inherited PATH.
+#[cfg(target_os = "macos")]
+fn macos_daemon_path() -> String {
+    let home = std::env::var("HOME").ok();
+    let login = login_shell_path();
+    let inherited = std::env::var("PATH").ok();
+    let extra: Vec<&str> = [login.as_deref(), inherited.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    daemon_path(home.as_deref(), &extra)
+}
+
 fn answers() -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], 8791));
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
@@ -66,6 +154,8 @@ pub fn ensure_running() {
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "macos")]
+        cmd.env("PATH", macos_daemon_path());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -198,5 +288,30 @@ mod tests {
         let expected: PathBuf = Path::new("C:/apps/nucleos")
             .join(format!("nucleos-core{}", std::env::consts::EXE_SUFFIX));
         assert_eq!(super::bundled_daemon(shell), expected);
+    }
+
+    #[test]
+    fn the_daemon_path_puts_user_dirs_before_the_login_and_inherited_path() {
+        let path = super::daemon_path(
+            Some("/Users/me/"),
+            &["/opt/x/bin:/usr/local/bin::.", "/usr/bin:/bin:/opt/x/bin"],
+        );
+        assert_eq!(
+            path,
+            "/Users/me/.local/bin:/opt/homebrew/bin:/usr/local/bin:/opt/x/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+        assert_eq!(
+            super::daemon_path(None, &[]),
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+    }
+
+    #[test]
+    fn the_login_path_is_the_last_non_empty_line() {
+        assert_eq!(
+            super::login_path_from_output("Welcome!\n\n/opt/homebrew/bin:/usr/bin\n\n").as_deref(),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
+        assert_eq!(super::login_path_from_output("\n \n"), None);
     }
 }
