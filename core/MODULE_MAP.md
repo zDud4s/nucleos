@@ -404,6 +404,7 @@ the contract, not a snapshot.
 | `devtime/rules/fixture.rs` | Tests only: compact session-script DSL that builds devtime rows, spans and rule facts. |
 | `devtime/rules/pass.rs` | The per-cycle development-time rules pass. |
 | `devtime/rules/project.rs` | Projection of findings onto spans and attempts. |
+| `devtime/scan.rs` | Read-only transcript discovery for the ingestion cycle: walks the projects directory, reads agent meta, finds a session's cwd in a transcript head (process-level cache), `path_key`/mtime keys and the unchanged-file check. Writes nothing. |
 | `devtime/store.rs` | Parent of `devtime/store/`. The devtime tables' only SQL: files/offsets, cwd map, sessions, turns, messages (usage deduped by message id), attempts, spans, markers, ingest status. Knows no transcript format and no lane rule. Also the rule engine's tables (migration 0171): findings, attempt marks, turn stats and the owner's feedback. |
 | `devtime/store/agent_attempts.rs` | Metric 10's read: agent attempts whose start falls in a half-open window, with their outcome, background status, mark verdict and duration, for one project or all; selects no id. Read-only. |
 | `devtime/store/attempt_failures.rs` | Metric 7's read: the window's tool attempts grouped by tool, program, outcome and failure class (background failures from `bg_status`), scoped through `devtime_sessions`. Read-only. |
