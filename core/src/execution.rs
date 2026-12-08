@@ -1,6 +1,7 @@
 //! Running work: runs and jobs, the runner, scheduling, worktrees, version control and landing.
 
 pub mod admission;
+pub mod capacity_auto;
 pub mod collision;
 pub mod concurrency;
 pub mod git_exec;
