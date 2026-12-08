@@ -800,7 +800,7 @@ mod tests {
 
     #[test]
     fn a_parked_parent_waiting_for_a_dead_child_takes_a_replacement_and_waits_for_it() {
-        // Dropped in the manifest, or still `building` with its node no longer alive.
+        // Dropped in the manifest, or still `building`/`open` with a dead node.
         for (state, node_alive) in [("dropped", true), ("building", false), ("open", false)] {
             let mut manifest = parked_on_child(state);
             assert!(
