@@ -154,10 +154,16 @@ fn job_of(entry: &FeedEntry) -> Option<i64> {
     }
 }
 
-/// The recorded origins of the rows of `table` (`runs` or `jobs`) among `ids`, in one query.
+const RUN_ORIGINS: &str =
+    "SELECT id, origin FROM runs WHERE id IN (SELECT value FROM json_each(?))";
+const JOB_ORIGINS: &str =
+    "SELECT id, origin FROM jobs WHERE id IN (SELECT value FROM json_each(?))";
+
+/// The recorded origins among `ids`, in one query: `sql` is `RUN_ORIGINS` or `JOB_ORIGINS`
+/// (static strings, so nothing dynamic reaches the SQL text).
 async fn origins_of(
     pool: &sqlx::SqlitePool,
-    table: &str,
+    sql: &'static str,
     mut ids: Vec<i64>,
 ) -> sqlx::Result<std::collections::HashMap<i64, String>> {
     ids.sort_unstable();
@@ -166,10 +172,8 @@ async fn origins_of(
         return Ok(std::collections::HashMap::new());
     }
     let ids = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
-    let rows = sqlx::query_as::<_, (i64, Option<String>)>(&format!(
-        "SELECT id, origin FROM {table} WHERE id IN (SELECT value FROM json_each(?))"
-    ))
-    .bind(ids)
+    let rows = sqlx::query_as::<_, (i64, Option<String>)>(sql)
+        .bind(ids)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -185,11 +189,11 @@ pub(super) async fn with_origins(
 ) -> sqlx::Result<Vec<FeedLine>> {
     let runs = origins_of(
         pool,
-        "runs",
+        RUN_ORIGINS,
         entries.iter().filter_map(|entry| entry.run_id).collect(),
     )
     .await?;
-    let jobs = origins_of(pool, "jobs", entries.iter().filter_map(job_of).collect()).await?;
+    let jobs = origins_of(pool, JOB_ORIGINS, entries.iter().filter_map(job_of).collect()).await?;
     Ok(entries
         .into_iter()
         .map(|entry| {
