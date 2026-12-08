@@ -158,14 +158,25 @@ export interface WorkflowModel {
 export interface ProblemMaps {
   nodes: Record<string, string>;
   edges: Record<number, string>;
+  /** Problems with no place on the canvas: neither a node nor an edge that exists. */
+  general: string[];
 }
 
-/** Validation problems folded by what they are about; the first message per target wins. */
-export function problemMaps(problems: readonly { node?: string; edge?: number; message: string }[]): ProblemMaps {
-  const maps: ProblemMaps = { nodes: {}, edges: {} };
+/**
+ * Validation problems folded by what they are about; the first message per target wins. With
+ * `edgeCount`, a problem naming an edge index out of range (it was about an older graph) falls to
+ * its node, or else to `general`.
+ */
+export function problemMaps(
+  problems: readonly { node?: string; edge?: number; message: string }[],
+  edgeCount?: number,
+): ProblemMaps {
+  const maps: ProblemMaps = { nodes: {}, edges: {}, general: [] };
   for (const p of problems) {
-    if (p.edge !== undefined) maps.edges[p.edge] ??= p.message;
+    const edgeKnown = p.edge !== undefined && (edgeCount === undefined || (p.edge >= 0 && p.edge < edgeCount));
+    if (edgeKnown) maps.edges[p.edge as number] ??= p.message;
     else if (p.node !== undefined) maps.nodes[p.node] ??= p.message;
+    else if (!maps.general.includes(p.message)) maps.general.push(p.message);
   }
   return maps;
 }
