@@ -950,7 +950,7 @@ the contract, not a snapshot.
 | `spec_backlog/orphan_decision.rs` | The triage rule `orphan_decision`: closes an open tree `d-*` decision no branch is parked on any more (branch dropped, merged or parked on another decision, or the tree finished/abandoned); any doubt leaves it open. Run by `triage_rules::run_rules`. |
 | `spec_backlog/prompts.rs` | The extraction prompts: how a large spec is cut into sections and what the agent is told to return. |
 | `spec_backlog/rekey.rs` | Temporary `.ai/specs` compatibility: moves a legacy spec row, its children and claims to the `<state_dir>` id, and records an incident instead of merging. |
-| `spec_backlog/rekey_tests.rs` | Tests of the legacy re-key: move, collisions with and without children, idempotency and claims. |
+| `spec_backlog/rekey_tests.rs` | Tests of the re-key of legacy backlog items: move, collisions with and without children, idempotency and claims. |
 | `spec_backlog/review.rs` | The independent reviewer of a spec's criteria: the files it is shown under size caps, its prompt, and reading its JSON answer back. |
 | `spec_backlog/scan.rs` | Discovery of spec files, which are read-only inputs to the backlog. |
 | `spec_backlog/stale_park_landed.rs` | The triage rule `stale_park_landed`: closes (`tree_work_landed`) the open `stale-park-*` decision of a tree whose feature branch is already an ancestor of the integration branch; any doubt leaves it open. Run by `triage_rules::run_rules`. |
