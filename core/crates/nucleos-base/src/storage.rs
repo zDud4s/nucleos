@@ -1806,12 +1806,12 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
         let mut values = [0i64; 4];
         for (value, pragma) in values.iter_mut().zip([
-            "mmap_size",
-            "cache_size",
-            "wal_autocheckpoint",
-            "temp_store",
+            "PRAGMA mmap_size",
+            "PRAGMA cache_size",
+            "PRAGMA wal_autocheckpoint",
+            "PRAGMA temp_store",
         ]) {
-            *value = sqlx::query_scalar(&format!("PRAGMA {pragma}"))
+            *value = sqlx::query_scalar(pragma)
                 .fetch_one(&mut *conn)
                 .await
                 .unwrap();
