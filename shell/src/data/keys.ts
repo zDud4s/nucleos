@@ -41,6 +41,8 @@ export const keys = {
    * also throw away the capacity reading it is showing.
    */
   concurrency: ["concurrency"] as const,
+  /** Each number's `fixed | auto` mode and effective value — `GET /concurrency/capacity`. */
+  concurrencyCapacity: ["concurrency", "capacity"] as const,
 
   /** How much of each assistant's usage window is gone — `GET /quota`. */
   quota: ["quota"] as const,

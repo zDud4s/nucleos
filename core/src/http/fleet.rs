@@ -41,6 +41,9 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/quota", get(get_quota))
         // The fleet canvas's authority: how much fits, and who is inside it.
         .route("/concurrency", get(get_concurrency))
+        // Each concurrency number's mode and live value (`capacity_auto`), and why. Admin by being
+        // in no table in `auth.rs`.
+        .route("/concurrency/capacity", get(get_capacity))
         // The heavy-command budget the runs and verify share: who holds it, who waits. Control/Admin
         // by being in no table in `auth.rs`.
         .route("/admission", get(get_admission))
@@ -598,6 +601,11 @@ pub(super) async fn post_fleet_exclusion(
     }
 }
 
+/// The auto capacity readout of the scheduler's last tick: in memory, so it never fails.
+pub(super) async fn get_capacity() -> Json<crate::execution::capacity_auto::Readout> {
+    Json(crate::execution::capacity_auto::readout())
+}
+
 pub(super) async fn get_concurrency(
     State(state): State<AppState>,
 ) -> Result<Json<crate::execution::concurrency::Readout>, StatusCode> {
@@ -641,12 +649,12 @@ pub(super) async fn post_wave(
     State(state): State<AppState>,
     Json(body): Json<WaveRequest>,
 ) -> Result<Json<crate::execution::wave::Grant>, (StatusCode, String)> {
-    if !(1..=crate::execution::wave::MAX_WORKERS).contains(&body.workers) {
+    let max_workers = crate::execution::wave::max_workers(&state.pool).await;
+    if !(1..=max_workers).contains(&body.workers) {
         return Err((
             StatusCode::BAD_REQUEST,
             format!(
-                "a wave asks for 1 to {} workers, not {}",
-                crate::execution::wave::MAX_WORKERS,
+                "a wave asks for 1 to {max_workers} workers, not {}",
                 body.workers
             ),
         ));

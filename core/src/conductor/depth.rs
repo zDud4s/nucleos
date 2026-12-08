@@ -52,13 +52,22 @@ impl Default for TreeLimits {
 impl TreeLimits {
     /// Best-effort read of `<root>/.nucleos/workflow/speed.yaml`: `max_nodes` and `max_live`, at the
     /// top level or under `nodes:`. A missing file, a parse error, a wrong type or a value below 1
-    /// leaves the default.
+    /// leaves the default. With `max_live_mode: auto` the configured `max_live` is the floor of the
+    /// auto value the daemon keeps (`capacity_auto::speed`); `max_nodes` has no mode.
     pub fn load(worktree_root: Option<&std::path::Path>) -> Self {
         let Some(root) = worktree_root else {
             return Self::default();
         };
         match std::fs::read_to_string(root.join(".nucleos/workflow/speed.yaml")) {
-            Ok(text) => Self::from_yaml(&text),
+            Ok(text) => {
+                let mut limits = Self::from_yaml(&text);
+                limits.max_live = crate::execution::capacity_auto::speed::max_live_in_mode(
+                    &text,
+                    &root.to_string_lossy(),
+                    limits.max_live,
+                );
+                limits
+            }
             Err(_) => Self::default(),
         }
     }
