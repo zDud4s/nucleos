@@ -306,11 +306,11 @@ pub async fn clear_spent_launch(
     Ok(deleted == 1)
 }
 
-/// `node_run::launch`, but a call whose own `create_run_inner` failed gives its key back, so the
-/// same key can start the run later. `Create` can only come from the call that made the
-/// reservation (a replay returns before the create), so that is the one case a live daemon may
-/// clear; an `Unresolved` reservation may belong to a call still creating its run, and only boot
-/// clears that.
+/// `node_run::launch`, but a call whose own launch failed before any run existed gives its key
+/// back (see [`gives_the_key_back`]), so the same key can start the run later. Those errors can only
+/// come from the call that made the reservation (a replay returns before the create), so they are
+/// the cases a live daemon may clear at once; an `Unresolved` reservation may belong to a call
+/// still creating its run, and is cleared only once stale (or by boot).
 pub async fn launch_recovering(
     state: &crate::state::AppState,
     node_id: &str,
@@ -404,11 +404,27 @@ pub async fn launch_recovering_resuming(
         )
         .await;
     }
-    if let Err(super::node_run::NodeRunError::Create(_)) = &outcome {
-        // Best effort: the create error is the answer; a failed clear leaves the key spent until boot.
+    if let Err(error) = &outcome
+        && gives_the_key_back(error)
+    {
+        // Best effort: the error is the answer; a failed clear leaves the key spent until it is stale.
         let _ = clear_spent_launch(&state.pool, node_id, key).await;
     }
     outcome
+}
+
+/// PURE: whether a failed launch was refused by this very call after it reserved the key and
+/// before any run existed, so the key is its own to give back. `Create` (the run was refused),
+/// `Engine` and `Worktree` (the launch could not be routed) only arise between the reservation
+/// and the create. `Unresolved` is someone else's reservation, `NodeNotFound` comes before the
+/// reservation, and `Db`/`Store` may come after the run was created (its id not yet stored), so
+/// those keep the key until it is stale.
+fn gives_the_key_back(error: &super::node_run::NodeRunError) -> bool {
+    use super::node_run::NodeRunError;
+    matches!(
+        error,
+        NodeRunError::Create(_) | NodeRunError::Engine(_) | NodeRunError::Worktree(_)
+    )
 }
 
 /// One finding a reviewer node returned, stored as data (R12).
@@ -1223,6 +1239,54 @@ mod tests {
         assert_eq!(node_run_id(pool, "node-1").await, Some(run_id.to_string()));
         assert_eq!(
             stored_result(pool, "node-1", "launch", "died-41").await,
+            Some(run_id.to_string())
+        );
+    }
+
+    /// Ticket #780: a launch refused after its own reservation and before any run (the run, the
+    /// engine or the worktree) gives the key back; one that may belong to another call, or may
+    /// already hold a created run, does not.
+    #[test]
+    fn only_a_failure_before_the_run_exists_gives_the_key_back() {
+        assert!(gives_the_key_back(&NodeRunError::Create(
+            CreateRunError::Busy
+        )));
+        assert!(gives_the_key_back(&NodeRunError::Engine("pin".to_owned())));
+        assert!(gives_the_key_back(&NodeRunError::Worktree(
+            "gone".to_owned()
+        )));
+        assert!(!gives_the_key_back(&NodeRunError::Unresolved {
+            node_id: "node-1".to_owned(),
+            key: "key-1".to_owned(),
+        }));
+        assert!(!gives_the_key_back(&NodeRunError::NodeNotFound(
+            "node-1".to_owned()
+        )));
+        assert!(!gives_the_key_back(&NodeRunError::Db(
+            sqlx::Error::RowNotFound
+        )));
+    }
+
+    /// Ticket #780: the `branch-<name>` key of a pending start, left reserved with no run long ago,
+    /// is cleared on the replay and starts exactly one run instead of answering `Unresolved`.
+    #[tokio::test]
+    async fn a_stale_empty_reservation_of_a_branch_key_is_recovered_on_replay() {
+        let state = state_with_node().await;
+        let pool = &state.pool;
+        reserve(pool, "node-1", "branch-leaf-self-check-agent").await;
+        age_reservation(pool, "node-1", "branch-leaf-self-check-agent", 600).await;
+
+        let run_id = recover(&state, "branch-leaf-self-check-agent")
+            .await
+            .unwrap();
+        let replay = recover(&state, "branch-leaf-self-check-agent")
+            .await
+            .unwrap();
+
+        assert_eq!(replay, run_id);
+        assert_eq!(run_rows(pool).await, 1);
+        assert_eq!(
+            stored_result(pool, "node-1", "launch", "branch-leaf-self-check-agent").await,
             Some(run_id.to_string())
         );
     }
