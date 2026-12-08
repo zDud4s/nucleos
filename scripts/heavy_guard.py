@@ -116,11 +116,13 @@ def _tokens(segment, posix):
     return _load_classify().shell_tokens(segment, posix)
 
 
-def _wait_max(tool_input):
-    t = tool_input.get("timeout")
-    if isinstance(t, bool) or not isinstance(t, (int, float)):
-        return 90
-    return max(30, int(t / 1000) - 30)
+def _owner_wait_max():
+    """The owner's NUCLEOS_HEAVY_WAIT_MAX as a positive int, else None (no cap injected)."""
+    try:
+        n = int(os.environ.get("NUCLEOS_HEAVY_WAIT_MAX", ""))
+    except ValueError:
+        return None
+    return n if n > 0 else None
 
 
 def _deny(reason):
@@ -216,8 +218,8 @@ def decide(payload, main, broker_ok, py):
             rest = f"{v.run_with} {rest}"
         envelope = f"{env} " if env else ""
         opts = f"--prio {prio} --agent {agent}"
-        if subagent:
-            opts += f" --wait-max {_wait_max(tool_input)}"
+        if subagent and _owner_wait_max() is not None:
+            opts += f" --wait-max {_owner_wait_max()}"
         call = f"{broker} {opts} -- {rest}"
         # No `& ` call operator: a bare program path runs in PowerShell, and the
         # operator would make the program name non-literal for worktree isolation.
@@ -226,6 +228,9 @@ def decide(payload, main, broker_ok, py):
     parts.append(command[pos:])
     updated = dict(tool_input)
     updated["command"] = "".join(parts)
+    if subagent:
+        # A queued wait is unbounded: in the background it never hits the tool timeout.
+        updated["run_in_background"] = True
     return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "updatedInput": updated,
