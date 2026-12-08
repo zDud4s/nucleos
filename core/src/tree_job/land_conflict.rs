@@ -18,7 +18,7 @@ use super::driver::{Park, RESOLVER_GRACE, now, persist};
 use super::ladder::{self, Kind, Spent, Step};
 use super::landing::{LandSettlement, claim_land};
 use super::merge_recovery::resolve_suffix;
-use super::relaunch::{RESOLVE_PREFIX, budget_refusal, relaunch_node};
+use super::relaunch::{BUDGET_UNREADABLE, BudgetGate, RESOLVE_PREFIX, budget_gate, relaunch_node};
 use super::retry::{
     LAND_ATTEMPTS, LAND_ESCALATED_SINCE, land_question, land_record, set_land_record,
 };
@@ -173,6 +173,12 @@ pub(super) async fn on_overdue(
         tracing::debug!(job = %job.id, request, "the conflict resolver still owns the landing's conflict; waiting");
         return Ok(());
     }
+    // A budget that could not be read claims nothing and spends no land attempt: the resolve run
+    // below could be neither paid for nor refused, so the next tick decides.
+    if budget_gate(pool, &job.root_node_id).await == BudgetGate::Unreadable {
+        tracing::debug!(job = %job.id, request, "the tree budget could not be read; the landing conflict waits");
+        return Ok(());
+    }
     open_ticket(pool, job, request).await;
     match claim_land(pool, job).await.map_err(|e| e.to_string())? {
         LandSettlement::NotLanded { .. } => {
@@ -232,8 +238,14 @@ async fn resolve_landing(
         },
     );
     let root = job.root_node_id.clone();
-    if !matches!(step, Step::Retry { .. }) || budget_refusal(pool, &root).await.is_some() {
+    if !matches!(step, Step::Retry { .. }) {
         return Ok(false);
+    }
+    match budget_gate(pool, &root).await {
+        BudgetGate::Open => {}
+        BudgetGate::Refused(_) => return Ok(false),
+        // Neither started nor refused: the caller must not ask the owner; a later tick retries.
+        BudgetGate::Unreadable => return Err(BUDGET_UNREADABLE.to_owned()),
     }
     let dead_run: Option<Option<String>> =
         sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
