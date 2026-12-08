@@ -1,11 +1,11 @@
-//! S4: a tree leaf never runs the tests itself. A test line (`cargo test`, bare or wrapped by
+//! A tree leaf never runs the tests itself. A test line (`cargo test`, bare or wrapped by
 //! `python scripts/heavy.py`) from a `Leaf` is refused with the rule that replaces it: the gate
 //! proves the tests, and the leaf closes with `red_expected: [<test names>]`.
 
 use super::*;
 use crate::governance::command_kind::{Kind, kind_of};
 
-/// What a leaf is told when it tries to run tests (spec S4, contract C2).
+/// What a leaf is told when it tries to run tests.
 pub(super) const LEAF_TESTS_REFUSAL: &str = "A leaf does not run tests (spec S4): the gate proves them \
      after your branch lands. Do not retry. If you wrote tests that the gate must see red, close the \
      node with `red_expected: [<test names>]` in your handoff; that counts as success. Before closing \
@@ -29,9 +29,9 @@ pub(super) fn runs_tests(command: &str, tool_name: &str) -> bool {
     })
 }
 
-/// The S4 refusal for a `Leaf` run's test line, `None` for any other call. The cheap pure parse
-/// goes first; the role is read only once it matched. Not counted toward the denial limit (D3): it
-/// is a redirection to the rule, not a probe.
+/// The refusal for a `Leaf` run's test line, `None` for any other call. The cheap pure parse goes
+/// first; the role is read only once it matched. Not counted toward the denial limit: it is a
+/// redirection to the rule, not a probe.
 pub(super) async fn leaf_tests_decision(
     state: &AppState,
     payload: &PreToolUsePayload,
@@ -84,6 +84,8 @@ mod tests {
         }
     }
 
+    /// A running node of `kind` bound to a new in-flight run. It owns a path, because a leaf with no
+    /// owned paths resolves as a reviewer.
     async fn seed(state: &AppState, kind: &str) -> i64 {
         let run_id = sqlx::query(
             "INSERT INTO runs (prompt, status, mode, project_id, cwd, created_at)
@@ -101,10 +103,10 @@ mod tests {
             .insert(run_id, task.abort_handle());
         sqlx::query(
             "INSERT INTO work_nodes
-               (id, project_id, root_id, depth, kind, title, goal, status, run_id, created_at,
-                updated_at)
-             VALUES (?, 'p', ?, 1, ?, 't', 'g', 'running', ?, '2026-10-30T00:00:00Z',
-                '2026-10-30T00:00:00Z')",
+               (id, project_id, root_id, depth, kind, title, goal, status, run_id, owned_paths,
+                created_at, updated_at)
+             VALUES (?, 'p', ?, 1, ?, 't', 'g', 'running', ?, '[\"core/**\"]',
+                '2026-10-30T00:00:00Z', '2026-10-30T00:00:00Z')",
         )
         .bind(format!("node-{run_id}"))
         .bind(format!("root-{run_id}"))

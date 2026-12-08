@@ -1,5 +1,4 @@
-//! F2 (spec `2026-11-09-arvores-autonomia-design`, AC28): a warm `Read` costs PreToolUse at most two
-//! SQL statements. Counted at the driver, not at the cache: sqlx logs every statement as a
+//! The per-run cache bound (AC28): a warm `Read` costs PreToolUse at most two SQL statements. Counted at the driver, not at the cache: sqlx logs every statement as a
 //! `sqlx::query` event from the SQLite worker thread, inside the span that was current when the
 //! statement was sent, so a process-wide counting layer can tell this test's statements from any
 //! other test's by the probe span they run under.

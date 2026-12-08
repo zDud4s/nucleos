@@ -458,7 +458,7 @@ pub(super) async fn pretooluse_decision_from(
             segments: Vec::new(),
         };
     }
-    // S4: a leaf's test line is refused with the rule that replaces it; never counted (D3).
+    // A leaf's test line is refused with the rule that replaces it, and never counted as a denial.
     if classification.decision.decision != "deny"
         && let Some(decision) = leaf_tests::leaf_tests_decision(&state, &payload, run_id).await
     {
