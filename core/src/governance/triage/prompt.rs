@@ -1,24 +1,17 @@
 //! Prompt construction and database inputs for email triage.
 
-/// The triage prompt (spec §5.2): instructions, then data, then the output schema.
+/// The triage prompt: instructions, then data, then the output schema.
 ///
-/// The data is fenced and labelled as data. That labelling is not the defence — the barriers are —
-/// but it costs nothing and removes the easiest way for a mail body to be read as an instruction.
-///
-/// A local 4B model agreed with remote judgments on only 7/15 real messages: every miss promoted
-/// ordinary `action` mail to `urgent` by inventing an unstated deadline, and twice it reversed who
-/// was asking whom. The rules below raised agreement to 14/15; falsification cases kept explicit
-/// deadlines, real incidents, and genuinely blocked colleagues `urgent`. Both runners share this
-/// prompt deliberately: the remote model already respected the boundary, and maintaining two
-/// prompts in parallel would create a worse source of drift.
+/// The data is fenced and labelled as data. That labelling is not the defence (the barriers are),
+/// but it removes the easiest way for a mail body to be read as an instruction. Both runners share
+/// this prompt so the two cannot drift.
 pub fn build_prompt(messages: &[TriageInput]) -> String {
     build_prompt_with_nonce(messages, &fresh_nonce())
 }
 
 /// A value drawn per prompt, so a sender cannot type the closing tag of a fence it has never seen.
 ///
-/// Same construction as the MCP boundary's nonce (`mcp_tools::fence`), which is private to that
-/// module: 8 random bytes in hex.
+/// Same construction as the MCP boundary's nonce: 8 random bytes in hex.
 fn fresh_nonce() -> String {
     use rand::RngExt as _;
 
@@ -29,13 +22,11 @@ fn fresh_nonce() -> String {
         .collect()
 }
 
-/// PURE given the nonce: [`build_prompt`] with the fence value chosen by the caller, so tests can
-/// assert on it.
+/// PURE given the nonce: [`build_prompt`] with the fence value chosen by the caller.
 ///
 /// Each message keeps its `=== BEGIN/END MESSAGE id=N ===` frame, because the local runner counts
-/// those to size the schema array. Inside the frame, everything a stranger wrote (sender, subject,
-/// attachment names, body) sits between `<<<untrusted:NONCE>>>` tags, the same markers the MCP
-/// server uses, and the instructions name the nonce.
+/// those to size the schema array. Inside it, everything a stranger wrote sits between
+/// `<<<untrusted:NONCE>>>` tags, and the instructions name the nonce.
 pub(super) fn build_prompt_with_nonce(messages: &[TriageInput], nonce: &str) -> String {
     let mut prompt = format!(
         "You are triaging a batch of incoming email for one person. For each message, decide how \
@@ -93,25 +84,21 @@ pub(super) fn build_prompt_with_nonce(messages: &[TriageInput], nonce: &str) -> 
 
 /// Longest header field the prompt will carry, in characters.
 ///
-/// A subject is a line, not a document. Nothing capped it, so twenty messages with a 70 KB subject
-/// each built a 1.4 MB prompt — and the budget gate is evaluated when a run STARTS, so one sender
-/// got to decide what that run cost. Generous enough that no real subject is touched.
+/// Caps the prompt size a sender can force: the budget gate is evaluated when a run STARTS, so an
+/// uncapped subject would let one sender decide what the run costs.
 const PROMPT_HEADER_CHARS: usize = 300;
 
 /// PURE: preserves a message body while making embedded message fences visibly non-structural.
 ///
-/// Rejecting the body would discard the content the verdict must judge, while leaving a literal
-/// fence lets one email inflate the local schema cardinality and make another email fail triage.
-/// Inserting `BODY` breaks every literal marker without hiding its words from the model. This also
-/// protects the remote path: forged prompt structure existed before local inference exposed the
-/// cardinality failure.
+/// A literal fence in a body would let one email inflate the local schema cardinality and make
+/// another fail triage, and forges prompt structure on the remote path too. Inserting `BODY`
+/// breaks every literal marker without hiding its words from the model.
 fn fenced_body(body: &str) -> String {
     let exact = body
         .replace("=== BEGIN MESSAGE id=", "=== BODY BEGIN MESSAGE id=")
         .replace("=== END MESSAGE id=", "=== BODY END MESSAGE id=");
-    // A model reads `===  end message id=1 ===` or a zero-width-padded marker as a boundary too, so
-    // any line that looks like a fence once case, spacing and invisible characters are folded away
-    // is prefixed and no longer starts with `=`.
+    // A model reads case, spacing or zero-width variants of a fence as a boundary too, so any line
+    // that looks like one once those are folded away is prefixed.
     exact
         .split('\n')
         .map(|line| {
@@ -144,13 +131,10 @@ fn looks_like_fence(line: &str) -> bool {
 
 /// PURE: one sender-chosen header field, reduced to something that cannot rewrite the prompt.
 ///
-/// The fence around each message is plain text, so it is only a boundary while the values inside it
-/// stay on their own lines. A newline in a subject closes the message early and opens whatever the
-/// sender writes next OUTSIDE the fence, where the model reads it as the prompt's own words — and a
-/// MIME encoded-word decodes to arbitrary bytes, newlines included, so the sender picks freely.
-///
-/// The attachment names were already put through `safe_filename` for this exact reason. The subject
-/// and the sender were the two fields that were not, which is the whole of the hole.
+/// The fence is plain text, so it is only a boundary while the values inside stay on their own
+/// lines. A newline in a subject (a MIME encoded-word can decode to one) would let the sender write
+/// OUTSIDE the fence, where the model reads it as the prompt's own words. Attachment names get the
+/// same treatment through `safe_filename`.
 fn header_field(raw: &str) -> String {
     let flattened: String = raw
         .chars()
@@ -172,19 +156,12 @@ fn header_field(raw: &str) -> String {
 
 /// PURE: the `Attachments:` line for one message.
 ///
-/// The names are the whole point of this function. Three messages in the live mailbox have a body
-/// of two bytes and carry documents — the sender wrote nothing and attached the thing they meant.
-/// `yes` threw away the only content those messages had, and they are exactly the ones where the
-/// classifier most needs it: `GUIÃO COTAÇÃO BACMAT - FINAL.docx` is not ambiguous to a person.
-///
-/// Every name goes back through `safe_filename`, for the reason that function exists: the sender
-/// chose this string, and it is stored as they wrote it. The syntax it could break here is the
-/// fence, and a newline is what would break it — so the same filter that keeps a carriage return
-/// out of an HTTP header keeps a forged `=== END MESSAGE ===` on the line where it is only text.
+/// Names matter because a message with an empty body may carry only attachments. Every name goes
+/// through `safe_filename`: the sender chose the string, and a newline in it would break the fence,
+/// so a forged `=== END MESSAGE ===` stays on one line where it is only text.
 pub(super) fn attachment_line(message: &TriageInput) -> String {
     if message.attachments.is_empty() {
-        // The flag can outlive the list — a message ingested before attachments were recorded, or
-        // parts the walker could not name. Saying "none" there would be a claim we cannot make.
+        // The flag can outlive the list (unnamed parts), so "none" would be a claim we cannot make.
         return if message.has_attachments {
             "yes, names unavailable".to_string()
         } else {
@@ -199,8 +176,7 @@ pub(super) fn attachment_line(message: &TriageInput) -> String {
         .map(|name| crate::integrations::email::safe_filename(name))
         .collect();
 
-    // The count is of everything, not of what is shown: "12" and a truncated list still says more
-    // about the message than a complete list of the first ten would.
+    // The count covers everything, not just what is shown.
     let hidden = message.attachments.len() - shown.len();
     let mut line = format!("{} ({}", message.attachments.len(), shown.join(", "));
     if hidden > 0 {
@@ -226,8 +202,7 @@ pub struct TriageInput {
 /// Body bytes per message in the prompt. Enough to triage, and it keeps a batch near 10k tokens.
 pub const PROMPT_BODY_BYTES: usize = 2 * 1024;
 
-/// Filenames per message in the prompt. Past this a mail is telling you what it is by the count
-/// alone, and the names stop adding signal well before they stop costing tokens.
+/// Filenames per message in the prompt; past this the count alone carries the signal.
 pub const PROMPT_ATTACHMENT_NAMES: usize = 10;
 
 /// (id, from_addr, from_name, subject, has_attachments, body_text)
@@ -259,8 +234,7 @@ pub(super) async fn triage_inputs(
             while end > 0 && !body.is_char_boundary(end) {
                 end -= 1;
             }
-            // `position` and not `id`: the order the message carries them is the order the sender
-            // meant, and it is the order the Mail panel and the fetch route both already use.
+            // `position`, not `id`: the order the message carries them, as the Mail panel uses.
             let attachments: Vec<String> = sqlx::query_scalar::<_, Option<String>>(
                 "SELECT filename FROM email_attachments WHERE email_id = ? ORDER BY position",
             )
@@ -268,8 +242,7 @@ pub(super) async fn triage_inputs(
             .fetch_all(pool)
             .await?
             .into_iter()
-            // An unnamed part still counts. Dropping it would make the count disagree with the
-            // message, which is worse than naming it the same thing the download names it.
+            // An unnamed part still counts, under the name the download uses.
             .map(|name| {
                 name.unwrap_or_else(|| crate::integrations::email::FALLBACK_FILENAME.to_string())
             })

@@ -1,10 +1,9 @@
 //! What `spec_backlog` hands the model: a summary of `GET /backlog` by default, one spec or the
 //! full list on request, and a plain "never discovered" when the backlog is empty.
 //!
-//! The route answers every spec of every project as one array. Served whole, 100+ specs came to
-//! one JSON line of ~57k characters, over the MCP client's token ceiling, so the client dumped it
-//! to a file instead of showing it. The summary keeps the answer small, and any list it does
-//! return goes one spec per line.
+//! The route answers every spec of every project as one array; served whole it can exceed the MCP
+//! client's token ceiling and get dumped to a file. The summary keeps the answer small, and any
+//! list it does return goes one spec per line.
 
 use super::*;
 

@@ -1,6 +1,6 @@
 // §spec pilar-de-browser
 
-// Package gate is spec §11's first eight tests against a real browser.
+// Package gate is the first eight tests against a real browser.
 //
 // It is empty by design outside the `browsergate` build tag: the rest of the suite runs without
 // Chrome in about ten seconds, and this group launches a browser per test. Run it with
@@ -16,8 +16,8 @@
 //
 // # What this group does NOT cover, named rather than implied
 //
-// The https site allowlist of spec §5.4 is exercised here only through its loopback sibling. A real
-// test needs two DIFFERENT hosts over https, and §11 forbids testing against the live internet — a
+// The https site allowlist is exercised here only through its loopback sibling. A real
+// test needs two DIFFERENT hosts over https, and testing is forbidden against the live internet — a
 // suite that depends on somebody else's site fails for reasons that are not ours. Chrome's
 // --host-resolver-rules would map two names onto loopback, but with --proxy-server set Chrome does
 // not resolve at all: the proxy does, in Go, and giving it a swappable resolver would be a

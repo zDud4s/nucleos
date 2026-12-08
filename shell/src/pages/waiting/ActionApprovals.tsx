@@ -203,7 +203,7 @@ export function ActionApprovalSection({ view }: { view: Reading<Proposal> }) {
                       />
                     </label>
                     <span className="waiting-card-id" tabIndex={-1} data-waiting-heading>approval #{proposal.id}</span>
-                    <span className="waiting-card-title">
+                    <span className="waiting-card-title" title={proposal.tool_name ?? undefined}>
                       {proposal.tool_name ?? "an action that names no tool"}
                     </span>
                     {/* Where it came from is two short facts, so they sit in the head as plain

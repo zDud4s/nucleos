@@ -4,14 +4,10 @@
  * **Not `lib/capture.ts`, and the difference is the whole reason this exists.** That one opens the
  * device, keeps everything, and hands it over when it is closed — which is all a press-to-dictate
  * needs and is what its own header says it is for. This one is read WHILE it records: a gate decides
- * mid-recording that a sentence ended, and something else decides what to do about that. Same three
- * nodes, genuinely different job, as `lib/capture.ts:15-17` said before this file existed.
+ * mid-recording that a sentence ended, and something else decides what to do about that.
  *
- * **Why it is its own module rather than part of either caller.** It was part of
- * `data/conversation.ts` until 2026-09-20, when progressive dictation needed the same ears without
- * the mouth: `useVoiceConversation` hears a sentence, sends it as a turn and plays the answer, and
- * the only thing joining those two halves is the edge from a closed turn to a sent one. Copying the
- * listening half into `data/dictation.ts` would have made a second copy of four things that are
+ * **Why it is its own module rather than part of either caller.** Dictation needs the same ears
+ * without the mouth. A second copy in `data/dictation.ts` would duplicate four things that are
  * invisible from the outside and wrong in silence — the zero-gain sink that keeps `onaudioprocess`
  * firing without playing the microphone out loud, the pre-roll that saves the first syllable, the
  * single-file chain that keeps Silero's sequential state honest, and the rule that drops frames
@@ -127,8 +123,8 @@ export interface Listening {
   /**
    * Whether the device is open, which is the first thing to know about silence.
    *
-   * `diagnoseListening` looks for `noMicrophone` before anything else and nothing could produce it:
-   * the caller had no way to ask, so it passed `micOpen: true` and the reason was unreachable.
+   * `diagnoseListening` looks for `noMicrophone` before anything else, so a caller needs a way to
+   * ask instead of passing `micOpen: true`.
    */
   isOpen: () => boolean;
 }

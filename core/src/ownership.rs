@@ -38,7 +38,7 @@
 //! # A third answer: files a WORKFLOW authors
 //!
 //! An installed workflow declares the files it owns in a project, and those rows arrive here from
-//! [`crate::workflows`] rather than from the `static` below. §12 asks for three states where the
+//! [`crate::workflows`] rather than from the `static` below. There are three states where the
 //! first version of this module had two — `writable` ≠ `read-only by policy` ≠ `read-only because
 //! it is code` — and this is the middle one. `.ai/models.yaml` in this repository is nobody's
 //! mistake and nobody's source file: it belongs to the `.ai/` harness, and the harness is the thing
@@ -48,7 +48,7 @@
 //! data" has to mean if it is to mean anything. What separates the two kinds of row is the
 //! validator: a workflow's claim has none, because the núcleo does not parse the file, and the
 //! membership rule above says a claim without a parser is permission to write bytes nobody checks.
-//! So it is shown and not written, and the exit offered is §6.3's second one — edit it where its
+//! So it is shown and not written, and the exit offered is the second one — edit it where its
 //! author lives — instead of a text box that would make this app a second author of somebody else's
 //! file.
 //!
@@ -487,7 +487,7 @@ mod tests {
         assert!(validate(&rule(".inf")).is_err());
     }
 
-    /// A workflow's file is claimed and NOT writable, which is §12's middle state.
+    /// A workflow's file is claimed and NOT writable, which is the middle state.
     ///
     /// Three answers where the first version of this module had two. The row exists so the page can
     /// say who authors the file and offer the right exit; the missing validator is what stops the

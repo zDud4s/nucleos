@@ -18,26 +18,23 @@ export const POLL = {
   fast: 3000,
   /** Queues that only move when something lands in them. */
   queue: 5000,
+  /** The trees screen and the briefing: a tree moves in minutes, so a quarter-minute is a glance. */
+  trees: 15000,
   /** The calendar. A month does not change every three seconds. */
   slow: 30000,
   /** Voice captures, which arrive from outside the window. */
   voice: 5000,
   /**
-   * Provider quota. A minute, and the number is not a taste.
-   *
-   * It is the TTL the quota sidecar holds a good reading for, which is itself the one the Python
-   * dashboard settled on against the same endpoint. Asking faster buys nothing — the sidecar
-   * answers from its cache — and the whole point of a quota display is that watching the quota must
-   * not become a reason to run out of it.
+   * Provider quota. A minute: the TTL the quota sidecar holds a good reading for. Asking faster
+   * buys nothing (it answers from its cache) and watching the quota must not burn it.
    */
   quota: 60000,
   /**
    * Provider quota that is not answering, or answering from the table.
    *
-   * The other cadence in the same plan, and the one that makes the minute above affordable: while
-   * the sidecar is down or a provider cannot be read at all, the displayed figure is already old
-   * and the next good answer is the one worth having quickly. Ten seconds is the error TTL the
-   * sidecar itself holds, so asking faster than this only re-reads its cache.
+   * While the sidecar is down or a provider cannot be read, the shown figure is already old and
+   * the next good answer is worth having quickly. Ten seconds is the sidecar's error TTL, so
+   * asking faster only re-reads its cache.
    *
    * Only conditions somebody is expected to come back from count — see `isDegraded` in `quota.ts`,
    * which deliberately does not count a lone rolled-over window, because on a machine that does not

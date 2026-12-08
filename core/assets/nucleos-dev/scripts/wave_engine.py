@@ -65,8 +65,9 @@ LOCKFILES = frozenset({"package-lock.json", "go.sum", "pnpm-lock.yaml", "yarn.lo
 CONFIG_FILES = frozenset({"cargo.toml", "package.json", "go.mod", "tsconfig.json", "pyproject.toml"})
 WORKFLOW_DIRS = (".nucleos/", ".claude/", ".agents/")
 # A unit's tree holds every other unit's RED tests, failing by construction: a unit proves only
-# its own tests, and the only verification is the controller's `verify` after landing.
-CONTROLLER_ONLY_COMMANDS = ("select_tests.py", "gates.sh", "mcp__nucleos__verify")
+# its own tests, and the only verification is the controller's `verify` after landing. The test
+# selection is Rust (nucleos-base's selection module + nucleos.tests.yaml), never a unit's command.
+CONTROLLER_ONLY_COMMANDS = ("test_select", "gates.sh", "mcp__nucleos__verify")
 
 
 class ConfigError(ValueError):
@@ -473,7 +474,7 @@ def seed_from_main(main: Path, worktree: Path) -> None:
 
 def create_unit_tree(root: Path, main: Path, wave_id: int, unit: Unit, base: str,
                      worktree: Path, seeder: Callable[[Path, Path], None]) -> None:
-    """Spec §4.2 order: the worktree, then the seeding from main."""
+    """Order: the worktree, then the seeding from main."""
     worktree.parent.mkdir(parents=True, exist_ok=True)
     git(root, "worktree", "add", "-b", unit_branch(wave_id, unit.unit_id), str(worktree), base)
     seeder(main, worktree)

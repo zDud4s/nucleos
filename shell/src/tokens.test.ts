@@ -21,10 +21,8 @@ import { describe, expect, it } from "vitest";
 /**
  * Where these stylesheets are.
  *
- * Resolved from `import.meta.url` in two steps rather than with the one-liner
- * `new URL("./x", import.meta.url)`, because the suite runs in jsdom: the global
- * `URL` is then jsdom's, and Node's `fileURLToPath` does not recognise it — it
- * refuses with "The URL must be of scheme file" about a URL whose scheme is file.
+ * Resolved from `import.meta.url` in two steps: the suite runs in jsdom, whose global `URL` Node's
+ * `fileURLToPath` refuses ("The URL must be of scheme file").
  */
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -68,9 +66,11 @@ function literalTheme(css: string): Map<string, string> {
   return declarations(scales[0]);
 }
 
-/** `tokens.css` declares light under a media query; only the dark base is read. */
+/** `tokens.css` declares light under `:root[data-theme="light"]`; only the dark base is read. */
+const LIGHT = ":root[data-theme=\"light\"]";
+
 function rootTokens(css: string): Map<string, string> {
-  const root = css.slice(css.indexOf(":root {"), css.indexOf("@media"));
+  const root = css.slice(css.indexOf(":root {"), css.indexOf(LIGHT));
   return declarations(root);
 }
 
@@ -135,16 +135,10 @@ describe("the fixed scales in tailwind.css", () => {
 /**
  * The names that are facts about the layout rather than about the light.
  *
- * The header of `tokens.css` says only colour and shadow are redefined under
- * `prefers-color-scheme: light`, and until this case that sentence was a promise
- * nothing kept. It matters most for these four families: a duration or a
- * `z-index` that differed between the themes would be a bug nobody could see
- * without switching the room's lights on, and a measure that differed would
- * reflow every paragraph in the app at the same moment.
- *
- * Deliberately NOT in the `PAIRS` table above. That table guards the scales
- * Tailwind copies, and nothing in Tailwind needs any of these — adding them to
- * the `@theme` block would create a second copy to keep honest for no caller.
+ * `tokens.css` says only colour and shadow are redefined under `:root[data-theme="light"]`; a
+ * duration, `z-index` or measure that differed between themes would be a bug nobody could see.
+ * Deliberately NOT in `PAIRS`: nothing in Tailwind needs these, so adding them to `@theme` would
+ * create a second copy to keep honest for no caller.
  */
 const BASE_ONLY: readonly string[] = [
   "--ease",
@@ -187,8 +181,8 @@ function declaredTimes(css: string, name: string): number {
 
 describe("the tokens that do not belong to a theme", () => {
   const css = read("tokens.css");
-  const base = css.slice(css.indexOf(":root {"), css.indexOf("@media"));
-  const light = css.slice(css.indexOf("@media"));
+  const base = css.slice(css.indexOf(":root {"), css.indexOf(LIGHT));
+  const light = css.slice(css.indexOf(LIGHT));
 
   it("declares the motion, stacking, opacity and measure tokens once, in :root only", () => {
     for (const name of BASE_ONLY) {
@@ -251,7 +245,7 @@ function contrast(x: Rgba, y: Rgba): number {
  */
 describe("the light theme clears AA where it is read", () => {
   const css = read("tokens.css");
-  const lightTokens = declarations(css.slice(css.indexOf("@media")));
+  const lightTokens = declarations(css.slice(css.indexOf(LIGHT)));
   const token = (name: string) => colour(lightTokens.get(name));
 
   it("light --tone-active-fg clears 4.5:1 on its own fill over surface and sunken", () => {
@@ -322,13 +316,13 @@ describe("the light theme clears AA where it is read", () => {
 });
 
 /**
- * Two tokens defined ahead of their adoption (W3/W4): the minimum hit target and the
- * "waiting on you" amber. Defined once here, applied by the pages that need them.
+ * Two tokens defined ahead of their adoption: the minimum hit target and the "waiting on you"
+ * amber. Defined once here, applied by the pages that need them.
  */
 describe("--hit-min and --tone-awaiting", () => {
   const css = read("tokens.css");
-  const root = declarations(css.slice(0, css.indexOf("@media")));
-  const light = declarations(css.slice(css.indexOf("@media")));
+  const root = declarations(css.slice(0, css.indexOf(LIGHT)));
+  const light = declarations(css.slice(css.indexOf(LIGHT)));
 
   it("--hit-min is the 32px target (WCAG 2.5.8 asks 24px; 32px is the chosen floor)", () => {
     expect(root.get("--hit-min")).toBe("2rem");

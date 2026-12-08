@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 
 /**
- * Single-key page shortcuts (#3/#4): the keys a page prints as `Kbd` chips in its palette group and in
+ * Single-key page shortcuts: the keys a page prints as `Kbd` chips in its palette group and in
  * the `Tip shortcut=` of the button they trigger.
  *
  * A keystroke typed into a field is text, never a shortcut: inputs, textareas, selects and

@@ -4,10 +4,9 @@ use super::*;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        // The teams pillar. Everything here is the owner's except the last line: `/team-files/read`
-        // is the only one a team run's own key opens, and which folder it reads is decided by that
-        // key and never by the body — see `team::post_read_file`. `auth::TEAM_ROUTES` is where that
-        // split is actually enforced; this is only where the names appear.
+        // The teams pillar, all owner-only except `/team-files/read`, the only route a team run's
+        // own key opens; the key, never the body, decides which folder it reads (see
+        // `team::post_read_file`). `auth::TEAM_ROUTES` enforces the split.
         .route(
             "/teams",
             get(crate::team::list_teams).post(crate::team::create_team),
@@ -33,31 +32,23 @@ pub(super) fn routes() -> Router<AppState> {
             get(crate::team::list_team_run_actions),
         )
         .route("/team-files/read", post(crate::team::post_read_file))
-        // `/team-pressure` and not `/teams/pressure`: the siblings that collect across all teams
-        // are called `/team-runs`, `/team-files`, `/team-actions`, and under `/teams/` the static
-        // segment would shadow `/teams/{id}` for a team that happened to be named `pressure`.
+        // `/team-pressure`, not `/teams/pressure`: a static segment there would shadow `/teams/{id}`
+        // for a team named `pressure`.
         .route("/team-pressure", get(get_team_pressure))
-        // Two callers, two methods, two scopes. A department POSTs what it would like done; only
-        // the owner reads the queue of them. `auth::TEAM_ROUTES` lists the POST and not the GET, and
-        // that pair is the whole of a department's authority to act.
+        // A department POSTs what it would like done; only the owner reads the queue.
+        // `auth::TEAM_ROUTES` lists the POST and not the GET.
         .route(
             "/team-actions",
             post(crate::team::post_team_action).get(crate::team::list_open_actions),
         )
         .route("/team-recruits", post(crate::team::post_team_recruit))
-        // POST only, and no GET twin, for the reason `/team-actions` has one and `/team-recruits`
-        // does not: a member may leave words for a colleague, and may not read the department's
-        // mail. What each node is told arrives in its prompt, chosen by the daemon, and a route that
-        // let a specialist read every note of the run would hand it the conversation it was
-        // deliberately not part of.
+        // POST only, no GET twin: a member may leave words for a colleague but not read the
+        // department's mail. What each node is told is chosen by the daemon in its prompt.
         .route("/team-notes", post(crate::team::post_team_note))
-        // POST only, again, and here the absent GET matters more: a department that could READ the
-        // conversation it reports into would be reading the owner's chat. It may speak there and it
-        // may not listen.
+        // POST only: a department may speak into the owner's chat but must not READ it.
         .route("/team-reports", post(crate::team::post_team_report))
-        // All Control, and NONE of them in `auth::TEAM_ROUTES`. A department neither arms nor fires
-        // a rule, and that is not an oversight: it is what stops a chain feeding itself underneath
-        // the graph the cycle check walks.
+        // All Control, and NONE in `auth::TEAM_ROUTES`: a department neither arms nor fires a rule,
+        // which stops a chain feeding itself beneath the graph the cycle check walks.
         .route(
             "/team-triggers",
             get(crate::team::list_triggers).post(crate::team::create_trigger),
@@ -74,15 +65,13 @@ pub(super) fn routes() -> Router<AppState> {
             "/team-triggers/{id}/next",
             get(crate::team::get_trigger_next),
         )
-        // The council. In no scope table in `auth.rs`, which leaves it to Admin and the control
-        // token — the fail-closed default that module documents, and the right one for a route
-        // whose POST spends money across up to nine model invocations.
+        // The council. In no scope table in `auth.rs` (Admin and the control token only): its POST
+        // spends money across up to nine model invocations.
         .route(
             "/council",
             get(crate::council::list_councils).post(crate::council::post_council),
         )
-        // The form's defaults. A static segment, so the router prefers it over `{id}` whatever
-        // the order — it sits first anyway, so a reader does not need to know that to see it win.
+        // The form's defaults. A static segment, so the router prefers it over `{id}`.
         .route("/council/config", get(crate::council::get_council_config))
         .route("/council/{id}", get(crate::council::get_council))
         .route(
@@ -101,11 +90,9 @@ pub(super) struct PressureQuery {
 
 /// How much window each agent of the team cost, per round.
 ///
-/// `protected` and not public: it is telemetry of the agent machine, and it names agents, rounds and
-/// how much context each one spent.
+/// `protected`, not public: it names agents, rounds and how much context each spent.
 ///
-/// Neither parameter has a default. Guessing a team would give an answer about the wrong team,
-/// which is worse than none -- and whoever asks would have no way to notice.
+/// Neither parameter has a default: guessing a team would answer about the wrong team.
 pub(super) async fn get_team_pressure(
     State(state): State<AppState>,
     Query(query): Query<PressureQuery>,
@@ -117,8 +104,8 @@ pub(super) async fn get_team_pressure(
     };
     match crate::pressure::measure(&state.pool, scope).await {
         Ok(report) => Ok(Json(report)),
-        // Errar o nome e nunca ter corrido sao coisas diferentes: esta e a primeira, e a outra sai
-        // daqui com 200 e `never_ran`.
+        // A misspelt name and a team that never ran differ: this is the first; the other answers
+        // 200 with `never_ran`.
         Err(sqlx::Error::RowNotFound) => Err(StatusCode::NOT_FOUND),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }

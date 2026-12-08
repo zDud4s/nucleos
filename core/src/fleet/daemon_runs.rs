@@ -1,4 +1,4 @@
-//! The base network of the live tree (spec §4, adapter 1): everything the daemon launches,
+//! The base network of the live tree: everything the daemon launches,
 //! whatever its runner, is a node here, and this is the only source that can stop one.
 
 use std::collections::HashMap;
@@ -37,7 +37,7 @@ struct RunRow {
 }
 
 // The SQL cut sits far beyond the 80-char label so that whitespace collapsing away can never
-// leave a token cut mid-way before `clean_label` redacts it (amendment 18).
+// leave a token cut mid-way before `clean_label` redacts it.
 const DISCOVER_SQL: &str = "SELECT id, project_id, cwd, status, session_id, cost_usd, created_at,
         completed_at, mode, job_id, runner, model, context_fill, substr(prompt, 1, 2000) AS prompt_head
      FROM runs
@@ -100,7 +100,7 @@ impl DaemonRuns {
                 .or_else(|| row.project_id.clone()),
             state,
             started_at,
-            // Contract amendments 3 and 15: a finished run is sighted with `ended_at` set.
+            // A finished run is sighted with `ended_at` set.
             ended_at: terminal.then_some(ended.unwrap_or(started_at)),
             last_activity_at,
             run_id: Some(row.id),
@@ -115,7 +115,7 @@ impl DaemonRuns {
     }
 }
 
-/// Spec §3, "raiz que é run do daemon": any terminal status is `Done` (the last line says which),
+/// For a root that is a daemon run: any terminal status is `Done` (the last line says which),
 /// only a run the daemon found orphaned (`interrupted`, written by the startup reconciliation) is
 /// `Lost`, and a run waiting for the owner's approval is `Idle`.
 pub(crate) fn state_of(status: &str) -> NodeState {
@@ -161,7 +161,7 @@ fn role_of(row: &RunRow) -> Option<String> {
 }
 
 fn label_of(row: &RunRow) -> String {
-    // Collapse, redact, then cut (contract amendment 18): a token straddling character 80 never
+    // Collapse, redact, then cut: a token straddling character 80 never
     // survives half-redacted.
     let label = clean_label(row.prompt_head.as_deref().unwrap_or(""), 80);
     if label.is_empty() {

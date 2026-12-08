@@ -1,9 +1,5 @@
 //! M4 C3 DB-level tests: the command dispatcher against a real pool and real child processes.
-//!
-//! The ones that need the driver loop (`advance`) are covered by calling `run_command_node` and
-//! `follow_for` directly: the caller that maps `CommandFollow` to a job outcome arrives in a later
-//! chunk. Windows: `sh` must be on PATH (PowerShell: prepend `C:\Program Files\Git\usr\bin`; from
-//! Git Bash never `export PATH=`), the same rule the `run_gate` tests live under.
+//! Windows: `sh` must be on PATH (PowerShell: prepend `C:\Program Files\Git\usr\bin`; from Git Bash never `export PATH=`).
 
 use super::command_node::{
     CommandFollow, CommandResult, InstanceRef, follow_for, run_command_node,

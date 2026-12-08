@@ -11,7 +11,7 @@ import (
 )
 
 // lateCycles is the number of deliveries after which the core gives an action up
-// (fakecore.MaxAttempts, spec 6.2).
+// (fakecore.MaxAttempts).
 const lateCycles = fakecore.MaxAttempts
 
 func TestRunnerLateAckAfterCoreFailedTheActionIsIgnored(t *testing.T) {
@@ -205,7 +205,7 @@ func TestRunnerLateCrashBetweenSendAndAckReexecutesAfterHello(t *testing.T) {
 	}()
 	g.waitState(id, fakecore.StateDone)
 
-	// A duplicate send is the accepted price of a crash between send and ack (spec 6.2).
+	// A duplicate send is the accepted price of a crash between send and ack.
 	if a, b := ad1.executions(), ad2.executions(); len(a) != 1 || len(b) != 1 || a[0] != id || b[0] != id {
 		t.Fatalf("executions = %v then %v, want the action once in each process", a, b)
 	}

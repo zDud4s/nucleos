@@ -1,18 +1,30 @@
 //! Spec backlog: a registry of spec files, their criteria, dependencies and owner questions.
 
+mod accept;
 pub mod audit;
+mod backoff;
+mod cancel;
 pub mod criteria;
 mod daemon;
+mod dep_path;
 pub mod deps;
 pub mod estado;
 pub mod extract;
 pub mod finish;
+mod gate;
 pub mod http;
 pub mod model;
+mod orphan_decision;
 pub mod prompts;
+mod rekey;
 mod review;
 pub mod scan;
+mod stale_park_landed;
 pub mod store;
+mod stuck_audit;
+pub mod triage;
+pub mod triage_job;
+pub mod triage_rules;
 pub mod verdict;
 
 use sqlx::SqlitePool;
@@ -58,6 +70,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spec_tables_have_no_foreign_keys() {
+        let pool = crate::testdb::fresh_pool().await;
+        for table in ["specs", "spec_criteria", "spec_deps", "spec_questions"] {
+            let fks: Vec<(String,)> =
+                sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_list(?)")
+                    .bind(table)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert!(fks.is_empty(), "{table} must not reference {fks:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn migration_0264_creates_tables_and_indexes() {
         let pool = crate::testdb::fresh_pool().await;
 
@@ -96,6 +122,28 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(row, ("spec_question".into(), "q1".into(), "open".into()));
+
+        // The same view lists a tree decision (0263), so the owner has one list.
+        sqlx::query(
+            "INSERT INTO decisions (id, tree_id, node_id, question, at, status) \
+             VALUES ('d1', 't1', 'n1', 'Park?', '2026-10-30T11:00:00+00:00', 'open')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut origins: Vec<(String, String)> =
+            sqlx::query_as("SELECT origin, id FROM owner_decisions")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        origins.sort();
+        assert_eq!(
+            origins,
+            vec![
+                ("spec_question".to_owned(), "q1".to_owned()),
+                ("tree_decision".to_owned(), "d1".to_owned()),
+            ]
+        );
 
         // A dependency source outside the closed vocabulary is refused.
         let bad = sqlx::query(

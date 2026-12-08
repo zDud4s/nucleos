@@ -3,19 +3,12 @@
 use super::*;
 
 /// Records the OUTCOME of a tool call this daemon already decided about. **Never a second
-/// decision** — measured against the installed CLI (2.1.260), a `PostToolUse` response carries no
-/// `permissionDecision`, because by the time this fires the tool has already run (or already
-/// failed) and there is nothing left to block. Blocking here would be a second barrier, with its
-/// own failure surface, on a cooperative path where the call already happened — an expensive
-/// warning rather than a protection.
-///
-/// Named for what it does rather than for the event that triggers it: `posttooluse_decision`
-/// would have been the wrong name for the one handler in this file that never returns a
-/// `Decision`.
+/// decision**: a `PostToolUse` response carries no `permissionDecision`, because by the time this
+/// fires the tool has already run (or failed) and there is nothing left to block.
 ///
 /// Wired to BOTH `PostToolUse` and `PostToolUseFailure` (`autopilot.rs`'s `wire_event`), which is
-/// why `PostToolUsePayload::event` exists at all — `PostToolUse` alone would let this ledger
-/// answer "did it happen?" only for a yes, and stay silent about every no.
+/// why `PostToolUsePayload::event` exists — `PostToolUse` alone would let this ledger answer "did it
+/// happen?" only for a yes, and stay silent about every no.
 pub async fn posttooluse_outcome(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,
@@ -110,34 +103,30 @@ pub const UNTRUSTED_CONTEXT_DENY_REASON: &str =
 ///
 /// Everything else in this file gets a second look from the classifier. This branch does not, by
 /// design — a turn holds no worktree and cannot satisfy an approval — so an unconditional allow
-/// here is genuinely unconditional. What made that dangerous is the tool set: `get_email` returns a
-/// stranger's body verbatim into the same context that reaches `approve_proposal`, `set_kill` and
-/// `create_run`, and the turn carries the control token, so a body asking for a proposal to be
-/// approved was read by the one agent able to approve it.
+/// here is genuinely unconditional. The danger is the tool set: `get_email` returns a stranger's
+/// body verbatim into the same context that reaches `approve_proposal`, `set_kill` and
+/// `create_run`, and the turn carries the control token.
 ///
 /// The rule is an ordering rule rather than a policy on any single tool: read what you like, and
 /// act while nothing third-party has entered the turn — but not both, and not in that order. It is
-/// deliberately not a hard split of the tool set, because reading mail from a phone is the feature,
-/// and the ordering costs the owner one extra message rather than the tool.
+/// deliberately not a hard split of the tool set, because reading mail from a phone is the feature.
 /// What an unrecognised command gets for THIS run: a person, or a chance to prove it is confined.
 ///
 /// Both halves of `classifier::Unrecognized`'s conjunction are answered here, and neither is
 /// guessed:
 ///
-/// - **the owner asked for it** — `jobs.rule_name IS NULL`. The column has meant this since jobs
-///   existed (`NewJob::rule_name`: "`None` for a job nobody scheduled"), and nothing had ever read
-///   it to decide anything. A run with no `job_id` at all is not covered: a standalone `POST /runs`
-///   IS requested work, but the daemon does not record who created a run — `runs.origin` exists and
-///   is NULL on all 292 rows — so there is no signal to read, and inventing one from the absence of
-///   a `job_id` would hand the same widening to every run a schedule starts.
+/// - **the owner asked for it** — `jobs.rule_name IS NULL`. A run with no `job_id` at all is not
+///   covered: a standalone `POST /runs` IS requested work, but the daemon does not record who
+///   created a run (`runs.origin` is NULL), so there is no signal to read, and inventing one from
+///   the absence of a `job_id` would hand the same widening to every run a schedule starts.
 /// - **nobody is awake** — `runs_unattended`, the one definition of that word, so this cannot drift
-///   from the three policies that already read it.
+///   from the policies that already read it.
 ///
 /// Fails closed in every direction: an error, a missing row, an unknown run all give
-/// `AsksAPerson`, which is what every caller got before this function existed.
+/// `AsksAPerson`.
 ///
-/// Test-only now: the pretool path reads the same two conditions from its cached facts
-/// (`pretool::run_cache`), and these tests keep pinning the rule that cache must match.
+/// Test-only: the pretool path reads the same two conditions from its cached facts
+/// (`pretool::run_cache`), and these tests pin the rule that cache must match.
 #[cfg(test)]
 pub(super) async fn unrecognized_policy_for(
     pool: &sqlx::SqlitePool,
@@ -169,28 +158,22 @@ pub const A_PARK_HERE_WOULD_END_THE_ITEM: &str = "this is unattended work you we
 
 /// Whether parking THIS run would destroy its item rather than ask anybody anything.
 ///
-/// **The premise, and it is what makes this a refusal rather than a loosening: in a job, a park is
-/// already a refusal.** `pause_for_approval` sends a node that owns an item — and every stage in
-/// `NODES_THAT_GIVE_UP` — down `skip_the_item`, which mints a `skipped-item` record and never a
-/// `action-approval`. Nothing is ever approved and nothing ever resumes. The command does not run
-/// either way, so no command this daemon blocks today becomes runnable; the only thing that changes
-/// is whether the item's work survives the asking.
-///
-/// Measured: 16 items across 7 jobs have been skipped, and 257 of the 278 refusals ever recorded
-/// were `unrecognized` — a class that means the classifier had no opinion, not that anything was
-/// dangerous.
+/// **In a job, a park is already a refusal, so this is a refusal rather than a loosening.**
+/// `pause_for_approval` sends a node that owns an item — and every stage in `NODES_THAT_GIVE_UP` —
+/// down `skip_the_item`, which mints a `skipped-item` record and never an `action-approval`.
+/// Nothing is ever approved and nothing ever resumes. The command does not run either way; the only
+/// thing that changes is whether the item's work survives the asking. Most refusals are
+/// `unrecognized`: the classifier had no opinion, not that anything was dangerous.
 ///
 /// The **plan** node is deliberately excluded, by being neither an item-owner nor in
-/// `NODES_THAT_GIVE_UP`. Its park is the one that is a real question: it produces the queue, so
-/// there is nothing partial to preserve, and `pause_for_approval` gives it a real
-/// `action-approval` a person can answer and resume. Refusing there would throw away the one case
-/// where asking works.
+/// `NODES_THAT_GIVE_UP`. It produces the queue, so there is nothing partial to preserve, and
+/// `pause_for_approval` gives it a real `action-approval` a person can answer and resume.
 ///
-/// Requested work only, on the same signal `unrecognized_policy_for` reads, and for the same reason:
-/// a job a schedule started was never agreed to, and the strict road is the right one for it.
+/// Requested work only, on the same signal `unrecognized_policy_for` reads: a job a schedule
+/// started was never agreed to, and the strict road is the right one for it.
 ///
 /// Fails closed everywhere: any error, any missing row, anything not a job node answers `false` and
-/// the run parks exactly as it did before this existed.
+/// the run parks.
 pub(super) async fn a_park_here_would_only_destroy(
     pool: &sqlx::SqlitePool,
     run_id: i64,
@@ -200,7 +183,7 @@ pub(super) async fn a_park_here_would_only_destroy(
         return false;
     }
     // Read-only, and it mirrors `put_the_item_down`'s WHERE clause plus the `NODES_THAT_GIVE_UP`
-    // arm beside it. Two copies of one condition, which is a thing this file distrusts — so
+    // arm beside it. Two copies of one condition, so
     // `a_refusal_and_a_skip_agree_about_which_nodes_they_cover` pins them against each other.
     let answer: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM runs

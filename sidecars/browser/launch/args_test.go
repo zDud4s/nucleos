@@ -25,8 +25,8 @@ func has(args []string, prefix string) bool {
 	return slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, prefix) })
 }
 
-// TestAgentModeWithoutAProxyIsRefused is the argv-level form of spec §6.2a. The spike measured that
-// a WebSocket handshake is invisible to both Network.setBlockedURLs and Fetch, so the proxy is the
+// TestAgentModeWithoutAProxyIsRefused is the argv-level form of the proxy rule. A
+// WebSocket handshake is invisible to both Network.setBlockedURLs and Fetch, so the proxy is the
 // only thing that sees it — an agent command line without one has a hole in the fence.
 func TestAgentModeWithoutAProxyIsRefused(t *testing.T) {
 	opts := agentOptions()
@@ -51,10 +51,10 @@ func TestTheFenceIsTheDiff(t *testing.T) {
 	}
 
 	fenceOnly := []string{
-		"--headless=new",           // spec §4.1: no third rendering state
+		"--headless=new",           // no third rendering state
 		"--proxy-server=",          // the only mechanism that sees a WebSocket handshake
 		"--proxy-bypass-list=",     // without it loopback walks past the fence
-		"--block-new-web-contents", // spec §5.4, measured: window.open returns null
+		"--block-new-web-contents", // measured: window.open returns null
 	}
 	for _, flag := range fenceOnly {
 		if !has(agent, flag) {
@@ -68,16 +68,13 @@ func TestTheFenceIsTheDiff(t *testing.T) {
 
 // TestAgentModeStartsOnABlankPage.
 //
-// MEASURED 2026-08-16, and the reason it is a test rather than a flag among flags: with no startup
-// URL Chrome opens the New Tab Page, whose own modules reach ogads-pa.clients6.google.com and
-// play.google.com/log. That happened inside a fenced session that had visited nothing but
-// 127.0.0.1, and --disable-background-networking did not stop it.
+// With no startup URL Chrome opens the New Tab Page, whose own modules reach
+// ogads-pa.clients6.google.com and play.google.com/log, and --disable-background-networking does
+// not stop it.
 //
-// The fence refused every one of those requests, so this is not about something leaving the machine.
-// It is about what the AGENT was told: refusals are recorded per session and the next act reports
-// the head of the record, so the browser's own chatter was being handed back as the consequence of
-// the agent's click. It made gate/fence_test.go's reporting assertion fail about one run in six, and
-// it would have made a live agent retry a click it had been told the wrong thing about.
+// The fence refuses those requests, so this is not about something leaving the machine. It is about
+// what the AGENT is told: refusals are recorded per session and the next act reports the head of the
+// record, so the browser's own chatter would be handed back as the consequence of the agent's click.
 func TestAgentModeStartsOnABlankPage(t *testing.T) {
 	agent, err := Args(agentOptions())
 	if err != nil {
@@ -101,7 +98,7 @@ func TestAgentModeStartsOnABlankPage(t *testing.T) {
 	}
 }
 
-// TestHumanModeIsNotHeadless. Spec §4.1 forbids a hidden rendering state in both directions: agent
+// TestHumanModeIsNotHeadless. No hidden rendering state in either direction: agent
 // mode must not be visible, and human mode must not be invisible.
 func TestHumanModeIsNotHeadless(t *testing.T) {
 	opts := agentOptions()
@@ -115,7 +112,7 @@ func TestHumanModeIsNotHeadless(t *testing.T) {
 	}
 }
 
-// TestBothModesCarryTheProfileTheNucleoChose. The profile is never the agent's choice (spec §5.3).
+// TestBothModesCarryTheProfileTheNucleoChose. The profile is never the agent's choice.
 func TestBothModesCarryTheProfileTheNucleoChose(t *testing.T) {
 	for _, mode := range []browser.Mode{browser.ModeAgent, browser.ModeHuman} {
 		opts := agentOptions()
@@ -130,7 +127,7 @@ func TestBothModesCarryTheProfileTheNucleoChose(t *testing.T) {
 	}
 }
 
-// TestTheCacheIsCappedInBothModes — spec §5.6 and §8's cache_size_mb. Both modes, because the
+// TestTheCacheIsCappedInBothModes (cache_size_mb). Both modes, because the
 // person's headful session is the half of a profile's life that visits a video site, and a cap that
 // only applied while the agent drove would be a cap on the quiet half.
 func TestTheCacheIsCappedInBothModes(t *testing.T) {
@@ -197,7 +194,7 @@ func TestNoDevToolsPortIsOpened(t *testing.T) {
 
 // TestCrashReporterFlagsArePresentAndHonestlyLabelled.
 //
-// The spike measured that these do NOT remove the crashpad-handler, which keeps running with a
+// These do NOT remove the crashpad-handler, which keeps running with a
 // Google reporting url. They are passed anyway, and the constant below exists so nobody reads the
 // flags and concludes the channel is shut.
 func TestCrashReporterFlagsArePresentAndHonestlyLabelled(t *testing.T) {
@@ -212,9 +209,9 @@ func TestCrashReporterFlagsArePresentAndHonestlyLabelled(t *testing.T) {
 	}
 }
 
-// TestNoWebRTCFlagIsBelieved. Spec §6.2b is closed by a profile preference (webrtc.go), never by
-// the command line. This asserts nobody added a flag and believed it worked — the spike measured six
-// that do not, and a flag sitting here would read as the mechanism to anyone auditing the fence.
+// TestNoWebRTCFlagIsBelieved. WebRTC is closed by a profile preference (webrtc.go), never by
+// the command line. This asserts nobody added a flag and believed it worked — six were measured not
+// to work, and a flag sitting here would read as the mechanism to anyone auditing the fence.
 func TestNoWebRTCFlagIsBelieved(t *testing.T) {
 	args, err := Args(agentOptions())
 	if err != nil {

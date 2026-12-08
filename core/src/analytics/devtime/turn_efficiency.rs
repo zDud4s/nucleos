@@ -1,4 +1,4 @@
-//! Metric 9 of the devtime overview (spec 2026-10-17-analytics-devtime §3 row 9, §6.1 and §8): the
+//! Metric 9 of the devtime overview: the
 //! current window's per-turn stats folded per call class, and the slow turns no rule explains.
 //!
 //! No SQL: a pure fold over `store::turn_stat_window_rows`. The slow turns come from
@@ -8,7 +8,7 @@
 //! The medians basis is wider than the window: a class median over a 7-day view alone would move
 //! with every few turns, so medians span `min(window start, now - unexplained.window_days)` (the
 //! basis `list_unexplained` already uses), while only the current window's turns are counted and
-//! listed. No item carries a session id, a turn number or a worktree (§8): the panel shows when a
+//! listed. No item carries a session id, a turn number or a worktree: the panel shows when a
 //! slow turn happened and in which project, never which session it was.
 
 use std::collections::BTreeMap;
@@ -76,7 +76,7 @@ pub struct UnexplainedCriteria {
     pub medians_from: String,
 }
 
-/// One slow turn, with no session id, turn number or worktree (spec §8).
+/// One slow turn, with no session id, turn number or worktree.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct UnexplainedItem {
     pub project_id: String,
@@ -512,6 +512,7 @@ mod tests {
             scope,
             Window::new(7, now).unwrap(),
             now,
+            None,
         )
         .await
         .unwrap()

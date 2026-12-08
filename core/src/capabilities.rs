@@ -106,8 +106,7 @@ pub fn missing_capabilities(
 ///
 /// The four roles' outcomes deliberately do not share a shape beyond carrying a reason: `Unaffected`
 /// is silent because nothing is missing, and the other three are worded differently on purpose —
-/// collapsing them into one "degraded" case is exactly the bug §"A correction to the plan" warns
-/// against reintroducing.
+/// collapsing them into one "degraded" case is a known bug to avoid reintroducing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Posture {
     /// Nothing was missing; the role runs exactly as it does when its requirement is met.
@@ -554,10 +553,8 @@ fn catalogue_entry<'a>(
 /// distinction becomes visible outside the type system.
 ///
 /// Its first production caller is `assistants.rs`'s `ConfiguredAssistants::declared_one`, for
-/// `Brain::OpenRouter` — the `#[cfg_attr(not(test), allow(dead_code))]` this doc used to carry is
-/// gone, per its own instruction to delete it "the day the model picker calls it": that day is
-/// this one, and a caller that stops reaching this function is a regression clippy should now
-/// catch, not one this attribute should keep hiding.
+/// `Brain::OpenRouter`. Do not re-add a `dead_code` allow: a caller that stops reaching this
+/// function is a regression clippy should catch, not one an attribute should hide.
 pub async fn discover_openai_compatible(
     client: &reqwest::Client,
     base_url: &str,

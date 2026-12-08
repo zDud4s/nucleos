@@ -51,9 +51,8 @@ export function SlotPips({ held, limit }: SlotPipsProps) {
   return (
     <span
       className="ui-pips"
-      // Focusable, and the reading shows while it is hovered or focused: a pip's state used to
-      // live in a `title` on a span nobody could reach with a keyboard, and nowhere visible for
-      // anyone not holding a pointer still over it. Focus reads the sr-only sentence below aloud.
+      // Focusable, and the reading shows while hovered or focused, so keyboard users can reach it.
+      // Focus reads the sr-only sentence below aloud.
       tabIndex={0}
       style={{ position: "relative" }}
       onMouseEnter={() => setShown(true)}

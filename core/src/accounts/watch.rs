@@ -1,4 +1,4 @@
-//! The auth watch per account (spec sections 6 and 11): a subscription account whose credential
+//! The auth watch per account: a subscription account whose credential
 //! file went missing is flagged `needs_login`, leaves the pool, and the owner is told through the
 //! feed. Existence only: core never reads a credential. An account on the CLI's own directory
 //! (no `credential_locator`) is not watched here; the run-time auth watch covers it. A token

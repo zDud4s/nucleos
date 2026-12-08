@@ -31,8 +31,8 @@ pub(super) struct DirsError {
     error: &'static str,
 }
 
-/// Lists folders without reading their contents. The handler calls this on the blocking pool because
-/// `read_dir` and each metadata lookup can wait on a slow or disconnected filesystem.
+/// Lists folders without reading their contents; call it on the blocking pool, since `read_dir` can
+/// wait on a slow or disconnected filesystem.
 fn list_dirs(requested: &str) -> Result<DirsResponse, std::io::Error> {
     let requested = requested.trim();
     if requested.is_empty() {
@@ -67,8 +67,7 @@ fn list_directory_with_caps(
         }
         entries_seen += 1;
         if let Ok(entry) = entry {
-            // A renamed or inaccessible entry is ordinary while a directory is being browsed. It
-            // is omitted instead of turning the whole listing into an error.
+            // A renamed or inaccessible entry is ordinary while browsing: omit it, don't fail the listing.
             if let Ok(file_type) = entry.file_type() {
                 let is_directory = if file_type.is_dir() {
                     true

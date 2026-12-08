@@ -1,5 +1,5 @@
 //! The per-account usage feed: polls the quota sidecar and fills the pool. With no sidecar the
-//! pool stays empty of usage and every pick is today's launch.
+//! pool stays empty of usage and every pick is a plain launch.
 //!
 //! Each round pushes the pool's measurable accounts to the sidecar (only when the set changed),
 //! reads `GET /quota`, and hands every per-account reading to `PoolState::set_usage`. A failed

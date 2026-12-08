@@ -1888,8 +1888,7 @@ mod tests {
     }
 }
 
-/// The agy rows of the catalogue (plan Node 2, tests 30 and 31). RED: `agy_models` does not exist
-/// yet, and `runner_by_id` still sends `agy/claude-...` to Claude.
+/// The agy rows of the catalogue: `agy/claude-...` ids are answered by agy, not Claude.
 #[cfg(test)]
 mod agy_tests {
     use super::*;

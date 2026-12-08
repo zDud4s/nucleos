@@ -46,8 +46,8 @@ pub fn is_daemon_worktree(path: &str) -> bool {
     path.rsplit('/').next().is_some_and(is_run_or_job)
 }
 
-/// A daemon-run transcript whose session belongs to a run bound to a tree node (spec 2026-11-12
-/// section 3.1): the mapping is `kind = "tree_node"`, attributed to the run's project.
+/// A daemon-run transcript whose session belongs to a run bound to a tree node:
+/// the mapping is `kind = "tree_node"`, attributed to the run's project.
 #[derive(Debug, Clone)]
 pub struct TreeNode {
     pub mapping: CwdMapping,
@@ -135,7 +135,7 @@ pub async fn resolve_with(
                 .map(|at| chrono::Utc::now().signed_duration_since(at) >= UNMAPPED_RETRY)
                 .unwrap_or(true);
         // A row naming a project that has left the roster is not trusted: it is decided again
-        // against the current roster (spec §3.1, sessions outside the roster are ignored).
+        // against the current roster (sessions outside the roster are ignored).
         let left_roster = row
             .project_id
             .as_deref()

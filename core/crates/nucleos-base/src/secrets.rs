@@ -30,9 +30,10 @@ pub fn delete_secret(key: &str) -> keyring::Result<()> {
 
 /// Why the daemon will not start when the system credential store is out of reach.
 ///
-/// Said per platform because the fix is per platform. There is deliberately no file fallback: the
-/// daemon's token authorises everything, and a token in a `0600` file is a different security
-/// decision that deserves to be taken on its own (portability spec, D4).
+/// Said per platform because the fix is per platform. There is deliberately no automatic file
+/// fallback: the daemon's token authorises everything, and a token in a `0600` file is a different
+/// security decision (portability spec, D4). It is offered as an explicit opt-in instead
+/// (`NUCLEOS_TOKEN_STORE=file`, see `token_store.rs`), which the sentence names.
 pub fn unavailable_message(error: &str) -> String {
     #[cfg(windows)]
     let missing = "Windows Credential Manager could not be used";
@@ -43,7 +44,8 @@ pub fn unavailable_message(error: &str) -> String {
                    start gnome-keyring or KWallet in this session and unlock it";
     format!(
         "nucleos-core cannot start: {missing} ({error}). The daemon keeps its token in the system \
-         credential store and has no file fallback."
+         credential store and has no file fallback unless NUCLEOS_TOKEN_STORE=file is set \
+         (headless, SSH or CI machines)."
     )
 }
 
@@ -146,7 +148,7 @@ mod tests {
     use super::*;
 
     // This test touches the real Windows Credential Manager — there is no fake/mock backend for
-    // `keyring`, and spec §5 chose the real OS store deliberately, so testing against a stub would
+    // `keyring`, and the real OS store was chosen deliberately, so testing against a stub would
     // not actually verify the integration works. Uses a namespaced test key and cleans up both
     // before and after to tolerate a prior failed run leaving state behind.
     //
@@ -178,6 +180,7 @@ mod tests {
         assert!(said.starts_with("nucleos-core cannot start: "), "{said}");
         assert!(said.contains("the probe error"), "{said}");
         assert!(said.contains("no file fallback"), "{said}");
+        assert!(said.contains("NUCLEOS_TOKEN_STORE=file"), "{said}");
         let names = if cfg!(windows) {
             vec!["Credential Manager"]
         } else if cfg!(target_os = "macos") {

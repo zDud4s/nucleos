@@ -10,7 +10,6 @@ use axum::http::Method;
 /// Route templates (as the router matched them) that need a live step-up from a device. The
 /// settings routes are not here: they are grave only when they change a command field, which the
 /// handler decides (`command_change_is_gated`). `/sidecars/{name}/restart` stays out on purpose.
-/// `/config/machine` is not a route any more (it answers 404), so it is not listed.
 pub const GRAVE_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/backups"),
     (Method::POST, "/backup"),
@@ -33,7 +32,7 @@ pub const GRAVE_ROUTES: &[(Method, &str)] = &[
     (Method::POST, "/system/storage/compact"),
     (Method::POST, "/channels/{channel}/pairing"),
     // A chat's whole working tree and conversation leave this machine in a package, and one arrives
-    // in an import. Native sessions have no step-up of their own yet (task 6.5 part C).
+    // in an import.
     (Method::POST, "/assistant/chats/{chat_id}/transfer/begin"),
     (Method::GET, "/assistant/chats/{chat_id}/transfer/package"),
     (Method::POST, "/assistant/chats/{chat_id}/transfer/finish"),

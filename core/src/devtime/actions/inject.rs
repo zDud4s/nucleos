@@ -186,8 +186,7 @@ mod tests {
 
     #[test]
     fn decision_vocabulary_stays_closed() {
-        // `store::shadow` is private to the store, so the closed lists are restated here; the GREEN
-        // step may re-export the consts and swap these for them.
+        // `store::shadow` is private to the store, so the closed lists are restated here.
         const ACTIONS: [&str; 2] = ["inject", "propose"];
         const MODES: [&str; 2] = ["shadow", "live"];
         const DECISIONS: [&str; 2] = ["fire", "suppress"];

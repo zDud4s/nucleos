@@ -1,4 +1,4 @@
-//! Metric 8, the jobs (spec analytics-pipeline §6.1 "8. Jobs"): outcomes over the window by
+//! Metric 8, the jobs: outcomes over the window by
 //! `created_at`, and the stuck signals over every job that is live NOW. The thresholds are the job
 //! module's own constants, imported rather than copied, so the screen follows the code.
 
@@ -406,7 +406,7 @@ mod tests {
         read(pool, None, window, now()).await.unwrap()
     }
 
-    /// Spec §11: the stuck signals look only at live jobs and read the code's constants.
+    /// The stuck signals look only at live jobs and read the code's constants.
     #[tokio::test]
     async fn jobs_stuck_signals_apply_only_to_live_jobs_and_use_the_code_constants() {
         let pool = crate::testdb::fresh_pool().await;
@@ -493,7 +493,7 @@ mod tests {
         assert_eq!(listed, [id]);
     }
 
-    /// Spec §11: `waiting` is grouped by every reason, known keys present at 0.
+    /// `waiting` is grouped by every reason, known keys present at 0.
     #[tokio::test]
     async fn waiting_jobs_are_listed_under_waiting_by_reason() {
         let pool = crate::testdb::fresh_pool().await;

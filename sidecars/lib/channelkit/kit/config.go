@@ -8,7 +8,7 @@ import (
 	"nucleoschannelkit/netguard"
 )
 
-// Environment variables the daemon sets on a channel adapter (spec 5.4, env_for).
+// Environment variables the daemon sets on a channel adapter.
 const (
 	envDaemonURL  = "NUCLEOS_DAEMON_URL"
 	envChannelTok = "NUCLEOS_CHANNEL_TOKEN"

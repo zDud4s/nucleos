@@ -1,31 +1,23 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type TransitionEvent } from "react";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import { Check, ChevronDown, LayoutList, PanelLeftClose, Plus, Search } from "lucide-react";
+import { Check, ChevronsUpDown, LayoutList, PanelLeftClose, Plus, Search } from "lucide-react";
 import { NAV, SYSTEM_ITEM, type NavBadge, type NavItem } from "./nav";
 import type { AutopilotMode } from "../data/system";
 import { LogoMark } from "../ui/LogoMark";
 import { Quiet } from "../ui/Quiet";
 import { readState } from "../ui/state-map";
-import { DAEMON_NAME } from "../copy";
 import mark from "../assets/brand/mark.png";
 import { prefetchHandlers } from "../lib/prefetch";
 
 /**
- * Where the icon-collapse lives between sessions.
- *
- * `localStorage` rather than a setting in the núcleo: this is a fact about one
- * window on one screen, not about the machine, and round-tripping it through
- * the daemon would make the rail flicker open on every cold start while the
- * first poll lands.
+ * Where the icon-collapse lives between sessions: `localStorage`, not the núcleo.
+ * It is per window, and a daemon round trip would flicker the rail open on cold start.
  */
 const COLLAPSE_KEY = "nucleos.sidebar.collapsed";
 
 /**
- * Reading and writing are both wrapped, and neither is allowed to throw.
- *
- * A storage that refuses — a locked profile, a webview started with storage
- * disabled — is a reason for the sidebar to open wide, never a reason for the
- * app to fail to render. Losing a collapse preference costs one click.
+ * Reading and writing never throw: a storage that refuses (locked profile,
+ * storage disabled) means the sidebar opens wide, not that the app fails to render.
  */
 function readCollapsed(): boolean {
   try {
@@ -46,15 +38,9 @@ function writeCollapsed(collapsed: boolean): void {
 /**
  * Is this item the page you are on?
  *
- * Prefix-matching on the segment boundary rather than plain equality, so that
- * `/runs/412` keeps Runs lit. Equality would leave the whole rail dark the
- * moment anyone opened a detail route, which reads as "you are nowhere".
- * `/` is exempt: every path starts with it, and a prefix rule would light Home
- * on every page in the app.
- *
- * `Projects` follows the same rule and stays lit inside `/projects/alpha/state`.
- * That is intended: the rail has no project rows any more, so the one row about
- * projects is the right answer to "where am I" anywhere under it.
+ * Prefix-matching on the segment boundary, so `/runs/412` keeps Runs lit (equality
+ * would leave the rail dark on detail routes). `/` is exempt: a prefix rule would
+ * light Home everywhere. `Projects` stays lit anywhere under `/projects/...`.
  */
 function isActive(pathname: string, path: string): boolean {
   if (path === "/") return pathname === "/";
@@ -64,10 +50,8 @@ function isActive(pathname: string, path: string): boolean {
 /**
  * What the item is called out loud, badge and dot included.
  *
- * `undefined` — no `aria-label` at all — for the ordinary case, so that the
- * name stays the label in the DOM and cannot drift away from the word on
- * screen. It is only when the item carries something the eye reads and the ear
- * would not that the name is written out.
+ * `undefined` (no `aria-label`) for the ordinary case, so the visible name stays
+ * the label. Only when the item carries something the ear would miss is it written out.
  */
 function spokenName(
   label: string,
@@ -86,16 +70,14 @@ const BADGE_NOUN: Record<NavBadge, string> = {
   chats: "unread",
   captures: "to answer",
 };
-// The count is `open_review_items` — proposals and shadow decisions both — so the noun is items.
+// The count is `open_review_items` — pending proposals only — and the noun stays items.
 const PROJECT_BADGE_NOUN = "items to review";
 
 /**
  * One project, as the switcher needs it.
  *
- * Deliberately not `ProjectSummary`: the switcher wants three fields and that
- * type has fifteen, and taking the whole thing would tie the sidebar to the
- * roster route's shape. What is here is what is drawn — the name, the dot, the
- * summons.
+ * Deliberately not `ProjectSummary`: that would tie the sidebar to the roster
+ * route's shape. What is here is what is drawn.
  */
 export interface ProjectNavEntry {
   /** The daemon's project id, which is also the name it is known by. */
@@ -139,9 +121,8 @@ const SWITCH_HINT = /mac|iphone|ipad/i.test(typeof navigator === "undefined" ? "
 /**
  * Whether a key press belongs to a field somebody is typing in.
  *
- * Ctrl+P is the browser's Print, so the switcher takes it everywhere — except
- * from a field that is not its own, where an editor may have a meaning for it
- * and taking it would be the switcher reaching into somebody else's control.
+ * Ctrl+P is the browser's Print, so the switcher takes it everywhere except from
+ * a field that is not its own, where an editor may have a meaning for it.
  */
 function typingElsewhere(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -181,15 +162,12 @@ function withMatch(name: string, query: string): ReactNode {
 /**
  * The open panel, mounted only while it is open.
  *
- * Mounting fresh is what resets it: every opening starts with an empty query and
- * the first row highlighted, without an effect that has to remember to clear
- * them.
+ * Mounting fresh resets it: every opening starts with an empty query and the
+ * first row highlighted.
  *
- * A combobox over a listbox, and not a `role="menu"`: the input keeps focus the
- * whole time, the highlighted row is announced through `aria-activedescendant`,
- * and the rows are still links — a middle click opens one, a hover shows where
- * it goes. Hover and the arrow keys move ONE highlight, because two marks on two
- * rows ("the pointer is here, the keyboard is there") leave Enter ambiguous.
+ * A combobox over a listbox, not a `role="menu"`: the input keeps focus, the
+ * highlighted row is announced through `aria-activedescendant`, and the rows are
+ * still links. Hover and arrow keys move ONE highlight, or Enter is ambiguous.
  */
 function SwitcherPanel({
   id,
@@ -399,36 +377,44 @@ function SwitcherPanel({
 }
 
 /**
- * The project switcher, in the slot the wordmark used to hold alone — and since
- * 2026-10-02 the one list of projects in the app's chrome.
- *
- * The rail used to carry the roster as rows of its own, shown or hidden by a
- * disclosure. That put a list whose length belongs to the daemon inside a list
- * of destinations whose length is ours: fifteen projects pushed Work and Pillars
- * off the bottom. The rail now has one `Projects` row, and this is where a
- * project is chosen — from anywhere, by pointer or by Ctrl+P and a few letters.
+ * The project switcher: the one list of projects in the app's chrome. The rail
+ * has a single `Projects` row (a daemon-sized roster in the nav pushed other
+ * destinations off the bottom); a project is chosen here, by pointer or Ctrl+P.
  */
 function ProjectSwitcher({
   projects,
   pathname,
+  collapsed,
   open,
   onOpenChange,
+  onExpand,
 }: {
   projects: ProjectNavEntry[] | undefined;
   pathname: string;
+  collapsed: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /**
+   * What the button does at icon width, where it is not a switcher at all.
+   *
+   * A 56px rail has no room for a panel, so the button becomes the way back out.
+   * Ctrl+P still works there: it expands the rail first.
+   */
+  onExpand: () => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const panelId = `${useId()}-switch`;
-  // At icon width the rail draws no switcher at all (the brand mark is the way back out), so a
-  // panel never hangs off a 56px strip.
-  const showing = open;
+  const showing = open && !collapsed;
 
   const here = projectOf(pathname);
   const hereMode = projects?.find((project) => project.id === here)?.mode;
   const name = here ?? "NucleOS";
+  // The mode in words where the menu only draws a dot — the button is the workspace's own line.
+  const modeNote = here === undefined ? undefined : hereMode === undefined ? "project" : modeWord(hereMode);
+  const count =
+    projects === undefined ? undefined : `${projects.length} ${projects.length === 1 ? "project" : "projects"}`;
+  const note = [modeNote, count].filter((part): part is string => part !== undefined).join(" · ");
 
   /*
     Closing on a press anywhere else, without a full-screen invisible overlay.
@@ -458,28 +444,55 @@ function ProjectSwitcher({
         ref={button}
         type="button"
         className="nav-switch-button"
-        aria-expanded={showing}
-        aria-controls={showing ? panelId : undefined}
+        /*
+          Two controls in one box, and the attributes say which one it currently
+          is. Collapsed it is not a disclosure at all, so it carries no
+          `aria-expanded` and no `aria-controls` — claiming to own a panel that
+          cannot open is worse than claiming nothing.
+        */
+        aria-expanded={collapsed ? undefined : showing}
+        aria-controls={collapsed || !showing ? undefined : panelId}
         /*
           Spelled out rather than left to the button's text, which would run the
-          small label into the name ("Project nucleos").
+          name into the note ("NucleOS the núcleo"). Collapsed there is no text at
+          all, and a button whose whole content is an `alt=""` image has no name.
         */
-        aria-label={`${name}: switch project`}
-        title={hereMode === undefined ? undefined : modeWord(hereMode)}
-        onClick={() => onOpenChange(!showing)}
+        aria-label={collapsed ? "Expand the sidebar" : `${name}: switch project`}
+        title={collapsed ? "Expand the sidebar" : undefined}
+        onClick={collapsed ? onExpand : () => onOpenChange(!showing)}
       >
-        <span className="nav-switch-text">
-          <span className="nav-switch-label-small">Project</span>
-          <span className="nav-switch-name">
-            {/*
-              The mode is a dot on its own tone, never a cyan anything: `--accent` is not spent on
-              state. Its word is the button's title.
-            */}
-            {hereMode === undefined ? null : <span className="nav-switch-dot" data-mode={hereMode} />}
-            {name}
-          </span>
+        {/*
+          The lead box: the mark on the núcleo, the project's initial inside one.
+          The mark is the one place in the rail the brand appears, and `--accent`
+          is never spent on state — so the mode inside a project is a dot in the
+          corner, on its own tone, and never a cyan anything.
+        */}
+        <span className="nav-switch-lead">
+          {here === undefined ? (
+            <LogoMark mode="static" size={24} label="" className="nav-switch-mark" />
+          ) : (
+            <>
+              <span className="nav-switch-initial">{here.charAt(0).toUpperCase()}</span>
+              {hereMode === undefined ? null : (
+                <span className="nav-switch-dot nav-switch-corner" data-mode={hereMode} />
+              )}
+            </>
+          )}
         </span>
-        <ChevronDown className="nav-switch-chevron" strokeWidth={1.5} aria-hidden="true" />
+        <span className="nav-switch-text">
+          <span className={here === undefined ? "nav-switch-name nav-switch-wordmark" : "nav-switch-name"}>{here === undefined ? (
+              <>
+                Nucle<span className="nav-switch-wordmark-os">OS</span>
+              </>
+            ) : (
+              name
+            )}
+          </span>
+          {note === "" ? null : <span className="nav-switch-note">{note}</span>}
+        </span>
+        <span className="nav-switch-cbox">
+          <ChevronsUpDown className="nav-switch-chevron" strokeWidth={1.5} aria-hidden="true" />
+        </span>
       </button>
 
       {showing ? <SwitcherPanel id={panelId} projects={projects} here={here} onClose={close} /> : null}
@@ -504,40 +517,30 @@ export interface SidebarProps {
   /**
    * The project roster, for the switcher — the one list of projects.
    *
-   * Passed in rather than fetched here, which is the same rule the badges follow
-   * and for the same reason: this component needs a router and nothing else, and
-   * that is what lets the entire rail be tested without a daemon.
-   *
-   * `undefined` — the roster has not answered — offers the núcleo and the
-   * footer, and says nothing about how many projects there are: the daemon has
-   * not spoken, and a sentence about what it did not say is a claim nobody
-   * measured.
+   * Passed in, not fetched: the rail needs only a router, so it tests without a
+   * daemon. `undefined` (roster not answered) offers the núcleo and footer and
+   * says nothing about how many projects exist.
    */
   projects?: ProjectNavEntry[];
   /**
    * Something in the machine wants looking at; System gets a dot.
    *
-   * A boolean and not the readout itself, because the rail draws a dot and has
-   * no business deciding what counts as trouble — `AppShell` reads the daemon's
-   * subsystem aggregate and answers that question there, where the query lives.
+   * A boolean: `AppShell` reads the daemon's subsystem aggregate and decides what
+   * counts as trouble; the rail only draws the dot.
    */
   systemAlert?: boolean;
   /**
    * The control that shares System's row — the notifications drawer, today.
    *
-   * A slot for the same reason `children` is one: the drawer needs live queries
-   * and this component needs a router and nothing else. Both halves of the row
-   * are drawn as marks only, with the word in the accessible name and the title.
+   * A slot because the drawer needs live queries. Both halves of the row are
+   * marks only, with the word in the accessible name and the title.
    */
   besideSystem?: ReactNode;
   /**
    * The pinned footer — connection line, budget, kill switch.
    *
-   * Passed in rather than built here so that this component stays a *navigation*
-   * component: it needs a router and nothing else, while the footer needs three
-   * live queries. That split is what lets the whole rail be tested without a
-   * daemon, and it keeps the pinning — the part that must never break — in one
-   * layout rule rather than spread across three components.
+   * Passed in so this stays a navigation component (router only, testable without
+   * a daemon) and the pinning lives in one layout rule.
    */
   children?: ReactNode;
 }
@@ -550,40 +553,26 @@ export interface SidebarProps {
  * every page, at any scroll position of the item list — so the scrolling region
  * is the groups alone and the footer is its sibling, not its last child.
  *
- * The drawing is the `dashboard-sidebar` paste, adopted 2026-09-05 after a
- * side-by-side lab: lucide icons at 16px, 13px rows, the switcher above the
- * scroll. Three of its decisions were NOT adopted, each for a measured reason:
+ * Drawing follows the `dashboard-sidebar` paste, except three deliberate
+ * departures:
  *
- *  - **The hidden scrollbar.** The paste sets `[&::-webkit-scrollbar]:hidden`
- *    and hides the overflow indicator on all three engines. With this app's
- *    26-row nav that left 314px and eight destinations unreachable with no sign
- *    they existed. The rail keeps its scrollbar and its fade at the cut.
- *  - **The neutral active fill.** The paste marks the current row with
- *    `bg-black/5` and hovers with `bg-black/5` — the same value, so in light
- *    mode the page you are on and the row under the pointer are indistinguishable.
- *    The accent bar stays.
- *  - **The shortcut chips and the Search row.** Both are real in the paste and
- *    neither is wired here: this app's palette is per-page, not rail-level.
- *    Drawing them would be an invented affordance, which is the one failure mode
- *    an adoption like this makes easy.
+ *  - **The hidden scrollbar** stays visible: hiding it left eight destinations
+ *    unreachable with no sign they existed. The fade at the cut stays too.
+ *  - **The neutral active fill** (`bg-black/5`, same as hover) is not used: in
+ *    light mode current and hovered rows would be indistinguishable. The accent
+ *    bar stays.
+ *  - **The shortcut chips and the Search row** are not drawn: the palette is
+ *    per-page, not rail-level, so they would be invented affordances.
  */
 export function Sidebar({ badges, urgentCapture, projects, systemAlert, besideSystem, children }: SidebarProps) {
   const [collapsed, setCollapsed] = useState(readCollapsed);
   /**
    * What is *drawn* at icon width, as opposed to what the rail is currently wide.
    *
-   * The two are the same except for the 240ms the rail spends closing, and that
-   * gap is the animation. `collapsed` is the answer to "which width", and it
-   * changes on the click; `iconsOnly` is the answer to "which layout", and on the
-   * way in it waits for the slide to finish. So the words are covered by a rail
-   * getting narrower — each row clips its own label — instead of being switched
-   * off in front of somebody while the rail is still wide around them.
-   *
-   * Opening does not wait: the layout comes back on the first frame and the
-   * widening uncovers it, which is the same effect run backwards.
-   *
-   * Both start from storage, so a rail that opens already shut has no lag to
-   * play: a transition needs a change, and there is none on the first paint.
+   * The two differ only for the 240ms the rail spends closing: `collapsed` flips
+   * on the click, `iconsOnly` waits for the slide to finish so labels are clipped
+   * by the narrowing rail, not switched off while it is still wide. Opening does
+   * not wait. Both start from storage, so a rail that opens shut has no lag.
    */
   const [iconsOnly, setIconsOnly] = useState(readCollapsed);
   const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -601,11 +590,10 @@ export function Sidebar({ badges, urgentCapture, projects, systemAlert, besideSy
   /**
    * Ctrl+P (Cmd+P) opens the switcher from anywhere in the window.
    *
-   * `preventDefault` is not optional: unhandled, the chord is Print. A collapsed
-   * rail is expanded first — the panel hangs off the open rail's button — and
-   * the icons-only layout comes off on the same render, so the panel can mount
-   * at once. `defaultPrevented` lets anything that already answered the chord
-   * keep it, which is the same courtesy the palette's Ctrl+K extends.
+   * `preventDefault` is required: unhandled, the chord is Print. A collapsed rail
+   * is expanded first (the panel hangs off the open rail's button) and the
+   * icons-only layout comes off on the same render. `defaultPrevented` lets
+   * anything that already answered the chord keep it, like the palette's Ctrl+K.
    */
   useEffect(() => {
     function onKey(event: globalThis.KeyboardEvent) {
@@ -627,13 +615,10 @@ export function Sidebar({ badges, urgentCapture, projects, systemAlert, besideSy
   /**
    * The end of the slide, which is when the icons-only layout is allowed in.
    *
-   * Read from the event rather than timed against the CSS, so the two cannot
-   * drift apart — and `reduce`d motion, where `base.css` cuts the duration to
-   * 0.01ms, arrives here on the very next frame rather than not at all.
-   *
-   * Both guards earn their place: `currentTarget` because a transition inside the
-   * rail — a row taking its hover colour — bubbles through here, and `width`
-   * because it is the one property whose ending means the rail has arrived.
+   * Read from the event, not timed against the CSS, so they cannot drift apart
+   * (reduced motion cuts the duration to 0.01ms in `base.css`). Both guards
+   * matter: inner transitions (row hover colour) bubble here, and only `width`
+   * ending means the rail has arrived.
    */
   function onSlideEnd(event: TransitionEvent<HTMLElement>) {
     if (event.target !== event.currentTarget || event.propertyName !== "width") return;
@@ -643,15 +628,10 @@ export function Sidebar({ badges, urgentCapture, projects, systemAlert, besideSy
   /**
    * The net under `transitionend`, for the places where transitions do not run.
    *
-   * A transition that never starts never ends, and then the rail would sit at
-   * 56px wearing its open layout for ever — labels clipped to nothing, no way to
-   * tell it is shut. That is a worse failure than a missing animation, and it is
-   * not hypothetical: it is exactly what jsdom does, and what a browser does for
-   * a duration of a flat zero.
-   *
-   * Longer than the slide on purpose. This is a fallback, not the mechanism —
-   * when the event arrives it has already set the state, this effect sees the two
-   * agree, and the timer is cleared without firing.
+   * A transition that never starts never ends, leaving a 56px rail wearing its
+   * open layout (labels clipped to nothing). jsdom and zero durations do exactly
+   * that. Longer than the slide on purpose: a fallback, cleared unfired when the
+   * event already set the state.
    */
   useEffect(() => {
     if (collapsed === iconsOnly) return;
@@ -662,14 +642,11 @@ export function Sidebar({ badges, urgentCapture, projects, systemAlert, besideSy
   /**
    * Keyboard handling for the whole rail, in one place.
    *
-   * Arrow keys walk the items and wrap; Home and End jump to the ends. Enter
-   * navigates — and takes the navigation itself rather than letting the anchor's
-   * default do it, because the two would otherwise both fire and the router
-   * would see the same destination twice.
+   * Arrow keys walk and wrap; Home/End jump. Enter navigates itself instead of
+   * leaving it to the anchor default, or the router would see it twice.
    *
-   * Scoped to `[data-nav-path]`, which the switcher's links deliberately do not
-   * carry: a menu that is open has its own up-and-down, and rows that walked
-   * into the rail behind it would leave focus somewhere the reader cannot see.
+   * Scoped to `[data-nav-path]`, which the switcher's links deliberately lack: an
+   * open menu has its own arrows, and focus must not walk into the rail behind it.
    */
   function handleKeyDown(event: KeyboardEvent<HTMLElement>) {
     const focused = (event.target as HTMLElement).closest<HTMLElement>("[data-nav-path]");
@@ -762,52 +739,39 @@ export function Sidebar({ badges, urgentCapture, projects, systemAlert, besideSy
       onTransitionEnd={onSlideEnd}
     >
       <div className="nav-brand">
-        <div className="nav-brand-row">
-          {/*
-            The brand: the logo (static, the mark and nothing moving) and the wordmark in the accent,
-            B2's one spend of it on text. Collapsed, the mark is the way back out, so a second arrow
-            beside it would be a duplicate control in the one place with no room for it.
+        <ProjectSwitcher
+          projects={projects}
+          pathname={pathname}
+          collapsed={iconsOnly}
+          open={switcherOpen}
+          onOpenChange={setSwitcherOpen}
+          onExpand={toggleCollapsed}
+        />
+        {/*
+          Only on the way in, and that is the whole of the change: collapsed, the
+          mark above is the way back out, so a second arrow beside it would be a
+          duplicate control in the one place with no room for it — and the row
+          keeps exactly the height it had, which is what stops the rail's rows
+          from shifting under the pointer when the state changes.
 
-            A raw button rather than the `Button` primitive: this is chrome for the rail itself,
-            sized to the rail, and `Button` deliberately refuses a className so that nothing can
-            quietly grow a fourteenth variant. No `aria-pressed`: two controls, each doing one thing.
-          */}
-          {iconsOnly ? (
-            <button
-              type="button"
-              className="nav-brand-expand"
-              onClick={toggleCollapsed}
-              aria-label="Expand the sidebar"
-              title="Expand the sidebar"
-            >
-              <LogoMark mode="static" size={30} label="" className="nav-brand-mark" />
-            </button>
-          ) : (
-            <>
-              <LogoMark mode="static" size={34} label="" className="nav-brand-mark" />
-              <span className="nav-brand-text">
-                <b className="nav-brand-name">NucleOS</b>
-                <small className="nav-brand-note">{DAEMON_NAME}</small>
-              </span>
-              <button
-                type="button"
-                className="nav-collapse"
-                onClick={toggleCollapsed}
-                aria-label="Collapse the sidebar to icons"
-                title="Collapse the sidebar to icons"
-              >
-                <PanelLeftClose className="nav-collapse-icon" strokeWidth={1.5} aria-hidden="true" />
-              </button>
-            </>
-          )}
-        </div>
+          A raw button rather than the `Button` primitive: this is chrome for the
+          rail itself, sized to the rail, and `Button` deliberately refuses a
+          className so that nothing can quietly grow a fourteenth variant.
+
+          No `aria-pressed`. This is no longer one toggle in two states but two
+          controls, each of which does one thing, and a pressed state on a button
+          that disappears when pressed says nothing anybody can use.
+        */}
         {iconsOnly ? null : (
-          <ProjectSwitcher
-            projects={projects}
-            pathname={pathname}
-            open={switcherOpen}
-            onOpenChange={setSwitcherOpen}
-          />
+          <button
+            type="button"
+            className="nav-collapse"
+            onClick={toggleCollapsed}
+            aria-label="Collapse the sidebar to icons"
+            title="Collapse the sidebar to icons"
+          >
+            <PanelLeftClose className="nav-collapse-icon" strokeWidth={1.5} aria-hidden="true" />
+          </button>
         )}
       </div>
 
@@ -836,12 +800,9 @@ export function Sidebar({ badges, urgentCapture, projects, systemAlert, besideSy
           {besideSystem}
         </div>
         {/*
-          The rule moved out of here on 2026-09-05 and into the slot below.
-          It used to sit between System and everything else, which read as "the
-          first row, then the rest" — but the break that matters in this footer
-          is between the things you can go to or read and the one control that
-          stops the machine. Only whoever fills the slot knows where that break
-          falls, so the slot draws it.
+          The divider lives in the slot: the break that matters is between the
+          things you read and the control that stops the machine, and only the
+          slot's filler knows where it falls.
         */}
         {children}
       </div>

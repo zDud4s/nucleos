@@ -226,7 +226,7 @@ pub fn front_with(
                 .map(|row| (row.id, row.efforts)),
         )
         .collect();
-    // Design §8's inter-provider filter is not applied here: a list built once at start would go
+    // The inter-provider filter is not applied here: a list built once at start would go
     // stale. `resolve` subtracts `engines_without_headroom_now()` from the primary and the
     // alternates on every launch. `others` above keeps every engine, so an explicit pin still
     // reaches a blocked one.

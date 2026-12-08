@@ -71,7 +71,8 @@ describe("the accounts view", () => {
     serve([account()]);
     renderWithQuery(<AccountsView />);
     expect(await screen.findByText("Work")).toBeTruthy();
-    expect(screen.getByText("Claude")).toBeTruthy();
+    // The group heading and the card's own engine tag.
+    expect(screen.getAllByText("Claude").length).toBeGreaterThan(0);
     expect(screen.getByText("42%")).toBeTruthy();
     expect(screen.getByText("10%")).toBeTruthy();
     expect(screen.getByText("2 live sessions")).toBeTruthy();

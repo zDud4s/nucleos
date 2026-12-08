@@ -137,7 +137,7 @@ describe("applyUpdate", () => {
     expect(mocks.relaunch).toHaveBeenCalled();
   });
 
-  /** The plan's test: an update waits for running work, says on what, and "Update now" ends the wait. */
+  /** An update waits for running work, says on what, and "Update now" ends the wait. */
   it("an_update_waits_for_running_work_and_can_be_forced", async () => {
     const busy = readiness({ live_runs: 1, waiting_on: [{ run_id: 7, chat_id: "c1" }] });
     mocks.apiFetch.mockImplementation(async (path: string) => {

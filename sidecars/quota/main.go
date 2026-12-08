@@ -9,7 +9,7 @@
 // It handles the owner's Claude token for the length of one outbound request and never writes it
 // anywhere — see package claude. That is the whole reason the token does not live in NucleOS's own
 // credential store: we read another application's credential at the point of use rather than taking
-// custody of it (design D2).
+// custody of it.
 package main
 
 import (

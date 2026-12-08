@@ -12,6 +12,9 @@ impl VerifyConfig {
         if self.capacity < 1 {
             return Err("capacity must be at least 1".to_string());
         }
+        if self.max_concurrent_units < 1 {
+            return Err("max_concurrent_units must be at least 1".to_string());
+        }
         if self.aging_seconds < 1 {
             return Err("aging_seconds must be at least 1".to_string());
         }
@@ -106,6 +109,7 @@ mod tests {
         round_trip::<Pins>();
         round_trip::<crate::automations::Automations>();
         round_trip::<crate::browser::local_origins::BrowserProject>();
+        round_trip::<crate::engines::choice::RoleMap>();
     }
 
     #[test]
@@ -115,13 +119,20 @@ mod tests {
 
     #[test]
     fn verify_check_refuses_each_zero() {
-        let cases: [(VerifyConfig, &str); 5] = [
+        let cases: [(VerifyConfig, &str); 6] = [
             (
                 VerifyConfig {
                     capacity: 0,
                     ..VerifyConfig::default()
                 },
                 "capacity must be at least 1",
+            ),
+            (
+                VerifyConfig {
+                    max_concurrent_units: 0,
+                    ..VerifyConfig::default()
+                },
+                "max_concurrent_units must be at least 1",
             ),
             (
                 VerifyConfig {

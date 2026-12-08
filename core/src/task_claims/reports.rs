@@ -1,4 +1,4 @@
-//! Reports on a ticket (spec 2026-11-06-tickets-globais): a problem is reported first and the same key
+//! Reports on a ticket: a problem is reported first and the same key
 //! adds one more report to the same ticket. `store` re-exports [`report`] so callers keep one path.
 
 use super::store::{
@@ -69,6 +69,12 @@ pub async fn report(
                 insert_open(&mut tx, project_id, &reported, now).await?,
                 true,
             )
+        }
+        Some(row)
+            if row.parked_at.is_some()
+                && matches!(reporter, Reporter::Holder(h) if h.kind == HolderKind::Session) =>
+        {
+            return Err(super::report_gate::session_refusal());
         }
         Some(row) if row.status == Status::Probing => {
             return Err(sqlx::Error::Protocol(

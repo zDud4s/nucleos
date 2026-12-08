@@ -6,10 +6,8 @@
  * **Nothing here knows what a module is.** It takes names and pairs and returns coordinates, which
  * is why the same code lays out files inside a community and items inside a file.
  *
- * The first version of this feature counted edge crossings and stopped there. Measured afterwards
- * over this repository, that picture had 8% of its edges near-vertical and was four times wider
- * than it was tall — zero crossings and still unreadable, because crossings are necessary and
- * nowhere near sufficient. Three things here are answers to that measurement:
+ * Crossings are necessary but nowhere near sufficient for readability (a zero-crossing picture was
+ * four times wider than tall with 8% of edges near-vertical). Three things here answer that:
  *
  * - Layering is width-bounded rather than shortest. Longest-path layering minimises height, and
  *   minimising height is the same as maximising width.
@@ -69,10 +67,8 @@ export interface Layout {
 /**
  * A long identifier over two lines, split at the separator nearest the middle.
  *
- * Measured across the núcleo: names are 14 characters at the median but 56 at the ninth decile,
- * and wrapping them takes 34% off the total width of every box in the drawing. A row a third
- * narrower is a row that fits on the screen. `Type::method` splits at the colons, which is where
- * a reader's eye already breaks it.
+ * Names are 14 characters at the median but 56 at the ninth decile, and wrapping takes 34% off the
+ * total box width. `Type::method` splits at the colons, where a reader's eye already breaks it.
  */
 export function wrap(label: string): string[] {
   const colons = label.indexOf("::");
@@ -338,17 +334,11 @@ export function orderRows(
 /**
  * Brandes–Köpf horizontal coordinate assignment.
  *
- * The obvious method places one row at a time, each node asking for the median of the neighbours in
- * *one* adjacent row. A node pulled left by its parents and right by its children lands on a
- * compromise, and an edge crossing five layers bends at every one of them. Measured over this
- * repository, 53% of segments were crooked and 73% of those were the bends of a long edge.
- *
- * This works the other way round. It builds vertical **blocks** — chains of nodes given exactly the
- * same x — and gives chains of bends priority when forming them, so a long edge becomes one
- * straight line. Four layouts are computed (aligning up and down, packing left and right) and each
- * node keeps the average of the middle two, so no single direction drags the picture. Measured
- * again afterwards: near-vertical segments went from 33% to 65%, and every bend of a long edge came
- * out exactly straight.
+ * Placing one row at a time (median of the neighbours in *one* adjacent row) makes an edge crossing
+ * five layers bend at every one of them. This builds vertical **blocks** (chains of nodes given
+ * exactly the same x) and gives chains of bends priority, so a long edge becomes one straight line.
+ * Four layouts are computed (aligning up and down, packing left and right) and each node keeps the
+ * average of the middle two, so no single direction drags the picture.
  *
  * Follows Brandes and Köpf, *Fast and Simple Horizontal Coordinate Assignment* (2002). Node widths
  * vary here, so the minimum separation is computed per pair rather than being a constant.
@@ -563,10 +553,9 @@ export function assignX(
     out.set(node, (values[1] + values[2]) / 2);
   }
 
-  // Each of the four layouts keeps its boxes apart, and the average of four does not have to: a box
-  // can take its middle two values from runs 1 and 2 while its neighbour takes them from 3 and 4,
-  // and then the two averages are order statistics of different layouts with nothing between them.
-  // Measured over the núcleo it happened twice. One pass per row pushes only the box that overlaps.
+  // Each of the four layouts keeps its boxes apart, but the average of four does not have to: a box
+  // can take its middle two values from runs 1 and 2 while its neighbour takes them from 3 and 4.
+  // One pass per row pushes only the box that overlaps.
   for (const row of base) {
     for (let i = 1; i < row.length; i += 1) {
       const left = row[i - 1];
@@ -590,10 +579,8 @@ export function layout(
   maxWidth = 6,
   labelOf: (id: string) => string = (id) => id,
 ): Layout {
-  // Sorted before anything reads them, so the same graph always draws the same way. Left in the
-  // order they were found, the depth-first search below visits children differently from one call
-  // to the next and the picture shifts without the code having changed — the kind of instability
-  // that makes a reader distrust a diagram they cannot see a reason for.
+  // Sorted before anything reads them, so the same graph always draws the same way (the
+  // depth-first search below would otherwise visit children in a different order per call).
   links = [...links].sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
   const back = backEdges(names, links);
   const seen = new Set<string>();
@@ -604,8 +591,8 @@ export function layout(
     const from = turned ? link.to : link.from;
     const to = turned ? link.from : link.to;
     // Either orientation being a back edge makes this pair part of a cycle. A two-cycle
-    // collapses to one surviving link, and it is the one that was *not* turned around — so
-    // asking only about the direction that survived would report no cycle at all.
+    // collapses to the link that was *not* turned around, so asking only about the surviving
+    // direction would report no cycle.
     const reversed = turned || back.has(key(link.to, link.from));
     if (from === to || seen.has(key(from, to))) continue;
     seen.add(key(from, to));
@@ -616,8 +603,8 @@ export function layout(
   const { segments: pieces, bends } = withBends(rank, forward);
   const { rows, crossings } = orderRows(rank, pieces, names, bends);
 
-  // Sized by what the box says, not by what it is called. Two files in different folders can
-  // share a name, so the identity has to be the path — and a path is not what fits in a box.
+  // Sized by what the box says, not by its id: two files in different folders can share a name,
+  // so the identity is the path, which is not what fits in a box.
   const widths = new Map<string, number>();
   for (const name of names) widths.set(name, widthOf(labelOf(name)));
   for (const bend of bends) widths.set(bend, DUMMY_W);

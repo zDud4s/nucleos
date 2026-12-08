@@ -6,7 +6,7 @@ The núcleo library crate (`nucleos-core`), with its binary in the `nucleos-daem
 secrets access, sidecar supervision, and the CLI-wrap agent loop. Entrypoint: `src/main.rs`
 (pure startup orchestration — no domain logic of its own).
 
-**Foundation status: complete.** Every module in spec §3.2's map is implemented and green:
+**Foundation status: complete.** Every module in the module map is implemented and green:
 `cargo test -p nucleos-core --lib` = 1128 passed + 3 ignored (the ignored ones touch the real OS Credential
 Manager / Task Scheduler; run with `-- --include-ignored` on an interactive desktop session).
 > A count in a document is a claim that goes stale without anybody editing it — this line read
@@ -14,11 +14,11 @@ Manager / Task Scheduler; run with `-- --include-ignored` on an interactive desk
 > Treat it as the order of magnitude it is, and `cargo test -p nucleos-core --lib` (plus `-p nucleos-app`, `-p nucleos-daemon`) as the authority.
 
 
-## Module map — the structural invariant (spec §3.2)
+## Module map — the structural invariant
 
 The module map (one row per `.rs` file; the contract, not a snapshot) lives in `core/MODULE_MAP.md`, a large file: Grep it for the module or file you need and never read it whole. A new module needs a row there.
 
-## Autopilot extends, it does NOT restructure (spec §3.2 / §9)
+## Autopilot extends, it does NOT restructure
 
 The next pillar ADDS modules; it must not rewrite the map above. The seams are already in place —
 build against them, don't reshape them:
@@ -34,6 +34,13 @@ build against them, don't reshape them:
 - **New tables** (`feed`, `proposals`, `budget_ledger`, …) → a new numbered migration under
   `migrations/` **and a new domain module each, owning its own SQL** (the `runs.rs` pattern) — never
   bloat `storage.rs`, which stays table-agnostic.
+- **Data backfills** → **migrations carry DDL only; data backfills go through the background backfill
+  runner with a done marker.** A migration never `UPDATE`s / `DELETE`s / `INSERT … SELECT`s existing
+  rows (it holds the write lock at startup). Register the fill with
+  `backfill::register(name, batch_fn)` (`backfill.rs`): `batch_fn(pool)` does one bounded, idempotent
+  batch and returns the rows handled (`Ok(0)` = finished); `main` runs it on a task after
+  `storage::open` in batches with a yield and retry on busy, and writes the `backfills` marker
+  (migration 0375). `scripts/check_invariants.py` flags new migrations (> 0358) with data statements.
 - **New cross-cutting deps** → add a field to `state.rs`'s `AppState`, nowhere else.
 
 Rule of thumb: a new concern = a new file (+ its migration), wired in `main.rs` and routed in
@@ -90,10 +97,10 @@ Three rules, each with a worked example in the tree:
 ## Constraints
 
 - **This crate is the ONLY writer of SQLite.** Sidecars never open the DB file — they talk to the local HTTP API.
-- **Wrap the existing agent CLI; never reimplement the agent loop** (spec §3.1).
+- **Wrap the existing agent CLI; never reimplement the agent loop**.
 - **Secrets go through the OS Credential Manager** (`secrets.rs`) — no own crypto, no plaintext secrets
   on disk (the daemon token included, since Chunk 1 Task 5).
-- Bind the local API to **localhost** and guard it with the bearer token (spec §3.3–§3.4).
+- Bind the local API to **localhost** and guard it with the bearer token.
 
 ## Commands
 

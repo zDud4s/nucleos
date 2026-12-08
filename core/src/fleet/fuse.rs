@@ -30,8 +30,8 @@ pub struct FusedNode {
     pub transcript_source: Option<usize>,
     /// Registry index of `daemon_runs` when it sighted this node. For a terminal run that did not
     /// succeed, the hub appends one `Error` line carrying the run status to a node whose lines come
-    /// from a native adapter (contract amendment 1): hub appends — `Book::error_jobs` (Task 10) and
-    /// `FleetHub::read_errors` (Task 14). A `Sighting` carries no run status, so the hub gets it by
+    /// from a native adapter: hub appends — `Book::error_jobs` and
+    /// `FleetHub::read_errors`. A `Sighting` carries no run status, so the hub gets it by
     /// reading the daemon source's own last line.
     pub daemon_source: Option<usize>,
 }
@@ -72,7 +72,7 @@ pub(crate) fn is_live(state: NodeState) -> bool {
     matches!(state, NodeState::Busy | NodeState::Idle)
 }
 
-/// Rule 1 and amendment 1: equal keys merge. `run_id`, `stop`, the cost, and (the run is the
+/// Rule 1: equal keys merge. `run_id`, `stop`, the cost, and (the run is the
 /// authoritative liveness) `state` and `ended_at` come from the daemon sighting when there is one;
 /// label, role, model, project and `started_at` come from the first non-daemon sighting, with the
 /// daemon's own as the fallback when it is the only one.
@@ -131,7 +131,7 @@ fn merge(members: &[Member<'_>]) -> Merged {
     }
 }
 
-/// Rules 2 and 3 and amendment 2. Candidates are tried level by level: native parents first, then
+/// Rules 2 and 3. Candidates are tried level by level: native parents first, then
 /// each edge list in registry order, and inside a list in the order the source gave them (an edge
 /// source may emit several candidates per child; the first that survives wins, so the list order
 /// is the source's precedence and is NOT sorted). A candidate is dropped when the child already
@@ -227,6 +227,8 @@ fn build(
             done_omitted: 0,
             project: m.project.clone(),
             run_id: m.run_id,
+            // A run with no engine session is keyed under the `daemon` harness by its run id.
+            engine_session_id: (m.key.harness != "daemon").then(|| m.key.native_id.clone()),
             // Rule 4.
             capabilities: Capabilities {
                 stop: m.can_stop && is_live(state),
@@ -774,5 +776,38 @@ mod tests {
         assert_eq!(node(&fused, "claude-code:s").last_activity_at, at(30));
         let ids: Vec<_> = fused.nodes.iter().map(|n| n.node.id.as_str()).collect();
         assert_eq!(ids, ["claude-code:a", "claude-code:s"]);
+    }
+
+    #[test]
+    fn engine_and_thread_are_reported() {
+        let codex = sighting("codex-cli", "thread-1");
+        let mut run_row = sighting("codex-cli", "thread-1");
+        run_row.run_id = Some(4);
+        let orphan = sighting("daemon", "run-5");
+        let fused = run(
+            vec![
+                ("codex_cli", vec![codex]),
+                (DAEMON_RUNS_SOURCE, vec![run_row, orphan]),
+            ],
+            vec![],
+        );
+        let n = node(&fused, "codex-cli:thread-1");
+        assert_eq!(n.node.harness, "codex-cli");
+        assert_eq!(n.node.engine_session_id.as_deref(), Some("thread-1"));
+        assert_eq!(node(&fused, "daemon:run-5").node.engine_session_id, None);
+    }
+
+    #[test]
+    fn a_codex_tree_node_appears_under_its_parent_in_fleet() {
+        let root = sighting("claude-code", "root");
+        let child = sighting("codex-cli", "t1");
+        let fused = run(
+            vec![("claude_code", vec![root, child])],
+            vec![vec![edge(("codex-cli", "t1"), ("claude-code", "root"))]],
+        );
+        let n = node(&fused, "codex-cli:t1");
+        assert_eq!(n.node.parent_id.as_deref(), Some("claude-code:root"));
+        assert_eq!(n.node.root_id, "claude-code:root");
+        assert_eq!(n.node.depth, 1);
     }
 }

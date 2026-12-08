@@ -1,6 +1,6 @@
-//! The pipeline routes (`/analytics/pipeline`, `/projects/{id}/analytics/pipeline`, spec
-//! analytics-pipeline §5.2): `/analytics`' `days` rules and errors, one JSON per request whose
-//! blocks carry their own errors (D5), so the only refusals here are the 400 and the 404.
+//! The pipeline routes (`/analytics/pipeline`, `/projects/{id}/analytics/pipeline`): `/analytics`'
+//! `days` rules and errors, one JSON per request whose blocks carry their own errors, so the only
+//! refusals here are the 400 and the 404.
 
 use super::analytics::{DaysQuery, Refusal, known_project, window_of};
 use super::*;

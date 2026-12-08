@@ -1,6 +1,6 @@
-//! Outbox acknowledgement handling: ack, renew and the thread fallback (Anexo D D.10.2, section 6.2).
+//! Outbox acknowledgement handling: ack, renew and the thread fallback.
 //!
-//! `attempts` is not touched here: it was counted when the action was leased (Q6). A retryable
+//! `attempts` is not touched here: it is counted when the action is leased. A retryable
 //! failure puts the same row back to `pending` with a later `due_at`; the tenth delivery without an
 //! `ok` is permanent.
 //!
@@ -17,6 +17,7 @@ use super::{Class, FailReason, NewAction, Subject, enqueue, stamp, wake};
 use crate::channels::contract::{self, Button, ConversationKey, MAX_RETRY_AFTER_MS, OutPart};
 use crate::channels::registry;
 use crate::channels::strings::{self, Text};
+use crate::channels::topics::lifecycle::{self, Lost};
 use crate::state::AppState;
 
 /// Deliveries allowed without an `ok`.
@@ -119,7 +120,7 @@ pub async fn ack(
     now: DateTime<Utc>,
 ) -> sqlx::Result<Option<Acked>> {
     let stamped = stamp(now);
-    let mut tx = state.pool.begin().await?;
+    let mut tx = crate::storage::begin_write(&state.pool).await?;
     type OutboxRow = (
         String,
         i64,
@@ -131,7 +132,7 @@ pub async fn ack(
         i64,
     );
     let row: Option<OutboxRow> = sqlx::query_as(
-        "SELECT state, attempts, conversation, action, payload, class, subject, lease_generation \
+        "SELECT state, attempts, conversation, COALESCE(verb, action), payload, class, subject, lease_generation \
              FROM channel_outbox WHERE id = ? AND channel = ?",
     )
     .bind(id)
@@ -174,8 +175,19 @@ pub async fn ack(
         }));
     }
 
-    let outcome_state = match decide(ack, attempts, now, class == Class::Progress.as_str()) {
+    let creation = action == "create_topic";
+    let decision = match decide(ack, attempts, now, class == Class::Progress.as_str()) {
+        // A creation that names no thread created nothing we can address.
+        Decision::Done(refs) if creation && refs.first().is_none_or(|r| r.is_empty()) => {
+            Decision::Fail(FailReason::Adapter("no_thread_id".to_string()))
+        }
+        decision => decision,
+    };
+    let outcome_state = match decision {
         Decision::Done(refs) => {
+            if creation && let Some(thread) = refs.first() {
+                lifecycle::created(&mut tx, channel, &conversation, &payload, thread).await?;
+            }
             let refs =
                 serde_json::to_string(&refs).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
             sqlx::query(
@@ -210,7 +222,26 @@ pub async fn ack(
             .bind(id)
             .execute(&mut *tx)
             .await?;
-            if reason == FailReason::Adapter(THREAD_NOT_FOUND.to_string())
+            if creation {
+                let why = reason.to_text();
+                lifecycle::creation_failed(&mut tx, state, channel, &payload, &why, now).await?;
+            } else if reason == FailReason::Adapter(THREAD_NOT_FOUND.to_string())
+                // A lost category topic has its own re-route; the rest is a project thread.
+                && !lifecycle::topic_lost(
+                    &mut tx,
+                    state,
+                    &Lost {
+                        channel,
+                        id,
+                        conversation: &conversation,
+                        action: &action,
+                        payload: &payload,
+                        class: &class,
+                        subject: subject.as_deref(),
+                    },
+                    now,
+                )
+                .await?
                 && class != Class::Progress.as_str()
             {
                 fall_back(
@@ -772,7 +803,8 @@ mod tests {
             .map(|a| match &a.action {
                 contract::OutAction::Send { id, .. }
                 | contract::OutAction::Edit { id, .. }
-                | contract::OutAction::AnswerAction { id, .. } => *id,
+                | contract::OutAction::AnswerAction { id, .. }
+                | contract::OutAction::CreateTopic { id, .. } => *id,
             })
             .collect();
         assert_eq!(ids, vec![other_next]);
@@ -869,6 +901,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_capability_does_not_fall_back() {
+        let state = crate::channels::testkit::state().await;
+        let id = push(&state).await;
+        deliver(&state, at(0)).await;
+
+        let got = settle(
+            &state,
+            id,
+            failed(false, None, "unsupported_capability"),
+            at(1),
+        )
+        .await;
+        assert_eq!(got, outcome(ActionState::Failed, false));
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channel_outbox")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
     async fn a_permanent_failure_without_fallback_just_fails() {
         let state = crate::channels::testkit::state().await;
         let id = push(&state).await;
@@ -921,7 +974,7 @@ mod tests {
         assert_eq!(row(&state.pool, b).await.0, "done");
     }
 
-    /// rel-channels#1: A's lease expires, B leases the row again, then A's late retryable failure
+    /// A's lease expires, B leases the row again, then A's late retryable failure
     /// arrives. It carries A's generation, so it is ignored and the row stays leased by B.
     #[tokio::test]
     async fn a_late_ack_of_an_expired_lease_does_not_repend_the_released_row() {

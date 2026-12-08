@@ -1,6 +1,5 @@
-//! Brings the settings of an already wired project up to date when the daemon starts. Without it a
-//! hook added to `wire_hook` reaches a project only when someone happens to press a door that wires
-//! it, and until then the project silently goes without.
+//! Brings the settings of an already wired project up to date when the daemon starts, so a hook
+//! added to `wire_hook` does not wait for someone to re-wire the project.
 
 use std::path::Path;
 
@@ -14,8 +13,7 @@ use super::{
 /// that switched hooks off or wired them only in its private `settings.local.json`.
 pub fn refresh_wired_hooks(dir: &Path) -> Result<bool, String> {
     let config = crate::engines::unit_config::unit_config_dir(dir);
-    // The unit's own settings file is where `wire_classifier_hook` writes; the tree's copy is
-    // still honoured for a project wired before the hook left the tree.
+    // The unit's settings file is where `wire_classifier_hook` writes; the tree's copy is also honoured.
     let names_our_hook = [
         crate::engines::unit_config::settings_file(&config),
         dir.join(".claude").join("settings.json"),
@@ -31,11 +29,9 @@ pub fn refresh_wired_hooks(dir: &Path) -> Result<bool, String> {
 
 /// Brings every project this daemon has wired up to the current hook: the script and the timeouts.
 ///
-/// Run at boot. A project wired before a change keeps its old script and its old `timeout` until
-/// something rewrites them, and a project nobody opens again would keep a hook the CLI cuts off at
-/// an hour while the daemon waits a month. Only projects `classifier_hook_is_wired` already
-/// recognises are touched, so a project that never had the hook, or switched hooks off, gains
-/// nothing. Returns how many were rewritten; one that cannot be is logged and skipped.
+/// Run at boot. Only projects `classifier_hook_is_wired` already recognises are touched, so a
+/// project that never had the hook, or switched hooks off, gains nothing. Returns how many were
+/// rewritten; one that cannot be is logged and skipped.
 pub async fn rewire_wired_projects(pool: &sqlx::SqlitePool) -> sqlx::Result<usize> {
     let roots = sqlx::query_scalar::<_, String>(
         "SELECT project_root FROM autopilot_state WHERE project_root IS NOT NULL",
@@ -64,9 +60,8 @@ pub async fn rewire_wired_projects(pool: &sqlx::SqlitePool) -> sqlx::Result<usiz
 }
 
 /// Whether `dir` was wired before the current hook timeout, so it needs wiring again. A settings
-/// file this cannot read counts as no: `wire_hook` would refuse it anyway. Asking first is what
-/// keeps a current folder untouched: rewriting the script while a hook of another conversation is
-/// reading it would break that hook, and a project tracking these files would show a diff.
+/// file this cannot read counts as no. Asking first keeps a current folder untouched: rewriting
+/// the script while another conversation's hook reads it would break that hook.
 pub fn classifier_hook_timeout_is_short(dir: &Path) -> bool {
     let config = crate::engines::unit_config::unit_config_dir(dir);
     [

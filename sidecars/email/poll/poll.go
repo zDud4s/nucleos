@@ -136,10 +136,8 @@ func lastSeen(cursor *daemon.Cursor) uint32 {
 // StrictlyAbove drops uids the cursor has already passed.
 //
 // IMAP's `n:*` range always matches the highest message in the mailbox, even when nothing sits
-// above `n` — so a caught-up mailbox answers a search for "anything after 8239" with message 8239
-// itself. The núcleo's dedup already absorbed that, but silently: every poll reported one message
-// to read and zero delivered, which made "nothing new" unreachable in the log and turned the line
-// that distinguishes a healthy poll from a broken one into noise.
+// above `n`, so a caught-up mailbox answers "anything after 8239" with message 8239 itself.
+// Dropping it keeps "nothing new" visible in the log.
 func StrictlyAbove(uids []imapv2.UID, lastUID uint32) []imapv2.UID {
 	kept := make([]imapv2.UID, 0, len(uids))
 	for _, uid := range uids {
@@ -192,9 +190,8 @@ func Once(conn Session, client Deliverer, target Target) error {
 		return err
 	}
 	if len(uids) == 0 {
-		// Said out loud, every time. A poll that finds nothing used to be silent, which made
-		// silence mean both "connected, nothing new" and "never connected at all" — and those are
-		// the two things a person setting this up most needs to tell apart.
+		// Logged every time, so silence never has to mean both "connected, nothing new" and "never
+		// connected at all".
 		log.Printf("email: %s has nothing new above uid %d", target.Mailbox, lastSeen(cursor))
 		return nil
 	}

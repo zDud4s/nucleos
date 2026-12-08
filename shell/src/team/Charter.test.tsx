@@ -337,7 +337,7 @@ describe("Charter - staff", () => {
 
 describe("Charter - the drift guard", () => {
   it("asks when the re-read differs from the seed in a field nobody was editing", async () => {
-    // 09:41 seeded with two; 09:52 a recruit is hired on the Decisions tab.
+    // Seeded with two; a recruit is then hired on the Decisions tab.
     const after = teamView({ members: ["controller", "auditor", "tax-analyst"] });
     await renderCharter(teamView(), { later: after });
 
@@ -400,7 +400,7 @@ describe("Charter - the drift guard", () => {
     const after = teamView({ members: ["controller", "auditor", "tax-analyst"] });
     await renderCharter(teamView(), { later: after });
 
-    // Staff is a list of checkboxes now: untick everybody but the controller.
+    // Untick everybody but the controller.
     fireEvent.click(await screen.findByRole("checkbox", { name: /auditor/ }));
 
     fireEvent.click(await screen.findByRole("button", { name: "Save" }));

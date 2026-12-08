@@ -12,15 +12,14 @@ import (
 
 // SessionID addresses one attached target. The zero value is the BROWSER session.
 //
-// # This distinction is the spike's most consequential finding
+// # This distinction is load-bearing
 //
-// CDP has two levels, and the spec originally hung the fence on the wrong one. With Fetch enabled on
-// a PAGE session, a service worker's script fetch never appears at all: the origin serves it and the
-// worker installs. With Fetch enabled on the BROWSER session, the same request is intercepted and
-// the registration never happens. It was never a limit of Chrome — it was where the fence hung.
+// With Fetch enabled on a PAGE session, a service worker's script fetch never appears at all: the
+// origin serves it and the worker installs. With Fetch enabled on the BROWSER session, the same
+// request is intercepted and the registration never happens. The fence hangs on the browser level.
 //
-// So this is a named type with a named zero value, and not a bare string. `Call(ctx, "", ...)` at a
-// call site is a coin flip for the reader; `Call(ctx, cdp.BrowserSession, ...)` is a statement.
+// So this is a named type with a named zero value, not a bare string: `Call(ctx, "", ...)` is a
+// coin flip for the reader, `Call(ctx, cdp.BrowserSession, ...)` is a statement.
 type SessionID string
 
 // BrowserSession is the browser-level session: no target, the whole browser. Where the fence lives.
@@ -78,15 +77,13 @@ type Conn struct {
 	// Events are handed to a separate goroutine through this queue, and the read loop never runs a
 	// handler itself.
 	//
-	// The first version dispatched inline and deadlocked on its own test: the fence's handler
-	// answers a paused request with a Call, Call waits for the reply, and the reply can only be
-	// delivered by the read loop — which was sitting inside the handler. Every interception would
-	// have hung the browser on the first request.
+	// Dispatching inline deadlocks: the fence's handler answers a paused request with a Call, Call
+	// waits for the reply, and the reply can only be delivered by the read loop, which would be
+	// sitting inside the handler.
 	//
 	// The queue is a slice rather than a buffered channel because the read loop must NEVER block:
 	// a full channel would put the deadlock back under load, and dropping an event is not an option
-	// when the event is a paused request. An unanswered pause wedges the renderer, which the spike
-	// demonstrated by accident and spent a while misreading as "the navigation was blocked".
+	// when the event is a paused request. An unanswered pause wedges the renderer.
 	queue     []Event
 	queueCond *sync.Cond
 

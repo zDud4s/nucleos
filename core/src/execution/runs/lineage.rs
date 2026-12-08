@@ -1,7 +1,6 @@
 //! The chain of runs one piece of work went through, as `GET /runs/{id}` serves it, and what the
-//! chain is part of (a tree node or a job item).
-//!
-//! Only `successor_run_id` links define the chain; `lineage_root_id` does not.
+//! chain is part of (a tree node or a job item). Only `successor_run_id` links define the chain;
+//! `lineage_root_id` does not.
 
 use crate::handoff::SuccessorReason;
 use serde::{Deserialize, Serialize};
@@ -171,8 +170,8 @@ pub(super) async fn part_of(
         }));
     }
 
-    // `job_nodes` (0229) replaced `job_items`. The node is a LEFT JOIN: a non-team item's runs carry
-    // `runs.item_id = NULL` (0145), and a node outside a fan-out has a NULL `ordinal`.
+    // `job_nodes` (0229) replaced `job_items`. The node is a LEFT JOIN: a non-team item's runs
+    // carry `runs.item_id = NULL` (0145), and a node outside a fan-out has a NULL `ordinal`.
     let job: Option<(i64, String, Option<i64>, Option<i64>)> = sqlx::query_as(
         "SELECT j.id,
                 COALESCE(NULLIF(j.rule_name, ''), NULLIF(substr(j.prompt, 1, 80), ''),

@@ -13,6 +13,7 @@ import { NotchWindow } from "../app/NotchWindow";
 import { windowKind } from "../app/notch-mode";
 import { createAppRouter } from "../router";
 import { adoptStyleNonce } from "../lib/style-nonce";
+import { startTheme } from "../app/theme";
 import { CHAT_HELD_ID, NOW, answer, answerText, refusal } from "./daemon";
 import { answerFleet } from "./fleet-live";
 import { answerStory, answerStoryFleet, storyActive } from "./story";
@@ -36,6 +37,7 @@ import { holdMessage } from "../chats/held";
 
 /* Exactly what the app's entry does, first thing, for the same reason. */
 adoptStyleNonce();
+startTheme();
 
 /* The held message lives in memory only, so the preview says it here: see `CHAT_HELD_ID`. */
 holdMessage(CHAT_HELD_ID, { text: "yo", images: [] });
@@ -43,19 +45,12 @@ holdMessage(CHAT_HELD_ID, { text: "yo", images: [] });
 /**
  * The clock, moved to where the fixtures live.
  *
- * A calendar is the one page whose picture is worthless without this: it draws
- * whatever month the machine says it is, so the same shot taken on two days is
- * two different months and neither can be compared with the other. The
- * fixtures are pinned to a real week (`daemon.ts`'s `NOW`), and this is what
- * makes the app agree with them.
+ * The fixtures are pinned to a real week (`daemon.ts`'s `NOW`), and the calendar draws whatever
+ * month the machine says it is; this makes the app agree with them.
  *
- * **Shifted, not frozen.** A `Date.now` that always returns the same number
- * looks simpler and breaks the things under the page: react-query decides
- * staleness by subtracting timestamps, and a clock that never advances makes
- * every query eternally fresh or eternally stale depending on which way the
- * comparison falls. Adding a constant keeps every interval, every timeout and
- * every duration exactly as long as it really is, and only moves where "now"
- * sits on the calendar.
+ * **Shifted, not frozen.** react-query decides staleness by subtracting timestamps, and a clock
+ * that never advances makes every query eternally fresh or stale. Adding a constant keeps every
+ * interval, timeout and duration as long as it really is.
  *
  * Nothing under `src/` reaches this file, so no shipped code is affected.
  */
@@ -142,9 +137,7 @@ const press = params.get("press");
 const drag = params.get("drag");
 /**
  * A selector to hover once the page has settled, for a surface that opens on the pointer arriving
- * rather than on a click — `QuotaNotch`'s floating host is the reason this exists: it unfolds on
- * `onPointerEnter`, and `press` would land on a control inside it instead of on the gesture the
- * surface actually needs.
+ * rather than on a click — `QuotaNotch`'s floating host unfolds on `onPointerEnter`.
  */
 const hover = params.get("hover");
 
@@ -231,36 +224,20 @@ function shownText(node: Node): string {
 /**
  * Press a named button before declaring the page ready.
  *
- * Not every surface worth photographing is on screen when the page loads: a
- * create form that opens from the header, an editor that opens from a row. A
- * harness that could only ever shoot the closed state would leave exactly the
- * halves nobody has looked at where they already were.
+ * Matched on the trimmed label and clicked, rather than by selector: the label is what a person
+ * reads.
  *
- * Matched on the trimmed label and clicked, rather than by selector: the label
- * is what a person reads, so a shot that names one is describing what somebody
- * would do rather than what the DOM currently happens to look like.
+ * Exactly first, then by prefix — the same fallback `openTab` above makes. A control that carries
+ * a number reads `Junction—` or `Specs14` to `textContent`. Exact wins where both would match.
  *
- * Exactly first, then by prefix — the same fallback `openTab` above already
- * makes, and for the same reason. A control that carries a number reads
- * `Junction—` or `Specs14` to `textContent`, and a shot naming the word a
- * person would say should not have to spell the count it happens to have on
- * the day. Exact wins where both would match, so no existing shot changes
- * which button it presses.
+ * The name is read off what is VISIBLE. An interlock carries both of its labels at once — the
+ * rest one and the armed one, whichever is not showing marked `aria-hidden` — so `textContent`
+ * spells "Let it actLet alpha act" and matches neither branch; the press would land on a
+ * DISABLED segment whose `.click()` does nothing.
  *
- * The name is read off what is VISIBLE, and that is not a detail. An interlock
- * carries both of its labels at once — the rest one and the armed one, whichever
- * is not showing marked `aria-hidden` — so `textContent` spells "Let it actLet
- * alpha act" and matches neither branch. The press then lands on whatever plain
- * button really is called "Let it act", which on this page is a DISABLED segment
- * whose `.click()` does nothing: `02-autopilot-armed.png` came back byte-identical
- * to `02-autopilot.png`, a photograph of a control at rest with the word "armed"
- * in its name.
- *
- * The walk is recursive because the hidden half is not a child of the button: it
- * is a child of `.ui-confirm-stack` inside it, and a one-level filter reads the
- * stack as visible and takes both labels with it. A button with nothing visible
- * in it at all — an icon on its own — falls back to `textContent`, which is what
- * this always read.
+ * The walk is recursive because the hidden half is a child of `.ui-confirm-stack` inside the
+ * button, and a one-level filter reads the stack as visible. A button with nothing visible in it
+ * at all — an icon on its own — falls back to `textContent`.
  *
  * `[role="menuitem"]` reaches the entries of an open Radix menu (the workspace header's
  * "More actions"). A trigger with `aria-haspopup="menu"` gets a `pointerdown` first,
@@ -293,12 +270,9 @@ function pressButton(name: string): boolean {
 /**
  * Press several, separated by `|`, each after the last has rendered.
  *
- * One press could only ever reach a surface that is one click from the load, and the ones worth
- * looking at are often two: a job's item graph in the fleet is behind `Show items` and then
- * `As a graph`, and the second button does not exist in the DOM until the first has been
- * clicked and React has painted. Pressing them in a single tick finds only the first.
- *
- * A name containing no `|` behaves exactly as it did, so every existing shot is unaffected.
+ * The second button may not exist in the DOM until the first has been clicked and React has
+ * painted (a job's item graph is behind `Show items` and then `As a graph`), so pressing them in a
+ * single tick finds only the first. A name containing no `|` is a single press.
  */
 function pressAll(names: string[]): void {
   const [next, ...rest] = names;
@@ -310,11 +284,7 @@ function pressAll(names: string[]): void {
 /**
  * Pick an occurrence up, and leave it up.
  *
- * A drag is a *state* the page enters, and every affordance that state turns
- * on — which days would take the drop, which block is in the hand — exists
- * only while it lasts. A harness that could not begin one would photograph the
- * calendar with dragging built and none of it ever on screen, which is the
- * same blind spot `press` was added for.
+ * A drag is a *state* the page enters, and its affordances exist only while it lasts.
  *
  * A real `DragEvent` with a real `DataTransfer`, not a synthetic click:
  * `dragstart` is what the components listen for, and the transfer is what they

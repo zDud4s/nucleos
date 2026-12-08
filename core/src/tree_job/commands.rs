@@ -1,4 +1,4 @@
-//! The closed list of heavy commands the daemon runs for a leaf, scoped to its branch (R5).
+//! The closed list of heavy commands the daemon runs for a leaf, scoped to its branch.
 //!
 //! `validate` is pure and fails closed: a character, flag, package or path it does not recognise
 //! parks the run. Characters and flags are allow-lists rather than deny-lists, because a new

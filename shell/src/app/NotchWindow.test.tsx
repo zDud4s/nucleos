@@ -115,13 +115,11 @@ describe("NotchWindow", () => {
   });
 
   /**
-   * The floating window holds no capability of its own (`src-tauri/src/notch.rs`), which buys it
-   * the app's own commands and nothing else: every plugin command, window API and event
-   * subscription is refused there. `listen` is the one that bites, because it is mocked in this
-   * file and in `notch-mode.test.tsx` — a subscription added to this page passes CI and is dead on
-   * the owner's screen, silently, since the page catches what it cannot do. So it is asserted
-   * outright rather than left to the mock: nothing here listens, and every command it does invoke
-   * is one of the app's own.
+   * The floating window holds no capability of its own (`src-tauri/src/notch.rs`): every plugin
+   * command, window API and event subscription is refused there. `listen` is mocked in this file
+   * and in `notch-mode.test.tsx`, so a subscription added to this page would pass CI and be
+   * silently dead on screen (the page catches what it cannot do). So it is asserted outright:
+   * nothing here listens, and every command it invokes is one of the app's own.
    */
   const OWN_COMMANDS = ["notch_fit", "notch_set_mode", "get_daemon_token"];
 
