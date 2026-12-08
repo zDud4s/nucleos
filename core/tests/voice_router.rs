@@ -1,4 +1,4 @@
-//! Fixtures for the pure voice router (spec 2026-10-29 §4, §9).
+//! Fixtures for the pure voice router.
 
 use nucleos_core::config::VoiceConfig;
 use nucleos_core::voice_supervisor::live_state::*;
