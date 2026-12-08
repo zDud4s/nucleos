@@ -59,6 +59,7 @@ pub mod execution;
 pub use nucleos_base::feed;
 pub mod files;
 pub use nucleos_base::gate;
+pub mod git_bash;
 pub mod governance;
 pub use nucleos_base::handoff;
 pub mod health;
