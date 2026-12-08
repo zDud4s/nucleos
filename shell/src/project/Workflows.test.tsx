@@ -673,6 +673,29 @@ describe("the editor's entry points", () => {
     fireEvent.click(await screen.findByRole("button", { name: "New workflow" }));
     fireEvent.change(screen.getByLabelText("Workflow name"), { target: { value: "harness" } });
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    expect(await screen.findByText(/already exists/)).toBeTruthy();
+    expect((await screen.findByRole("alert")).textContent).toBe("That name is taken.");
+    // Editing the name clears the refusal.
+    fireEvent.change(screen.getByLabelText("Workflow name"), { target: { value: "harness2" } });
+    await waitFor(() => expect(screen.queryByText("That name is taken.")).toBeNull());
+  });
+
+  it("cancels the new workflow form on Escape", async () => {
+    const { calls } = await openEditable({ workflows: [installedWorkflow()] });
+    fireEvent.click(await screen.findByRole("button", { name: "New workflow" }));
+    fireEvent.keyDown(screen.getByLabelText("Workflow name"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("form", { name: "New workflow" })).toBeNull());
+    expect(await screen.findByRole("button", { name: "New workflow" })).toBeTruthy();
+    expect(calls.length).toBe(0);
+  });
+
+  it("warns before ejecting to edit that the first Save rewrites graph.yaml", async () => {
+    await openEditable({ workflows: [installedWorkflow()] });
+    const tip = (await screen.findAllByRole("button", { name: "Eject to edit" })).find(
+      (el) => el.tagName !== "BUTTON",
+    )!;
+    fireEvent.focus(tip);
+    expect(
+      await screen.findByText(/The first Save rewrites graph\.yaml: its comments and the order of its keys are lost\./),
+    ).toBeTruthy();
   });
 });
