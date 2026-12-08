@@ -71,6 +71,36 @@ pub(super) fn target_of(handoff: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
+/// Whether the node of the branch `parent`'s park record waits for is still alive, for
+/// [`super::engine::parent_takes_child`]. Dead: its node row is gone, closed (not `planned` or
+/// `running`), or `running` with a run that ended (a leaked node). A waited branch with no node
+/// bound yet (its start is in flight), no wait at all, or an unreadable row reads as alive: only a
+/// death the store shows lets a replacement in.
+pub(super) async fn waited_node_alive(
+    pool: &sqlx::SqlitePool,
+    manifest: &Manifest,
+    parent: &str,
+) -> bool {
+    let Some(node) =
+        super::engine::parked_wait_branch(manifest, parent).and_then(|b| b.node_id.as_deref())
+    else {
+        return true;
+    };
+    let row: Result<Option<(String, Option<String>)>, _> =
+        sqlx::query_as("SELECT status, run_id FROM work_nodes WHERE id = ?")
+            .bind(node)
+            .fetch_optional(pool)
+            .await;
+    match row {
+        Err(_) => true,
+        Ok(None) => false,
+        Ok(Some((status, run))) => match (status.as_str(), run) {
+            ("running", Some(run)) => run_is_live(pool, &run).await.unwrap_or(true),
+            (status, _) => matches!(status, "planned" | "running"),
+        },
+    }
+}
+
 /// The sibling of `me` that `target` names, by manifest name or by git branch.
 fn sibling<'a>(manifest: &'a Manifest, me: &str, target: &str) -> Option<&'a Branch> {
     manifest
