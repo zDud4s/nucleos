@@ -1031,8 +1031,10 @@ async fn start_branch(
                 &paths,
                 &pointers,
                 kind,
+                // The route already pointed a replacement's park record at it, so the manifest
+                // alone decides here.
                 parent.as_deref().is_some_and(|parent| {
-                    super::engine::parent_waits_for_child(&job.manifest, parent, &name)
+                    super::engine::parent_takes_child(&job.manifest, parent, &name, true)
                 }),
             )
             .await;
