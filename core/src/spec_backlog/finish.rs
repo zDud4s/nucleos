@@ -786,6 +786,16 @@ pub async fn finish_with<'a>(
     // Specs that will not finish in this run; whatever waits on one is blocked.
     let mut stopped: BTreeSet<String> = BTreeSet::new();
 
+    // A project-wide sweep that could not launch a new tree (global cap, or the disk floor the
+    // daemon makes unreachable when leaves are full) does not spend runs preparing specs either:
+    // they stay queued and the sweeper retries. The owner's single-spec finish always prepares.
+    let prep_at_cap = matches!(scope, FinishScope::All { .. }) && deps.launcher.at_global_cap();
+    let prep_held = matches!(scope, FinishScope::All { .. })
+        && (prep_at_cap
+            || (config.min_free_disk_bytes > 0
+                && deps.launcher.free_disk_bytes() < config.min_free_disk_bytes));
+    let mut prep_deferred: Vec<String> = Vec::new();
+
     // 1. Sort what is in scope: done ones are left alone, the rest is prepared.
     let mut runnable: Vec<Spec> = Vec::new();
     for spec in load_scope(pool, &scope).await? {
@@ -819,6 +829,9 @@ pub async fn finish_with<'a>(
             // Already with the owner: it blocks its dependents, but is not announced again.
             SpecStatus::NeedsOwner => {
                 stopped.insert(spec.id);
+            }
+            SpecStatus::Discovered | SpecStatus::Extracting if prep_held => {
+                prep_deferred.push(spec.id);
             }
             SpecStatus::Discovered | SpecStatus::Extracting => {
                 match prepare(pool, deps.preparer, &spec).await? {
@@ -883,7 +896,11 @@ pub async fn finish_with<'a>(
     // are never built). One that is abandoned or does not exist sends the dependent to the owner.
     let planned: BTreeSet<String> = runnable.iter().map(|spec| spec.id.clone()).collect();
     for (from, target) in &pairs {
-        if planned.contains(target) || done_ids.contains(target) || stopped.contains(target) {
+        if planned.contains(target)
+            || done_ids.contains(target)
+            || stopped.contains(target)
+            || prep_deferred.contains(target)
+        {
             continue;
         }
         let invalid = match store::get_spec(pool, target).await? {
@@ -1052,11 +1069,22 @@ pub async fn finish_with<'a>(
     }
     // Nothing runs. With the disk short, what is left waits for room (or for what waits for it):
     // still queued, not failed, and handed back for the caller to retry.
-    if disk_short || cap_held {
+    if disk_short || cap_held || !prep_deferred.is_empty() {
         report.deferred = queue.drain(..).map(|left| left.spec.id).collect();
         if cap_held && !disk_short {
             report.deferred_reason = Some(
                 "the project is at max_live_branches_global; no new tree starts until a branch lands"
+                    .to_owned(),
+            );
+        }
+    }
+    // Specs left unprepared because no tree could start; what waits on them was drained above.
+    if !prep_deferred.is_empty() {
+        report.deferred.extend(prep_deferred);
+        if prep_at_cap && !disk_short {
+            report.deferred_reason = Some(
+                "the project is at max_live_branches_global (at capacity; preparation deferred); \
+                 no new tree starts until a branch lands"
                     .to_owned(),
             );
         }
@@ -3518,6 +3546,165 @@ mod tests {
         assert_eq!(report.needs_owner.len(), 0);
         assert_eq!(report.blocked.len(), 0);
         assert_eq!(status_of(&pool, &id).await, SpecStatus::Extracted);
+    }
+
+    fn extracted(log: &Log, id: &str) -> bool {
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry == &format!("extract:{id}"))
+    }
+
+    #[tokio::test]
+    async fn the_global_cap_defers_preparation_of_a_discovered_spec() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "cap-unprepared", SpecStatus::Discovered).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        launcher.at_cap.store(true, Ordering::SeqCst);
+        let prep = FakePreparer::new(&pool, &log, &[]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &cfg(),
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !extracted(&log, &id),
+            "no run is spent preparing at the cap"
+        );
+        assert_eq!(launcher.requests().len(), 0);
+        assert_eq!(report.deferred, vec![id.clone()]);
+        assert!(
+            report
+                .deferred_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("preparation deferred")),
+            "the reason says preparation waits: {:?}",
+            report.deferred_reason
+        );
+        assert_eq!(report.blocked.len(), 0);
+        assert_eq!(report.needs_owner.len(), 0);
+        assert_eq!(status_of(&pool, &id).await, SpecStatus::Discovered);
+    }
+
+    #[tokio::test]
+    async fn full_leaves_defer_preparation_of_a_discovered_spec() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "leaves-full-unprepared", SpecStatus::Discovered).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        // The daemon turns full leaves into an unreachable disk floor.
+        launcher.free_disk_bytes.store(1_000, Ordering::SeqCst);
+        let prep = FakePreparer::new(&pool, &log, &[]);
+        let mut config = cfg();
+        config.min_free_disk_bytes = u64::MAX;
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &config,
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert!(!extracted(&log, &id));
+        assert_eq!(report.deferred, vec![id.clone()]);
+        assert_eq!(status_of(&pool, &id).await, SpecStatus::Discovered);
+    }
+
+    #[tokio::test]
+    async fn a_dependent_of_a_spec_deferred_before_preparation_is_deferred_not_blocked() {
+        let pool = crate::testdb::fresh_pool().await;
+        let base = add_spec(&pool, "cap-base", SpecStatus::Discovered).await;
+        let child = add_spec(&pool, "cap-child", SpecStatus::Extracted).await;
+        store::add_dep(&pool, &child, &base, DepSource::Owner)
+            .await
+            .unwrap();
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        launcher.at_cap.store(true, Ordering::SeqCst);
+        let prep = FakePreparer::new(&pool, &log, &[]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &cfg(),
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.blocked.len(), 0, "{report:?}");
+        assert!(report.deferred.contains(&base) && report.deferred.contains(&child));
+        assert_eq!(status_of(&pool, &child).await, SpecStatus::Extracted);
+    }
+
+    #[tokio::test]
+    async fn below_the_cap_a_discovered_spec_is_prepared() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "below-cap", SpecStatus::Discovered).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = FakePreparer::new(&pool, &log, &[]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &cfg(),
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert!(extracted(&log, &id));
+        assert!(report.deferred.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_owner_single_spec_finish_prepares_at_the_cap() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "one-at-cap", SpecStatus::Discovered).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        launcher.at_cap.store(true, Ordering::SeqCst);
+        let prep = FakePreparer::new(&pool, &log, &[]);
+
+        finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &cfg(),
+            FinishScope::One {
+                spec_id: id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            extracted(&log, &id),
+            "the owner's explicit finish still prepares"
+        );
     }
 
     #[tokio::test]
