@@ -139,6 +139,7 @@ func TestLane(t *testing.T) {
 		"outbox/send-text.json":     contract.Ordered,
 		"outbox/edit.json":          contract.Ordered,
 		"outbox/answer-action.json": contract.Immediate,
+		"outbox/create-topic.json":  contract.Ordered,
 	}
 	for file, want := range cases {
 		a, err := contract.ParseAction(readFixture(t, file))

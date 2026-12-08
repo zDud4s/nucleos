@@ -227,10 +227,8 @@ describe("Bench - the shell", () => {
   });
 
   /**
-   * One count treatment across the app. This tab drew its backlog as a filled
-   * `Badge`, which is the shape `ui.css` reserves for a STATE — so the bench had a
-   * pending pill beside "at work"/"idle" pills, three ranks of meaning in one row of
-   * identical capsules. The project tab strip already said how many with a `Count`.
+   * One count treatment across the app: a filled `Badge` is reserved for a STATE, so a
+   * backlog is shown with a `Count`, as the project tab strip does.
    */
   it("the Decisions tab wears a count and not a pill", async () => {
     const run = teamRun({ id: "run-1", team_id: "financas" });
@@ -417,7 +415,6 @@ describe("Bench - Work", () => {
     const panel = await screen.findByRole("tabpanel");
     const box = within(panel).getByLabelText("Ask this team for something") as HTMLTextAreaElement;
 
-    // It replaced a three-row textarea that stood permanently open.
     expect(box.rows).toBe(1);
     fireEvent.focus(box);
     expect((within(panel).getByLabelText("Ask this team for something") as HTMLTextAreaElement).rows).toBe(3);

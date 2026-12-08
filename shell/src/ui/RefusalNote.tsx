@@ -8,16 +8,13 @@ import { useToastOnce } from "./toast";
  * Sentences for the refusals every page can meet.
  *
  * Two kinds of key live here. The first five are names the núcleo chose for
- * itself (`core/src/http.rs`, `fn refusal`) — a route that knows why it said no
- * says so, and the shell's job is to turn the name into a sentence a person can
+ * itself (`core/src/http.rs`, `fn refusal`), turned into a sentence a person can
  * act on. The rest are the status-derived floor that `client.ts` falls back to
  * when a route refused without naming itself; they are vaguer because the
- * information is vaguer, and pretending otherwise would be inventing a reason.
+ * information is vaguer.
  *
- * Pages override this with copy of their own — a 409 on `POST /jobs` is "that
- * project is full", a 409 on a merge decision is "somebody already decided the
- * opposite way", and neither is a generic conflict. The floor exists so that a
- * page which has not written its copy yet still says something true.
+ * Pages override this with their own copy (a 409 on `POST /jobs` and a 409 on a merge
+ * decision mean different things); the floor keeps a page without copy truthful.
  */
 const SENTENCES: Record<string, string> = {
   // Named by the núcleo.
@@ -50,8 +47,7 @@ export interface RefusalNoteProps {
   /**
    * Page-specific copy, merged over the shared floor.
    *
-   * This is where a page says what its own 409 means. Same codes, sharper
-   * sentences, because only the route knows which ceiling it hit.
+   * Same codes, sharper sentences: only the route knows which ceiling it hit.
    */
   sentences?: Record<string, string>;
 }

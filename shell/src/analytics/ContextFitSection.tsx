@@ -4,7 +4,7 @@ import { ErrorNote, Skeleton, StateBadge, StaleNote, StatCard, Table, Td, Th } f
 import { Card, unreachable } from "./sections";
 
 /**
- * Context fit (spec encaixe-de-contexto-por-no §4): did each tree node get the right amount of
+ * Context fit: did each tree node get the right amount of
  * context. Verdict totals, a per-layer table, and the recent nodes that did not fit with the evidence
  * behind each verdict. Its own query, so its failure never takes the other sections down.
  */

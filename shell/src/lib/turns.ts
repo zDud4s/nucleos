@@ -127,17 +127,14 @@ export interface AssistantTurnRow {
    *
    * The same on every row of one conversation, and NOT the same across
    * conversations: a chat picked up from the editor is given a window wide
-   * enough to hold what it inherited. It used to be `context_rotates_at`, the
-   * point past which the daemon stopped resuming; nothing rotates now, so the
-   * number means the window rather than the cliff.
+   * enough to hold what it inherited.
    */
   context_window: number;
   /**
    * Whether the CLI summarised its own context while producing this turn.
    *
    * What the transcript draws from it is a line saying the older exchanges were
-   * summarised here — which is the thing that used to happen silently, and is
-   * the whole complaint this answers.
+   * summarised here.
    */
   compacted: boolean;
   /**
@@ -265,14 +262,9 @@ export interface Turn {
   /**
    * When the turn was asked — `AssistantTurnRow.created_at`, verbatim.
    *
-   * It arrived on every row from the beginning and was drawn nowhere, which made a
-   * transcript a stack of exchanges with no time in it: an answer from four minutes ago
-   * and one from last Tuesday looked the same, and the only way to date either was to
-   * count backwards from the conversation's own position in the list.
-   *
-   * It is also what the transcript ORDERS by, which is the second reason it cannot be dropped:
-   * a department's report lives in a different table with an id sequence of its own, so ids say
-   * nothing about which of the two happened first and only the clock does.
+   * Drawn so a transcript carries the time of each exchange. It is also what the transcript
+   * ORDERS by: a department's report lives in a different table with an id sequence of its own,
+   * so ids say nothing about which of the two happened first and only the clock does.
    */
   createdAt: string;
   /** See `AssistantTurnRow.completed_at`. */
@@ -317,9 +309,7 @@ export interface Turn {
   /**
    * The relays this turn sent, oldest first.
    *
-   * The mirror of `relayedFrom`, and it exists because that side shipped alone:
-   * the conversation certain to be watched by the person who caused a relay was
-   * the one that could not say what it had done.
+   * The mirror of `relayedFrom`: lets the sending conversation say what it relayed.
    */
   relayedTo: RelaySent[];
   /** What the person said into this turn while it was running, oldest first. */

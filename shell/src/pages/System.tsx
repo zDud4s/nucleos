@@ -3,17 +3,18 @@ import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router"
 import { validateSystemSearch } from "./systemSearch";
 import { apiFetch, isApiRefusal } from "../data/client";
 import { keys } from "../data/keys";
-import { useSandboxStatus, type SandboxStatus } from "../data/sandbox";
-import { sandboxTone } from "../ui/sandbox-tone";
 import { registerPrefetcher } from "../lib/prefetch";
 import { formatBytes } from "../data/files";
 import { routeTriple, useRouteReport, type RoutePair } from "../data/route";
 import { NotchProviders } from "./NotchProviders";
+import { ClaudeRunCaps } from "./ClaudeRunCaps";
+import { AppearanceSettings } from "./AppearanceSettings";
 import {
   scopeEngaged,
   useScopedKills,
   useSetScopedKill,
 } from "../data/autopilot";
+import { useMailCursor } from "../data/mail";
 import {
   isAggregateTimeout,
   sidecarKeyOf,
@@ -72,6 +73,7 @@ import {
   Segmented,
   Skeleton,
   StatCard,
+  StateView,
   Select,
   StateBadge,
   Switch,
@@ -82,13 +84,13 @@ import {
   toastManager,
 } from "../ui";
 import { RemoteDevices } from "../system/RemoteDevices";
+import { levelWord } from "../system/levelLabel";
 import { Autostart } from "../system/Autostart";
 import { RestartDaemon } from "../system/RestartDaemon";
 import { MachineSettings, SecretControl } from "./MachineSettings";
 import { useMachineSecrets } from "../data/secrets";
 import { SettingsForm } from "../settings/SettingsForm";
 import type { SettingsGroup } from "../settings/FieldNode";
-import { ChannelTiles, type ChannelTile } from "../channels/ChannelDetail";
 import { ChannelsView, type ChannelConfigEntry } from "./ChannelsView";
 import { RestartSidecar } from "../channels/RestartSidecar";
 import { NotificationsView } from "./NotificationsView";
@@ -111,27 +113,20 @@ import { BackupRowsSkeleton, PiiTableSkeleton, TokenRowsSkeleton } from "../syst
 /**
  * System — the machine's own state, not a project's.
  *
- * Tabs. S1 and S2 built the health view (the daemon's own subsystem
- * readout and the sidecars' own liveness) plus, on top of it, the project
- * brakes and the editable budget; and the whole backups view (snapshots,
- * staged restore and the PII tally). Health data is read off
- * `data/system.ts`'s `useSystemHealth`/`useSidecars` — the ONE health query in
- * the app, which every pillar's own health reading (Browser's included)
- * narrows rather than asking again.
+ * Tabs. The health view (the daemon's own subsystem readout and the sidecars'
+ * liveness) with the project brakes and the editable budget; backups (snapshots,
+ * staged restore, the PII tally); tokens (mint and revoke API tokens with a
+ * show-once secret). Health data is read off `data/system.ts`'s
+ * `useSystemHealth`/`useSidecars` — the ONE health query in the app, which every
+ * pillar's own health reading (Browser's included) narrows rather than asking again.
  *
- * S3 built the tokens view: minting and revoking API tokens with a show-once
- * secret, plus a config index reading the three `/config/*`-shaped routes that
- * existed — and naming, honestly, the four areas that had no route at all.
+ * `/settings` serves the whole of this machine's settings as documents whose
+ * author is the daemon rather than any project, so every pillar can be configured
+ * here. The config index shows what the daemon is RUNNING, which differs from what
+ * is stored whenever the two have drifted.
  *
- * The settings view is what answers that confession. `/settings` serves the whole of this machine's settings as
- * documents whose author is the daemon rather than any project, so every pillar can be configured here. The config
- * index above it stays, narrowed to what it is actually good at: showing what the daemon is RUNNING, which is a
- * different reading from what is stored whenever the two have been allowed to drift.
- *
- * The notifications tab is the newest, and belongs here for the same reason the
- * budget does: it is the machine's own behaviour, not a project's. It edits
- * which feed kinds still reach a channel — a preference the núcleo stores and
- * the sidecar obeys, so nothing on this page decides anything by itself.
+ * The notifications tab edits which feed kinds still reach a channel — a
+ * preference the núcleo stores and the sidecar obeys.
  */
 
 /** The tabs, in the order they read. */
@@ -186,7 +181,7 @@ export function System() {
         {view === "limits" && (
           <>
             <SpendBrakesPanel />
-            <BudgetPanel />
+            <BudgetPanel trail={<ClaudeRunCaps />} />
           </>
         )}
         {view === "backups" && <BackupsView />}
@@ -217,7 +212,12 @@ export function System() {
             }
             /* A preference of this screen, not a limit: it lives with the machine's own settings,
                as one more panel beside them rather than under a heading of its own. */
-            trail={<NotchProviders />}
+            trail={
+              <>
+                <AppearanceSettings />
+                <NotchProviders />
+              </>
+            }
           />
         )}
       </div>
@@ -228,9 +228,7 @@ export function System() {
 /**
  * How the daemon is, in one sentence.
  *
- * Exported because Home reads it too, on its fifth stat card: the first screen is where
- * somebody finds out that a subsystem is down, and a reading that lives only on the page
- * you go to when you already suspect something is the wrong way round. One function, so
+ * Exported because Home reads it too, on its fifth stat card. One function, so
  * the two screens cannot describe the same readout differently.
  */
 export function headlineFor(readout: HealthReadout | undefined): string | undefined {
@@ -302,33 +300,6 @@ function HealthView({
       <SidecarCardsPanel sidecars={sidecars} />
       <RouterReportPanel />
     </>
-  );
-}
-
-const SANDBOX_LABELS: Record<SandboxStatus["state"], string> = {
-  no_backend: "Not implemented",
-  off: "Off",
-  armed: "Armed",
-  refused: "Refused",
-};
-
-/** One small line in the Subsystems panel: the OS sandbox's state as a badge, with the explanation in a Tip. */
-function SandboxLine() {
-  const status = useSandboxStatus();
-  if (status.data === undefined) return null;
-  const tone = sandboxTone(status.data.state);
-  const label = SANDBOX_LABELS[status.data.state];
-  const refused = status.data.state === "refused";
-  return (
-    <div className="sy-sandbox">
-      <span>Sandbox</span>
-      <Badge tone={tone}>{label}</Badge>
-      {refused && status.data.banner !== null && <Tip name="Why it was refused" tip={<span>{status.data.banner}</span>} />}
-      <Tip
-        name="About the sandbox"
-        tip={<span>Runs are not contained by a sandbox yet. Only a refused sandbox blocks runs.</span>}
-      />
-    </div>
   );
 }
 
@@ -410,7 +381,6 @@ function HealthReadoutPanel({
   ) : undefined;
   return (
     <Panel title="Subsystems" aside={aside}>
-      <SandboxLine />
       {health.data === undefined && !health.isError && (
         <Skeleton label="Reading the subsystems" variant="cards" count={4} gridClassName="sy-kpis-skeleton" height="3.75rem" />
       )}
@@ -509,11 +479,10 @@ function pairLabel(
  * The llm-router over the last thirty days: how much it saw, how often its
  * advice matched what ran, and the pairings that account for the difference.
  *
- * It lives here and not on Runs because it answers a different question. It
- * reports on every routed run of the window, ignores the Runs page's filters,
- * and serves a config decision: is `shadow` ready to become `apply`, per
- * surface, in `router.yaml` (`core/src/route_report.rs`)? That sits beside the
- * subsystems readout and its `llm_router` row, not above a list of runs.
+ * It lives here and not on Runs: it reports on every routed run of the window,
+ * ignores the Runs page's filters, and serves a config decision — is `shadow`
+ * ready to become `apply`, per surface, in `router.yaml`
+ * (`core/src/route_report.rs`)?
  *
  * The Runs page has a run *mode* called "shadow" too (plan mode, no relation), so the
  * panel's tip spells the router's two words out.
@@ -551,15 +520,13 @@ function RouterReportPanel() {
   return (
     <Panel
       title="Router"
-      aside={
-        <>
-          <span className="sy-panel-quiet">{String(data.days)} days</span>
-          <Tip
-            name="About the router"
-            tip="Shadow: the router advised and the run kept its own choice. Applied: the run launched the advice. Not the Runs page's shadow mode. Each row counts runs that ran on one model while the router advised another, and how many passed."
-          />
-        </>
+      tip={
+        <Tip
+          name="About the router"
+          tip="Shadow: the router advised and the run kept its own choice. Applied: the run launched the advice. Not the Runs page's shadow mode. Each row counts runs that ran on one model while the router advised another, and how many passed."
+        />
       }
+      aside={<span className="sy-panel-quiet">{String(data.days)} days</span>}
     >
       <KpiTiles items={totals} />
       {pairs.length > 0 && (
@@ -704,8 +671,7 @@ function SidecarCard({ sidecar }: { sidecar: SidecarState }) {
  * Renders **only** `("project", id)` scopes — one row per project from
  * `useProjects()`. The trigger brakes (scheduled rules, repo triggers, e-mail
  * triage) stay on Autopilot, and the global switch lives in the frame's
- * footer on every page; a kill switch belongs in exactly one place, and
- * duplicating one here is the specific failure the design names.
+ * footer on every page; a kill switch belongs in exactly one place.
  */
 function SpendBrakesPanel() {
   const projects = useProjects();
@@ -720,23 +686,23 @@ function SpendBrakesPanel() {
   const attention = attentionNames(braked, 3);
   const loaded = projects.data !== undefined;
   // Always drawn, disabled when there is nothing to list, so the tile is one height for 0 projects too.
+  const hint = (
+    <Tip
+      name="About project brakes"
+      persist
+      tip={
+        <>
+          A project brake holds what that project would START; it stops nothing already running. An
+          absent row means the daemon was never told, which reads as released. The trigger brakes
+          (scheduled rules, repo triggers, e-mail triage) live on <Link to="/autopilot">Autopilot</Link>.
+        </>
+      }
+    />
+  );
   const tools = (
-    <span className="sy-kpi-tools">
-      <Tip
-        name="About project brakes"
-        persist
-        tip={
-          <>
-            A project brake holds what that project would START; it stops nothing already running. An
-            absent row means the daemon was never told, which reads as released. The trigger brakes
-            (scheduled rules, repo triggers, e-mail triage) live on <Link to="/autopilot">Autopilot</Link>.
-          </>
-        }
-      />
-      <Button variant="quiet" aria-expanded={open} disabled={!loaded || list.length === 0} onClick={() => { setOpen(true); }}>
-        Details
-      </Button>
-    </span>
+    <Button variant="quiet" aria-expanded={open} disabled={!loaded || list.length === 0} onClick={() => { setOpen(true); }}>
+      Details
+    </Button>
   );
   const dash = <span aria-hidden="true">—</span>;
 
@@ -762,7 +728,10 @@ function SpendBrakesPanel() {
         </div>
         <div className="sy-kpi">
           <dl>
-            <dt>Braked</dt>
+            <dt>
+              Braked
+              {hint}
+            </dt>
             <dd>
               {!loaded || kills.data === undefined ? (
                 dash
@@ -938,13 +907,13 @@ function parseQuotaPercent(raw: string): number | null {
 /**
  * The budget, editable.
  *
- * `BudgetRequest` is a full replace of six fields (C5) — there is no partial
+ * `BudgetRequest` is a full replace of six fields — there is no partial
  * update, so every submit sends all six, pre-filled from the last value the
  * daemon confirmed. The form seeds itself from `useBudget()` exactly once
  * (`form === null` guard): the query polls at `POLL.fast`, and re-seeding on
  * every tick would erase whatever a person is in the middle of typing.
  */
-function BudgetPanel() {
+function BudgetPanel({ trail }: { trail?: ReactNode }) {
   const budget = useBudget();
   const setBudget = useSetBudget();
   const quotaBrake = useQuotaBrake();
@@ -1065,7 +1034,7 @@ function BudgetPanel() {
         {form !== null && (
           <Panel
             title="Run costs"
-            aside={
+            tip={
               <Tip
                 name="About the relay chain limit"
                 tip="The relay chain limit is what one chain of conversations handing work to each other may spend."
@@ -1159,7 +1128,7 @@ function BudgetPanel() {
         {quotaBrakeForm !== null && quotaBrake.data !== undefined && (
           <Panel
             title="Quota brake"
-            aside={
+            tip={
               <Tip
                 name="About the quota brake"
                 tip={`When ${quotaBrake.data.provider}'s usage passes either level, new autonomous work waits until the window resets. Only ${quotaBrake.data.provider}'s windows count.`}
@@ -1245,6 +1214,7 @@ function BudgetPanel() {
           </Panel>
         )}
         {quotaBrakeForm === null && (form === null ? !budget.isError : !quotaBrake.isError) && <LimitsSkeletonQuota />}
+        {trail}
       </div>
     </>
   );
@@ -1339,27 +1309,40 @@ function SpacePanel() {
               format={formatBytes}
             />
           </div>
-          <p className="sy-space-notes">
-            {space.auto_backup_last === null ? (
-              "No automatic backup has been taken yet."
-            ) : (
-              <>
-                Last automatic backup <RelativeTime at={space.auto_backup_last} />.
-              </>
+          {/* The compact button sits at the right end of the "Last automatic backup" line. */}
+          <div className="sy-space-foot">
+          <div className="sy-space-lead">
+            <p className="sy-space-notes">
+              {space.auto_backup_last === null ? (
+                "No automatic backup has been taken yet."
+              ) : (
+                <>
+                  Last automatic backup <RelativeTime at={space.auto_backup_last} />.
+                </>
+              )}
+              {space.loose_bytes > 0 && (
+                <>
+                  {" "}
+                  {formatBytes(space.loose_bytes)} of old database copies lie beside the database.
+                </>
+              )}
+            </p>
+            {!space.compaction_pending && space.reclaimable_bytes > 0 && (
+              <Tip
+                name="About compaction"
+                persist
+                tip={
+                  <>
+                    Gives back about {formatBytes(space.reclaimable_bytes)}. The next start takes
+                    longer while the file is rewritten. A safety copy of about{" "}
+                    {formatBytes(Math.max(space.db_bytes - space.reclaimable_bytes, 0))} stays in
+                    backups/ until the next compaction.
+                  </>
+                }
+              />
             )}
-            {space.loose_bytes > 0 && (
-              <>
-                {" "}
-                {formatBytes(space.loose_bytes)} of old database copies lie beside the database.
-              </>
-            )}
-          </p>
-          {space.compaction_pending ? (
-            <Notice tone="info" role="status">
-              Compaction is scheduled: the {DAEMON_NAME} rewrites the database when it next starts,
-              and that start takes longer.
-            </Notice>
-          ) : (
+          </div>
+          {!space.compaction_pending && (
             <div className="sy-space-compact">
               <ConfirmButton
                 label="Compact on next start"
@@ -1368,24 +1351,24 @@ function SpacePanel() {
                 variant="ghost"
                 disabled={stageCompaction.isPending}
                 unavailable={space.reclaimable_bytes === 0}
-                describedBy="space-compact-note"
+                describedBy={space.reclaimable_bytes === 0 ? "space-compact-note" : undefined}
                 onConfirm={() => stageCompaction.mutate()}
               />
-              <p className="sy-space-notes" id="space-compact-note">
-                {space.reclaimable_bytes === 0 ? (
-                  "Nothing to give back: the database has no free pages."
-                ) : (
-                  <>
-                    Gives back about {formatBytes(space.reclaimable_bytes)}. The next start takes
-                    longer while the file is rewritten. A safety copy of about{" "}
-                    {formatBytes(Math.max(space.db_bytes - space.reclaimable_bytes, 0))} stays in
-                    backups/ until the next compaction.
-                  </>
-                )}
-              </p>
-              {stageCompaction.isError && <CompactionError error={stageCompaction.error} />}
+              {space.reclaimable_bytes === 0 && (
+                <span className="sy-space-notes" id="space-compact-note">
+                  Nothing to give back: the database has no free pages.
+                </span>
+              )}
             </div>
           )}
+          </div>
+          {space.compaction_pending && (
+            <Notice tone="info" role="status">
+              Compaction is scheduled: the {DAEMON_NAME} rewrites the database when it next starts,
+              and that start takes longer.
+            </Notice>
+          )}
+          {stageCompaction.isError && <CompactionError error={stageCompaction.error} />}
         </>
       )}
     </Panel>
@@ -1429,7 +1412,7 @@ export function takenAt(name: string): string | null {
  *
  * Restoring changes nothing immediately: the daemon only stages the swap, and
  * `StagedRestore.applies` is its own sentence about when the swap actually
- * happens (its next start) — rendered verbatim rather than paraphrased (C3).
+ * happens (its next start) — rendered verbatim rather than paraphrased.
  */
 function BackupsPanel() {
   const backups = useBackups();
@@ -1441,17 +1424,19 @@ function BackupsPanel() {
   return (
     <Panel
       title="Backups"
+      tip={
+        noBackups ? undefined : (
+          <PanelNote>
+            Staging a restore changes nothing yet: the swap happens the next time the {DAEMON_NAME} starts.
+          </PanelNote>
+        )
+      }
       aside={
-        <>
-          {!noBackups && (
-            <PanelNote empty={false} says="no backup has been taken yet.">
-              Staging a restore changes nothing yet: the swap happens the next time the {DAEMON_NAME} starts.
-            </PanelNote>
-          )}
+        noBackups ? undefined : (
           <Button variant="ghost" disabled={takeBackup.isPending} onClick={() => takeBackup.mutate()}>
             {takeBackup.isPending ? "Taking a backup…" : "Take a backup now"}
           </Button>
-        </>
+        )
       }
     >
       {!backups.isError && backups.data === undefined && (
@@ -1472,9 +1457,16 @@ function BackupsPanel() {
         </p>
       )}
       {noBackups && (
-        <PanelNote empty says="no backup has been taken yet.">
-          Staging a restore changes nothing yet: the swap happens the next time the {DAEMON_NAME} starts.
-        </PanelNote>
+        <StateView
+          kind="empty"
+          size="inline"
+          title="No backup taken yet"
+          action={
+            <Button variant="ghost" disabled={takeBackup.isPending} onClick={() => takeBackup.mutate()}>
+              Take a backup now
+            </Button>
+          }
+        />
       )}
       {takeBackup.isError && (
         <ErrorNote>
@@ -1624,7 +1616,7 @@ function TokensView() {
     <>
       {/* Side by side when there is room: each is a short form over a short list, and stacked at
           the page's full width they were mostly empty row. */}
-      <div className="sy-health-pair">
+      <div className="sy-health-pair sy-access-pair">
         <TokensPanel />
         <RemoteDevices />
       </div>
@@ -1673,7 +1665,7 @@ function TokensPanel() {
   return (
     <Panel
       title="API tokens"
-      aside={
+      tip={
         <span id="sy-token-hint">
           <Tip
             name="About token names and levels"
@@ -1795,7 +1787,7 @@ function TokenRow({ token }: { token: ApiTokenSummary }) {
         {token.name}
       </span>
       <span>
-        <Badge tone="info">{token.level}</Badge>
+        <Badge tone="info" className="sy-level-badge" title={token.level}>{levelWord(token.level)}</Badge>
       </span>
       <span className="sy-token-meta">
         minted <RelativeTime at={token.created_at} />
@@ -1883,35 +1875,27 @@ function EmailHeaderBadges() {
   );
 }
 
-/** A tile value that is read from the daemon: a dash while it is unknown or empty. */
-function tileText(value: string | number | null | undefined): string {
-  return value === undefined || value === null || value === "" ? "—" : String(value);
-}
-
 /**
  * The body of a running configuration inside the shared `ChannelDetail` frame (the frame, with the
- * state badges and the about mark, is drawn by `ChannelsView`): a row of tiles, then the editable
- * machine document as rows in cards. The form is the only place the values are edited: the tiles
- * come from the daemon's parsed reading (`armed` is computed there), the fields from the file on
+ * state badges and the about mark, is drawn by `ChannelsView`): the editable
+ * machine document as rows in cards. The form is the only place the values are edited: the header's
+ * badges come from the daemon's parsed reading (`armed` is computed there), the fields from the file on
  * disk, which is what a save writes.
  */
 function ConfigDetail({
   name,
   notice,
-  tiles,
   groups,
 }: {
   name: string;
-  /** A read error or a standing note, above the tiles. */
+  /** A read error or a standing note, above the form. */
   notice?: ReactNode;
-  tiles: readonly ChannelTile[];
   /** How the document's fields split into cards (`SettingsGroup`). */
   groups: readonly SettingsGroup[];
 }) {
   return (
     <>
       {notice}
-      <ChannelTiles label={`${name} facts`} tiles={tiles} />
       <SettingsForm scope="machine" name={name} layout="rows" groups={groups} />
     </>
   );
@@ -1928,22 +1912,28 @@ function EmailConfigDetail() {
   const secrets = useMachineSecrets();
   const config = email.data;
   const own = (secrets.data?.secrets ?? []).filter((secret) => secret.area === "email");
-  const state = config === undefined ? undefined : config.armed ? "Armed" : config.enabled ? "Enabled" : "Disabled";
+  const mailbox = config?.mailbox;
+  const cursor = useMailCursor(mailbox ?? "", { enabled: mailbox !== undefined && mailbox !== "" });
+  const sync = cursor.data;
   return (
     <ConfigDetail
       name="email"
       notice={
         config === undefined && email.isError ? (
           <SystemListError error={email.error} what="the e-mail configuration" />
-        ) : config?.local_triage_disabled != null ? (
-          <p className="sy-note">local triage disabled: {config.local_triage_disabled}</p>
-        ) : null
+        ) : (
+          <>
+            {config?.local_triage_disabled != null && (
+              <p className="sy-note">local triage disabled: {config.local_triage_disabled}</p>
+            )}
+            {sync != null && (
+              <p className="sy-note" title="Where the fetcher has read up to in the named mailbox">
+                sync position: UID validity {sync.uidvalidity}, last UID {sync.last_uid}
+              </p>
+            )}
+          </>
+        )
       }
-      tiles={[
-        { term: "State", value: tileText(state) },
-        { term: "Host", value: tileText(config?.host) },
-        { term: "Account", value: tileText(config?.username) },
-      ]}
       groups={[
         {
           title: "Account",
@@ -1977,11 +1967,6 @@ function VoiceConfigDetail() {
           <SystemListError error={voice.error} what="the voice configuration" />
         ) : null
       }
-      tiles={[
-        { term: "State", value: tileText(config === undefined ? undefined : config.armed ? "Armed" : "Unarmed") },
-        { term: "Hotkey", value: tileText(config?.hotkey) },
-        { term: "Cleanup model", value: tileText(config?.cleanup_model) },
-      ]}
       groups={[
         { title: "Hotkeys", fields: ["hotkey", "memo_hotkey", "conversation_hotkey", "capture_hotkey"] },
         { title: "Cleanup", fields: ["cleanup_model", "cleanup_prompt", "hints"] },
@@ -2002,13 +1987,6 @@ function CalendarConfigDetail() {
           <SystemListError error={calendar.error} what="the calendar configuration" />
         ) : null
       }
-      tiles={[
-        { term: "Timezone", value: tileText(config?.default_tz) },
-        {
-          term: "Working hours",
-          value: config === undefined ? "—" : `${config.working_hours_start}–${config.working_hours_end}`,
-        },
-      ]}
       groups={[
         { title: "Timezone", fields: ["default_tz", "working_weekdays"] },
         { title: "Working hours", fields: ["working_hours_start", "working_hours_end"] },
@@ -2023,19 +2001,15 @@ function CalendarConfigDetail() {
  * A panel's own prose — in front of a list that has something in it, one click
  * behind the line when it has not.
  *
- * The sentences are the same either way and what changes is where a reader
- * meets them. Above a populated list the note is what somebody needs *before*
- * pressing a button: that a brake holds what a project would start rather than
- * stopping what it is doing, that staging a restore changes nothing until the
- * núcleo restarts. Above an empty one it is a paragraph explaining rows that
- * are not there. Keeping it rather than cutting it is the point of the
- * disclosure — "no project is registered" on its own reads as a list that
- * failed to load, and the paragraph is what makes the emptiness a fact.
+ * The sentences are the same either way; only where a reader meets them changes.
+ * Above a populated list the note is what somebody needs *before* pressing a
+ * button (a brake holds what a project would start rather than stopping what it
+ * is doing; staging a restore changes nothing until the núcleo restarts). Above
+ * an empty one it is kept behind the disclosure, because "no project is
+ * registered" alone reads as a list that failed to load.
  *
- * Not every note belongs behind one. `TokensPanel`'s explains the mint form
- * above it and not the list below, and the moment the list is empty is exactly
- * when somebody is about to mint their first token and most needs the three
- * levels spelled out.
+ * Not every note belongs behind one: `TokensPanel`'s explains the mint form above
+ * it, and an empty list is exactly when somebody needs the three levels spelled out.
  */
 /**
  * A `Callout` with the rhythm of the panel prose around it: `Callout` takes no `className`, and
@@ -2059,8 +2033,7 @@ function Notice({
   );
 }
 
-function PanelNote({ empty, says, children }: { empty: boolean; says: string; children: ReactNode }) {
-  if (empty) return <Quiet says={says}>{children}</Quiet>;
+function PanelNote({ children }: { children: ReactNode }) {
   return <Tip name="About restoring" tip={children} />;
 }
 

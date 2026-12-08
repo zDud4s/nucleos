@@ -1,14 +1,14 @@
 //! §spec notch-de-quota
 //!
 //! Where the quota notch lives: inside the main window, or in a window of its own that floats over
-//! every other one (design D8). The drawing is the page's; this module owns only the second window
+//! every other one. The drawing is the page's; this module owns only the second window
 //! and the one word that says which of the two hosts is in use.
 //!
 //! **The notch window holds no capability, and needs none.** `capabilities/default.json` stays
 //! scoped to `main`. Tauri checks the ACL of an app's *own* commands only when the app ships an
 //! ACL manifest for them, or when the caller is a remote origin (tauri 2.11.5,
 //! `webview/mod.rs`, the `has_app_acl_manifest || !is_local` guard) — this app ships none, and the
-//! notch loads the app's own bundle. So `get_daemon_token` (design D8, wall 4) and the three
+//! notch loads the app's own bundle. So `get_daemon_token` and the three
 //! commands below answer it, while every plugin command, window API and event subscription stays
 //! out of its reach. Everything the window has to do to itself is done here, in Rust, for exactly
 //! that reason: granting it `core:window` to move itself would be a capability for a job four
@@ -37,7 +37,7 @@ const MODE_FILE: &str = "notch-mode";
 /// Which host draws the notch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Drawn by the main window, against its right edge. What Phase 1 shipped.
+    /// Drawn by the main window, against its right edge.
     Contained,
     /// Drawn by a borderless, always-on-top window of its own, on the right edge of the screen.
     Global,
@@ -46,7 +46,7 @@ pub enum Mode {
 impl Mode {
     /// Reads the word back. Anything that is not exactly `global` is contained: a missing file, an
     /// empty one or a word this build does not know all land on the host that cannot fail to draw,
-    /// and that is also the recoil the design names for the second window misbehaving (risk R1).
+    /// and that is also the recoil for the second window misbehaving.
     pub fn read(word: &str) -> Mode {
         if word.trim() == "global" {
             Mode::Global
@@ -91,10 +91,8 @@ pub fn stored(app: &AppHandle) -> Mode {
 }
 
 /// The same read, over a directory named outright.
-///
-/// Split from `stored` for the one thing an `AppHandle` adds here, which is the path: a test has
-/// no app to ask for one, and the round trip through the file is worth proving over a real file
-/// rather than over the two words on their own.
+/// Split from `stored` because a test has no app to ask for the path, and the round trip is worth
+/// proving over a real file.
 pub fn stored_in(dir: &Path) -> Mode {
     std::fs::read_to_string(dir.join(MODE_FILE)).map_or(Mode::Contained, |word| Mode::read(&word))
 }
@@ -145,10 +143,9 @@ pub fn apply(app: &AppHandle, mode: Mode) -> Result<(), Failed> {
 }
 
 /// `apply`'s order and its two failure answers, with the two effects passed in.
-///
-/// Separated because neither effect can be had in a test — there is no app to open a window in —
-/// while the ordering and the "which host is drawing now" answer are exactly what a rewrite could
-/// quietly get wrong. A test hands it two spies instead.
+/// Separated because neither effect can be had in a test (no app to open a window in), while the
+/// ordering and the "which host is drawing now" answer are what a rewrite could quietly get wrong;
+/// a test hands it two spies.
 fn apply_with(
     mode: Mode,
     host: impl FnOnce(Mode) -> Result<(), String>,
@@ -171,12 +168,9 @@ fn apply_with(
 }
 
 /// What the launch leaves in force, once it has tried to put the stored host up.
-///
-/// A stored `global` whose window did not open is **contained**. The word is what the main window
-/// reads to decide whether to draw its own notch, so leaving it at `global` with no window leaves
-/// the notch drawn nowhere — and the control that brings it back lives in the window that does not
-/// exist, so there is no way out of it either. That is risk R1 exactly, and contained is the
-/// recoil the design names for it.
+/// A stored `global` whose window did not open is **contained**: the word is what the main window
+/// reads to decide whether to draw its own notch, so leaving `global` with no window draws the
+/// notch nowhere, and the control that brings it back lives in the window that does not exist.
 pub fn after_startup(stored: Mode, opened: bool) -> Mode {
     if stored == Mode::Global && opened {
         Mode::Global
@@ -222,38 +216,30 @@ pub fn open(app: &AppHandle) -> tauri::Result<()> {
         // allows `https://tauri.localhost` only, and Tauri 2 defaults to `http://` on Windows.
         .use_https_scheme(true)
         .build()?;
-    // No listener is registered here. The screen changing under this window — a new scale factor, a
-    // new resolution, a taskbar that moved — is heard by the app-wide handler in `lib.rs`, which
-    // already exists and already sorts window events by label; this module keeps the deciding, in
-    // `refit`. One subscription rather than two, and the one that is already there.
+    // No listener is registered here. The screen changing under this window is heard by the
+    // app-wide handler in `lib.rs`, which already sorts window events by label; this module keeps
+    // the deciding, in `refit`.
     Ok(())
 }
 
 /// Where the notch window sits: against the right edge of the work area — the screen minus the
 /// taskbar — with the FOLDED notch centred down it. All physical pixels.
 ///
-/// **`x` is derived from the right edge, and that is what makes the unfold work.** The window's
-/// width follows its drawing, so when the pointer arrives and the panel opens, this is called again
-/// with a bigger width and returns a smaller `x`: the window grows LEFTWARDS and the edge it hangs
-/// from does not move. Computed from the left instead, the same unfold would walk the notch off the
-/// side of the screen, which is the one direction there is no room in.
+/// **`x` is derived from the right edge**, which is what makes the unfold work: the window's width
+/// follows its drawing, so a wider panel returns a smaller `x` and the window grows LEFTWARDS with
+/// its edge fixed. Computed from the left, the unfold would walk the notch off the side of the
+/// screen.
 ///
-/// **`y` is derived from the folded height, and not from the window's.** It used to centre the
-/// window it was given, so an unfold that made the drawing taller moved the window UP by half of
-/// what it grew — and the rings, which are what the pointer was on, jumped away from under it the
-/// moment it arrived. That was the "bumpy" hover the owner reported: the panel opened somewhere
-/// other than where they were looking, and it did it again on every pass. Centring on `rest` — the
-/// height the page measured while folded — keeps the top edge where the folded notch had it, so the
-/// panel opens down and to the left and the first ring stays exactly where it was. A `rest` taller
-/// than the window (a provider dropped out while unfolded) is read as the window's own height.
+/// **`y` is derived from the folded height (`rest`), not the window's.** Centring the window itself
+/// moved it up by half of what it grew on unfold, so the rings under the pointer jumped away (the
+/// "bumpy" hover). Centring on `rest` keeps the top edge where the folded notch had it. A `rest`
+/// taller than the window is read as the window's own height.
 ///
-/// Opening downwards is bounded by the bottom of the work area: a panel that would run past it is
-/// lifted just enough to fit, which only ever happens to a notch dragged most of the way down a
-/// short screen.
+/// Opening downwards is bounded by the bottom of the work area: a taller panel is lifted just
+/// enough to fit.
 ///
-/// Every slack saturates. `fit_size` has already clamped the drawing to the work area, so a window
-/// bigger than the area cannot reach here from the app — but a screen that shrinks under a window
-/// can, and a notch pinned to the top-left corner is recoverable where one placed at a negative
+/// Every slack saturates: `fit_size` already clamps the drawing, but a screen that shrinks under a
+/// window can still get here, and a notch pinned to the top-left is recoverable where a negative
 /// coordinate off the edge is not.
 pub fn hang(
     area_x: i32,
@@ -280,12 +266,10 @@ pub fn hang(
 /// at half of it: 0 the top, 1 the bottom. It is where the owner dragged it (`QuotaNotch`), kept
 /// by the page and sent with every fit.
 ///
-/// A fraction, not pixels, because it has to survive what pixels do not: a taskbar that moves, a
-/// resolution change, the notch moving to a monitor of another height, and the other host — the
-/// contained notch hangs from the same fraction of the same work area (`screen-line.ts`). One that
-/// is not a number is the middle; one outside [0, 1] is the nearer end. Near an end the folded
-/// notch would run off the area, and it stops at the edge instead: the same saturation as the
-/// centred case, where a notch taller than the area sits at its top.
+/// A fraction, not pixels, so it survives a moved taskbar, a resolution change, a monitor of
+/// another height and the other host (the contained notch hangs from the same fraction,
+/// `screen-line.ts`). Not a number is the middle; outside [0, 1] is the nearer end, where the notch
+/// stops at the edge instead of running off.
 #[allow(clippy::too_many_arguments)]
 pub fn hang_along(
     area_x: i32,
@@ -399,14 +383,11 @@ pub fn may_be_fitted(label: &str) -> Result<(), String> {
 /// The physical box a drawing this big in CSS pixels needs, or `None` for a window that should be
 /// hidden instead because there is nothing to draw.
 ///
-/// **Every test here is positive** — `!(width >= 1.0)` rather than `width < 1.0` — because a NaN
-/// fails every comparison it is given: `NaN < 1.0` is false, so a negative test lets it straight
-/// through, and Rust's float-to-int cast then saturates it. NaN casts to 0 and INFINITY to
-/// `u32::MAX`, which is a 0x0 window that is then shown and a transparent, always-on-top,
-/// taskbar-less window the size of the desktop that swallows every click on it. The second is
-/// unrecoverable from the screen: the pin that docks the notch is under that sheet of glass.
-/// Clamping to the work area is the same argument taken to the end — the window is a notch, and
-/// nothing the page can measure should be able to make it bigger than the screen it hangs from.
+/// **Every test here is positive** (`!(width >= 1.0)`, not `width < 1.0`) because NaN fails every
+/// comparison and Rust's float-to-int cast then saturates it: NaN to 0 and INFINITY to `u32::MAX`,
+/// a transparent always-on-top window the size of the desktop that swallows every click, with the
+/// pin that docks the notch under it. Clamping to the work area is the same argument taken to the
+/// end.
 pub fn fit_size(
     width: f64,
     height: f64,
@@ -439,11 +420,9 @@ fn physical(css: f64, scale: f64, area: u32) -> u32 {
 /// Puts the window round a drawing of this CSS size, against the middle of the right edge of the
 /// work area.
 ///
-/// The scale factor is the **window's own** and not the primary monitor's. They are the same
-/// number only on a machine with one display or with every display at one DPI; anywhere else the
-/// notch was sized for a monitor it is not on — on a two-screen desk, a notch drawn at 125% on the
-/// 100% screen. The monitor is the one the window is currently on for the same reason, and the
-/// primary is only the fallback for a window the runtime cannot place.
+/// The scale factor is the **window's own**, not the primary monitor's: they differ on a
+/// multi-monitor desk with mixed DPI, where the notch would be sized for a monitor it is not on.
+/// The primary is only the fallback for a window the runtime cannot place.
 fn place(window: &WebviewWindow, asked: Asked) -> Result<(), String> {
     let monitor = window
         .current_monitor()
@@ -464,9 +443,8 @@ fn place(window: &WebviewWindow, asked: Asked) -> Result<(), String> {
     ) else {
         return window.hide().map_err(|e| e.to_string());
     };
-    // The folded length goes through the same scaling as the window's. One that is not a size —
-    // an older page that sent none, a NaN — is the window's own length along the edge, which is
-    // the centring this module did before it knew the difference.
+    // The folded length goes through the same scaling as the window's; one that is not a size (an
+    // older page that sent none, a NaN) is the window's own length along the edge.
     let vertical = asked.edge.is_vertical();
     let rest = fit_size(
         asked.rest,
@@ -512,13 +490,10 @@ fn place(window: &WebviewWindow, asked: Asked) -> Result<(), String> {
 
 /// Moves and resizes the window in ONE step, where the platform has one.
 ///
-/// **Two steps are two frames, and the frame between them is the one the owner sees.** Every unfold
-/// both grows the window and moves it left, and `set_size` then `set_position` drew the grown
-/// window at the OLD position first — hanging off the right edge of the screen with the rings out
-/// of sight — and only then pulled it back into place. `SetWindowPos` takes both at once, so the
-/// window goes straight from the folded box to the unfolded one. `SWP_NOACTIVATE` keeps the promise
-/// `open` made with `focused(false)`: the notch never takes focus from what the owner is typing
-/// into, and a resize is no exception. `SWP_NOZORDER` leaves always-on-top as it was.
+/// **Two steps are two frames, and the frame between them is the one the owner sees**: `set_size`
+/// then `set_position` drew the grown window at the OLD position first. `SetWindowPos` takes both
+/// at once. `SWP_NOACTIVATE` keeps `open`'s `focused(false)` promise (a resize never takes focus),
+/// and `SWP_NOZORDER` leaves always-on-top as it was.
 #[cfg(windows)]
 fn set_bounds(
     window: &WebviewWindow,
@@ -571,21 +546,19 @@ struct Asked {
 
 /// The last box the page asked for.
 ///
-/// Kept because nothing will ask again when the screen changes under the window: a new scale
-/// factor, a new resolution or a taskbar that moved leave the element's CSS box exactly as it was,
-/// so the page's `ResizeObserver` never fires. `refit` is what spends it.
+/// Kept because nothing asks again when the screen changes under the window: the CSS box stays as
+/// it was, so the page's `ResizeObserver` never fires. `refit` spends it.
 static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
 
 /// The notch window's size follows its content, in CSS pixels, and it is re-placed on every change
 /// — which is also how it unfolds when the pointer reaches it: the page grows, asks to be fitted,
 /// and `hang` opens it leftwards and downwards from the corner the folded notch occupied.
 ///
-/// `rest` is the drawing's height while folded, which is what the window is centred on (see
-/// `hang`). Optional, so a page that sends none is centred on its whole height as before. `along`
-/// is how far down the edge the owner dragged it, a fraction of the work area; optional, so a page
-/// that sends none hangs in the middle as before. `edge` is which edge of the work area it hangs
-/// from (`right`, `left`, `top`, `bottom`); optional, so a page that sends none hangs on the right
-/// as before. On the top or bottom edge, `rest` is the folded drawing's WIDTH (see [`hang_on`]).
+/// `rest` is the drawing's height while folded, which the window is centred on (see `hang`);
+/// `along` is how far down the edge the owner dragged it, a fraction of the work area; `edge` is
+/// which edge it hangs from (`right`, `left`, `top`, `bottom`). All optional: a page that sends
+/// none is centred, in the middle, on the right. On the top or bottom edge `rest` is the folded
+/// drawing's WIDTH (see [`hang_on`]).
 ///
 /// Zero in either dimension hides the window. That is what the page sends when it has nothing to
 /// draw, and a hidden window is the only honest picture of "nothing measured yet".
@@ -637,17 +610,14 @@ pub fn notch_mode(app: AppHandle) -> &'static str {
 ///
 /// **The work happens on a thread of its own, and the command is synchronous.** A synchronous
 /// command runs on the main thread, and building a webview there from inside the IPC call is the
-/// deadlock Tauri's own documentation warns about. That was measured, not only read: in the spike
-/// that proved this window, the notch docked and never floated again. The usual remedy, an `async`
-/// command, was measured too. It floats the notch, and it makes this crate's test binary refuse to
-/// load on windows-gnu (`STATUS_ENTRYPOINT_NOT_FOUND`: the test executable carries no manifest,
-/// and the async glue drags in an import only the manifest makes resolvable). A plain thread has
-/// neither problem.
+/// deadlock Tauri warns about (measured: the notch docked and never floated again). An `async`
+/// command floats the notch but makes this crate's test binary refuse to load on windows-gnu
+/// (`STATUS_ENTRYPOINT_NOT_FOUND`: no manifest, and the async glue needs an import only a manifest
+/// resolves). A plain thread has neither problem.
 ///
-/// A move that fails is still broadcast — as the host that is **actually drawing**, which is not
-/// always the word on disk. A dock that destroyed the floating window and then failed to write the
-/// file would otherwise broadcast `global`: the main window keeps its own notch away, and the
-/// window it is deferring to is already gone.
+/// A move that fails is still broadcast, as the host that is **actually drawing**, which is not
+/// always the word on disk: a dock that destroyed the window and then failed to write would
+/// otherwise broadcast `global`.
 #[tauri::command]
 pub fn notch_set_mode(app: AppHandle, mode: String) -> Result<(), String> {
     let mode = Mode::parse(&mode)?;
@@ -965,7 +935,7 @@ mod tests {
     }
 
     /// A window that never came up is not written down as the host — the main window would put its
-    /// own notch away on the broadcast and the owner would be left with none (risk R1).
+    /// own notch away on the broadcast and the owner would be left with none.
     #[test]
     fn a_window_that_did_not_open_is_never_recorded_as_the_host() {
         let recorded = std::cell::Cell::new(false);

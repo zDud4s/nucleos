@@ -144,7 +144,7 @@ func TestOutboxLeaseExpiryWakesWaiter(t *testing.T) {
 }
 
 func TestOutboxImmediateExpiryWakesWaiter(t *testing.T) {
-	// The route cannot create a future due_at before the ack route exists (B29),
+	// The route cannot create a future due_at before the ack route exists,
 	// so the timed wake is covered through an immediate action: it expires at
 	// +60s and the parked waiter wakes to an empty answer.
 	c := newCore(t)
@@ -223,7 +223,7 @@ func TestOutboxResponsesValidateAsOutboxResponse(t *testing.T) {
 }
 
 func TestOutboxLeasedActionIsNotReturnedByASecondPoll(t *testing.T) {
-	// Q12: a live lease keeps the action out of the next poll; attempts stays 1.
+	// A live lease keeps the action out of the next poll; attempts stays 1.
 	c := newCore(t)
 	id := c.Enqueue(textSend("c1"))
 	if r := awaitPoll(t, startPoll(c, 0)); len(r.Actions) != 1 {

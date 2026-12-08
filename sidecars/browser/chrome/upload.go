@@ -15,10 +15,9 @@ import (
 
 // attachMost bounds what one upload may carry.
 //
-// A megabyte, and the number matters less than the fact that there is one: the contents arrive
-// through a tool call, so they have already been paid for once in an agent's context, and anything
-// approaching this size got there by a loop rather than by intent. It is also what stops a page from
-// talking an agent into filling a disk.
+// A megabyte; the number matters less than having one. The contents arrive through a tool call, so
+// anything near this size got there by a loop, and the bound stops a page talking an agent into
+// filling a disk.
 const attachMost = 1 << 20
 
 // attachNameMost is how long a filename may be. Well under every filesystem's limit, and long enough
@@ -27,11 +26,9 @@ const attachNameMost = 128
 
 // fileInputQuestion asks the page what it is being asked to attach to.
 //
-// Asked before anything is written, and asked of the PAGE rather than assumed from the ref's role,
-// for the reason `choose` asks the same kind of question about a dropdown: the accessibility tree
-// says what a control is FOR, and `DOM.setFileInputFiles` needs what it IS. A textbox styled to look
-// like a drop zone reads as a textbox; setting files on it fails in a way that surfaces as a CDP
-// error rather than as something an agent can act on.
+// Asked of the PAGE before anything is written, not assumed from the ref's role: the accessibility
+// tree says what a control is FOR, and `DOM.setFileInputFiles` needs what it IS. Setting files on a
+// styled textbox fails as an opaque CDP error.
 const fileInputQuestion = `function() {
   if (this.tagName !== 'INPUT') { return 'not-a-file-input:' + this.tagName.toLowerCase(); }
   const kind = (this.type || '').toLowerCase();
@@ -43,8 +40,7 @@ const fileInputQuestion = `function() {
 // attach puts a file the agent wrote onto a file input.
 //
 // The order is the point: ask the page what the element is, validate the name, write the bytes, then
-// tell Chromium. Every refusal that is going to happen happens before anything reaches a disk, so a
-// refused upload leaves nothing behind to clean up or to explain.
+// tell Chromium. Every refusal happens before anything reaches a disk.
 func (d *Driver) attach(ctx context.Context, entry *session, on cdp.SessionID, objectID string, action browser.Action) (*browser.Refusal, error) {
 	outcome, err := d.callOnValue(ctx, on, objectID, fileInputQuestion, "")
 	if err != nil {
@@ -60,11 +56,8 @@ func (d *Driver) attach(ctx context.Context, entry *session, on cdp.SessionID, o
 	case strings.HasPrefix(outcome, "not-a-file-input:"):
 		return &browser.Refusal{
 			Consequence: browser.ConsequenceNotApplicable,
-			// Named as a tag rather than with an article, because the tag can BE "a" — a link
-			// refused this way read "that is a a, not a file input", which is what a real session
-			// produced the first time this refusal fired against a live page. Angle brackets also
-			// pair it with the `<input type=file>` at the end, so the two halves are the same kind
-			// of thing.
+			// Named as a tag rather than with an article, because the tag can BE "a" ("that is a
+			// a, not a file input"). Angle brackets also pair it with `<input type=file>`.
 			Detail: fmt.Sprintf("that ref names <%s>, not a file input; upload attaches to <input type=file>",
 				strings.TrimPrefix(outcome, "not-a-file-input:")),
 		}, nil
@@ -93,10 +86,9 @@ func (d *Driver) attach(ctx context.Context, entry *session, on cdp.SessionID, o
 
 // checkAttachment refuses everything about an upload that can be judged without touching a disk.
 //
-// The name is checked as a NAME and never resolved as a path, and the two are not the same check.
-// Resolving would mean deciding what `../x` refers to; refusing means never having a question. Every
-// clause below is a separate refusal on purpose: "that is not a valid filename" tells an agent
-// nothing it can act on, while "a filename has no directories in it" tells it what to send instead.
+// The name is checked as a NAME and never resolved as a path: refusing `../x` means never having to
+// decide what it refers to. Each clause is a separate refusal on purpose, so the message tells the
+// agent what to send instead.
 func checkAttachment(action browser.Action) *browser.Refusal {
 	name := strings.TrimSpace(action.Filename)
 	switch {
@@ -137,10 +129,9 @@ func notApplicable(detail string) *browser.Refusal {
 
 // writeAttachment puts the contents somewhere Chromium can read them.
 //
-// One directory per SESSION rather than one per upload, and it outlives the act on purpose: Chromium
-// reads a file input's file when the form is SUBMITTED, which is a later act than the one that
-// attached it. A file deleted when the upload returned would be a form that submits an empty
-// attachment, and — worse — one that says it submitted successfully. `Close` is where it goes.
+// One directory per SESSION, outliving the act on purpose: Chromium reads the file when the form is
+// SUBMITTED, a later act than the attach. Deleting it early would submit an empty attachment that
+// reports success. `Close` removes it.
 func (d *Driver) writeAttachment(entry *session, action browser.Action) (string, error) {
 	d.mu.Lock()
 	dir := entry.attachDir
@@ -185,10 +176,8 @@ func (d *Driver) forgetAttachments(entry *session) {
 
 // attachedTo reports what files are currently sitting on the forms of one document, by NAME.
 //
-// Read at the moment a form is armed, so the record of what left can say a file went with it. Names
-// only — the contents are the one thing that must never be written down, for the reason migration
-// 0097 gives about field values, and more so: a file is the most concentrated form there is of
-// content that should not come to rest in this database.
+// Read at the moment a form is armed, so the record can say a file went with it. Names only: file
+// contents must never be written down (same reason as field values, only more so).
 const attachedQuestion = `function() {
   const form = this.form
     || (this.tagName === 'FORM' ? this : (this.closest ? this.closest('form') : null));

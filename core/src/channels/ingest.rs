@@ -1,4 +1,4 @@
-//! Adapter ingest: `hello` and `events` (flow A, Anexo D D.6). `ingest_event` is the whole of
+//! Adapter ingest: `hello` and `events`. `ingest_event` is the whole of
 //! `/events` minus the HTTP; the handlers below only decode, authorise and answer.
 
 use axum::Json;
@@ -27,14 +27,14 @@ use crate::auth::Scope;
 use crate::proposals::{self, ApproveInput, DecideError};
 use crate::state::AppState;
 
-/// Retention of `channel_events`: far above the redelivery window of any platform (section 5.3).
+/// Retention of `channel_events`: far above the redelivery window of any platform.
 const EVENT_TTL: Duration = Duration::days(7);
 /// A `processing` row older than this is a crashed ingest: the redelivered event runs again
-/// (Q4 = A, decided by the owner). Younger rows are an ingest still in flight, so a redelivery
+/// Younger rows are an ingest still in flight, so a redelivery
 /// is a duplicate and must not run a second time.
 const REPROCESS_AFTER: Duration = Duration::seconds(60);
 
-/// Routes of D.6, literal paths (no `nest`) so `map::seam` can read them.
+/// The adapter routes, literal paths (no `nest`) so `map::seam` can read them.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/channels/{channel}/hello", put(put_hello))
@@ -53,6 +53,7 @@ fn hello_of(adapter: &AdapterHello) -> Hello {
             typing: caps.typing,
             threads: caps.threads,
             reply_to: caps.reply_to,
+            topics: caps.topics,
             // `HelloShape` already bounded it to 1..=1_000_000.
             max_text: u32::try_from(caps.max_text).unwrap_or(u32::MAX),
             media_in: caps.media_in.clone(),
@@ -61,7 +62,7 @@ fn hello_of(adapter: &AdapterHello) -> Hello {
     }
 }
 
-/// `PUT /channels/{channel}/hello` (section 5.1).
+/// `PUT /channels/{channel}/hello`.
 async fn put_hello(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,
@@ -93,7 +94,7 @@ async fn put_hello(
     }
 }
 
-/// `POST /channels/{channel}/events` (section 5.3). The ingest runs to the end even when the
+/// `POST /channels/{channel}/events`. The ingest runs to the end even when the
 /// adapter drops the connection: a half-run command is worse than a duplicate answer.
 async fn post_event(
     State(state): State<AppState>,
@@ -146,7 +147,7 @@ enum Processed {
 }
 
 /// The whole of `/events` minus the HTTP. `channel` comes from the authenticated scope, never from
-/// the body (section 7.3). Runs inside `door::uncancellable`: the adapter dropping the connection
+/// the body. Runs inside `door::uncancellable`: the adapter dropping the connection
 /// must not leave a command half-done.
 ///
 /// A database failure cannot be told to the adapter through `IngestReply` (three shapes, none an
@@ -171,7 +172,7 @@ async fn ingest_event_checked(
     event: InboundEvent,
     now: DateTime<Utc>,
 ) -> Result<IngestReply, StatusCode> {
-    // Step 0 (sec-inbound#1): an unknown sender over `inbound_limit` is dropped before `claim`,
+    // Step 0: an unknown sender over `inbound_limit` is dropped before `claim`,
     // so a flood writes no row; it is only counted (`Drops::unknown_sender_limited`).
     match within_inbound_limit(state, channel, &event, now).await {
         Ok(true) => {}
@@ -399,7 +400,7 @@ async fn decide_button(
 
 /// The answer to a button press. Only a lost compare-and-set is "already handled"; every other
 /// decide error (`NotFound`, `Conflict`, `Invalid`, `BadRequest`, `BadGateway`, `Internal`,
-/// `Status`) lands in the one generic `_` arm and is "not sent" (R12).
+/// `Status`) lands in the one generic `_` arm and is "not sent".
 fn button_answer(decided: Result<Text, DecideError>) -> Text {
     match decided {
         Ok(text) => text,
@@ -760,7 +761,7 @@ mod tests {
         assert!(outbox_rows(&st.pool).await.is_empty());
     }
 
-    // ---- the unknown-sender limit (sec-inbound#1) -------------------------------------------
+    // ---- the unknown-sender limit -------------------------------------------
 
     use crate::channels::inbound_limit::{PER_CHANNEL_LIMIT, PER_SENDER_LIMIT, WINDOW};
 
@@ -1154,7 +1155,7 @@ mod tests {
         assert_eq!(run_count(&st.pool, "telegram:button-chat").await, 0);
     }
 
-    // ---- buttons and typed commands (I1) --------------------------------------------------
+    // ---- buttons and typed commands --------------------------------------------------
 
     async fn proposal(pool: &SqlitePool, status: &str) -> i64 {
         sqlx::query_scalar(
@@ -1443,7 +1444,7 @@ mod tests {
         assert_eq!(left, vec!["ev-recent".to_string()]);
     }
 
-    // ---- the routes (RA) ------------------------------------------------------------------
+    // ---- the routes ------------------------------------------------------------------
 
     const HELLO: &str = r#"{"kind":"fake","version":"1.0.0","capabilities":{"max_text":4096}}"#;
 

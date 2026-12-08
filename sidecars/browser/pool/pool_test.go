@@ -56,7 +56,7 @@ type fakeLauncher struct {
 	mu        sync.Mutex
 	instances []*fakeInstance
 	err       error
-	// humanErr, if set, is what LaunchHuman fails with — spec §4.4a's "the headful does not start".
+	// humanErr, if set, is what LaunchHuman fails with ("the headful does not start").
 	humanErr error
 	// chain is what a headful instance reports as the navigation the person made.
 	chain []string
@@ -160,9 +160,8 @@ func mustOpen(t *testing.T, pool *Pool, placement browser.Placement) browser.Ses
 	return session
 }
 
-// TestOneBrowserPerProfile. Two sessions on one profile share a browser; two profiles do not. The
-// second half is the one that costs money if it is wrong — a shared browser means a shared
-// --user-data-dir, which means a stranger's page in the profile that holds the logins.
+// TestOneBrowserPerProfile. Two sessions on one profile share a browser; two profiles do not. A shared
+// browser would mean a shared --user-data-dir, i.e. a stranger's page in the profile that holds the logins.
 func TestOneBrowserPerProfile(t *testing.T) {
 	launcher := &fakeLauncher{}
 	pool, _ := testPool(t, launcher, 4)
@@ -210,8 +209,7 @@ func TestConcurrentOpensOnOneProfileLaunchOnce(t *testing.T) {
 
 // TestSessionsFromDifferentBrowsersDoNotCollide. Every driver numbers its own sessions from one, so
 // the first session of every browser answers to the same name. Without an id minted by the pool, the
-// second profile's session overwrites the first one's entry and acts land in the wrong browser —
-// which, for a profile that holds logins, is the whole boundary crossed by a map key.
+// second profile's session overwrites the first one's entry and acts land in the wrong browser.
 func TestSessionsFromDifferentBrowsersDoNotCollide(t *testing.T) {
 	launcher := &fakeLauncher{}
 	pool, _ := testPool(t, launcher, 4)
@@ -243,8 +241,8 @@ func TestSessionsFromDifferentBrowsersDoNotCollide(t *testing.T) {
 	}
 }
 
-// TestTheLastCloseStopsTheBrowserAndTakesTheEphemeralProfile — spec §5.1's promise under normal
-// operation, and §4.2's graceful close that flushes the profile rather than losing its last write.
+// TestTheLastCloseStopsTheBrowserAndTakesTheEphemeralProfile: the ephemeral profile dies with its
+// run, and the close is graceful so the profile flushes rather than losing its last write.
 func TestTheLastCloseStopsTheBrowserAndTakesTheEphemeralProfile(t *testing.T) {
 	launcher := &fakeLauncher{}
 	pool, store := testPool(t, launcher, 4)
@@ -303,7 +301,7 @@ func TestTheProjectProfileSurvivesItsLastSession(t *testing.T) {
 	}
 }
 
-// TestTheSessionCeilingRefuses — spec §9.6. A browser is hundreds of megabytes competing with the
+// TestTheSessionCeilingRefuses. A browser is hundreds of megabytes competing with the
 // local model for the same card, so this refuses rather than degrades.
 func TestTheSessionCeilingRefuses(t *testing.T) {
 	launcher := &fakeLauncher{}
@@ -326,10 +324,10 @@ func TestTheSessionCeilingRefuses(t *testing.T) {
 	mustOpen(t, pool, ephemeral("r2"))
 }
 
-// TestAChangedSiteListRelaunchesWhenIdleAndRefusesWhenNot. The list grows by a human login (spec
-// §5.2), so it changes between sessions rather than during one — and a fence whose policy is swapped
+// TestAChangedSiteListRelaunchesWhenIdleAndRefusesWhenNot. The list grows by a human login,
+// so it changes between sessions rather than during one — and a fence whose policy is swapped
 // under a loading document decides differently halfway through a decision that has to precede
-// execution (§5.4).
+// execution.
 func TestAChangedSiteListRelaunchesWhenIdleAndRefusesWhenNot(t *testing.T) {
 	launcher := &fakeLauncher{}
 	pool, _ := testPool(t, launcher, 4)
@@ -364,18 +362,14 @@ func TestAChangedSiteListRelaunchesWhenIdleAndRefusesWhenNot(t *testing.T) {
 
 // TestAWithdrawnWriteGrantIsADifferentPolicy.
 //
-// The hole this was written for, and it was a real one while the fingerprint was made from the
-// origins alone: taking a write grant back changes NO origin, so the fingerprint matched, so the
-// pool handed back a browser still fenced by the permission that had just been withdrawn. A
-// revocation that does not reach the process enforcing it is a revocation in name — and it would
-// have looked correct everywhere a person could see, the row gone from the screen and the grant gone
-// from the database, while the browser kept submitting forms.
+// Taking a write grant back changes NO origin, so a fingerprint made from origins alone matched and
+// the pool handed back a browser still fenced by the withdrawn permission. A revocation that does not
+// reach the enforcing process is a revocation in name.
 //
-// It is measured with a session still OPEN, which is the only place the fingerprint is observable at
-// all: a browser whose last session closes is retired outright (see release), so a close-then-reopen
-// launches a second browser whatever the fingerprint said. The first half of this test is what makes
-// the second half mean something — the identical placement finds the running browser, so the changed
-// one being refused is about the change and not about pooling.
+// It is measured with a session still OPEN, the only place the fingerprint is observable: a browser
+// whose last session closes is retired outright (see release). The control half makes the second
+// mean something — the identical placement finds the running browser, so the refusal is about the
+// change and not about pooling.
 func TestAWithdrawnWriteGrantIsADifferentPolicy(t *testing.T) {
 	launcher := &fakeLauncher{}
 	pool, _ := testPool(t, launcher, 4)
@@ -501,7 +495,7 @@ func (l *failingLauncher) LaunchVisible(context.Context, string, fence.Policy) (
 	return l.instance, nil
 }
 
-// TestShutdownStopsEveryBrowserAndSweepsTheProfiles — spec §9.3. The process the launcher spawned is
+// TestShutdownStopsEveryBrowserAndSweepsTheProfiles. The process the launcher spawned is
 // not the browser: without this the sidecar exits, Chrome keeps running with our argv, the profile
 // stays locked, and the NEXT launch inherits it.
 func TestShutdownStopsEveryBrowserAndSweepsTheProfiles(t *testing.T) {
@@ -529,14 +523,12 @@ func TestShutdownStopsEveryBrowserAndSweepsTheProfiles(t *testing.T) {
 // TestAProfileIsChasedUntilTheHandlesGo.
 //
 // The failure this guards is not a slow disk. Stop() issues `taskkill /T /F` and then waits on the
-// launcher's pid, which spec §9.3 says is not the browser — so the renderers it killed can still be
-// exiting, still holding handles into the profile, when RemoveAll walks it. On Windows an open handle
-// is enough to make a file undeletable. The removal used to be one call with the error thrown away,
-// so spec §5.1's promise that an ephemeral profile dies with its run stopped holding and nothing
-// anywhere said so.
+// launcher's pid, which is not the browser — so the renderers it killed can still be exiting, still
+// holding handles into the profile, when RemoveAll walks it. On Windows an open handle is enough to
+// make a file undeletable.
 //
-// Two failures then a success is the shape measured against the gate: the window is short, because
-// what closes it is a handful of processes finishing.
+// Two failures then a success is the measured shape: the window is short, because what closes it is
+// a handful of processes finishing.
 func TestAProfileIsChasedUntilTheHandlesGo(t *testing.T) {
 	tries := 0
 	err := chase(func() error {

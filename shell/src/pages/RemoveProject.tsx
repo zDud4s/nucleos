@@ -22,11 +22,9 @@ import { DAEMON_NAME } from "../copy";
  * **A plain remove is one press; remove-and-forget is armed and confirmed.** The plain remove is
  * reversible — the folder stays, the history stays, adding the project back finds both — so the
  * reading above the button IS its interlock: a folder path, what is on record, and a checkbox in
- * between. Ticking that box turns it into the one irreversible act on this page, and this panel used
- * to give it the weaker ceremony of the two: one click deleted 58 runs under a sentence that still
- * said "nothing on disk is touched". So with the box ticked the button becomes a `ConfirmButton`,
- * which is where the two-click arming earns its place, and the sentence stops promising what is no
- * longer true.
+ * between. Ticking that box turns it into the one irreversible act on this page, so with the box
+ * ticked the button becomes a `ConfirmButton` (two-click arming) and the sentence stops promising
+ * that nothing on disk is touched.
  */
 export interface RemoveProjectProps {
   /** The panel's id, so the toggle that opened it can point at it with `aria-controls`. */
@@ -205,8 +203,7 @@ export function RemoveProject({
             }}
           />
         ) : (
-          // The app tried and could not: the error rung, next to the button that caused it. It was
-          // faint 12px text — the one failure on this page that read quieter than a column label.
+          // The app tried and could not: the error rung, next to the button that caused it.
           <ErrorNote>the {DAEMON_NAME} is not responding: nothing was removed</ErrorNote>
         ))}
 

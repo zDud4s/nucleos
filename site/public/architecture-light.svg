@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="736" height="532" viewBox="-8 -8 736 532">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#57606e"/></marker></defs>
+<path d="M360.0 76 L360.0 139" fill="none" stroke="#57606e" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M528.0 182.0 L639 182.0" fill="none" stroke="#57606e" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M360.0 224 L360.0 256" fill="none" stroke="#57606e" stroke-width="1.5"/>
+<path d="M360.0 256 L116.0 256 L116.0 303" fill="none" stroke="#57606e" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M360.0 256 L496.0 256 L496.0 303" fill="none" stroke="#57606e" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="192.0" y="0" width="336" height="76" rx="6" fill="#ecf2f7" stroke="#7fa7ca"/>
+<g fill="none" stroke="#175f9e" stroke-width="1" opacity=".75"><rect x="507.0" y="10" width="10" height="13" rx="1.5"/><rect x="504.0" y="12.5" width="6" height="3" rx=".5" fill="#ffffff"/><rect x="504.0" y="17.5" width="6" height="3" rx=".5" fill="#ffffff"/></g>
+<text x="360.0" y="24.0" font-family="'Spline Sans Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10.5" font-weight="400" fill="#16548a" text-anchor="middle">«component»</text>
+<text x="360.0" y="42.0" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="600" fill="#12151b" text-anchor="middle">shell/  Tauri v2 + React</text>
+<text x="360.0" y="60.0" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="400" fill="#545d6c" text-anchor="middle">thin client, holds no state</text>
+<rect x="192.0" y="140" width="336" height="84" rx="6" fill="#ebf4f5" stroke="#78b4bc"/>
+<g fill="none" stroke="#0a7785" stroke-width="1" opacity=".75"><rect x="507.0" y="150" width="10" height="13" rx="1.5"/><rect x="504.0" y="152.5" width="6" height="3" rx=".5" fill="#ffffff"/><rect x="504.0" y="157.5" width="6" height="3" rx=".5" fill="#ffffff"/></g>
+<text x="360.0" y="168.0" font-family="'Spline Sans Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10.5" font-weight="400" fill="#0b6875" text-anchor="middle">«component»</text>
+<text x="360.0" y="186.0" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="600" fill="#12151b" text-anchor="middle">core/  nucleos-core (Rust)</text>
+<text x="360.0" y="204.0" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="400" fill="#545d6c" text-anchor="middle">scheduler, runs, classifier, git queue</text>
+<path d="M640 149 A40.0 9 0 0 1 720 149 V215 A40.0 9 0 0 1 640 215 Z" fill="#f2f2f3" stroke="#a3a8af"/>
+<path d="M640 149 A40.0 9 0 0 0 720 149" fill="none" stroke="#a3a8af"/>
+<text x="680.0" y="191.0" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13" font-weight="600" fill="#12151b" text-anchor="middle">SQLite</text>
+<rect x="0" y="304" width="232" height="212" rx="8" fill="#f5f6f9" stroke="#b4bbc7"/>
+<text x="16" y="326" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13" font-weight="600" fill="#12151b" text-anchor="start">agent runners</text>
+<text x="16" y="343" font-family="'Spline Sans Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10.5" font-weight="400" fill="#545d6c" text-anchor="start">one per run, own worktree</text>
+<rect x="272" y="304" width="448" height="212" rx="8" fill="#f5f6f9" stroke="#b4bbc7"/>
+<text x="288" y="326" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13" font-weight="600" fill="#12151b" text-anchor="start">sidecars/  Go</text>
+<text x="288" y="343" font-family="'Spline Sans Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10.5" font-weight="400" fill="#545d6c" text-anchor="start">one process per integration</text>
+<rect x="16" y="356" width="200" height="40" rx="5" fill="#ebf3f1" stroke="#78ae9e"/>
+<g fill="none" stroke="#0a6b4f" stroke-width="1" opacity=".75"><rect x="197" y="369.5" width="10" height="13" rx="1.5"/><rect x="194" y="372.0" width="6" height="3" rx=".5" fill="#ffffff"/><rect x="194" y="377.0" width="6" height="3" rx=".5" fill="#ffffff"/></g>
+<text x="110.0" y="380.5" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13" font-weight="600" fill="#12151b" text-anchor="middle">Claude Code</text>
+<rect x="16" y="408" width="200" height="40" rx="5" fill="#ebf3f1" stroke="#78ae9e"/>
+<g fill="none" stroke="#0a6b4f" stroke-width="1" opacity=".75"><rect x="197" y="421.5" width="10" height="13" rx="1.5"/><rect x="194" y="424.0" width="6" height="3" rx=".5" fill="#ffffff"/><rect x="194" y="429.0" width="6" height="3" rx=".5" fill="#ffffff"/></g>
+<text x="110.0" y="432.5" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13" font-weight="600" fill="#12151b" text-anchor="middle">Codex</text>
+<rect x="16" y="460" width="200" height="40" rx="5" fill="#ebf3f1" stroke="#78ae9e"/>
+<g fill="none" stroke="#0a6b4f" stroke-width="1" opacity=".75"><rect x="197" y="473.5" width="10" height="13" rx="1.5"/><rect x="194" y="476.0" width="6" height="3" rx=".5" fill="#ffffff"/><rect x="194" y="481.0" width="6" height="3" rx=".5" fill="#ffffff"/></g>
+<text x="110.0" y="477" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13" font-weight="600" fill="#12151b" text-anchor="middle">local</text>
+<text x="110.0" y="491" font-family="'Spline Sans Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10.5" font-weight="400" fill="#545d6c" text-anchor="middle">Ollama</text>
+<rect x="288" y="356" width="200" height="40" rx="5" fill="#f2f1f7" stroke="#a59bc9"/>
+<g fill="none" stroke="#5b4a9c" stroke-width="1" opacity=".75"><rect x="469" y="369.5" width="10" height="13" rx="1.5"/><rect x="466" y="372.0" width="6" height="3" rx=".5" fill="#ffffff"/><rect x="466" y="377.0" width="6" height="3" rx=".5" fill="#ffffff"/></g>
+<text x="382.0" y="380.5" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13" font-weight="600" fill="#12151b" text-anchor="middle">email</text>
+<rect x="504" y="356" width="200" height="40" rx="5" fill="#f2f1f7" stroke="#a59bc9"/>
+<g fill="none" stroke="#5b4a9c" stroke-width="1" opacity=".75"><rect x="685" y="369.5" width="10" height="13" rx="1.5"/><rect x="682" y="372.0" width="6" height="3" rx=".5" fill="#ffffff"/><rect x="682" y="377.0" width="6" height="3" rx=".5" fill="#ffffff"/></g>
+<text x="598.0" y="380.5" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13" font-weight="600" fill="#12151b" text-anchor="middle">web</text>
+<rect x="288" y="408" width="200" height="40" rx="5" fill="#f2f1f7" stroke="#a59bc9"/>
+<g fill="none" stroke="#5b4a9c" stroke-width="1" opacity=".75"><rect x="469" y="421.5" width="10" height="13" rx="1.5"/><rect x="466" y="424.0" width="6" height="3" rx=".5" fill="#ffffff"/><rect x="466" y="429.0" width="6" height="3" rx=".5" fill="#ffffff"/></g>
+<text x="382.0" y="432.5" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13" font-weight="600" fill="#12151b" text-anchor="middle">browser</text>
+<rect x="504" y="408" width="200" height="40" rx="5" fill="#f2f1f7" stroke="#a59bc9"/>
+<g fill="none" stroke="#5b4a9c" stroke-width="1" opacity=".75"><rect x="685" y="421.5" width="10" height="13" rx="1.5"/><rect x="682" y="424.0" width="6" height="3" rx=".5" fill="#ffffff"/><rect x="682" y="429.0" width="6" height="3" rx=".5" fill="#ffffff"/></g>
+<text x="598.0" y="432.5" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13" font-weight="600" fill="#12151b" text-anchor="middle">quota</text>
+<rect x="288" y="460" width="200" height="40" rx="5" fill="#f2f1f7" stroke="#a59bc9"/>
+<g fill="none" stroke="#5b4a9c" stroke-width="1" opacity=".75"><rect x="469" y="473.5" width="10" height="13" rx="1.5"/><rect x="466" y="476.0" width="6" height="3" rx=".5" fill="#ffffff"/><rect x="466" y="481.0" width="6" height="3" rx=".5" fill="#ffffff"/></g>
+<text x="382.0" y="484.5" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13" font-weight="600" fill="#12151b" text-anchor="middle">remote</text>
+<rect x="504" y="460" width="200" height="40" rx="5" fill="#f2f1f7" stroke="#a59bc9"/>
+<g fill="none" stroke="#5b4a9c" stroke-width="1" opacity=".75"><rect x="685" y="473.5" width="10" height="13" rx="1.5"/><rect x="682" y="476.0" width="6" height="3" rx=".5" fill="#ffffff"/><rect x="682" y="481.0" width="6" height="3" rx=".5" fill="#ffffff"/></g>
+<text x="598.0" y="477" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13" font-weight="600" fill="#12151b" text-anchor="middle">telegram</text>
+<text x="598.0" y="491" font-family="'Spline Sans Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10.5" font-weight="400" fill="#545d6c" text-anchor="middle">channel adapter</text>
+<rect x="210.1" y="98.0" width="299.8" height="20" rx="3" fill="#ffffff" stroke="#b4bbc7"/>
+<text x="360.0" y="111.8" font-family="'Spline Sans Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="11" font-weight="400" fill="#545d6c" text-anchor="middle">HTTP + WebSocket · localhost · bearer token</text>
+<rect x="539.7" y="172.0" width="88.6" height="20" rx="3" fill="#ffffff" stroke="#b4bbc7"/>
+<text x="584.0" y="185.8" font-family="'Spline Sans Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="11" font-weight="400" fill="#545d6c" text-anchor="middle">sole writer</text>
+<rect x="88.2" y="270.0" width="55.599999999999994" height="20" rx="3" fill="#ffffff" stroke="#b4bbc7"/>
+<text x="116.0" y="283.8" font-family="'Spline Sans Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="11" font-weight="400" fill="#545d6c" text-anchor="middle">spawns</text>
+<rect x="455.0" y="270.0" width="82.0" height="20" rx="3" fill="#ffffff" stroke="#b4bbc7"/>
+<text x="496.0" y="283.8" font-family="'Spline Sans Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="11" font-weight="400" fill="#545d6c" text-anchor="middle">supervises</text>
+</svg>

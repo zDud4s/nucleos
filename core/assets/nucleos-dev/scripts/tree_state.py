@@ -22,8 +22,9 @@ MANIFEST_VERSION = 1
 SUMMARY_MAX = 1500
 
 # `tree:` in speed.yaml (generic numbers) and in <state_dir>/project.yaml (this project's).
-DEFAULTS = {"floor_gb": 15, "max_live_branches": 4, "seed_gb_per_layer": 8,
-            "lock_wait_minutes": 10, "stale_minutes": 30, "report_max_lines": 60}
+DEFAULTS = {"floor_gb": 15, "max_live_branches": 4, "max_live_branches_global": 4,
+            "max_live_leaves": 4,
+            "seed_gb_per_layer": 8, "lock_wait_minutes": 10, "stale_minutes": 30, "report_max_lines": 60}
 PROJECT_DEFAULTS = {"worktrees_dir": ".nucleos/worktrees", "links": [], "heavy": None,
                     "base_branch": "master"}
 NODES_DEFAULTS = {"max_depth": 6, "max_width": 6, "leaf_budget": 120000,
@@ -36,6 +37,13 @@ FINDING_STATES = ("open", "fixed", "drop", "defer")
 ROLES = ("leaf", "orchestrator", "review")
 OUTCOME_STATUS = {"done": "done", "split": "done", "contract_request": "blocked",
                   "blocked": "blocked", "failed": "failed"}
+
+
+# Spec 2026-10-29 D8: the header and section 6 disagreed on when tree.py goes; decision accepted.
+RETIREMENT_NOTE = (
+    "tree.py is deprecated: it is retired once R1-R5 (the daemon-owned tree launch path, "
+    "tree_launch) are in production. Until then it stays supported; new work should use tree_launch."
+)
 
 
 class TreeError(Exception):

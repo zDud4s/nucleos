@@ -70,8 +70,8 @@ function PinButton({ node }: { node: WireNode }) {
  * Stop with the confirmation drawn in the node: "Stop this run? Yes / No".
  *
  * The cancel is `useCancelRun`, the same one `RunDetail` uses, so the two cannot disagree about
- * what stopping means. (`RunDetail` confirms with the press-and-hold `ConfirmButton`; the spec,
- * section 7, asks for this inline "Yes / No" in the node, which is why the widget differs.) Focus moves to No when armed (the safe answer) and back to the stop button
+ * what stopping means. (`RunDetail` confirms with the press-and-hold `ConfirmButton`; the node needs an inline
+ * "Yes / No", so the widget differs.) Focus moves to No when armed (the safe answer) and back to the stop button
  * when it is dismissed; Escape dismisses and does not reach the panel's Escape.
  */
 function StopControl({ runId, label }: { runId: number; label: string }) {

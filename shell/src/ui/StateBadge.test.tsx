@@ -4,7 +4,7 @@ import { StateBadge } from "./StateBadge";
 import { readState, type StateDomain } from "./state-map";
 
 /**
- * The §7 contract, one case per shipped row.
+ * The contract, one case per shipped row.
  *
  * These tests are not about how a badge looks. They are about pairs of states
  * that mean opposite things and that a careless UI merges: a gate that could
@@ -254,7 +254,7 @@ describe("StateBadge — council_seat", () => {
   });
 
   it("renders a timed-out seat with a tone and a label distinct from a failed one (A9)", () => {
-    // §7: a seat that ran out of time is not a seat that failed, and it must
+    // A seat that ran out of time is not a seat that failed, and it must
     // never take the danger tone.
     const timeout = badge("council_seat", "timeout");
     const error = badge("council_seat", "error");
@@ -345,7 +345,7 @@ describe("StateBadge — team_run", () => {
   });
 
   it("never renders stopped or expired with the tone or the word of a failed run", () => {
-    // §7, and `core/src/team.rs:40` wrote the reason: a ceiling reached is not
+    // `core/src/team.rs:40` wrote the reason: a ceiling reached is not
     // a breakage, and an owner shown "failed" goes looking for an error that
     // does not exist.
     const failed = badge("team_run", "failed");
@@ -387,7 +387,7 @@ describe("StateBadge — team_action", () => {
 });
 
 /**
- * §7 rows added by the project workspace. One test per row, which is the rule
+ * Rows added by the project workspace. One test per row, which is the rule
  * the table's own header sets: a domain arrives with the slice that needs it,
  * and it arrives with the distinctions it exists to keep.
  */

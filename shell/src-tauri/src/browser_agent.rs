@@ -22,10 +22,10 @@ pub(crate) fn agent_args(proxy_addr: &str, port: u16) -> Vec<String> {
     ]
 }
 
-/// The extra browser arguments of the owner environment (spec agente-nas-abas-do-dono §1): CDP on a
+/// The extra browser arguments of the owner environment: CDP on a
 /// loopback port and the same empty-in-practice origin allow-list as the agent environment, and
 /// NO proxy and no loopback rule: the owner's normal browsing must not change. This is the one
-/// place the owner's CDP flags are spelled, so a failed spike (phase 0 a) changes only this.
+/// place the owner's CDP flags are spelled.
 pub(crate) fn owner_args(port: u16) -> Vec<String> {
     vec![
         format!("--remote-debugging-port={port}"),

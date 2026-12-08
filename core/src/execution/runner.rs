@@ -5,18 +5,17 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
-// The `TreeKiller` this module used to define lives in `process_tree.rs` now, together with the
-// spawn contract that makes it correct off Windows. This copy was the one whose `Drop` called
-// `taskkill` with no `cfg` at all — a silent no-op on every other platform.
+// `TreeKiller` lives in `process_tree`, whose spawn contract makes it correct off Windows.
 use crate::process_tree::TreeKiller;
 
 mod agy;
-mod auth_watch;
+pub(crate) mod auth_watch;
 pub(crate) mod claude;
 pub mod cli_pids;
 mod command;
 #[cfg(any(test, feature = "testkit"))]
 mod fake;
+pub(crate) mod fold;
 mod live;
 mod local_triage;
 mod ollama;
@@ -52,12 +51,6 @@ mod tests {
     }
 
     /// A notebook write says which notebook, like every other write says which file.
-    ///
-    /// `detail_of` is what `ask_about` puts beside a tool name, so while `notebook_path` was off
-    /// the list a `manual` rung asking about a `NotebookEdit` showed the tool and nothing else
-    /// — a question about a write with the write left out, which is not a question anybody
-    /// can answer. The second case pins the ORDER rather than restating the first: `description`
-    /// is deliberately last, and a path must beat the sentence a model wrote about it.
     #[test]
     fn a_notebook_write_says_which_notebook() {
         assert_eq!(
@@ -333,13 +326,6 @@ mod tests {
     }
 
     /// The compaction event, as a real headless stream emits it.
-    ///
-    /// Both lines below were copied out of `claude -p --resume` run with the window forced low, not
-    /// written from the source: the point of the test is that this daemon reads what the CLI
-    /// actually sends. The `compact_result` line is deliberately NOT what is read — a compaction
-    /// that began is the honest answer to "was the context summarised here" whether or not it
-    /// finished, and a mark that appeared and then had to be taken back would be worse than one that
-    /// says where the summarising happened.
     #[test]
     fn a_compaction_is_read_off_the_stream_and_stays_read() {
         let started =
@@ -369,10 +355,6 @@ mod tests {
     }
 
     /// A compaction belongs to the turn it happened in, and to no other turn of the same process.
-    ///
-    /// The splitter is where this has to hold: on the multi-turn path one process answers several
-    /// times, and a flag left standing would mark every later turn as the one where the
-    /// conversation got shorter.
     #[test]
     fn a_compaction_marks_one_turn_and_not_the_ones_after_it() {
         let mut splitter = TurnSplitter::new();
@@ -439,8 +421,8 @@ mod tests {
         assert_eq!(args[at + 1], "Bash,Edit");
     }
 
-    /// A tree leaf's schema diet reaches the Claude CLI exactly as its denied list used to: in the
-    /// one `--disallowedTools` flag, beside the run's own denials.
+    /// A tree leaf's schema diet reaches the Claude CLI in the one `--disallowedTools` flag, beside
+    /// the run's own denials.
     #[test]
     fn a_schema_diet_rides_in_the_one_disallowed_tools_flag() {
         let mut request = baseline_run_request();
@@ -564,18 +546,6 @@ mod tests {
     }
 
     /// Every rung writes exactly one flag, and the SPELLINGS are the assertion.
-    ///
-    /// They were measured off the installed CLI (2.1.260), whose choices are `acceptEdits`, `auto`,
-    /// `bypassPermissions`, `manual`, `dontAsk` and `plan`. Two of those are traps this test exists
-    /// to keep shut: `default` is what the documentation calls the unelevated rung and the command
-    /// line does not accept it, so writing it — the obvious thing to do, reading the variant's name
-    /// — would fail the start of every run this daemon launches; and `auto` is the CLI's OWN
-    /// classifier model, a second billed opinion nobody reconciled with the classifier the daemon
-    /// runs.
-    ///
-    /// "No flag at all" is asserted absent for the same reason it stopped being written: from
-    /// v2.1.228 the default start-up mode on Pro/Max/Team plans is `auto`, so silence buys the very
-    /// thing the line above refuses.
     #[test]
     fn cli_args_writes_one_measured_permission_spelling_per_rung() {
         for (permission, expected) in [
@@ -607,18 +577,11 @@ mod tests {
         }
     }
 
-    /// The safety property, now unrepresentable rather than ordered.
+    /// The safety property is unrepresentable rather than ordered.
     ///
-    /// A run that must not act — a catch-up run, recovering a schedule the machine slept through,
-    /// forced into planning precisely because nobody chose for it to run NOW — used to keep that
-    /// restraint by winning an `else if` against `classifier_governs_tools`. The test that pinned
-    /// that order said in its own words that "order is not where a safety property belongs", and it
-    /// was right: there is one field now, it holds one value, and a request carrying the belief that
-    /// the classifier governs cannot ALSO be carrying the flag that stands the barrier down.
-    ///
-    /// The belief itself survives, and this asserts that too: `classifier_governs_tools` still means
-    /// something to `codex_cli_args`' refusal and to whoever reads the row — what it lost is the
-    /// power to write this flag.
+    /// A run that must not act (a catch-up run, forced into planning) cannot also carry the flag
+    /// that stands the barrier down. `classifier_governs_tools` still means something to
+    /// `codex_cli_args`' refusal and to whoever reads the row, but it cannot write this flag.
     #[test]
     fn a_restrained_run_cannot_also_carry_the_standing_down_flag() {
         let mut restrained = baseline_run_request();
@@ -728,10 +691,6 @@ mod tests {
     /// The other half of the opt-in: the argv assertions above prove the prompt LEFT argv, and this
     /// proves what it became. The shape was measured against CLI 2.1.198 by probe; a probe is a
     /// finding until something holds it in place.
-    ///
-    /// Asserted on a text carrying a newline and a quote because a turn is delimited by a newline:
-    /// building this line by hand would split such a prompt into two half-parsed instructions, and
-    /// the CLI would act on the first one alone.
     #[test]
     fn a_steering_turn_is_one_json_user_line_whatever_its_text_contains() {
         let text = "stop after this file\nand say \"done\"";
@@ -835,9 +794,6 @@ mod tests {
 
     /// A run offered no server is charged nothing for schemas, and that zero is an answer rather
     /// than a gap.
-    ///
-    /// This daemon writes `--mcp-config` or it does not; when it does not, the model is offered no
-    /// tools by us and there is no schema block in its prompt to pay for.
     #[test]
     fn a_request_offered_no_server_is_charged_nothing_for_schemas() {
         let mut request = baseline_run_request();
@@ -851,18 +807,6 @@ mod tests {
 
     /// The same server, announced twice, charged once — because only one of the two runs was sent
     /// the schemas.
-    ///
-    /// **The assertion is the SPLIT, not either half.** One `RunRequest` with one `mcp_config` is
-    /// read under both policies, so nothing but the regime differs between the two readings; a test
-    /// that only pinned the zero would pass against code that charged nobody, and one that only
-    /// pinned the price would pass against the old code that charged everybody.
-    ///
-    /// Measured on 2026-09-07 against CLI 2.1.263, on one prompt with one flag moved per arm. The
-    /// same 48 nucleos tools cost **850** input tokens when the CLI kept `ToolSearch` and advertised
-    /// them by name, and **~12,225** when every built-in was denied and it had to ship the schemas.
-    /// That is the whole of why the daemon may not charge both alike: on the deferred run
-    /// `advertised_schema_chars / 4` claims ~10,250 tokens for a block the model never read, and
-    /// `runs::with_prompt_budget` subtracts it, so the CLI's own share is understated by as much.
     #[test]
     fn a_deferred_schema_is_not_charged_to_the_prompt_that_never_held_it() {
         let mut request = baseline_run_request();
@@ -890,16 +834,6 @@ mod tests {
 
     /// Taking `ToolSearch` away BY NAME puts an unrestricted run back in the shipped regime, and it
     /// must be charged like one.
-    ///
-    /// This is the test that makes the helper's contract "ask `denied_tools`" rather than "match the
-    /// policy": the policy here is `Unrestricted`, so a variant match would call this deferred and
-    /// charge it nothing, while the flag `cli_args` writes says otherwise and the CLI obeys the flag.
-    ///
-    /// It is also where the count hypothesis dies. The regime could in principle have been chosen by
-    /// how many tools were on offer rather than by which ones — so a further arm on 2026-09-07 denied
-    /// every built-in EXCEPT `ToolSearch`, against the same 48-tool server: **49 tools, 5,578 input
-    /// tokens, deferred**, where **48 tools with no `ToolSearch` cost 15,837 and shipped**. No count
-    /// threshold makes 49 defer while 48 ships. `ToolSearch` is the variable.
     #[test]
     fn denying_tool_search_by_name_is_charged_as_a_shipped_run() {
         let mut request = baseline_run_request();
@@ -962,21 +896,6 @@ mod tests {
     }
 
     /// Two turns down one REAL CLI, through the argument vector this daemon actually builds.
-    ///
-    /// `#[ignore]` because it needs the Claude Code CLI installed, an authenticated session, and
-    /// about twenty cents of somebody's money. Everything else about a conversation keeping its
-    /// process is tested against `FakeCommandRunner`, which proves the wiring and proves nothing
-    /// about whether the CLI serves a second turn down a stdin this code built.
-    ///
-    /// That exact gap has already bitten once, this month: the fake did not implement
-    /// `run_prompt_with_turns` at all, so every rooted chat turn in the suite took a path that could
-    /// not work — and every assertion still passed, because they all look at what the runner was
-    /// HANDED rather than at what came back.
-    ///
-    /// What it pins: one process answering twice, one session across both, and the two turns' costs
-    /// adding up to the process's own. That last one is the whole of `TurnSplitter`'s reason to
-    /// exist — the CLI prints a RUNNING TOTAL on every `result`, so a second turn recorded verbatim
-    /// bills the first one again, and a third bills the first two.
     #[tokio::test]
     #[ignore = "spawns the real Claude CLI and spends money; run with --include-ignored"]
     async fn a_real_cli_answers_a_second_turn_down_the_same_stdin() {
@@ -1065,10 +984,6 @@ mod tests {
 
     /// Points `NUCLEOS_CLAUDE_BIN` at a program for as long as it lives, and puts the previous value
     /// back on drop.
-    ///
-    /// Under `worktree::test_env_lock`, which every test that writes the process environment takes:
-    /// the variable is process-wide, and a second test pointing it elsewhere mid-run would hand this
-    /// one a CLI it did not write.
     struct FakeClaudeBin {
         previous: Option<std::ffi::OsString>,
         _lock: std::sync::MutexGuard<'static, ()>,
@@ -1116,11 +1031,6 @@ mod tests {
     /// A request whose CLI is `script`, spawned through the real runner loop. The test then holds a
     /// [`FakeClaudeBin`] (`set("sh")`), which points `NUCLEOS_CLAUDE_BIN` at a tiny wrapper written
     /// here that runs the script with `sh`.
-    ///
-    /// A wrapper because the runner sends the prompt on stdin and puts only flags on argv
-    /// (`-p --model ...`), so `sh` itself cannot be the program: it would reject `--model`. The
-    /// wrapper ignores every flag and stdin and just runs the script. A `.cmd` on Windows (a program
-    /// `Command` can spawn), an executable `#!/bin/sh` file elsewhere.
     fn fake_cli(dir: &std::path::Path, script: &str) -> RunRequest {
         let path = dir.join("fake-claude.sh");
         std::fs::write(&path, script).expect("write the fake CLI");
@@ -1204,14 +1114,6 @@ mod tests {
     /// what the first one cost. Before this test existed, that property was pinned only by
     /// `a_real_cli_answers_a_second_turn_down_the_same_stdin`, which needs a paid, authenticated CLI
     /// and is `#[ignore]`d for exactly that reason — this is the same claim, proven deterministically
-    /// against a real spawned process reading a scripted stream, so it runs in the gate.
-    ///
-    /// `steerable: false`, matching the run this bug was actually filed against: an ordinary
-    /// autopilot/job run, the kind `runs.rs` spawns, not a chat turn, a council seat or a team
-    /// member. What still lets a second turn exist without this request opting into steering is
-    /// nothing the request controls — the CLI's own stream decides where a `result` line falls —
-    /// and this fake reproduces a transcript where one already had, exactly as
-    /// `create_run_inner(..., steerable: true)` lets an operator-messaged run on the Runs page do.
     #[tokio::test]
     async fn a_ceiling_death_after_one_full_turn_still_reports_that_turns_cost_and_count() {
         let dir = tempfile::tempdir().unwrap();
@@ -1455,7 +1357,7 @@ mod tests {
         drop(tool.await.unwrap());
     }
 
-    /// D6: an open tool is exempt from the ordinary deadline, but not forever. A tool that stays
+    /// An open tool is exempt from the ordinary deadline, but not forever. A tool that stays
     /// silent past its own (longer) deadline is cut off, and the error names that deadline.
     #[tokio::test]
     async fn an_open_tool_call_silent_past_its_own_deadline_is_cut_off() {
@@ -1656,15 +1558,6 @@ mod tests {
     }
 
     /// A turn carrying a picture is a content ARRAY, which is the API's own shape for one.
-    ///
-    /// Asked of the CLI before this existed, because nothing here could answer it: a `user` line
-    /// whose content is an array with an `image` block in it is accepted by
-    /// `--input-format stream-json`, and the model SEES it — sent a solid magenta square and asked
-    /// what colour it was, it answered "Magenta", which is not a thing anybody guesses.
-    ///
-    /// The image comes FIRST and the words after. That is the order the API documents for a
-    /// question about a picture, and the order a person types in: the screenshot, then what they
-    /// want to know about it.
     #[test]
     fn a_turn_carrying_a_picture_is_written_as_a_content_array() {
         let line = user_message_line(
@@ -1691,10 +1584,6 @@ mod tests {
     }
 
     /// A turn carrying nothing keeps the plain string it has always been.
-    ///
-    /// Not tidiness: the string form is the one measured working against the CLI, and every run in
-    /// this daemon that is not a chat uses it. Rewriting them all as arrays to make one new case
-    /// uniform would be changing what is proven to make room for what is not.
     #[test]
     fn a_turn_carrying_nothing_is_written_as_the_plain_string_it_has_always_been() {
         let line = user_message_line("arranja o parser", &[]);
@@ -1724,9 +1613,6 @@ mod tests {
     }
 
     /// An interrupt is ONE `control_request` line, and every one carries an id of its own.
-    ///
-    /// The id is how the CLI answers a request (`control_response` echoes it), so two interrupts
-    /// sharing one would make the second unanswerable. One line, because stdin is newline-delimited.
     #[test]
     fn the_interrupt_is_one_control_request_line_with_its_own_id() {
         let first = interrupt_line();
@@ -1750,9 +1636,6 @@ mod tests {
     }
 
     /// A turn that ended because the person stopped it reads differently from one that failed.
-    ///
-    /// Both end in `error_during_execution`; what separates them is the user line the CLI writes
-    /// first, `[Request interrupted by user]`. Neither alone is enough.
     #[test]
     fn an_interrupted_turn_is_told_apart_from_a_failed_one() {
         let marker = serde_json::json!({
@@ -1819,10 +1702,6 @@ mod tests {
     }
 
     /// A turn said what it REACHED FOR and never what it found.
-    ///
-    /// `Bash` beside `cargo test dates::`, with no way to learn from the conversation whether the
-    /// tests passed — the paragraph underneath is the model's summary of exactly that, and a
-    /// summary is what somebody opening a tool call has decided not to take on trust.
     #[test]
     fn a_tool_call_carries_what_the_tool_answered() {
         let stream = [
@@ -1852,10 +1731,6 @@ mod tests {
     }
 
     /// Paired by id and never by position.
-    ///
-    /// The CLI runs tool calls concurrently, so answers arrive in whatever order the tools finish
-    /// — "the most recent call" is wrong exactly when it matters, and the failure is quiet: two
-    /// real answers, each filed under the other's question.
     #[test]
     fn two_tools_in_flight_get_their_own_answers_back() {
         let stream = [
@@ -1880,10 +1755,6 @@ mod tests {
     }
 
     /// A `Read` answers with the whole file, and the whole file does not go in a database row.
-    ///
-    /// The full length travels beside the cut so the window can say what it is NOT showing — a
-    /// truncation presented as the whole answer is how somebody concludes a command printed
-    /// nothing after the first thirty lines.
     #[test]
     fn a_long_answer_is_cut_and_says_how_long_it_really_was() {
         let whole = "x".repeat(RESULT_LIMIT + 500);
@@ -1965,9 +1836,6 @@ mod tests {
     }
 
     /// A turn recorded before any of this existed still reads back.
-    ///
-    /// `tools_used` is stored JSON, and every row already in the database is a call with none of
-    /// these three fields. They default to absent, which is exactly what those turns knew.
     #[test]
     fn a_stored_call_from_before_the_answers_existed_still_parses() {
         let old: ToolCall =
@@ -1980,9 +1848,6 @@ mod tests {
     }
 
     /// And a call with nothing to say about its answer says nothing on the wire.
-    ///
-    /// `skip_serializing_if` is what keeps the transcript the size it was: three null fields per
-    /// call, over a hundred turns, on a route polled once a second.
     #[test]
     fn a_call_without_an_answer_serialises_without_the_fields() {
         let bare = ToolCall {
@@ -2195,10 +2060,6 @@ mod tests {
     }
 
     /// One line of a partial stream: a slice of THINKING as it is typed.
-    ///
-    /// A separate delta type from `text_delta`, and that is the whole point: the two arrive
-    /// interleaved on the same stream, and a reader that took `delta.text` alone would find nothing
-    /// here and show a model that sat silent through the part worth watching.
     fn pondered(text: &str) -> String {
         serde_json::json!({
             "type": "stream_event",
@@ -2209,14 +2070,6 @@ mod tests {
     }
 
     /// What the model thought is carried BESIDE what it said, never folded into it.
-    ///
-    /// The editor shows thinking; this window dropped it on the floor. `live_from_stream` kept only
-    /// `text` blocks, so an answer whose reasoning WAS the work arrived as its conclusion alone —
-    /// and a conclusion with nothing visible behind it is exactly the thing a reader cannot check.
-    ///
-    /// Beside, and not concatenated: thinking is not the reply. Joining them would put the model's
-    /// working into the answer this conversation records, into the replay built from that answer,
-    /// and into every place downstream that treats `text` as the thing that was said.
     #[test]
     fn what_the_model_thought_is_carried_beside_what_it_said() {
         let stream = message(serde_json::json!([
@@ -2231,9 +2084,6 @@ mod tests {
     }
 
     /// Thinking streams before it completes, exactly as text does.
-    ///
-    /// Without this the window shows nothing at all for the longest stretch of a hard turn, and
-    /// then the whole of the reasoning at once, after it has stopped being interesting.
     #[test]
     fn thinking_in_flight_reads_back_before_its_block_completes() {
         let stream = [pondered("o mês"), pondered(" vem antes")].join("\n");
@@ -2261,14 +2111,6 @@ mod tests {
     }
 
     /// A real stream carries the SIZE of a thought and never its words.
-    ///
-    /// Built from a stream this machine actually produced, because the synthetic ones above are
-    /// what let a feature be written that could never draw anything. Asked of the CLI directly:
-    /// every `thinking` block arrives with `thinking: ""` -- 610 of them across one interactive
-    /// session, not one with a word in it. Claude Code emits the signature and a running
-    /// `thinking_tokens` estimate and withholds the text.
-    ///
-    /// So this is the honest claim a window can make about a thought, and it is the only one.
     #[test]
     fn a_thought_is_measured_because_the_cli_withholds_its_words() {
         let stream = [
@@ -2637,10 +2479,6 @@ mod tests {
     }
 
     /// A turn's own lines must arrive before the word that it ended.
-    ///
-    /// The order is the whole contract. A consumer builds each turn's transcript out of the lines
-    /// and closes it on `Ended`, so an end delivered before its own `result` line would close every
-    /// turn one line short of what it actually said — and that line is the one carrying the answer.
     #[test]
     fn a_turns_lines_arrive_before_the_word_that_it_ended() {
         let mut splitter = TurnSplitter::new();
@@ -2768,11 +2606,6 @@ mod tests {
     }
 
     /// One fold for both CLIs, because their per-turn events cannot appear in the same stream.
-    ///
-    /// Claude says `assistant` once per content block of a model message; `codex exec` says
-    /// `turn.completed` once per turn. Counting both in one place is what keeps the ceiling from
-    /// being a Claude-only brake — a limit that silently does not apply on one of the two paths is
-    /// worse than no limit, because somebody will believe it is there.
     #[test]
     fn a_turn_is_counted_once_per_model_response_on_either_cli() {
         let claude = r#"{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"hi"}]}}"#;
@@ -3172,17 +3005,6 @@ mod tests {
     }
 
     /// Thinking tokens are not context, and a run with no usage line knows nothing.
-    ///
-    /// This read `thinking_tokens` as a fallback, and the two numbers are not the same kind of
-    /// thing: one is what the model spent reasoning, the other is how full its window is. Measured
-    /// against a real stream they are not even close — 177 tokens of thinking on a turn carrying
-    /// 48,733 of context, out by two hundred and fifty times.
-    ///
-    /// It matters because of what reads this column. `get_session` refuses to resume past
-    /// `CONTEXT_ROTATION_TOKENS`, and the window draws "x of 140k" under every turn: a run that
-    /// recorded 177 was a run claiming to be nearly empty while it was a third full. Unknown is the
-    /// honest answer, and the one the ceiling already handles — a NULL fill has never tripped it,
-    /// and neither did the wrong number.
     #[test]
     fn thinking_tokens_are_not_read_as_context_because_they_are_not_context() {
         let thinking = r#"{"type":"system","subtype":"thinking_tokens","estimated_tokens":125}"#;
@@ -3361,14 +3183,8 @@ mod tests {
     }
 
     /// An autopilot run keeps the full tool set — the hook and the classifier are what govern it,
-    /// and denying tools here would break every real run. What it no longer keeps is the AMBIENT MCP
-    /// surface: every server the operator happens to have configured is inherited by a spawned run,
-    /// and each one's tool definitions are re-sent in full on every turn. Nothing in the daemon's
-    /// design calls those servers, so the run pays for them and gets nothing back.
-    ///
-    /// The two halves are deliberately different directions: no `--disallowedTools` (the tools this
-    /// run may call are the classifier's business), but `--strict-mcp-config` (the servers it
-    /// inherits are nobody's).
+    /// It does not keep the AMBIENT MCP surface: operator-configured servers are inherited by a
+    /// spawned run and their tool definitions re-sent every turn, for tools nothing calls.
     #[test]
     fn unrestricted_runs_are_strict_about_mcp_by_default() {
         let args = args_for(ToolPolicy::Unrestricted, None);
@@ -3383,7 +3199,7 @@ mod tests {
         );
     }
 
-    /// A chat's registry servers (spec §8.2) reach the run through `--mcp-config` beside nucleos,
+    /// A chat's registry servers reach the run through `--mcp-config` beside nucleos,
     /// never by dropping the strict flag: every policy runs strict, so the operator's own ambient
     /// servers stay out even for a turn that carries registry servers. It must not drag a tool
     /// DENIAL in with it either; the classifier governs what an Unrestricted run may call.
@@ -3429,6 +3245,56 @@ mod tests {
                 .any(|w| w[0] == "--allowedTools" && w[1] == "mcp__nucleos__*"),
             "the server is reachable only if its tools are granted: {args:?}"
         );
+    }
+
+    /// The lean profile keeps the owner's USER-level settings (plugins, hooks, user MCP wiring) out of
+    /// an automated run, whose context otherwise carries ~35k tokens it never asked for. Project and
+    /// local sources stay, and `--settings <file>` (the daemon's hook wiring) is a separate source
+    /// the flag does not touch.
+    #[test]
+    fn lean_profile_limits_setting_sources_to_project_and_local() {
+        let args = cli_args_with(&baseline_run_request(), "sonnet", true);
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--setting-sources" && w[1] == "project,local"),
+            "a lean run reads only project and local settings: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--bare"),
+            "--bare skips the keychain and every OAuth run dies 'Not logged in': {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == "--strict-mcp-config"),
+            "the project MCP server comes through --mcp-config, strictly: {args:?}"
+        );
+    }
+
+    #[test]
+    fn a_non_lean_run_has_no_setting_sources_flag() {
+        let off = cli_args_with(&baseline_run_request(), "sonnet", false);
+        assert!(!off.iter().any(|a| a == "--setting-sources"), "{off:?}");
+        let plain = cli_args(&baseline_run_request(), "sonnet");
+        assert_eq!(plain, off, "cli_args is the non-lean vector");
+    }
+
+    #[test]
+    fn lean_applies_to_automated_launches_only_and_only_when_the_setting_is_on() {
+        assert!(lean_wanted(true, false), "automated + setting on");
+        assert!(
+            !lean_wanted(true, true),
+            "an owner-typed turn keeps the full profile"
+        );
+        assert!(!lean_wanted(false, false), "setting off removes it");
+        assert!(!lean_wanted(false, true));
+    }
+
+    #[tokio::test]
+    async fn the_launch_reads_the_owner_turn_scope_like_the_limit_brake() {
+        assert!(lean_for_launch(true));
+        let inside =
+            crate::execution::runs::limit_brake::as_user_turn(async { lean_for_launch(true) })
+                .await;
+        assert!(!inside, "a user turn is never lean");
     }
 
     /// The dynamic sections of the system prompt (the date among them) change between runs, and the
@@ -3590,21 +3456,8 @@ mod tests {
 
     /// `BUILTIN_TOOLS` is a DENYLIST, and the direction is the whole point of this test.
     ///
-    /// THREAT_MODEL known gap 7 describes the CLI's own web tools as reachable by cron, repo and
-    /// manual runs, and says removing them from this list would "unify the path". Read literally
-    /// that is backwards in both halves, and acting on it would be a security regression:
-    ///
-    /// - Those runs reach the web because `ToolPolicy::Unrestricted` pushes **no tool denial at
-    ///   all** — asserted next door in `unrestricted_runs_are_strict_about_mcp_by_default`, which
-    ///   also pins the one flag that arm DOES push, and it governs MCP servers rather than tools.
-    ///   Their presence in this list has nothing to do with it.
-    /// - What this list actually does is DENY them to `McpOnly`, which is what every assistant turn
-    ///   runs under. Removing a name from here GRANTS that tool to the surface that reads
-    ///   summaries of mail written by strangers.
-    ///
-    /// Closing the real gap means adding `--disallowedTools WebFetch,WebSearch` to the
-    /// `Unrestricted` arm, which is a different edit in a different place. This test exists so that
-    /// somebody who reaches for the sentence in the threat model instead meets a red test first.
+    /// Removing a name GRANTS that tool to `McpOnly`, the surface that reads mail from strangers;
+    /// `Unrestricted` reaches the web because it pushes no tool denial at all.
     #[test]
     fn removing_a_web_tool_from_the_denylist_widens_the_assistant_rather_than_narrowing_a_run() {
         // What the denylist governs: the assistant's surface, and nothing else.
@@ -3635,10 +3488,6 @@ mod tests {
     /// The regression that took every assistant turn down. The CLI grew a task-management family
     /// on a version this list had already been measured against; the four names were not denied, so
     /// they were advertised, so `advertised_tools_violate` killed each turn at its `init` event.
-    ///
-    /// Named one by one rather than by prefix: `Task` was in the list and its relatives were not,
-    /// which is exactly the gap a prefix check would paper over. `AskUserQuestion` rides along for
-    /// the same reason — a built-in that was never on the list, waiting to break the next turn.
     #[test]
     fn mcp_only_denies_the_task_family_and_the_question_tool() {
         let args = args_for(ToolPolicy::McpOnly, None);
@@ -3691,8 +3540,8 @@ mod tests {
         assert!(args.iter().any(|a| a == "--strict-mcp-config"));
     }
 
-    /// Barrier 1 of spec §5.5. Measured against CLI 2.1.198, a wildcard deny yields an `init` event
-    /// advertising no tools at all — the capability is absent, not refused, so a prompt injected
+    /// A wildcard deny makes the CLI's `init` event advertise no tools at all — the capability is
+    /// absent, not refused, so a prompt injected
     /// into a mail body has nothing to talk the model into reaching for.
     #[test]
     fn the_no_tools_policy_denies_everything() {
@@ -3810,11 +3659,6 @@ mod tests {
     type SeenBodies = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
 
     /// Like `ollama_runner_returning`, but keeps every JSON body posted to the chat endpoint.
-    ///
-    /// The stub used to answer with a canned reply and never look at the request, which meant every
-    /// assertion here was about the OUTCOME. An edit that dropped `num_ctx`, dropped the sampling
-    /// grammar, or flipped `think` would have left all of them green — so the wire format needs a test
-    /// that reads the wire.
     async fn ollama_runner_capturing(answer: &'static str) -> (OllamaRunner, SeenBodies) {
         let seen: SeenBodies = SeenBodies::default();
         let recorder = seen.clone();
@@ -3881,11 +3725,6 @@ mod tests {
 
     /// Guards the `ollama_chat` extraction, and it has to read the request because every other test
     /// here reads only the outcome.
-    ///
-    /// Each field asserted is one whose loss is invisible downstream: without `num_ctx` Ollama
-    /// truncates the prompt in silence and mail gets filed as unreadable; without the grammar a
-    /// malformed answer reaches `parse_verdict`; with `think` on, reasoning tokens land in the
-    /// transcript. A refactor that dropped any of them would otherwise ship green.
     #[tokio::test]
     async fn ollama_request_body_carries_ctx_grammar_and_think() {
         let (runner, seen) =
@@ -3949,10 +3788,6 @@ mod tests {
     }
 
     /// The batch-size half of the same contract, on a prompt that actually carries message markers.
-    ///
-    /// Worth its own test because the fixed `"triage this message"` prompt every other case uses
-    /// contains none, so `message_count` is zero and the `maxItems` branch — the one that stops the
-    /// model returning verdicts for messages that were not in the batch — never executes.
     #[tokio::test]
     async fn ollama_request_body_bounds_items_to_the_batch() {
         let (runner, seen) =
@@ -4172,10 +4007,6 @@ mod tests {
     /// The `codex exec` launch surface, asserted the way `cli_args` is: purely, so the flags that
     /// decide which model answers and where it is allowed to work are checked here rather than
     /// inspected on a live process.
-    ///
-    /// `--skip-git-repo-check` is what lets a run start at all in a directory the CLI would
-    /// otherwise refuse, and `-C` is the only thing keeping a run inside the project it was spawned
-    /// for — a vector missing it runs wherever the daemon happens to have been launched.
     #[test]
     fn codex_cli_args_carry_the_model_and_the_working_directory() {
         let mut request = baseline_run_request();
@@ -4330,6 +4161,33 @@ mod tests {
             "{resumed:?}"
         );
         assert!(!resumed.iter().any(|arg| arg == "--add-dir"), "{resumed:?}");
+    }
+
+    /// On a Windows host a workspace-write pin also names the Windows sandbox, or Codex runs the
+    /// turn read-only; a read-only pin adds nothing.
+    #[test]
+    fn a_workspace_write_pin_names_the_windows_sandbox_only_on_windows() {
+        let request = baseline_run_request();
+        let windows_sandbox = r#"windows.sandbox="unelevated""#;
+        let write = CodexStaged {
+            sandbox_mode: Some("workspace-write"),
+            ..CodexStaged::default()
+        };
+        let args = codex_cli_args(&request, "gpt-5.6-terra", &write).unwrap();
+        assert_eq!(
+            args.iter().any(|arg| arg == windows_sandbox),
+            cfg!(windows),
+            "{args:?}"
+        );
+        let read = CodexStaged {
+            sandbox_mode: Some("read-only"),
+            ..CodexStaged::default()
+        };
+        let args = codex_cli_args(&request, "gpt-5.6-terra", &read).unwrap();
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("windows.sandbox")),
+            "{args:?}"
+        );
     }
 
     /// An explicit override beats the user's `~/.codex/config.toml`, which exec's own default does
@@ -4618,14 +4476,6 @@ mod tests {
     }
 
     /// A control this tool cannot honour must fail the launch instead of vanishing from it.
-    ///
-    /// `fork_session` and `steerable` each change what a run IS, not how it is decorated: a fork
-    /// continues someone else's session rather than starting a new one, and a steerable run promises
-    /// a stdin that later turns can arrive on. Building a vector that silently omits either hands the
-    /// caller a different run than the one it asked for — a run that answers once and then ignores
-    /// every steering message, or one that loses the history it was supposed to branch from — and
-    /// `runs.rs` records that as a completed run. The refusal names the flag so an operator reading
-    /// the failure learns which request cannot take this cheaper path.
     #[test]
     fn codex_cli_args_refuse_what_the_tool_cannot_honour() {
         let honourable = baseline_run_request();
@@ -4661,10 +4511,6 @@ mod tests {
     /// restrictive policy could be neither applied at launch nor verified from the stream. A run
     /// started anyway would hold every tool while `runs.rs` recorded the restriction as honoured —
     /// and `ToolPolicy::None` is what lets a run read a stranger's mail at all.
-    ///
-    /// Asserted against `run_prompt` rather than `codex_cli_args`, because the refusal lives in the
-    /// runner and the arg builder never sees the policy. Cheap for the same reason it is safe: it
-    /// returns before the spawn, so no `codex` binary has to exist for this to run.
     #[tokio::test]
     async fn the_codex_runner_refuses_a_restricted_tool_policy() {
         let runner = CodexCliRunner {
@@ -4702,11 +4548,6 @@ mod tests {
 
         // The control, without which a runner that refused EVERY policy would pass the loop above
         // while quietly making the second CLI unusable.
-        //
-        // `Unrestricted` plus a request the arg builder rejects: the run gets past the policy gate
-        // and dies one step later, on `fork_session`. That is the whole point of choosing this
-        // request — a control that only set `Unrestricted` would have to spawn `codex` to prove
-        // anything, and a unit test must not start an agent on whatever machine it runs on.
         let mut allowed = baseline_run_request();
         allowed.tool_policy = ToolPolicy::Unrestricted;
         allowed.fork_session = true;
@@ -5049,22 +4890,6 @@ mod tests {
     /// The other controls `codex exec` has no counterpart for. Each was accepted and dropped, which
     /// is the one outcome a control must never have: the caller was told the run it asked for
     /// started, and the record agreed.
-    ///
-    /// `permission` is why this is a refusal rather than a warning. `Plan` is how a run is made
-    /// unable to act — a catch-up run, recovering a schedule the machine slept through, is forced
-    /// into it precisely because nobody chose for it to run now — so a runner that ignores it
-    /// converts a deliberately restrained run into an unrestrained one, in the one case where the
-    /// operator is not watching. `Bypass` is refused for the opposite reason and it is the sharper
-    /// of the two: it stands the CLI's permission barrier down on the strength of a `PreToolUse`
-    /// hook this launch surface has never heard of.
-    ///
-    /// `mcp_config` and `resume_session_id` are deliberately NOT here, because both are honoured now:
-    /// the MCP config becomes `-c mcp_servers.<name>...` overrides (see `codex_mcp_overrides` and its
-    /// tests), and a resumed run continues its own thread through `codex exec resume`.
-    ///
-    /// Asserted against `run_prompt` rather than `codex_cli_args`, because that builder's purity
-    /// contract is frozen. Cheap for the same reason it is safe: every case returns before the
-    /// spawn, so no `codex` binary has to exist for this to run.
     #[tokio::test]
     async fn the_codex_runner_refuses_flags_it_cannot_honour() {
         let runner = CodexCliRunner {
@@ -5170,14 +4995,6 @@ mod tests {
     /// A missing measurement must not read as a measurement of zero — the same invariant
     /// `usage_absent_is_none_not_zero` pins for the Claude CLI and the local runner returns `None`
     /// for by construction.
-    ///
-    /// These are the `RunOutcome` fields `budget.rs` bills autonomy against. A second runner exists
-    /// precisely to be the cheaper path once a spend ceiling has paused the first one, so one that
-    /// reported `Some(0)` for a tool that said nothing would make every fallback run look free and
-    /// leave the ceiling unable to pause anything.
-    ///
-    /// Both a plain-text transcript and a structured event carrying no usage object are silence: the
-    /// answer is unknown in each, and unknown is not zero.
     #[test]
     fn codex_usage_absent_is_none_not_zero() {
         for stdout in [

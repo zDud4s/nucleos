@@ -48,11 +48,9 @@
   overflow: hidden;
 }
 
-@media (prefers-color-scheme: light) {
-  .brain-force {
-    --brain-edge: color-mix(in srgb, var(--text-muted) 30%, transparent);
-    --brain-edge-strong: color-mix(in srgb, var(--text) 70%, transparent);
-  }
+:root[data-theme="light"] .brain-force {
+  --brain-edge: color-mix(in srgb, var(--text-muted) 30%, transparent);
+  --brain-edge-strong: color-mix(in srgb, var(--text) 70%, transparent);
 }
 
 .brain-force-canvas {
@@ -61,7 +59,6 @@
   cursor: grab;
   touch-action: none;
 }
-
 
 .brain-force-canvas.is-hovering {
   cursor: pointer;

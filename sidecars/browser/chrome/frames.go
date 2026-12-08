@@ -12,16 +12,10 @@ import (
 // This file is about one measured fact: the accessibility tree stops at a process boundary.
 //
 // `Accessibility.getFullAXTree` is asked of a TARGET. A same-process iframe is part of the page's
-// tree and needs nothing; a cross-site one is a separate process with a separate target, and the
-// page's tree contains the <iframe> element and nothing inside it. The gate measured this on
-// 2026-08-19 — a page framing a form on another host snapshotted as an empty list — and it is the
-// worst shape of failure this pillar has: the reading is CORRECT for the target it was taken of, so
-// nothing reports a problem, and the agent concludes the form does not exist. It is also the case
-// the pillar exists for, since an SSO form is usually framed.
-//
-// The driver already knew about the boundary for the fence: Connect re-arms auto-attach on every
-// target because a cross-site frame is otherwise never offered at all. This is the same fact applied
-// to reading instead of to blocking.
+// tree; a cross-site one is a separate target, and the page's tree holds the <iframe> element and
+// nothing inside it. This is the worst failure shape: the reading is CORRECT for the target it was
+// taken of, nothing reports a problem, and the agent concludes the form (usually an SSO form) does
+// not exist. Connect re-arms auto-attach on every target for the same boundary, for the fence.
 
 // tree is one document, plus the documents framed inside it.
 //
@@ -31,13 +25,11 @@ type tree struct {
 	session cdp.SessionID
 	nodes   []axNode
 	// inner is keyed by the backend node id of the <iframe> element that holds each child, so the
-	// walk can splice a framed document in WHERE IT APPEARS. Position is not cosmetic here: prose
-	// only earns its place in a snapshot if the agent can tell which control it belongs to, and a
-	// framed form appended after everything has lost exactly that.
+	// walk can splice a framed document in WHERE IT APPEARS; a framed form appended after
+	// everything loses which prose belongs to which control.
 	inner map[int64]*tree
 	// orphans are framed documents whose holder could not be located in this one. Kept and appended
-	// rather than dropped: a login form in the wrong place is still the login form, and losing it is
-	// the failure this whole file exists to fix.
+	// rather than dropped: a login form in the wrong place is still the login form.
 	orphans []*tree
 }
 
@@ -47,9 +39,8 @@ type framed struct {
 	target  string
 }
 
-// frameDepth bounds the descent. A page can frame a page that frames a page, and the bound is here
-// so that a hostile or merely broken one costs a fixed number of round trips rather than all of
-// them. Eight is far past anything a real login flow does.
+// frameDepth bounds the descent, so a hostile or broken page that frames pages recursively costs a
+// fixed number of round trips. Eight is far past any real login flow.
 const frameDepth = 8
 
 // readTree reads the page's accessibility tree and every framed document hanging off it.
@@ -85,8 +76,7 @@ func (d *Driver) attachFrames(ctx context.Context, parent *tree, children map[cd
 		inner, err := d.readDocument(ctx, child.session)
 		if err != nil {
 			// A frame that navigated or closed between the attach and this read is not a failed
-			// snapshot. The rest of the page is still a true reading, and refusing to return it
-			// would make a page with one flaky ad frame unreadable.
+			// snapshot; one flaky ad frame must not make the page unreadable.
 			continue
 		}
 		d.attachFrames(ctx, inner, children, depth+1)

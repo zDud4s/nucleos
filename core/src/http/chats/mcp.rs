@@ -1,4 +1,4 @@
-//! The MCP panel of a conversation (slash spec 2026-10-22 §8.3): the `McpCardData` the panel, the
+//! The MCP panel of a conversation: the `McpCardData` the panel, the
 //! `/mcp` card and the toggle routes all answer, and the registry routes beside them.
 //!
 //! - `GET /assistant/chats/{id}/mcp` - the card data.

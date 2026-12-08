@@ -141,10 +141,10 @@ pub const MAX_READ: usize = 200;
 /// Not filtered to `active`, deliberately: the reviewable history IS the feature, and a screen that
 /// showed only what is in force could not answer "what did it try to learn that I said no to".
 ///
-/// Here rather than written out at the one call site it has, which is where it used to live. The
+/// Here rather than written out at the one call site it has. The
 /// column list is [`COLUMNS`] and nothing else, so a reader outside this module cannot fall behind
 /// the table by naming twelve of its twenty-six columns — which is precisely how the handler that
-/// used to hold this query would have survived `0143` by silently returning nothing.
+/// held this query inline would have survived `0143` by silently returning nothing.
 ///
 /// Conversation observations are left out: they are the owner's raw material, listed only by
 /// [`observations`] when asked for by name, so a screen that shows what the brain knows never

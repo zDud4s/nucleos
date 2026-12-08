@@ -11,19 +11,17 @@ import (
 	"time"
 )
 
-// The pin itself — spec §3.3, and the reason this file is short and boring on purpose.
+// The pin itself.
 //
-// Every field below was measured rather than copied. The digest is the sha256 of the archive as it
-// was actually served, taken by downloading it; a digest transcribed from a page somewhere would
-// verify that the page and the archive agree, which is not the property this needs.
+// Every digest is the sha256 of the archive as actually served, taken by downloading it; one
+// transcribed from a page would only verify that the page and the archive agree.
 //
-// # What a revision bump costs, and who owns it
+// # What a revision bump costs
 //
 // Changing `pinnedRevision` means re-downloading the archive, re-hashing it, and putting the new
-// digest here. There is no way to do it correctly without fetching the bytes, and that is deliberate:
-// the alternative is an unverified install of the one process that renders hostile HTML while holding
-// the owner's logged-in profiles. Spec §13 records that the patching cadence still needs an owner —
-// this file is where that owner's work lands, and `ErrNoDigest` is what stops anybody skipping it.
+// digest here. There is no correct way without fetching the bytes: the alternative is an unverified
+// install of the one process that renders hostile HTML while holding the owner's logged-in profiles.
+// `ErrNoDigest` is what stops anybody skipping it.
 
 // pinnedRevision is the Chromium snapshot this installation owns.
 const pinnedRevision = "1680269"
@@ -40,10 +38,8 @@ func DefaultPin() Pin {
 
 // pinFor is the pinned Chromium for a named platform, so one test build can read every platform's pin.
 //
-// Each digest was measured, never copied: the archive was downloaded from this exact URL and hashed.
-// windows/amd64 was measured first; linux/amd64 and darwin/arm64 on 2026-09-16. Any other platform
-// comes back with no URL and no Sha256 on purpose: `Download` refuses that with [ErrNoDigest], which
-// names what is missing and is strictly better than installing an unverified browser on a platform
+// Any other platform comes back with no URL and no Sha256 on purpose: `Download` refuses that with
+// [ErrNoDigest], which is strictly better than installing an unverified browser on a platform
 // nobody has tested.
 func pinFor(goos, goarch string) Pin {
 	switch goos + "/" + goarch {
@@ -85,11 +81,9 @@ const FetchTimeout = 30 * time.Minute
 
 // HTTPFetcher is the production [Fetcher]: it fetches over HTTPS and nothing else.
 //
-// The `Fetcher` seam exists so `Download` can be tested without the internet; this is the half that
-// could not be. It is deliberately thin — no redirect policy of its own, no caching, no resume —
-// because everything that decides whether the bytes are acceptable happens after it, in `Download`,
-// against the pinned digest. A fetcher that was clever about partial downloads would be a fetcher
-// that could hand `Download` a body it had assembled itself.
+// Deliberately thin — no redirect policy of its own, no caching, no resume — because everything that
+// decides whether the bytes are acceptable happens after it, in `Download`, against the pinned
+// digest. A fetcher clever about partial downloads could hand `Download` a body it assembled itself.
 type HTTPFetcher struct {
 	Client *http.Client
 }

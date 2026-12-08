@@ -1,5 +1,5 @@
-//! Codex CLI adapter. Session portability stays `NotPortable` (spec §9: spike S1 executed
-//! nothing, so the shared-store mechanism below is documented but not the active verdict).
+//! Codex CLI adapter. Session portability stays `NotPortable` (the portability spike was never
+//! executed, so the shared-store mechanism below is documented but not the active verdict).
 
 use std::path::{Path, PathBuf};
 
@@ -20,13 +20,16 @@ impl ProviderAdapter for CodexAdapter {
     fn provider(&self) -> &'static str {
         "openai"
     }
+    fn run_brake_applies(&self) -> bool {
+        false
+    }
     fn account_env(&self, account: &Account) -> Vec<(String, String)> {
         match &account.credential_locator {
             Some(dir) => vec![("CODEX_HOME".to_owned(), dir.clone())],
             None => Vec::new(),
         }
     }
-    /// INFERRED (spec B8, spike S1; not executed): `codex login --device-auth` prints a URL and
+    /// INFERRED, not executed: `codex login --device-auth` prints a URL and
     /// a one-time code; it needs neither a TTY nor the callback port.
     fn login_command(&self, account: &Account) -> Option<LoginCommand> {
         Some(LoginCommand {
@@ -51,7 +54,7 @@ impl ProviderAdapter for CodexAdapter {
     fn session_portability(&self) -> SessionPortability {
         SessionPortability::NotPortable
     }
-    /// S1 mechanism, documented and unused: link `<account dir>/sessions` to
+    /// Shared-store mechanism, documented and unused: link `<account dir>/sessions` to
     /// `<store>/codex/sessions`. `auth.json` and config files are never linked.
     fn session_store_link(&self, account: &Account, store: &Path) -> Option<(PathBuf, PathBuf)> {
         let dir = account.credential_locator.as_ref()?;

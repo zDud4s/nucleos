@@ -36,7 +36,7 @@ import { RelatedNotes } from "./RelatedNotes";
  * The side panel of the Brain graph: what the selected node is, and for a note, everything that
  * can be done to it. A note's text is shown as markdown, and can be edited in place.
  *
- * Backlinks and the local graph read the notes graph WITH archived notes (spec §3.2): a link from
+ * Backlinks and the local graph read the notes graph WITH archived notes: a link from
  * an archived note still points here, and says so. The global graph's archived filter does not
  * reach this panel.
  */

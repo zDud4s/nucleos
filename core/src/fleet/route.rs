@@ -1,4 +1,4 @@
-//! The HTTP surface of the live fleet tree (spec 2026-10-20 §5).
+//! The HTTP surface of the live fleet tree.
 //!
 //! `GET /fleet/live` streams NDJSON; `GET /fleet/nodes/{id}/transcript` pages the full
 //! transcript; `POST`/`DELETE /fleet/pins/{root_id}` pin a tree. None of the three is in any

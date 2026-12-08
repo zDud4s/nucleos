@@ -10,15 +10,11 @@ import (
 
 // Profiles is the other thing only whoever owns the directories can do: delete one.
 //
-// Spec §10 calls it "Esquecer", and it is the counterweight the design needs rather than a
-// convenience. The site list grows only by a person finishing a login (§5.2), which means it grows
-// for ever unless there is a way back — and what it grows by is a permanent right to load a host
-// inside a profile holding live session cookies. What is given has to be removable, in the same
-// place, with the same certainty.
+// It is the counterweight to the site list, which grows only by a person finishing a login: a
+// permanent right to load a host inside a profile holding live session cookies has to be removable.
 //
-// Separate from Wheelhouse because the two answer different questions and a driver could sensibly
-// have one without the other. Separate from Driver for the reason Wheelhouse is: a single browser
-// cannot delete the directory it is running out of.
+// Separate from Wheelhouse because a driver could sensibly have one without the other, and from
+// Driver because a single browser cannot delete the directory it is running out of.
 type Profiles interface {
 	// Forget stops whatever is running in a profile and deletes it, returning the sessions it took.
 	Forget(ctx context.Context, ref profile.Ref) ([]SessionID, error)

@@ -27,7 +27,7 @@
   align-items: start;
 }
 
-/* The tree, and the trash folded under it. */
+/* The tree. */
 .fi-side {
   position: sticky;
   top: 0;
@@ -54,7 +54,7 @@
 }
 
 /* Both folds on one line, each opening to the full width beneath it: stacked,
-   "Folders" and "Recently deleted" cost two lines before the first row, and
+   "Folders" and the trash cost two lines before the first row, and
    at 800x600 that was a quarter of what the table had left. */
 .fi-body-narrow .fi-side {
   position: static;
@@ -63,7 +63,6 @@
   column-gap: var(--space-5);
 }
 
-.fi-body-narrow .fi-side > .fi-fold[open],
 .fi-body-narrow .fi-side > .fi-crumbs {
   flex-basis: 100%;
 }
@@ -181,6 +180,14 @@
 .fi-tree {
   gap: var(--space-1);
   overflow: hidden;
+}
+
+/* R2: the tree stands on the page ground, no box round it; the active row's fill is the only mark. */
+.fi-side .fi-tree.fi-tree {
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
 }
 
 .fi-tree-node {
@@ -335,91 +342,6 @@
   text-overflow: ellipsis;
 }
 
-/* A disclosure that folds a side block to one line: the tree at the degraded
-   width, and the trash always. The summary is a label-rank line, the same
-   rung as the table's column heads, so a folded block reads as a heading and
-   not as content. */
-.fi-fold-summary {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-1) 0;
-  font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
-  cursor: pointer;
-}
-
-.fi-fold-summary:hover {
-  color: var(--text);
-}
-
-/* The trash's count one rung up from the label beside it: after a mistake it
-   is the number that says whether the thing is still there. */
-.fi-fold-summary > .ui-count {
-  color: var(--text-muted);
-}
-
-/* `display: flex` drops the browser's own disclosure marker, and without it a
-   folded block reads as a label rather than something that opens. The tree's
-   own ▸/▾, so one page has one way of saying "folded". */
-.fi-fold-summary {
-  list-style: none;
-}
-
-.fi-fold-summary::-webkit-details-marker {
-  display: none;
-}
-
-.fi-fold-summary::before {
-  content: "▸";
-  width: 1.5rem;
-  text-align: center;
-  font-size: var(--text-xs);
-  letter-spacing: 0;
-}
-
-.fi-fold[open] > .fi-fold-summary::before {
-  content: "▾";
-}
-
-.fi-fold[open] > .fi-fold-summary {
-  margin-bottom: var(--space-2);
-}
-
-/* ================================================================ trash == */
-
-.fi-trash-note {
-  margin: 0 0 var(--space-2);
-  font-size: var(--text-xs);
-  color: var(--text-faint);
-}
-
-/* A trashed entry is still a name off the disk: mono, wrapping, never
-   truncated — two items can differ only in their last folder. */
-/* Its own line, the term and Restore under it: beside them in a 14rem column
-   a path got a third of the width and broke every few characters. */
-.fi-trash-path {
-  flex: 1 1 100%;
-  min-width: 0;
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-
-.fi-trash-when,
-.fi-upload-limit {
-  font-variant-numeric: tabular-nums;
-}
-
-.fi-trash-when {
-  font-size: var(--text-xs);
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-
 /* The folder you are in: text, not a link, so it reads as the end of the trail. */
 .fi-crumb-here {
   color: var(--text);
@@ -531,22 +453,6 @@
   gap: var(--space-2);
 }
 
-.fi-upload-limit {
-  font-size: var(--text-xs);
-  color: var(--text-faint);
-  white-space: nowrap;
-}
-
-/* When the header is too narrow for it beside the title, the ceiling moves
-   into the button's tooltip. The refusal after a too-large file still names
-   it. Measured on the header, not the window: the app's rail takes its share
-   first. */
-@container fi-head (max-width: 36rem) {
-  .fi-upload-limit {
-    display: none;
-  }
-}
-
 /* Drawn to `.ui-button`'s measure — its padding, radius, border and line
    height — so it stands the same height as New folder beside it. It is a
    label round a file input, which `Button` cannot be, so the measure is
@@ -648,12 +554,6 @@
   }
 }
 
-/* The undo, standing in the slot: the slot is already its sunken rung. */
-.fi-selection-bar > .fi-undo {
-  padding: 0;
-  background: none;
-}
-
 /* ============================================================ selection == */
 
 /**
@@ -670,15 +570,26 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
-  min-height: 2.9375rem;
-  padding: var(--space-2) var(--space-3);
+  /* R2: idle it holds no height: the held band was a blank strip over the table. It opens when
+     something is picked or announced. */
+  min-height: 0;
+  padding: 0 var(--space-3);
+  margin-bottom: calc(-1 * var(--space-3));
   border-radius: var(--radius-sm);
   font-size: var(--text-sm);
   color: var(--text);
 }
 
 .fi-selection-live {
+  margin-bottom: 0;
+  min-height: 2.9375rem;
+  padding: var(--space-2) var(--space-3);
   background: var(--surface-sunken);
+}
+
+.fi-selection-bar:has(> :not([role="status"]:empty)) {
+  padding-block: var(--space-2);
+  margin-bottom: 0;
 }
 
 /* Empty status span at rest: it stays mounted so the count is announced the
@@ -799,12 +710,16 @@
 }
 
 /**
- * What a delete just did, and the undo. The sunken rung the selection bar uses
- * — it is that bar's sequel, standing where the bar stood — and no tone: a
- * delete that went through is not news, and the undo is the only thing here
- * worth reaching for.
+ * What a delete just did, and the undo: a temporary overlay, out of flow, so it
+ * never moves the page. Fixed to the bottom; the sunken rung, no tone.
  */
 .fi-undo {
+  position: fixed;
+  left: 50%;
+  bottom: var(--space-6, 1.5rem);
+  transform: translateX(-50%);
+  z-index: 50;
+  max-width: min(36rem, calc(100vw - 2rem));
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -812,8 +727,22 @@
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-sm);
   background: var(--surface-sunken);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.25);
   font-size: var(--text-sm);
   color: var(--text-muted);
+  animation: fi-undo-in 160ms ease-out;
+}
+
+@keyframes fi-undo-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fi-undo {
+    animation: none;
+  }
 }
 
 .fi-undo p {
@@ -1058,14 +987,13 @@ th.fi-col-num .fi-sort-mark {
 
 /* The light theme's text is near black, and 14% of it was a mid-grey band that
    outweighed the names inside it. Lighter there, still clear of the hover. */
-@media (prefers-color-scheme: light) {
-  .fi-row-selected {
-    background: color-mix(in srgb, var(--text) 10%, transparent);
-  }
 
-  .fi-row-selected:hover {
-    background: color-mix(in srgb, var(--text) 14%, transparent);
-  }
+:root[data-theme="light"] .fi-row-selected {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+:root[data-theme="light"] .fi-row-selected:hover {
+  background: color-mix(in srgb, var(--text) 14%, transparent);
 }
 
 /* A row's box stands hidden until it is wanted — under the pointer, on the row

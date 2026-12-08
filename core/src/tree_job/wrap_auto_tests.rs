@@ -1,5 +1,5 @@
-//! The driver closes a node that kept ending as done when its branch holds commits and a report
-//! (owner decision 2026-11-13), instead of relaunching it or asking.
+//! The driver closes a node that kept ending as done when its branch holds commits and a report,
+//! instead of relaunching it or asking.
 
 use super::finished_despite_ending;
 

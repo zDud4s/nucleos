@@ -164,7 +164,7 @@ impl Home {
     }
 
     /// `sessions/<pid>.json`, shaped like the real one (cwd `c:\work\proj`). `startedAt` is its own
-    /// constant (Task 10 asserts it); `updatedAt` is a clearly OLD one (Sept 2020), so the retention
+    /// constant (a test asserts it); `updatedAt` is a clearly OLD one (Sept 2020), so the retention
     /// tests depend on the transcript's mtime only and pass whatever the wall clock says.
     pub fn session_file(
         &self,

@@ -6,7 +6,7 @@ use crate::tree_job::docs_paths::is_docs_terminal_state;
 use crate::tree_job::model::{BRANCH_STATES, Branch, Manifest};
 use crate::work_nodes::sets_overlap;
 
-/// The layer whose branches write only gitignored docs (spec R6).
+/// The layer whose branches write only docs under `<state_dir>/{specs,spikes,plans,notes}/`.
 const DOCS_LAYER: &str = "docs";
 
 /// States from which a branch may be dropped.
@@ -53,7 +53,7 @@ fn is_known_state(state: &str) -> bool {
 ///
 /// `parked` resumes to any parkable state here; [`apply_transition`] narrows that to the state
 /// recorded when the branch was parked. `done` exists only for the docs layer. Re-gating from
-/// `red`, `green` and `reviewing` is allowed, since `tree.py`'s `run_gate` has no source guard.
+/// `red`, `green` and `reviewing` is allowed.
 pub fn can_transition(layer: &str, from: &str, to: &str) -> bool {
     if !is_known_state(from) || !is_known_state(to) {
         return false;
@@ -122,7 +122,102 @@ pub fn may_attach_child(branch: &Branch) -> bool {
     )
 }
 
-/// Only a code branch gets a worktree; a docs branch writes gitignored files in place.
+/// True when `parent` is parked BECAUSE it waits for `child` (its park record's `waits_for` names
+/// the child by branch name or git branch): the child may attach under it, since that is the only
+/// way the wait can end. A parent parked on a decision, a gate or another branch is not one.
+pub fn parent_waits_for_child(manifest: &Manifest, parent: &str, child: &str) -> bool {
+    let Some(target) = parked_wait_target(manifest, parent) else {
+        return false;
+    };
+    target == child
+        || manifest
+            .branches
+            .get(child)
+            .and_then(|found| found.git_branch.as_deref())
+            == Some(target)
+}
+
+/// The `waits_for` of `parent`'s park record while `parent` is parked, as written.
+pub fn parked_wait_target<'a>(manifest: &'a Manifest, parent: &str) -> Option<&'a str> {
+    let branch = manifest.branches.get(parent)?;
+    if branch.state != "parked" {
+        return None;
+    }
+    branch
+        .park
+        .as_ref()
+        .and_then(|park| park.get(super::waits_for::PARK_KEY))
+        .and_then(serde_json::Value::as_str)
+}
+
+/// The branch `parent`'s park record waits for, by manifest name or git branch.
+pub fn parked_wait_branch<'a>(manifest: &'a Manifest, parent: &str) -> Option<&'a Branch> {
+    let target = parked_wait_target(manifest, parent)?;
+    manifest
+        .branches
+        .values()
+        .find(|branch| branch.name == target || branch.git_branch.as_deref() == Some(target))
+}
+
+/// True when a parked `parent` may take `child`: the one rule every start path asks (the
+/// `POST /branches` route, `branch_start`, `nesting` and the pending-start replay).
+///
+/// A parent parked waiting for this very child takes it ([`parent_waits_for_child`]). A parent
+/// parked waiting for a child that is DEAD also takes a new one: the dead child can never end the
+/// wait, and the replacement (started under a new name by the re-run parent node) is the only
+/// thing that can. Without this a parent whose waited child leaked and died was refused every
+/// replacement and could never unpark. The route retargets the park record's `waits_for` to the
+/// replacement ([`retarget_wait`]), so every later check sees the exact match again.
+///
+/// The waited branch is dead when it is missing from the manifest, dropped, or when
+/// `waited_node_alive` is false (its node closed or its run ended; async callers read that with
+/// `waits_for::waited_node_alive`, pure callers pass `true` and judge by the manifest alone). A
+/// merged waited branch is not dead: its landing resumes the parent. A parent waiting for a LIVE
+/// branch other than `child`, or parked on a decision, still takes no child.
+pub fn parent_takes_child(
+    manifest: &Manifest,
+    parent: &str,
+    child: &str,
+    waited_node_alive: bool,
+) -> bool {
+    if parent_waits_for_child(manifest, parent, child) {
+        return true;
+    }
+    if parked_wait_target(manifest, parent).is_none() {
+        return false;
+    }
+    match parked_wait_branch(manifest, parent) {
+        None => true,
+        Some(waited) => {
+            waited.state == "dropped" || (waited.state != "merged" && !waited_node_alive)
+        }
+    }
+}
+
+/// Points `parent`'s park record at `child` when the parent takes `child` as the replacement of a
+/// dead waited branch (see [`parent_takes_child`]). True when the record changed.
+pub fn retarget_wait(manifest: &mut Manifest, parent: &str, child: &str) -> bool {
+    if parked_wait_target(manifest, parent).is_none()
+        || parent_waits_for_child(manifest, parent, child)
+    {
+        return false;
+    }
+    let Some(park) = manifest
+        .branches
+        .get_mut(parent)
+        .and_then(|branch| branch.park.as_mut())
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    park.insert(
+        super::waits_for::PARK_KEY.to_owned(),
+        serde_json::Value::String(child.to_owned()),
+    );
+    true
+}
+
+/// Only a code branch gets a worktree; a docs branch writes its files under `<state_dir>` in place.
 pub fn needs_worktree(branch: &Branch) -> bool {
     branch.layer != DOCS_LAYER
 }
@@ -130,8 +225,8 @@ pub fn needs_worktree(branch: &Branch) -> bool {
 /// The first branch (in name order) that still holds paths overlapping `paths`.
 ///
 /// `merged`, `dropped` and a `done` docs branch release their paths; a parked branch and every
-/// other state still hold them. `branch_add` (`tree.py:211-214`) also exempts the new branch's
-/// own base chain; this signature has no base, so the wave 6 caller filters that chain.
+/// other state still hold them. The new branch's own base chain is also exempt; this signature
+/// has no base, so the caller filters that chain.
 pub fn overlapping_branch(manifest: &Manifest, paths: &[String]) -> Option<String> {
     manifest
         .branches
@@ -150,7 +245,7 @@ pub enum Group {
     Children(Vec<Group>),
 }
 
-/// Port of `build_plan` (`tree_plan.py`): splits `items` into a balanced tree of at most
+/// Splits `items` into a balanced tree of at most
 /// `max_width` children per node and at most `max_depth` levels.
 pub fn group_items(items: usize, max_width: usize, max_depth: usize) -> Result<Group, EngineError> {
     if items < 1 {
@@ -203,6 +298,10 @@ fn split(start: usize, len: usize, width: usize, levels: usize) -> Group {
     }
     Group::Children(children)
 }
+
+#[cfg(test)]
+#[path = "lifecycle_acceptance_tests.rs"]
+mod lifecycle_acceptance_tests;
 
 #[cfg(test)]
 mod tests {
@@ -291,8 +390,8 @@ mod tests {
 
     #[test]
     fn gate_results_lead_to_green_and_red() {
-        // `tree.py` declares `gating` but never writes it: `run_gate` moves `building` and `fixing`
-        // directly to the result, so both the direct path and the path through `gating` are legal.
+        // `gating` is never written: `building` and `fixing` go straight to the result, so both
+        // the direct path and the path through `gating` are legal.
         for from in ["gating", "building", "fixing"] {
             assert!(can_transition(CODE, from, "green"), "{from} to green");
             assert!(can_transition(CODE, from, "red"), "{from} to red");
@@ -418,7 +517,7 @@ mod tests {
         assert_eq!(branch, before);
     }
 
-    // --- R3: the life of a branch node ------------------------------------------------------
+    // --- the life of a branch node ------------------------------------------------------
 
     #[test]
     fn a_code_branch_node_closes_on_merged_and_on_dropped_only() {
@@ -445,7 +544,7 @@ mod tests {
         }
     }
 
-    // --- R6: docs branches ------------------------------------------------------------------
+    // --- docs branches ------------------------------------------------------------------
 
     #[test]
     fn only_a_code_branch_needs_a_worktree() {
@@ -546,7 +645,7 @@ mod tests {
 
     #[test]
     fn a_parked_branch_still_holds_its_paths() {
-        // `branch_add` skips only `merged` and `dropped`: a parked branch comes back to its paths.
+        // Only `merged` and `dropped` release paths: a parked branch comes back to its paths.
         let manifest = manifest_with(&[("core", CODE, "parked", &["core/src/**"])]);
 
         assert_eq!(
@@ -565,7 +664,7 @@ mod tests {
         );
     }
 
-    // --- L11: grouping ----------------------------------------------------------------------
+    // --- grouping ----------------------------------------------------------------------
 
     #[test]
     fn eleven_items_of_width_six_split_into_two_children() {
@@ -649,7 +748,114 @@ mod tests {
 
     #[test]
     fn a_capacity_beyond_usize_does_not_panic() {
-        // Python's `w ** d` is unbounded, so the port must not overflow where `build_plan` succeeds.
+        // The width-to-the-power-of-depth capacity is unbounded, so it must not overflow.
         assert_eq!(group_items(3, 1000, 100).unwrap(), items(0..3));
+    }
+
+    /// A tree whose `ledger` is parked waiting for its child `ledger-store-3` in `waited_state`.
+    fn parked_on_child(waited_state: &str) -> Manifest {
+        let mut manifest = manifest_with(&[
+            ("ledger", CODE, "parked", &["core/src/ledger/"]),
+            (
+                "ledger-store-3",
+                CODE,
+                waited_state,
+                &["core/src/ledger/store.rs"],
+            ),
+        ]);
+        let ledger = manifest.branches.get_mut("ledger").unwrap();
+        ledger.park = Some(serde_json::json!({
+            "prev_state": "building",
+            "waits_for": "ledger-store-3",
+        }));
+        manifest.branches.get_mut("ledger-store-3").unwrap().parent = Some("ledger".to_owned());
+        manifest
+    }
+
+    fn waits_for(manifest: &Manifest, parent: &str) -> Option<String> {
+        parked_wait_target(manifest, parent).map(str::to_owned)
+    }
+
+    #[test]
+    fn a_parked_parent_still_takes_the_exact_child_it_waits_for() {
+        let manifest = parked_on_child("building");
+        assert!(parent_waits_for_child(
+            &manifest,
+            "ledger",
+            "ledger-store-3"
+        ));
+        assert!(parent_takes_child(
+            &manifest,
+            "ledger",
+            "ledger-store-3",
+            true
+        ));
+        let mut retargeted = manifest.clone();
+        assert!(!retarget_wait(&mut retargeted, "ledger", "ledger-store-3"));
+        assert_eq!(
+            waits_for(&retargeted, "ledger").as_deref(),
+            Some("ledger-store-3")
+        );
+    }
+
+    #[test]
+    fn a_parked_parent_waiting_for_a_dead_child_takes_a_replacement_and_waits_for_it() {
+        // Dropped in the manifest, or still `building`/`open` with a dead node.
+        for (state, node_alive) in [("dropped", true), ("building", false), ("open", false)] {
+            let mut manifest = parked_on_child(state);
+            assert!(
+                parent_takes_child(&manifest, "ledger", "ledger-store", node_alive),
+                "waited child {state} (node alive: {node_alive}) should let a replacement in"
+            );
+            assert!(retarget_wait(&mut manifest, "ledger", "ledger-store"));
+            assert_eq!(
+                waits_for(&manifest, "ledger").as_deref(),
+                Some("ledger-store")
+            );
+            assert_eq!(
+                manifest.branches["ledger"].park.as_ref().unwrap()["prev_state"],
+                "building"
+            );
+            assert!(parent_waits_for_child(&manifest, "ledger", "ledger-store"));
+        }
+        // Missing from the manifest altogether.
+        let mut manifest = parked_on_child("building");
+        manifest.branches.remove("ledger-store-3");
+        assert!(parent_takes_child(
+            &manifest,
+            "ledger",
+            "ledger-scan-4",
+            true
+        ));
+    }
+
+    #[test]
+    fn a_parked_parent_waiting_for_a_live_child_refuses_an_unrelated_one() {
+        let manifest = parked_on_child("building");
+        assert!(!parent_takes_child(
+            &manifest,
+            "ledger",
+            "ledger-other",
+            true
+        ));
+        // A merged waited child is not dead: its landing resumes the parent.
+        let merged = parked_on_child("merged");
+        assert!(!parent_takes_child(
+            &merged,
+            "ledger",
+            "ledger-other",
+            false
+        ));
+        // A parent parked with no `waits_for` (on a decision) takes no child either.
+        let mut on_decision = parked_on_child("dropped");
+        on_decision.branches.get_mut("ledger").unwrap().park =
+            Some(serde_json::json!({"prev_state": "building", "decision_id": 7}));
+        assert!(!parent_takes_child(
+            &on_decision,
+            "ledger",
+            "ledger-other",
+            false
+        ));
+        assert!(!retarget_wait(&mut on_decision, "ledger", "ledger-other"));
     }
 }

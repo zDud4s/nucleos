@@ -7,7 +7,7 @@
 //
 // The token belongs to Claude Code, not to NucleOS. We read it where it lies and we do not manage
 // it: an expired token is reported as Unmeasured and the owner re-authenticates in Claude Code.
-// Refreshing it would mean writing another application's credential file (design D2).
+// Refreshing it would mean writing another application's credential file.
 package claude
 
 import (
@@ -37,8 +37,7 @@ var ErrNoToken = errors.New("no usable Claude credential")
 
 // credentials is the slice of ~/.claude/.credentials.json this package needs.
 //
-// Only three fields, out of a file that holds more: a reader that asks for less is a reader that
-// keeps working when the other application changes its own file.
+// Only three fields are declared, so a change to the other application's file does not break us.
 type credentials struct {
 	OAuth struct {
 		AccessToken string `json:"accessToken"`
@@ -51,18 +50,14 @@ type credentials struct {
 
 // window is one of the two top-level windows in the response.
 //
-// Only the two fields that matter are declared. The rest of the payload — and on 2026-09-19 that
-// was some sixteen code-named keys, nearly all null (`tangelo`, `iguana_necktie`, `nimbus_quill`,
-// `cinder_cove`, …) — is ignored by construction. Those are experiment slots that appear and
-// vanish without notice, so a struct that insisted on knowing them would break itself on the
-// vendor's schedule.
+// Only the two fields that matter are declared. The rest of the payload (code-named experiment
+// slots, nearly all null) appears and vanishes without notice and is ignored by construction.
 type window struct {
 	// Utilization is a PERCENTAGE in [0,100] carried in a float field, and the name is a trap: it
-	// reads as a fraction and is not one. Measured against the live endpoint on 2026-09-19 it
-	// answered 54.0 and 46.0 while `limits[].percent` in the same payload answered 54 and 46 — the
-	// same unit, two spellings. Forwarding it untouched draws every ring at its cap.
+	// reads as a fraction and is not one (54.0 alongside `limits[].percent` 54). Forwarding it
+	// untouched draws every ring at its cap.
 	Utilization float64 `json:"utilization"`
-	// ResetsAt may be absent. The 2026-09-19 capture had a populated window with a null reset.
+	// ResetsAt may be absent: a populated window can carry a null reset.
 	ResetsAt *time.Time `json:"resets_at"`
 }
 
@@ -80,20 +75,17 @@ type usageResponse struct {
 type Reader struct {
 	client *http.Client
 	// dir is the account's Claude config directory (the one CLAUDE_CONFIG_DIR names), holding
-	// `.credentials.json`. Never assumed to be ~/.claude: one Reader exists per account. A field so
-	// the tests can point it somewhere with a fixture in it.
+	// `.credentials.json`. Never assumed to be ~/.claude: one Reader exists per account.
 	dir string
 	// token, when set, is a subscription token (from `claude setup-token`) used as-is: the
 	// credentials file is not read and there is no expiry to check. Never logged or returned.
 	token string
-	// endpoint is Endpoint in every build. A field only so the tests can aim this at an httptest
-	// server: the alternative is a suite that either reaches the real vendor or never exercises the
-	// parser at all, and the parser is where the interesting mistakes live.
+	// endpoint is Endpoint in every build; a field only so tests can aim it at an httptest server.
 	endpoint string
 }
 
-// New builds a Reader for the default account, whose config directory is <home>/.claude. Kept for
-// callers that have no account list (the pre-pool behaviour).
+// New builds a Reader for the default account, whose config directory is <home>/.claude, for
+// callers that have no account list.
 func New(timeout time.Duration, home string) *Reader {
 	return NewForDir(timeout, filepath.Join(home, ".claude"))
 }
@@ -169,11 +161,9 @@ func toWindow(name string, w *window) reading.Window {
 
 // clamp bounds a converted reading to [0,1].
 //
-// It deliberately does NOT rescue a value that is wildly out of range, because that is how this
-// package shipped its first bug: `utilization` was assumed to be a fraction, 54.0 arrived, and the
-// clamp quietly turned it into a full ring instead of letting an impossible number be noticed. The
-// unit conversion above is the fix; this is only for the rounding at the edges. Anything an order
-// of magnitude out should fail a test, not be smoothed over here.
+// It deliberately does NOT rescue a wildly out-of-range value: clamping a misread percentage (54.0
+// taken as a fraction) silently drew a full ring. It is only for rounding at the edges; anything an
+// order of magnitude out should fail a test, not be smoothed over.
 func clamp(f float64) float64 {
 	if f < 0 {
 		return 0
@@ -196,9 +186,8 @@ func severity(body *usageResponse) string {
 
 // credential reads the token, refusing rather than returning one already expired.
 //
-// Refusing early matters: an expired token gets a 401, and a 401 from this endpoint is
-// indistinguishable at the call site from the vendor revoking access. Checking the clock first
-// turns a confusing error into "log in again".
+// Refusing early matters: a 401 from this endpoint is indistinguishable from the vendor revoking
+// access, so checking the clock first turns a confusing error into "log in again".
 func (r *Reader) credential(now time.Time) (token, tier string, err error) {
 	if r.token != "" {
 		return r.token, "", nil

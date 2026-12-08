@@ -559,7 +559,7 @@ mod tests {
         }
     }
 
-    /// Fails against the old code, which made every non-zero exit a `Failed`.
+    /// Only an auth-ish exit is `Unavailable`; every other non-zero exit is `Failed`.
     #[test]
     fn an_auth_failure_exit_is_unavailable_and_any_other_exit_is_failed() {
         for stderr in [

@@ -1,6 +1,6 @@
 //! One line of a Claude Code transcript, as the fleet shows it. Pure: no IO, no clock.
 //!
-//! Third-party, undocumented format (spec §4 "Tolerância"): everything is read through
+//! Third-party, undocumented format: everything is read through
 //! `serde_json::Value`, so a missing field degrades instead of failing the line.
 
 // This is the file's FINAL production `use` block (later tasks add none).
@@ -14,7 +14,7 @@ use crate::governance::redact::redact_secrets;
 /// Longest `detail` (chars) an entry carries; a tool input or result past this is cut.
 const DETAIL_CHARS: usize = 16 * 1024;
 
-/// Whether a conversation record leaves the turn open or closed (spec §3, dead roots).
+/// Whether a conversation record leaves the turn open or closed (dead roots).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnMark {
     /// A final answer: the last block is text and `stop_reason` is `end_turn`.
@@ -180,7 +180,7 @@ fn assistant(rec: &Value, out: &mut Parsed) {
                     Some(cut(&detail, DETAIL_CHARS)),
                 ));
             }
-            // Reasoning never becomes a line (spec §3); other block kinds are not shown.
+            // Reasoning never becomes a line; other block kinds are not shown.
             _ => {}
         }
     }
@@ -261,7 +261,7 @@ fn count_lines(text: &str) -> u64 {
     text.lines().count() as u64
 }
 
-/// The one-line summary of a tool result (spec §3): `+18 −3`, `12 matches`, `N lines`.
+/// The one-line summary of a tool result: `+18 −3`, `12 matches`, `N lines`.
 /// Keyed by the SHAPE of `toolUseResult`, not by the tool name: the tool_use that names the tool
 /// may be outside the 64 KB tail window being read.
 fn summarize(structured: Option<&Value>, body: &str) -> String {
@@ -496,7 +496,7 @@ mod tests {
                 json!({"status":"completed","totalToolUseCount":7}),
                 "agent done · 7 tools",
             ),
-            // WebFetch (spec §3, `200 · 41 KB`): 41_984 bytes is exactly 41 KB.
+            // WebFetch (`200 · 41 KB`): 41_984 bytes is exactly 41 KB.
             (
                 json!({"bytes":41984,"code":200,"codeText":"OK","durationMs":310,"url":"https://example.com"}),
                 "200 · 41 KB",

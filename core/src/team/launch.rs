@@ -165,8 +165,7 @@ pub(super) async fn launch_director(
     }
 
     // The marker is written BEFORE the spawn and cleared by the ingestion, which is what makes it a
-    // marker and not a derived condition — the lesson migration 0051 bought, where a derived
-    // `replanning` cost one wasted node per round.
+    // marker and not a derived condition (a derived `replanning` costs one wasted node per round).
     sqlx::query(
         "UPDATE team_runs SET director_node = ?, director_run_id = ?, updated_at = ? WHERE id = ?",
     )
@@ -204,7 +203,7 @@ pub(super) async fn launch_specialist(
         .bind(&run.team_id)
         .fetch_one(&state.pool)
         .await?;
-    let mut prompt = specialist_prompt(state, run, &team, item).await;
+    let (mut prompt, area_ids) = specialist_prompt_with_area(state, run, &team, item).await;
 
     // Read BEFORE the run is opened and stamped AFTER, and never both in one breath. A read taken
     // and claimed together looks identical from here right up until this launch fails — and a
@@ -217,6 +216,10 @@ pub(super) async fn launch_specialist(
     }
 
     let (run_id, session_id) = open_run(state, &run.id, &prompt, !waiting.is_empty()).await?;
+    // After the run exists, like the notes below: rows shown to a node that never started are not shown.
+    if let Err(error) = crate::area::block::record_shown(&state.pool, run_id, &area_ids).await {
+        tracing::warn!(run_id, %error, "could not record the area principles shown to a specialist");
+    }
 
     let ids: Vec<i64> = waiting.iter().map(|note| note.id).collect();
     if let Err(error) = crate::team_notes::mark_delivered(&state.pool, &ids, run_id).await {
@@ -245,10 +248,9 @@ pub(super) async fn launch_specialist(
 /// Resolves and records what one team node is given: the knowledge block, the tools and the trace
 /// of what it was shown. Returns the run's tools and the block to append to its prompt.
 ///
-/// Spec 2026-10-08 section 6: a department agent reads the machine's knowledge, its team's and its
-/// own, and no project's. The block is appended to the prompt because `state.runner` may be Codex.
-/// Since R3 a team agent leaves a trace of what it was shown (this supersedes D15 for
-/// departments), so a later outcome can credit the rows that were in front of it.
+/// A department agent reads the machine's knowledge, its team's and its own, and no project's. The
+/// block is appended to the prompt because `state.runner` may be Codex. A team agent leaves a trace
+/// of what it was shown, so a later outcome can credit the rows that were in front of it.
 ///
 /// Shared by both engines, and that is the point: the local loop's `LocalToolBox` is derived from
 /// the same `run_loadout` row the Claude path's Team box is served from, so the two cannot disagree
@@ -261,11 +263,21 @@ async fn resolve_node_loadout(
     with_tools: bool,
     prompt: &str,
 ) -> (crate::loadout::RunTools, String) {
+    let area = match crate::area::area_of(&state.pool, &agent.id).await {
+        Ok(area) => area,
+        Err(error) => {
+            tracing::warn!(team_run = %run.id, run_id, %error, "could not read the agent's area");
+            None
+        }
+    };
     let loadout = crate::loadout::resolve(
         &state.pool,
         &crate::loadout::LoadoutInput {
             agent: Some(&agent.id),
             team: Some(&run.team_id),
+            // Named so the resolver knows it; the rows themselves are rendered and traced by
+            // `area::block`, never by the generic brief.
+            area: area.as_deref(),
             project: None,
             job: None,
             task_text: prompt,
@@ -323,13 +335,13 @@ pub(super) async fn spawn_agent(
     let with_tools = agent.tool_policy() == "mcp_only";
     let pool = state.pool.clone();
 
-    // Spec 2026-10-08 section 6: see `resolve_node_loadout`. Resolved before the engine is known,
+    // See `resolve_node_loadout`. Resolved before the engine is known,
     // because the engine decides how the prompt is run and never what the node is shown, so every
     // engine holds the same tools.
     let (run_tools, block) =
         resolve_node_loadout(state, run, agent, run_id, with_tools, &prompt).await;
 
-    // Spec 2026-10-20 sections 6 and 8: the effective engine launches. `resolve_agent_launch` reads
+    // The effective engine launches. `resolve_agent_launch` reads
     // the pin from the agent's own row (a team pins nothing of its own) and, with none, says which
     // runners the router may choose from; it does no HTTP.
     let launch = match crate::agents::launch::resolve_agent_launch(
@@ -338,6 +350,7 @@ pub(super) async fn spawn_agent(
         crate::agents::launch::Pins::default(),
         &prompt,
         &block,
+        None,
         None,
     )
     .await
@@ -478,7 +491,7 @@ pub(super) async fn spawn_agent(
               max_budget_usd: Option<f64>| crate::execution::runner::RunRequest {
             prompt,
             // The RUN's own key, never `state.token`. `auth::TEAM_ROUTES` is what it reaches.
-            env: crate::execution::runs::run_env(&token, run_id, None, capacity),
+            env: crate::execution::runs::run_env(&token, run_id, None, capacity, false),
             // An empty folder of the run's own: no project, so the `PreToolUse` hook may never fire
             // and the route table has to hold alone, but never the daemon's checkout either.
             cwd: seat_dir.clone(),
@@ -525,7 +538,7 @@ pub(super) async fn spawn_agent(
         };
 
     // The model the row pins, else the one the agent names beside no engine (which the router may
-    // still replace under `apply`). Spec 2026-10-20 section 6: a model alone pins no engine.
+    // still replace under `apply`). A model alone pins no engine.
     let pinned_model = launch
         .pin
         .as_ref()
@@ -622,7 +635,7 @@ pub(super) async fn spawn_agent(
             )
         };
         let mut outcome = run_once(request).await;
-        // Spec 2026-10-20 section 7: a package agent's answer that does not fit its output shape is
+        // A package agent's answer that does not fit its output shape is
         // asked for ONCE more, on the same engine and model, with the validator's report appended.
         let mut unshaped = None;
         if let Some(shape) = &shape
@@ -793,8 +806,7 @@ struct Seat {
     router: Option<std::sync::Arc<crate::models::route_advice::Router>>,
 }
 
-/// Spec 2026-10-20 section 8: the effective engine launches, where a `codex` member used to run on
-/// the daemon's own runner. A pinned engine is used as pinned; with none, the router chooses among
+/// The effective engine launches (a `codex` member must not run on the daemon's own runner). A pinned engine is used as pinned; with none, the router chooses among
 /// `runners`. Without a router there is nothing to choose with and the daemon's runner launches, as
 /// it always did. May rewrite `request.model` and `request.effort` (see the two seat routers).
 async fn pick_seat(
@@ -918,11 +930,8 @@ async fn stop_if_the_run_ended(state: &AppState, team_run_id: &str, run_id: i64)
 /// an invented list would be an answer, and a false one.
 ///
 /// Separate from the branch that calls it because what it does with a turn is the part that can
-/// be wrong, independently of who answered. This used to say the surrounding task could not be
-/// exercised at all without a live Ollama, and that was true for exactly as long as the local
-/// path built its own `OllamaChat` against `OLLAMA_BASE_URL`: it asks the factory now, so a test
-/// can hand it a chat pointed anywhere and `a_local_team_member_is_served_by_the_configured_engine`
-/// does.
+/// be wrong, independently of who answered. It asks the chat factory, so a test can hand it a chat
+/// pointed anywhere (`a_local_team_member_is_served_by_the_configured_engine`).
 pub(super) async fn record_local_turn(
     pool: &sqlx::SqlitePool,
     run_id: i64,
@@ -1009,6 +1018,169 @@ mod tests {
             error.contains("the zed engine is not available for agents, teams or council"),
             "{error}"
         );
+    }
+
+    async fn state_with_root() -> (AppState, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let state =
+            crate::team::test_support::state_with(std::fs::canonicalize(root.path()).unwrap())
+                .await;
+        (state, root)
+    }
+
+    /// Two teams, `marketing` and `sales`, sharing a director, a copywriter and a researcher.
+    async fn two_teams(state: &AppState) {
+        for id in ["director", "copywriter", "researcher"] {
+            sqlx::query(
+                "INSERT INTO agents
+                     (id, name, speciality, prompt, engine, model, capabilities, created_at,
+                      updated_at)
+                 VALUES (?, ?, 'writes things', 'you write things', 'claude', NULL,
+                         '[\"mcp.nucleos\"]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+        for name in ["Marketing", "Sales"] {
+            create(
+                &state.pool,
+                TeamRequest {
+                    name: name.to_owned(),
+                    mission: "sell the thing".to_owned(),
+                    director_agent_id: "director".to_owned(),
+                    max_rounds: 3,
+                    max_parallel: 2,
+                    budget_usd: None,
+                    max_open_actions: DEFAULT_MAX_OPEN_ACTIONS,
+                    max_live_runs: 1,
+                    grants: Vec::new(),
+                    members: vec!["copywriter".to_owned(), "researcher".to_owned()],
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn started(state: &AppState, team: &str) -> TeamRun {
+        let id = start(state, team, "zanzibar launch", None).await.unwrap();
+        sqlx::query_as(
+            "SELECT id, team_id, request, workspace, state, director_node, director_run_id, round,
+                    next_ordinal, dry_rounds, plan_retries, replanned, outcome, why, created_at,
+                    updated_at, finished_at, trigger_id, parent_id, root_id, depth
+             FROM team_runs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn seed_coding_rule(state: &AppState, title: &str) {
+        sqlx::query(
+            "INSERT INTO knowledge
+               (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at)
+             VALUES ('semantic', 'area', 'coding', 'seed', 'memory', ?, 'do it well', 'active', 0,
+                     '2026-11-30T00:00:00+00:00')",
+        )
+        .bind(title)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    fn pending_item(agent_id: &str) -> TeamItem {
+        TeamItem {
+            ordinal: 1,
+            round: 0,
+            agent_id: agent_id.to_owned(),
+            description: "draft the post".to_owned(),
+            state: "pending".to_owned(),
+            run_id: None,
+            output_path: None,
+        }
+    }
+
+    /// F1: the area belongs to the agent, not to a team.
+    #[tokio::test]
+    async fn an_area_agent_in_two_teams_sees_the_same_lines_and_an_agent_without_one_sees_none() {
+        let (state, _root) = state_with_root().await;
+        two_teams(&state).await;
+        seed_coding_rule(&state, "first rule").await;
+        seed_coding_rule(&state, "second rule").await;
+        crate::area::set_agent_area(&state.pool, "copywriter", Some("coding"))
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        for team in ["marketing", "sales"] {
+            let run = started(&state, team).await;
+            let (prompt, ids) = specialist_prompt_with_area(
+                &state,
+                &run,
+                "the mission",
+                &pending_item("copywriter"),
+            )
+            .await;
+            let lines: Vec<String> = prompt
+                .lines()
+                .filter(|line| line.contains(" rule: do it well"))
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(lines.len(), 2, "{prompt}");
+            seen.push((lines, ids));
+
+            let (other, ids) = specialist_prompt_with_area(
+                &state,
+                &run,
+                "the mission",
+                &pending_item("researcher"),
+            )
+            .await;
+            assert!(!other.contains("do it well") && ids.is_empty(), "{other}");
+        }
+        assert_eq!(seen[0], seen[1]);
+    }
+
+    /// The launch's two writers of `run_knowledge` do not overlap: area rows are traced once.
+    #[tokio::test]
+    async fn the_node_loadout_of_an_area_agent_neither_renders_nor_re_records_area_rows() {
+        let (state, _root) = state_with_root().await;
+        two_teams(&state).await;
+        seed_coding_rule(&state, "zanzibar rule").await;
+        crate::area::set_agent_area(&state.pool, "copywriter", Some("coding"))
+            .await
+            .unwrap();
+        let run = started(&state, "marketing").await;
+        let (prompt, area_ids) =
+            specialist_prompt_with_area(&state, &run, "the mission", &pending_item("copywriter"))
+                .await;
+        assert_eq!(area_ids.len(), 1);
+        let (run_id, _session) = open_run(&state, &run.id, &prompt, false).await.unwrap();
+        crate::area::block::record_shown(&state.pool, run_id, &area_ids)
+            .await
+            .unwrap();
+
+        let agent = crate::agent::get(&state.pool, "copywriter")
+            .await
+            .unwrap()
+            .unwrap();
+        let (_tools, block) =
+            resolve_node_loadout(&state, &run, &agent, run_id, true, &prompt).await;
+
+        assert!(!block.contains("zanzibar rule: do it well"), "{block}");
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM run_knowledge WHERE run_id = ? AND knowledge_id = ?",
+        )
+        .bind(run_id)
+        .bind(area_ids[0])
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 1);
     }
 
     /// E16 F3: a member with no pin falls to `state.runner`, which is agy under `primary_runner: agy`.

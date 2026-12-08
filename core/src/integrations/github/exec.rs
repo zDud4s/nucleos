@@ -4,34 +4,27 @@ use super::*;
 
 /// How long one `gh` invocation may take before its whole process tree goes down.
 ///
-/// Shorter than `git_exec::OPERATION_TIMEOUT`'s five minutes, and the difference is what the two
-/// wait for: a git operation can be pushing objects over a slow link, and every operation here is
-/// one HTTP request to GitHub with a CLI wrapped around it. Two minutes is generous for that and
-/// short enough that a wedged call does not hold a caller for the length of a coffee break.
+/// Shorter than `git_exec::OPERATION_TIMEOUT`: every operation here is one HTTP request wrapped in
+/// a CLI, so two minutes is generous and a wedged call does not hold a caller long.
 pub const OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The Credential Manager key the token lives under (`secrets.rs`).
 ///
-/// **`gh auth login` is not an alternative and the two are not equivalent.** That login writes the
-/// credential into a keyring belonging to the interactive session of whoever ran it, and this daemon
-/// runs as a scheduled task. Worse, a green `gh auth status` would then read "healthy" while the
-/// module could not act — so the health probe asks about the token the module will USE, never about
-/// the CLI's own opinion of itself.
+/// **`gh auth login` is not an alternative:** it writes to the interactive session's keyring while
+/// this daemon runs as a scheduled task, and a green `gh auth status` would read "healthy" while the
+/// module could not act. The health probe asks about the token the module will USE.
 pub const TOKEN_KEY: &str = "github-token";
 
 /// What comes back with the answer, before any of it reaches a caller's context.
 ///
-/// A workflow log is unbounded and a run's context is not, so `stdout` is capped and says when the
-/// cap bit. Truncation is at the START rather than the end: the tail of a failing log is where the
-/// error is, and clipping that to keep the setup lines would keep the half nobody needs.
+/// `stdout` is capped (a run's context is bounded) and says when the cap bit. Truncation is at the
+/// START: the tail of a failing log is where the error is.
 pub(super) const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// The result of one `gh` invocation.
 ///
-/// There is no `github_requests` table for this to be written to, and that is deliberate: `vcs.rs`
-/// has one because its queue is asynchronous and somebody has to be able to read the ticket later,
-/// while here the answer is synchronous and the caller already holds it. A `github-action` proposal
-/// records its own outcome on its own row.
+/// Not persisted in a requests table: the answer is synchronous and the caller holds it. A
+/// `github-action` proposal records its own outcome on its own row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub kind: &'static str,
@@ -44,10 +37,8 @@ pub struct Outcome {
 
 /// Why an invocation did not happen, in the vocabulary `health.rs` already has.
 ///
-/// The three that look alike are kept apart on purpose. `MissingCli` is a thing this computer cannot
-/// do; `MissingToken` is a thing it could do if somebody pasted a credential; `NotConfigured` is a
-/// pillar nobody asked for. Collapsing them costs an hour of looking in the wrong place, which is
-/// exactly what `health.rs`'s own doc says about `NotRunning` versus `Missing`.
+/// The three that look alike are kept apart: `MissingCli` this computer cannot do; `MissingToken`
+/// it could with a credential; `NotConfigured` is a pillar nobody asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     /// `enabled: false`. Not a fault.
@@ -92,9 +83,8 @@ impl std::fmt::Display for Failure {
 
 /// Reads the token out of the Credential Manager.
 ///
-/// `spawn_blocking` because `keyring` is a blocking OS call and this runs on the async runtime.
-/// An error reading the store and an empty store are the same answer here — neither yields a token,
-/// and the distinction would only ever be repeated back as a message.
+/// `spawn_blocking` because `keyring` is a blocking OS call. A read error and an empty store are the
+/// same answer: neither yields a token.
 pub async fn load_token() -> Option<String> {
     tokio::task::spawn_blocking(|| crate::secrets::load_secret(TOKEN_KEY))
         .await
@@ -105,26 +95,18 @@ pub async fn load_token() -> Option<String> {
 
 /// Runs one operation and returns what `gh` said.
 ///
-/// **It decides HOW, never WHETHER.** `Policy` answers whether it runs without asking and `auth.rs`
-/// answers whether the actor could ask at all; nothing in here consults either. That separation is
-/// `vcs.rs`'s between when an operation runs and whether the actor was allowed to request it, and
-/// keeping it means a second caller cannot acquire permission by calling this instead.
+/// **It decides HOW, never WHETHER.** `Policy` and `auth.rs` decide whether it may run; nothing here
+/// consults either, so a second caller cannot acquire permission by calling this instead.
 ///
-/// Four things it does that are each somebody's past bug:
-///
-/// 1. **The argv is built and never interpreted.** `op.argv()` produces a list, `Command` takes a
-///    list, and no shell is anywhere on the path — so a `;` inside a PR body is one more character
-///    in an argument.
-/// 2. **The token goes in by ENVIRONMENT and never as an argument**, because a process's argv is
-///    readable by any process on the machine. `GITHUB_TOKEN` is removed rather than left alone: `gh`
-///    prefers `GH_TOKEN` so it would not win, and an inherited variable that cannot win is one
-///    somebody will later assume is being used.
-/// 3. **The whole process tree goes down on a deadline.** It is the obligation `vcs.rs` records,
-///    born of `run_git` saying "nothing here hands git a shell" and that ceasing to be true without
-///    anybody editing the comment. `gh` spawns a credential helper and an editor given the chance,
-///    so the direct child is not the whole of what was started.
-/// 4. **A non-zero exit is returned and never retried.** Retrying a `PrComment` that failed halfway
-///    posts it twice, and this module cannot tell halfway from not-at-all.
+/// 1. **The argv is built and never interpreted:** no shell is on the path, so a `;` inside a PR
+///    body is one more character in an argument.
+/// 2. **The token goes in by ENVIRONMENT, never as an argument** (argv is readable by any local
+///    process). `GITHUB_TOKEN` is removed: `gh` prefers `GH_TOKEN`, and an inherited variable that
+///    cannot win would be assumed to be in use.
+/// 3. **The whole process tree goes down on a deadline:** `gh` may spawn a credential helper or
+///    editor, so the direct child is not all that was started.
+/// 4. **A non-zero exit is returned and never retried:** a retried `PrComment` that failed halfway
+///    posts twice, and halfway cannot be told from not-at-all.
 pub async fn execute(runtime: &GithubRuntime, op: &Op) -> Result<Outcome, Failure> {
     if !runtime.enabled {
         return Err(Failure::NotConfigured);
@@ -135,14 +117,8 @@ pub async fn execute(runtime: &GithubRuntime, op: &Op) -> Result<Outcome, Failur
 
 /// Everything `execute` does once it holds a credential and a deadline.
 ///
-/// Split out for one reason, and it is worth stating rather than leaving as a shape: **the keyring
-/// and the production deadline are the two things a test cannot have.** The Credential Manager is a
-/// real OS store with no fake behind it, and 120 seconds is not a wait a suite can take. With both
-/// passed in, everything below — the argv built and never interpreted, the token by environment
-/// rather than by argument, the terminator, the tree going down on the deadline, the output capped
-/// and redacted, a non-zero exit returned and never retried — is exercised against a stub program.
-///
-/// The four obligations named in `execute`'s own doc live down here, so that is where they are read.
+/// Split out because **the keyring and the production deadline are what a test cannot have**; with
+/// both passed in, the four obligations in `execute`'s doc are exercised against a stub program.
 pub(super) async fn spawn_gh(
     runtime: &GithubRuntime,
     op: &Op,
@@ -152,9 +128,8 @@ pub(super) async fn spawn_gh(
     spawn_gh_argv(runtime, op.kind(), op.argv(), token, deadline).await
 }
 
-/// `spawn_gh` for an argv the caller already built: the daemon's internal operations (`ci_ops`) that are
-/// deliberately not an [`Op`] share every obligation above (token by environment, no shell, tree kill,
-/// capped and redacted output) by going through here. `kind` only labels the outcome and the logs.
+/// `spawn_gh` for an argv the caller already built: internal operations (`ci_ops`) that are not an
+/// [`Op`] share every obligation above by going through here. `kind` only labels outcome and logs.
 pub(super) async fn spawn_gh_argv(
     runtime: &GithubRuntime,
     kind: &'static str,
@@ -167,12 +142,11 @@ pub(super) async fn spawn_gh_argv(
         .args(&argv)
         .env("GH_TOKEN", token)
         .env_remove("GITHUB_TOKEN")
-        // `gh` opens a prompt or a pager given half a chance, and there is nobody here to answer one.
+        // `gh` may open a prompt or pager, and nobody is here to answer one.
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_PAGER", "cat")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
-        // Otherwise every answer arrives wrapped in escape sequences, and `Body::new` would refuse
-        // its own module's output if it ever came back round.
+        // Otherwise answers arrive wrapped in escape sequences, which `Body::new` would refuse.
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -182,16 +156,15 @@ pub(super) async fn spawn_gh_argv(
 
     let mut child = match command.spawn() {
         Ok(child) => child,
-        // The one spawn error worth its own variant. Everything else is a real failure to start a
-        // program that exists; this is a machine that does not have `gh` on it, which is not a fault.
+        // A machine without `gh` is not a fault; every other spawn error is a real failure.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(Failure::MissingCli);
         }
         Err(error) => return Err(Failure::Unknown(format!("could not run gh: {error}"))),
     };
 
-    // Declared AFTER the child so it drops FIRST, while tokio's handle still pins the pid — the
-    // invariant `TreeKiller` documents, and the only thing keeping the pid it names ours.
+    // Declared AFTER the child so it drops FIRST, while tokio's handle still pins the pid (the
+    // `TreeKiller` invariant).
     let mut killer = child.id().map(crate::process_tree::TreeKiller::new);
 
     let stdout_bytes = Arc::new(Mutex::new(Vec::new()));
@@ -214,8 +187,7 @@ pub(super) async fn spawn_gh_argv(
             return Err(Failure::Unknown(format!("could not wait for gh: {error}")));
         }
         Err(_) => {
-            // The tree goes down HERE and not at drop, because `child` is still alive at this point
-            // and its handle is what stops the pid being reused under the killer.
+            // The tree goes down HERE, not at drop: the live `child` handle stops pid reuse.
             if let Some(killer) = killer.as_mut() {
                 killer.kill_now();
             }
@@ -235,13 +207,12 @@ pub(super) async fn spawn_gh_argv(
     };
     if tokio::time::timeout(DRAIN_GRACE, drained).await.is_ok() {
         if let Some(killer) = killer.as_mut() {
-            // Both pipes are drained, so nothing in flight is lost: take down anything `gh` left in
-            // the tree instead of letting it outlive the command.
+            // Both pipes are drained: take down anything `gh` left in the tree.
             killer.reap();
         }
     } else {
-        // The exit code survives a stuck drain: `gh` ran and said how it ended, and only the tail is
-        // short. The killer stays ARMED, so dropping it takes whatever still holds the pipe down.
+        // The exit code survives a stuck drain; the killer stays ARMED so dropping it takes down
+        // whatever still holds the pipe.
         tracing::warn!(
             kind,
             "gh's output did not finish draining; reporting the result with a truncated tail"
@@ -255,18 +226,16 @@ pub(super) async fn spawn_gh_argv(
 
     let exit_code = status.code();
     if exit_code != Some(0) {
-        // A line, and never a row: see `Outcome`. The kind and the code, and deliberately not the
-        // output — the caller has that, and a log file is a worse place for a stranger's prose than
-        // a turn's context is.
+        // A log line, not a row: the kind and the code, deliberately not the output (a stranger's
+        // prose does not belong in a log file).
         tracing::warn!(kind, ?exit_code, "a gh operation failed");
     }
 
     Ok(Outcome {
         kind,
         exit_code,
-        // Through `redact.rs`, which already knows the five `gh*_` prefixes and `github_pat_`. A
-        // token can come back out of `gh`'s own diagnostics, and the shortest path from there to a
-        // third party is a caller pasting the answer somewhere.
+        // Through `redact.rs` (the `gh*_` prefixes and `github_pat_`): a token can come back out of
+        // `gh`'s own diagnostics.
         stdout: crate::governance::redact::redact_secrets(&stdout),
         output_tail: crate::governance::redact::redact_secrets(&format!("{stdout}{stderr}")),
     })
@@ -278,8 +247,7 @@ pub(super) const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// Reads one pipe to EOF into a buffer the caller keeps, so a drain that has to be abandoned still
 /// leaves behind what it managed to read.
 ///
-/// A `std::sync::Mutex` and never held across an `await`: the lock is taken per chunk and released
-/// before the next read, which is what keeps a blocking lock correct inside an async task.
+/// A `std::sync::Mutex` never held across an `await`: taken per chunk, released before the next read.
 pub(super) async fn drain<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     into: Arc<Mutex<Vec<u8>>>,
@@ -292,23 +260,12 @@ pub(super) async fn drain<R: tokio::io::AsyncRead + Unpin>(
             Ok(read) => {
                 let mut buffer = into.lock().expect("the buffer is not poisoned");
                 buffer.extend_from_slice(&chunk[..read]);
-                // A sliding TAIL, because `clip` promises one and this is the half that has to
-                // deliver it.
+                // A sliding TAIL, because `clip` promises one: stopping at the cap would keep the
+                // head and lose a failing log's errors.
                 //
-                // This used to STOP appending once the buffer reached the cap, which keeps the
-                // head. `clip` then kept the last `MAX_OUTPUT_BYTES` of the first
-                // `MAX_OUTPUT_BYTES` and stamped it with a marker announcing the tail — so the one
-                // case the cap exists for, a workflow log that failed, came back holding the setup
-                // lines with the errors thrown away, while saying the opposite in writing.
-                //
-                // Measured on a real red run before it was fixed: the `failures:` block cargo
-                // prints after every test is exactly what went missing, which is the only part
-                // anybody reads a failing log for.
-                //
-                // Trimmed in one step at twice the cap rather than on every chunk, because trimming
-                // per read would memmove a quarter of a megabyte for every 8 KiB that arrives. What
-                // is left is never smaller than `MAX_OUTPUT_BYTES + 1`, so `clip` still sees that
-                // something was cut and still says so.
+                // Trimmed in one step at twice the cap, not per chunk (avoids a large memmove per
+                // read). What is left is never smaller than `MAX_OUTPUT_BYTES + 1`, so `clip`
+                // still sees that something was cut.
                 if buffer.len() > MAX_OUTPUT_BYTES * 2 {
                     let excess = buffer.len() - (MAX_OUTPUT_BYTES + 1);
                     buffer.drain(..excess);
@@ -320,8 +277,7 @@ pub(super) async fn drain<R: tokio::io::AsyncRead + Unpin>(
 
 /// PURE: keeps the LAST `MAX_OUTPUT_BYTES` and says so when that clipped anything.
 ///
-/// The tail rather than the head, because the tail of a failing workflow log is where the error is.
-/// Reading is done on characters and not bytes so the cut never lands mid-codepoint.
+/// The tail, because a failing log's error is there. Cuts on characters, never mid-codepoint.
 pub(super) fn clip(text: &str) -> String {
     if text.len() <= MAX_OUTPUT_BYTES {
         return text.to_owned();
@@ -339,9 +295,8 @@ pub(super) fn clip(text: &str) -> String {
 
 /// What a door gets back: the operation ran, or it is waiting for a person.
 ///
-/// **Neither outcome blocks the caller**, and that is the decision rather than a convenience. An
-/// item waiting on a human would be a run sitting in `working` for days, holding a concurrency slot
-/// and counting against the ceiling — so filing answers immediately and the turn carries on.
+/// **Neither outcome blocks the caller:** a run waiting on a human would sit in `working` for days
+/// holding a concurrency slot, so filing answers immediately and the turn carries on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Submitted {
     Ran(Outcome),
@@ -371,14 +326,12 @@ impl From<sqlx::Error> for DecisionError {
 
 /// The single place that answers "does this run now, or does it wait for a person".
 ///
-/// Shared by the HTTP route and by whatever internal trigger comes later, because two copies of this
-/// decision is how the tool and the trigger would come to disagree about the same `~/.nucleos/github.yaml`.
+/// Shared by the HTTP route and any internal trigger, so they cannot disagree about the same
+/// `~/.nucleos/github.yaml`.
 ///
-/// **A READ never files a proposal, and that is not an omission.** What limits reads is the EFFECT
-/// (`ReadOp::effect`) and not the autonomy list: a read that returns a stranger's prose marks the
-/// turn and burns its right to act, which is a stronger and more precise brake than an approval
-/// prompt would be. `autonomous_actions` governs the acting half alone, and the acting half is the
-/// only half whose refusal has anywhere to go.
+/// **A READ never files a proposal.** Reads are limited by EFFECT (`ReadOp::effect`), not the
+/// autonomy list: a read returning a stranger's prose marks the turn and burns its right to act,
+/// a stronger brake than an approval. `autonomous_actions` governs the acting half alone.
 pub async fn submit(
     pool: &sqlx::SqlitePool,
     runtime: &GithubRuntime,
@@ -411,13 +364,11 @@ pub async fn submit(
 
 /// Runs a `github-action` a person has just approved.
 ///
-/// **The claim comes BEFORE the run, and the order is the safety argument.** Marking first means a
-/// second approval racing this one loses at the compare-and-set and cannot post the same comment
-/// twice; the cost is that a `gh` failure leaves a row reading `approved` with nothing published,
-/// which the note beneath it says in words. The other order trades a readable row for a double post,
-/// and `execute` deliberately never retries for the same reason.
+/// **The claim comes BEFORE the run:** a second approval racing this one loses at the
+/// compare-and-set and cannot post the same comment twice. The cost is that a `gh` failure leaves a
+/// row reading `approved` with nothing published, which its note says.
 ///
-/// The outcome goes on the proposal's own row rather than into a table of its own — see `Outcome`.
+/// The outcome goes on the proposal's own row.
 pub async fn approve_proposed_operation(
     pool: &sqlx::SqlitePool,
     runtime: &GithubRuntime,
@@ -434,8 +385,8 @@ pub async fn approve_proposed_operation(
         .as_deref()
         .and_then(|raw| serde_json::from_str(raw).ok())
         .ok_or(DecisionError::Malformed)?;
-    // Read back through the same validating `Deserialize` every other route in, so a row edited by
-    // hand in the database cannot put a dashed string on a command line months later.
+    // Read back through the same validating `Deserialize`, so a hand-edited row cannot put a dashed
+    // string on a command line.
 
     if !crate::proposals::transition(pool, proposal_id, "approved", "approved by user").await? {
         return Err(DecisionError::NotPending);

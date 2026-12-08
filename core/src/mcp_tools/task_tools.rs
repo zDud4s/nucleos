@@ -5,16 +5,28 @@ use super::*;
 #[tool_router(router = task_tools, vis = "pub(super)")]
 impl NucleosTools {
     #[tool(
-        description = "List the live tasks of this project with owner and age. Check it before fixing \
+        description = "List the open incidents of this project, one line each (`#id key status \
+                          holder|offered age`). Compact by default: pass id=<n> for one task in \
+                          full, detail=true for full rows, include=\"tasks,parked\" for declared \
+                          tasks and parked tickets, limit=<n> to cap. Check it before fixing \
                           anything outside your own task."
     )]
     pub(super) async fn task_list(
         &self,
-        Parameters(TaskListParams { session_id }): Parameters<TaskListParams>,
+        Parameters(TaskListParams {
+            id,
+            detail,
+            include,
+            limit,
+            session_id,
+        }): Parameters<TaskListParams>,
     ) -> String {
+        let extra = serde_json::json!({
+            "id": id, "detail": detail.unwrap_or(false), "include": include, "limit": limit
+        });
         json_result(
             self.client
-                .task_call("list", &self.task_body(session_id, serde_json::json!({})))
+                .task_call("list", &self.task_body(session_id, extra))
                 .await,
         )
     }

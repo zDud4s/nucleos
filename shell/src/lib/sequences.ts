@@ -1,5 +1,5 @@
 import { readFeedKind, waitReasonFromSummary, type FeedEntry } from "../data/feed";
-import { FEED_LANES, feedGravityOf, feedKindLeavesOpen, feedLaneOf, feedMarkTone, type FeedGravity, type FeedLane } from "../ui/lanes";
+import { FEED_LANES, feedGravityOf, feedLaneKinds, feedKindLeavesOpen, feedLaneOf, feedMarkTone, type FeedGravity, type FeedLane } from "../ui/lanes";
 import { readState } from "../ui/state-map";
 
 /**
@@ -24,7 +24,7 @@ import { readState } from "../ui/state-map";
  * The subject families the núcleo writes; `series` for subject-less lines of one kind, and `line`
  * for a series of exactly one.
  */
-export type SequenceFamily = "job" | "run" | "council" | "team_run" | "vcs" | "series" | "line";
+export type SequenceFamily = "job" | "run" | "tree" | "runs" | "council" | "team_run" | "vcs" | "series" | "line";
 
 /** What a sequence's bar is filled with: how its newest line weighs, or a shadow decision, or nothing. */
 export type SequenceShade = Exclude<FeedGravity, "routine"> | "shadow" | "routine";
@@ -57,15 +57,48 @@ export interface FeedSequence {
   ending: string;
   /** Attempts made, when any line was a retry. */
   attempts: number | null;
+  /**
+   * How many lines a collapsed group stands for ("×37"): a tree's repeated parks and wakes, or the
+   * failed runs of one project. `null` for anything that is not such a group, or for a group of one.
+   */
+  repeat: number | null;
 }
 
 const RANK: Record<FeedGravity, number> = { routine: 0, asks: 1, held: 2, wrong: 3 };
-const FAMILIES: ReadonlySet<string> = new Set(["job", "run", "council", "team_run", "vcs"]);
+const FAMILIES: ReadonlySet<string> = new Set(["job", "run", "runs", "tree", "council", "team_run", "vcs"]);
+
+/**
+ * The lines the núcleo writes about a node tree WITHOUT a subject: the tree is named only inside
+ * the summary. Without this they would group by kind, and one stuck tree would be a row per kind.
+ */
+const TREE_KINDS: ReadonlySet<string> = new Set([
+  ...feedLaneKinds().filter((kind) => kind.startsWith("work_tree_")),
+  "tree_needs_owner",
+  "session_wake_failed",
+  "spec_tree_superseded",
+]);
+
+/**
+ * The tree a subject-less tree line is about, read from the summary shapes the núcleo writes:
+ * "tree job <id> is open…", "tree <id> is waiting for you…", "…about tree <id>: …", and
+ * "<goal>: …" for the lines a job writes. `null` when none matches.
+ */
+export function treeKeyOf(entry: FeedEntry): string | null {
+  if (!TREE_KINDS.has(entry.kind)) return null;
+  const text = entry.summary;
+  const id =
+    /^tree job (\S+?)[\s:]/.exec(text) ?? /^tree (\S+?)[\s:]/.exec(text) ?? /about tree (\S+?)[\s:]/.exec(text);
+  if (id !== null) return id[1];
+  const goal = /^(.{1,200}?): /.exec(text);
+  return goal === null ? null : `goal:${goal[1]}`;
+}
 
 /** The key a line is grouped under: its subject, else its run, else its kind. */
 export function sequenceKey(entry: FeedEntry): string {
   if (entry.subject !== null && entry.subject !== "") return entry.subject;
   if (entry.run_id !== null) return `run:${entry.run_id}`;
+  const tree = treeKeyOf(entry);
+  if (tree !== null) return `tree:${tree}`;
   return `kind:${entry.kind}`;
 }
 
@@ -111,6 +144,10 @@ function nameOf(key: string, family: SequenceFamily | null, id: string, lines: F
       return `job ${id}${extra(/from the rule (.+)$/)}`;
     case "run":
       return lines.some((line) => line.kind === "shadow_run_completed") ? `shadow run ${id}` : `run ${id}`;
+    case "tree":
+      return id.startsWith("goal:") ? id.slice("goal:".length) : `tree ${id}`;
+    case "runs":
+      return "runs";
     case "council":
       return `council ${id}`;
     case "team_run":
@@ -151,6 +188,8 @@ export function buildSequences(entries: FeedEntry[]): FeedSequence[] {
     if (group === undefined) groups.set(key, [entry]);
     else group.push(entry);
   }
+
+  mergeFailedRuns(groups);
 
   const sequences: FeedSequence[] = [];
   for (const [key, group] of groups) {
@@ -193,9 +232,63 @@ export function buildSequences(entries: FeedEntry[]): FeedSequence[] {
       says,
       ending: family === "line" || family === "series" || family === null ? says : withoutName(says, name),
       attempts: retries > 0 ? retries + 1 : null,
+      repeat: (family === "tree" || family === "runs") && lines.length > 1 ? lines.length : null,
     });
   }
   return sequences.sort((a, b) => a.start - b.start || a.key.localeCompare(b.key));
+}
+
+/**
+ * Runs that went wrong or were held, several of one project ending the same way, become one row:
+ * "worktree gate failed" for twenty runs is one problem seen twenty times. A run row stays alone
+ * when it is the only one of its kind of ending in its project, and a routine run is never merged.
+ * The map is changed in place.
+ */
+function mergeFailedRuns(groups: Map<string, FeedEntry[]>): void {
+  const SEP = "\u0000";
+  const buckets = new Map<string, string[]>();
+  for (const [key, group] of groups) {
+    if (!key.startsWith("run:")) continue;
+    const newest = group.reduce((a, b) => (time(b) > time(a) || (time(b) === time(a) && b.id > a.id) ? b : a));
+    if (feedGravityOf(newest.kind) === "routine") continue;
+    const project = group.find((line) => line.project_id !== null)?.project_id ?? "";
+    const bucket = `runs:${project}${SEP}${endingWords(newest)}`;
+    const keys = buckets.get(bucket);
+    if (keys === undefined) buckets.set(bucket, [key]);
+    else keys.push(key);
+  }
+  for (const [bucket, keys] of buckets) {
+    if (keys.length < 2) continue;
+    const merged: FeedEntry[] = [];
+    for (const key of keys) {
+      merged.push(...(groups.get(key) ?? []));
+      groups.delete(key);
+    }
+    groups.set(bucket, merged);
+  }
+}
+
+/**
+ * What the headline tallies: how many distinct things went wrong, were held or ask for you.
+ *
+ * An ordinary sequence counts once per kind of line it holds, as `feedGravityCounts` does. A
+ * collapsed tree or run group counts once per gravity it holds — a tree that parked and woke
+ * thirty-seven times is one tree, however many lines say so.
+ */
+export function sequenceGravityCounts(sequences: readonly FeedSequence[]): Record<FeedGravity, number> {
+  const counts: Record<FeedGravity, number> = { wrong: 0, held: 0, asks: 0, routine: 0 };
+  for (const sequence of sequences) {
+    const grouped = sequence.family === "tree" || sequence.family === "runs";
+    const seen = new Set<string>();
+    for (const line of sequence.lines) {
+      const gravity = feedGravityOf(line.kind);
+      const identity = grouped ? gravity : line.kind;
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      counts[gravity] += 1;
+    }
+  }
+  return counts;
 }
 
 /** More rows than this in one lane, and its routine sequences and series fold into a single row. */

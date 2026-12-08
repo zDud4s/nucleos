@@ -3,22 +3,19 @@
 use super::*;
 
 /// Serves one turn: down the conversation's living process when it has one, by starting one when it
-/// does not, and by the one-shot path every turn used to take when it may not have one at all.
+/// does not, and by the one-shot path when it may not have one at all.
 ///
-/// The answer shape is unchanged, so everything downstream reads one thing whichever door the turn
-/// took; the deadlines are the turn's own: `ceiling` bounds the whole turn, `silence` how long it may
-/// go without a new stream event.
+/// The answer shape is the same whichever door the turn took; `ceiling` bounds the whole turn,
+/// `silence` how long it may go without a new stream event.
 ///
-/// `fresh_key` is the pool to mint the conversation's key from, when the turn is a rooted one. A
-/// process is keyed when it is SPAWNED and a kept process keeps the key it was spawned with, so a
-/// turn written down a kept process must not rotate `chat_tokens` (that rotation was the 401 on
-/// turn two): the key is minted only on the path that starts a process.
+/// `fresh_key` is the pool to mint the conversation's key from, for a rooted turn. A kept process
+/// keeps the key it was spawned with, so the key is minted only on the path that starts a process
+/// (rotating `chat_tokens` for a kept one would refuse its hook calls).
 ///
 /// `fingerprint` is [`spawn_fingerprint`] of the turn: a kept process is spoken to only when it was
 /// spawned with the same one.
 ///
-/// The turn path calls [`serve_turn_briefed`], which is this with the briefing a skipped kept
-/// process leaves unread; this form, with none, is what the tests drive.
+/// The turn path calls [`serve_turn_briefed`]; this form, with no briefing, is what tests drive.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_turn(
@@ -43,8 +40,19 @@ pub(super) async fn serve_turn(
         fresh_key,
         fingerprint,
         None,
+        false,
     )
     .await
+}
+
+/// Runs `fut` exempt from the spend brake when `user_typed`, else as it is (automated).
+///
+/// The task-local is set around the future itself, so moving `fut` into a spawned task keeps it.
+pub(super) async fn run_as<F: std::future::Future>(user_typed: bool, fut: F) -> F::Output {
+    match user_typed {
+        true => crate::execution::runs::limit_brake::as_user_turn(fut).await,
+        false => fut.await,
+    }
 }
 
 /// The briefing a turn left unread because a kept process was going to serve it (the block is a
@@ -54,9 +62,9 @@ pub(super) type LateBriefing =
 
 /// `timeout(ceiling, work)` that does not count the seconds a question stands open for the chat.
 ///
-/// A tool-approval question may wait days for a person; the time it is parked is not the turn's
-/// time. The budget is spent at most a second at a time, only on steps where `chat_has_open_ask` is
-/// false, and running out yields the same `Elapsed` a `timeout` would.
+/// A tool-approval question may wait days for a person, so parked time is not the turn's. The
+/// budget is spent a second at a time only while `chat_has_open_ask` is false, and running out
+/// yields the same `Elapsed` a `timeout` would.
 pub(super) async fn within_ceiling<F: std::future::Future>(
     chat_id: &str,
     ceiling: std::time::Duration,
@@ -89,13 +97,11 @@ pub(super) async fn within_ceiling<F: std::future::Future>(
     }
 }
 
-/// Serves one turn (see `serve_turn`), for a turn that may have skipped its briefing on the strength
-/// of a kept process.
+/// Serves one turn (see `serve_turn`), for a turn that may have skipped its briefing because a kept
+/// process was to serve it.
 ///
-/// That process can turn out to be gone by the time the turn reaches it (`LiveTurn::NotWritten`), or
-/// be taken away in between; the turn then spawns one, and that spawn is exactly what the briefing
-/// is for. `late_briefing` is read at that point and appended the way `chat_run_request` appends it,
-/// so a fallback spawn carries what a turn with no kept process would have carried.
+/// If that process is gone by then (`LiveTurn::NotWritten`), the turn spawns one, and
+/// `late_briefing` is read at that point and appended as `chat_run_request` appends it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_turn_briefed(
     runner: &std::sync::Arc<dyn crate::execution::runner::CommandRunner>,
@@ -108,13 +114,19 @@ pub(super) async fn serve_turn_briefed(
     fresh_key: Option<&sqlx::SqlitePool>,
     fingerprint: &str,
     late_briefing: Option<LateBriefing>,
+    // A person typed this turn (never a relay, a spontaneous turn, a compaction or a channel
+    // message): only such a turn is exempt from the spend brake's caps and pause.
+    user_typed: bool,
 ) -> Result<std::io::Result<crate::execution::runner::RunOutcome>, tokio::time::error::Elapsed> {
     if !may_live {
         request.progress_timeout = deadlines.silence;
         let served = within_ceiling(
             chat_id,
             deadlines.ceiling,
-            runner.run_prompt(request, session_tx, std::sync::Arc::clone(transcript)),
+            run_as(
+                user_typed,
+                runner.run_prompt(request, session_tx, std::sync::Arc::clone(transcript)),
+            ),
         )
         .await;
         // The process this turn spawned ends with it, and so does any question its hook was
@@ -124,20 +136,13 @@ pub(super) async fn serve_turn_briefed(
     }
 
     if let Some(mut live) = take_live(chat_id) {
-        // What the process has been calling this conversation since it started. Sent into the turn's
-        // own recorder because that is what puts the session on this turn's row — the same job the
-        // CLI's first `init` does for a process being started.
-        //
-        // A process that never said is one whose `init` never arrived, which is not a process worth
-        // speaking to; it falls through and is dropped on the way out.
+        // The session the process announced, sent into the turn's recorder (which puts it on this
+        // turn's row, as the CLI's first `init` does for a new process). A process that never said
+        // is one whose `init` never arrived; it falls through and is dropped.
         let known = relock(&live.session_id).clone();
-        // Everything a process fixed when it was spawned and cannot be told to change: where it is
-        // standing, which mode it acts under, how it was configured (the fingerprint: model, effort,
-        // denied tools, directories, instructions...), the rest of its command line — the tools it
-        // may not reach for, the directories it may, who answers and how — and which conversation it
-        // is having. All are resolved per turn — a fresh context abandons the session, a narrowing
-        // removes reach — so a process that no longer matches this turn is not a process this turn
-        // may be answered by. It falls through and is dropped, which stops it, and a new one is
+        // Everything a process fixed at spawn and cannot be told to change (directory, mode, the
+        // fingerprint, the rest of its command line, which conversation it serves) is resolved per
+        // turn, so a process that no longer matches is dropped, which stops it, and a new one is
         // started to the turn's own shape.
         let same_ground = live.cwd == request.cwd
             && live.permission == request.permission
@@ -150,18 +155,17 @@ pub(super) async fn serve_turn_briefed(
         );
         if let Some(session_id) = same_conversation.filter(|_| same_ground) {
             let _ = session_tx.send(session_id.clone());
-            // Bound before the match, not inside its scrutinee: a temporary there would hold the
-            // borrow of `live` through every arm, and one of them has to hand it back.
+            // Bound before the match, not inside its scrutinee, or a temporary would hold the borrow
+            // of `live` through every arm.
             //
-            // The steering entry is open for exactly as long as the turn is being gathered, so a
-            // line written into the process lands in THIS turn. It is dropped before the process
-            // goes back to the registry.
+            // The steering entry is open while the turn is gathered, so a line written into the
+            // process lands in THIS turn; it is dropped before the process returns to the registry.
             let began = std::time::Instant::now();
             let steer = SteerGuard::open(chat_id, &live.messages);
-            // A kept process sent its `init` long ago, for some earlier turn, so the runner never
-            // fires this turn's signal: it is fired here, BEFORE the line is written. After would
-            // lose it to a turn cancelled mid-answer, pricing a sent prompt at zero; firing early
-            // only over-marks a `NotWritten` turn, which errs toward the estimate.
+            // A kept process sent its `init` for an earlier turn, so the runner never fires this
+            // turn's signal: it is fired here BEFORE the write. After would lose it to a turn
+            // cancelled mid-answer (a sent prompt priced at zero); early only over-marks a
+            // `NotWritten` turn, which errs toward the estimate.
             if let Some(request_tx) = request.request_tx.take() {
                 let _ = request_tx.send(());
             }
@@ -192,10 +196,9 @@ pub(super) async fn serve_turn_briefed(
                     keep_live(chat_id, live, idle_for);
                     return Ok(Ok(gathered));
                 }
-                // It heard the turn and died before answering. Starting it again would re-run
-                // whatever it had already done, so this is reported as the failure it is — with
-                // whatever the process said on its way out, which is what this row's `stderr`
-                // becomes and therefore what the conversation shows.
+                // It heard the turn and died before answering. Starting it again would re-run what
+                // it had done, so this is reported as a failure, with what the process said on its
+                // way out as the row's `stderr`.
                 Ok(LiveTurn::DiedMidTurn(why)) => {
                     return Ok(Err(std::io::Error::other(match why {
                         Some(why) => {
@@ -208,8 +211,7 @@ pub(super) async fn serve_turn_briefed(
                         }
                     })));
                 }
-                // Nothing was written, so as far as anything outside is concerned this turn has not
-                // happened yet, and starting a process for it is safe.
+                // Nothing was written, so starting a process for this turn is safe.
                 Ok(LiveTurn::NotWritten) => {}
                 // Silent for the whole deadline: dropping `live` stops the process.
                 Ok(LiveTurn::WentSilent(after)) => {
@@ -249,6 +251,7 @@ pub(super) async fn serve_turn_briefed(
         chat_id,
         deadlines,
         fingerprint,
+        user_typed,
     )
     .await
 }
@@ -256,9 +259,8 @@ pub(super) async fn serve_turn_briefed(
 /// The session a kept process is having, when it is the one `wanted` asks for.
 ///
 /// `known` is what the process announced. A process warmed ahead of its first message has announced
-/// nothing yet — the CLI says nothing until it is spoken to — so it is accepted on the session it was
-/// spawned to resume (`resumed`) instead, which is the one thing that tells it apart from a process
-/// whose `init` never arrived.
+/// nothing (the CLI is silent until spoken to), so it is accepted on the session it was spawned to
+/// resume (`resumed`), which tells it apart from one whose `init` never arrived.
 fn conversation_of(
     known: Option<&str>,
     resumed: Option<&str>,
@@ -299,9 +301,8 @@ pub(super) fn kept_process_fits(
 
 /// Spawns a conversation's process and returns it, with nothing asked of it yet.
 ///
-/// The half of starting a conversation that does not depend on there being a turn to carry: a
-/// process warmed ahead of its first message is made here, and so is the one a turn starts. The
-/// request's prompt is the opening line; empty, the CLI is left waiting for the first one.
+/// Used both for a process warmed ahead of its first message and for one a turn starts. The
+/// request's prompt is the opening line; empty, the CLI waits for the first one.
 ///
 /// Must run inside the runtime: the process lives in tasks this spawns.
 pub(super) fn spawn_live_process(
@@ -310,6 +311,7 @@ pub(super) fn spawn_live_process(
     session_tx: tokio::sync::mpsc::UnboundedSender<String>,
     chat_id: &str,
     fingerprint: &str,
+    user_typed: bool,
 ) -> LiveChat {
     let (messages, incoming) =
         tokio::sync::mpsc::unbounded_channel::<crate::execution::runner::LaterTurn>();
@@ -317,17 +319,16 @@ pub(super) fn spawn_live_process(
     let (process_session_tx, mut process_session_rx) =
         tokio::sync::mpsc::unbounded_channel::<String>();
 
-    // Read before the request is handed over, because that is what carries it, and kept so a later
-    // turn wanting a different directory — or a different mode — can be told this process is the
-    // wrong one. `resumed` is the session the process was told to continue, which is how a process
-    // that has not spoken yet is still known for the conversation it was started for.
+    // Read before the request is handed over, and kept so a later turn wanting a different directory
+    // or mode can tell this process is the wrong one. `resumed` is the session the process was told
+    // to continue, which identifies a process that has not spoken yet.
     let started_in = request.cwd.clone();
     let was_permission = request.permission;
     let shape = SpawnShape::of(&request);
     let resumed = request.resume_session_id.clone();
 
-    // stdin IS the channel a later turn arrives on, so a process meant to serve more than one has to
-    // take that door whether or not this turn carries anything that could only fit through it.
+    // stdin IS the channel a later turn arrives on, so a process meant to serve more than one takes
+    // that door regardless of this turn.
     request.steerable = true;
     // Never the runner's progress deadline here: its read loop spans the whole multi-turn process,
     // so the idle time between two turns would count as silence. Silence is enforced per event in
@@ -335,9 +336,8 @@ pub(super) fn spawn_live_process(
     request.progress_timeout = None;
     request.messages = Some(incoming);
 
-    // The PROCESS's transcript, which is nobody's turn. What the window watches is built out of the
-    // turn events instead, one turn at a time — a process serving five turns would otherwise hand
-    // the fifth the other four.
+    // The PROCESS's transcript, which is nobody's turn; the window is built from turn events, or the
+    // fifth turn would be handed the other four.
     let process_transcript = std::sync::Arc::new(Mutex::new(String::new()));
     // Set once, by the supervisor, at the moment the process stops. A turn watching the stream
     // close reads it through the other end.
@@ -345,26 +345,24 @@ pub(super) fn spawn_live_process(
     let runner = std::sync::Arc::clone(runner);
     let named = chat_id.to_owned();
     let supervisor = tokio::spawn(async move {
-        // The outcome describes the PROCESS — every turn's cost added together, its whole stream —
-        // and each turn has already been recorded from its own `Ended` long before this resolves.
-        // What is left is why it STOPPED, and that has nowhere else to go.
-        //
-        // Discarding it was the wrong shape of quiet. A conversation whose process cannot start
-        // simply starts one per turn from then on and keeps working — at exactly the speed this
-        // whole thing exists to improve, with nothing anywhere saying so. Slow for a knowable reason
-        // is worth a line; slow for a reason nobody can find is what this avoids.
-        let ended = runner
-            .run_prompt_with_turns(
+        // The outcome describes the PROCESS (every turn's cost, its whole stream); each turn was
+        // already recorded from its own `Ended`. What is left is why it STOPPED, which is logged so
+        // a conversation whose process cannot start does not silently start one per turn.
+        // A user-typed turn: exempt from the exec gate's caps and pause, but still recorded. Set
+        // inside the spawned task, because a task-local does not cross `tokio::spawn`.
+        let ended = run_as(
+            user_typed,
+            runner.run_prompt_with_turns(
                 request,
                 process_session_tx,
                 process_transcript,
                 std::sync::Arc::new(Mutex::new(None)),
                 Some(events_tx),
-            )
-            .await;
+            ),
+        )
+        .await;
         match ended {
-            // The last few lines rather than the whole stream: it is a process's stderr, it can be
-            // long, and what says why something stopped is at the end of it.
+            // The last few lines only: stderr can be long and the reason is at its end.
             Ok(outcome) if outcome.exit_code != 0 => {
                 let tail = outcome
                     .stderr
@@ -382,9 +380,8 @@ pub(super) fn spawn_live_process(
                     stderr = %tail,
                     "a conversation's process stopped badly; its turns will each start their own"
                 );
-                // Said to the turn as well as to the log. A turn cut off mid-answer shows this as
-                // its own failure, and "the process ended" on its own is not something anybody can
-                // act on — where the tool-policy barrier is what killed it, this names the tools.
+                // Said to the turn as well as the log: a turn cut off mid-answer shows this as its
+                // failure, and for the tool-policy barrier it names the tools.
                 let _ = why_stopped.send(Some(tail));
             }
             Err(error) => {
@@ -405,9 +402,8 @@ pub(super) fn spawn_live_process(
         tokio::spawn(async move {
             if let Some(id) = process_session_rx.recv().await {
                 *relock(&known) = Some(id.clone());
-                // Onward to the turn's own recorder, which writes it to this turn's row and to the
-                // chat's resumable session — the two writes that let the conversation survive the
-                // process it is being answered by.
+                // Onward to the turn's recorder, which writes it to the turn's row and the chat's
+                // resumable session.
                 let _ = session_tx.send(id);
             }
         });
@@ -428,6 +424,7 @@ pub(super) fn spawn_live_process(
 }
 
 /// Starts a conversation's process, gathers the turn it was started with, and keeps it for the next.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn start_live_chat(
     runner: &std::sync::Arc<dyn crate::execution::runner::CommandRunner>,
     request: crate::execution::runner::RunRequest,
@@ -436,9 +433,17 @@ pub(super) async fn start_live_chat(
     chat_id: &str,
     deadlines: TurnDeadlines,
     fingerprint: &str,
+    user_typed: bool,
 ) -> Result<std::io::Result<crate::execution::runner::RunOutcome>, tokio::time::error::Elapsed> {
     let began = std::time::Instant::now();
-    let mut live = spawn_live_process(runner, request, session_tx, chat_id, fingerprint);
+    let mut live = spawn_live_process(
+        runner,
+        request,
+        session_tx,
+        chat_id,
+        fingerprint,
+        user_typed,
+    );
     let session_id = std::sync::Arc::clone(&live.session_id);
 
     // Open while the opening turn is gathered, exactly as in `serve_turn`.
@@ -482,10 +487,8 @@ pub(super) async fn start_live_chat(
 
 /// A turn served by a living process, in the shape everything downstream already reads.
 ///
-/// `exit_code: 0` because the turn ended with a `result` and the process is still standing — two
-/// different facts, and a turn only arrives here having produced the first. `stderr` empty for the
-/// same reason: it belongs to the process, which is still using it, and a turn that answered has no
-/// failure to explain. A turn that did not answer never comes through here.
+/// `exit_code: 0` because the turn ended with a `result` while the process still stands, and
+/// `stderr` is empty because it belongs to the process. A turn that did not answer never comes here.
 pub(super) fn gathered(
     outcome: crate::execution::runner::TurnOutcome,
     stdout: String,
@@ -685,9 +688,8 @@ fn format_notice(task_id: &str, status: &str, summary: Option<&str>) -> String {
 /// The task notifications a process said while no turn held it, one formatted line per task, oldest
 /// first.
 ///
-/// The CLI hands a finished task to the model as a `user` line (the stream's echo of its queue)
-/// whose text is a `<task-notification>` block, and only sometimes also as a `system` /
-/// `task_notification` event; both are read, and a task named twice is listed once.
+/// A finished task arrives as a `user` line holding a `<task-notification>` block and only
+/// sometimes also as a `system` / `task_notification` event; both are read, a task named twice once.
 pub(super) fn spontaneous_notices(
     carried: &std::collections::VecDeque<crate::execution::runner::TurnEvent>,
 ) -> Vec<String> {
@@ -770,6 +772,39 @@ fn notice_records(
 mod tests {
     use super::*;
     use crate::execution::runner::TurnEvent;
+
+    #[tokio::test]
+    async fn a_user_typed_turn_runs_under_the_user_turn_flag() {
+        let seen = run_as(true, async {
+            crate::execution::runs::limit_brake::is_user_turn()
+        })
+        .await;
+        assert!(seen);
+        // The flag is set inside the future, so it survives a spawned task.
+        let spawned = tokio::spawn(run_as(true, async {
+            crate::execution::runs::limit_brake::is_user_turn()
+        }))
+        .await
+        .unwrap();
+        assert!(spawned);
+    }
+
+    #[tokio::test]
+    async fn an_automated_turn_does_not_run_under_the_user_turn_flag() {
+        let seen = run_as(false, async {
+            crate::execution::runs::limit_brake::is_user_turn()
+        })
+        .await;
+        assert!(!seen);
+        // Even nested inside a person's turn it is only as exempt as its own flag says: a fresh
+        // task has no flag.
+        let spawned = tokio::spawn(run_as(false, async {
+            crate::execution::runs::limit_brake::is_user_turn()
+        }))
+        .await
+        .unwrap();
+        assert!(!spawned);
+    }
 
     fn carried_of(lines: &[&str]) -> std::collections::VecDeque<TurnEvent> {
         lines

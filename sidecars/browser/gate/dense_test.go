@@ -13,10 +13,9 @@ import (
 
 // TestAnUnlabelledFieldInATableIsReachable.
 //
-// The case the tidy fixtures could not show, found by looking at a picture of a crowded page rather
-// than by reading a test. `<td>Cabo HDMI</td><td><input value=1></td>` is what an application's table
-// looks like, the input has no label, and the reading used to drop it entirely: no ref, so no way to
-// type in it, and no line saying a field was there at all.
+// `<td>Cabo HDMI</td><td><input value=1></td>` is what an application's table looks like: the input
+// has no label, and dropping it would leave no ref, so no way to type in it, and no line saying a
+// field was there at all.
 //
 // Against real Chromium rather than a fixture tree, because the question is what CHROMIUM's
 // accessibility tree calls an unlabelled input in a cell. The unit test beside this one asserts the

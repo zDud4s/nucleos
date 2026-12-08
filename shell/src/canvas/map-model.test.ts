@@ -46,8 +46,8 @@ describe("declaredCoverage", () => {
   });
 
   it("is zero over zero on a project that names no section at all", () => {
-    // §11's project without specs. `0 of 0` is not a failure to report and must not be drawn as
-    // one: nothing here is undeclared, there is simply nothing to declare.
+    // A project without specs: `0 of 0` is not a failure to report and must not be drawn as one;
+    // there is simply nothing to declare.
     expect(declaredCoverage([mod("core/src/a.rs")], [])).toEqual({ citing: 0, saying: 0 });
   });
 });

@@ -45,41 +45,32 @@ import {
 /**
  * How this project is built, as three nested pictures under one header.
  *
- * **The header is §16.4's L0 and it is not here**, because the fact it carries is one no box
- * inside this can hold — this product has three sides that share no source, and a fourth piece,
- * `sidecars/`, that nothing here can read at all. {@link Boundary} says it, one level up, above
- * the row of views: §16.5 forbids a descent that hides a seam, and the picture is now one of five
- * things the mode draws over the same answer, so a header belonging to the picture alone would be
- * a seam behind a click for the other four.
+ * **The header is not here:** the fact it carries (three sides that share no source, and
+ * `sidecars/`, which nothing here can read) is one no box inside this can hold. {@link Boundary}
+ * says it, one level up, above the row of views, because a descent must never hide a seam.
  *
- * **The instrument changes with the density, and that is the whole design.** This repository is 253
- * files joined by 1033 dependencies — four a file, and node-link drawings stop being readable
- * somewhere near two and a half. The first version of this screen drew them anyway: measured
- * afterwards, 73% of its edges crossed a box they had nothing to do with, and one corridor carried
- * 78 lines. So the project as a whole is a **matrix**, which scales to hundreds of rows and puts
- * every dependency that points backwards below the diagonal, where it can be counted.
+ * **The instrument changes with the density.** This repository is 253 files joined by 1033
+ * dependencies (four a file), and node-link drawings stop being readable near two and a half:
+ * drawn anyway, 73% of the edges crossed a box they had nothing to do with. So the project as a
+ * whole is a **matrix**, which scales to hundreds of rows and puts every dependency that points
+ * backwards below the diagonal, where it can be counted.
  *
- * Inside a community the graph is sparse — that is what being a community means — and it is drawn
- * as a layered picture. Where even that would not read, the reason is shown instead of the picture.
- * **A drawing nobody can follow is worse than a sentence saying why, because it still looks like an
- * answer** — and looking like an answer while being unreadable is the failure this whole map exists
- * to refuse.
+ * Inside a community the graph is sparse and is drawn as a layered picture. Where even that would
+ * not read, the reason is shown instead. **A drawing nobody can follow is worse than a sentence
+ * saying why, because it still looks like an answer.**
  *
- * **Inside a file the same layered picture draws again, and it is the measurement that earned that
- * third step rather than the symmetry.** Items reference each other 0.90 times apiece at the median
- * and 1.65 at the 90th percentile; of 272 readable files, not one is over the 2.6 the drawing
- * refuses at. What forces a matrix at the top is simply absent at the bottom. The 29 files that do
- * refuse refuse on size — `http.rs` declares 385 things — and they refuse showing their numbers.
+ * **Inside a file the same layered picture draws again**, on measurement: items reference each
+ * other 0.90 times apiece at the median and 1.65 at the 90th percentile, and of 272 readable files
+ * none is over the 2.6 the drawing refuses at. The files that do refuse refuse on size
+ * (`http.rs` declares 385 things) and show their numbers.
  *
- * **Descending hides detail and never a seam** (§16.5). Every level prints what it left out: the
- * matrix names the files it found no dependency for, and the file level carries the núcleo's own
- * count of the locals and nested functions its reader could not see. A picture that quietly drops
- * half of what it was given is the false confidence of §1 again, in pixels.
+ * **Descending hides detail and never a seam.** Every level prints what it left out: the matrix
+ * names the files it found no dependency for, and the file level carries the núcleo's own count of
+ * the locals and nested functions its reader could not see.
  *
- * Nothing here is a `xyflow` canvas, unlike its two neighbours. Those lay out as they render; this
- * one already knows every coordinate before it draws, because the number that decides whether a
- * community is drawable has to be the number the drawing actually has. Handing the positions to a
- * library that may adjust them would put those two apart.
+ * Nothing here is a `xyflow` canvas, unlike its two neighbours: this one knows every coordinate
+ * before it draws, because the number that decides whether a community is drawable has to be the
+ * number the drawing actually has.
  */
 
 export interface MapCanvasProps {
@@ -88,21 +79,19 @@ export interface MapCanvasProps {
   modules: MapModule[];
   imports: MapImport[];
   /**
-   * §16.4's L3, which is a verdict crossing every level rather than a level of its own.
+   * The verdict crossing every level rather than a level of its own.
    *
    * Read off the same answer the structure is, so the two cannot disagree about a project whose
-   * folder moved between them — the reason the junction is drawn inside this component's parent
-   * and not fetched again.
+   * folder moved between them (hence not fetched again).
    */
   junction: Junction;
   standings: Record<string, Standing>;
   /**
    * The communities, when the caller has already built them.
    *
-   * The mode's own header counts the dependencies that point backwards, and that number has to be
-   * the one this matrix draws below its diagonal — built twice from the same answer it would
-   * agree, but only by luck of a deterministic sort, and it would cost the seriation twice per
-   * open. Optional so the canvas still stands on its own.
+   * The mode's header counts the dependencies that point backwards, and that number has to be the
+   * one this matrix draws below its diagonal; building twice would agree only by luck of a
+   * deterministic sort and cost the seriation twice. Optional so the canvas stands on its own.
    */
   matrix?: CommunityMatrix;
 }
@@ -120,9 +109,8 @@ export function MapCanvas({
   /**
    * Whether the whole map surface has the window.
    *
-   * Held here and not in the frame around the picture, because the rail and the
-   * crumbs have to grow with it: an overlay of the drawing alone is a bigger
-   * picture you cannot navigate.
+   * Held here and not in the frame around the picture, because the rail and the crumbs have to
+   * grow with it: an overlay of the drawing alone is a picture you cannot navigate.
    */
   const [full, setFull] = useState(false);
   const matrix = useMemo(
@@ -233,22 +221,14 @@ export function MapCanvas({
  * Everything that is on screen whatever level is open: where you are, and
  * everywhere else you could be.
  *
- * **Because the map had exactly one door and it was a picture.** A community
- * was entered by finding its name rotated ninety degrees along the top of a
- * table wider than the column holding it, and left by a single `← whole
- * project`. Going from one community to another was three clicks through the
- * top, and the ones scrolled out of the matrix were, in practice, not there.
- * The owner put it against a generated page that does this properly and the
- * comparison is fair: *"a navegação no mapa tem de ser tão fácil"*.
- *
- * So the rail is permanent and lists every community with its size, the crumb
+ * The rail is permanent and lists every community with its size, the crumb
  * trail says where you are and every ancestor is a button, and both stay put
- * when the drawing changes. Nothing here is reachable only by luck.
+ * when the drawing changes. A community must not be reachable only by finding
+ * its rotated name along the top of the matrix.
  *
  * **Full screen belongs here and not to the picture.** An overlay holding the
- * drawing alone — which is what the first version did — takes away the rail and
- * the crumbs at the exact moment there is most room for them, so growing the
- * window costs you the ability to go anywhere. The whole surface grows.
+ * drawing alone would take away the rail and the crumbs when there is most
+ * room for them. The whole surface grows.
  */
 function Shell({
   matrix,
@@ -412,13 +392,11 @@ function Crumbs({
 /**
  * Every community, always, and the files of whichever one is open.
  *
- * Largest first: that is the order somebody looks in, and the count beside each
- * name makes the choice informed before the click rather than after it.
+ * Largest first, with the count beside each name.
  *
- * **It does not change with the level.** A rail that emptied on the way down
- * would put a reader back where they started to reach a sibling — the exact
- * three-click journey this replaces. The current one is marked, so the list
- * doubles as *where am I* without a second reading of the crumbs.
+ * **It does not change with the level**: a rail that emptied on the way down
+ * would force a trip back through the top to reach a sibling. The current one
+ * is marked, so the list doubles as *where am I*.
  */
 function Rail({
   matrix,
@@ -560,28 +538,21 @@ function Rail({
  * What this community leans on, and what leans on it — each one a door.
  *
  * **Navigation along the structure, which the rail cannot do.** The rail answers
- * *what else is there*, in one flat order. This answers *what does this one
- * actually touch*, which is the question somebody standing inside a community
- * has, and it takes them to the neighbour for the reason it is a neighbour.
+ * *what else is there*; this answers *what does this one actually touch*.
  *
- * The two directions are drawn apart and never summed. `council` using `job` and
+ * The two directions are drawn apart and never summed: `council` using `job` and
  * `job` using `council` are opposite facts, and one number over the pair would
- * say two communities are connected while hiding which way the arrow points —
- * the same flattening the matrix refuses by putting one mark above the diagonal
- * and the other below.
+ * hide which way the arrow points (the matrix refuses the same flattening).
  *
- * Silence is said out loud. A community nothing imports and that imports nothing
- * is a real and interesting answer, and an empty row where chips normally sit
- * reads as a surface that failed to load.
+ * Silence is said out loud: a community nothing imports and that imports nothing
+ * is a real answer, and an empty row reads as a surface that failed to load.
  */
 /**
  * The one chip this canvas draws: a neighbour to go to, or a file to stand around.
  *
- * It was two recipes that had drifted by one class each, next to a third (the zoom) and a fourth
- * (the doors above the map) — four ways of drawing a pressable thing on one screen, each read
- * afresh. The zoom and the doors are now the shared switch track; what is left is a wrapping row of
- * names, which a track cannot hold, and it is one recipe. The chosen one takes `--text` on its edge
- * and its ink: the ink and not the hue, and a mark that does not depend on a fill.
+ * The zoom and the doors use the shared switch track; this is the one recipe for a wrapping row of
+ * names, which a track cannot hold. The chosen one takes `--text` on its edge and its ink: the ink
+ * and not the hue, and a mark that does not depend on a fill.
  */
 const CHIP =
   "rounded-pill border border-border px-2 py-0.5 font-mono text-[11px] text-text-muted hover:border-border-strong hover:text-text";
@@ -623,20 +594,14 @@ function Traffic({
 /**
  * When the whole community will not draw: one file, and everything that touches it.
  *
- * **A refusal with a way forward, which is what it was missing.** The reasons are
- * still printed first and unchanged — the numbers that decided it, because a
- * drawing nobody can follow is worse than a sentence saying why. What follows
- * them now is the question a reader actually has next: *then show me one part of
- * it*. A neighbourhood is small by construction, so it draws where the whole
- * does not, and every link in it is a link that exists.
+ * **A refusal with a way forward.** The reasons are printed first (the numbers that decided it),
+ * then *show me one part of it*: a neighbourhood is small by construction, so it draws where the
+ * whole does not, and every link in it is a link that exists.
  *
- * It opens on the file the most of the community touches. That is the one whose
- * neighbourhood explains the most of why the whole refused, and picking
- * alphabetically would open on whatever happens to sort first.
+ * It opens on the file the most of the community touches, whose neighbourhood explains most of why
+ * the whole refused, not on whatever sorts first.
  *
- * A slice can refuse too, and says so with the same words. A clique's
- * neighbourhood is the clique; promising a picture here and drawing an
- * unreadable one would be the failure this map exists to refuse, one level down.
+ * A slice can refuse too, and says so with the same words: a clique's neighbourhood is the clique.
  */
 function Around({
   members,
@@ -709,16 +674,12 @@ function Around({
 }
 
 /**
- * The same honesty one step quieter: the picture IS drawn, and part of it has
- * stopped arriving.
+ * The picture IS drawn, and part of it has stopped arriving.
  *
- * Separate from {@link Refused} in tone as well as in words, and the difference
- * is the whole point. A refusal is final — that drawing is not coming. This is a
- * condition of the size it is being looked at at, the reader holds the controls
- * that change it, and the sentence is only useful if it says which one to reach
- * for. So it names the reading that survived, the one that did not, and the two
- * ways out, and it does not borrow the refusal's red-flag framing for something
- * a press of `+` undoes.
+ * Separate from {@link Refused} in tone as well as in words: a refusal is final, while this is a
+ * condition of the zoom, which the reader controls. It names the reading that survived, the one
+ * that did not, and the two ways out, without the refusal's red-flag framing for something a
+ * press of `+` undoes.
  */
 function TooSmall({ reasons }: { reasons: string[] }) {
   if (reasons.length === 0) return null;
@@ -754,11 +715,9 @@ function Refused({ reasons }: { reasons: string[] }) {
 /**
  * One file's own declarations, read from the route that answers about a single file.
  *
- * **Its own query and not a slice of the map's.** `GET /map` walks the whole tree, asks git about
- * every anchor and reads three tables; carrying every file's items on it would multiply the largest
- * answer the daemon sends by the size of the project, for a level nobody looks at until they click
- * into it. So this reads when a reader points at something — which is also why it is a component of
- * its own: it is mounted only once there is a file to ask about.
+ * **Its own query and not a slice of the map's:** carrying every file's items on `GET /map` would
+ * multiply the largest answer the daemon sends by the size of the project. It is a component of
+ * its own so it is mounted, and reads, only once there is a file to ask about.
  */
 function FileLevel({
   projectId,
@@ -799,17 +758,15 @@ function FileLevel({
 /**
  * Which decisions claim this file, and what the owner has said about each.
  *
- * **§16.4's L3, read from the end a reader is standing at.** The spec describes a decision lighting
- * up the files under it; somebody looking at a file wants the same join backwards — *what was this
- * supposed to be, and is that still true?* It is the same data, so it needs no second query.
+ * The decision-to-files join read backwards from a file: *what was this supposed to be, and is
+ * that still true?* Same data as the map, so no second query.
  *
- * **Two questions, drawn apart, because §5 forbids collapsing them.** *No decision names this file*
- * is derived and nobody said it; *this decision is stamped* is the owner's word and nothing else
- * can make it. One badge blending them would put the map and the owner in one voice.
+ * **Two questions, drawn apart, never collapsed.** *No decision names this file* is derived and
+ * nobody said it; *this decision is stamped* is the owner's word and nothing else can make it.
+ * One badge blending them would put the map and the owner in one voice.
  *
- * A decision is drawn below the picture rather than over it. The drawing answers *what is in here*;
- * this answers *was it wanted*, and §5 keeps those on separate axes rather than tinting one with
- * the other.
+ * Drawn below the picture rather than over it: the drawing answers *what is in here*, this answers
+ * *was it wanted*, and neither tints the other.
  */
 function Claims({
   claims,
@@ -864,10 +821,8 @@ function Claims({
 /**
  * What one file declares, drawn.
  *
- * **The numbers are the point of this level and the drawing is how they are reached.** *Está como
- * eu queria?* is not answered by a shape; it is answered by knowing what this file offers the rest
- * of the project, how much of it is explained, and what nothing reaches. The picture is what makes
- * those countable at a glance.
+ * **The numbers are the point of this level and the drawing is how they are reached:** what this
+ * file offers the rest of the project, how much of it is explained, and what nothing reaches.
  */
 function FileDrawing({
   found,
@@ -981,11 +936,8 @@ function FileDrawing({
 /**
  * The dependencies between communities as a grid.
  *
- * Rows are ordered so as little as possible falls below the diagonal — the ordering by depth this
- * replaced put 146 of 372 dependencies down there where a better one puts 84, so more than half of
- * the arrows a reader saw pointing backwards were the sort's fault and not the code's. **What is
- * left below the diagonal after this is coupling no arrangement removes**, which is the only form
- * of that number worth acting on.
+ * Rows are ordered so as little as possible falls below the diagonal. **What is left below it is
+ * coupling no arrangement removes**, the only form of that number worth acting on.
  */
 function Matrix({
   matrix,
@@ -1087,8 +1039,7 @@ function Matrix({
         )}
       >
         {(zoom) => {
-          // Below the size a digit reads at, the digits go and the marks stay: the shape is the
-          // reading that survives, and a 6px numeral is a texture that looks like data.
+          // Below the size a digit reads at, the digits go and the marks stay.
           const bare = unreadableAt(zoom).length > 0;
           return (
             <table
@@ -1212,30 +1163,18 @@ function Matrix({
 /**
  * The frame every drawing on this page is looked at through.
  *
- * **Because the size of these pictures is the project's decision and not the
- * design's.** A matrix of 64 communities is 1,350px wide and a layered
- * community can be wider; drawn at their own size in a 1,040px column they
- * overflow both ways, and a reader gets a window onto a corner. Every other
- * surface in this app can be made to fit by choosing what to show. This one
- * cannot: leaving a community out is the falsehood the whole map is built
- * against. So the drawing stays whole and the reader is given the two controls
- * that make a whole thing viewable — how far out to stand, and how much room to
- * stand in.
+ * The drawing stays whole (leaving a community out is the falsehood the map is built against),
+ * so the reader gets the two controls that make a whole thing viewable: how far out to stand, and
+ * how much room to stand in.
  *
- * **It opens at the fit rather than at 100%.** The first thing anybody wants
- * from a map is its shape, and a picture that opens scrolled into its top-left
- * corner hides exactly that. `fit` is arithmetic over the drawing's own width,
+ * **It opens at the fit rather than at 100%.** `fit` is arithmetic over the drawing's own width,
  * so it is decided before a pixel is painted and never flashes full size first.
  *
- * **Zoom and not a transform.** `transform: scale()` leaves the scroll box
- * measuring the unscaled child, so shrinking a drawing to a third would keep
- * the scrollbars of the full-size one — the picture fits and still cannot be
- * reached. `zoom` reflows, so the box sees what is actually drawn.
+ * **Zoom and not a transform.** `transform: scale()` leaves the scroll box measuring the
+ * unscaled child, so the scrollbars of the full-size drawing would stay; `zoom` reflows.
  *
- * Full screen is this app's own overlay and not the browser's Fullscreen API:
- * the API is a promise that can be refused, needs a gesture, and takes the
- * window away from the rest of the shell. This is a panel that grows, closes on
- * Escape, and cannot end up in a state the app did not put it in.
+ * Full screen is this app's own overlay and not the browser's Fullscreen API, which can be
+ * refused, needs a gesture, and takes the window away from the shell.
  */
 function Stage({
   title,
@@ -1250,11 +1189,8 @@ function Stage({
   /**
    * What this drawing stops saying at the zoom it is actually being shown at.
    *
-   * Takes the zoom because the answer changes with it, and the zoom lives here:
-   * the stage owns `chosen`, re-fits itself against its own box, and is the only
-   * thing that knows how big the picture ended up. A caller computing this from
-   * `fit` would be describing the drawing nobody is looking at the moment the
-   * reader presses `+`.
+   * Takes the zoom because the answer changes with it and only the stage knows it: a caller
+   * computing this from `fit` would describe the wrong drawing once the reader presses `+`.
    */
   note?: (zoom: number) => ReactNode;
   /** The drawing's own width in pixels, before anything shrinks it. */
@@ -1376,10 +1312,9 @@ const PAD = 26;
 /**
  * A layered drawing, whatever its boxes happen to be.
  *
- * **It does not know which level it is drawing**, which is what let the file level exist without a
- * second renderer. A box is an id, a label and a position; whether that id is a path or a
- * `Type::method` is the caller's business. `onOpen` is what makes a box a door — the community
- * level hands one in, and the file level, having nothing below it, does not.
+ * **It does not know which level it is drawing:** a box is an id, a label and a position, and
+ * whether that id is a path or a `Type::method` is the caller's business. `onOpen` makes a box a
+ * door; the file level, having nothing below it, passes none.
  */
 function Graph({
   drawn,
@@ -1440,10 +1375,8 @@ function Graph({
               transform={`translate(${node.x - node.width / 2},${node.y - NODE_H / 2})`}
               onClick={onOpen === undefined ? undefined : () => onOpen(node.id)}
               /*
-                A door the keyboard can reach. It was a `<g onClick>` and nothing else, so the
-                layered picture — the best moment of this mode — could only be entered with a
-                pointer. The ring is drawn on the box, because an outline on an SVG group is not
-                drawn by every engine.
+                A door the keyboard can reach. The focus ring is drawn on the box, because an
+                outline on an SVG group is not drawn by every engine.
               */
               role={onOpen === undefined ? undefined : "button"}
               tabIndex={onOpen === undefined ? undefined : 0}

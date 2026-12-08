@@ -28,9 +28,9 @@ func takeWheel(t *testing.T, pool *Pool, session browser.SessionID, placement br
 	return wheel
 }
 
-// Spec §4.2: the handover is a PROCESS swap over the same profile directory. This is the shape of
-// that sentence — the headless browser is stopped, a headful one is started, and the directory both
-// were given is the same one, because the directory is the identity.
+// The handover is a PROCESS swap over the same profile directory: the headless browser is stopped, a
+// headful one is started, and the directory both were given is the same one, because the directory
+// is the identity.
 func TestTheWheelSwapsTheProcessAndKeepsTheProfile(t *testing.T) {
 	launcher := &fakeLauncher{}
 	pool, _ := testPool(t, launcher, 2)
@@ -63,7 +63,7 @@ func TestTheWheelSwapsTheProcessAndKeepsTheProfile(t *testing.T) {
 }
 
 // The agent's session was in a THROWAWAY — which is the ordinary case, since a login wall is what
-// sends the agent to ask — and the window opens in the project's profile instead (spec §4.5). The
+// sends the agent to ask — and the window opens in the project's profile instead. The
 // throwaway is not where the person logs in, because it is deleted with the run.
 func TestAHandoverFromAThrowawayOpensTheProjectProfile(t *testing.T) {
 	launcher := &fakeLauncher{}
@@ -94,9 +94,9 @@ func TestAHandoverFromAThrowawayOpensTheProjectProfile(t *testing.T) {
 	}
 }
 
-// Spec §4.1: one browser per profile, and no gap. While the person drives, an agent open on that
-// profile is refused — not queued, because §4.4 rule 2 puts no bound on how long a person takes, and
-// not relaunched, because that would take the window away mid-login.
+// One browser per profile, and no gap. While the person drives, an agent open on that profile is
+// refused — not queued, because there is no bound on how long a person takes, and not relaunched,
+// because that would take the window away mid-login.
 func TestWhileAPersonDrivesTheAgentIsRefusedThatProfile(t *testing.T) {
 	launcher := &fakeLauncher{}
 	pool, _ := testPool(t, launcher, 3)
@@ -123,7 +123,7 @@ func TestWhileAPersonDrivesTheAgentIsRefusedThatProfile(t *testing.T) {
 	}
 }
 
-// Spec §4.1 again, from the other side: taking the wheel on a profile that already had agent sessions
+// The same rule from the other side: taking the wheel on a profile that already had agent sessions
 // closes them, and SAYS SO. The núcleo has rows for those sessions, and a row left saying "open"
 // about a browser that has been stopped is a row the UI offers to hand over a second time.
 func TestTakingTheWheelReportsTheSessionsItClosed(t *testing.T) {
@@ -148,7 +148,7 @@ func TestTakingTheWheelReportsTheSessionsItClosed(t *testing.T) {
 	}
 }
 
-// Spec §5.3a: what comes back is the navigation the person made, and it comes back BEFORE the
+// What comes back is the navigation the person made, and it comes back BEFORE the
 // browser is stopped — the recorder lives in the driver that is about to be shut down.
 func TestTheWheelComesBackWithTheChainThePersonWalked(t *testing.T) {
 	chain := []string{
@@ -202,7 +202,7 @@ func TestReturningAWheelNobodyWasGivenIsRefused(t *testing.T) {
 	}
 }
 
-// Spec §4.5, at the boundary the núcleo is trusted to respect and this refuses to assume: a handover
+// At the boundary the núcleo is trusted to respect and this refuses to assume: a handover
 // into a throwaway is refused outright rather than opened.
 func TestTheWheelIsNeverHandedIntoAThrowaway(t *testing.T) {
 	launcher := &fakeLauncher{}
@@ -220,7 +220,7 @@ func TestTheWheelIsNeverHandedIntoAThrowaway(t *testing.T) {
 	}
 }
 
-// Spec §4.4a: the headful browser does not start. The failure is reported, the agent does NOT get
+// The headful browser does not start. The failure is reported, the agent does NOT get
 // its browser back, and the profile is left alone — the núcleo turns this into a failed delivery.
 func TestAHeadfulThatWillNotStartLeavesNobodyDriving(t *testing.T) {
 	boom := errors.New("no display")
@@ -240,7 +240,7 @@ func TestAHeadfulThatWillNotStartLeavesNobodyDriving(t *testing.T) {
 	}
 
 	// The profile is free again rather than stuck holding a browser that never existed: the person
-	// can retry, which is what §4.4a says they may do.
+	// can retry.
 	if _, err := pool.Open(context.Background(), browser.OpenRequest{
 		URL:       "https://example.org/",
 		Placement: placement,
@@ -249,7 +249,7 @@ func TestAHeadfulThatWillNotStartLeavesNobodyDriving(t *testing.T) {
 	}
 }
 
-// Spec §10's "Esquecer", and the counterweight to a list that only grows: the browser goes down and
+// "Esquecer", and the counterweight to a list that only grows: the browser goes down and
 // the directory goes with it, project profile or not.
 //
 // The order matters on Windows and is asserted by the fact that the delete succeeds at all — a

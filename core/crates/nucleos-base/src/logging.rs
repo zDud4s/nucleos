@@ -1,35 +1,132 @@
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// How many daily log files survive. See `init` for why a ceiling exists at all.
-const LOG_RETENTION_DAYS: usize = 14;
+/// Size bound of one log file, and how many are kept (the live one plus the rotated ones).
+/// The directory therefore never holds more than `LOG_MAX_FILES * LOG_MAX_BYTES` (50 MB).
+const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const LOG_MAX_FILES: usize = 5;
+/// After a failed open, wait this long before trying again, so an unwritable directory costs one
+/// syscall per interval and not one per log line.
+const REOPEN_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Initializes a `tracing` subscriber that writes to both stdout and a daily-rotating log file inside
-/// `log_dir`, filtered by `RUST_LOG` or `info,sqlx=warn` by default. Returns a `WorkerGuard` that MUST
-/// be kept alive for the lifetime of `main()` — the non-blocking file writer flushes on drop.
+/// A `Write` that appends to `<dir>/<name>` and, when the next write would push it past `max_bytes`,
+/// shifts `name` -> `name.1` -> ... -> `name.{max_files-1}` (the oldest is deleted). It never
+/// returns an error and never panics: every failure is swallowed and the line is dropped.
+pub struct SizeRotatingWriter {
+    dir: PathBuf,
+    name: String,
+    max_bytes: u64,
+    max_files: usize,
+    file: Option<File>,
+    size: u64,
+    retry_at: Option<Instant>,
+}
+
+impl SizeRotatingWriter {
+    pub fn new(dir: &Path, name: &str, max_bytes: u64, max_files: usize) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            name: name.to_string(),
+            max_bytes: max_bytes.max(1),
+            max_files: max_files.max(1),
+            file: None,
+            size: 0,
+            retry_at: None,
+        }
+    }
+
+    fn path(&self, index: usize) -> PathBuf {
+        if index == 0 {
+            self.dir.join(&self.name)
+        } else {
+            self.dir.join(format!("{}.{index}", self.name))
+        }
+    }
+
+    fn open(&mut self) {
+        if self.file.is_some() || self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        let _ = std::fs::create_dir_all(&self.dir);
+        match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path(0))
+        {
+            Ok(file) => {
+                self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                self.file = Some(file);
+                self.retry_at = None;
+            }
+            Err(_) => self.retry_at = Some(Instant::now() + REOPEN_BACKOFF),
+        }
+    }
+
+    fn rotate(&mut self) {
+        self.file = None; // close before renaming: Windows refuses to rename an open file
+        let last = self.max_files - 1;
+        if last == 0 {
+            let _ = std::fs::remove_file(self.path(0));
+        } else {
+            let _ = std::fs::remove_file(self.path(last));
+            for i in (0..last).rev() {
+                let _ = std::fs::rename(self.path(i), self.path(i + 1));
+            }
+        }
+        self.size = 0;
+    }
+}
+
+impl Write for SizeRotatingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.open();
+        if self.file.is_some() && self.size > 0 && self.size + buf.len() as u64 > self.max_bytes {
+            self.rotate();
+            self.open();
+        }
+        if let Some(file) = self.file.as_mut() {
+            match file.write_all(buf) {
+                Ok(()) => self.size += buf.len() as u64,
+                Err(_) => {
+                    self.file = None;
+                    self.retry_at = Some(Instant::now() + REOPEN_BACKOFF);
+                }
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(file) = self.file.as_mut() {
+            let _ = file.flush();
+        }
+        Ok(())
+    }
+}
+
+/// Initializes a `tracing` subscriber that writes to both stdout and a size-rotating log file inside
+/// `log_dir` (`nucleos-core.log`, then `.log.1` .. `.log.4`), filtered by `RUST_LOG` or
+/// `info,sqlx=warn` by default. Returns a `WorkerGuard` that MUST be kept alive for the lifetime of
+/// `main()` — the non-blocking file writer flushes on drop.
+///
+/// Fails open: a directory that cannot be created or written leaves the file log silent and the
+/// stdout log working. A log must never be the reason the daemon does not start.
 pub fn init(log_dir: &Path) -> WorkerGuard {
-    std::fs::create_dir_all(log_dir).expect("failed to create log directory");
+    let _ = std::fs::create_dir_all(log_dir);
     let stranded = remove_pre_rotation_logs(log_dir);
     if stranded > 0 {
         // Before the subscriber exists, so this cannot be logged. Printed instead of dropped
         // silently: deleting a person's files is not something to do without saying so.
         println!("nucleos-core: removed {stranded} log file(s) from before daily rotation");
     }
-    // Rotation is not retention. A daily-rolling appender keeps every day it has ever written, so
-    // anything that logs steadily — a sidecar that cannot spawn, a poller warning on every tick —
-    // grows this directory until the volume fills. Two weeks is long enough to investigate
-    // something that happened over a weekend and short enough to bound.
-    let file_appender = tracing_appender::rolling::Builder::new()
-        .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix("nucleos-core")
-        .filename_suffix("log")
-        .max_log_files(LOG_RETENTION_DAYS)
-        .build(log_dir)
-        .expect("failed to build the rolling log appender");
-    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+    let writer = SizeRotatingWriter::new(log_dir, "nucleos-core.log", LOG_MAX_BYTES, LOG_MAX_FILES);
+    let (non_blocking, guard) = tracing_appender::non_blocking(writer);
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn"));
 
@@ -38,22 +135,21 @@ pub fn init(log_dir: &Path) -> WorkerGuard {
         .with_ansi(false);
     let stdout_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stdout);
 
-    tracing_subscriber::registry()
+    // `try_init`: a second global subscriber is not worth a panic either.
+    let _ = tracing_subscriber::registry()
         .with(filter)
         .with(file_layer)
         .with(stdout_layer)
-        .init();
+        .try_init();
 
     guard
 }
 
 /// PURE: whether a file name is one this appender wrote before it took its current shape.
 ///
-/// The old name put the date last (`nucleos-core.log.2026-07-22`); the current one puts it in the
-/// middle (`nucleos-core.2026-07-22.log`). That matters because `max_log_files` only ever deletes
-/// files it RECOGNISES, and it recognises the current pattern — so everything written under the old
-/// one sits outside retention permanently. 52 MB of it on the machine where this was found, the
-/// largest single file 35 MB.
+/// Files under the old name (`nucleos-core.log.2026-07-22`, date last) sit outside retention
+/// forever: `max_log_files` only deletes files it RECOGNISES, and it recognises the current
+/// pattern (`nucleos-core.2026-07-22.log`).
 ///
 /// Deliberately strict: the prefix, then a date and nothing else. A loose match here deletes
 /// somebody's notes out of a directory they did not expect to be swept.
@@ -86,7 +182,42 @@ fn remove_pre_rotation_logs(log_dir: &Path) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_pre_rotation_log, remove_pre_rotation_logs};
+    use super::{SizeRotatingWriter, is_pre_rotation_log, remove_pre_rotation_logs};
+    use std::io::Write;
+
+    /// The bound that matters: however much is written, at most `max_files` files exist and none is
+    /// larger than `max_bytes` (lines are smaller than the bound, as log lines are).
+    #[test]
+    fn rotation_keeps_file_count_and_size_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (max_bytes, max_files) = (1000u64, 3usize);
+        let mut w = SizeRotatingWriter::new(dir.path(), "t.log", max_bytes, max_files);
+        let line = [b'x'; 99];
+        for _ in 0..200 {
+            w.write_all(&line).unwrap();
+        }
+        w.flush().unwrap();
+        let sizes: Vec<u64> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.metadata().unwrap().len())
+            .collect();
+        assert!(sizes.len() <= max_files, "files: {}", sizes.len());
+        assert!(sizes.len() > 1, "rotation never happened");
+        assert!(sizes.iter().all(|&s| s <= max_bytes), "sizes: {sizes:?}");
+    }
+
+    /// Fail open: an unwritable location swallows the lines and reports success.
+    #[test]
+    fn an_unwritable_directory_does_not_fail_or_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+        // A directory "inside" a regular file can be neither created nor opened.
+        let mut w = SizeRotatingWriter::new(&blocker.join("logs"), "t.log", 100, 2);
+        assert_eq!(w.write(b"hello").unwrap(), 5);
+        w.flush().unwrap();
+    }
 
     /// The sweep has to recognise exactly the shape it was written to recognise, and nothing near
     /// it. A loose match deletes files out of a directory somebody did not expect to be swept.

@@ -2,8 +2,7 @@ import type { Capabilities, FleetEvent, FleetNode, NodeMetrics, TermKind, TermLi
 import { NOW } from "./daemon";
 
 /**
- * A fleet made of fixtures, for `node scripts/preview-why.mjs /fleet`. Mirrors the owner-approved
- * mockup (`.ai/specs/2026-10-20-fleet-arvore-viva-mockup.html`): an orchestrating session with
+ * A fleet made of fixtures, for `node scripts/preview-why.mjs /fleet`. An orchestrating session with
  * subagents on two harnesses and a folded group of finished work, a chat waiting for you, a daemon
  * job, a second project, and a session that ended without closing.
  *

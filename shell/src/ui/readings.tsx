@@ -20,6 +20,8 @@ export interface RelativeTimeProps {
   at: string;
   /** Now, in epoch milliseconds. Injected so the text can be asserted without a clock. */
   now?: number;
+  /** Drop the trailing "ago" ("5min"), for a column whose header already says it is an age. */
+  bare?: boolean;
 }
 
 /**
@@ -30,14 +32,14 @@ export interface RelativeTimeProps {
  * `dateTime` rather than being thrown away — relative text is unusable the
  * moment you need to correlate with a log.
  */
-export function RelativeTime({ at, now }: RelativeTimeProps) {
+export function RelativeTime({ at, now, bare = false }: RelativeTimeProps) {
   const when = Date.parse(at);
   // A timestamp we cannot parse is shown verbatim. Rendering "Invalid Date", or
   // nothing at all, would hide a daemon that changed its format.
   if (Number.isNaN(when)) return <span className="ui-reading-raw">{at}</span>;
   return (
     <time className="ui-reading-time" dateTime={at} title={new Date(when).toLocaleString()}>
-      {relativeText(when, now ?? Date.now())}
+      {bare ? relativeText(when, now ?? Date.now()).replace(/ ago$/, "") : relativeText(when, now ?? Date.now())}
     </time>
   );
 }
@@ -70,11 +72,8 @@ export interface CostLineProps {
    * the distinction `tokenCount` exists to keep. A caller whose source does not
    * carry the breakdown at all passes none of them, and the group is not drawn.
    *
-   * The difference matters because it was got wrong: the chat transcript passed
-   * three explicit `null`s, and every turn on the page ended in `— in — out —
-   * cached`, three dashes standing in for a reading its source has no column
-   * for. `AssistantTurnRow` carries `cost_usd`, `context_fill` and
-   * `thought_tokens` — never these.
+   * Passing explicit `null`s for a source with no breakdown would draw `— in — out — cached`.
+   * `AssistantTurnRow` carries `cost_usd`, `context_fill` and `thought_tokens` — never these.
    */
   inputTokens?: number | null;
   outputTokens?: number | null;
@@ -84,14 +83,11 @@ export interface CostLineProps {
 /**
  * A spend, at the precision it actually has.
  *
- * The rule that produced `$0.0310` was *always four decimals*, and it was right about
- * the thing it was defending: a single run costs cents, and a two-decimal `$0.00` for
- * a run that really spent $0.004 reads as free. What it got wrong is that four decimals
- * is a FLOOR, not a fixed width — so every ordinary turn ended in a zero that carried no
- * information, in the footing under every turn in a long transcript.
+ * A single run costs cents, and a two-decimal `$0.00` for a run that really spent $0.004 reads
+ * as free; but a fixed four decimals leaves a meaningless trailing zero on every ordinary turn.
  *
- * So: never fewer than two, never more than four, and no trailing zero inside that. The
- * defended case is untouched — $0.004 is still `$0.004` and never `$0.00`.
+ * So: never fewer than two, never more than four, and no trailing zero inside that. $0.004 is
+ * still `$0.004` and never `$0.00`.
  *
  * The one reading it refuses to give is a rounded zero: a run that spent something is
  * never written as having spent nothing, even when what it spent is below the last

@@ -1,5 +1,4 @@
-//! The judge's post and its occupant (spec `2026-09-26-autopilot-modo-juiz-design.md` D1, D3,
-//! D10): one POST to TypeSafe per call, the answers read by question name, and every failure an
+//! The judge's post and its occupant : one POST to TypeSafe per call, the answers read by question name, and every failure an
 //! error, never an answer.
 
 use std::collections::BTreeMap;
@@ -12,13 +11,13 @@ use serde_json::Value;
 
 use super::Question;
 
-/// D3: TypeSafe's endpoint and the model that measured best (0.875 against `jev-preview`'s
+/// TypeSafe's endpoint and the model that measured best (0.875 against `jev-preview`'s
 /// 0.812). `model` is mandatory: without it the answer is a 422, and the bare name `jev` is
 /// refused.
 pub const JEV_BASE_URL: &str = "https://api.typesafe.ai/v1";
 pub const JUDGE_MODEL: &str = "jev-latest";
 /// The key's name in the credential store, spelled like the rest of `machine_config::SECRETS`
-/// (the spec wrote `typesafe_api_key`; every key there is kebab-case). `SECRETS` uses this constant.
+/// (every key there is kebab-case, not `typesafe_api_key`). `SECRETS` uses this constant.
 pub const TYPESAFE_KEY: &str = "typesafe-api-key";
 /// The client's own timeout. The judge's whole budget in the hook is `judge::JUDGE_DEADLINE`,
 /// which bounds this call and everything around it.
@@ -26,9 +25,9 @@ pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 /// $0.042 per million input tokens; the output is free.
 pub const PRICE_PER_MILLION_INPUT_TOKENS_USD: f64 = 0.042;
 
-/// D1: the post. Handed a `state` and the questions, it answers each question's probability by
+/// The post. Handed a `state` and the questions, it answers each question's probability by
 /// the question's `key`, or says why it could not. `JevJudge` is the only occupant; the trait is
-/// what lets another be seated, and spec B add questions, without touching the autopilot.
+/// what lets another be seated, and the resolver judge add questions, without touching the autopilot.
 #[async_trait::async_trait]
 pub trait Judge: Send + Sync {
     /// Recorded on a verdict when the answer does not name its own model.
@@ -37,7 +36,7 @@ pub trait Judge: Send + Sync {
 }
 
 /// Every question's probability, by the question's `key`. A question with no answer is never
-/// here: its absence is `JudgeError::Missing` (D10).
+/// here: its absence is `JudgeError::Missing`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answers {
     pub probabilities: BTreeMap<&'static str, f64>,
@@ -45,12 +44,12 @@ pub struct Answers {
     pub model: Option<String>,
 }
 
-/// D10: each of these leaves the classifier to decide alone, and the reason goes into `error`.
+/// Each of these leaves the classifier to decide alone, and the reason goes into `error`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JudgeError {
     /// No key in the credential store, or the store could not be read.
     NoKey(String),
-    /// D11: every permit is in flight; the call was never made.
+    /// Every permit is in flight; the call was never made.
     Busy,
     Timeout,
     Http(u16),
@@ -98,7 +97,7 @@ fn request_body(state: &str, questions: &[Question]) -> Value {
     serde_json::json!({"model": JUDGE_MODEL, "state": state, "questions": asked})
 }
 
-/// PURE: every question's answer, or the D10 error naming the first question whose answer was
+/// PURE: every question's answer, or the error naming the first question whose answer was
 /// missing or out of `[0, 1]`.
 fn parse_answers(payload: &Value, questions: &[Question]) -> Result<Answers, JudgeError> {
     let mut probabilities = BTreeMap::new();
@@ -128,14 +127,14 @@ fn parse_answers(payload: &Value, questions: &[Question]) -> Result<Answers, Jud
 }
 
 pub enum KeySource {
-    /// D3: the keyring, read per call with `spawn_blocking` (the keyring is synchronous), the way
+    /// The keyring, read per call with `spawn_blocking` (the keyring is synchronous), the way
     /// `github.rs` reads its token. `secrets.rs` refuses files and environment variables.
     Keyring,
     #[cfg(any(test, feature = "testkit"))]
     Fixed(Option<String>),
 }
 
-/// D1/D3: the Jev, called directly: one POST, so no llm-router process has to be alive for every
+/// The Jev, called directly: one POST, so no llm-router process has to be alive for every
 /// tool call.
 pub struct JevJudge {
     /// Built on first use, not at startup: a TLS or proxy misconfiguration is then a `Transport`
@@ -169,7 +168,7 @@ impl JevJudge {
     fn client(&self) -> Result<&reqwest::Client, JudgeError> {
         self.client
             .get_or_init(|| {
-                // Spec A D1: the state goes to the Jev and nowhere else. A redirect would re-POST it
+                // The state goes to the Jev and nowhere else. A redirect would re-POST it
                 // to whatever host the response names, so none is followed.
                 reqwest::Client::builder()
                     .timeout(self.timeout)
@@ -239,7 +238,7 @@ impl Judge for JevJudge {
 }
 
 /// A judge that answers what it was told to, counts its calls and keeps the last `state` it saw.
-/// No network: this is the D1 seam the hook's tests use; `JevJudge`'s own tests use a fake HTTP
+/// No network: this is the seam the hook's tests use; `JevJudge`'s own tests use a fake HTTP
 /// server instead.
 #[cfg(any(test, feature = "testkit"))]
 pub struct ScriptedJudge {
@@ -248,7 +247,7 @@ pub struct ScriptedJudge {
     delay: Option<Duration>,
     calls: std::sync::atomic::AtomicUsize,
     pub last_state: std::sync::Mutex<Option<String>>,
-    /// Spec B: the keys of each call, in order - how a test proves a question was NOT asked.
+    /// The keys of each call, in order - how a test proves a question was NOT asked.
     asked: std::sync::Mutex<Vec<Vec<&'static str>>>,
     /// Calls inside `ask` right now, and the most there ever were at once: how a test proves two
     /// questions overlapped without measuring wall-clock time.
@@ -363,7 +362,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    /// Spec B's tests need answers by key, a delay, and the keys each call asked.
+    /// The resolver judge's tests need answers by key, a delay, and the keys each call asked.
     #[tokio::test]
     async fn the_scripted_judge_answers_by_key_and_remembers_what_it_was_asked() {
         let judge = ScriptedJudge::answering_keys(&[("off_task", 0.9), ("needed", 0.2)]);
@@ -419,7 +418,7 @@ mod tests {
         })
     }
 
-    /// D3/D8: one POST with the model, every question asked as `noul`, and the key as a bearer;
+    /// One POST with the model, every question asked as `noul`, and the key as a bearer;
     /// the answers come back keyed by the question's name.
     #[tokio::test]
     async fn the_jev_is_asked_every_question_and_answers_by_name() {
@@ -465,7 +464,7 @@ mod tests {
         );
     }
 
-    /// D10: every way the call can fail is an error, and none of them is an answer.
+    /// Every way the call can fail is an error, and none of them is an answer.
     #[tokio::test]
     async fn every_failure_of_the_call_is_an_error_and_never_an_answer() {
         let refused = serve(post(|| async {
@@ -508,7 +507,7 @@ mod tests {
         );
     }
 
-    /// D3/D10: no key, no request — nothing leaves the machine without one.
+    /// No key, no request — nothing leaves the machine without one.
     #[tokio::test]
     async fn without_a_key_nothing_is_sent() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));

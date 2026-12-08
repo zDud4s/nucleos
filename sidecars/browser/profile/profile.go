@@ -3,23 +3,20 @@
 // Package profile owns the directories a browser runs in, and the naming that keeps two of them
 // apart.
 //
-// A profile is the identity (spec §4.2). The process is disposable — it is closed and relaunched to
-// hand the wheel over — but the cookies, the logged-in sessions, the localStorage and, since §5.8,
-// executable code all live in the directory and survive. So "which profile" is not a placement
-// question. It is the same question as "as whom".
+// A profile is the identity. The process is disposable — it is closed and relaunched to hand the
+// wheel over — but cookies, logged-in sessions, localStorage and executable code all live in the
+// directory and survive. So "which profile" is the same question as "as whom".
 //
-// Two kinds, and the distance between them is the whole trust boundary of spec §5.1: a project
-// profile persists and holds the logins a person made; an ephemeral one is born for a run and dies
-// with it. Everything in this package exists to keep the second from becoming the first by accident,
-// and to keep the first from being deleted by accident.
+// Two kinds, and the distance between them is the whole trust boundary: a project profile persists
+// and holds the logins a person made; an ephemeral one is born for a run and dies with it. This
+// package keeps the second from becoming the first, and the first from being deleted, by accident.
 //
 // # Why an ID is validated rather than trusted
 //
-// A Ref arrives over the wire from the núcleo and becomes a DIRECTORY NAME. Between those two facts
-// sits every path-traversal bug ever written: an ID of "../chromium-1234" turns a profile directory
-// into the browser binary's directory, and the caller that removes an ephemeral profile removes the
-// browser instead. The núcleo is trusted, and the validation is here anyway — the cost is a loop over
-// sixty-four characters, and the thing on the other side of the assumption is a recursive delete.
+// A Ref arrives over the wire and becomes a DIRECTORY NAME. An ID of "../chromium-1234" would turn
+// a profile directory into the browser binary's directory, and removing an ephemeral profile would
+// remove the browser. The núcleo is trusted, and the validation is here anyway: the thing on the
+// other side of the assumption is a recursive delete.
 package profile
 
 import (
@@ -31,8 +28,8 @@ import (
 type Kind string
 
 const (
-	// Project persists between runs and holds the logins. Spec §5.2 lets its site list grow only by
-	// a human logging in.
+	// Project persists between runs and holds the logins. Its site list grows only by a human
+	// logging in.
 	Project Kind = "project"
 	// Ephemeral is a throwaway. It carries no site list at all, which is why it may load anything:
 	// there is nothing in it to steal.
@@ -57,7 +54,7 @@ var ErrBadID = errors.New("profile: id is not usable as a directory name")
 // ErrPersistent refuses to delete a profile that holds logins. See Store.Discard.
 var ErrPersistent = errors.New("profile: refusing to delete a project profile")
 
-// Ref names one profile. It is the núcleo's decision (spec §5.3) travelling as a value — the agent
+// Ref names one profile. It is the núcleo's decision travelling as a value — the agent
 // never constructs one, which is why browser.OpenRequest carries it separately from the URL.
 type Ref struct {
 	Kind Kind   `json:"kind"`
@@ -106,18 +103,17 @@ func allowed(char rune) bool {
 	}
 }
 
-// Name is the directory name for this profile, matching spec §5.6's layout.
+// Name is the directory name for this profile.
 //
 // # Why uppercase is refused rather than folded
 //
 // We compare IDs exactly; Windows compares directory names case-insensitively. So a project "Acme"
-// and a project "acme" are two identities to the núcleo and ONE directory on disk — they would share
-// cookies, which is precisely the cross-identity bleed §5.1 exists to prevent. Lowercasing the ID
-// here would produce the same collision while hiding it. Refusing at the door produces a loud error
-// at integration time instead, and the fix is one call to to_lowercase on the Rust side.
+// and a project "acme" are two identities to the núcleo and ONE directory on disk, sharing cookies:
+// the cross-identity bleed profiles exist to prevent. Lowercasing here would hide the same
+// collision; refusing gives a loud error, fixed by to_lowercase on the Rust side.
 func (r Ref) Name() string {
 	if r.Kind == Ephemeral {
-		// "run-" and not "ephemeral-": the ID is a run ID, and the sweeper of spec §9.3 matches on
+		// "run-" and not "ephemeral-": the ID is a run ID, and the sweeper matches on
 		// this prefix. Two spellings of the same idea would leave orphans behind forever.
 		return "run-" + r.ID
 	}

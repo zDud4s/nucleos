@@ -39,7 +39,7 @@ class BundleFiles(unittest.TestCase):
         for sub in ("### all", "### leaf", "### orchestrator", "### review"):
             self.assertIn(sub, rules)
         all_rules = rules[rules.index("### all"):rules.index("### leaf")]
-        self.assertIn("never `cargo check`, `test`, `build`, `clippy` or `--workspace`", all_rules)
+        self.assertIn("Never `cargo check`, `test`, `build`, `clippy` or `--workspace`", all_rules)
         self.assertIn("runs only `cargo fmt -p <crate>`", all_rules)
         report = text[text.index("## Report format"):]
         for sub in ("### all", "### file", "### message"):
@@ -50,7 +50,8 @@ class BundleFiles(unittest.TestCase):
     def test_speed_yaml_has_a_nested_tree_block_and_no_top_level_leak(self):
         table = yaml.safe_load((WORKFLOW / "speed.yaml").read_text(encoding="utf-8"))
         self.assertEqual(table["tree"], {
-            "floor_gb": 15, "max_live_branches": 4, "seed_gb_per_layer": 8,
+            "floor_gb": 15, "max_live_branches": 4, "max_live_branches_global": 4, "max_live_leaves": 4,
+            "seed_gb_per_layer": 8,
             "lock_wait_minutes": 10, "stale_minutes": 30, "report_max_lines": 60})
         for leaked in ("floor_gb", "max_depth", "stale_minutes"):
             self.assertNotIn(leaked, table)
@@ -91,6 +92,22 @@ class Config(TreeCase):
             (15, 4, 8, 10, 30, 60))
         self.assertEqual((cfg["worktrees_dir"], cfg["links"], cfg["heavy"], cfg["base_branch"]),
                          (".nucleos/worktrees", [], None, "master"))
+
+    def test_max_live_branches_global_is_accepted_and_defaults_to_4(self):
+        self.assertEqual(ts.load_config()["max_live_branches_global"], 4)
+        (self.root / ".nucleos" / "workflow" / "speed.yaml").write_text(
+            "tree:\n  max_live_branches_global: 6\n", encoding="utf-8")
+        self.assertEqual(ts.load_config()["max_live_branches_global"], 6)
+
+    def test_max_live_leaves_is_accepted_defaults_to_4_and_refuses_bad_values(self):
+        speed = self.root / ".nucleos" / "workflow" / "speed.yaml"
+        self.assertEqual(ts.load_config()["max_live_leaves"], 4)
+        speed.write_text("tree:\n  max_live_leaves: 7\n", encoding="utf-8")
+        self.assertEqual(ts.load_config()["max_live_leaves"], 7)
+        for bad in ("-1", "many"):
+            speed.write_text(f"tree:\n  max_live_leaves: {bad}\n", encoding="utf-8")
+            with self.assertRaises(ts.TreeError):
+                ts.load_config()
 
     def test_speed_yaml_and_project_yaml_layer_over_the_defaults(self):
         (self.root / ".nucleos" / "workflow" / "speed.yaml").write_text(
