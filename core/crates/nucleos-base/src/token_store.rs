@@ -1,14 +1,14 @@
 //! Where the daemon's own token lives: the one place that decides it.
 //!
 //! The default is the system credential store (Windows Credential Manager, the macOS login
-//! Keychain, the Secret Service on Linux), service `nucleos`, key `daemon-token` — unchanged from
-//! before this module existed. Two things can move it:
+//! Keychain, the Secret Service on Linux), service `nucleos`, key `daemon-token`. Two things can move
+//! it:
 //!
 //! - `NUCLEOS_TOKEN_STORE=file` keeps the token in `<data dir>/daemon-token` instead: a file
 //!   created `0600` on unix, written atomically, read back trimmed. Opt-in, for headless, SSH and
 //!   CI machines (where no keychain is unlocked) and for test instances.
 //! - `NUCLEOS_DATA_DIR` naming a directory other than the platform default scopes the credential
-//!   store item to that directory (`daemon-token@<hash>`), so a second instance no longer reads and
+//!   store item to that directory (`daemon-token@<hash>`), so a second instance never reads or
 //!   overwrites the primary's token. The default data dir keeps the exact key `daemon-token`.
 //!
 //! Any other value of `NUCLEOS_TOKEN_STORE` is refused with a sentence rather than silently falling
