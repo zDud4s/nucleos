@@ -1305,7 +1305,8 @@ mod tests {
             .map(|a| match &a.action {
                 contract::OutAction::Send { id, .. }
                 | contract::OutAction::Edit { id, .. }
-                | contract::OutAction::AnswerAction { id, .. } => *id,
+                | contract::OutAction::AnswerAction { id, .. }
+                | contract::OutAction::CreateTopic { id, .. } => *id,
             })
             .collect()
     }
