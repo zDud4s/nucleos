@@ -955,6 +955,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn route_media_above_axums_2_mb_default_is_accepted_under_the_manifest_limit() {
+        let (state, _dir) = state_with_root().await;
+        let key = route_key(&state, "telegram").await;
+        let size = 3 * 1024 * 1024;
+        assert!(size < registry::by_id("telegram").unwrap().max_media_bytes);
+        let (status, _, body) = call(
+            &state,
+            &key,
+            "POST",
+            "/channels/telegram/media",
+            Some("application/pdf"),
+            vec![0; size],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(answer["media_id"].as_str().unwrap().starts_with("m_"));
+    }
+
+    #[tokio::test]
     async fn route_media_with_a_mime_parameter_is_a_400() {
         let (state, _dir) = state_with_root().await;
         let key = route_key(&state, "fake").await;
