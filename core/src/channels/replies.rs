@@ -128,7 +128,8 @@ async fn enqueue_text(
 }
 
 /// Registers the turn (`acked_at`) and, only if the row is new, enqueues the "working" ack inside
-/// the caller's transaction. `true` when this call inserted the row.
+/// the caller's transaction. `true` when this call inserted the row. A spontaneous turn
+/// (`origin = 'task'`) is never registered, whoever calls (§6.6 excludes it).
 async fn ack_row(
     conn: &mut SqliteConnection,
     key: &contract::ConversationKey,
@@ -137,12 +138,15 @@ async fn ack_row(
 ) -> sqlx::Result<bool> {
     let inserted = sqlx::query(
         "INSERT INTO channel_turn_replies (run_id, channel, conversation, acked_at) \
-         VALUES (?, ?, ?, ?) ON CONFLICT (run_id) DO NOTHING",
+         SELECT ?, ?, ?, ? \
+         WHERE NOT EXISTS (SELECT 1 FROM runs WHERE id = ? AND origin = 'task') \
+         ON CONFLICT (run_id) DO NOTHING",
     )
     .bind(run_id)
     .bind(key.channel)
     .bind(&key.reference)
     .bind(stamp(now))
+    .bind(run_id)
     .execute(&mut *conn)
     .await?
     .rows_affected()
@@ -1056,6 +1060,17 @@ mod tests {
                 strings::render(&Text::Working { turn: run }),
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn turn_started_ignores_task_runs() {
+        let state = live_state().await;
+        let run = insert_run(&state.pool, "telegram:77", "running", Some("task"), None).await;
+
+        turn_started(&state, run, "telegram:77").await;
+
+        assert!(reply_rows(&state.pool).await.is_empty());
+        assert!(outbox_rows(&state.pool).await.is_empty());
     }
 
     #[tokio::test]
