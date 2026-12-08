@@ -86,11 +86,13 @@ async fn seed_leaf_run(state: &AppState) -> i64 {
     run_id
 }
 
-async fn read(state: &AppState, run_id: i64) -> PreToolUseAnswer {
+/// Each call names its own file: three reads of one (path, offset) would be D1 THRASH, whose
+/// advisory reads its mode and records a row, which is a loop warning and not the cost of a read.
+async fn read(state: &AppState, run_id: i64, file: &str) -> PreToolUseAnswer {
     let payload = PreToolUsePayload {
         run_id,
         tool_name: "Read".to_owned(),
-        tool_input: serde_json::json!({ "file_path": "C:\\work\\repo\\src\\lib.rs" }),
+        tool_input: serde_json::json!({ "file_path": format!("C:\\work\\repo\\src\\{file}") }),
         agent_id: None,
         agent_type: None,
         subagent: false,
@@ -111,7 +113,7 @@ async fn a_warm_read_costs_at_most_two_statements() {
     let state = crate::channels::testkit::state().await;
     let run_id = seed_leaf_run(&state).await;
     // The cold call fills the cache (and the throttled heartbeat); it is not what F2 bounds.
-    assert_eq!(read(&state, run_id).await.decision.decision, "allow");
+    assert_eq!(read(&state, run_id, "cold.rs").await.decision.decision, "allow");
 
     for call in 0..2 {
         let probe = tracing::info_span!(PROBE);
@@ -119,7 +121,8 @@ async fn a_warm_read_costs_at_most_two_statements() {
             .id()
             .expect("the counting subscriber must be the global one")
             .into_u64();
-        let answer = read(&state, run_id).instrument(probe.clone()).await;
+        let answer = read(&state, run_id, &format!("warm{call}.rs"))
+            .instrument(probe.clone()).await;
         assert_eq!(
             answer.decision.decision, "allow",
             "warm read {call}: {}",
