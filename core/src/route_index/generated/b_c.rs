@@ -676,6 +676,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_concurrency",
     },
     RouteEntry {
+        method: "GET",
+        path: "/concurrency/capacity",
+        purpose: "Each concurrency number's mode and live value (`capacity_auto`), and why.",
+        body: Body::None,
+        handler: "get_capacity",
+    },
+    RouteEntry {
         method: "POST",
         path: "/concurrency/waves",
         purpose: "A controller's wave asks here for the slots its workers will hold, keeps them by renewing, and gives them back.",
