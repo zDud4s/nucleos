@@ -761,7 +761,9 @@ mod tests {
         let help = strings::render(&Text::Help);
         let mut named = Vec::new();
         for line in help.lines().skip(1) {
-            let (form, _) = line.split_once(" - ").expect("a help line is `form - meaning`");
+            let (form, _) = line
+                .split_once(" - ")
+                .expect("a help line is `form - meaning`");
             let typed: Vec<&str> = form
                 .split_whitespace()
                 .map(|word| match word {
