@@ -404,6 +404,7 @@ the contract, not a snapshot.
 | `devtime/rules/fixture.rs` | Tests only: compact session-script DSL that builds devtime rows, spans and rule facts. |
 | `devtime/rules/pass.rs` | The per-cycle development-time rules pass. |
 | `devtime/rules/project.rs` | Projection of findings onto spans and attempts. |
+| `devtime/scan.rs` | Transcript keys for `devtime_files`: `path_key` (re-exported as `devtime::path_key`), the mtime text and the unchanged-file check that lets a cycle skip a transcript. Writes nothing. |
 | `devtime/store.rs` | Parent of `devtime/store/`. The devtime tables' only SQL: files/offsets, cwd map, sessions, turns, messages (usage deduped by message id), attempts, spans, markers, ingest status. Knows no transcript format and no lane rule. Also the rule engine's tables (migration 0171): findings, attempt marks, turn stats and the owner's feedback. |
 | `devtime/store/agent_attempts.rs` | Metric 10's read: agent attempts whose start falls in a half-open window, with their outcome, background status, mark verdict and duration, for one project or all; selects no id. Read-only. |
 | `devtime/store/attempt_failures.rs` | Metric 7's read: the window's tool attempts grouped by tool, program, outcome and failure class (background failures from `bg_status`), scoped through `devtime_sessions`. Read-only. |
@@ -1051,6 +1052,8 @@ the contract, not a snapshot.
 | `tree_job/fix_prompt.rs` | The prompt of a gate-fix relaunch: the findings of a branch's last red gate and the suffix that tells the node what to do about them (a formatter failure gets its `cargo fmt` command). |
 | `tree_job/gate.rs` | The production gate of a tree branch: at most one verify ticket per branch and HEAD, remembered on the branch and read or awaited by the next gate instead of submitting again. |
 | `tree_job/gate_preexisting.rs` | A red that is not the branch's: its groups are already red on the base and nothing in it names a file the branch changed, so no fix relaunch is spent on it. |
+| `tree_job/gate_queue.rs` | Admission of tree gates: at most `max_inflight` branches have a gate in progress; the rest wait with no process alive, ordered by priority with ageing. |
+| `tree_job/gate_queue_tests.rs` | Test-only: tests for the gate admission queue (`gate_queue.rs`). |
 | `tree_job/gate_summary.rs` | What the owner's inbox shows about a stopped branch: the failing lines of a gate log (taken from the whole log, not its tail) and the reason a node gave for stopping (taken from its report). |
 | `tree_job/gate_tests.rs` | Test-only: tests for the per-branch gate ticket dedupe (`gate.rs`). |
 | `tree_job/ghosts.rs` | The branches a refused start left behind: `is_ghost_of` (PURE), `same_shape`, and `clear_ghosts`, which takes them out of the way of a later start by the same caller. |
