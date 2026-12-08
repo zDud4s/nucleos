@@ -42,8 +42,8 @@ use rows::{
 /// at length where it made the same choice: a file a person is meant to open, read and edit is the
 /// opposite kind of thing to a database.
 ///
-/// And not `.ai/council.yaml`: the workflow state dir (and the legacy `.ai/`) lives inside one
-/// checkout, so the roster would exist only per worktree. The directory is
+/// And not `.ai/council.yaml`: the workflow state dir (like the retired `.ai/` layout) lives
+/// inside one checkout, so the roster would exist only per worktree. The directory is
 /// [`crate::machine_config::root`].
 pub fn config_path() -> Option<PathBuf> {
     crate::machine_config::root().map(|root| root.join(crate::machine_config::COUNCIL_FILE))
@@ -2407,9 +2407,9 @@ mod tests {
 
     /// The roster is the product's file, so it sits where the workflow library sits.
     ///
-    /// This asserts the absence as hard as the presence. The workflow state dir (and the
-    /// legacy `.ai/`) is inside one checkout, and a daemon that reads its roster from there has a
-    /// different council per working copy and none at all when started from anywhere else. A
+    /// This asserts the absence as hard as the presence. The workflow state dir (like the
+    /// retired `.ai/` layout) is inside one checkout, and a daemon that reads its roster from there
+    /// has a different council per working copy and none at all when started from anywhere else. A
     /// refactor that reaches for a repo-relative path fails here.
     #[test]
     fn the_roster_lives_beside_the_workflow_library_and_not_in_ai() {
