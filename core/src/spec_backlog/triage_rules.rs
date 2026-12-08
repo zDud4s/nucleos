@@ -21,6 +21,7 @@ use sqlx::SqlitePool;
 
 use super::dep_path;
 use super::model::SpecStatus;
+use super::orphan_decision;
 use super::stale_park_landed;
 use super::store::{StoreError, normalize_question};
 use crate::tree_job::branch_dropped;
@@ -38,6 +39,7 @@ pub enum Reason {
     DependencyResolved,
     BranchDropped,
     TreeWorkLanded,
+    OrphanDecision,
 }
 
 impl Reason {
@@ -53,6 +55,7 @@ impl Reason {
             Reason::DependencyResolved => "dependency_resolved",
             Reason::BranchDropped => "branch_dropped",
             Reason::TreeWorkLanded => "tree_work_landed",
+            Reason::OrphanDecision => "orphan_decision",
         }
     }
 
@@ -291,6 +294,9 @@ pub async fn run_rules(pool: &SqlitePool, backlog_cleanup: bool) -> Result<RunRe
         // Before the stale park dedup, so no copy is closed pointing at a keeper closed here.
         for _ in 0..stale_park_landed::close_landed(pool, &report.run_id).await? {
             report.closed(Reason::TreeWorkLanded);
+        }
+        for _ in 0..orphan_decision::close_orphans(pool, &report.run_id).await? {
+            report.closed(Reason::OrphanDecision);
         }
         triage_decisions(pool, backlog_cleanup, &mut report).await?;
     }

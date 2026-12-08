@@ -227,6 +227,63 @@ mod tests {
         );
     }
 
+    /// The retry half of "one row that fails": the row left behind is not abandoned, the next tick
+    /// delivers it once whatever refused it is gone. The cursor is the row's state, not memory.
+    #[tokio::test]
+    async fn a_failed_delivery_goes_out_on_the_next_flush() {
+        let pool = test_pool().await;
+        book_around_now(&pool).await;
+        deliver_or_defer(&pool, "email_urgent", "poison")
+            .await
+            .expect("the hold to succeed");
+        sqlx::query(
+            "CREATE TRIGGER refuse_poison BEFORE INSERT ON feed
+             WHEN NEW.summary = 'poison' BEGIN SELECT RAISE(ABORT, 'poison'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM calendar_events")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(flush_due(&pool).await.expect("the first flush"), 0);
+        assert_eq!(undelivered_count(&pool).await, 1);
+
+        sqlx::query("DROP TRIGGER refuse_poison")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(flush_due(&pool).await.expect("the retry"), 1);
+        assert_eq!(feed_count(&pool).await, 1);
+        assert_eq!(undelivered_count(&pool).await, 0);
+    }
+
+    /// D13 seen from the caller: a calendar that cannot be read answers "free", so the notification
+    /// is written now instead of being held behind a busy check that will never succeed.
+    #[tokio::test]
+    async fn an_unreadable_calendar_still_delivers_the_notification() {
+        let pool = test_pool().await;
+        sqlx::query("DROP TABLE calendar_exceptions")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE calendar_events")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let delivered = deliver_or_defer(&pool, "email_urgent", "the roof is on fire")
+            .await
+            .expect("the write to succeed");
+
+        assert!(delivered, "a read error must notify, never hold");
+        assert_eq!(feed_count(&pool).await, 1);
+        assert_eq!(undelivered_count(&pool).await, 0);
+    }
+
     #[tokio::test]
     async fn a_free_calendar_writes_the_feed_row_immediately() {
         let pool = test_pool().await;
