@@ -779,7 +779,9 @@ if [ "$target" = shell ] || [ "$target" = all ]; then
     # the default. On a loaded enough machine the cap is not enough, so `run` retries `shell: test`
     # once with two workers when those timeouts are the only errors (`vitest_only_start_timeouts`).
     if [ -z "${VITEST_MAX_WORKERS:-}" ]; then
-      cores="$(nproc 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")"
+      # macOS has no `nproc` (coreutils is not in the base system); `sysctl -n hw.ncpu` is its own
+      # count. Windows Git Bash and Linux keep `nproc`, then NUMBER_OF_PROCESSORS, then 4.
+      cores="$(nproc 2>/dev/null || { [ "$(uname -s 2>/dev/null)" = Darwin ] && sysctl -n hw.ncpu 2>/dev/null; } || echo "${NUMBER_OF_PROCESSORS:-4}")"
       w=$((cores / 4)); [ "$w" -lt 2 ] && w=2; [ "$w" -gt 8 ] && w=8
       export VITEST_MAX_WORKERS="$w"
     fi
