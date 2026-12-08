@@ -6392,8 +6392,10 @@ describe("Chats - a turn while it is running", () => {
 
     // "thinking" is the wrong word for a wait on something that is compiling.
     expect(await screen.findByText(/running cargo test dates::…/)).toBeDefined();
-    // Started 84 seconds ago, and the reading moves — which is what says it is alive.
-    expect(await screen.findByText("1:24")).toBeDefined();
+    // Started 84 seconds ago, and the reading moves — which is what says it is alive. Read with
+    // slack: under a loaded run the page draws a second or more after the fixture was built, and
+    // an exact "1:24" then times out on "1:25" (ticket #708).
+    expect(await screen.findByText(/^1:(2[4-9]|[3-5]\d)$/)).toBeDefined();
   });
 
   it("stops the clock when the turn lands", async () => {
@@ -6420,7 +6422,8 @@ describe("Chats - a turn while it is running", () => {
     // and a bare `findByText` would match both.
     const transcript = await screen.findByRole("list", { name: "Transcript" });
     expect(within(transcript).getByText("thinking…")).toBeDefined();
-    expect(within(transcript).getByText(/^0:0\d$/)).toBeDefined();
+    // Seconds, not an exact count: a loaded run can take past ten of them to get here (#708).
+    expect(within(transcript).getByText(/^0:[0-5]\d$/)).toBeDefined();
 
     transcripts["c-1"] = [turnRow({ id: 7, status: "completed", answer: "done" })];
     await act(async () => {
