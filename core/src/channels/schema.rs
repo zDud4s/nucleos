@@ -1,5 +1,4 @@
-//! Schema checks of the channel tables (test-only): migrations 0220-0227, 0230 and 0237 create what
-//! D.17 says,
+//! Schema checks of the channel tables (test-only): migrations 0220-0227, 0230 and 0237 create,
 //! with the indexes and CHECKs the rest of the hub leans on.
 
 use sqlx::SqlitePool;

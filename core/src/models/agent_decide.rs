@@ -21,7 +21,7 @@ use super::agent_route::{
     escalate, head_chars, rung_of_model_id,
 };
 use super::agent_spawns::{NewSpawn, recent_failures, record_spawn};
-use super::route_advice::{Mode, Router, Surface, TASK_CHARS};
+use super::route_advice::{FABLE_GLOB, Mode, Router, Surface, TASK_CHARS};
 use crate::router_client::RouteRequest;
 
 /// How far back a failed spawn of the same task still counts toward escalation.
@@ -78,6 +78,19 @@ struct Advice {
     decision_id: String,
 }
 
+/// The router request for a subagent spawn. Fable is always excluded: the Agent tool accepts only
+/// `haiku|sonnet|opus`, and subagent spawns are never an orchestration stage.
+fn agent_route_request(task: String, failed: &[Rung]) -> RouteRequest {
+    RouteRequest {
+        task,
+        runners: vec!["claude".to_owned()],
+        models: vec!["claude-*".to_owned()],
+        failed: failed.iter().map(|r| r.as_alias().to_owned()).collect(),
+        exclude: vec![FABLE_GLOB.to_owned()],
+        ..RouteRequest::default()
+    }
+}
+
 /// Asks the router for a model inside the Claude families. `None` on any failure, a slow answer,
 /// or a model the Agent tool would not accept.
 async fn ask_router(router: &Router, req: &AgentModelRequest, failed: &[Rung]) -> Option<Advice> {
@@ -85,13 +98,7 @@ async fn ask_router(router: &Router, req: &AgentModelRequest, failed: &[Rung]) -
     if task.trim().is_empty() {
         return None;
     }
-    let request = RouteRequest {
-        task,
-        runners: vec!["claude".to_owned()],
-        models: vec!["claude-*".to_owned()],
-        failed: failed.iter().map(|r| r.as_alias().to_owned()).collect(),
-        ..RouteRequest::default()
-    };
+    let request = agent_route_request(task, failed);
     let ceiling = Duration::from_millis(router.config.timeout_ms);
     let advice = match tokio::time::timeout(ceiling, router.client.route(&request)).await {
         Ok(Ok(advice)) => advice,
@@ -212,6 +219,14 @@ mod tests {
             models: vec!["claude-*".into()],
         };
         Some(Arc::new(Router::new(config, primary, Vec::new())))
+    }
+
+    #[test]
+    fn the_router_request_for_a_spawn_excludes_fable() {
+        let sent = agent_route_request("task".into(), &[Rung::Haiku]);
+        assert_eq!(sent.exclude, vec!["*fable*".to_owned()]);
+        assert_eq!(sent.runners, vec!["claude".to_owned()]);
+        assert_eq!(sent.failed, vec!["haiku".to_owned()]);
     }
 
     fn advice(model: &str) -> serde_json::Value {

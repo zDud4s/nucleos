@@ -10,6 +10,8 @@ Black-box: `scripts/heavy.py` runs as a subprocess against a throwaway NUCLEOS_H
 written into the temp dir. Its behaviour comes from the environment:
 
     FAKECARGO_PRE      seconds to sleep before anything is printed (the "compile")
+    FAKECARGO_GATE     optional path: after that sleep, the "compile" also lasts until this file
+                       exists (exit 3 if not there within FAKECARGO_GATE_TIMEOUT seconds)
     FAKECARGO_RUNNING  the `Running ...` line to print (empty: print none)
     FAKECARGO_POST     seconds to sleep afterwards (the "tests")
     FAKECARGO_STOP     optional path: the post-sleep ends early once that file exists
@@ -36,6 +38,12 @@ PROBE = {"logical": 12, "total_mb": 16000, "avail_mb": 8000, "busy_cores": 2}
 # Matches heavy._RUNNING_BIN: `Running ... (<path>/<name>-<16 hex>[.exe])`.
 RUNNING_LINE = ("     Running unittests src/main.rs "
                 "(target/debug/deps/fakecrate-0123456789abcdef.exe)")
+# Handshake test: how long the fake cargo holds its gate before giving up, and how long each step
+# may take on a loaded machine. Both only bound a broken run; a passing one never waits them out.
+GATE_TIMEOUT_S = 300
+STEP_TIMEOUT_S = 120
+# How long the second request is kept queued before the gate opens: a floor for its wait.
+QUEUED_HOLD_S = 1.5
 
 FAKE_CARGO = '''\
 import os
@@ -43,6 +51,14 @@ import sys
 import time
 
 time.sleep(float(os.environ.get("FAKECARGO_PRE") or 0))
+gate = os.environ.get("FAKECARGO_GATE") or ""
+if gate:
+    give_up = time.time() + float(os.environ["FAKECARGO_GATE_TIMEOUT"])
+    while not os.path.exists(gate):
+        if time.time() > give_up:
+            print("fake cargo: the gate never appeared", flush=True)
+            sys.exit(3)
+        time.sleep(0.05)
 running = os.environ.get("FAKECARGO_RUNNING") or ""
 if running:
     print(running, flush=True)
@@ -190,50 +206,67 @@ class PhaseDrop(Base):
             self.assertNotIn("weight_drop_s", row, row)
             self.assertEqual(row["weight"], 2)
 
+    def wait_until(self, cond, alive: subprocess.Popen, what: str) -> None:
+        """Poll `cond` while `alive` runs, for at most STEP_TIMEOUT_S."""
+        end = time.time() + STEP_TIMEOUT_S
+        while not cond():
+            self.assertIsNone(alive.poll(), f"the process ended while waiting for {what}")
+            self.assertLess(time.time(), end, f"timed out waiting for {what}")
+            time.sleep(0.05)
+
+    def is_queued(self, pid: int) -> bool:
+        return any(f.name.endswith(f"-{pid}") for f in (self.state / "queue").glob("*"))
+
     def test_queued_request_admitted_after_drop(self) -> None:
         # Capacity 3: one weight-2 run leaves no room for a second (2 + 2 > 3), but once the
         # first has dropped to 1 the second fits (1 + 2 <= 3) without waiting for it to end.
+        # The first run's "compile" lasts until the gate file exists, and the gate is written
+        # only after the second has been seen queued, so no step races a fixed sleep.
+        gate = Path(self.tmp) / "finish-compile"
         stop = Path(self.tmp) / "stop-first"
         first = self.start(self.env(
-            3, FAKECARGO_PRE="3", FAKECARGO_RUNNING=RUNNING_LINE, FAKECARGO_POST="60",
-            FAKECARGO_STOP=str(stop)))
-        deadline = time.time() + 30
-        while time.time() < deadline and self.held_weight(first.pid) is None:
-            self.assertIsNone(first.poll(), "the first run ended before it was admitted")
-            time.sleep(0.05)
-        self.assertEqual(self.held_weight(first.pid), 2)
-        second = self.start(self.env(
-            3, FAKECARGO_PRE="0", FAKECARGO_RUNNING="", FAKECARGO_POST="0"), wait_max="30")
-        # It queues behind the first run (the first is still in its compile phase).
-        queued = False
-        while time.time() < deadline and second.poll() is None:
-            if any(f.name.endswith(f"-{second.pid}") for f in (self.state / "queue").glob("*")):
-                queued = True
-                break
-            time.sleep(0.05)
-        self.assertTrue(queued, "the second request never queued")
+            3, FAKECARGO_GATE=str(gate), FAKECARGO_GATE_TIMEOUT=str(GATE_TIMEOUT_S),
+            FAKECARGO_RUNNING=RUNNING_LINE, FAKECARGO_POST=str(GATE_TIMEOUT_S),
+            FAKECARGO_STOP=str(stop)), wait_max=str(STEP_TIMEOUT_S))
         try:
-            out, err = second.communicate(timeout=45)
+            self.wait_until(lambda: self.held_weight(first.pid) == 2, first,
+                            "the first run to be admitted at weight 2")
+            second = self.start(self.env(
+                3, FAKECARGO_PRE="0", FAKECARGO_RUNNING="", FAKECARGO_POST="0"),
+                wait_max=str(STEP_TIMEOUT_S))
+            self.wait_until(lambda: self.is_queued(second.pid), second,
+                            "the second request to queue")
+            # It stays queued for as long as the first is compiling.
+            time.sleep(QUEUED_HOLD_S)
+            self.assertIsNone(second.poll(), "the second run did not wait for the drop")
+            self.assertTrue(self.is_queued(second.pid), "the second request left the queue")
+            self.assertFalse((self.state / "held" / str(second.pid)).exists(),
+                             "the second request was admitted beside a weight-2 holder")
+            gate.write_text("go", encoding="utf-8")  # the first "compile" ends now
+            out, err = second.communicate(timeout=STEP_TIMEOUT_S)
             self.assertEqual(
                 second.returncode, 0,
                 f"the queued request was not admitted after the drop: {out}{err}")
+            # Admitted and finished with the first still running, at its dropped weight.
             self.assertIsNone(first.poll(), "the first run ended before the second was admitted")
+            self.wait_until(lambda: self.held_weight(first.pid) == 1, first,
+                            "the first run to be held at weight 1")
         finally:
+            gate.write_text("go", encoding="utf-8")
             stop.write_text("go", encoding="utf-8")  # let the first run finish
-        out1, err1 = first.communicate(timeout=60)
+        out1, err1 = first.communicate(timeout=STEP_TIMEOUT_S)
         self.assertEqual(first.returncode, 0, out1 + err1)
         rows = self.log_rows()
         self.assertEqual(len(rows), 2, rows)
-        # The second one waited for the first one's drop (>= ~2 s of its 3 s compile phase);
-        # the first was admitted at once.
         # Identify the rows by the drop, not by a wait clock: under load the first one's own
-        # admission can also take > 0.5 s.
+        # admission can take any amount of time.
         dropped = [r for r in rows if "weight_drop_s" in r]
         self.assertEqual(len(dropped), 1, rows)
         later = [r for r in rows if "weight_drop_s" not in r]
         self.assertEqual(len(later), 1, rows)
+        # The second's wait clock started before its queue entry appeared and ran on past the
+        # gate, so it covers QUEUED_HOLD_S however slow the machine is.
         self.assertGreater(later[0]["wait_token_s"], 1.0, rows)
-        self.assertGreater(later[0]["wait_token_s"], dropped[0]["wait_token_s"], rows)
 
 
 if __name__ == "__main__":

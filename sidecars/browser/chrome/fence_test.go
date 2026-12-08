@@ -16,9 +16,8 @@ import (
 
 // waitForCall polls until the driver makes a call, or gives up.
 //
-// Polling rather than a channel because the assertion that matters is "an answer arrived at all":
-// the failure this whole file exists to catch is a paused request nobody answers, and a test that
-// blocked on a channel for ever would report it as a hung suite rather than a named failure.
+// Polling rather than a channel: a paused request nobody answers must surface as a named failure,
+// not a hung suite.
 func waitForCall(t *testing.T, fake *cdptest.Browser, method string) cdptest.Call {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -63,12 +62,9 @@ func requestStage(url, method, resourceType string, headers map[string]any) map[
 	}
 }
 
-// TestTheFenceAnswersEveryPausedRequest is the eight gate tests' shape at the unit level, and the
-// control §11 demands is built into it rather than bolted on: EVERY case asserts that an answer
-// happened, so a case that expects a block cannot pass by the request being silently dropped.
-//
-// The spike produced a false PASS exactly this way — a paused favicon nobody answered wedged the
-// renderer, and "the page did not load" looked like the fence working.
+// TestTheFenceAnswersEveryPausedRequest: EVERY case asserts that an answer happened, so a case
+// that expects a block cannot pass by the request being silently dropped, which wedges the renderer
+// and looks like the fence working.
 func TestTheFenceAnswersEveryPausedRequest(t *testing.T) {
 	project := fence.Policy{Profile: fence.Project, Origins: []string{"https://example.org"}}
 	ephemeral := fence.Policy{Profile: fence.Ephemeral}
@@ -97,7 +93,7 @@ func TestTheFenceAnswersEveryPausedRequest(t *testing.T) {
 			blocked: true,
 		},
 		{
-			name:   "an off-list sub-resource passes: spec §5.5 is about documents",
+			name:   "an off-list sub-resource passes: the allowlist is about documents",
 			policy: project,
 			paused: requestStage("https://cdn.example.net/app.js", "GET", "Script", nil),
 		},
@@ -172,9 +168,8 @@ func TestTheFenceAnswersEveryPausedRequest(t *testing.T) {
 
 // TestAnUnansweredContinueBecomesAFailure is the anti-wedge rule with the browser fighting back.
 //
-// If continueRequest is rejected and the driver just returns, the request stays paused for ever and
-// the renderer hangs. That state is indistinguishable from a blocked page, which is precisely how a
-// broken fence passes a test suite.
+// If continueRequest is rejected and the driver just returns, the request stays paused and the
+// renderer hangs, indistinguishable from a blocked page.
 func TestAnUnansweredContinueBecomesAFailure(t *testing.T) {
 	fake, conn := dial(t)
 	fake.Handle("Fetch.continueRequest", func(cdptest.Call) (any, error) {
@@ -228,9 +223,8 @@ func TestADocumentResponseCarriesTheFence(t *testing.T) {
 	}
 }
 
-// TestASubresourceResponseIsNotInterceptedTwice. The control for the case above: if every resource
-// asked for a response stage, the fence would double the cost of every page load for a check that
-// cannot fire on a stylesheet.
+// TestASubresourceResponseIsNotInterceptedTwice. The control for the case above: a response stage
+// on every resource would double the cost of each page load.
 func TestASubresourceResponseIsNotInterceptedTwice(t *testing.T) {
 	fake, conn := dial(t)
 	if _, err := Connect(context.Background(), conn, projectPolicy()); err != nil {
@@ -248,7 +242,7 @@ func TestASubresourceResponseIsNotInterceptedTwice(t *testing.T) {
 	}
 }
 
-// TestADownloadIsRefusedAtTheResponse — spec §11, test 8.
+// TestADownloadIsRefusedAtTheResponse.
 func TestADownloadIsRefusedAtTheResponse(t *testing.T) {
 	fake, conn := dial(t)
 	if _, err := Connect(context.Background(), conn, projectPolicy()); err != nil {
@@ -287,7 +281,7 @@ func TestDownloadsAreDeniedAtTheBrowser(t *testing.T) {
 	}
 }
 
-// TestAFenceWithNoPolicyRefusesToProduceADriver. Spec §6.2a applied to configuration: a fence
+// TestAFenceWithNoPolicyRefusesToProduceADriver. The same rule applied to configuration: a fence
 // enforcing a default is a fence nobody chose.
 func TestAFenceWithNoPolicyRefusesToProduceADriver(t *testing.T) {
 	fake, conn := dial(t)
@@ -316,8 +310,8 @@ func TestDownloadDenialFailingRefusesToProduceADriver(t *testing.T) {
 	}
 }
 
-// TestAPopupIsClosedAndReported — spec §11, test 4. The popup is found by openerId, and the driver
-// closes it rather than watching it: a headless popup is invisible by construction (§4.1).
+// TestAPopupIsClosedAndReported. The popup is found by openerId, and the driver
+// closes it rather than watching it: a headless popup is invisible by construction.
 func TestAPopupIsClosedAndReported(t *testing.T) {
 	fake, conn := dial(t)
 	autoAttachOnCreate(fake)
@@ -352,8 +346,8 @@ func TestAPopupIsClosedAndReported(t *testing.T) {
 	}
 }
 
-// TestActReportsWhatTheFenceStopped is spec §6.2's second half — "o act que o causou responde ao
-// agente" — and the reason Act pays for a settle window.
+// TestActReportsWhatTheFenceStopped checks that the act that caused it answers to the
+// agent, and is the reason Act pays for a settle window.
 func TestActReportsWhatTheFenceStopped(t *testing.T) {
 	fake, conn := dial(t)
 	autoAttachOnCreate(fake)
@@ -429,7 +423,7 @@ func TestAnActThatCausesNothingIsDone(t *testing.T) {
 	}
 }
 
-// TestOpenReportsTheUrlItLandedOn. Spec §5.3 decides on the requested url AND the final one, so a
+// TestOpenReportsTheUrlItLandedOn. The decision is made on the requested url AND the final one, so a
 // driver that echoed the request back would make that decision impossible.
 func TestOpenReportsTheUrlItLandedOn(t *testing.T) {
 	fake, conn := dial(t)
@@ -455,11 +449,9 @@ func TestOpenReportsTheUrlItLandedOn(t *testing.T) {
 func TestOpenReportsARefusedNavigationAsAValue(t *testing.T) {
 	fake, conn := dial(t)
 	autoAttachOnCreate(fake)
-	// The paused request is raised BY the navigation, not beside it on a timer. An earlier version
-	// of this test emitted it from a goroutine 20ms in and passed most of the time: under -race the
-	// refusal sometimes landed before Open had counted, and was invisible by construction. The
-	// ordering is the thing under test, so the test has to reproduce the causality rather than
-	// approximate it with a sleep.
+	// The paused request is raised BY the navigation, not beside it on a timer: under -race a timed
+	// refusal could land before Open had counted. The ordering is under test, so reproduce the
+	// causality rather than approximate it with a sleep.
 	fake.Handle("Page.navigate", func(cdptest.Call) (any, error) {
 		pauseRequest(fake, "S1", requestStage("https://evil.example.net/", "GET", "Document", nil))
 		return map[string]any{"frameId": "F1", "errorText": "net::ERR_BLOCKED_BY_CLIENT"}, nil

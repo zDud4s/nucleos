@@ -43,8 +43,7 @@ type Message struct {
 	// why it is never read on its own — see IsTopicMessage.
 	MessageThreadID int64 `json:"message_thread_id"`
 	// IsTopicMessage is Telegram saying this really is a forum topic. Reading MessageThreadID
-	// without it would give every reply chain in an ordinary group a key of its own, and on the day
-	// that ships every one of those conversations loses its session.
+	// without it would give every reply chain in an ordinary group a key of its own and split its session.
 	IsTopicMessage bool `json:"is_topic_message"`
 	// Date is when Telegram received the message, in unix seconds; 0 when absent.
 	Date int64 `json:"date"`
@@ -182,11 +181,8 @@ type Chat struct {
 
 // Destination is where a message goes: the chat, and the forum topic inside it when there is one.
 //
-// A struct rather than a second int64 parameter on every send. Two adjacent int64s is the signature
-// you transpose without the compiler noticing, and the symptom of transposing these two is a reply
-// delivered to a topic id used as a chat id — a 400 from Telegram at best, and at worst a message in
-// somewhere else entirely. It also keeps the ~forty call sites in `pipe` compiling unchanged: they
-// pass one value that already knows both halves.
+// A struct rather than a second int64 parameter on every send: two adjacent int64s are easy to
+// transpose without the compiler noticing, sending a reply to a topic id used as a chat id.
 //
 // A zero ThreadID means "no topic" and is omitted from the request rather than sent as 0, which
 // Telegram reads as a topic that does not exist.
@@ -217,6 +213,25 @@ func (d Destination) body() map[string]any {
 		request["message_thread_id"] = d.ThreadID
 	}
 	return request
+}
+
+// CreateForumTopic opens a topic in a forum supergroup and returns its message_thread_id, the
+// ThreadID a Destination needs to write into it.
+func (c *Client) CreateForumTopic(ctx context.Context, chatID int64, name string) (int64, error) {
+	raw, err := c.callContext(ctx, "createForumTopic", map[string]any{"chat_id": chatID, "name": name})
+	if err != nil {
+		return 0, err
+	}
+	var topic struct {
+		MessageThreadID int64 `json:"message_thread_id"`
+	}
+	if err := json.Unmarshal(raw, &topic); err != nil {
+		return 0, fmt.Errorf("decode telegram createForumTopic result: %w", err)
+	}
+	if topic.MessageThreadID == 0 {
+		return 0, errors.New("telegram createForumTopic result has no message_thread_id")
+	}
+	return topic.MessageThreadID, nil
 }
 
 type CallbackQuery struct {

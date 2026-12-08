@@ -1,14 +1,12 @@
 /// What the policy decided, and which rule decided it.
 ///
-/// The reason travels with the class because the class alone cannot be audited.
+/// The reason travels with the class so the class can be audited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decision {
     pub class: &'static str,
     /// The rule that decided the class, or `None` when the model's answer stood untouched.
     ///
-    /// This names the rule that DECIDED, not merely one that changed the value: a human pin is
-    /// reported even when it agrees with the model, because the pin is why the class is what it
-    /// is.
+    /// Names the rule that DECIDED: a human pin is reported even when it agrees with the model.
     pub rule: Option<&'static str>,
 }
 
@@ -19,10 +17,8 @@ pub const MUTE: &str = "mute";
 
 /// Whether a stored override is one this policy acts on.
 ///
-/// The `match` below falls through for anything else, so an unrecognised verdict in
-/// `contact_overrides` is not an error — it is a row that does nothing, silently, forever. That is
-/// the wrong place to discover a typo, so the write endpoint asks this question first and refuses;
-/// this function is what keeps the two ends from drifting apart.
+/// The `match` below ignores anything else, so an unrecognised verdict in `contact_overrides`
+/// would be a silent no-op row; the write endpoint asks this first and refuses.
 pub fn is_known_verdict(verdict: &str) -> bool {
     verdict == PIN || verdict == MUTE
 }
@@ -53,9 +49,7 @@ pub fn adjust(
         .copied()
         .find(|valid_class| *valid_class == model_class)
     else {
-        // Turning an unrecognised model answer into `noise` is the quietest thing this function
-        // does; naming it keeps the classifier's loudest failure from becoming its most invisible
-        // outcome.
+        // An unrecognised model answer becomes `noise`; name it so the failure stays visible.
         return Decision {
             class: "noise",
             rule: Some("unknown-class"),
@@ -260,8 +254,7 @@ mod tests {
     fn an_unknown_class_stops_being_silent() {
         let established = profile(2, false);
 
-        // This has its own test because turning an unrecognised answer into `noise` is the quietest
-        // thing this function does and the one most worth being able to see afterwards.
+        // An unrecognised answer becoming `noise` must stay visible afterwards.
         assert_eq!(
             adjust("panic", Some(&established), None),
             Decision {

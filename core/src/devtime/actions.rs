@@ -1,4 +1,4 @@
-//! The automatic actions' decision step (actions design spec, section 3). `decide_*` are pure
+//! The automatic actions' decision step. `decide_*` are pure
 //! functions: project state and config in, one [`Decision`] out, ready to be written to
 //! `devtime_shadow`. No message text is ever carried here: only ids, counts and milliseconds.
 
@@ -11,6 +11,9 @@ pub mod outcome;
 pub mod propose;
 pub mod report;
 pub mod rollback;
+pub mod router_outcome;
+pub mod run_end;
+pub mod summary;
 
 use crate::devtime::precision::{RulePrecision, action_eligible};
 
@@ -407,6 +410,12 @@ async fn write_decision(
         ("inject", "D6") => "inject.d6.v1",
         ("propose", "F1") => "propose.f1.v1",
         ("propose", "F2") => "propose.f2.v1",
+        ("inject", "D4") => "inject.d4.v1",
+        ("inject", "D5") => "inject.d5.v1",
+        ("propose", "E2") => "propose.e2.v1",
+        ("propose", "B6") => "propose.b6.v1",
+        ("propose", "B2") => "propose.b2.v1",
+        ("propose", "B3") => "propose.b3.v1",
         // No template in the closed catalogue: nothing to record.
         _ => return Ok(false),
     };

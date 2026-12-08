@@ -121,11 +121,13 @@ func Test_a_pushed_list_switches_to_per_account_readings_without_restart(t *test
 		t.Errorf("after shrinking, accounts = %+v", body.Accounts)
 	}
 
-	// An empty list is a real answer: no accounts, not a fall back to legacy.
+	// An empty list means "no accounts": the provider-wide readers run again, because the núcleo
+	// pushes an empty list when only the default accounts exist.
 	put(t, accounts, http.MethodPut, `{"accounts":[]}`)
 	_, body = doGet(t, quota, "")
-	if len(body.Accounts) != 0 || len(body.Providers) != 0 || cc != 1 {
-		t.Errorf("empty list: accounts=%d providers=%d claudeCalls=%d", len(body.Accounts), len(body.Providers), cc)
+	if len(body.Accounts) != 0 || len(body.Providers) != 2 || cc != 2 || xc != 2 {
+		t.Errorf("empty list: accounts=%d providers=%d claudeCalls=%d codexCalls=%d, want 0/2/2/2",
+			len(body.Accounts), len(body.Providers), cc, xc)
 	}
 }
 

@@ -1,7 +1,7 @@
 //! `GET /route/report`: a read-only account of what the local llm-router advised, set against what
 //! the daemon launched, so the owner can judge whether `shadow` is ready to become `apply`.
 //!
-//! A pure READ over the columns `route_advice::resolve` writes into `runs` (migration 0151). It
+//! A pure READ over the columns `route_advice::resolve` writes into `runs`. It
 //! writes nothing, holds no state and is windowed on the run's `created_at`. A run counts as
 //! passed when it ended `completed` and as failed on any ending that is not one (`failed`,
 //! `timed_out`, `interrupted`); a run still running, awaiting approval, cancelled or superseded is

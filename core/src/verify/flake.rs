@@ -1,9 +1,9 @@
 //! A red that is not the branch's although the base is green: a test that also failed in other
-//! worktrees in the last 24 hours, whose diffs do not touch the test's file (autonomy-trees spec,
-//! S5). It extends `inherit::inherited_red`, the one place a tree branch's gate asks "whose red is
-//! this?": the answer is the same `Inherited` verdict, quarantined for that gate only. A global
-//! ticket is opened per test so the flake is not forgotten. Only a branch's own gate asks: the
-//! integrated tip's final verify never does, so there the test counts again.
+//! worktrees in the last 24 hours, whose diffs do not touch the test's file. It extends `inherit::inherited_red`, the one place a
+//! tree branch's gate asks "whose red is this?": the answer is the same `Inherited` verdict,
+//! quarantined for that gate only. The red is filed in the one `master-red` incident (never a
+//! `topic:flaky-*` ticket per test). Only a branch's own gate asks: the integrated tip's final
+//! verify never does, so there the test counts again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 use sqlx::SqlitePool;
 
-use crate::task_claims::{keys, machine};
+use crate::task_claims::{TaskKey, machine};
 use crate::verify::failures::Failures;
 use crate::verify::plan::Ticket;
 use crate::verify::resolve;
@@ -104,9 +104,9 @@ fn touches(changed: &[String], files: &BTreeSet<String>) -> bool {
 }
 
 /// The note of a quarantine, when every failed test of the branch's red also failed in at least two
-/// other worktrees (diffs clear of the test's file) in the last 24 h. Opens one global ticket per
-/// test first; a ticket that cannot be opened leaves the red the branch's, so nothing is quarantined
-/// unseen. Nothing is answered when the base or a diff is unreadable.
+/// other worktrees (diffs clear of the test's file) in the last 24 h. Files it in the one
+/// `master-red` incident first; an incident that cannot be opened leaves the red the branch's, so
+/// nothing is quarantined unseen. Nothing is answered when the base or a diff is unreadable.
 pub async fn quarantine_note(
     pool: &SqlitePool,
     ticket: &Ticket,
@@ -143,46 +143,57 @@ pub async fn quarantine_note(
     if !failed_elsewhere(failed, &clear) {
         return None;
     }
-    let mut opened = Vec::new();
-    for id in failed {
-        let key = keys::normalize(&format!("topic:flaky-{id}"), Path::new("")).ok()?;
-        let files: Vec<String> = clear
-            .iter()
-            .filter(|other| other.tests.contains(id))
-            .flat_map(|other| other.files.iter().cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let worktrees: Vec<&str> = clear
-            .iter()
-            .filter(|other| other.tests.contains(id))
-            .map(|other| other.worktree.as_str())
-            .collect();
-        let detail = json!({
-            "test": id,
-            "worktrees": worktrees,
-            "window_hours": WINDOW_HOURS,
-            "quarantined_for": "branch gates; counts again at the integrated tip",
-        });
-        let title = format!(
-            "test {id} fails in {} worktrees whose diffs do not touch it",
-            worktrees.len()
-        );
-        let task =
-            machine::open_machine_ticket(pool, &ticket.project_id, key, title, detail, files, now)
-                .await
-                .inspect_err(
-                    |error| tracing::warn!(%error, "verify: cannot open the flaky-test ticket"),
-                )
-                .ok()?;
-        opened.push(format!("#{}", task.id));
-    }
+    let task = open_incident(pool, &ticket.project_id, failed, &clear, now)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "verify: cannot open the master-red incident"))
+        .ok()?;
     Some(format!(
         "quarantined for this gate: every failed test also failed in at least {MIN_WORKTREES} other \
-         worktrees in the last {WINDOW_HOURS} h whose diffs do not touch it (global ticket {}); it \
-         counts again at the integrated tip",
-        opened.join(", ")
+         worktrees in the last {WINDOW_HOURS} h whose diffs do not touch it (master-red incident #{}); \
+         it counts again at the integrated tip",
+        task.id
     ))
+}
+
+/// The one `master-red` incident of the project (one live per key), never a `topic:flaky-*` ticket
+/// per test: the gate's cross-branch opener files the same red there, so a ticket per test would
+/// duplicate it. A live incident only gains a report.
+async fn open_incident(
+    pool: &SqlitePool,
+    project_id: &str,
+    failed: &BTreeSet<String>,
+    clear: &[Elsewhere],
+    now: DateTime<Utc>,
+) -> sqlx::Result<crate::task_claims::TaskRow> {
+    let tests: Vec<&str> = failed.iter().map(String::as_str).collect();
+    let files: Vec<String> = clear
+        .iter()
+        .flat_map(|other| other.files.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let worktrees: Vec<&str> = clear.iter().map(|other| other.worktree.as_str()).collect();
+    let detail = json!({
+        "tests": tests,
+        "worktrees": worktrees,
+        "window_hours": WINDOW_HOURS,
+        "quarantined_for": "branch gates; counts again at the integrated tip",
+    });
+    let title = format!(
+        "{} failed in {} worktrees whose diffs do not touch them",
+        tests.join(", "),
+        worktrees.len()
+    );
+    machine::open_machine_ticket(
+        pool,
+        project_id,
+        TaskKey::master_red(),
+        title,
+        detail,
+        files,
+        now,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -233,6 +244,44 @@ mod tests {
         assert!(touches(&["core/src/a.rs".to_owned()], &files));
         assert!(!touches(&["core/src/b.rs".to_owned()], &files));
         assert!(!touches(&[], &files));
+    }
+
+    #[tokio::test]
+    async fn cross_branch_reds_open_one_master_red_incident_not_flaky_tickets() {
+        let pool = crate::testdb::fresh_pool().await;
+        let clear = [
+            elsewhere("w1", &["a::t", "b::u"]),
+            elsewhere("w2", &["a::t", "b::u"]),
+        ];
+        let now = Utc::now();
+        let first = open_incident(&pool, "p", &set(&["a::t", "b::u"]), &clear, now)
+            .await
+            .unwrap();
+        let second = open_incident(&pool, "p", &set(&["a::t"]), &clear, now)
+            .await
+            .unwrap();
+        assert_eq!(first.id, second.id);
+        assert_eq!(first.key.as_str(), TaskKey::master_red().as_str());
+    }
+
+    #[tokio::test]
+    async fn an_incident_without_failure_files_is_still_master_red_not_flaky() {
+        let pool = crate::testdb::fresh_pool().await;
+        let clear = [
+            Elsewhere {
+                files: BTreeSet::new(),
+                ..elsewhere("w1", &["a::t"])
+            },
+            Elsewhere {
+                files: BTreeSet::new(),
+                ..elsewhere("w2", &["a::t"])
+            },
+        ];
+        let task = open_incident(&pool, "p", &set(&["a::t"]), &clear, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(task.key.as_str(), TaskKey::master_red().as_str());
+        assert!(!task.key.as_str().contains("flaky"));
     }
 
     async fn seed(pool: &SqlitePool, worktree: &str, tests: &[&str], finished_at: DateTime<Utc>) {

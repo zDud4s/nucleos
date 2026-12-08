@@ -5,25 +5,15 @@ import { Bar } from "@visx/shape";
 /**
  * A pulse, drawn small.
  *
- * The first `@visx` in this app, and the reason `csp-gate/surfaces.tsx` grew a
- * charts row: a chart library that builds a `<style>` for a tooltip is exactly
- * what that gate exists to catch, and this one has to be proved under the
- * production policy rather than assumed.
+ * `@visx` is covered by `csp-gate/surfaces.tsx`: a chart library that builds a `<style>` for a
+ * tooltip is what that gate catches, so it is proved under the production policy.
  *
- * **Bars, and not the area this started as.** An area anchored at zero over a
- * flat series is a filled rectangle — and a department that ran one task a day
- * for six days IS a flat series, which is the common case here rather than the
- * edge one. No scaling fixes it: anchored at the minimum a flat series has zero
- * height, anchored at zero it is a slab. Bars have no such failure — six equal
- * bars read as six days with something in them, which is what happened. Found
- * by looking at a screenshot; no test could have had an opinion about it.
+ * **Bars, not an area.** An area over a flat series (common here) is a slab, or zero height when
+ * anchored at the minimum; six equal bars read as six days with something in them.
  *
- * **`label` is not decoration and is not optional.** Every series this app can
- * draw comes out of `GET /team-runs`, which is a hard `LIMIT 100` across all
- * departments with no paging and no dates — so an axis reading "14 days" would
- * be an invention, and a chart with no label at all invites the reader to
- * assume one. The caller passes the window it really has: "the 23 runs in the
- * window".
+ * **`label` is not decoration and is not optional.** Every series comes out of `GET /team-runs`,
+ * a hard `LIMIT 100` with no paging and no dates, so an axis reading "14 days" would be an
+ * invention. The caller passes the window it really has: "the 23 runs in the window".
  */
 
 export interface SparklineProps {
@@ -43,12 +33,8 @@ export interface SparklineProps {
   /**
    * What each bar is, one string per value, in the order `values` is in.
    *
-   * Rendered as an SVG `<title>` — the first child of each bar's `<g>`, which is the
-   * tooltip the format has had all along and needs nothing from `@visx` to draw. The
-   * label says what the window IS; this says what one mark in it is, which is the
-   * question a reader has only once they have found the mark worth asking about.
-   *
-   * Absent is a real answer: a `<g>` with no `<title>` reads exactly as it did before.
+   * Rendered as an SVG `<title>`, the first child of each bar's `<g>`. The label says what the
+   * window IS; this says what one mark in it is. Absent draws a `<g>` with no `<title>`.
    */
   titles?: string[];
   width?: number;
@@ -63,19 +49,15 @@ const GAP = 2;
 /**
  * The widest a bar gets, however few there are.
  *
- * Without it a six-day window fills a 168px box with six 26px tiles, and the
- * thing stops reading as a pulse and starts reading as a heatmap. Capped and
- * centred in its slot, the same six days read as six marks along a timeline —
- * which is what they are.
+ * Without it a six-day window fills a 168px box with six 26px tiles and reads as a heatmap
+ * rather than a pulse.
  */
 const MAX_BAR = 9;
 /**
  * The widest one bar's share of the box gets.
  *
- * Without this the slot is simply `width / count`, so three days in a 96px cell
- * get 32px each and the bars sit 23px apart — three loose blocks rather than a
- * series. Capping the slot keeps them adjacent at any count, and what is left
- * over goes to the right edge below.
+ * Without this the slot is `width / count`, so three days in a 96px cell sit 23px apart as loose
+ * blocks. Capping the slot keeps them adjacent at any count; the remainder goes to the right edge.
  */
 const MAX_SLOT = MAX_BAR + GAP;
 

@@ -3,8 +3,7 @@
 //!
 //! Reading and checking only. Nothing here runs a command — `gate.rs` does today and the
 //! executor will — and nothing writes the file: `detect::propose_tests_map` proposes one, and the
-//! owner commits it like any other change (spec `.ai/specs/2026-10-05-selecao-de-testes-design.md`
-//! §3.1, §3.3).
+//! owner commits it like any other change.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -22,7 +21,7 @@ pub const VERSION: u32 = 1;
 /// A map is a hand-written list of groups; anything this size is not one.
 pub const MAX_MAP: u64 = 256 * 1024;
 
-/// The markers a `select` template may carry, each a whole argv word (spec §3.2). The
+/// The markers a `select` template may carry, each a whole argv word. The
 /// language-aware ones (`{modules}`, `{packages}`, `{crates}`) are F4 and refused until then.
 pub const FILES: &str = "{files}";
 pub const DIRS: &str = "{dirs}";
@@ -194,7 +193,7 @@ impl Group {
 
 impl TestsMap {
     /// Whether touching `path` runs every group. The map itself always does, whatever its own
-    /// `full_sweep` says (spec §3.4, defence 3): a map that dropped itself from the list would
+    /// `full_sweep` says (defence 3): a map that dropped itself from the list would
     /// otherwise let the change that shrinks it run fewer tests.
     pub fn sweeps(&self, path: &str) -> bool {
         path == MAP_FILE
@@ -216,7 +215,7 @@ impl TestsMap {
 /// What a project's root holds, as far as the test map goes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MapState {
-    /// No `nucleos.tests.yaml`: the project keeps today's behaviour (spec D10).
+    /// No `nucleos.tests.yaml`: the project keeps today's behaviour.
     Absent,
     /// A file that is not a map this daemon can use, with every reason at once — somebody fixing
     /// a map should not have to fix it one error per round trip.
@@ -247,7 +246,7 @@ pub fn load(root: &Path) -> MapState {
     }
 }
 
-/// Parse and check a map. Every obligation of spec §3.2 that can be checked without running
+/// Parse and check a map. Every obligation that can be checked without running
 /// anything is checked here, so a map that loads is one the selector and the executor can use
 /// as written.
 pub fn parse(text: &str) -> Result<TestsMap, Vec<String>> {
@@ -349,7 +348,7 @@ fn check_group(name: &str, group: &Group, errors: &mut Vec<String>) {
         for pattern in reads {
             check_pattern(&format!("{at}.reads"), pattern, errors);
         }
-        // Spec §3.2: a group may not be activated by a file it does not read.
+        // A group may not be activated by a file it does not read.
         for path in &group.paths {
             if !covered_by(path, reads) {
                 errors.push(format!(
@@ -374,7 +373,7 @@ fn check_group(name: &str, group: &Group, errors: &mut Vec<String>) {
 
 /// A `select` template: splits like a gate command, carries at least one marker, every marker is
 /// a whole word and a known one, and when the template declares `--` every marker comes after it
-/// (spec §3.2, rule 3) — so a path can never be read as a flag.
+/// (rule 3) — so a path can never be read as a flag.
 fn check_select(at: &str, select: &str, has_filters: bool, errors: &mut Vec<String>) {
     let words = match crate::gate::split_command(select) {
         Ok(words) => words,

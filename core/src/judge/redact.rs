@@ -31,7 +31,7 @@ pub(super) const AUTH_SCHEMES: [&str; 7] = [
     "apikey",
 ];
 
-/// Spec A D9 (`2026-09-26-autopilot-modo-juiz-design.md`) asks for the state to be redacted.
+/// The state is redacted before it leaves.
 /// `redact_secrets` recognises issuer-shaped tokens only, and this is data leaving the machine, so
 /// the judge adds the shapes a shell line carries secrets in (named assignments, authorization
 /// headers, URL credentials) and the owner's home path. A false positive costs the judge some

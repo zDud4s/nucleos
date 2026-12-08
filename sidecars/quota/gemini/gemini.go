@@ -5,16 +5,14 @@
 // read where it lies for the length of one request, and it is never written, returned or logged.
 // An expired token is reported as Unmeasured and the owner refreshes it by running `gemini` — we do
 // not refresh it ourselves, because that means holding Google's OAuth client and, sooner or later,
-// writing another application's credential file (design D2).
+// writing another application's credential file.
 //
 // **Absent is not the same as unmeasured here, and that is the one rule this package adds.** Claude
 // is the assistant NucleOS runs, so a missing Claude credential is worth a dashed ring. Most owners
-// have never signed in to Gemini at all, and a dashed Gemini ring on every one of their screens
-// would be noise about a product they do not use. So: no credential file, or an account the
-// endpoint says has no subscription, and this provider is left out of the answer altogether.
+// have never signed in to Gemini, so no credential file, or an account the endpoint says has no
+// subscription, leaves this provider out of the answer altogether.
 //
-// The endpoint is undocumented. What is known of it (2026-09/10, from the third-party readers that
-// track it): `retrieveUserQuotaSummary` answers `buckets` — `gemini-5h` and `gemini-weekly`, each
+// The endpoint is undocumented. Known from third-party readers: `retrieveUserQuotaSummary` answers `buckets` — `gemini-5h` and `gemini-weekly`, each
 // with a `remainingFraction` in [0,1] and an RFC 3339 `resetTime` — sometimes nested under
 // `groups[].buckets`. The legacy `cloudcode-pa` host has been seen answering a stale 5-hour figure;
 // `daily-cloudcode-pa` is the host the vendor's own IDE reads, so that is the one asked.

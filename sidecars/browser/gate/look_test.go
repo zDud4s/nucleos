@@ -76,9 +76,8 @@ func TestALookLabelsWhatTheReadingNamed(t *testing.T) {
 //
 // **The control, and without it the test above proves much less than it appears to.** A design that
 // numbered elements by their position on screen would pass every assertion up there — the numbers
-// would look like refs and would even collide with them on a simple page — and would be wrong in the
-// exact way this pillar has already been wrong once: minting by position renames everything below an
-// element the moment a row is inserted.
+// would look like refs and would even collide with them on a simple page — and would be wrong:
+// minting by position renames everything below an element the moment a row is inserted.
 //
 // A page nobody has read has no refs, so a labelling that comes FROM the refs has nothing to draw,
 // while a labelling that comes from the page draws everything. The two designs disagree here and
@@ -177,8 +176,7 @@ func TestALookLeavesTheDocumentAsItFoundIt(t *testing.T) {
 // (200,150) and the button is at (20,30) inside it — so the button sits at (220,180) and its label
 // box, which is drawn fifteen pixels above, at (220,165).
 //
-// MEASURED, and the number came out exact: the ink starts at (220,165) with nothing to round. That
-// is the whole finding — a CSS pixel inside an out-of-process frame is the same pixel in the top
+// The ink starts exactly at (220,165) with nothing to round: a CSS pixel inside an out-of-process frame is the same pixel in the top
 // target's screenshot, so the frame offset never has to be computed on our side, which is fortunate
 // because it is precisely what process isolation refuses to tell us.
 //

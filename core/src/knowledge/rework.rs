@@ -1,5 +1,4 @@
-//! Rework records turned into knowledge, with no model (spec 2026-11-16-memoria-agentes-captura,
-//! section 5, F2).
+//! Rework records turned into knowledge, with no model.
 //!
 //! A `rework` ledger record carries a controller convention (`payload.root_cause`, `fix` and
 //! `lesson`). This module normalises it (pure), keys it by cause, and writes one episodic trial row

@@ -1,6 +1,6 @@
 //! Capability translation: which concrete tools a launch hands each engine for a capability list.
 //!
-//! One function, `translate`, turns the closed capability vocabulary (spec section 5) into what a
+//! One function, `translate`, turns the closed capability vocabulary into what a
 //! runner needs: the `ToolPolicy` (derived through `policy_str_for`, the single source of the
 //! section 4 table), the exact Claude tool names, the Codex sandbox, and the local `ToolBox` set.
 //! It feeds `RunShape.tool_policy`; it is not a second eligibility rule.
@@ -114,7 +114,7 @@ impl fmt::Display for Unsupported {
 
 impl std::error::Error for Unsupported {}
 
-/// The `ToolPolicy` a capability list derives (spec section 4), via `policy_str_for`.
+/// The `ToolPolicy` a capability list derives, via `policy_str_for`.
 pub fn tool_policy_of(caps: &[Capability]) -> ToolPolicy {
     match policy_str_for(caps) {
         "unrestricted" => ToolPolicy::Unrestricted,
@@ -262,7 +262,7 @@ mod tests {
             .claude_allowed_tools
     }
 
-    /// The capability probes answer for Claude and Codex what the name checks used to, and refuse
+    /// The capability probes answer for Claude and Codex what the name checks answer, and refuse
     /// every engine outside the registry.
     #[test]
     fn the_launch_probes_match_the_old_name_checks() {

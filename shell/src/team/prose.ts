@@ -6,7 +6,7 @@ import type { ApiRefusal } from "../data/client";
  * `RefusalNote` prefers page copy over the shared floor over the daemon's
  * prose, in that order — which means a refusal whose code has a floor sentence
  * (`bad_request` is "the núcleo would not accept that request") drops whatever
- * the daemon actually said. For this pillar that is exactly backwards: the 400s
+ * the daemon actually said. For teams that is exactly backwards: the 400s
  * on `POST /teams/{id}/runs` name the missing specialist, the empty roster, the
  * deleted director or the local model this machine has not got, and the generic
  * floor throws all four away. Passing `{[code]: detail}` as page copy is how

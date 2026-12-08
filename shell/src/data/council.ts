@@ -9,28 +9,20 @@ import { POLL, pollWhile } from "./poll";
  * The council, as hooks: the list, one deliberation in full, convening one and
  * cancelling one.
  *
- * Every shape below was read off `core/src/council.rs` and the three routes
- * `core/src/http.rs` mounts under `/council`, field for field. Two things are
- * worth saying once here rather than at every call site.
+ * Every shape below mirrors `core/src/council.rs` and the three routes
+ * `core/src/http.rs` mounts under `/council`.
  *
  * **The wire key is `ref`, not `model_ref`.** `SeatView` carries
- * `#[serde(rename = "ref")]` on the Rust side — `model_ref` is the field's Rust
- * name, chosen because `ref` is a keyword, and the JSON this file reads never
- * says that. `SeatView.ref` below is deliberately the wire spelling.
+ * `#[serde(rename = "ref")]` on the Rust side; `SeatView.ref` below is
+ * deliberately the wire spelling.
  *
  * **`roster` is optional, and absent unless a caller asks for one.**
  * `POST /council` accepts a per-question override of
  * `~/.nucleos/council.yaml`'s roster, and `useCreateCouncil` puts the key on
  * the request only when it is given one. A call with no override sends
- * `{ question }` and nothing else — the same bytes this file sent for the whole
- * time it offered no override at all. That is deliberate and is the property
- * worth protecting: `Option<RosterOverride>` reads an absent key and a `null`
- * the same way, so nothing would have complained if the key had started
- * travelling as `null`, and the request the daemon has always been given would
- * have quietly stopped being the request it gets.
- *
- * *(Corrected 2026-09-06: this said a roster override was "a thing nobody has
- * asked for yet". The owner asked, and `Council.tsx` now offers one.)*
+ * `{ question }` and nothing else. Protect that: `Option<RosterOverride>`
+ * reads an absent key and a `null` the same way, so nothing would complain if
+ * the key started travelling as `null`.
  */
 
 /** One row of the list — `CouncilSummary`. */
@@ -119,10 +111,9 @@ export interface SeatView {
    */
   agent_id: string | null;
   /**
-   * The agent's name, read from the catalogue as the view is built rather than
-   * copied onto the row. So `agent_id` set with `agent_name` `null` is a real
-   * state and not a gap: the agent has been deleted since it answered. The
-   * card says so; it does not print an empty title.
+   * The agent's name, read from the catalogue as the view is built. So
+   * `agent_id` set with `agent_name` `null` is a real state: the agent has been
+   * deleted since it answered. The card says so rather than print an empty title.
    */
   agent_name: string | null;
   /** The role the seat was asked to play (`skeptic`, `fact_checker`, ...), or `null` for a plain seat. */
@@ -324,9 +315,8 @@ export function deanonymise(
  * What a seat is called wherever it is named away from its own card.
  *
  * The agent's name when an agent sat and still exists, else the model that
- * answered — never "seat 2", a number the reader then has to carry back to the
- * seat grid to decode. The role is appended because two seats on the same
- * model are told apart by it.
+ * answered — never "seat 2". The role is appended because two seats on the
+ * same model are told apart by it.
  */
 export function seatName(seat: SeatView): string {
   const name = seat.agent_name ?? seat.ref;
@@ -337,14 +327,8 @@ export function seatName(seat: SeatView): string {
 /* ------------------------------------------------------------------ keys -- */
 
 /**
- * The two keys this file has to spell for itself.
- *
- * `keys.council` landed as a minimal `{ all }` root — this packet's roster of
- * allowed files does not include `data/keys.ts`, so the list and detail keys
- * are built here, under that root. It used to say `WAITING_KEYS` in
- * `data/waiting.ts` does the same; that constant was retired into the Pillars
- * namespace (`keys.ts:431` records the reform) and is no longer an example of
- * anything.
+ * The two keys this file has to spell for itself: `keys.council` is only a
+ * minimal `{ all }` root, so the list and detail keys are built here under it.
  */
 export const COUNCIL_KEYS = {
   list: [...keys.council.all, "list"] as const,
@@ -376,8 +360,7 @@ export function useCouncils() {
  * What the convene form may offer — `GET /council/config`: the round bounds,
  * the closed set of roles, and the roster an override would stand in for.
  *
- * Never polled. The file it reflects is edited by hand and read by the daemon
- * at start, so the answer does not move while the page is open.
+ * Never polled: the file it reflects is read by the daemon at start.
  */
 export function useCouncilConfig() {
   return useQuery({
@@ -412,11 +395,9 @@ export function useCouncil(id: string) {
 /**
  * How a settled council ended, for its list row — the same read as
  * `useCouncil` under the same key, so opening a council warms its row and the
- * reverse. Never polled. Never stale once settled — a settled council answers
- * the same bytes forever — but a cached view that is still `running` (left by
- * opening the council while it ran) is stale at once, or the row would keep
- * that view after the list lands the council settled and never show how it
- * ended. `enabled` is the caller's bound — `CouncilSummary` carries no error,
+ * reverse. Never polled. Never stale once settled, but a cached view still
+ * `running` is stale at once, or the row would never show how it ended.
+ * `enabled` is the caller's bound — `CouncilSummary` carries no error,
  * synthesis or agreement, so every row that shows one costs a read.
  */
 export function useCouncilOutcome(id: string, enabled: boolean) {
@@ -435,10 +416,8 @@ export function useCouncilOutcome(id: string, enabled: boolean) {
  * How far the ballots agreed, in the words a reader uses.
  *
  * The daemon's `tally::Agreement` level is a code ("strong", "none"); "none"
- * printed bare reads as "no data", which is the opposite of what it says — the
- * seats were compared and did not agree. A level this table does not know is
- * printed as the daemon sent it rather than hidden: an unknown word is still
- * the fact, and a missing badge would claim there was nothing to report.
+ * printed bare reads as "no data", the opposite of the fact (seats were
+ * compared and did not agree). An unknown level is printed as sent, not hidden.
  */
 export const AGREEMENT_WORDS: Record<string, string> = {
   strong: "strong consensus",
@@ -473,28 +452,22 @@ export function outcomeOf(view: CouncilView): string | null {
 /**
  * One seat of a roster, in the shape `config::SeatSpec` accepts.
  *
- * A union, and not one object with three optional fields, because the daemon's
+ * A union, not one object with three optional fields, because the daemon's
  * rule is exclusive: `council::resolve_seat` refuses a seat naming both an
- * agent and a model, and refuses one naming neither, and both refusals are a
- * `400` written in prose. Encoding that as the type means the request cannot be
- * built wrong rather than being checked afterwards.
+ * agent and a model, and one naming neither (a `400`).
  *
- * `SeatSpec` also carries `#[serde(deny_unknown_fields)]`, so a fourth key
- * invented on this side is not ignored — it is a refusal. There are three keys
- * and this union names all of them.
+ * `SeatSpec` also carries `#[serde(deny_unknown_fields)]`, so a fourth key is a
+ * refusal, not ignored.
  *
- * `ref` is the wire spelling for the same reason `SeatView.ref` is; see the
- * module header. It holds a `ModelChoice.id`, which is what the daemon hands to
- * `--model`, never the label a person reads.
+ * `ref` is the wire spelling (see the module header). It holds a
+ * `ModelChoice.id`, which the daemon hands to `--model`, never the label.
  */
 export type RosterSeat = { agent: string } | { kind: "cloud" | "local"; ref: string };
 
 /**
  * The roster for ONE question — `council::RosterOverride`.
  *
- * Writes no configuration. `~/.nucleos/council.yaml` is untouched, and the next
- * council convened without an override reads it exactly as before — which is
- * the whole difference between this and editing the file.
+ * Writes no configuration: `~/.nucleos/council.yaml` is untouched.
  *
  * The chairman is held apart from the members because the daemon holds it
  * apart: `config::MAX_COUNCIL_SEATS` is compared against `members.len()` alone
@@ -521,8 +494,6 @@ export interface CreateCouncilRequest {
  * The request body, one key at a time: `question` always, and each override
  * only when it was given. With none of them this is `{ question }` and nothing
  * else — the module header's property, kept as the request grows.
- * `JSON.stringify` would drop an `undefined` field anyway; what it would not
- * do is make it obvious that dropping it is the point.
  */
 function createBody(request: CreateCouncilRequest): Record<string, unknown> {
   const body: Record<string, unknown> = { question: request.question };
@@ -536,14 +507,11 @@ function createBody(request: CreateCouncilRequest): Record<string, unknown> {
  * Convene a council. `202 Accepted` with `{ id }` — the record exists and
  * nothing has deliberated yet, which is why this is not a `201`.
  *
- * Refusals arrive as prose, not as a named JSON refusal: `post_council` answers
- * `(StatusCode, String)` on every error arm, so `client.ts` derives the code
- * from the status and carries the daemon's own sentence as `detail` — which is
- * what names the limit and the spend on a budget refusal. `Council.tsx` reads
- * that sentence back out rather than replacing it with generic copy. That
- * applies to every refusal an override earns as well: the daemon says which
- * seat was wrong and why, in `config::seat_name`'s own vocabulary, and there is
- * no copy on this side that could say it better.
+ * Refusals arrive as prose: `post_council` answers `(StatusCode, String)` on
+ * every error arm, so `client.ts` derives the code from the status and carries
+ * the daemon's own sentence as `detail` (it names the limit and spend on a
+ * budget refusal, and the wrong seat on an override refusal). `Council.tsx`
+ * shows that sentence rather than generic copy.
  */
 export function useCreateCouncil() {
   const queryClient = useQueryClient();

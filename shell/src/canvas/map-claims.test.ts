@@ -88,7 +88,7 @@ describe("standingLabel", () => {
 
 describe("isSettled", () => {
   it("counts only a standing verdict, and lapsed is not one", () => {
-    // §7: a verdict with an expiry is not a verdict that never expires. The code moved since.
+    // A verdict with an expiry is not a verdict that never expires. The code moved since.
     expect(isSettled({ state: "settled", stamped_at: "", watch: {} as never })).toBe(true);
     expect(isSettled({ state: "lapsed", stamped_at: "", why: {} as never })).toBe(false);
     expect(isSettled(undefined)).toBe(false);

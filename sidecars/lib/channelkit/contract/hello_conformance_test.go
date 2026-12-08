@@ -44,7 +44,7 @@ func TestHelloMinimalDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := h.Capabilities
-	if c == nil || c.Buttons || c.Edit || c.Typing || c.Threads || c.ReplyTo {
+	if c == nil || c.Buttons || c.Edit || c.Typing || c.Threads || c.ReplyTo || c.Topics {
 		t.Fatalf("booleans must default to false: %+v", c)
 	}
 	if len(c.MediaIn) != 0 || len(c.MediaOut) != 0 {
@@ -73,6 +73,7 @@ func TestHelloMinimalExplicitEncodesToMinimal(t *testing.T) {
 func TestHelloCompat(t *testing.T) {
 	for file, want := range map[string]bool{
 		"hello/telegram-full.json":       true,
+		"hello/topics.json":              true,
 		"hello/compat-patch.json":        true,
 		"hello/compat-newer-minor.json":  false,
 		"hello/compat-future-major.json": false,

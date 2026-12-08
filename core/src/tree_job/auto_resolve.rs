@@ -1,4 +1,4 @@
-//! A tree that answers its own decisions (owner decision 2026-11-13): a question determined by the
+//! A tree that answers its own decisions: a question determined by the
 //! state of the tree and the original mandate is answered by the tree's own orchestrator, and only a
 //! closed list of kinds ([`DecisionKind::is_owner_only`]) still goes to the owner.
 //!
@@ -74,6 +74,18 @@ impl DecisionKind {
             "ordinary" => Self::Ordinary,
             _ => return None,
         })
+    }
+
+    /// The text [`DecisionKind::parse`] reads back.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GovernanceFile => "governance_file",
+            Self::WidenPaths => "widen_paths",
+            Self::BudgetRaise => "budget_raise",
+            Self::TicketOwnership => "ticket_ownership",
+            Self::StalledAfterDecisionRun => "stalled_after_decision_run",
+            Self::Ordinary => "ordinary",
+        }
     }
 
     /// PURE: whether only the owner may answer this kind. See [`is_owner_only`].
@@ -268,10 +280,8 @@ pub async fn resolve_decision(
     {
         tracing::warn!(job = %job.id, %error, "could not write the self-decision feed line");
     }
-    let decision = decisions::list(pool)
+    let decision = decisions::get(pool, decision_id)
         .await?
-        .into_iter()
-        .find(|d| d.id == decision_id)
         .ok_or_else(|| DecisionError::NotFound(decision_id.to_owned()))?;
     Ok(Outcome::Resolved(Box::new(decision)))
 }

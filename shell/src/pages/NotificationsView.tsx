@@ -29,16 +29,12 @@ import { plural } from "../lib/plural";
 /**
  * Which notifications reach the messaging channels.
  *
- * The screen is the resolution of the policy, drawn — not a second idea laid
- * over it. `groupKinds` resolves once, in `data/feed.ts`, and everything here
- * renders what it returned. A component that re-read the policy to work out a
- * switch's state would be a second implementation of the same rules, free to
- * disagree with the one the sidecar actually obeys.
+ * `groupKinds` resolves the policy once, in `data/feed.ts`, and everything here renders what it
+ * returned: re-reading the policy in a component would be a second implementation free to
+ * disagree with the one the sidecar obeys.
  *
- * The edits live in local state until the save button sends the whole policy,
- * because the núcleo replaces rather than merges (a partial write would let the
- * two halves drift) and because a switch that fired a request per flip would
- * make a settings screen into a stream of writes.
+ * The edits live in local state until the save button sends the whole policy, because the núcleo
+ * replaces rather than merges, and a request per flip would be a stream of writes.
  */
 export function NotificationsView({
   channel,
@@ -202,7 +198,7 @@ function PolicyEditor({
       //
       // Turning one back ON depends on what the núcleo holds. If the owner had
       // written an explicit `enabled: true` — "the jobs stay on", inert but
-      // deliberate — it is KEPT, per spec §5.3: deleting it would lose what they
+      // deliberate — it is KEPT: deleting it would lose what they
       // put there. If there was no rule, or the stored rule was the `false` being
       // undone, we go back to no rule at all, because absence is how a machine
       // nobody has configured behaves and re-storing `true` would claim otherwise.
@@ -249,6 +245,20 @@ function PolicyEditor({
       <DesktopSwitch />
       <Panel
         title="Notifications"
+        tip={
+          <Tip
+            name="About notification switches"
+            tip={
+              <>
+                Proposals, the kill switch and budget alerts are never silenced by these switches,
+                whatever you set here. A family is a prefix, and a kind can override its family.
+                Anything no rule claims is sent, so a machine nobody has configured behaves exactly as
+                it did before this screen existed. The adapter picks this up on its next round:
+                nothing needs restarting.
+              </>
+            }
+          />
+        }
         /* Save sits in the head, where it is on screen whatever is expanded below it. */
         aside={
           <div className="sy-notify-actions">
@@ -256,18 +266,6 @@ function PolicyEditor({
             {onChannelChange && (
               <ChannelScopeSelector channel={channel} onChannelChange={onChannelChange} />
             )}
-            <Tip
-              name="About notification switches"
-              tip={
-                <>
-                  Proposals, the kill switch and budget alerts are never silenced by these switches,
-                  whatever you set here. A family is a prefix, and a kind can override its family.
-                  Anything no rule claims is sent, so a machine nobody has configured behaves exactly as
-                  it did before this screen existed. The adapter picks this up on its next round:
-                  nothing needs restarting.
-                </>
-              }
-            />
             {dirty && <span className="sy-meta">unsaved changes</span>}
             <span className="sy-meta" role="status">
               {saved && !dirty ? "saved" : null}
@@ -400,7 +398,7 @@ function DesktopSwitch() {
   return (
     <Panel
       title="Desktop notifications"
-      aside={
+      tip={
         <Tip
           name="About desktop notices"
           tip={`Waiting approvals, conversations that answered, and the feed lines the choices below allow (the same ones your channels get).${
@@ -439,10 +437,8 @@ function DesktopSwitch() {
 /**
  * Whether two policies say the same thing — by CONTENT, not by array order.
  *
- * Editing a switch rewrites its rule by removing and re-appending it, so
- * turning a family off and straight back on leaves a policy that is identical
- * in meaning and different in order. A `JSON.stringify` comparison would call
- * that unsaved work and leave the button lit over nothing to save.
+ * Editing a switch removes and re-appends its rule, so off-then-on leaves a policy identical in
+ * meaning and different in order; `JSON.stringify` would call that unsaved work.
  */
 function samePolicy(a: NotifyPolicy, b: NotifyPolicy | undefined): boolean {
   if (!b) return false;
@@ -646,8 +642,8 @@ function KindItem({
         </Select>
       ) : (
         // A loose kind has no family to follow, so offering "follows its family"
-        // would name a thing that does not exist. Spec §7.3 asks for a plain
-        // switch here; `inherit` and `always` both send it, so the two states
+        // would name a thing that does not exist. A plain
+        // switch is right here; `inherit` and `always` both send it, so the two states
         // this draws are the two it can be in.
         <Switch
           label={label}

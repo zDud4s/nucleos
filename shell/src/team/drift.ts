@@ -9,13 +9,8 @@ import type { TeamGrant, TeamView } from "../data/teams";
  * without anybody opening this form — approving an `agent-recruit` inserts
  * straight into `team_members` (`core/src/team.rs:1749`).
  *
- * Which makes this sequence lose data, silently, with nobody doing anything
- * wrong:
- *
- * | 09:41 | The Charter form is seeded with four members             |
- * | 09:52 | A recruit is hired on the Decisions tab; the núcleo makes it five |
- * | 09:58 | The form is saved and re-sends the four it was seeded with |
- * | 09:58 | `replace_roster` deletes five and re-inserts four — the new hire is gone |
+ * So a form seeded with four members, saved after a recruit was hired on the Decisions tab,
+ * re-sends the four and `replace_roster` deletes the new hire, silently.
  *
  * The fix is not to re-seed the form on every poll: that would overwrite a
  * half-typed edit, which is why the seeding guard exists in the first place.
@@ -24,10 +19,8 @@ import type { TeamGrant, TeamView } from "../data/teams";
  * the roster on purpose, removing somebody is their decision and there is
  * nothing to ask about.
  *
- * Pure on purpose — `(seed, current, touched)` in, a list out. No React, no
- * fetch, no component to mount. The failure this prevents is a data loss nobody
- * would see happen, so it is the one part of the tab that must be provable
- * without a browser.
+ * Pure on purpose — `(seed, current, touched)` in, a list out — so a data loss nobody would see
+ * happen is provable without a browser.
  */
 
 /** The fields `PUT /teams/{id}` replaces, by the name the form knows them by. */
@@ -142,7 +135,7 @@ function reading(snapshot: TeamSnapshot, field: DriftField): string {
     case "grants":
       return grantsKey(snapshot.grants) === "" ? "nothing" : grantsKey(snapshot.grants);
     case "budgetUsd":
-      // Absent is not zero, here as everywhere else in this pillar.
+      // Absent is not zero.
       return snapshot.budgetUsd === null ? "no ceiling" : `$${snapshot.budgetUsd.toFixed(2)}`;
     default: {
       const value = snapshot[field];

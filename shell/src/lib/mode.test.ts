@@ -11,13 +11,11 @@ import { project } from "../test/harness";
 /**
  * The sentence the caller prints under the control, before a project is let loose.
  *
- * It exists because the armed half of the interlock used to say "It may act on its own",
- * which is the same sentence as the button that had just been pressed — it named neither
- * the project nor the ceiling that would govern it. A confirmation that repeats the offer
- * is a second click, not a second thought.
+ * It must name the project and the ceiling that would govern it; a confirmation that repeats the
+ * offer is a second click, not a second thought.
  *
- * It is no longer the armed LABEL — see `promotionConfirmLabel` below — because 52 characters
- * inside a switch segment wrap and grow the row under the finger about to press it again.
+ * It is not the armed LABEL — see `promotionConfirmLabel` below — because 52 characters inside a
+ * switch segment wrap and grow the row under the pointer.
  */
 describe("promotionConsequence", () => {
   /*
@@ -68,10 +66,8 @@ describe("promotionConsequence", () => {
 /**
  * What the armed segment itself says.
  *
- * Two jobs pulling against each other: not the words of the button it replaced, and short
- * enough to stay on one line inside a switch segment. The consequence sentence did the first
- * and failed the second — measured, it grew `.ap-project-row` from 90.6 to 125.0 pixels while
- * armed, which moves the button away from the pointer that has four seconds to press it again.
+ * Two jobs: not the words of the button it replaced, and short enough to stay on one line inside
+ * a switch segment. The consequence sentence failed the second and grew `.ap-project-row`.
  */
 describe("promotionConfirmLabel", () => {
   it("is a short line that names the project", () => {
@@ -134,11 +130,10 @@ describe("MODE_SENTENCES", () => {
 });
 
 /**
- * The 422 as it read before it became a list, pasted byte for byte from `MODE_SENTENCES`.
+ * The 422 as prose, pasted byte for byte from `MODE_SENTENCES`.
  *
  * A surface that still prints a sentence must print this one, not a re-join of the list that has
- * drifted by a comma. The shell composes this sentence itself
- * (the daemon sends no prose), so the copy migration to DAEMON_NAME legitimately dropped the old daemon name.
+ * drifted by a comma. The shell composes this sentence itself (the daemon sends no prose).
  */
 const OLD_UNPROCESSABLE =
   "the background service would not put this project into that mode, and it did not say which prerequisite is missing. It needs all of these: a folder, the project onboarded to NucleOS, .claude/hooks/ask_daemon.py on disk, and a PreToolUse hook in .claude/settings.json naming that file. Plus, to act, a folder that is a git repository.";

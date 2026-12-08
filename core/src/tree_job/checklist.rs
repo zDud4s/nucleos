@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn may_close_refuses_pending_item_whatever_the_status_line_says() {
-        // R10 decides on the items alone; `status:` belongs to the spec_loop hook, not to a node.
+        // The items alone decide; `status:` belongs to the spec_loop hook, not to a node.
         let err = may_close("status: done\n- [ ] not done at all\n")
             .expect_err("a status line must not override a pending item");
 
@@ -160,9 +160,7 @@ mod tests {
 
     #[test]
     fn may_close_refuses_a_checklist_with_no_items() {
-        // Pinned choice: no items cannot close. spec_loop.stop_decision treats `no_items` like
-        // open work and pushes back ("has no items. List the spec's deliverables"), and vacuous
-        // truth would let a node close without ever having listed its work.
+        // No items cannot close: vacuous truth would let a node close without listing its work.
         for text in ["", "\n\n", "status: done\nJust prose, nothing to tick.\n"] {
             let err = may_close(text).expect_err("no items must refuse the close");
 

@@ -47,7 +47,6 @@ import {
   FilePlus,
   FileSymlink,
   GitCompareArrows,
-  LoaderCircle,
   SquarePen,
   X,
 } from "lucide-react";
@@ -163,10 +162,12 @@ import {
   CopyButton,
   CostLine,
   Callout,
+  LogoMark,
   ErrorNote,
   IconButton,
   Quiet,
   RefusalNote,
+  StateView,
   RelativeTime,
   Select,
   StaleNote,
@@ -203,19 +204,13 @@ registerPrefetcher("/chats", (qc) =>
 /**
  * Chats — one master-detail page serving `/chats` and `/chats/$chatId`.
  *
- * The list is the page's spine and is always on screen: `Chats.tsx:81` in
- * `Projects` is the model, and the reason repeats here — navigating between
- * two conversations must never blank the thing you navigated *from*. What
- * changes with `$chatId` is the second column: nothing chosen shows a Teach,
- * something chosen shows its transcript and composer beside the list rather
- * than instead of it.
+ * The list is always on screen, so navigating between two conversations never blanks the thing
+ * navigated from. `$chatId` only changes the second column: a Teach when nothing is chosen, else
+ * the transcript and composer beside the list.
  *
- * Only the *open* conversation's "thinking…" reading is knowable at all: the
- * list route (`GET /assistant/chats`) carries no turn-level state, and the
- * only route that does (`GET /assistant/chats/{chat_id}`) is fetched for one
- * conversation at a time. So the transcript query is lifted to this
- * top-level component and its liveness is threaded down to the one list row
- * it can actually speak to.
+ * Only the open conversation's "thinking…" state is knowable: `GET /assistant/chats` carries no
+ * turn-level state, and `GET /assistant/chats/{chat_id}` is fetched per conversation. So the
+ * transcript query is lifted here and its liveness threaded down to the one list row it can speak to.
  */
 export function Chats() {
   const params = useParams({ strict: false }) as { chatId?: string };
@@ -231,11 +226,8 @@ export function Chats() {
     chatId === null ? undefined : rows.find((row) => row.chat_id === chatId);
 
   /**
-   * The list is a panel you open, not a column you live with.
-   *
-   * Open by default, because somebody arriving at this page for the first time has to
-   * be able to find a conversation without knowing a shortcut. Closed, the transcript
-   * gets the whole width, which is what a page made of prose wants.
+   * The list is a panel you open. Open by default so a first visit finds a conversation without
+   * knowing a shortcut; closed, the transcript gets the whole width.
    */
   // Shut when the window is narrow enough for the list to fold into a drawer (`chats.css`), or it
   // would open covering the conversation. The 960px threshold is the app's own breakpoint.
@@ -245,43 +237,29 @@ export function Chats() {
   /**
    * The editor conversation being considered, if any.
    *
-   * State and not a route, because there is nothing to route TO: an editor session is a file on
-   * this machine, not a conversation this app has opened, and it has no id here until somebody
-   * picks it up.
+   * State and not a route: an editor session is a file on this machine with no id here until
+   * somebody picks it up.
    *
-   * **It outranks the route, so everything that opens a conversation has to clear it.** That is
-   * `openingAChat` below, and it is not a nicety: this is the only thing on the page whose value
-   * decides what the right-hand column draws, and the column's other input is the URL. Being state
-   * rather than a route means a `<Link>` cannot clear it on the way past — so the two disagreed,
-   * and the disagreement was invisible in the worst way. The URL changed, the row lit up as
-   * current, and the editor session stayed on screen: a conversation you had just pressed simply
-   * would not open.
+   * **It outranks the route, so everything that opens a conversation has to clear it**
+   * (`openingAChat` below). A `<Link>` cannot clear state on the way past, so without that the URL
+   * changed and the row lit up while the editor session stayed on screen.
    *
-   * Two exits, and both are needed. One is a session BECOMING a chat — by then it has a URL of its
-   * own. The other is a chat being opened instead, which is the one that was missing.
+   * Two exits: the session becoming a chat (it then has a URL), or a chat being opened instead.
    */
   const [pickingUp, setPickingUp] = useState<string | null>(null);
   /**
-   * Every way a conversation gets opened runs through here, and there are three: a row in the list,
-   * a conversation in the palette, and a turn found by searching.
+   * Every way a conversation gets opened runs through here: a list row, a palette entry, a turn
+   * found by searching. One function states the invariant "the editor preview does not survive
+   * opening a conversation" once.
    *
-   * One function rather than three `setPickingUp(null)` calls, because the thing being stated is an
-   * invariant — *the editor preview does not survive opening a conversation* — and an invariant
-   * spelled three times is one somebody adds a fourth caller beside without noticing.
-   *
-   * It does not navigate. The list's rows are real `<Link>`s and should stay that way: middle-click
-   * and copy-link are worth more than the symmetry of routing everything through one handler.
+   * It does not navigate: rows stay real `<Link>`s so middle-click and copy-link keep working.
    */
   const openingAChat = () => setPickingUp(null);
   /**
    * A turn picked out of a search, waiting for its conversation to be on screen.
    *
-   * Stamped like `reuse` is, and for the same reason: finding the SAME turn twice is a real
-   * gesture — you jump to it, scroll away reading, and go looking for it again — and an effect
-   * watching only the id would fire once and then quietly stop working.
-   *
-   * Held here rather than in the palette because the palette closes on the way: the thing that has
-   * to remember is the page, which is still standing when the conversation finishes loading.
+   * Stamped like `reuse`: finding the SAME turn twice is real, and an effect watching only the id
+   * would fire once. Held here because the palette closes on the way.
    */
   const [found, setFound] = useState<{
     chatId: string;
@@ -408,7 +386,13 @@ export function Chats() {
         {open === null ? "Chats" : (open.title ?? "New conversation")}
       </h1>
 
-      {/* The page's top row, across both columns: the open conversations as tabs and, at the end,
+      <div
+        className={
+          railOpen ? "chats-layout" : "chats-layout chats-layout-alone"
+        }
+      >
+      <div className="chats-main">
+      {/* The page's top row, across the conversation column: the open conversations as tabs and, at the end,
           the switch that folds the list away and brings it back. Nothing about ONE conversation is
           here — that is the conversation's own head (`ConversationHead`). */}
       <div className="chats-topbar">
@@ -455,14 +439,9 @@ export function Chats() {
 
       {stale && <StaleNote dataUpdatedAt={chats.dataUpdatedAt} />}
       {chats.isError && chats.data === undefined && (
-        <ListError error={chats.error} />
+        <ListError error={chats.error} onRetry={() => void chats.refetch()} />
       )}
 
-      <div
-        className={
-          railOpen ? "chats-layout" : "chats-layout chats-layout-alone"
-        }
-      >
         <div className="chats-detail">
           {/* An editor conversation opens in this column like any other, because to the person
               looking at the list it IS any other — see `EditorDetail`. */}
@@ -489,6 +468,7 @@ export function Chats() {
             />
           )}
         </div>
+      </div>
 
         {railOpen && (
           /* The ground that tells the list from the thread. See `.chats-rail`: it sits on the
@@ -518,16 +498,11 @@ export function Chats() {
 /**
  * Where this conversation runs, as one line at the end of the tabs strip.
  *
- * The directory is named here only when it is settled. While it is unknown, or while it
- * is a state that needs teaching, `Project` in the transcript says so in full — a
- * one-line slot is the wrong place to explain something.
+ * The directory is named only when settled; otherwise `Project` in the transcript explains it.
+ * The `ProjectChanges` chip needs only a folder, so it shows whenever there is one.
  *
- * The "what is different" chip (`ProjectChanges`) rides beside it, and needs only a folder to
- * compare: it shows whenever there is one, settled or not.
- *
- * A second reader of `useChatProject` and never a second source: react-query answers both
- * this and the menu below out of one cache entry, so the line and the settings cannot
- * disagree about which folder a conversation is in.
+ * A second reader of `useChatProject`, never a second source: both this and the menu below read
+ * one react-query cache entry.
  */
 /**
  * The open conversation's own head, one quiet line above its record: where it runs, and at the end
@@ -568,12 +543,16 @@ export function folderName(path: string): string {
   return parts[parts.length - 1] ?? path;
 }
 
-function ListError({ error }: { error: unknown }) {
+function ListError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote>
-      The {DAEMON_NAME} is not responding. Nothing is known about your conversations
-    </ErrorNote>
+    <StateView
+      kind="error"
+      size="inline"
+      title={`The ${DAEMON_NAME} is not responding`}
+      detail="Nothing is known about your conversations"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
   );
 }
 
@@ -607,18 +586,12 @@ export { mergeRows, type ListRow } from "../chats/SessionColumn";
 /**
  * What continuing this session would carry, and whether that is more than the daemon will resume.
  *
- * The question a person is actually asking at this button is "what happens if I press it", and
- * until now nothing answered it. A real pick-up of a session sitting around 180k of context resumed
- * blindly and billed $1.72 for a one-word answer: a resume re-sends the whole window as fresh
- * input, and a session last touched days ago has nothing cached to make that cheap.
+ * A resume re-sends the whole window as fresh input, and a session last touched days ago has
+ * nothing cached (a ~180k session billed $1.72 for a one-word answer), so the cost is said up front.
  *
- * Two different futures, said plainly rather than as a number to interpret. Nearly every
- * conversation is continued where it left off, in a window widened to hold what it is carrying, and
- * costs what its context costs on the first turn. Past the largest window any model has there is
- * nothing to continue INTO, and it is handed the last few exchanges instead.
- *
- * That second case used to start at 140k, which made it the ordinary fate of a long afternoon. It
- * now starts near 190k, which is arithmetic rather than policy.
+ * Two futures: nearly every conversation continues where it left off, in a window widened to hold
+ * it, costing its context on the first turn. Past the largest window any model has, it is handed
+ * the last few exchanges instead; that threshold is near 190k, which is arithmetic.
  */
 function WhatItCarries({
   view,
@@ -643,24 +616,15 @@ function WhatItCarries({
 /**
  * An editor conversation, opened here exactly as one of this app's own.
  *
- * It used to be a panel: a name, a directory, six sampled lines, a warning, and a button marked
- * "Pick it up". Everything on it was true and it was still the wrong shape — clicking a
- * conversation in the list opened a FORM about a conversation, while clicking the one below it
- * opened the conversation. Two kinds of row that look identical must not open two kinds of thing.
+ * Two kinds of row that look identical must not open two kinds of thing, so this is `ChatDetail`'s
+ * skeleton filled from a different source: a name, the folder, what was said, and a box to type in.
+ * The pick-up is the first thing you say, as at the front door.
  *
- * So this is `ChatDetail`'s skeleton, filled from a different source: a name, the folder, the whole
- * of what was said, and a box to type in. What was a decision with a button on it is now the first
- * thing you say — which is how the front door has always worked, and is the same gesture at both
- * doors.
+ * What the pick-up carries and whether the folder gives it tools are notes above the conversation.
+ * Nothing is spent until somebody speaks: opening one reads a file and bills nothing.
  *
- * The pick-up has not stopped mattering; it has stopped being a screen. What it carries and whether
- * the folder gives it tools are said as notes above the conversation, which is exactly where a chat
- * of this app's own says the equivalent about its project. And nothing is spent until somebody
- * speaks: opening one of these reads a file and bills nothing.
- *
- * After the first message this view is replaced by `ChatDetail` on the new conversation — which
- * draws the same lines, in the same order, above the turn that was just sent. The seam between the
- * two is meant to be invisible, because there is nothing there to see.
+ * After the first message this view is replaced by `ChatDetail` on the new conversation, which
+ * draws the same lines in the same order; the seam is meant to be invisible.
  */
 function EditorDetail({
   sessionId,
@@ -679,10 +643,8 @@ function EditorDetail({
     (session) => session.session_id === sessionId,
   );
 
-  // Above the early return, because the rules of hooks do not bend for a session that is not on
-  // this machine any more. This door had no end-scroll AT ALL: a conversation opened from the
-  // editor is exactly the one whose history is long and whose last line is the only one you have
-  // not read, and it opened at somebody else's first sentence of the day.
+  // Above the early return (rules of hooks). A conversation opened from the editor has a long
+  // history whose last line is the unread one, so it must open at its end.
   useLayoutEffect(() => {
     keepUp();
   }, [keepUp, sessionId, said.data]);
@@ -775,13 +737,9 @@ function EditorDetail({
  * What a conversation continued in this session's project would NOT be able to do, and the one
  * press that fixes it.
  *
- * The daemon hands a continued turn the project's tools only where its classifier hook is wired,
- * and a directory without one — every fresh worktree, since `.claude/` is not committed — falls
- * back to the MCP server alone. Continuing a coding conversation there gets a model that cannot
- * open the file being discussed, and nothing said so until after the first turn came back.
- *
- * Said here rather than after the pick-up because here is where it can still change the decision:
- * wire the project, or pick a different session, or go on knowing what you are getting.
+ * The daemon hands a continued turn the project's tools only where its classifier hook is wired;
+ * a directory without one (every fresh worktree, since `.claude/` is not committed) falls back to
+ * the MCP server alone. Said before the pick-up, where it can still change the decision.
  */
 function NoTools({ session }: { session: IdeSession }) {
   const wire = useWireIdeSessionTools();
@@ -845,13 +803,9 @@ function CreateRefusal({ error }: { error: unknown }) {
 /**
  * The sizes the conversation is read at, as percentages of the page's own.
  *
- * A ladder and not a multiplier, because the class is the only way to say this: the window runs
- * under a CSP with no `unsafe-inline`, so a `style` attribute computed from a number would be
- * dropped and every step would come out at 100. Same reason `.chats-rich-depth-*` is a ladder.
- *
- * Weighted downwards — five steps below the page's size and four above. Zooming a conversation is
- * nearly always an attempt to get MORE of it on the screen; the ones above exist for reading
- * something dense, not for the common case.
+ * A ladder and not a multiplier: the CSP has no `unsafe-inline`, so a computed `style` attribute
+ * would be dropped and every step would come out at 100. Same reason `.chats-rich-depth-*` is a
+ * ladder. Weighted downwards (five steps below, four above) since zooming is mostly to fit MORE.
  */
 const ZOOMS = [67, 75, 80, 90, 100, 110, 125, 150, 175, 200] as const;
 const ZOOM_REST = 4;
@@ -860,21 +814,14 @@ const ZOOM_KEY = "chats.zoom";
 /**
  * `Ctrl` and `+`/`-`, but only for the record of the conversation.
  *
- * Not the webview's own zoom, which was tried first and is wrong for this: it takes the whole
- * window with it — the rail, the page header, the list, the box you type into — and what somebody
- * asking for a smaller conversation wants is a smaller CONVERSATION. The chrome around it is
- * already the size it should be.
- *
- * On `window` rather than on the scrolling box, because the box is not focusable and a zoom that
- * only answered when you had clicked inside the transcript first would look broken. Mounted with
- * the conversation, so it listens only while there is one open.
+ * Not the webview's own zoom, which would scale the whole window; only the CONVERSATION should
+ * scale. Listens on `window` because the scrolling box is not focusable. Mounted with the
+ * conversation, so it listens only while one is open.
  */
 function useChatZoom() {
   const [step, setStep] = useState(() => {
-    // `null` handled before `Number` sees it. `Number(null)` is 0, which is a perfectly valid
-    // index into the ladder — so a window that had never been zoomed opened every conversation at
-    // the smallest setting there is, and the default was unreachable until you pressed the keys.
-    // A storage that throws (denied, or gone) is a window that opens at the default size.
+    // `null` handled before `Number` sees it: `Number(null)` is 0, a valid ladder index, which
+    // would open at the smallest size. A storage that throws opens at the default size.
     let kept: string | null = null;
     try {
       kept = localStorage.getItem(ZOOM_KEY);
@@ -929,33 +876,22 @@ const FOLLOWS_WITHIN_PX = 48;
 /**
  * A box that opens at its end and keeps up with it until the reader goes elsewhere in it.
  *
- * A conversation is read at its end. Opening one at the top means scrolling past an afternoon of
- * work to reach the sentence you came back for, and on a conversation picked up from the editor
- * that is somebody else's whole day above the two turns you just had.
+ * A conversation is read at its end, so it opens there.
  *
- * **The box, not a sentinel element inside it.** That was the previous mechanism and it landed
- * short every single time, measurably: what it aimed at was the end of the TRANSCRIPT, and the
- * transcript is not the last thing in the box. A question the run is waiting on, the files it
- * changed and anything queued behind it are all drawn under it — and each of those is something
- * you would want to see more than the answer above it. `scrollHeight` is the end of the box
- * whatever happens to be in it, so nothing has to be remembered when something new is added.
+ * **Scrolls the box by `scrollHeight`, not a sentinel element.** The transcript is not the last
+ * thing in the box (a pending question, changed files and the queue are drawn under it), so a
+ * sentinel landed short; `scrollHeight` is the end whatever is in it.
  *
- * The other half is `follows`, which is what stops it fighting the reader: it is set from where
- * the reader actually left the box, so scrolling up to read something is enough to stop it, and
- * scrolling back down is enough to start it again. A ref rather than state on purpose — nothing
- * draws differently because of it, and state here would re-render the whole transcript on every
- * scroll event.
+ * `follows` stops it fighting the reader: set from where the reader left the box, so scrolling up
+ * stops it and scrolling back down restarts it. A ref, not state, to avoid re-rendering the whole
+ * transcript on every scroll event.
  */
 /**
  * How something deep in the transcript reaches the box it is drawn into.
  *
- * A context and not two more props. `LiveAnswer` is the only thing that needs this and it sits
- * under `Transcript` and `TurnBlock`, neither of which has anything to do with scrolling — passing
- * a callback about the page's scrollbar through both would be threading a concern through two
- * components that never touch it, to reach one leaf.
- *
- * The default does nothing, so drawing a live turn outside a scrolling box — a test, or a door not
- * written yet — is not a crash. Nothing scrolls, which is the honest answer when there is no box.
+ * A context and not props: only `LiveAnswer` needs it, under `Transcript` and `TurnBlock`, which
+ * have nothing to do with scrolling. The default does nothing, so a live turn drawn outside a
+ * scrolling box (a test) does not crash.
  */
 const KeepsUp = createContext<() => void>(() => {});
 
@@ -1042,10 +978,8 @@ function ChatDetail({
   /**
    * A question from the transcript, on its way into the box.
    *
-   * Held here because the transcript and the composer are siblings and neither can hand the
-   * other anything. It carries a stamp as well as the words, and the stamp is the point: put
-   * the SAME question back twice and the text does not change, so an effect keyed on the text
-   * alone would fire once and then quietly stop working.
+   * Held here because the transcript and the composer are siblings. The stamp matters: putting
+   * the SAME question back twice leaves the text unchanged, so an effect keyed on text would fire once.
    */
   const [reuse, setReuse] = useState<{ text: string; at: number } | null>(null);
   // Stable, because it is handed to every turn and `TurnBlock` is memoised.
@@ -1080,14 +1014,10 @@ function ChatDetail({
     }
   }, [transcript.data, chatId, seen]);
 
-  // On the whole of `transcript.data` rather than on a count of turns: an answer landing where
-  // "thinking…" was grows the page without adding a row to it, and so does a question the run
-  // starts waiting on. Running every poll costs nothing — at the end it is an assignment that
-  // changes no pixel, and away from the end `keepUp` declines to do anything at all.
-  // A layout effect, so the box is moved before the browser paints: as a passive effect it painted
-  // the top of the conversation first and the end a frame later. The first time the transcript is
-  // there, a position the reader left this conversation at (away from its end) is given back
-  // instead of the end.
+  // Keyed on the whole of `transcript.data`, not a turn count: an answer replacing "thinking…" or
+  // a new waiting question grows the page without adding a row. Running every poll is free.
+  // A layout effect, so the box moves before paint (a passive effect painted the top first). The
+  // first time the transcript is there, a saved position away from the end is restored instead.
   const restored = useRef(false);
   useLayoutEffect(() => {
     if (!restored.current && transcript.data !== undefined) {
@@ -1247,10 +1177,8 @@ export function greetingFor(hour: number): string {
 /**
  * The front door: nothing open, so the page IS the box.
  *
- * It used to be a paragraph explaining that you should pick something from the list. That is a
- * sign pointing at a door rather than a door — every chat application opens on the thing you type
- * into, and choosing a model before you are allowed to type is a question asked in the wrong order.
- * Cloud answers unless somebody says otherwise, which is what the daemon defaults to anyway.
+ * Opens on the box rather than a model choice; cloud answers unless told otherwise, matching the
+ * daemon's default.
  */
 function NothingOpen() {
   const navigate = useNavigate();
@@ -1272,9 +1200,15 @@ function NothingOpen() {
   return (
     <div className="chats-front">
       <div className="chats-front-inner">
-        <h2 className="chats-front-greeting">
-          {greetingFor(new Date().getHours())}
-        </h2>
+        <div className="chats-front-head">
+          <h2 className="chats-front-greeting">
+            {greetingFor(new Date().getHours())}
+          </h2>
+          <Tip
+            name="About conversations"
+            tip="Every turn is a billed run. Nothing here is ever quietly deleted: ending a conversation only archives it, and every turn it ever had stays readable."
+          />
+        </div>
         <MachinePicker value={machine} onChange={setMachine} />
         <StartBox
           pending={start.isPending || opening.pending}
@@ -1293,10 +1227,6 @@ function NothingOpen() {
           }
         />
         {start.isError && <CreateRefusal error={start.error} />}
-        <Tip
-          name="About conversations"
-          tip="Every turn is a billed run. Nothing here is ever quietly deleted: ending a conversation only archives it, and every turn it ever had stays readable."
-        />
       </div>
     </div>
   );
@@ -1305,18 +1235,13 @@ function NothingOpen() {
 /**
  * The box on the front door.
  *
- * Not the `Composer`, which reaches into an open conversation — but it carries the same slash. A
- * command does not need a conversation to exist: the personal ones and the installed plugins' are
- * the same wherever this ends up, so the front door offers exactly the ones that will still be
- * there after the first message. It used to offer nothing at all, and typing `/` where you land is
- * the first thing anybody does.
+ * Not the `Composer` (which reaches into an open conversation), but it offers the same slash
+ * commands: personal and plugin ones do not need a conversation to exist.
  *
- * An `@` is the other half and genuinely cannot work here: it names files inside the conversation's
- * folder, and there is no folder until one is opened. It says so in one line rather than swallowing
- * the gesture, because a list that never appears is indistinguishable from a feature that is broken.
+ * `@` cannot work here: it names files in the conversation's folder, and there is none until one is
+ * opened. It says so in one line, since a list that never appears reads as a broken feature.
  *
- * The model and the effort are held as state and written when the conversation is opened, because
- * there is nothing yet to write them to.
+ * Model and effort are held as state and written when the conversation is opened.
  */
 function StartBox({
   pending,
@@ -1345,11 +1270,9 @@ function StartBox({
   /**
    * Whether the conversation this opens would get `Bash`, `Read` and `Write`.
    *
-   * Passed in rather than read here, because the two doors know different things: an editor
-   * session has been asked the question already and carries the answer, and the front door has no
-   * directory yet to ask about. Absent means no, which greys the three rungs that are only about
-   * what a hook lets through and leaves `Plan` and `Auto`, both of which mean something with no
-   * tools at all.
+   * Passed in because the two doors know different things: an editor session carries the answer,
+   * the front door has no directory to ask about. Absent means no, which greys the three rungs
+   * about what a hook lets through and leaves `Plan` and `Auto`.
    */
   tools?: boolean;
 }) {
@@ -1603,27 +1526,20 @@ function StartBox({
 /**
  * Dictation, wired into whichever box is being typed in.
  *
- * One copy for the two boxes that exist — the front door's and an open conversation's — because the
- * appending is not the obvious `setText(was + said)` and getting it subtly wrong in one of them would
- * read as the microphone misbehaving rather than as two implementations drifting.
+ * One copy for both boxes (front door and open conversation), since the appending is not the
+ * obvious `setText(was + said)`.
  *
- * Added after what was typed, not instead of it: somebody who typed half a sentence and then reached
- * for the microphone meant to continue it. The separating space is added only where there is not
- * already one, so dictating twice in a row does not open a gap that widens on every turn. The caret
- * is moved to the end because the box is written into next, and a caret left where it was would put
- * the following word in the middle of what was just said.
+ * Appended after what was typed, with a separating space only where there is none, and the caret
+ * moved to the end so the next word does not land mid-text.
  *
- * **The microphone owns a span of the box, and revises it.** Progressive dictation says the same
- * sentence several times over as the transcriber hears more of it, so every revision but the first
- * REPLACES the last — `lib/provisional.ts` does that arithmetic and says why. The span closes when
- * the sentence does, and the next sentence opens a new one after it.
+ * **The microphone owns a span of the box, and revises it.** Progressive dictation repeats the same
+ * sentence as the transcriber hears more, so every revision but the first REPLACES the last
+ * (`lib/provisional.ts`). The span closes when the sentence does.
  *
- * **What the person does to the box wins, always.** The span is only honoured while the box still
- * holds exactly what the microphone last left there; anything else — a word typed, a character
- * deleted, the box emptied by sending the message — makes the next revision open a fresh span at the
- * end instead of writing over text somebody has since made their own. Checked rather than signalled
- * from the textarea's `onChange`, because that would leave the same rule to be remembered at two
- * call sites and silently half-applied at the one that forgot.
+ * **What the person does to the box wins.** The span is honoured only while the box still holds
+ * exactly what the microphone last left; any other edit (typing, deleting, sending) makes the next
+ * revision open a fresh span at the end. Checked, not signalled from `onChange`, so the rule lives
+ * in one place.
  */
 function useDictationInto(
   text: string,
@@ -1661,20 +1577,13 @@ function useDictationInto(
 /**
  * Speaking into the box instead of typing into it.
  *
- * **What it is not: a spoken conversation.** That one hears a sentence, sends it as a turn, and plays
- * the answer out loud, never showing what it heard until it has already acted on it. This one
- * produces TEXT and stops — and by the owner's decision of 2026-09-19 it is what BOTH boxes on this
- * page do, the front door's and an open conversation's alike. The spoken conversation moves to the
- * Voice page.
+ * **Not a spoken conversation** (that one sends the heard sentence as a turn and plays the answer;
+ * it lives on the Voice page). This produces TEXT and stops, in both boxes on this page.
  *
- * The reason is the same in both places and it is not a smaller ambition. On the front door the first
- * sentence is what CREATES the conversation, and one opened on a misheard sentence is a billed row
- * that can be archived and never deleted. In an open chat the sentence is a turn, and `câmbio` coming
- * back as `Campeu` — measured with the owner's voice on 2026-09-20 — is a turn spent on a question
- * nobody asked. Transcription is wrong often enough that the correction has to be possible.
- *
- * So what lands is a draft, in the box, with the caret after it — read it, fix the word it got
- * wrong, and press send.
+ * Why: on the front door the first sentence CREATES the conversation, and one opened on a misheard
+ * sentence is a billed row that can be archived but never deleted; in an open chat a misheard
+ * sentence is a wasted turn. Transcription errs often enough that correction must be possible, so
+ * what lands is a draft with the caret after it.
  */
 function DictateToggle({ dictation }: { dictation: DictationView }) {
   const listening = dictation.phase === "listening";
@@ -1720,8 +1629,7 @@ function DictateToggle({ dictation }: { dictation: DictationView }) {
 /**
  * Where this conversation runs, and what that lets it do.
  *
- * Three states and each says a different thing, because they are three different situations and
- * running them together is how a person ends up guessing:
+ * Three states, each saying a different thing:
  *
  * - **no project** — it can talk and nothing else, and here is how to change that;
  * - **a project with no wired hook** — it has a tree and still cannot touch it, and here is the one
@@ -1729,25 +1637,17 @@ function DictateToggle({ dictation }: { dictation: DictationView }) {
  * - **both** — a quiet line naming the folder, so pressing the button leaves visible proof rather
  *   than silence.
  *
- * Read on demand and not polled: it changes when somebody changes it, and both of the somethings
- * are mutations in this window.
+ * Read on demand, not polled: both changes are mutations in this window.
  */
 /**
  * What this conversation is, in one quiet line, and everything else behind a menu.
  *
- * The line carries only what is consulted constantly — the directory it runs in, which
- * model answers, and whether it is in plan-only mode — because those three are what make
- * an answer make sense, and reaching for a menu to find out which model wrote something
- * is a click too many on every single read.
+ * The line carries only what is consulted constantly: the directory, which model answers, and
+ * plan-only mode. Plan-only appears only while on; the normal state says nothing.
  *
- * Plan-only appears only while it is on. Silence is the normal state and the normal state
- * says nothing; a line that always reads "plan only: no" is a line nobody reads by the
- * second day.
- *
- * **Archive is inside the menu but is not a menu item, and that is not an oversight.** It used to be a
- * hold-to-confirm `ConfirmButton`; archiving is reversible, so it is now a delayed commit with an
- * Undo window (`useUndoable`), and the toast is held by `ChatMenu` because the menu content unmounts
- * when it closes.
+ * **Archive is inside the menu but is not a menu item, and that is not an oversight.** Archiving is
+ * reversible, so it is a delayed commit with an Undo window (`useUndoable`), and the toast is held
+ * by `ChatMenu` because the menu content unmounts when it closes.
  */
 function ChatMenu({ chatId }: { chatId: string }) {
   const project = useChatProject(chatId);
@@ -1967,19 +1867,14 @@ export function ChangeProject({
 /**
  * The six rungs, ordered from least to most that happens unasked.
  *
- * It used to be "the order the CLI's own picker shows them", and that stopped being the ordering
- * argument the moment a rung appeared that the CLI does not have. `dont_ask` sits BESIDE `auto`
- * rather than above it, and the placement is the claim: it allows precisely what `auto` allows —
- * same classifier, same rules — and refuses the remainder instead of asking about it. Nothing more
- * runs on it than on `auto`, so putting it any higher would read as a wider permission than it is.
+ * `dont_ask` sits BESIDE `auto`, not above it: it allows precisely what `auto` allows (same
+ * classifier, same rules) and refuses the remainder instead of asking, so higher would read as a
+ * wider permission than it is.
  *
- * `needsTools` is which of them a conversation with no tools cannot stand on. `plan` is a flag the
- * CLI is launched with, so it means something whatever the conversation can reach; `auto` is the
- * neutral state and is what every conversation already has. The other four are entirely about what
- * the hook lets through, and a conversation whose turns get no `Bash`, `Read` or `Write` has nothing
- * for them to be about — `dont_ask` included, and it is the one whose flag is easiest to get wrong:
- * it shares `auto`'s permissions but not `auto`'s reason for being reachable, because choosing it is
- * choosing what the hook does with a refusal, and a conversation with no tools never gets there.
+ * `needsTools` marks the rungs a conversation with no tools cannot stand on. `plan` is a CLI launch
+ * flag and `auto` is the neutral default; the other four are about what the hook lets through, and
+ * with no `Bash`, `Read` or `Write` they have nothing to be about. That includes `dont_ask`, whose
+ * flag is easy to get wrong: choosing it is choosing what the hook does with a refusal.
  */
 const PERMISSION_RUNGS: {
   mode: PermissionMode;
@@ -2028,21 +1923,15 @@ const PERMISSION_RUNGS: {
 /**
  * What this conversation may do without being asked.
  *
- * A checkbox stood here and could say one thing — plan, or don't — while the CLI underneath had a
- * whole ladder. This is that ladder, on the conversation rather than per message: somebody says
- * "plan this", reads it, then says "go". Making it per-message would turn one decision into a thing
- * to remember every time.
+ * The CLI has a whole ladder of modes; this is set on the conversation, not per message ("plan
+ * this", read it, then "go").
  *
- * **`plan` is not "changes nothing", and this said so until it was measured.** A planning turn still
- * reaches for tools — `Glob`, `Read`, and a `Write` that RAN, which the daemon's gate saw and the
- * transcript recorded. What it wrote was its own plan, as a document in the working directory; what
- * it did not do was the work. The line says that, because a control promising more than the mode
- * delivers is worse than no control.
+ * **`plan` is not "changes nothing".** A planning turn still reaches for tools (`Glob`, `Read`, and
+ * a `Write` that RAN, seen by the daemon's gate): it writes its own plan as a document in the
+ * working directory but does not do the work. The line says so rather than promise more.
  *
- * **The menu opens whatever the conversation can reach.** Greying the whole control would leave
- * somebody looking at a disabled thing with no way to find out why; the rows that cannot be chosen
- * say which of the two reasons applies, and one of them — an unwired hook — is a button away in the
- * panel above.
+ * **The menu opens whatever the conversation can reach.** Greying the whole control would leave no
+ * way to learn why; rows that cannot be chosen say which of two reasons applies.
  */
 function PermissionPicker({
   mode,
@@ -2121,10 +2010,9 @@ function PermissionPicker({
 /**
  * The rung of a conversation that EXISTS, read from the daemon and written back to it.
  *
- * Split from the picker above because the other door has no conversation to read: a session being
- * carried on from the editor is not a chat until its first message is sent, so its rung is local
- * state on the way into `POST /assistant/chats` rather than a PATCH. Same control, two lifetimes,
- * and the split is what stops the front door growing a fake `chatId` to satisfy a hook.
+ * Split from the picker above because an editor session is not a chat until its first message, so
+ * its rung is local state on the way into `POST /assistant/chats` rather than a PATCH; this avoids
+ * a fake `chatId` at the front door.
  */
 function PermissionMenu({
   chatId,
@@ -2167,17 +2055,11 @@ function PermissionMenu({
 /**
  * How to carry this conversation on at a terminal.
  *
- * The loop closes both ways and always did: the daemon runs the CLI with a session id of its own, in
- * the conversation's directory, and the CLI keeps its transcripts one folder per project — so
- * `claude --resume <id>` from there continues it. Measured, with a word said only to the daemon
- * coming back out of a fresh CLI.
+ * The daemon runs the CLI with its own session id in the conversation's directory, and the CLI
+ * keeps transcripts one folder per project, so `claude --resume <id>` from there continues it.
  *
- * What was missing was anybody being told. The id lived in a table and appeared nowhere a person
- * could read, which made the way back one only somebody who reads the daemon's source could find.
- *
- * Shown only where there is a directory to stand in, and only while the daemon would resume it
- * itself — a rotated conversation offers nothing rather than an id that leads somewhere it will not
- * go.
+ * Shown only where there is a directory to stand in and the daemon would still resume it; a rotated
+ * conversation offers nothing rather than an id that leads nowhere.
  */
 function CarryOn({ cwd, session }: { cwd: string; session: string }) {
   const command = `cd ${cwd} && claude --resume ${session}`;
@@ -2197,16 +2079,11 @@ function CarryOn({ cwd, session }: { cwd: string; session: string }) {
 /**
  * A conversation with no project yet, which does not start until it has one.
  *
- * A conversation's working directory used to be written once, at creation, out of the editor
- * session it was picked up from — so one started here had none, and `tool_policy_for` answered
- * `McpOnly` for as long as it existed. No Bash, no Read, no Write. The fix used to be a banner with
- * a free-text folder field beside the transcript, which a person could read past and start talking
- * anyway — and the first turn then opened the session every later turn resumes, toolless.
- *
- * Now the choice comes first. The picker (`ProjectPicker`, in the app's own blurred-backdrop
- * `Modal`) opens by itself when the conversation is opened, offers the NucleOS projects plus Root,
- * and anything said meanwhile is held by the composer and sent once the project is set. Dismissing
- * it leaves this one line, which opens it again.
+ * Without a working directory `tool_policy_for` answers `McpOnly` (no Bash, Read or Write), and the
+ * first turn would open the session every later turn resumes, toolless. So the choice comes first:
+ * `ProjectPicker` (in `Modal`) opens by itself, offers the NucleOS projects plus Root, and anything
+ * said meanwhile is held by the composer and sent once the project is set. Dismissing it leaves
+ * this one line, which reopens it.
  */
 function NoProject({
   chatId,
@@ -2410,14 +2287,9 @@ function TranscriptError({ error }: { error: unknown }) {
 /**
  * The conversation's name, and the way to change it — a dialog opened from the `⋯`.
  *
- * It was the page's heading, clickable, until the header band went: the tabs strip is the top of
- * the page now and the tab already shows the name, so the rename moved in beside the other things
- * decided about a conversation once and left alone.
- *
- * The draft is seeded when the dialog opens rather than held from the first render. A conversation
- * can be renamed from elsewhere — the daemon names one by itself — and a draft that was set once at
- * mount would quietly write a stale name back over it. Seeded once per opening, guarded by the ref
- * for `ChatInstructions`' reason: the row behind it is polled.
+ * The draft is seeded when the dialog opens, not at first render: the daemon can rename a
+ * conversation itself, and a draft set at mount would write a stale name back. Seeded once per
+ * opening, guarded by the ref for `ChatInstructions`' reason: the row behind it is polled.
  */
 function ChatRename({
   chatId,
@@ -2574,29 +2446,22 @@ function modelWhyNotes(choice: ModelChoice, localUnavailable: boolean): string[]
 /**
  * Which model answers.
  *
- * The list comes from the daemon (`GET /assistant/models`) and is never written here. Neither agent
- * CLI can enumerate its own models, so any list is somebody's assertion — and an assertion written
- * into the window is one that goes stale where nobody who can fix it will look.
+ * The list comes from the daemon (`GET /assistant/models`) and is never written here: neither agent
+ * CLI can enumerate its models, so a list in the window would go stale unseen.
  *
- * `""` is the unpinned state: follow whatever the daemon is configured with. It is a real state and
- * it is named in the menu rather than left as an empty selection, because a control showing nothing
- * selected reads as broken.
+ * `""` is the unpinned state (follow the daemon's configuration), named in the menu rather than
+ * left as an empty selection.
  */
 /**
  * The four answers to "where does this model actually run", in the order the menu offers them.
  *
- * Sections and not one flat list, because the four differ in what they cost and what they risk —
- * somebody else's data centre, a third party's, this disk, and not yet anywhere — and a person
- * scanning a flat list had to read the note at the end of every line to tell which was which.
+ * Sections, not a flat list, because the four differ in cost and risk (somebody else's data
+ * centre, a third party's, this disk, not yet anywhere). The CLI is first as the common case; models
+ * this machine lacks are last, being the only rows that cannot answer today.
  *
- * The order is deliberate: the CLI first because it is what almost every conversation runs on, and
- * the models this machine does not have last, because they are the only rows that cannot answer
- * today.
- *
- * `installed !== false` and not `=== true` for the local-and-present test: a daemon older than the
- * field sends no `installed` at all, and every local model it lists is one it found through
- * `/api/tags`. Reading absent as "not downloaded" would move the whole local menu of such a daemon
- * into the section that says it cannot answer.
+ * `installed !== false`, not `=== true`: an older daemon sends no `installed` and every local model
+ * it lists was found through `/api/tags`; reading absent as "not downloaded" would move its whole
+ * local menu into the section that cannot answer.
  */
 const MODEL_SECTIONS: {
   key: string;
@@ -2629,19 +2494,15 @@ const MODEL_SECTIONS: {
 /**
  * The dead time immediately after a missing model is armed for download.
  *
- * Mirrors `ConfirmButton`'s own `DWELL_MS` and exists for the reason that component gives: a
- * double-click is one gesture, and without this it would both arm the row and confirm it, leaving
- * an interlock that defends against nothing. Duplicated rather than imported because that module
- * keeps it private, and the number is the same 300 ms on purpose — the two are one behaviour.
+ * Mirrors `ConfirmButton`'s private `DWELL_MS` (same 300 ms on purpose): a double-click would
+ * otherwise both arm and confirm the row.
  */
 const ARM_DWELL_MS = 300;
 
 /**
  * A byte count as a person reads it. `5230000000` -> `5.2 GB`.
  *
- * Decimal gigabytes and not binary, because that is the unit the registry, Ollama and every model
- * card are written in — showing 4.9 GiB for a model everyone else calls 5.2 GB would be precisely
- * correct and read as a different model.
+ * Decimal gigabytes, the unit the registry, Ollama and model cards use.
  */
 function gigabytes(bytes: number): string {
   return `${(bytes / 1_000_000_000).toFixed(1)} GB`;
@@ -2650,10 +2511,8 @@ function gigabytes(bytes: number): string {
 /**
  * One model this machine does not have: what it weighs, whether it fits, and the way to fetch it.
  *
- * Its own component rather than a branch inside the menu's `map`, because the size is a query per
- * model — two absent rows ask two different questions — and a hook cannot live in a loop. The
- * interlock stays in the parent, where it belongs: it is one armed row at a time across the whole
- * menu, not a fact about any single row.
+ * Its own component because the size is a query per model and a hook cannot live in a loop. The
+ * interlock stays in the parent: one armed row at a time across the whole menu.
  */
 function MissingModelRow({
   choice,
@@ -3068,11 +2927,9 @@ function rowLacksEffort(
  *
  * Position 0 is "default" and writes `null`; the rest are the CLI's own words for the levels.
  *
- * The levels are the CHOSEN model's own, which is why this reads the catalogue instead of taking a
- * list: they genuinely differ. `claude-haiku-4-5` takes no effort at all; Opus 4.6 takes `max` but
- * not `xhigh`. A shared list would offer levels that come back as an error. A model with no levels
- * gets no slider at all, since a dial that turns nothing is only noise in a row that is already
- * crowded; the discovered groups are asked first, then the config's own list.
+ * The levels are the CHOSEN model's own, so this reads the catalogue: `claude-haiku-4-5` takes no
+ * effort at all; Opus 4.6 takes `max` but not `xhigh`, and a shared list would offer levels that
+ * error. A model with no levels gets no slider; discovered groups are asked first, then the config.
  */
 function EffortSlider({
   model,
@@ -3139,9 +2996,8 @@ function EffortSlider({
 /**
  * Both controls, wired to a conversation that already exists.
  *
- * Split from the menus themselves because the front door asks the same two questions with no chat
- * to answer them against: there, the answers are state until the first message creates something to
- * write them to.
+ * Split from the menus because the front door asks the same questions with no chat: there the
+ * answers are state until the first message creates something to write them to.
  */
 function ChatModelControls({
   chatId,
@@ -3226,13 +3082,9 @@ function useChatRow(chatId: string): ChatSummary | undefined {
 /**
  * Which folders this conversation may reach beyond the one it runs in.
  *
- * Checkboxes over folders the editor already knows about, rather than a box to type a path into.
- * Every path here is one a real session ran in, so it is absolute and it exists — the two things
- * the daemon refuses a PATCH for. A text field would put the person in a position to fail a
- * validation they cannot see the rule for.
- *
- * A folder granted and later gone stays checked and stays listed, because it is what the row says
- * and hiding it would make the setting unreachable to turn off.
+ * Checkboxes over folders the editor already knows: each is absolute and exists, the two things the
+ * daemon refuses a PATCH for. A folder granted and later gone stays checked and listed, or the
+ * setting could not be turned off.
  */
 function ChatReach({ chatId }: { chatId: string }) {
   const row = useChatRow(chatId);
@@ -3294,9 +3146,8 @@ const CEILINGS = [0.25, 0.5, 1, 2, 5, 10];
 /**
  * The most one turn of this conversation may spend.
  *
- * The copy says "per turn" everywhere and never "budget", because the CLI's flag bounds one
- * invocation and the daemon spawns one per turn. Ten turns at the ceiling cost ten times it, and a
- * control that let somebody believe otherwise would be lying about money.
+ * The copy says "per turn" and never "budget": the CLI's flag bounds one invocation and the daemon
+ * spawns one per turn, so ten turns at the ceiling cost ten times it.
  */
 function ChatCeiling({ chatId }: { chatId: string }) {
   const row = useChatRow(chatId);
@@ -3337,9 +3188,7 @@ function ChatCeiling({ chatId }: { chatId: string }) {
 /**
  * Who answers when the chosen model is overloaded or unavailable.
  *
- * One name, where the daemon accepts a list. A single fallback is the whole of what anybody has
- * asked for, and an ordered list is a control with drag handles in it — the API keeps the door open
- * for the day that is worth building.
+ * One name, though the daemon accepts a list; an ordered list would need drag handles.
  */
 function ChatFallback({ chatId }: { chatId: string }) {
   const row = useChatRow(chatId);
@@ -3395,14 +3244,11 @@ function ChatFallback({ chatId }: { chatId: string }) {
 /**
  * Standing instructions for one conversation, appended to the model's own system prompt.
  *
- * Appended and never substituted, which is the whole reason this is safe to expose. The flag that
- * REPLACES the system prompt exists and is deliberately unreachable from here: it would drop the
- * tool descriptions and the safety framing with it, and a conversation that lost those would read
- * as one whose model had quietly got worse.
+ * Appended, never substituted: the flag that REPLACES the system prompt is deliberately
+ * unreachable from here since it would drop the tool descriptions and safety framing.
  *
- * A draft with an explicit Save, like the helpers, and for the same reason: this text goes out on
- * every turn, and a patch per keystroke would send dozens of half-written sentences as though each
- * were somebody's finished instruction.
+ * A draft with an explicit Save, like the helpers: this text goes out on every turn, so a patch per
+ * keystroke would send half-written instructions.
  */
 function ChatInstructions({
   chatId,
@@ -3475,14 +3321,9 @@ function ChatInstructions({
 /**
  * What this conversation may not reach for.
  *
- * A DENY list and not an allow list, and the difference is not cosmetic: the CLI's allow-listing
- * flag does not restrict anything — it grants permission on top of what is already permitted — so a
- * control built on it would read as a restriction and be none. Everything here can only take
- * something away.
- *
- * Checkboxes over the names the daemon serves, never a box to type in. A typed rule that matches no
- * tool is reported as one line on the CLI's stderr, which in this app is a restriction somebody set
- * and nobody applied.
+ * A DENY list, not an allow list: the CLI's allow-listing flag only grants on top of what is
+ * already permitted, so it would restrict nothing. Checkboxes over the names the daemon serves; a
+ * typed rule matching no tool is only a line on the CLI's stderr, i.e. a restriction never applied.
  */
 function ChatDenials({ chatId }: { chatId: string }) {
   const row = useChatRow(chatId);
@@ -3531,15 +3372,11 @@ function ChatDenials({ chatId }: { chatId: string }) {
 /**
  * The two ways to start this conversation over, which are deliberately two.
  *
- * They answer different questions. "This is getting expensive" wants a fresh window with a short
- * replay of what was recently said — which the daemon already does by itself once a context grows
- * past its threshold, and which until now nobody could ask for before the bill arrived. "We are
- * done with that, start again" wants the next turn told nothing at all. One button would have to
- * guess which was meant.
+ * "This is getting expensive" wants a fresh window with a short replay of recent turns (what the
+ * daemon does itself past its context threshold); "start again" wants the next turn told nothing.
  *
- * Neither deletes anything. Every turn stays in the transcript, still readable and still costing
- * what it cost, and the transcript draws a mark where a clear happened — the same position the rest
- * of this app takes about rewriting history.
+ * Neither deletes anything: every turn stays in the transcript, which draws a mark where a clear
+ * happened.
  */
 function ContextControls({ chatId }: { chatId: string }) {
   const fresh = useFreshContext();
@@ -3656,18 +3493,13 @@ function blankHelper(): HelperDraft {
 /**
  * Why the daemon would refuse this helper, in the words of what goes wrong — or null.
  *
- * A copy of the door's rules, and copies drift. This one is worth keeping anyway: the daemon
- * answers a bad set with a bare 400 and no body, so without this the whole dialog would say "no"
- * about a set of five helpers without saying which one or why. The door stays the authority — this
- * only ever refuses EARLIER, never instead, and anything it misses still comes back as a refusal.
+ * A copy of the daemon door's rules (copies drift), kept because the daemon answers a bad set with
+ * a bare 400 and no body. The door stays the authority: this only refuses EARLIER.
  *
- * The rules themselves are not arbitrary: the CLI parses `--agents` inside a try/catch and answers
- * a throw with an empty agent list, so a helper it cannot build costs you every helper you wrote,
- * silently. That is what all of this is protecting against.
+ * The rules matter: the CLI parses `--agents` in a try/catch and answers a throw with an empty
+ * agent list, so one unbuildable helper silently costs every helper.
  *
- * `knownTools` is threaded in rather than read from `useDeniableTools` here — this function is not
- * a component, and a hook called from one would break the rules of hooks the moment two helpers
- * needed an answer in the same render.
+ * `knownTools` is threaded in because this is not a component and cannot call `useDeniableTools`.
  */
 function whyHelperIsRefused(
   helper: HelperDraft,
@@ -3700,14 +3532,10 @@ function whyHelperIsRefused(
 /**
  * Which tools this helper may call, or "no restriction — inherits" for what it does today.
  *
- * A separate control from `ChatDenials` rather than a shared one: that one takes something away
- * from the whole conversation, this one GRANTS a subset to one helper, and null here means the
- * opposite of empty there — absent is "everything", not "nothing". Checkboxes over the served list
- * for the same reason `ChatDenials` uses them: a typed rule that matches no tool is a restriction
- * somebody set and nobody applied, reported nowhere this app's user would read it.
- *
- * The top row is its own checkbox rather than a toggle beside the list, so the default state — no
- * restriction — reads as a state you can SEE is selected, not as an absence of the others.
+ * Separate from `ChatDenials`: that takes something away from the whole conversation, this GRANTS
+ * a subset to one helper, and null here means "everything", the opposite of empty there. Checkboxes
+ * over the served list for `ChatDenials`' reason. The top row is its own checkbox so the default
+ * (no restriction) is a visibly selected state.
  */
 function HelperToolsControl({
   tools,
@@ -3772,17 +3600,10 @@ function HelperToolsControl({
 /**
  * The helpers this conversation may hand work to.
  *
- * A dialog and not a menu, because these are WRITTEN. A name, a sentence about when to use it, and
- * the instructions it runs under — that is three text fields, and a menu that closes on typeahead
- * cannot hold one of them.
+ * A dialog, not a menu: three text fields, and a menu closes on typeahead. Edited as a draft and
+ * saved in one gesture, since a PATCH per keystroke would send half-written whole-set writes.
  *
- * Edited as a draft and saved in one gesture. The other settings in this menu patch on the click
- * that changes them, which is right for a radio button and wrong here: a PATCH per keystroke would
- * send dozens of half-written helpers, and each one is a whole-set write the daemon would take at
- * face value.
- *
- * The set is saved WHOLE, which is also how the daemon takes it. So the answer to "two windows
- * saved at once" is the plain one — the last save wins — rather than a merge rule nobody can see.
+ * The set is saved WHOLE, as the daemon takes it, so two windows saving at once is last-save-wins.
  */
 function ChatHelpers({
   chatId,
@@ -3801,14 +3622,11 @@ function ChatHelpers({
   const [draft, setDraft] = useState<HelperDraft[]>([]);
 
   const saved = row?.agents;
-  // Seeded ONCE per opening, which the ref is what enforces. The list behind `saved` is polled, so
-  // every poll hands back a new array — and an effect that merely depended on it would reseed the
-  // draft mid-sentence and take back whatever had been typed since the last tick. Found by a test
-  // that added a second helper and then waited: the wait was long enough for a poll to land.
+  // Seeded ONCE per opening, which the ref enforces: `saved` is polled and every poll hands back a
+  // new array, so an effect depending on it would reseed the draft mid-sentence.
   //
-  // `saved === undefined` holds the seeding off until the list has actually arrived. Without it, a
-  // dialog opened before the first fetch would seed itself empty and then never look again — the
-  // conversation's real helpers invisible, and one Save away from being deleted.
+  // `saved === undefined` holds the seeding off until the list arrives; otherwise a dialog opened
+  // before the first fetch would seed empty, hide the real helpers and be one Save from deleting them.
   const seeded = useRef(false);
   useEffect(() => {
     if (!open) {
@@ -3856,11 +3674,8 @@ function ChatHelpers({
       // handed, and a helper called "reviewer " is one nothing can call by that name.
       {
         chatId,
-        // Spread FIRST, then trim the three that need it. Naming every field by hand builds a NEW
-        // object that happens to agree with the draft, and it agrees only for the fields that
-        // existed the day it was written: `HelperDraft` is `Subagent` and nothing else, so any
-        // property the draft holds belongs on the wire, and a new OPTIONAL field on `Subagent`
-        // would type-check its way through a hand-written list while never being sent.
+        // Spread FIRST, then trim the three that need it. A hand-written field list would type-check
+        // a new OPTIONAL field on `Subagent` while never sending it.
         agents: draft.map((helper) => ({
           ...helper,
           name: helper.name.trim(),
@@ -4174,18 +3989,15 @@ function PickedUp({
 /**
  * Whether the model REMEMBERS what is drawn above this, or was only handed the end of it.
  *
- * The window drew somebody's whole editor conversation and then a fresh turn under it, with no
- * seam. That reads as one continuous thing the model has all of — and for a session past the
- * daemon's ceiling it is false: that session is not resumed at all, and what the model was given
- * is the last few exchanges, verbatim, in front of an empty context.
+ * A session past the daemon's ceiling is not resumed: the model is given only the last few
+ * exchanges, verbatim, before an empty context, so the drawn history must not read as all remembered.
  *
  * `handoff.rs` states the rule this pays: context pressure must leave an auditable record rather
- * than quietly erase how work continued. A compaction stored in a column and never shown is still
- * an erasure from where the person is standing — hence the disclosure, which is the audit.
+ * than quietly erase how work continued; this disclosure is that audit.
  *
- * Three cases and not two, because the third is real: an empty `handed` on a session that IS over
- * the ceiling means it was picked up before any of this existed, or the tail could not be taken.
- * Neither "resumed" nor "handed" is true of it, so it is told nothing rather than told wrong.
+ * Three cases, not two: an empty `handed` on a session that IS over the ceiling means it was picked
+ * up before this existed, or the tail could not be taken. Neither "resumed" nor "handed" is true of
+ * it, so it is told nothing rather than told wrong.
  */
 function HowItContinued({
   handed,
@@ -4246,26 +4058,17 @@ function HowItContinued({
 /**
  * What is different in this conversation's project, without leaving the app.
  *
- * The question a person has after a coding turn is "what changed", and the transcript answers it
- * with the name of a tool and a path. To see what those did you had to go somewhere else, which is
- * the opposite of what a conversation about code is for.
+ * **A chip beside the folder on the tabs row, not under the transcript**: it is a fact about the
+ * project. It opens a panel over the page, not a modal, so the conversation stays where it is.
  *
- * **Beside the folder, not under the transcript.** It is a fact about the project, and the
- * project's folder is already on the tabs row, so the question sits next to the thing it is about,
- * as a chip, rather than as a line of underlined text at the foot of a conversation where it read
- * like a footnote to the last answer. It opens a panel over the page and not a modal: this is a
- * place to look while the conversation stays where it is.
+ * **Files first, lines second**: a count per kind of change and a row per file, whose lines open
+ * under it.
  *
- * **Files first, lines second.** What a person scans for is WHICH files and how much; the panel
- * leads with a count per kind of change and a row per file, and a file's lines open under its row.
+ * **It says what it is not.** The daemon takes no snapshot before a turn, so this is what is
+ * different NOW, not what the turn did; do not label it otherwise.
  *
- * **It says what it is, and what it is not.** The daemon takes no snapshot before a turn, so this is
- * what is different NOW — the same thing after one turn, and not after three. Labelling it as what
- * the turn did would be the kind of note that reads like a fact and stops being one.
- *
- * Closed until asked. Opening it walks a working tree, and a chip that did that on arrival would do
- * it for every conversation somebody clicked past — so the chip says "Changes" until it has been
- * opened once, and then carries the counts it last read.
+ * Closed until asked: opening walks a working tree, so the chip says "Changes" until opened once,
+ * then carries the counts it last read.
  */
 function ProjectChanges({ chatId }: { chatId: string }) {
   const [open, setOpen] = useState(false);
@@ -4467,21 +4270,16 @@ function ChangedRefusal({ error }: { error: unknown }) {
 /**
  * What this conversation is waiting to be allowed to do.
  *
- * The wall this removes: the classifier sends everything not provably read-only for approval, a
- * conversation cannot park a proposal — one expects a worktree run to resume into and a chat has
- * none — so the answer used to be a refusal telling the person to go and do it somewhere else.
- * There was nowhere else. It is their window and they are looking at it, and the honest reply to
- * somebody who is watching is a question.
+ * The classifier sends everything not provably read-only for approval, and a chat has no worktree
+ * run to park a proposal in, so it asks the person in the window.
  *
- * Urgent on purpose. A turn is held while this stands and the question stands as long as the CLI lives
- * (it can be answered hours later from another device) — so this is drawn
- * where the next thing would have appeared rather than tucked away somewhere tidy.
+ * Urgent on purpose: a turn is held while this stands, and the question stands as long as the CLI
+ * lives (it can be answered hours later from another device), so it is drawn where the next thing
+ * would have appeared.
  *
- * **On `auto` a question can now answer itself, and it is drawn anyway.** A local judge races the
- * person inside the same window, so a question the judge approves appears and disappears in a couple
- * of seconds. Holding the render back until the judge has had its say would hide that — and an
- * automatic approval nobody ever sees is exactly the cost this feature is supposed to keep visible.
- * The flicker is the judge's work, shown.
+ * **On `auto` a question can answer itself, and it is drawn anyway.** A local judge races the
+ * person in the same window, so an approved question flickers for a couple of seconds. Holding the
+ * render back would hide an automatic approval, which this feature must keep visible.
  */
 function Asking({ asks, chatId }: { asks: Ask[]; chatId: string }) {
   const answer = useAnswerAsk(chatId);
@@ -4525,14 +4323,12 @@ function Asking({ asks, chatId }: { asks: Ask[]; chatId: string }) {
 /**
  * What was said to this conversation while it was busy, and has not been sent yet.
  *
- * Outside the transcript, deliberately. A turn is a run: it has an id, it has a cost, and it is in
- * the history for ever. These have none of that — nothing has been spawned, nothing is billed, and
- * a bubble that looked like a turn would be claiming one that does not exist. They leave this list
- * by becoming turns, on their own, the moment the conversation has a slot free.
+ * Outside the transcript, deliberately: a turn is a run with an id and a cost; these have neither
+ * (nothing spawned, nothing billed), so a turn-like bubble would claim a run that does not exist.
+ * They become turns on their own when the conversation has a slot free.
  *
- * One can be taken back, by its own id and never by its place in the line. The front of this list
- * is sent while somebody is looking at it, so a position names a different message by the time the
- * button is pressed.
+ * One is taken back by its own id, never by position: the front is sent while on screen, so a
+ * position names a different message by the time the button is pressed.
  */
 function Waiting({ queued, chatId }: { queued: Waiting[]; chatId: string }) {
   const drop = useDropQueued(chatId);
@@ -4603,34 +4399,26 @@ function Transcript({
   /**
    * The turn somebody searched for, brought into view and lit for a moment.
    *
-   * By `id` on the element rather than through a map of refs: the id is already how the turn is
-   * addressed — one conversation is open, so `turn-7` is unique on the page — and a ref map would
-   * be a second index over the same list, kept in step by hand.
+   * By `id` on the element, not a map of refs: one conversation is open, so `turn-7` is unique.
    *
-   * A turn that is not on the page is not an error. A search can land on something older than the
-   * hundred turns the transcript holds, and what happens then is that the conversation opens at
-   * its recent end, with "earlier turns" above it. Nothing is claimed that is not true.
+   * A turn not on the page is not an error: a search can land past the hundred turns held, and the
+   * conversation then opens at its recent end with "earlier turns" above it.
    */
   useEffect(() => {
     if (find === null || jumped.current === find.at) return;
     const at = document.getElementById(`turn-${find.turnId}`);
     if (at === null) return;
     jumped.current = find.at;
-    // Said here rather than left to the scroll event this is about to cause, because the effect
-    // that keeps the box at its end belongs to the PARENT and parent effects run after a child's.
-    // Waiting for the event would mean the end-scroll ran first and threw the jump away.
-    //
-    // It also settles something the old guard only postponed: the end-scroll used to resume when
-    // the highlight faded, so searching for a turn took you to it, gave you two and a half
-    // seconds with it, and then dropped you at the bottom of the conversation.
+    // Said here rather than left to the scroll event this causes: the end-scroll effect belongs to
+    // the PARENT, and parent effects run after a child's, so waiting would let the end-scroll run
+    // first and throw the jump away.
     follows.current = false;
     at.scrollIntoView({ block: "center" });
     setLit(find.turnId);
   }, [find, turns.length, follows]);
 
-  // The fade is keyed on the highlight alone. Tied to the effect above it was cancelled by any
-  // re-render that changed `turns.length` (a turn landing) and never set again, so the turn stayed
-  // lit for as long as the page was open.
+  // The fade is keyed on the highlight alone: tied to the effect above, a re-render that changed
+  // `turns.length` cancelled it and the turn stayed lit forever.
   useEffect(() => {
     if (lit === null) return;
     const dim = setTimeout(() => setLit(null), 2500);
@@ -4645,13 +4433,9 @@ function Transcript({
     [entries],
   );
 
-  // "nothing has been said yet" is a claim about the whole conversation, and a picked-up
-  // one is full of what was said in the editor. Saying it over that is the wrong answer.
-  //
-  // A conversation holding only departmental reports is NOT empty, which is why `notices` counts
-  // here. It is the shape of a conversation somebody opened, set a department going from, and has
-  // not typed in since — and telling them nothing has been said over a screen of what a department
-  // told them would be the window contradicting itself.
+  // "nothing has been said yet" is about the whole conversation, and a picked-up one holds what was
+  // said in the editor. A conversation with only departmental reports is NOT empty, hence `notices`
+  // counts here.
   if (turns.length === 0 && notices.length === 0 && precededBy) return null;
   if (turns.length === 0 && notices.length === 0)
     /* The app's one-line absence, said in the app's own component. `.chats-loading` beside it in
@@ -4733,14 +4517,9 @@ type Entry = { kind: "turn"; turn: Turn; at: string } | { kind: "notice"; notice
 /**
  * PURE: the two lists in one, oldest first.
  *
- * By `created_at` and not by id, because the two come from different tables with independent
- * sequences — notice 1 and turn 900 say nothing about which happened first. Ties break toward the
- * TURN, so a department reporting in the same second a turn landed reads as a remark on it rather
- * than as something the turn was answering; nothing was answering it either way, and one of the two
- * orders is less misleading.
- *
- * A stable sort, which `Array.prototype.sort` is required to be, so two notices written in the same
- * second keep the order they were written in.
+ * By `created_at`, not id: the two come from different tables with independent sequences. Ties
+ * break toward the TURN, so a same-second department report reads as a remark on it. A stable sort,
+ * so two same-second notices keep their written order.
  */
 function interleave(turns: Turn[], notices: ChatNotice[]): Entry[] {
   const entries: Entry[] = [
@@ -4757,10 +4536,8 @@ function interleave(turns: Turn[], notices: ChatNotice[]): Entry[] {
 /**
  * PURE: the turn a turn follows, skipping whatever a department said in between.
  *
- * `TurnBlock` uses its predecessor to decide which marks to draw above itself — a change of brain, a
- * restart, a rotated context — and all of those are facts about consecutive TURNS. Passing it a
- * notice, or the turn before a notice as though nothing intervened, are both wrong; only the first
- * is a type error, which is why this exists rather than an index arithmetic at the call site.
+ * `TurnBlock` uses its predecessor to pick the marks above it (a change of brain, a restart, a
+ * rotated context), which are facts about consecutive TURNS; a notice must not be passed in.
  */
 function previousTurn(all: Entry[], index: number): Turn | null {
   for (let at = index - 1; at >= 0; at -= 1) {
@@ -4773,15 +4550,12 @@ function previousTurn(all: Entry[], index: number): Turn | null {
 /**
  * What a department said here, drawn as a message and never as a turn.
  *
- * **Attributed, always, and that is the whole of what protects the reader.** The words come from an
- * agent that may have been reading the web all afternoon, and nothing filtered them: the tool that
- * writes one is graded `WritesOwn` precisely because a department ALREADY speaks to its owner
- * through its delivery, unfiltered, so a barrier on this door would have stood beside an open one.
- * What replaces the barrier is the reader being able to see whose words these are — so the source
- * is not a tooltip and not a hover, it is on the line.
+ * **Attributed, always: that is what protects the reader.** The words come from an agent that may
+ * have been reading the web, unfiltered (the writing tool is graded `WritesOwn` because a
+ * department already speaks to its owner unfiltered through its delivery). So the source is on the
+ * line, not in a tooltip.
  *
- * No answer, no cost, no status. A notice has none of those and drawing a turn's chrome around it
- * would be claiming a run that does not exist — the same reason `queued` is not drawn as a turn.
+ * No answer, cost or status, and no turn chrome: same reason `queued` is not drawn as a turn.
  */
 function DepartmentSaid({ notice }: { notice: ChatNotice }) {
   return (
@@ -4987,16 +4761,11 @@ const TurnBlock = memo(function TurnBlock({
 /**
  * How full the context was, and a word before it is summarised.
  *
- * What it warns about changed and the warning stayed, because what a person wants to know is the
- * same either way: this conversation is near the end of what it can hold. It used to be about to
- * be REPLACED — the next turn began remembering nothing, and the first anybody heard of it was a
- * restart mark drawn after the fact. It is now about to be SUMMARISED, in place, by the CLI, which
- * is mild enough that the sentence had to stop sounding like a threat.
+ * Warns that the conversation is near the end of what it can hold, and is about to be SUMMARISED in
+ * place by the CLI (mild, so the wording must not sound like a threat).
  *
- * The window is the conversation's, never this file's. It arrives on every turn precisely so this
- * side keeps no copy of it — and it genuinely varies now, because a conversation picked up from the
- * editor is given a wider one — so a turn that arrives without it draws the count alone rather than
- * a proportion of a number nobody sent.
+ * The window is the conversation's, never this file's: it arrives on every turn and varies (a
+ * picked-up editor conversation gets a wider one), so a turn without it draws the count alone.
  */
 function ContextFill({
   fill,
@@ -5031,15 +4800,10 @@ function ContextFill({
 /**
  * The way out of a turn that is going nowhere.
  *
- * Offered only while the turn is live, because that is the only time it means anything: cancelling
- * a run that has already landed would be asking the daemon to un-bill it.
+ * Offered only while the turn is live: cancelling a landed run would mean un-billing it.
  *
  * Stop interrupts the turn and keeps the conversation's process and session, so the next message
- * continues warm. (`KillTurn`, which also ended the process, was taken out: Stop is the way out.)
- *
- * It is not a refusal of the answer — the turn is a run and stays in the history, cancelled, with
- * whatever it cost up to that point. That is the honest record and it is why this says "stop"
- * rather than "undo".
+ * continues warm. The turn stays in the history, cancelled, with its cost so far: "stop", not "undo".
  */
 function useStopControl(
   chatId: string,
@@ -5066,14 +4830,12 @@ function StopRefusal({ error }: { error: unknown }) {
 /**
  * A turn as it happens: the words so far, and what it is doing between them.
  *
- * Its own component so the stream lives and dies with the live turn — mounted only where `TurnBlock`
- * has decided the turn is in flight, so a settled conversation asks the daemon nothing at all. The
- * poll is only the fallback for a stream that cannot open or drops.
+ * Its own component so the stream lives and dies with the live turn: mounted only where `TurnBlock`
+ * decides the turn is in flight, so a settled conversation asks the daemon nothing. The poll is
+ * only the fallback for a stream that cannot open or drops.
  *
- * Three states, and they are different claims. Nothing written and no tool is "thinking…", which is
- * what this said before and is still the honest answer while the daemon has nothing to show. A tool
- * running is named, because "thinking" over a command that is compiling something is the wrong word
- * for the wait. And words already written are shown as they arrive.
+ * Three states: nothing written and no tool is "thinking…"; a running tool is named; words already
+ * written are shown as they arrive.
  */
 function LiveAnswer({
   turnId,
@@ -5089,9 +4851,8 @@ function LiveAnswer({
   const doing = live.data?.doing ?? null;
   const keepUp = useContext(KeepsUp);
 
-  // The words drawn are the stream's latest at most once per animation frame: the stream can
-  // deliver far more than a screen can show, and each chunk used to re-parse the whole answer so
-  // far. The status line below keeps reading `text` itself, which costs nothing to redraw.
+  // The words drawn are the stream's latest at most once per animation frame: each chunk re-parses
+  // the whole answer so far. The status line below reads `text` itself, which is cheap.
   const [shown, setShown] = useState(text);
   const latest = useRef(text);
   latest.current = text;
@@ -5111,17 +4872,12 @@ function LiveAnswer({
   );
 
   /*
-   * Follows the words down, and its own here is the only place that can: the list above does not
-   * re-render while a turn writes — the words arrive on this component's poll — so the door's
-   * scroll effect never fires for any of it.
+   * Follows the words down; only here can it: the list above does not re-render while a turn
+   * writes (words arrive on this component's poll), so the parent's scroll effect never fires.
    *
-   * `keepUp` and not `scrollIntoView` on a line of its own. This used to bring the spinner into
-   * view, which is not the end of the box: `Stop`, the turn's footing and anything the run changed
-   * are all drawn under it, so a turn in flight sat with its own controls off the bottom.
-   *
-   * And it went where it liked. `keepUp` declines when the reader has scrolled away, so reading
-   * something further up while an answer writes is no longer a thing the page undoes once a
-   * second.
+   * `keepUp`, not `scrollIntoView` on the spinner: `Stop`, the footing and changed files are drawn
+   * under it, so that left the turn's controls off the bottom. `keepUp` declines when the reader
+   * has scrolled away.
    */
   useEffect(() => {
     keepUp();
@@ -5144,13 +4900,11 @@ function LiveAnswer({
           the turn ends. */}
       <WhatItDid did={live.data?.did ?? []} turnId={turnId} chatId={chatId} settled={false} />
       <p className="chats-turn-live">
-        {/* Turning, because the three words below can stand unchanged for two minutes while a
-            build runs and a page that never moves is a page that looks stopped. For anybody who
-            asked for less motion the icon is removed outright rather than left to the global
-            clamp in `base.css`, which would land it on its last frame and hold it there — a
-            broken ring standing still says "damaged". The elapsed clock carries the proof of
-            life instead; see `.chats-turn-spinner` in `chats.css`. */}
-        <LoaderCircle className="chats-turn-spinner" aria-hidden="true" />
+        {/* The logo's `quick` loop, because the three words below can stand unchanged for two
+            minutes while a build runs and a page that never moves looks stopped. `LogoMark`
+            handles `prefers-reduced-motion` itself (the full still logo), and the empty label
+            keeps it `aria-hidden`. */}
+        <LogoMark mode="quick" size={18} label="" className="chats-turn-spinner" />
         <span>
           {doing !== null
             ? `running ${doing}…`
@@ -5170,12 +4924,8 @@ function LiveAnswer({
 /**
  * How long this turn has been going, ticking.
  *
- * Its own component, and that is the whole reason it exists: a second-by-second reading held in
- * `LiveAnswer` would re-render the words being written, the plan and the tool list once a second
- * for as long as a run lasts. Here the interval moves this span and nothing else.
- *
- * The tick is `useNow`'s shared one-second clock, which stops with its last subscriber: the moment
- * the turn lands.
+ * Its own component so the one-second tick re-renders only this span, not the words, plan and tool
+ * list in `LiveAnswer`. The tick is `useNow`'s shared clock, which stops with its last subscriber.
  */
 function Elapsed({ since }: { since: string }) {
   const started = Date.parse(since);
@@ -5192,9 +4942,8 @@ function Elapsed({ since }: { since: string }) {
 /**
  * The pictures a turn was sent with, drawn under what was typed.
  *
- * Fetched one at a time, by path, from the files route — the bytes are on disk under the daemon's
- * own root and never on the transcript, so a conversation of forty turns costs forty short strings
- * to read and only the pictures actually on screen to draw.
+ * Fetched one at a time, by path, from the files route: the bytes live under the daemon's root, not
+ * on the transcript, so only pictures on screen are read.
  */
 function TurnPictures({ paths }: { paths: string[] }) {
   if (paths.length === 0) return null;
@@ -5212,10 +4961,8 @@ function TurnPictures({ paths }: { paths: string[] }) {
 /**
  * One picture, fetched as bytes and held as an object URL for as long as it is on screen.
  *
- * Not an `<img src>` pointed at the route: every request to the daemon carries a token, and a
- * browser fetching an image never sends one. So the bytes come through the same door as everything
- * else and become a URL this document owns — revoked on the way out, because an object URL nobody
- * releases is a leak that lasts as long as the window does.
+ * Not an `<img src>` at the route: daemon requests carry a token and a browser image fetch sends
+ * none. The bytes come through the normal client and become an object URL, revoked on unmount.
  */
 function TurnPicture({ path }: { path: string }) {
   const [url, setUrl] = useState<string | null>(null);
@@ -5276,17 +5023,12 @@ function TurnPicture({ path }: { path: string }) {
 /**
  * One picture, filling the window, until it is dismissed.
  *
- * Escape closes it as well as the button, because a thing that covers the page and can only be left
- * by finding a small target is a thing that traps people. The same object URL the thumbnail is
- * already holding — fetching the bytes a second time to show the same picture larger would be
- * paying twice for one file.
+ * Escape closes it as well as the button. It reuses the thumbnail's object URL rather than
+ * fetching the bytes again.
  *
- * Rendered through a portal on `document.body`, and it has to be. `.chats-app` is a query container
- * now — that is what moved the layout's fold off the window and onto the column it actually governs
- * — and a query container is a containing block for `position: fixed` descendants. Left where it
- * was, this would have covered the main column and stopped at the rail, which is the one thing a
- * lightbox must not do. A React portal moves only the DOM node: events still bubble through the
- * React tree, so every handler above it is untouched.
+ * Rendered through a portal on `document.body`, and it has to be: `.chats-app` is a query
+ * container, which is a containing block for `position: fixed` descendants, so in place the
+ * lightbox would stop at the rail. Events still bubble through the React tree.
  */
 function PictureOverlay({
   url,
@@ -5324,15 +5066,10 @@ function PictureOverlay({
 /**
  * That the model thought, and how much — because what it thought cannot be had.
  *
- * This began as "show the reasoning, folded shut", which is what the editor does. Asked of the CLI
- * directly, it cannot be done by anybody: every `thinking` block arrives as
+ * The reasoning text cannot be had: every `thinking` block from the CLI arrives as
  * `{"type":"thinking","thinking":"","signature":"…"}`, in the stream and in Claude Code's own
- * transcript files alike — 610 of them across one real session, not one with a word in it. What
- * does arrive is a running `thinking_tokens` estimate, and that is what this says.
- *
- * So the honest shape is a statement, not a disclosure: there is nothing to open. A toggle here
- * would promise reasoning this machine will never hold, which is worse than saying less. If the
- * words ever start arriving, `thought` carries them and they unfold under the same line.
+ * transcript files. Only a running `thinking_tokens` estimate arrives, so this is a statement, not a
+ * disclosure. If the words ever arrive, `thought` carries them and they unfold under the same line.
  */
 function Thought({
   thought,
@@ -5375,14 +5112,9 @@ function Thought({
 /**
  * The plan a turn worked through, which the page had as the word `TodoWrite`.
  *
- * A model that writes a list and then works down it is the shape of most real work, and none of it
- * reached here: the call carries no path and no command, so it arrived as a bare name beside the
- * others. Watching the ticks move is a good half of what a person is looking at when they look at
- * the editor, and it was the one thing this page could not show.
- *
- * Absent rather than empty when there is none, for the same reason `WhatItDid` is: a heading over
- * no rows reads as a plan that failed to load, which is a different and worse claim than a turn
- * that planned nothing.
+ * `TodoWrite` carries no path or command, so it would otherwise show as a bare tool name. Absent
+ * rather than empty when there is none, as `WhatItDid` is: a heading over no rows reads as a plan
+ * that failed to load.
  */
 function Plan({ todos }: { todos: Todo[] }) {
   if (todos.length === 0) return null;
@@ -5412,28 +5144,17 @@ function Plan({ todos }: { todos: Todo[] }) {
 /**
  * What the turn ran, under what it said.
  *
- * A model that read four files and ran the tests, and one that answered from memory, write the same
- * shape of reply — and on a conversation picked up from the editor, which of the two happened is
- * most of what a person is asking. Nothing on this page said it before.
- *
- * Absent rather than empty when there is nothing: a heading over no rows reads as a turn whose
- * actions failed to load, which is a different and worse claim than a turn that acted on nothing.
+ * Absent rather than empty when there is nothing: a heading over no rows reads as actions that
+ * failed to load.
  */
 /**
  * What the turn ran — and, when you open one, what it answered.
  *
- * The list said what the model REACHED FOR and never what it found: `Bash` beside
- * `cargo test dates::`, with no way to learn from the conversation whether the tests passed. The
- * paragraph underneath is the model's summary of exactly that, and a summary is the thing somebody
- * opening a tool call has decided not to take on trust.
+ * One open at a time: the gesture is "let me check that one", and two long answers unfolded
+ * together make a turn unreadable.
  *
- * One open at a time. Two answers of thirty lines each, unfolded together in the middle of a
- * transcript, is a turn nobody can read past — and the gesture is "let me check that one", not
- * "expand everything".
- *
- * The answers are NOT on the transcript: see `ToolCall.result`. So this fetches them for its own
- * turn, once, the first time anything here is opened. A live turn is the exception and carries them
- * already — its stream is being read on every poll anyway, and it is one turn rather than a hundred.
+ * The answers are NOT on the transcript (see `ToolCall.result`), so this fetches them for its own
+ * turn, once, the first time anything is opened. A live turn carries them already.
  */
 function WhatItDid({
   did,
@@ -5503,9 +5224,8 @@ function WhatItDid({
 /**
  * What one tool said back.
  *
- * Absence is drawn as absence rather than as an empty box, and it is not one fact: a turn recorded
- * before the daemon kept these has nothing to show, and so does a tool that genuinely answered
- * nothing. Neither is a failure and the line says the true, narrow thing — nothing was recorded.
+ * Absence is drawn as absence, not an empty box: a turn recorded before the daemon kept results and
+ * a tool that answered nothing look alike, so the line says only "nothing was recorded".
  */
 function ToolAnswer({ call, loading }: { call: ToolCall; loading: boolean }) {
   if (loading) {
@@ -5584,15 +5304,9 @@ function taskMarkerText(prompt: string): string {
 /**
  * Who put the words at the top of this turn there.
  *
- * "you" is the ordinary answer and was the only one until conversations could hand messages to each
- * other. A relayed turn drawn under "you" is not a missing decoration — it is the transcript
- * naming the wrong speaker, telling the person reading it that they said something they did not
- * say, in the one place they go to find out what was actually said.
- *
- * The name is a link because the conversation on the far side is a real place, and the next thing
- * somebody wants after "where did this come from" is to go and look. An unnamed conversation is
- * described rather than identified: most chats carry no title until the daemon has summarised one,
- * and printing a uuid at a person answers a question nobody asked — the link still goes there.
+ * "you" is the ordinary answer; a relayed turn drawn under "you" would name the wrong speaker. The
+ * name links to the conversation on the far side. An untitled one is described rather than
+ * identified (no raw uuid shown); the link still goes there.
  */
 function WhoAsked({
   relayedFrom,
@@ -5618,13 +5332,8 @@ function WhoAsked({
 /**
  * What this turn handed to another conversation.
  *
- * Drawn from what the daemon WROTE, not from the tool call the model made — the two part company
- * every time a relay is refused, and a sender's transcript built from the asks would show messages
- * that never arrived. An empty list is the ordinary case and draws nothing.
- *
- * The words are shown, not just the destination. "Sent something to «planning»" is the shape that
- * makes somebody open the other conversation to find out what; the point of putting this here at
- * all is that they should not have to.
+ * Drawn from what the daemon WROTE, not the model's tool call: they differ whenever a relay is
+ * refused. An empty list draws nothing. The words are shown, not just the destination.
  */
 function RelaySentNote({ sent }: { sent: RelaySent[] }) {
   if (sent.length === 0) return null;
@@ -5648,13 +5357,10 @@ function RelaySentNote({ sent }: { sent: RelaySent[] }) {
 /**
  * The whole path a relayed turn travelled, opened on demand.
  *
- * Behind a button rather than always drawn, and fetched only once opened: with three hops allowed,
- * "B spoke to me" hides that A began it — but that is a question somebody asks occasionally, and
- * the transcript around it is re-read every second and a half.
+ * Behind a button and fetched only once opened: with three hops allowed "B spoke to me" can hide
+ * that A began it, but the transcript is re-read every second and a half.
  *
- * The conversation being read is the last step of its own chain, and is drawn like the rest. It is
- * where the path ENDS, and a path drawn without its destination is one you have to hold the missing
- * end of in your head.
+ * The conversation being read is the last step of its own chain and is drawn like the rest.
  */
 function RelayChain({ chatId, turnId }: { chatId: string; turnId: number }) {
   const [open, setOpen] = useState(false);
@@ -6140,7 +5846,7 @@ function Composer({
 
   const files = useChatFiles(chatId, command === null ? live(mention) : null);
   const commands = useChatCommands(chatId, live(command));
-  // The whole list, asked for as soon as the box starts with a slash (spec §4.6), so a line pasted
+  // The whole list, asked for as soon as the box starts with a slash, so a line pasted
   // or restored in one piece is recognised without the picker ever having been open. `/word` goes
   // to the command route only when `word` is a name or alias in it, so a path or a slash in prose
   // stays plain text. Keyed lower-case: the daemon matches names case-insensitively.

@@ -86,7 +86,7 @@ fn bump_in_callers() -> Vec<(String, &'static str, &'static str)> {
         ),
         // `write_items` owns the transaction; `write_one_item` is where `propose_in_with` is called.
         (
-            "src/distill.rs".to_string(),
+            "src/distill/write.rs".to_string(),
             "write_items",
             "write_one_item",
         ),

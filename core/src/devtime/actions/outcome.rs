@@ -1,7 +1,7 @@
-//! Closes the `inject` rows of `devtime_shadow` (actions design spec, section 3.4). Shadow is the
+//! Closes the `inject` rows of `devtime_shadow`. Shadow is the
 //! control group: nothing was injected, so what the session did is what it would have done anyway.
 //!
-//! Contract of [`close_inject_outcomes`] (the GREEN step implements exactly this):
+//! Contract of [`close_inject_outcomes`]:
 //! - Considers rows with `action = 'inject'`, `outcome_state = 'pending'` and
 //!   `window_end_at <= ms_text(now_ms)` (via `store::pending_due`), in both modes and for `fire` and
 //!   `suppress` decisions alike. `propose` rows and rows not yet due are left untouched.

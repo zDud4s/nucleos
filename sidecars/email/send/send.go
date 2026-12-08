@@ -1,12 +1,10 @@
 // Package send hands one outbound message to the person's own submission server.
 //
-// It is the first thing this sidecar does that a mailbox owner cannot undo. Reading is recoverable
-// — a bad poll is re-read — but a message that leaves is gone, so the framing is built here in one
-// place, byte for byte, rather than assembled by whatever calls it. The núcleo decides what to say;
-// this package only decides how it is put on the wire.
+// A message that leaves cannot be undone (a bad poll can be re-read), so the framing is built here
+// in one place, byte for byte. The núcleo decides what to say; this package only decides how it is
+// put on the wire.
 //
-// The body never reaches a log. It is the person's own words to someone they know, and a process
-// that writes them to disk on the way past has turned a mail client into a transcript.
+// The body never reaches a log.
 package send
 
 import (
@@ -52,10 +50,9 @@ type Message struct {
 // Pure on purpose: the time and the Message-ID arrive as arguments rather than being read inside,
 // so the framing can be asserted against a constant instead of against whatever the clock says.
 func Build(from, fromName string, msg Message, now time.Time, id string) ([]byte, error) {
-	// A bare CR or LF in any of these is a second header. `To` and `Subject` come from the núcleo
-	// relaying a model's output, which makes them the least trustworthy strings here: an accepted
-	// newline in `To` is a recipient the sender never saw. The value is left out of the error —
-	// whoever logs it should not end up holding the subject line.
+	// A bare CR or LF in any of these is a second header. `To` and `Subject` relay a model's
+	// output, so an accepted newline in `To` is a recipient the sender never saw. The value is left
+	// out of the error so a log never holds the subject line.
 	for _, field := range []struct{ name, value string }{
 		{"From", from},
 		{"From", fromName},
@@ -146,9 +143,8 @@ func Send(cfg config.Config, msg Message) error {
 		return err
 	}
 
-	// Encrypted before the first byte of SMTP, so there is no plaintext greeting for anything in
-	// between to answer by refusing STARTTLS — a downgrade that a client which retries in the clear
-	// would never notice. The person's mail password crosses this socket.
+	// Encrypted before the first byte of SMTP, so nothing in between can force a STARTTLS
+	// downgrade. The person's mail password crosses this socket.
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: dialTimeout}, "tcp", cfg.SMTPAddr(), &tls.Config{
 		ServerName: cfg.SMTPHost,
 		MinVersion: tls.VersionTLS12,
@@ -233,10 +229,8 @@ func Handler(cfg config.Config) http.HandlerFunc {
 			return
 		}
 
-		// Framed once here purely to refuse a message that cannot be framed at all. Send frames it
-		// again with the identifier it will actually carry; the cost is one string, and the gain is
-		// that a header injection is answered as the caller's mistake rather than reported as a
-		// mail server's failure.
+		// Framed once here only to refuse a message that cannot be framed, so a header injection
+		// is answered as the caller's mistake, not a mail server failure. Send frames it again.
 		if _, err := Build(cfg.Username, "", msg, time.Now(), ""); err != nil {
 			http.Error(w, "the message cannot be framed", http.StatusBadRequest)
 			return

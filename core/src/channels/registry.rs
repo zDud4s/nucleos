@@ -1,7 +1,6 @@
-//! Channel manifests, per-channel configuration and presence (Anexo D, D.4). P0-2b holds the
-//! static table and `ChannelConfig`; P0-8 adds `Presence`, `record_hello`, `capabilities`, the
-//! `GET /channels` readout (`list`, `channel_state`) and `RoutingState`; A2 owns the `todo!()`
-//! bodies (`launch_all`, `env_for`, `health_rows`).
+//! Channel manifests, per-channel configuration and presence: the static table and `ChannelConfig`,
+//! `Presence`, `record_hello`, `capabilities`, the `GET /channels` readout (`list`,
+//! `channel_state`), `RoutingState`, and the launcher (`launch_all`, `env_for`, `health_rows`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -13,7 +12,7 @@ use sqlx::SqlitePool;
 use super::contract;
 use crate::state::AppState;
 
-/// What a channel kind compiles in (D.4.1). Everything that must be `&'static str` elsewhere is
+/// What a channel kind compiles in. Everything that must be `&'static str` elsewhere is
 /// written here once.
 pub struct Manifest {
     /// `[a-z][a-z0-9-]{0,31}`; today `id == kind`.
@@ -115,20 +114,46 @@ pub struct ChannelConfig {
     /// Project id to `conversation_ref` (a thread in Telegram).
     #[serde(default)]
     pub projects: BTreeMap<String, String>,
-    /// Whether a running turn's ack message is edited with the live text (`channels.stream_edits`
-    /// in the plan). Absent = on; it only ever applies to a channel that declares `edit`.
+    /// Whether a running turn's ack message is edited with the live text.
+    /// Absent = on; it only ever applies to a channel that declares `edit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = true))]
     pub stream_edits: Option<bool>,
+    /// Category (`trabalho`, `verificacao`, `limpeza`, `falhas`, `outros`) to `conversation_ref`.
+    /// A value here wins over the topic the daemon created.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub topics: BTreeMap<String, String>,
+    /// Whether the daemon creates the category topics itself. Absent = on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = true))]
+    pub topics_auto: Option<bool>,
 }
 
 /// Registry marker only: the real names are `channels/<id>`, built per manifest by `DocType::dynamic`.
 impl crate::settings::Document for ChannelConfig {
     const NAME: &'static str = "channels";
     const KIND: crate::settings::Kind = crate::settings::Kind::Machine;
+
+    fn finish(self) -> Result<Self, String> {
+        let unknown = self
+            .topics
+            .keys()
+            .find(|key| super::routing::Category::from_key(key).is_none());
+        match unknown {
+            Some(key) => Err(format!(
+                "topics: unknown category `{key}`; expected trabalho, verificacao, limpeza, falhas or outros"
+            )),
+            None => Ok(self),
+        }
+    }
 }
 
 impl ChannelConfig {
+    /// `topics_auto` with its default: on unless the file says `topics_auto: false`.
+    pub fn topics_auto(&self) -> bool {
+        self.topics_auto.unwrap_or(true)
+    }
+
     /// `stream_edits` with its default: on unless the file says `stream_edits: false`.
     pub fn stream_edits(&self) -> bool {
         self.stream_edits.unwrap_or(true)
@@ -136,8 +161,7 @@ impl ChannelConfig {
 }
 
 /// Reads one channel's `channels/<id>` document from the settings snapshot. Absent or unreadable = default,
-/// never fatal: a typo must cost fidelity, not stop the daemon. The root is kept for the callers' signature;
-/// the yaml directory is no longer consulted.
+/// never fatal: a typo must cost fidelity, not stop the daemon. The root is unused.
 pub fn load_config(_machine_config_root: &Path, manifest: &Manifest) -> ChannelConfig {
     crate::settings::get_named::<ChannelConfig>(
         &crate::settings::Scope::Machine,
@@ -166,7 +190,7 @@ pub fn project_for_conversation(config: &ChannelConfig, conversation_ref: &str) 
         .map(|(project, _)| project.clone())
 }
 
-/// Online = the channel's last request is younger than this (Anexo E, E.2). The kit always keeps a
+/// Online = the channel's last request is younger than this. The kit always keeps a
 /// 30 s long-poll open, so 45 s tolerates one slow round trip.
 pub const ONLINE_WINDOW: chrono::Duration = chrono::Duration::seconds(45);
 
@@ -180,17 +204,19 @@ pub struct Seen {
     pub contract: String,
     /// Set when the last `hello` was refused with 409; shown by health.
     pub incompatible: Option<String>,
-    /// When `incompatible` was set (E.2 `since` for the `incompatible` state).
+    /// When `incompatible` was set (`since` for the `incompatible` state).
     pub incompatible_at: Option<DateTime<Utc>>,
 }
 
-/// In-memory counters since the daemon started (E.2 `counted_since`): never persisted.
+/// In-memory counters since the daemon started (`counted_since`): never persisted.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Drops {
     pub unknown_sender: u64,
     pub pairing_failures: u64,
     /// Unknown-sender events over `inbound_limit`'s limits: dropped before any row was written.
     pub unknown_sender_limited: u64,
+    /// Events of a known owner in a conversation that is neither paired nor project-mapped.
+    pub conversation_not_allowed: u64,
     pub counted_since: DateTime<Utc>,
 }
 
@@ -198,8 +224,9 @@ pub struct Drops {
 struct PresenceInner {
     seen: HashMap<&'static str, Seen>,
     launched: HashMap<&'static str, DateTime<Utc>>,
-    /// `(unknown_sender, pairing_failures, unknown_sender_limited)` per channel.
-    drops: HashMap<&'static str, (u64, u64, u64)>,
+    /// `(unknown_sender, pairing_failures, unknown_sender_limited, conversation_not_allowed)` per
+    /// channel.
+    drops: HashMap<&'static str, (u64, u64, u64, u64)>,
     /// Rate limit of unknown senders, asked before ingest writes a `channel_events` row.
     inbound: super::inbound_limit::InboundLimit,
     /// Cache of the required secrets still missing, per channel (`set_secrets_present`).
@@ -258,6 +285,11 @@ impl Presence {
 
     pub fn drop_unknown_sender(&self, channel: &'static str) {
         self.lock().drops.entry(channel).or_default().0 += 1;
+    }
+
+    /// A known owner wrote in a conversation `access::admit` does not allow.
+    pub fn drop_conversation_not_allowed(&self, channel: &'static str) {
+        self.lock().drops.entry(channel).or_default().3 += 1;
     }
 
     /// Whether one more event from this unknown sender may be recorded (`inbound_limit`). A
@@ -324,12 +356,13 @@ impl Presence {
     }
 
     pub fn drops(&self, channel: &str) -> Drops {
-        let (unknown_sender, pairing_failures, unknown_sender_limited) =
+        let (unknown_sender, pairing_failures, unknown_sender_limited, conversation_not_allowed) =
             self.lock().drops.get(channel).copied().unwrap_or_default();
         Drops {
             unknown_sender,
             pairing_failures,
             unknown_sender_limited,
+            conversation_not_allowed,
             counted_since: self.counted_since,
         }
     }
@@ -364,7 +397,7 @@ impl Presence {
     }
 }
 
-/// True when some channel has all its required secrets (per the cache). Always false in phase 1.
+/// True when some channel has all its required secrets (per the cache).
 pub fn channel_instances_exist(state: &AppState) -> bool {
     MANIFESTS
         .iter()
@@ -446,6 +479,11 @@ pub async fn record_hello(
             incompatible_at: None,
         },
     );
+    // A (re)connect with `topics` asks for what is missing and retries what was unavailable.
+    let repair = hello.capabilities.topics;
+    if let Err(error) = super::topics::lifecycle::ensure(state, channel, now, repair).await {
+        tracing::warn!(channel, %error, "topic creation on hello failed");
+    }
     Ok(contract::HelloReply {
         contract_version: contract::CONTRACT_VERSION,
     })
@@ -470,7 +508,7 @@ pub async fn capabilities(state: &AppState, channel: &str) -> contract::Capabili
         .unwrap_or_default()
 }
 
-/// Where notification routing stands (Anexo E, E.2 `routing.state`).
+/// Where notification routing stands (`routing.state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutingState {
@@ -515,7 +553,7 @@ pub fn channel_state(
     }
 }
 
-/// Folds the supervisor's view of the adapter process into the E.2 state: a process that died
+/// Folds the supervisor's view of the adapter process into the channel state: a process that died
 /// (`Restarting`) or never started (`FailedToSpawn`) is `Offline` even while its last poll is
 /// still inside the online window. A `Starting` channel is only demoted by `FailedToSpawn`: a
 /// `Restarting` entry before the first hello is just the spawn in progress. `None` (nobody
@@ -606,7 +644,7 @@ pub struct RoutingReadout {
     pub state: RoutingState,
 }
 
-/// `GET /channels` body (Anexo E, E.2).
+/// `GET /channels` body.
 #[derive(Debug, serde::Serialize)]
 pub struct ChannelsReadout {
     pub contract_version: &'static str,
@@ -742,7 +780,7 @@ async fn read_secret(key: &'static str) -> Option<String> {
     }
 }
 
-/// Launches every channel whose required secrets are present. Phase 1 never calls it.
+/// Launches every channel whose required secrets are present.
 ///
 /// Refreshes the `configured` cache for every manifest, even when `sidecars_wanted` is false (a
 /// non-primary daemon still reports configuration, it just spawns nothing).
@@ -905,7 +943,7 @@ mod tests {
     use super::*;
     use crate::channels::testkit::state;
 
-    /// `[a-z][a-z0-9-]{0,31}`; local until `contract::valid_channel_id` lands in P0-3.
+    /// `[a-z][a-z0-9-]{0,31}`.
     fn valid_id(id: &str) -> bool {
         let mut chars = id.chars();
         matches!(chars.next(), Some('a'..='z'))
@@ -922,8 +960,8 @@ mod tests {
     #[test]
     fn load_config_missing_or_malformed_is_default() {
         let dir = tempfile::tempdir().unwrap();
-        // Chunk 5.1: `load_config` reads the settings snapshot, never the yaml file (only the importer does).
-        // `Home::new()` first and no `settings::testing::install`: the chunk-3 discipline for the global snapshot.
+        // `load_config` reads the settings snapshot, never the yaml file (only the importer does).
+        // `Home::new()` first and no `settings::testing::install`: the discipline for the global snapshot.
         let _home = crate::project::rules::testing::Home::new();
         assert_eq!(load_config(dir.path(), &TELEGRAM), ChannelConfig::default());
 
@@ -954,6 +992,7 @@ mod tests {
             doctrine: Some("be brief".to_owned()),
             projects: BTreeMap::from([("nucleos".to_owned(), "-100:5".to_owned())]),
             stream_edits: Some(false),
+            ..Default::default()
         };
         let json = serde_json::to_value(&config).expect("a channel config serialises");
         assert_eq!(json["doctrine"], "be brief");
@@ -972,7 +1011,7 @@ mod tests {
         assert_eq!(blank.doctrine, None);
     }
 
-    /// D5: a PUT with a misspelt key (`strem_edits: false`) must be refused, not stored without it.
+    /// A PUT with a misspelt key (`strem_edits: false`) must be refused, not stored without it.
     #[test]
     fn a_write_with_a_misspelt_field_is_refused() {
         use crate::settings::decode;
@@ -985,7 +1024,7 @@ mod tests {
         );
     }
 
-    /// D5: the stored-row read stays lenient with the same type: an extra key is dropped, the rest is kept.
+    /// The stored-row read stays lenient with the same type: an extra key is dropped, the rest is kept.
     #[test]
     fn loading_a_stored_row_with_an_extra_field_still_yields_a_value() {
         use crate::settings::decode;
@@ -1000,7 +1039,7 @@ mod tests {
     #[tokio::test]
     async fn load_config_reads_the_snapshot() {
         use crate::settings::{self, Scope};
-        // `Home::new()` first and no `settings::testing::install`: the chunk-3 discipline for the global snapshot.
+        // `Home::new()` first and no `settings::testing::install`: the discipline for the global snapshot.
         let home = crate::project::rules::testing::Home::new();
         let pool = crate::testdb::fresh_pool().await;
 
@@ -1063,6 +1102,7 @@ mod tests {
                 ("beta".to_string(), "-1:6".to_string()),
             ]),
             stream_edits: None,
+            ..Default::default()
         };
         assert_eq!(
             project_for_conversation(&config, "-1:6").as_deref(),
@@ -1625,7 +1665,7 @@ mod tests {
 
     #[test]
     fn env_for_telegram_has_the_channel_vars_and_no_control_token() {
-        // The retired v1 env handed the sidecar the Control token; the channel env must not.
+        // The channel env must never hand the sidecar the Control token.
         let control_token = "control-token-must-not-leak";
         let env: std::collections::HashMap<String, String> = env_for(
             &TELEGRAM,

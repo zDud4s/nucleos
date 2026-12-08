@@ -50,9 +50,7 @@ describe("leadingConcern", () => {
   });
 
   /**
-   * The whole point of the ladder is that exactly one thing leads. A tie broken
-   * by whichever branch happened to be written first is a page whose top line
-   * changes when somebody reorders an `if`.
+   * Exactly one thing leads; a tie must not depend on which branch was written first.
    */
   it("names one leader when everything is wrong at once", () => {
     const everything: ProjectConcerns = {
@@ -67,9 +65,8 @@ describe("leadingConcern", () => {
   });
 
   /**
-   * A count is a fact the page shows; the ladder decides which fact leads and
-   * must hand over the number rather than making the caller look it up again
-   * against a different rule.
+   * The ladder hands over the count with the concern, so the caller never recomputes it by a
+   * different rule.
    */
   it("carries the count of whatever leads", () => {
     expect(leadingConcern({ ...calm, openProposals: 3 }).count).toBe(3);
@@ -80,7 +77,7 @@ describe("leadingConcern", () => {
   });
 
   /**
-   * The ladder is data, and the order in it is the design's §4.1 verbatim. A
+   * The ladder is data, and the order in it is the design's verbatim. A
    * reordering should have to happen here, in a list somebody reads, and not by
    * moving a branch in a function.
    */
@@ -97,7 +94,7 @@ describe("leadingConcern", () => {
 
   /**
    * Not a real number. A project the shell has not heard about yet has no
-   * concerns *and* no evidence of calm, and the difference is the one §12 keeps
+   * concerns *and* no evidence of calm, and the difference is the one the design keeps
    * insisting on: not measured never reads as measured and fine.
    */
   it("does not call a project calm before anything has been read", () => {

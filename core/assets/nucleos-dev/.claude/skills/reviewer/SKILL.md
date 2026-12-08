@@ -55,7 +55,7 @@ Only after these gates pass do you proceed.
 - Prefer evidence over stylistic preference.
 - Call out uncertainty clearly.
 - If the change is too risky for the current evidence, say so directly.
-- After approving, list which `<state_dir>/memory.md` updates should be applied from the executor's Handoff and your own observations.
+- After approving, list which `memory_append` calls should be made from the executor's Handoff and your own observations.
 - Use the review checklist from `.nucleos/workflow/packets/review.md` — **read it as a template; emit your filled verdict in your response output. Never use Edit/Write against `.nucleos/workflow/packets/*.md`.**
 - If the planning packet states `Risk level: elevated`, apply extra scrutiny to every file in `Risk matches` — these are explicitly the high-stakes paths.
 - The hard gates above are always authoritative. Your verdict is accepted by the controller only after the final `verify` comes back green and `review_gate.py` exits 0 (workflow.md Rule 6); where that deterministic verification exists and passed, your content verdict is advisory. Tasks without it keep the blocking verdict.

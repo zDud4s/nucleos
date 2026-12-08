@@ -1,23 +1,15 @@
 //! Work-node routes (`/nodes*`): the HTTP face of `work_nodes`, the bounded tree of delegated work.
 //!
-//! The shapes are the fixed contract of the hierarchical-orchestration spec (section 13): the
-//! Claude Code bridge's `SessionStart` hook, the shell's rotation and the `node_*` MCP tools all
-//! call these routes, so they change only with that contract.
-//!
+//! The shapes are a fixed contract (the `SessionStart` hook, the shell, the `node_*` MCP tools).
 //! Every refusal is `{error}` with the status `NodeError::status_code` names. A field sent as
-//! `null` reads exactly as an absent one, because the MCP client sends every field it has.
+//! `null` reads as an absent one.
 //!
 //! **Who reaches them.** No route here is in any `auth.rs` table, so the control token and an
-//! Admin API key get in — the same reach as `/hooks/bundle`, whose caller (the hook forwarder in a
-//! person's own Claude Code session) is the main caller here too, alongside the MCP daemon client
-//! of such a session. The one exception is an autonomous tree run: `auth::tree_run_admits` lets a
-//! `Scope::Run` key use `PATCH /nodes/{id}` and `POST /nodes/{id}/close` for the node its run is
-//! bound to (`work_nodes.run_id`) and no other. It also admits `POST /nodes` for a run bound to an
-//! orchestrator node, and `post_node` then accepts only that node as `parent_id`: an orchestrator
-//! opens its own children, never a sibling's or an ancestor's, and a leaf run opens nothing.
-//! `GET /nodes/active` and the tree read stay out of a run key's reach, so a tree run cannot list
-//! nodes itself. So does `POST /nodes/scope`, the edit fence of an interactive session: a run is
-//! fenced daemon-side.
+//! Admin API key get in. A tree run is the exception (`auth::tree_run_admits`): a `Scope::Run` key
+//! may use `PATCH /nodes/{id}` and `POST /nodes/{id}/close` for its own bound node only, and
+//! `POST /nodes` from an orchestrator run, where `post_node` accepts only that node as `parent_id`.
+//! `GET /nodes/active`, the tree read and `POST /nodes/scope` (the interactive edit fence) stay out
+//! of a run key's reach.
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::routing::patch;
@@ -66,8 +58,7 @@ fn present(value: Option<String>) -> Option<String> {
     value.filter(|text| !text.trim().is_empty())
 }
 
-/// The limits of the project a node belongs to, read from that project's root; the defaults when
-/// the node has no project or its root cannot be found.
+/// The limits of the project a node belongs to, read from that project's root.
 async fn limits_for(state: &AppState, project_id: Option<&str>) -> NodeLimits {
     let Some(project_id) = project_id else {
         return NodeLimits::load(None);
@@ -79,6 +70,18 @@ async fn limits_for(state: &AppState, project_id: Option<&str>) -> NodeLimits {
             tracing::warn!(project = project_id, %error, "could not read the project root");
             NodeLimits::load(None)
         }
+    }
+}
+
+/// The tree limits (`max_nodes`, `max_live`) of the project a node belongs to, from its speed.yaml;
+/// the defaults when there is no project or its root cannot be found.
+async fn tree_limits_for(state: &AppState, project_id: Option<&str>) -> TreeLimits {
+    let Some(project_id) = project_id else {
+        return TreeLimits::load(None);
+    };
+    match inspect::project_root(&state.pool, project_id).await {
+        Ok(Some(root)) => TreeLimits::load(Some(FsPath::new(&root))),
+        _ => TreeLimits::load(None),
     }
 }
 
@@ -103,15 +106,19 @@ fn required(field: &str, value: Option<String>) -> Result<String, Refusal> {
     value.ok_or_else(|| refuse(StatusCode::BAD_REQUEST, format!("{field} is required")))
 }
 
-fn depth_refusal_message(refusal: DepthRefusal) -> &'static str {
-    match refusal {
+/// What a refused opener does instead: the work stays in the node and the excess is reported.
+const DEGRADE_HINT: &str = "do it as a leaf and note the excess";
+
+fn depth_refusal_message(refusal: DepthRefusal) -> String {
+    let message = match refusal {
         DepthRefusal::SameScopeAsParent => "child has the same scope as its parent",
         DepthRefusal::SingleChildChain => {
             "child has the same scope as its parent and would only extend the chain"
         }
         DepthRefusal::RepeatedGoal => "child repeats the goal of an ancestor (repeated goal)",
         DepthRefusal::TreeNodeCeiling => "tree has reached its node ceiling",
-    }
+    };
+    format!("{message}; {DEGRADE_HINT}")
 }
 
 /// Builds the root-first ancestor chain required by the structural opening guard.
@@ -144,11 +151,10 @@ async fn ancestor_chain(
 
 /// `POST /nodes`: opens a root (no `parent_id`) or a child under a running node.
 ///
-/// The project is best effort: a root opened by the owner has none (the body names no worktree),
-/// and a child inherits its parent's, which is also where its limits are read from.
+/// The project is best effort: an owner-opened root has none; a child inherits its parent's.
 ///
-/// A `Scope::Run` caller (an orchestrator run, admitted by `auth::tree_run_admits`) may only open
-/// children of the node its own run is bound to: any other `parent_id`, or none, is a 403.
+/// A `Scope::Run` caller (an orchestrator run) may only open children of the node its own run is
+/// bound to: any other `parent_id`, or none, is a 403.
 async fn post_node(
     State(state): State<AppState>,
     Extension(scope): Extension<crate::auth::Scope>,
@@ -205,11 +211,8 @@ async fn post_node(
         },
         None => None,
     };
-    let limits = limits_for(
-        &state,
-        parent.as_ref().and_then(|node| node.project_id.as_deref()),
-    )
-    .await;
+    let parent_project_id = parent.as_ref().and_then(|node| node.project_id.clone());
+    let limits = limits_for(&state, parent_project_id.as_deref()).await;
     let (chain, root_id) = match parent {
         Some(parent) => {
             let root_id = parent.root_id.clone();
@@ -218,20 +221,32 @@ async fn post_node(
         }
         None => (Vec::new(), None),
     };
-    let tree_total = match root_id.as_deref() {
-        Some(root_id) => sqlx::query_scalar("SELECT COUNT(*) FROM work_nodes WHERE root_id = ?")
-            .bind(root_id)
-            .fetch_one(&state.pool)
-            .await
-            .map_err(|error| refused(NodeError::Db(error)))?,
-        None => 0,
+    // The ceiling counts OPEN nodes; live admission counts the running ones.
+    let (tree_total, tree_live): (i64, i64) = match root_id.as_deref() {
+        Some(root_id) => sqlx::query_as(
+            "SELECT COALESCE(SUM(status IN ('planned', 'running')), 0), \
+                    COALESCE(SUM(status = 'running'), 0) \
+             FROM work_nodes WHERE root_id = ?",
+        )
+        .bind(root_id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|error| refused(NodeError::Db(error)))?,
+        None => (0, 0),
     };
+    let tree_limits = tree_limits_for(&state, parent_project_id.as_deref()).await;
     let guard_args = ChildArgs {
         owned_paths: args.owned_paths.clone(),
         goal: args.goal.clone(),
     };
-    depth::check_child(&chain, &guard_args, tree_total, &TreeLimits::default())
+    depth::check_child(&chain, &guard_args, tree_total, &tree_limits)
         .map_err(|refusal| refuse(StatusCode::CONFLICT, depth_refusal_message(refusal)))?;
+    if root_id.is_some() && depth::check_live(tree_live, &tree_limits).is_err() {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many nodes are running in this tree; retry when one closes (R11-BUDGET)",
+        ));
+    }
     if let Some(root_id) = root_id.as_deref() {
         match budget::permits_next_node(&state.pool, root_id).await {
             Permit::Yes => {}
@@ -244,9 +259,7 @@ async fn post_node(
     let opened = work_nodes::open(&state.pool, None, &limits, &args)
         .await
         .map_err(refused)?;
-    // The Claude Code session that opened the node (its hook stamps `session_id` into the call), kept
-    // apart from the `session_id` binding `node_active` reads. A label: failing to write it does not
-    // fail the open.
+    // A label only: failing to write it does not fail the open.
     if let Some(session) = args
         .session_id
         .as_deref()
@@ -269,8 +282,11 @@ async fn post_node(
     Ok(Json(opened))
 }
 
-/// `PATCH /nodes/{id}`: `{status?, decision?, context_peak?, widen_paths?, pointers?}`; only what is sent
-/// changes. A widen refused for a running sibling's path is a 409 naming that sibling.
+/// `PATCH /nodes/{id}`: `{status?, decision?, context_peak?, widen_paths?, pointers?, log?}`; only
+/// what is sent changes. `log` is `{kind: tried|failed|decided|note, text}` (the Portuguese
+/// `tentei|falhou|decidi|nota` are accepted too) and is a 422 when the node is not of a tree job, the
+/// kind is unknown, the text is over 300 characters or the node already wrote 50. A widen refused for
+/// a running sibling's path is a 409 naming that sibling.
 async fn patch_node(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -308,27 +324,39 @@ struct CloseBody {
     report: Option<String>,
     /// A tree node's checklist, validated with the report.
     checklist: Option<String>,
+    /// `purpose`, `what_it_did` and `what_changes_for_you`: required on every close.
+    #[serde(flatten)]
+    owner: work_nodes::OwnerFields,
 }
 
-/// `POST /nodes/{id}/close`: `{status, summary, handoff_path}`; 422 when the summary is too long
-/// or the handoff file does not exist.
+/// `POST /nodes/{id}/close`: `{status, summary, handoff_path, purpose, what_it_did,
+/// what_changes_for_you}`; 422 when the summary is too long, the handoff file does not exist, or an
+/// owner sentence is missing or over 300 characters (the refusal names each one). The sentences are
+/// required in every status and are checked before anything is written.
 ///
-/// A node of a tree job closes through `tree_job::close::close_node` instead, from `{report,
-/// checklist}` (the report falls back to the file at `handoff_path`); a 422 there carries every
-/// problem in `problems`.
+/// A node of a tree job closes through `tree_job::close::close_node` from `{report, checklist}`
+/// (the report falls back to `handoff_path`); a 422 there carries every problem in `problems`.
 async fn post_close(
     State(state): State<AppState>,
     Path(id): Path<String>,
     body: Result<Json<CloseBody>, JsonRejection>,
 ) -> Result<Json<Value>, Refusal> {
     let Json(body) = body.map_err(bad_body)?;
+    let node = work_nodes::get(&state.pool, &id).await.map_err(refused)?;
+    let limits = limits_for(&state, node.project_id.as_deref()).await;
+    let owner = body.owner.check(&limits).map_err(refused)?;
     let tree_job = crate::tree_job::close::tree_job_of(&state.pool, &id)
         .await
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    // Stored first so every close path keeps the sentences: a report that only records, and the
+    // driver's later close, both read them from the columns. A retry overwrites them.
+    work_nodes::store_owner(&state.pool, &id, &owner)
+        .await
+        .map_err(refused)?;
     if tree_job.is_some() {
         let closed = close_tree_node(&state, &id, body).await?;
-        // A report on a node that may not close yet is recorded and the node stays running: it is
-        // not a close, so there is no feed line, and the agent is told its work is done.
+        // A report on a node that may not close yet is recorded and the node stays running: not a
+        // close, so no feed line.
         if closed.closed_at.is_none() {
             let mut value = node_value(&closed)?;
             value["recorded"] = json!(true);
@@ -346,9 +374,7 @@ async fn post_close(
         summary: required("summary", body.summary)?,
         handoff_path: required("handoff_path", body.handoff_path)?,
     };
-    let node = work_nodes::get(&state.pool, &id).await.map_err(refused)?;
-    let limits = limits_for(&state, node.project_id.as_deref()).await;
-    let closed = work_nodes::close(&state.pool, &id, &limits, &args)
+    let closed = work_nodes::close_owned(&state.pool, &id, &limits, &args, &body.owner)
         .await
         .map_err(refused)?;
     announce_close(&state.pool, &closed).await;
@@ -367,6 +393,7 @@ async fn close_tree_node(
     id: &str,
     body: CloseBody,
 ) -> Result<work_nodes::Node, Refusal> {
+    let owner = body.owner.clone();
     let report = match (body.report, body.handoff_path) {
         (Some(report), _) => report,
         (None, Some(path)) => tokio::fs::read_to_string(&path).await.map_err(|error| {
@@ -398,6 +425,7 @@ async fn close_tree_node(
         &limits,
         &report,
         body.checklist.as_deref(),
+        Some(&owner),
     )
     .await
     .map_err(|error| {
@@ -423,8 +451,7 @@ fn close_message(error: &crate::tree_job::close::CloseError) -> String {
 
 /// Leaves the feed line a close earns (`work_nodes::feed_line`), if any.
 ///
-/// Best effort, like the handoff `rework` record in `work_nodes::close`: the close is already
-/// committed and is the source of truth, so a feed failure is logged and never undoes it.
+/// Best effort: the close is already committed, so a feed failure is logged and never undoes it.
 async fn announce_close(pool: &sqlx::SqlitePool, node: &work_nodes::Node) {
     let root_title = if node.kind == "root" {
         node.title.clone()
@@ -513,8 +540,8 @@ struct ScopeBody {
     tool_name: Option<String>,
     #[serde(default)]
     tool_input: Value,
-    /// Who is calling, from the hook: the subagent id and its type, and whether the hook saw
-    /// subagent markers on a call with no usable id. The role policy reads them.
+    /// Who is calling, from the hook: subagent id and type, and whether markers were seen with no
+    /// usable id. The role policy reads them.
     agent_id: Option<String>,
     agent_type: Option<String>,
     #[serde(default)]
@@ -522,10 +549,9 @@ struct ScopeBody {
 }
 
 /// `POST /nodes/scope {session_id, cwd, tool_name, tool_input}`: whether the interactive session
-/// may make this edit, `{allowed: true}` or `{allowed: false, reason}`. The hook of a person's own
-/// Claude Code session asks it before a file-writing tool; the fence of an autonomous run is
-/// `node_scope::for_run` instead. Fail-open: a non-edit tool, a session bound to no running node,
-/// an unreadable `owned_paths` and any storage error all answer allowed.
+/// may make this edit, `{allowed: true}` or `{allowed: false, reason}`. Asked by the hook before a
+/// file-writing tool (an autonomous run is fenced by `node_scope::for_run`). Fail-open: a non-edit
+/// tool, an unbound session, unreadable `owned_paths` and any storage error all answer allowed.
 async fn post_scope(
     State(state): State<AppState>,
     body: Result<Json<ScopeBody>, JsonRejection>,
@@ -554,9 +580,8 @@ async fn scope_refusal(state: &AppState, body: ScopeBody) -> Option<String> {
     if !role_policy::policy(role).node_fence {
         return None;
     }
-    // A leaf and its orchestrator share the session id, so the session alone cannot say whose edit
-    // this is: the caller's own node (by the agent id the hook read) goes first, the session's
-    // newest running node is the fallback.
+    // A leaf and its orchestrator share the session id: the caller's own node (by agent id) goes
+    // first, the session's newest running node is the fallback.
     let own_node = match caller
         .agent_id
         .as_deref()
@@ -646,9 +671,19 @@ mod tests {
             app,
             "POST",
             &format!("/nodes/{id}/close"),
-            Some(json!({ "status": status, "summary": summary, "handoff_path": handoff_file() })),
+            Some(close_body(status, summary)),
         )
         .await
+    }
+
+    /// A close body with a valid handoff file and the three owner sentences.
+    fn close_body(status: &str, summary: &str) -> Value {
+        json!({
+            "status": status, "summary": summary, "handoff_path": handoff_file(),
+            "purpose": "Lets the owner read the tree.",
+            "what_it_did": "Wrote the module.",
+            "what_changes_for_you": "Nothing to do.",
+        })
     }
 
     async fn call(
@@ -888,8 +923,8 @@ mod tests {
         assert_eq!(nodes_after, nodes_before, "a refused child opens no node");
     }
 
-    /// A node opened with a `session_id` also records it as `launching_session_id`, apart from the
-    /// `session_id` binding; one opened without a session, or with a malformed one, records none.
+    /// A node opened with a `session_id` also records it as `launching_session_id`; a missing or
+    /// malformed one records none.
     #[tokio::test]
     async fn node_open_records_the_launching_session() {
         let (app, pool) = app_and_pool().await;
@@ -964,7 +999,7 @@ mod tests {
             &app,
             "POST",
             &format!("/nodes/{leaf_id}/close"),
-            Some(json!({ "status": "done", "summary": "Done.", "handoff_path": handoff_file() })),
+            Some(close_body("done", "Done.")),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{closed}");
@@ -1109,13 +1144,94 @@ mod tests {
             &app,
             "POST",
             &format!("/nodes/{root}/close"),
-            Some(json!({
-                "status": "done", "summary": "x".repeat(1501), "handoff_path": handoff_file(),
-            })),
+            Some(close_body("done", &"x".repeat(1501))),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert!(body["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn a_close_without_the_owner_sentences_is_unprocessable_in_every_status() {
+        let app = app().await;
+        for status_word in ["done", "failed", "blocked", "handoff"] {
+            let root = open_root(&app, &format!("s-owner-{status_word}")).await;
+            let (status, body) = call(
+                &app,
+                "POST",
+                &format!("/nodes/{root}/close"),
+                Some(json!({
+                    "status": status_word, "summary": "x", "handoff_path": handoff_file(),
+                    "what_it_did": "   ",
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            let error = body["error"].as_str().unwrap();
+            for name in ["purpose", "what_it_did", "what_changes_for_you"] {
+                assert!(error.contains(name), "{error}");
+            }
+            let (_, node) =
+                call(&app, "GET", &format!("/nodes/tree/{root}?view=brief"), None).await;
+            assert_eq!(node["nodes"][0]["status"], "running", "{node}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_owner_sentence_over_300_characters_is_refused_and_named() {
+        let app = app().await;
+        let root = open_root(&app, "s-owner-long").await;
+        let mut body = close_body("done", "x");
+        body["what_changes_for_you"] = json!("y".repeat(301));
+        let (status, refused) =
+            call(&app, "POST", &format!("/nodes/{root}/close"), Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(
+            error.contains("what_changes_for_you is 301 characters"),
+            "{error}"
+        );
+        assert!(error.contains("300"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_close_with_the_owner_sentences_stores_them_on_the_node() {
+        let (app, pool) = app_and_pool().await;
+        let root = open_root(&app, "s-owner-ok").await;
+        let (status, body) = close_node(&app, &root, "done", "Finished.").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let row: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT purpose, what_it_did, what_changes_for_you FROM work_nodes WHERE id = ?",
+        )
+        .bind(&root)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0.as_deref(), Some("Lets the owner read the tree."));
+        assert_eq!(row.1.as_deref(), Some("Wrote the module."));
+        assert_eq!(row.2.as_deref(), Some("Nothing to do."));
+    }
+
+    #[tokio::test]
+    async fn a_patch_with_a_bad_log_is_unprocessable_and_changes_nothing() {
+        let app = app().await;
+        let root = open_root(&app, "s-bad-log").await;
+        for log in [
+            json!({ "kind": "grito", "text": "x" }),
+            json!({ "kind": "nota", "text": "z".repeat(301) }),
+        ] {
+            let (status, body) = call(
+                &app,
+                "PATCH",
+                &format!("/nodes/{root}"),
+                Some(json!({ "decision": "must not land", "log": log })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert!(body["error"].is_string());
+        }
+        let (_, tree) = call(&app, "GET", &format!("/nodes/tree/{root}?view=brief"), None).await;
+        assert!(!tree.to_string().contains("must not land"), "{tree}");
     }
 
     #[tokio::test]
@@ -1508,7 +1624,7 @@ mod tests {
         // The leaf owns core/src/a/** only; the session's newest node would have let this through.
         assert_eq!(edit(Some("a-leaf")).await, json!(false));
         assert_eq!(edit(Some("a-orch")).await, json!(true));
-        // No agent id: the old behaviour, the session's newest running node.
+        // No agent id: the session's newest running node.
         assert_eq!(edit(None).await, json!(true));
     }
 

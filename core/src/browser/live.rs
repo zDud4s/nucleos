@@ -1,6 +1,6 @@
 //! `GET /browser/sessions/{id}/live`: the sidecar's record stream, proxied to the shell in agent
 //! mode, in wheel-requested and in human/shell, and cut at a record boundary the moment the
-//! (mode, seat) pair stops showing pixels (spec §3.2, browser-ao-vivo; never in window).
+//! (mode, seat) pair stops showing pixels (never in window).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -539,7 +539,7 @@ mod tests {
             &state.pool,
             &state.browser,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(7),
                 url: "https://jira.example.org/login",
                 surface: Surface::Assistant,

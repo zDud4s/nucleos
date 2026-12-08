@@ -1,6 +1,6 @@
 //! `nucleos-core --settings-reset <scope>/<name>` and `nucleos-core --settings-rollback <scope>/<name> <version>`:
 //! the recovery door for a settings document that passes validation and still leaves the system unusable
-//! (a `gate_command` that breaks every run, say) - spec 2026-10-11 section 6.
+//! (a `gate_command` that breaks every run, say).
 //!
 //! Both open the database DIRECTLY, with the data directory the daemon would use (`data_dir::data_dir`, the
 //! resolution startup shares), and write through `settings::Settings` with `written_by = "cli"`, so the change
@@ -8,7 +8,8 @@
 //! would let both open it, but the live daemon holds a snapshot in memory that would never see the write. So
 //! both REFUSE (exit 3) when something answers on the port a daemon of this environment binds - the probe
 //! `scripts/run-daemon.ps1` uses (step 2e). `daemon_client::is_primary` is NOT that test: it only looks at the
-//! environment.
+//! environment. A daemon of the same data directory on another port is caught by the instance lock
+//! (`instance_lock`), taken before the open and held until the pool closes: same exit 3.
 //!
 //! A missing database is an error, never created: `storage::open` would build an empty one at a mistyped path.
 //! The logic lives here, testable without a process; [`dispatch`] maps an [`Outcome`] to print and exit, so that
@@ -16,6 +17,7 @@
 
 use crate::daemon_client;
 use crate::data_dir;
+use crate::instance_lock::{InstanceLock, LockError};
 use crate::settings::{Scope, Settings, SettingsError};
 use crate::storage;
 use std::path::Path;
@@ -32,7 +34,8 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
 /// Bad arguments. The conventional usage-error code (and `run-daemon.ps1`'s).
 pub const EXIT_USAGE: i32 = 2;
-/// A daemon answers on this database's port. `run-daemon.ps1` exits 3 for the same reason.
+/// A daemon answers on this database's port (`run-daemon.ps1` exits 3 for the same reason), or another process
+/// holds the data directory's instance lock.
 pub const EXIT_DAEMON_LIVE: i32 = 3;
 /// No database file at the resolved data directory.
 pub const EXIT_NO_DATABASE: i32 = 4;
@@ -51,6 +54,7 @@ usage: nucleos-core --settings-reset <scope>/<name>
 The database is the one the daemon of this environment opens (NUCLEOS_DATA_DIR, else the platform default).
 Both refuse while a daemon answers on that environment's port (NUCLEOS_PORT, else 8791): stop it first. With
 NUCLEOS_DATA_DIR set and NUCLEOS_PORT unset the port checked is 8791, which may be another daemon's.
+Both also refuse while another process holds the database's instance lock (nucleos.lock), whatever its port.
 
 exit codes: 0 done | 1 refused by the settings store | 2 bad arguments | 3 a daemon is running | 4 no database";
 
@@ -187,6 +191,14 @@ pub async fn daemon_answers_on(port: u16, wait: Duration) -> bool {
     )
 }
 
+/// The exit code of an offline command refused by the instance lock (`sandbox_cli` shares it).
+pub fn lock_exit_code(error: &LockError) -> i32 {
+    match error {
+        LockError::Busy(_) => EXIT_DAEMON_LIVE,
+        LockError::Io(..) => EXIT_FAILED,
+    }
+}
+
 /// Run a parsed call against the database in `data_dir`, refusing when a daemon answers on `port`.
 pub async fn run(data_dir: &Path, port: u16, call: Invocation) -> Outcome {
     let (scope, name, to_version) = match call {
@@ -224,6 +236,14 @@ pub async fn run(data_dir: &Path, port: u16, call: Invocation) -> Outcome {
             ),
         );
     }
+
+    // Held until the pool is closed. After the check above, so a mistyped path creates nothing.
+    let _lock = match InstanceLock::try_acquire(data_dir) {
+        Ok(lock) => lock,
+        Err(error) => {
+            return Outcome::refused(lock_exit_code(&error), format!("settings: {error}\n"));
+        }
+    };
 
     let pool = match storage::open(&db_path).await {
         Ok(pool) => pool,
@@ -549,6 +569,29 @@ mod tests {
             !daemon_answers_on(port, PROBE_WAIT).await,
             "a released port is not a daemon"
         );
+    }
+
+    #[tokio::test]
+    async fn a_held_instance_lock_refuses_the_command_and_touches_nothing() {
+        // A daemon of the same data directory on another port: the probe does not see it.
+        let dir = seeded_dir().await;
+        let port = free_port().await;
+        let held = InstanceLock::try_acquire(dir.path()).expect("the daemon's lock");
+
+        let refused = run(dir.path(), port, reset_machine_verify()).await;
+        assert_eq!(refused.code, EXIT_DAEMON_LIVE, "{}", refused.stderr);
+        assert!(
+            refused.stderr.contains(crate::instance_lock::LOCK_FILE),
+            "it names the lock file: {}",
+            refused.stderr
+        );
+        let (current, history) = stored(dir.path()).await;
+        assert_eq!(current, Some((2, 3)), "unchanged");
+        assert_eq!(history.len(), 2, "no row was written");
+
+        drop(held);
+        let outcome = run(dir.path(), port, reset_machine_verify()).await;
+        assert_eq!(outcome.code, EXIT_OK, "stderr: {}", outcome.stderr);
     }
 
     #[tokio::test]

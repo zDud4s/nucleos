@@ -16,64 +16,49 @@ import {
   type TriageReport,
 } from "../data/project-map";
 import { pluralWord } from "../lib/plural";
-import { Button, ErrorNote, Inset, RelativeTime, SectionTitle, Segmented, Tip } from "../ui";
+import { Button, ErrorNote, Panel, RelativeTime, Segmented, Skeleton, Tip } from "../ui";
 import { GiveStamp } from "./GiveStamp";
 
 /**
  * The triager: what a model thought was worth the owner's eyes, and what it decided was not.
  *
- * The third axis. `JunctionPanel` says what can be known without anybody looking, `StampsPanel` says what the
- * owner said and whether it is still true, and this says what a **model** thought — three readings
- * that §5 refuses to flatten, because *"achatá-las numa só punha o triador e o dono a falar pela
- * mesma boca"*.
+ * The third axis. `JunctionPanel` says what can be known without anybody looking, `StampsPanel`
+ * what the owner said, and this what a **model** thought; the three are never flattened into one.
  *
- * **This panel owns two of §5.1's four derived states and draws neither of the other two.** *À
- * espera* and *silenciado* are the triager's; *declarado sem código* and *código sem dono* come out
- * of the junction and `JunctionPanel` already draws them. Two panels answering one question is the
- * confusion this mode exists to remove.
+ * **This panel owns two of the four derived states** (*à espera*, *silenciado*) **and draws
+ * neither of the other two**, which `JunctionPanel` already draws.
  *
- * **Nothing here is drawn in a colour, and that is §6.1 rather than restraint.** *"Se colapsassem,
- * a autoridade que foi retirada ao modelo era-lhe devolvida pela porta da renderização — e o mapa
- * passava a ser a falsa confiança de novo, agora com autoridade de semáforo."* The safest reading of
- * that paragraph is not *a different green*; it is that a silence has no positive visual weight at
- * all, because a silence is a claim about the **triager** — *sem sinal de problema* — and never a
- * claim about the code. `StampsPanel` reached the same place from the other side and for the same
- * reason: every pile is announced by its own heading and its own sentence, which is a form nobody
- * has to be able to separate two hues to read.
+ * **Nothing here is drawn in a colour.** A silence is a claim about the **triager**, never
+ * the code, so it has no positive visual weight; every pile is announced by its own heading and
+ * sentence.
  *
- * **A silence buys exactly one thing: not being in §5.3's `J`.** It does not leave `K`. §5.1 is
- * explicit — *"o triador não viu nada estranho. **Ninguém olhou.** Não é verde."* — and the panel
- * says so in words at the point a reader is most likely to mistake a shrinking queue for progress.
+ * **A silence buys exactly one thing: not being in the `J` count.** It does not leave `K` (nobody
+ * looked, not green), and the panel says so in words where a shrinking queue could be
+ * mistaken for progress.
  *
- * **The reason and the model are on the row, never behind a hover.** §6.2: the pile is readable
- * *"com a razão de cada silenciamento e o modelo que o produziu"*, because *"um triador que silencia
- * o que não devia é um bug do triador, e um bug só é corrigível se for visível"*. §13 rates that a
- * **real** residual risk whose only mitigation is this pile staying visible, and a bug report behind
- * a click is one nobody reads.
+ * **The reason and the model are on the row, never behind a hover.** A triager that
+ * silences wrongly is a bug that is only fixable if visible, and it is a real residual
+ * risk whose only mitigation is this pile staying visible.
  *
- * **No percentage, no bar, no score** (§12). This panel holds three buckets of one population and a
- * report of seven counts, which is everything a ratio needs — and *"um número único é exactamente o
- * colapso que o §5 proíbe"*. Every number below keeps the words that say which fact it is.
+ * **No percentage, no bar, no score.** Every number below keeps the words that say which
+ * fact it is.
  */
 
 export interface TriagePanelProps {
   projectId: string;
-  /** The decisions, already in §10's order — the núcleo sorts before it answers. */
+  /** The decisions, already in recency order — the núcleo sorts before it answers. */
   junction: Junction;
   /** What the triager said, keyed by `decision_id` **as a string**, because JSON keys are strings. */
   triage: Record<string, Held>;
-  /** §5.3's `K` and `J`, tallied by the núcleo and never recomputed here. */
+  /** The `K` and `J` counts, tallied by the núcleo and never recomputed here. */
   counts: TriageCounts;
-  /** §10's ordering, and how far the walk that produced it could see. */
+  /** The recency ordering, and how far the walk that produced it could see. */
   recency: Recency;
   /**
    * When the triager last answered anything here, or `null` if it never has.
    *
-   * **A fact and no longer an inference.** This panel used to conclude *never run* from two empty
-   * piles and hedge about it, because both of those describe what is true NOW: a run that flagged
-   * everything and whose answers have since gone stale empties them, and that is a different thing
-   * from nobody ever having pressed the button. The núcleo answers the question directly now, so
-   * the hedge is gone with it.
+   * A fact, not an inference from two empty piles: those describe what is true NOW, and a run
+   * whose answers have since gone stale empties them too.
    */
   lastTriagedAt: string | null;
 }
@@ -81,9 +66,8 @@ export interface TriagePanelProps {
 /**
  * How many rows of a pile are drawn before it is summarised.
  *
- * The number `JunctionPanel` and `StampsPanel` both use, and deliberately its own constant rather than a
- * shared one: three panels over three different piles, and the day one of them wants a different cap
- * the others must not move with it. Whatever is cut is counted out loud beside it.
+ * The number `JunctionPanel` and `StampsPanel` use, deliberately its own constant so a different
+ * cap in one does not move the others. Whatever is cut is counted out loud beside it.
  */
 const ROWS = 12;
 
@@ -155,41 +139,54 @@ export function TriagePanel({
   const neverRun = lastTriagedAt === null;
 
   return (
-    <section aria-label="The triager" className="flex flex-col gap-6">
-      <SectionTitle level={2}>
-        <Tip tip="A model reads one decision at a time, with the mechanical evidence beside it, and answers a single question: does this deserve your eyes? It may say yes, or silence with a reason on record. It may never turn anything green: that is your word.">
-          What a model thought was worth your eyes
-        </Tip>
-      </SectionTitle>
+    <section aria-label="The triager" className="ws-split">
+      <div className="ws-split-main">
+        {flagged.length > 0 ? (
+          <Flagged projectId={projectId} rows={flagged} recency={recency} />
+        ) : null}
+        {silenced.length > 0 ? <Silenced rows={silenced} recency={recency} /> : null}
+        {flagged.length === 0 && silenced.length === 0 ? (
+          <Panel title="The triager asked for your eyes">
+            <p className="ws-map-quiet">None flagged</p>
+          </Panel>
+        ) : null}
+        <Record query={pile} superseded={superseded} />
+      </div>
 
-      {neverRun ? (
-        <p
-          className="text-sm text-text-muted"
-          title="Nothing below is an empty pile a model looked at and found nothing in: nothing has been looked at."
+      <div className="ws-split-side">
+        <Panel
+          title="The triager"
+          tip={
+            <Tip
+              name="About the triager"
+              persist
+              tip="A model reads one decision at a time, with the mechanical evidence beside it, and answers a single question: does this deserve your eyes? It may say yes, or silence with a reason on record. It may never turn anything green: that is your word."
+            />
+          }
         >
-          The triager has never run on this project.
-        </p>
-      ) : (
-        <p
-          className="text-xs text-text-muted"
-          title="Everything below is that answer read against the code as it stands now, which is why a judgement can be here, gone, or unchecked."
-        >
-          The triager last answered <RelativeTime at={lastTriagedAt} />.
-        </p>
-      )}
+          {neverRun ? (
+            <p
+              className="ws-map-note"
+              title="Nothing below is an empty pile a model looked at and found nothing in: nothing has been looked at."
+            >
+              The triager has never run on this project.
+            </p>
+          ) : (
+            <p
+              className="ws-map-note"
+              title="Everything below is that answer read against the code as it stands now, which is why a judgement can be here, gone, or unchecked."
+            >
+              The triager last answered <RelativeTime at={lastTriagedAt} />.
+            </p>
+          )}
 
-      <Run projectId={projectId} />
+          <Run projectId={projectId} />
 
-      <Ordering window={recency.window} />
+          <Ordering window={recency.window} />
 
-      {flagged.length > 0 ? (
-        <Flagged projectId={projectId} rows={flagged} recency={recency} />
-      ) : null}
-      {silenced.length > 0 ? <Silenced rows={silenced} recency={recency} /> : null}
-
-      <Debt counts={counts} />
-
-      <Record query={pile} superseded={superseded} />
+          <Debt counts={counts} />
+        </Panel>
+      </div>
     </section>
   );
 }
@@ -200,21 +197,19 @@ const BRAINS: Brain[] = ["cloud", "local"];
 /**
  * The run, and the brain that pays for it.
  *
- * **The brain is chosen here, per press, and is never a setting** — the argument `ExtractSpec`
- * makes about the same choice: a setting turns the núcleo's refusal to substitute one brain for
- * another into somebody's permanent default. `cloud` is preselected because it is the one this
- * machine is certain to be able to serve.
+ * **The brain is chosen here, per press, and is never a setting** (as in `ExtractSpec`): a setting
+ * would turn the núcleo's refusal to substitute one brain for another into a permanent default.
+ * `cloud` is preselected because this machine is certain to be able to serve it.
  *
- * **This costs one model call per decision, which is the thing to say before somebody presses it
- * and not after.** The núcleo caps the batch, which is what keeps a three-hundred-row backlog from
- * being one press; the cap is also why the report below has to be read rather than glanced at.
+ * **This costs one model call per decision**, so say so before the press. The núcleo caps the
+ * batch, which is why the report below has to be read rather than glanced at.
  */
 function Run({ projectId }: { projectId: string }) {
   const [brain, setBrain] = useState<Brain>("cloud");
   const triage = useTriage(projectId);
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="ws-map-run">
       <Segmented
         label="Which brain triages"
         value={brain}
@@ -246,7 +241,7 @@ function Run({ projectId }: { projectId: string }) {
       */}
       {triage.isPending ? (
         <p
-          className="text-xs text-text-muted"
+          className="ws-map-note"
           title="One question per decision; the answer arrives only when the batch has finished."
         >
           Asking the {brain} brain…
@@ -263,19 +258,13 @@ function Run({ projectId }: { projectId: string }) {
  * What the run did, and — the half that is easy to leave out — what it did **not**.
  *
  * **Every count gets a sentence, and `left_over` gets one whether or not anything was left over.**
- * The batch is capped and this repository normally saturates it: 17 of the 109 `§`-naming files were
- * touched in the last 20 commits, and an anchor set is several files. A run that truncated and said
- * nothing reads as *covered everything* when it did not, which is §1's failure produced by the
- * feature built to cure it. So the sentence is unconditional: silence about a cap is the cap being
- * invisible.
+ * The batch is capped and normally saturated; a run that truncated silently reads as *covered
+ * everything*, so the cap sentence is unconditional.
  *
- * **`unreadable` and `unanswered` never share a line**, because they send whoever is debugging to
- * different places: a model that answered something nobody could parse is a question that needs
- * rewriting, and a run that failed is a machine that needs looking at. Lumping them sends somebody
- * to rewrite a question that was never asked.
+ * **`unreadable` and `unanswered` never share a line**: an unparseable answer needs the question
+ * rewritten, a failed run needs the machine looked at.
  *
- * **And *nothing was stale* is not *there was nothing to look at*.** Those are different facts about
- * a project, and a report that only listed its successes would make the second look like the first.
+ * **And *nothing was stale* is not *there was nothing to look at*.**
  */
 function Report({ report }: { report: TriageReport }) {
   const lines: string[] = [];
@@ -322,9 +311,9 @@ function Report({ report }: { report: TriageReport }) {
   );
 
   return (
-    <ul aria-label="What the run did" className="flex max-w-prose flex-col gap-1">
+    <ul aria-label="What the run did" className="ws-map-report">
       {lines.map((line) => (
-        <li key={line} className="text-xs text-text-muted">
+        <li key={line}>
           {line}
         </li>
       ))}
@@ -335,15 +324,11 @@ function Report({ report }: { report: TriageReport }) {
 /**
  * Why the run did not happen, as what it actually was.
  *
- * **503 gets its own sentence and always will.** It is the núcleo refusing to substitute one brain
- * for another, which is the single most important property of the choice above; folded into a
- * generic failure it would read as a broken daemon, and the owner would learn to distrust the one
- * refusal protecting both their bill and their code.
+ * **503 gets its own sentence**: it is the núcleo refusing to substitute one brain for another,
+ * and folded into a generic failure it would read as a broken daemon.
  *
- * **There is deliberately no 502 here**, and the absence is the route's design rather than an
- * omission: by the time a model fails, rows have been written, so the route answers `200` with a
- * report that says how many failed. A status that discarded the report would hide work actually
- * done.
+ * **There is deliberately no 502 here**: by the time a model fails, rows have been written, so
+ * the route answers `200` with a report that says how many failed.
  */
 function Failed({ error }: { error: unknown }) {
   if (!isApiRefusal(error)) {
@@ -363,20 +348,17 @@ function Failed({ error }: { error: unknown }) {
 }
 
 /**
- * §10's ordering, and the honest sentence about how far it can see.
+ * The recency ordering, and the honest sentence about how far it can see.
  *
- * *"Dentro do que chega, a ordem é por recência de alteração do código âncora… Recência é um facto
- * do git."* One walk of the log is what makes that cheap, and the window is what makes it
- * approximate: everything older than the window ties, and so does everything with nothing to move.
- * A panel that drew the list without saying so would present a tail nothing measured with the same
- * confidence as the head — which is §1's failure arriving through the ordering rather than through
- * the copy.
+ * Order is by recency of the anchor code's last change, a fact of git. One walk of the log makes
+ * that cheap and the window makes it approximate: everything older than the window ties, and so
+ * does everything with nothing to move. Say so, or the tail reads as measured as the head.
  */
 function Ordering({ window }: { window: number | null }) {
   if (window === null) {
     return (
       <p
-        className="text-xs text-text-muted"
+        className="ws-map-note"
         title="Git would not say when anything last moved, so this is the map's own order, by document and line. Read it again in a moment."
       >
         Not ordered by recency.
@@ -385,7 +367,7 @@ function Ordering({ window }: { window: number | null }) {
   }
   return (
     <p
-      className="text-xs text-text-muted"
+      className="ws-map-note"
       title="One walk of the git log is the whole of what this order knows: code that moved a thousand commits ago and code that never moved sort the same."
     >
       Ordered by the last {window} commits.
@@ -394,20 +376,17 @@ function Ordering({ window }: { window: number | null }) {
 }
 
 /**
- * §5.1's *à espera*: the decisions a model thought deserve the owner's eyes.
+ * *À espera*: the decisions a model thought deserve the owner's eyes.
  *
- * **The only pile on this panel carrying the verdict control, and that is not generosity.** §5.3
- * takes a flagged decision out of `K` because it has arrived, so `StampsPanel` stops drawing it — and a
- * flag with nowhere to answer it would be a nag with no answer, which is how somebody learns to stop
- * reading a queue. The silenced pile below deliberately has none: those rows are still counted in
- * the debt and `StampsPanel` still draws them, and two stamping controls for one decision on one screen
- * is the confusion this mode removes.
+ * **The only pile on this panel carrying the verdict control.** A flagged decision leaves
+ * `K`, so `StampsPanel` stops drawing it, and a flag with nowhere to answer it would be a nag.
+ * The silenced pile deliberately has none: those rows are still in the debt and `StampsPanel`
+ * still draws them, and two stamping controls for one decision on one screen is the confusion
+ * this mode removes.
  *
- * **The way out is a stamp and never a dismissal.** A flag stays until its anchor code moves, which
- * looks like a nag with no answer until you notice the answer is §5.2's *a meio, e eu sei* — whose
- * stated purpose is *"converte um não sabia num sabia, que é metade da cura"*. A dismiss button would
- * be that *não sabia* kept and made quiet, and a fourth verdict would be §5.2 widened in the one
- * direction it may never be widened in.
+ * **The way out is a stamp and never a dismissal.** A flag stays until its anchor code moves; the
+ * answer is the *a meio, e eu sei* verdict, which converts a *não sabia* into a *sabia*. A dismiss
+ * button would keep the *não sabia* and make it quiet, and a fourth verdict would widen the set.
  */
 function Flagged({
   projectId,
@@ -421,67 +400,61 @@ function Flagged({
   const { shown, hidden } = capped(rows);
 
   return (
-    <div className="flex flex-col gap-2">
-      <SectionTitle>
-        The triager asked for your eyes
-      </SectionTitle>
-      <p
-        className="text-xs text-text-muted"
-        title="Something looked odd to the model: never that anything is wrong, and never that anything is right. There is no dismiss; a flag you decided is noise leaves through 'part-way, and I know', with a note."
-      >
-        {rows.length} {pluralWord(rows.length, "decision", "decisions")}
-      </p>
+    <Panel
+      title="The triager asked for your eyes"
+      aside={
+        <span
+          className="ws-figure"
+          title="Something looked odd to the model: never that anything is wrong, and never that anything is right. There is no dismiss; a flag you decided is noise leaves when you stamp it."
+        >
+          {rows.length}
+        </span>
+      }
+    >
       <Banded rows={shown} recency={recency} label="Decisions the triager flagged">
         {(pair) => <GiveStamp projectId={projectId} row={pair.row} />}
       </Banded>
       {hidden > 0 ? <Hidden count={hidden} /> : null}
-    </div>
+    </Panel>
   );
 }
 
 /**
- * §5.1's *silenciado*: what a model decided is not worth the owner's time.
+ * *Silenciado*: what a model decided is not worth the owner's time.
  *
- * **Not a verdict, not a colour, and not progress.** §6.1 spends a paragraph on why this may not
- * share a green with a stamp, and §13 rates *o triador silencia o que devia mostrar* a **real**
- * residual risk whose only mitigation is that this stays readable. So the reason and the model are
- * on every row: the repair for a triager that silences too much is to stop using that triager, and
- * that is not a decision anybody can take about a pile that will not say who filled it.
+ * **Not a verdict, not a colour, and not progress.** This may not share a green with a
+ * stamp. A triager silencing what it should show is a real residual risk, mitigated only by
+ * this staying readable, so the reason and the model are on every row.
  */
 function Silenced({ rows, recency }: { rows: Judged[]; recency: Recency }) {
   const { shown, hidden } = capped(rows);
 
   return (
-    <div className="flex flex-col gap-2">
-      <SectionTitle>
-        Silenced, which is not a verdict
-      </SectionTitle>
-      <p
-        className="text-xs text-text-muted"
-        title="A claim about the triager and nothing else: nobody looked. Still counted in the debt below. Read them to judge whether the triager is any good."
-      >
-        {rows.length} {pluralWord(rows.length, "decision", "decisions")} · Not green
-      </p>
+    <Panel
+      title="Silenced, which is not a verdict"
+      aside={
+        <span
+          title="A claim about the triager and nothing else: nobody looked. Still counted in the debt below. Read them to judge whether the triager is any good."
+        >
+          <span className="ws-figure">{rows.length}</span> Not green
+        </span>
+      }
+    >
       <Banded rows={shown} recency={recency} label="Decisions the triager silenced" />
       {hidden > 0 ? <Hidden count={hidden} /> : null}
-    </div>
+    </Panel>
   );
 }
 
 /**
- * §5.3's `K`, said where a reader is most likely to mistake a shrinking queue for progress.
+ * The `K` count, said where a reader is most likely to mistake a shrinking queue for progress.
  *
- * **`unseen` and never `untriaged`, and the two look interchangeable until a triager silences three
- * hundred decisions.** A silence does not leave `K`: §5.1 is explicit that *silenciado* is *"o
- * triador não viu nada estranho. **Ninguém olhou.** Não é verde."*, so it is still debt nobody has
- * given a verdict on. Printing `untriaged` here would show the debt collapsing to zero over a
- * backlog nobody has read — §1's false confidence, manufactured by the arithmetic of its own cure,
- * with the sum still reconciling perfectly.
+ * **`unseen` and never `untriaged`.** A silence does not leave `K` (nobody looked, not
+ * green), so it is still debt. Printing `untriaged` would show the debt collapsing to zero over a
+ * backlog nobody has read.
  *
- * The header of `StampsPanel` prints this same number, and the repetition is deliberate rather than
- * an oversight: it is one field read twice, so the two cannot disagree, and this is the one place on
- * the screen where somebody has just watched a queue empty and needs to be told what that did not
- * mean.
+ * The header of `StampsPanel` prints this same number deliberately: it is one field read twice, so
+ * they cannot disagree, and this is where somebody has just watched a queue empty.
  */
 function Debt({ counts }: { counts: TriageCounts }) {
   /*
@@ -494,10 +467,10 @@ function Debt({ counts }: { counts: TriageCounts }) {
   if (counts.unseen === 0 && counts.unchecked === 0) return null;
 
   return (
-    <div className="flex flex-col gap-1">
+    <div className="ws-map-debt">
       {counts.unseen > 0 ? (
         <p
-          className="text-xs text-text-muted"
+          className="ws-map-note"
           title="This is the debt. It is meant to be uncomfortable, and nothing on this panel makes it smaller."
         >
           {`${counts.unseen} ${pluralWord(counts.unseen, "decision", "decisions")} nobody has ever given a verdict on.`}
@@ -505,7 +478,7 @@ function Debt({ counts }: { counts: TriageCounts }) {
       ) : null}
       {counts.silenced > 0 ? (
         <p
-          className="text-xs text-text-muted"
+          className="ws-map-note"
           title="Silencing buys one thing: not being in the queue on your desk. It never buys having been looked at."
         >
           {counts.silenced} of them silenced by the triager.
@@ -513,7 +486,7 @@ function Debt({ counts }: { counts: TriageCounts }) {
       ) : null}
       {counts.untriaged > 0 ? (
         <p
-          className="text-xs text-text-muted"
+          className="ws-map-note"
           title="Never asked about, or asked about before their code moved, which makes the old answer an opinion of a file it never saw."
         >
           {counts.untriaged} of them carry no judgement.
@@ -521,7 +494,7 @@ function Debt({ counts }: { counts: TriageCounts }) {
       ) : null}
       {counts.unchecked > 0 ? (
         <p
-          className="text-xs text-text-muted"
+          className="ws-map-note"
           title="Git would not say what their anchor code is. They still count where they are; what is missing is the confirmation that they are still about the same thing."
         >
           {counts.unchecked} of the judgements above could not be re-checked.
@@ -532,18 +505,15 @@ function Debt({ counts }: { counts: TriageCounts }) {
 }
 
 /**
- * §6.2's pile, minus what the map itself is still holding.
+ * The full pile of silencings, minus what the map itself is still holding.
  *
- * **Two doors onto one table, and neither may be made to look like the other.** `GET /map` answers
- * *what is true now* and drops a judgement whose decision was stamped since, whose code moved since,
- * or whose decision was retired. This one answers *what the triager did* and drops none of the
- * three, because each of those makes a silencing worth **more**: a stamp is the evidence the silence
- * was premature, a reason written about code that has since moved is the one somebody should
- * reread, and a silencing that vanished with its decision is a bug report deleted by its own
- * subject.
+ * **Two doors onto one table, and neither may look like the other.** `GET /map` answers *what is
+ * true now* and drops a judgement whose decision was stamped, whose code moved, or which was
+ * retired. This one answers *what the triager did* and drops none, because each of those makes a
+ * silencing worth **more** (a stamp is evidence the silence was premature).
  *
- * Its own query, so a map that failed to read a project's folder does not take §6.2's *sempre
- * acessível* down with it.
+ * Its own query, so a map that failed to read a project's folder does not take the *sempre
+ * acessível* promise down with it.
  */
 function Record({
   query,
@@ -555,7 +525,7 @@ function Record({
   if (query.isError) {
     return (
       <p
-        className="text-xs text-text-faint"
+        className="ws-map-note"
         title="What is above is what the map itself is holding, which is less than the whole record."
       >
         The {DAEMON_NAME} could not say what the triager has silenced.
@@ -563,63 +533,58 @@ function Record({
     );
   }
   if (query.data === undefined) {
-    return <p className="text-xs text-text-faint">Reading what the triager has silenced…</p>;
+    return <Skeleton label="Reading what the triager has silenced" variant="lines" lines={2} />;
   }
   const { rows, total } = query.data;
   if (total === 0) return null;
 
-  // What the núcleo's own cap left out, kept apart from what this panel's cap leaves out. Two
-  // truncations sit between the table and the screen and they are not the same one: the route stops
-  // at `SILENCED_PAGE` and this list stops at twelve, and a single "and N more" would let a reader
-  // believe the rest is one click away when part of it was never sent.
+  // What the núcleo's own cap left out, kept apart from this panel's cap: the route stops at
+  // `SILENCED_PAGE` and this list at twelve, and one "and N more" would suggest the rest is one
+  // click away when part of it was never sent.
   const uncollected = Math.max(0, total - rows.length);
   const { shown, hidden } = capped(superseded);
 
   return (
-    <div className="flex flex-col gap-2 border-t border-border pt-4">
-      <SectionTitle>
-        Every silencing this project has ever had
-      </SectionTitle>
-      <p
-        className="text-xs text-text-muted"
-        title="The list above is only the ones that still describe the map. One about a decision you have since stamped, code that has moved, or a retired decision is worth reading more afterwards, not less."
-      >
+    <Panel
+      title="Every silencing this project has ever had"
+      aside={<span className="ws-figure">{total}</span>}
+      tip={
+        <Tip
+          name="About the record"
+          persist
+          tip="The list above is only the ones that still describe the map. One about a decision you have since stamped, code that has moved, or a retired decision is worth reading more afterwards, not less."
+        />
+      }
+    >
+      <p className="ws-map-sr">
         {total} {pluralWord(total, "silencing is", "silencings are")} on record.
       </p>
-      {/*
-        The núcleo's cap, said unconditionally. §6.2 asks for the pile to be *sempre acessível* and
-        the route answers the newest page of it, so the sentence a reader needs is not *here is the
-        pile* but *here is how much of it this is* — the same bargain the run's `left_over` strikes,
-        and the reason the payload carries a total that is not the length of what it sent.
-      */}
-      <p className="max-w-prose text-xs text-text-faint">
+      <p className="ws-map-note">
         {uncollected === 0
           ? "All of them are on this reading."
           : `${uncollected} older ${pluralWord(uncollected, "one is", "ones are")} not on this reading: the daemon answers the newest ${rows.length} and keeps the rest.`}
       </p>
       {superseded.length === 0 ? (
-        <p className="text-xs text-text-muted">Nothing here that is not above.</p>
+        <p className="ws-map-quiet">Nothing here that is not above.</p>
       ) : (
         <>
           <div
             role="group"
             aria-label="Silencings this map no longer holds"
-            className="flex flex-col gap-2"
+            className="ws-map-bands"
           >
-            <ul className="flex flex-col gap-2">
+            <ul className="ws-list">
               {shown.map((entry) => (
-                <Inset as="li" key={`${entry.decision_id}-${entry.computed_at}`}>
-                  <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                    <span className="text-xs text-text-muted">{entry.section}</span>
-                    <span className="truncate font-mono text-xs text-text-faint">
-                      {entry.spec_slug}
-                    </span>
-                    <span className="ml-auto text-xs text-text-faint">
+                <li className="ws-li ws-map-line" key={`${entry.decision_id}-${entry.computed_at}`}>
+                  <div className="ws-map-line-head">
+                    <span className="ws-map-line-section">{entry.section}</span>
+                    <span className="ws-map-line-slug">{entry.spec_slug}</span>
+                    <span className="ws-map-line-end">
                       <RelativeTime at={entry.computed_at} />
                     </span>
                   </div>
-                  <p className="max-w-prose text-sm text-text">{entry.text}</p>
-                  <p className="max-w-prose text-sm text-text">{entry.reason}</p>
+                  <p className="ws-map-text">{entry.text}</p>
+                  <p className="ws-map-text">{entry.reason}</p>
                   {/*
                     `false`, and stated rather than read off a field, because the field is gone from
                     this payload and its absence is the correction: `unreadable_flag` may only ever
@@ -631,39 +596,36 @@ function Record({
                   <Whose model={entry.model} machineWritten={false} />
                   {entry.retired ? (
                     <p
-                      className="text-xs text-text-muted"
+                      className="ws-map-note"
                       title="The silencing is kept: a record deleted by its own subject is not one."
                     >
                       Retired: no longer in the map.
                     </p>
                   ) : null}
-                </Inset>
+                </li>
               ))}
             </ul>
           </div>
           {hidden > 0 ? <Hidden count={hidden} /> : null}
         </>
       )}
-    </div>
+    </Panel>
   );
 }
 
 /**
- * One pile, cut into the bands §10's ordering actually produces.
+ * One pile, cut into the bands the recency ordering actually produces.
  *
- * **A tie has to render as a tie.** Measured against this repository: 71 of 80 decisions land inside
- * the window carrying **19 distinct timestamps between them, and the top eighteen share one**. A
- * flat ranked list would imply an ordering that is not there, and the ordering is offered as *um
- * facto do git* — so what is drawn is bands of equal recency, in order, each saying what it is.
+ * **A tie has to render as a tie.** Many decisions share one timestamp, and a flat ranked list
+ * would imply an ordering that is not there, so what is drawn is bands of equal recency.
  *
- * The four silences behind the timestamps get four different sentences rather than one, because they
- * are four different facts: not moved lately, nothing to move, named only where this map cannot
- * read, and git would not say. A screen rendering them identically is the false confidence of §1
- * arriving through the rendering door §6.1 watches.
+ * The four silences behind the timestamps get four different sentences, because they are four
+ * different facts: not moved lately, nothing to move, named only where this map cannot read, and
+ * git would not say.
  *
  * Grouped by band rather than by consecutive run, because `Unanchored` and `ForeignOnly` share a
- * rank in the núcleo's sort and therefore interleave: run-based banding would cut those two into a
- * dozen bands of one row, which is a truthful ordering rendered as noise.
+ * rank in the núcleo's sort and interleave: run-based banding would cut them into a dozen
+ * one-row bands.
  */
 function Banded({
   rows,
@@ -679,9 +641,8 @@ function Banded({
   const bands: { key: string; age: Age; rows: Judged[] }[] = [];
   const index = new Map<string, { key: string; age: Age; rows: Judged[] }>();
   for (const pair of rows) {
-    // Absent is impossible — `ages` is built from these very decisions — and `unknown` is the value
-    // that is safe to be wrong with: it claims nothing about git and sorts among the rows the
-    // ordering already cannot speak for.
+    // Absent is impossible (`ages` is built from these decisions); `unknown` is the safe fallback
+    // because it claims nothing about git.
     const age = recency.ages[String(pair.row.decision_id)] ?? { state: "unknown" };
     const key = age.state === "moved" ? `moved:${age.at}` : age.state;
     let band = index.get(key);
@@ -694,11 +655,11 @@ function Banded({
   }
 
   return (
-    <div role="group" aria-label={label} className="flex flex-col gap-3">
+    <div role="group" aria-label={label} className="ws-map-bands">
       {bands.map((band) => (
-        <div key={band.key} className="flex flex-col gap-2">
+        <div key={band.key} className="ws-map-band">
           <BandSentence age={band.age} count={band.rows.length} window={recency.window} />
-          <ul className="flex flex-col gap-2">
+          <ul className="ws-list">
             {band.rows.map((pair) => (
               <Line key={pair.row.decision_id} pair={pair}>
                 {children?.(pair)}
@@ -713,7 +674,7 @@ function Banded({
 
 /** What one band of equal recency is, in the words that fact deserves. */
 function BandSentence({ age, count, window }: { age: Age; count: number; window: number | null }) {
-  const style = "max-w-prose text-xs text-text-faint";
+  const style = "ws-map-band-head";
 
   if (age.state === "moved") {
     const at = new Date(age.at * 1000).toISOString();
@@ -774,82 +735,74 @@ function BandSentence({ age, count, window }: { age: Age; count: number; window:
 /**
  * One decision, what the triager said about it, and who said it.
  *
- * The heading and the document slug sit above the sentence the model pulled out, because *line 3 of
- * that document* is how the owner refers to a decision after approving it. Never a summary:
- * summarising twelve lines would be the thousand-line plan again, only shorter.
+ * The heading and the document slug sit above the sentence the model pulled out, because *line 3
+ * of that document* is how the owner refers to a decision. Never a summary.
  *
- * **The reason is text on the row and never a `title`, a tooltip or a disclosure.** §6.2's entire
- * argument is that a triager silencing what it should not is a bug and *"um bug só é corrigível se
- * for visível"* — visible means readable by somebody who is not going to click three hundred times.
+ * **The reason is text on the row and never a `title`, a tooltip or a disclosure**: a
+ * triager bug is only fixable if visible without three hundred clicks.
  */
 function Line({ pair, children }: { pair: Judged; children?: ReactNode }) {
   const { row, held } = pair;
 
   return (
-    <Inset as="li">
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <span className="text-xs text-text-muted">{row.section}</span>
-        <span className="truncate font-mono text-xs text-text-faint">{row.spec_slug}</span>
-        <span className="ml-auto text-xs text-text-faint">
+    <li className="ws-li ws-map-line">
+      <div className="ws-map-line-head">
+        <span className="ws-map-line-section">{row.section}</span>
+        <span className="ws-map-line-slug">{row.spec_slug}</span>
+        <span className="ws-map-line-end">
           <RelativeTime at={held.computed_at} />
         </span>
       </div>
-      <p className="max-w-prose text-sm text-text">{row.text}</p>
-      <p className="max-w-prose text-sm text-text">{held.reason}</p>
+      <p className="ws-map-text">{row.text}</p>
+      <p className="ws-map-text">{held.reason}</p>
       <Whose model={held.model} machineWritten={held.machine_written} />
       {held.checked ? null : (
         <p
-          className="text-xs text-text-muted"
+          className="ws-map-note"
           title="Git would not say what the anchor code is, so this neither still stands nor has expired. It is kept because dropping it would read as nobody ever having looked."
         >
           Could not re-check this judgement.
         </p>
       )}
       {children}
-    </Inset>
+    </li>
   );
 }
 
 /**
  * Who wrote the sentence above it — and the one case where that is not the model.
  *
- * **A reason opening `nucleos:` was written by this daemon**, and it is the record of an answer
- * nobody could parse: flagged rather than dropped, so a confused model costs a look instead of
- * disappearing. `map_triage.model` names the brain that **answered**, which stays true of an
- * unreadable answer — so a client that printed the sentence under that name unqualified would be
- * presenting a machine's failure note as a model's opinion, which is the attribution §6.2 exists to
- * protect, inverted.
+ * **A reason opening `nucleos:` was written by this daemon**: the record of an answer nobody could
+ * parse, flagged rather than dropped. `map_triage.model` names the brain that **answered**, so
+ * printing the sentence under that name unqualified would present a machine's failure note as a
+ * model's opinion.
  *
- * **The test lives in the núcleo and is spelled once**, on the payload that can carry the mark.
- * For one slice it was the other way round — the field sat on §6.2's pile, where it is provably
- * always `false`, and this shell re-spelled `map_triage::DAEMON_MARK` as a TypeScript literal to
- * cover the flags, which are the only rows a `nucleos:` sentence can appear on. A convention with
- * two spellings is one that has already stopped working somewhere, and this one decides an
- * attribution §6.2 exists to protect.
+ * **The test lives in the núcleo and is spelled once**, on the payload that can carry the mark
+ * (flags only; the silenced pile is always `false`). Do not re-spell `map_triage::DAEMON_MARK` as
+ * a TypeScript literal.
  */
 function Whose({ model, machineWritten }: { model: string; machineWritten: boolean }) {
   if (machineWritten) {
     return (
       <p
-        className="text-xs text-text-muted"
+        className="ws-map-note"
         title={`The ${model} brain answered and nobody could read the answer, so this flag records that. The sentence above is a note about a failure, not an opinion about your code.`}
       >
         Written by NucleOS, not by a model.
       </p>
     );
   }
-  return <p className="text-xs text-text-faint">Said by the {model} brain.</p>;
+  return <p className="ws-map-note">Said by the {model} brain.</p>;
 }
 
 /**
  * What a capped list left out.
  *
- * A silent truncation is the same defect this whole feature exists to cure, so the rows are cut and
- * the number never is. The count above every list is the whole pile.
+ * A silent truncation is the defect this feature cures: the rows are cut, the number never is.
  */
 function Hidden({ count }: { count: number }) {
   return (
-    <p className="text-xs text-text-faint" title="The count above is the whole pile.">
+    <p className="ws-map-more" title="The count above is the whole pile.">
       {count} more not shown.
     </p>
   );

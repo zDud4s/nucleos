@@ -82,6 +82,50 @@ pub fn codex_rollout_fill(codex_home: &Path, thread_id: &str) -> Option<i64> {
     rollout_last_input_tokens(&std::fs::read_to_string(path).ok()?)
 }
 
+/// Stores the thread's current rollout fill into `shared`. A rollout that cannot be read yet, or
+/// has no figure, leaves the last stored value alone: unknown must not erase a known fill.
+pub fn refresh_rollout_fill(
+    codex_home: &Path,
+    thread_id: &str,
+    shared: &std::sync::Mutex<Option<i64>>,
+) {
+    if let Some(fill) = codex_rollout_fill(codex_home, thread_id)
+        && let Ok(mut slot) = shared.lock()
+    {
+        *slot = Some(fill);
+    }
+}
+
+/// Aborts the polling task when dropped, on every way out of the run body (the wall clock drops
+/// the future, which runs no statement placed after an await).
+pub struct RolloutFillMirror(tokio::task::JoinHandle<()>);
+
+impl Drop for RolloutFillMirror {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Keeps `shared` (the slot `mirror_context_fill` persists into `runs.context_fill`) at the
+/// rollout's latest `token_count` WHILE the run executes, so the gate's wind-down decision sees a
+/// Codex run's fill as it does a Claude run's, not only after the terminal write.
+pub fn mirror_rollout_fill(
+    codex_home: PathBuf,
+    thread_id: String,
+    shared: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
+    interval: std::time::Duration,
+) -> RolloutFillMirror {
+    RolloutFillMirror(tokio::spawn(async move {
+        loop {
+            let (home, id, slot) = (codex_home.clone(), thread_id.clone(), shared.clone());
+            // File reads off the async workers; a failed join just skips this tick.
+            let _ =
+                tokio::task::spawn_blocking(move || refresh_rollout_fill(&home, &id, &slot)).await;
+            tokio::time::sleep(interval).await;
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +218,52 @@ mod tests {
         );
         assert_eq!(codex_rollout_fill(home.path(), "thread-aaa"), Some(16_979));
         assert_eq!(codex_rollout_fill(home.path(), "thread-zzz"), None);
+    }
+
+    /// The fill reaches the shared slot while the rollout is still being written, and follows it
+    /// as new rounds append, without waiting for the run to end.
+    #[tokio::test]
+    async fn codex_rollout_updates_context_fill_mid_run() {
+        let home = tempfile::tempdir().unwrap();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let path = write_rollout(
+            home.path(),
+            "2026/10/30",
+            "thread-aaa",
+            &[TOKEN_COUNT_NO_INFO.to_string(), token_count(14_942, 14_942)].join("\n"),
+        );
+        let _mirror = mirror_rollout_fill(
+            home.path().to_path_buf(),
+            "thread-aaa".to_owned(),
+            shared.clone(),
+            std::time::Duration::from_millis(10),
+        );
+        let wait_for = |want: i64| {
+            let shared = shared.clone();
+            async move {
+                for _ in 0..200 {
+                    if *shared.lock().unwrap() == Some(want) {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+        assert!(wait_for(14_942).await, "first round never mirrored");
+        let grown = [token_count(14_942, 14_942), token_count(63_325, 16_979)].join("\n");
+        std::fs::write(&path, grown).unwrap();
+        assert!(wait_for(16_979).await, "later round never mirrored");
+    }
+
+    #[test]
+    fn a_rollout_without_a_figure_leaves_the_known_fill_in_place() {
+        let home = tempfile::tempdir().unwrap();
+        write_rollout(home.path(), "2026/10/30", "thread-aaa", TOKEN_COUNT_NO_INFO);
+        let shared = std::sync::Mutex::new(Some(777));
+        refresh_rollout_fill(home.path(), "thread-aaa", &shared);
+        refresh_rollout_fill(home.path(), "thread-missing", &shared);
+        assert_eq!(*shared.lock().unwrap(), Some(777));
     }
 
     #[test]

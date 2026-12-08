@@ -1,12 +1,10 @@
 //! How much window each agent cost, per round, and what that says about the shape of the team.
 //!
-//! Pure reading: this module writes nothing, anywhere. It lives apart from `runs.rs` because
-//! that one is about WRITING a run's lifecycle and this one is about READING what was left behind —
-//! and because `runs.rs` already runs past five thousand lines.
+//! Pure reading: this module writes nothing, anywhere. It lives apart from `runs.rs`, which is about
+//! WRITING a run's lifecycle.
 //!
-//! What it deliberately does NOT do: it is not a live signal (the decision it informs is taken
-//! between jobs, not during one), it does not split agents, it does not change teams. It gives the
-//! evidence; the decision is the owner's.
+//! It is not a live signal (the decision it informs is taken between jobs), it does not split
+//! agents, it does not change teams. It gives the evidence; the decision is the owner's.
 
 use sqlx::SqlitePool;
 
@@ -287,9 +285,8 @@ fn roll_up(items: &[Item]) -> Vec<AgentRollup> {
 
 /// Calibration of the readings. First guesses, deliberately conservative.
 ///
-/// None of these numbers was measured: `team_runs` was empty when this was written, so there was
-/// nothing to calibrate against. They are here together and named so they can be revised after the
-/// first real jobs, and THAT is what is expected to happen -- not that they stay.
+/// None of these numbers was measured; they are here together and named so they can be revised
+/// once real jobs exist.
 mod calibration {
     /// How many times above the median of the round's peers counts as carrying the round alone.
     pub const IMBALANCE: f64 = 2.0;

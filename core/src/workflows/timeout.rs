@@ -1,4 +1,4 @@
-//! Node `timeout` parsing (M4 C3).
+//! Node `timeout` parsing.
 //!
 //! A command node may carry a wall-clock ceiling written as one positive integer and one unit
 //! suffix: `90s`, `30m`, `2h`. Anything richer (`1h30m`, `1.5h`) is refused rather than guessed at:

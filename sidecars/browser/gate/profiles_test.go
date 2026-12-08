@@ -17,22 +17,19 @@ import (
 	"nucleosbrowser/profile"
 )
 
-// The profile group. Everything here is about spec §4.2's premise — "the profile is the identity,
-// the process is disposable" — and about §5.1's promise that an ephemeral profile dies with its run.
+// The profile group: "the profile is the identity, the process is disposable", and an ephemeral
+// profile dies with its run.
 //
-// Both are claims about what a REAL browser leaves on a REAL disk, so neither can be tested anywhere
-// but here. The unit tests in package pool prove the bookkeeping: which browser a session is routed
-// to, what gets deleted, what gets refused. They cannot prove that Chrome wrote the cookie down
-// before it exited, and that is the half that decides whether a login the person made survives.
+// Both are claims about what a REAL browser leaves on a REAL disk. The unit tests in package pool
+// prove the bookkeeping; they cannot prove that Chrome wrote the cookie down before it exited, which
+// decides whether a login the person made survives.
 
 // localLauncher is the production launcher with one amendment: it admits the test site on loopback.
 //
 // pool.Policy deliberately leaves the loopback list empty, because in production nothing on this
-// machine is a browsing destination — the núcleo's API and the browser's own token-less debugging
-// port are what live there. The site these tests drive is on 127.0.0.1, so the gate has to open that
-// door itself rather than production growing a setting that would open it for everyone. Amending the
-// policy at the launcher seam is the smallest way to say that, and it leaves pool.Policy's refusal
-// exactly as strict as it ships.
+// machine is a browsing destination (the núcleo's API and the browser's own token-less debugging
+// port live there). The test site is on 127.0.0.1, so the gate opens that door itself at the
+// launcher seam, leaving pool.Policy exactly as strict as it ships.
 type localLauncher struct {
 	inner pool.ChromeLauncher
 	site  *site
@@ -45,9 +42,8 @@ func (l localLauncher) Launch(ctx context.Context, dir string, policy fence.Poli
 	return l.inner.Launch(ctx, dir, policy)
 }
 
-// LaunchHuman needs no amendment: a headful browser has no fence at all (spec §6.4), so there is no
-// loopback list to open. Straight through, which is also the honest thing for a gate to do — this is
-// the production launch, unmodified.
+// LaunchHuman needs no amendment: a headful browser has no fence at all, so there is no loopback
+// list to open. It is the production launch, unmodified.
 func (l localLauncher) LaunchHuman(ctx context.Context, dir string) (pool.Instance, error) {
 	return l.inner.LaunchHuman(ctx, dir)
 }
@@ -101,13 +97,11 @@ func closeSession(t *testing.T, browsers *pool.Pool, id browser.SessionID) {
 	}
 }
 
-// TestAProjectProfileKeepsTheLoginAcrossTheProcess is spec §4.2's premise, measured end to end and
-// through the pool's own close: a cookie set in one session is presented by the next, with the
-// browser closed and relaunched in between.
+// TestAProjectProfileKeepsTheLoginAcrossTheProcess: a cookie set in one session is presented by the
+// next, with the browser closed and relaunched in between, through the pool's own close.
 //
-// It is the reason Shutdown closes rather than kills. The spike measured that a hard kill loses a
-// write from seconds earlier because Chrome only flushes the profile on a graceful close — which,
-// for this pillar, means losing the login the person had just made.
+// It is the reason Shutdown closes rather than kills: Chrome only flushes the profile on a graceful
+// close, so a hard kill loses the login the person had just made.
 func TestAProjectProfileKeepsTheLoginAcrossTheProcess(t *testing.T) {
 	s := newSite(t)
 	browsers, store := pooled(t, s)
@@ -136,9 +130,8 @@ func TestAProjectProfileKeepsTheLoginAcrossTheProcess(t *testing.T) {
 	}
 }
 
-// TestAnEphemeralProfileForgetsEverything is the control, and spec §5.1's promise in the same
-// motion. Same code path, same site, same two navigations — the only difference is the kind of
-// profile, and the outcome must be the opposite one.
+// TestAnEphemeralProfileForgetsEverything is the control: same code path, same site, same two
+// navigations, only the kind of profile differs, and the outcome must be the opposite one.
 //
 // Without it, a pool that never deleted anything would pass the test above and quietly turn every
 // throwaway session into a persistent identity.
@@ -199,7 +192,7 @@ func TestTwoProfilesRunAtOnceWithoutInheritingEachOther(t *testing.T) {
 	}
 }
 
-// TestTheSweepTakesWhatACrashLeft — spec §9.3, against a directory a real browser really wrote to.
+// TestTheSweepTakesWhatACrashLeft runs against a directory a real browser really wrote to.
 //
 // The unit test proves the rule about names; this proves the profile is actually deletable after the
 // pool has finished with the browser, which on Windows is a different question: a file handle held by

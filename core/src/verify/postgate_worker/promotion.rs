@@ -1,4 +1,4 @@
-//! The promotion trigger of the release branch (spec 2026-11-11, D4).
+//! The promotion trigger of the release branch.
 //!
 //! With `release_branch` set, the gate proves the integration branch and the release branch only
 //! moves by an `Op::Promote` of the last green sha. This module queues that op, at most one at a

@@ -113,7 +113,34 @@ pub(super) async fn reason_suffix(pool: &SqlitePool, node_id: &str) -> String {
         Some(path) => tokio::fs::read_to_string(&path).await.ok(),
         None => None,
     };
+    // A node with no report whose run ended before any CLI output was refused at launch (a pinned
+    // engine that cannot take the run): the sentence the launch wrote is the reason.
+    if text.is_none()
+        && let Some(refusal) = unstarted_run_reason(pool, node_id).await
+    {
+        return format!("\n\nThe node's run never started:\n{refusal}");
+    }
     suffix_of(text.as_deref())
+}
+
+/// The `stderr` of the node's current run when that run failed with no output at all, which is how a
+/// launch the router plumbing refuses ends (`runs::spawn`): the reason a pin could not be honoured.
+async fn unstarted_run_reason(pool: &SqlitePool, node_id: &str) -> Option<String> {
+    let stderr: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT stderr FROM runs
+         WHERE id = (SELECT CAST(run_id AS INTEGER) FROM work_nodes WHERE id = ?)
+           AND status = 'failed' AND COALESCE(stdout, '') = ''",
+    )
+    .bind(node_id)
+    .fetch_optional(pool)
+    .await
+    .ok()?;
+    let stderr = stderr.flatten()?;
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        return None;
+    }
+    Some(stderr.chars().take(REASON_MAX).collect())
 }
 
 #[cfg(test)]

@@ -74,10 +74,8 @@ describe("dropping on a month cell", () => {
 
 describe("a drop that changes nothing", () => {
   /**
-   * Picking a block up and putting it back is the commonest gesture in any
-   * calendar. Left to go through, it writes an exception row saying "this
-   * occurrence is exactly where the series already puts it" — a real row, in
-   * the database, for every twitch of the hand.
+   * Picking a block up and putting it back must not write an exception row
+   * saying "this occurrence is exactly where the series already puts it".
    */
   it("asks for no move when the day and hour are the ones it already has", () => {
     expect(moveFromDrop(occurrence(), new Date(2026, 7, 20), 10)).toBeNull();
@@ -117,11 +115,10 @@ describe("a moved occurrence dragged again", () => {
 describe("dropping onto a day that is not 24 hours", () => {
   /**
    * The hour comes from the band, and `hourSlots` reads each band's hour back
-   * off a real instant — so a column on the day the clocks go forward has no
-   * 02 band at all, and one on the day they go back has two, both meaning
-   * 02:00. This asserts the arithmetic downstream of that: a local wall clock
-   * is what gets sent, and resolving it is `recurrence.rs`'s job, not the
-   * grid's.
+   * off a real instant, so the day the clocks go forward has no 02 band and
+   * the day they go back has two, both meaning 02:00. This asserts what is
+   * downstream: a local wall clock is sent, and resolving it is
+   * `recurrence.rs`'s job, not the grid's.
    */
   it("sends the wall clock the band names, and leaves resolving it to the daemon", () => {
     // 29 March 2026 is Lisbon's 23-hour day.

@@ -6,6 +6,7 @@ import { DAEMON_NAME } from "../copy";
 import { keys } from "../data/keys";
 import { POLL, backgroundCadence } from "../data/poll";
 import { useHealth } from "../data/system";
+import { LogoMark } from "../ui";
 
 /**
  * The handshake, as a reading.
@@ -19,10 +20,8 @@ type Handshake = "connecting" | "unreachable" | "unauthorised" | "through";
 /**
  * Did the núcleo answer, and refuse us?
  *
- * `ApiUnavailable{kind:"token"}` belongs here rather than with the outages. A
- * locked or empty keychain is not the daemon being down — the daemon may be
- * perfectly healthy — and telling someone to wait for a process that is already
- * running is advice that never comes true.
+ * `ApiUnavailable{kind:"token"}` belongs here rather than with the outages: a locked or empty
+ * keychain is not the daemon being down, and "wait" would be advice that never comes true.
  */
 function notAuthorised(error: unknown): boolean {
   if (isApiUnavailable(error)) return error.kind === "token";
@@ -45,31 +44,23 @@ export interface ConnectionGateProps {
  * Two full-page takeovers, never one. They look similar and they mean opposite
  * things:
  *
- * - **unreachable** — there was no answer. Waiting is the entire treatment; the
- *   shell keeps asking and lets itself back in the moment the daemon is up.
- * - **not authorised** — there *was* an answer, and it was no. The daemon token
- *   rotates when the daemon restarts, so a window holding the old one will be
- *   refused for as long as it stays open. Waiting fixes nothing, and a screen
- *   that says "retrying…" would be a lie that costs somebody an afternoon.
+ * - **unreachable** — there was no answer. Waiting is the entire treatment; the shell keeps asking
+ *   and lets itself back in the moment the daemon is up.
+ * - **not authorised** — there *was* an answer, and it was no. The daemon token rotates on daemon
+ *   restart, so a window holding the old one is refused for as long as it stays open; "retrying…"
+ *   would be a lie.
  *
- * Collapsing the two into one "cannot connect" screen is the specific failure
- * this component exists to prevent. Anything else the daemon does — a 500 on
- * `/status`, a route that is not there — renders the shell: the app is full of
- * pages that do not need `/status`, and a takeover for a single bad route would
- * take the whole window away over nothing.
+ * Collapsing the two into one screen is the failure this component exists to prevent. Anything else
+ * the daemon does (a 500 on `/status`, a missing route) renders the shell: many pages do not need
+ * `/status`, and a takeover for one bad route would take the whole window away.
  */
 export function ConnectionGate({ children }: ConnectionGateProps) {
   const health = useHealth();
 
   /**
-   * The first *authenticated* call, and therefore the proof that the credential
-   * still works. `/health` is unauthenticated by design, so a shell that
-   * stopped at it would happily show a full UI to a window whose token had
-   * rotated out from under it.
-   *
-   * Kept polling in the background for the same reason the health probe is: the
-   * token rotates on daemon restart, and a window that comes back from the tray
-   * needs to find out immediately rather than on the next thing the user clicks.
+   * The first *authenticated* call, and therefore the proof that the credential still works.
+   * `/health` is unauthenticated by design, so stopping at it would show a full UI to a window
+   * whose token had rotated. Kept polling, so a window back from the tray finds out immediately.
    */
   const status = useQuery({
     queryKey: keys.status,
@@ -85,7 +76,7 @@ export function ConnectionGate({ children }: ConnectionGateProps) {
     return (
       <div className="app-takeover app-takeover-quiet">
         <div className="app-takeover-card">
-          <p className="app-takeover-body">reaching the {DAEMON_NAME}…</p>
+          <LogoMark mode="boot" size={112} label={`reaching the ${DAEMON_NAME}`} />
         </div>
       </div>
     );
@@ -129,10 +120,9 @@ export function ConnectionGate({ children }: ConnectionGateProps) {
 /**
  * The order of these tests is the whole logic.
  *
- * A dead daemon outranks a stale credential: when nothing is answering, a token
- * error left over from the last round is a fact about a moment that has passed,
- * and reporting it would send someone to restart an app when the real problem
- * is a process that is not running.
+ * A dead daemon outranks a stale credential: a token error left over from the last round is about
+ * a moment that has passed, and reporting it would send someone to restart an app when the real
+ * problem is a process that is not running.
  */
 function read(healthy: boolean | undefined, statusError: unknown): Handshake {
   if (healthy === false) return "unreachable";

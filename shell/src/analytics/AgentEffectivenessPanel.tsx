@@ -1,4 +1,5 @@
 import type { DevtimeAgents } from "../data/devtime";
+import { THIS_MACHINE_ONLY } from "../copy";
 import { percentText } from "../lib/format";
 import { plural } from "../lib/plural";
 import { Table, Td, Th } from "../ui";
@@ -7,7 +8,7 @@ import { agentTypeText, checkedNote, medianText, passText, roleText, topAgentTyp
 /**
  * Agent effectiveness (metric 10, follow-up C): how the owner's subagent runs ended, by type, and how
  * often an implementer's work passed the next check. Types and counts only — never a session, an agent
- * id, a worktree or a prompt (spec analytics-devtime §8).
+ * id, a worktree or a prompt.
  */
 export function AgentEffectivenessPanel({ agents }: { agents: DevtimeAgents }) {
   const types = topAgentTypes(agents.by_type);
@@ -17,7 +18,7 @@ export function AgentEffectivenessPanel({ agents }: { agents: DevtimeAgents }) {
   ].filter((clause) => clause !== "");
   return (
     <section aria-label="Agent effectiveness">
-      <p className="an-dt-share-title">Agent effectiveness</p>
+      <p className="an-dt-share-title" title={THIS_MACHINE_ONLY}>Agent effectiveness</p>
       <p className="an-note">
         {`${plural(agents.attempts, "agent run")} · ${agents.outcome.failed} failed (${percentText(agents.failure_rate)})`}
       </p>

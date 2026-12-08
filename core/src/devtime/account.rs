@@ -104,12 +104,15 @@ async fn backfill_with(pool: &SqlitePool, accounts: &[Account], default_dir: &st
             let Some(id) = resolve_account(path, default_dir, accounts) else {
                 continue;
             };
-            match sqlx::query(
-                "UPDATE devtime_files SET account_id = ? WHERE path = ? AND account_id IS NULL",
-            )
-            .bind(&id)
-            .bind(path)
-            .execute(pool)
+            // Safe to retry: `account_id IS NULL` never overwrites a set value.
+            match crate::storage::retry_write(|| {
+                sqlx::query(
+                    "UPDATE devtime_files SET account_id = ? WHERE path = ? AND account_id IS NULL",
+                )
+                .bind(&id)
+                .bind(path)
+                .execute(pool)
+            })
             .await
             {
                 Ok(done) => updated += done.rows_affected(),
@@ -137,7 +140,7 @@ mod tests {
     fn account(id: &str, locator: Option<&str>) -> Account {
         Account {
             id: AccountId(id.to_owned()),
-            engine: "claude".into(),
+            engine: crate::accounts::adapters::claude::ENGINE.into(),
             provider: "anthropic".into(),
             label: id.into(),
             kind: AccountKind::Subscription,

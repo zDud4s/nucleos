@@ -4,8 +4,8 @@ use crate::execution::runner::*;
 
 /// Built-in tool names denied under `ToolPolicy::McpOnly`.
 ///
-/// This list still applies the restriction, but the init-event assertion means it is no longer the
-/// only thing standing between a CLI upgrade and a silently wider policy.
+/// The init-event assertion, not this list alone, stands between a CLI upgrade and a silently
+/// wider policy.
 ///
 /// A blocklist, and deliberately so: measured against CLI 2.1.198, `--allowedTools` does not
 /// restrict anything — it only GRANTS permission on top of what is already allowed — and a
@@ -23,7 +23,7 @@ use crate::execution::runner::*;
 /// move underneath a version that never changed, which means the version number is not the signal:
 /// the stderr line naming the offending tools is.
 ///
-/// Re-measured 2026-09-05, reading a live session's advertised tool surface rather than a version
+/// Measured by reading a live session's advertised tool surface rather than a version
 /// number, for the same reason the paragraph above gives: `TaskCreate`, `TaskGet`, `TaskList` and
 /// `TaskUpdate` had already moved inside a single version, so pinning this list to a version string
 /// again would not have caught the next four either. That pass added `ArtifactCheck`,
@@ -152,8 +152,8 @@ pub fn agents_json(agents: &[Subagent]) -> String {
     serde_json::to_string(&object).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// `--settings <file>` for the unit working in `cwd`, when its config dir holds a settings file
-/// (sandbox plan D12): the hook wiring is outside the tree, so the CLI is pointed at it. Empty for
+/// `--settings <file>` for the unit working in `cwd`, when its config dir holds a settings file:
+/// the hook wiring is outside the tree, so the CLI is pointed at it. Empty for
 /// a run nobody wired, which has nothing to point at.
 pub fn settings_args(cwd: &std::path::Path) -> Vec<String> {
     let settings = crate::engines::unit_config::settings_file(
@@ -171,6 +171,27 @@ pub fn settings_args(cwd: &std::path::Path) -> Vec<String> {
 /// The full `claude` argument vector for one run. Pure, so the flags that decide what a run can
 /// reach are asserted in tests instead of inspected on a live process.
 pub fn cli_args(request: &RunRequest, model: &str) -> Vec<String> {
+    cli_args_with(request, model, false)
+}
+
+/// Whether a launch gets the lean profile: the setting is on and the turn is not owner-typed.
+pub fn lean_wanted(setting_on: bool, user_turn: bool) -> bool {
+    setting_on && !user_turn
+}
+
+/// [`lean_wanted`] for the launch running on this task: owner turns are marked the same way the
+/// limit brake marks them (`limit_brake::as_user_turn`), and the setting is read from the snapshot.
+pub fn lean_for_launch(setting_on: bool) -> bool {
+    lean_wanted(
+        setting_on,
+        crate::execution::runs::limit_brake::is_user_turn(),
+    )
+}
+
+/// [`cli_args`] plus, when `lean`, the flags that keep the owner's user-level settings (plugins,
+/// hooks) out of the run. Never `--bare`: it skips the keychain and OAuth runs die "Not logged in".
+/// Project/local settings, the daemon's `--settings <file>` and the strict project MCP config stay.
+pub fn cli_args_with(request: &RunRequest, model: &str, lean: bool) -> Vec<String> {
     // The request wins: the runner is built once at startup, the request is made per run, so the
     // reverse ordering would leave a per-run choice unexpressible.
     let model = request.model.as_deref().unwrap_or(model);
@@ -256,9 +277,8 @@ pub fn cli_args(request: &RunRequest, model: &str) -> Vec<String> {
     // prefix-matched, so a stable prefix is what lets back-to-back job nodes hit it. A flag whose
     // position moves with the request would push every token behind it out of the match.
     args.push("--exclude-dynamic-system-prompt-sections".to_string());
-    // One flag, one value, written for every run. Two booleans used to compete for this line and
-    // an `else if` decided which of them won; the ordering is gone because the choice is made once,
-    // where the run is started, and arrives here already made.
+    // One flag, one value, written for every run: the choice is made once, where the run is
+    // started, and arrives here already made.
     //
     // Unconditional, where the old form wrote nothing for an ordinary run — and "no flag" stopped
     // being a known state. From v2.1.228 the default start-up mode on Pro/Max/Team plans is `auto`,
@@ -272,10 +292,14 @@ pub fn cli_args(request: &RunRequest, model: &str) -> Vec<String> {
     // job nodes.
     args.push("--permission-mode".to_string());
     args.push(request.permission.cli_value().to_string());
-    // The hook wiring lives in the unit's config dir, outside the tree (sandbox plan D12), so the
+    // The hook wiring lives in the unit's config dir, outside the tree, so the
     // CLI is pointed at it. Only when it exists: a run nobody wired has nothing to point at.
     if let Some(cwd) = &request.cwd {
         args.extend(settings_args(cwd));
+    }
+    if lean {
+        args.push("--setting-sources".to_string());
+        args.push("project,local".to_string());
     }
     if let Some(path) = &request.mcp_config {
         args.push("--mcp-config".to_string());
@@ -293,14 +317,13 @@ pub fn cli_args(request: &RunRequest, model: &str) -> Vec<String> {
     // Every policy runs strict: the MCP servers this user happens to have configured are nobody's
     // here — the ambient surface includes file-writing connectors, and each server is re-described
     // in full on every turn. A chat's extra servers come in through `--mcp-config` above, beside
-    // nucleos (spec §8.2), so the strict flag never costs a run a server it was meant to have.
+    // nucleos, so the strict flag never costs a run a server it was meant to have.
     args.push("--strict-mcp-config".to_string());
     // ONE `--disallowedTools`, holding everything anything wanted denied.
     //
-    // The policy's denials and the run's own used to be unable to coexist, and the failure would
-    // have been silent: `--disallowedTools` is variadic, so a second occurrence REPLACES the first
-    // rather than adding to it. Written twice, a conversation asking not to run `Bash` would have
-    // taken `ToolPolicy::McpOnly` down with it and come back with the whole built-in tool set.
+    // `--disallowedTools` is variadic, so a second occurrence REPLACES the first rather than adding
+    // to it. Written twice, a conversation asking not to run `Bash` would take
+    // `ToolPolicy::McpOnly` down with it and come back with the whole built-in tool set.
     // The schema diet is a hint the Claude CLI can apply, so it rides in the same flag, after the
     // run's own denials (a name in both lists is denied once).
     let denied = flag_denials(request);
