@@ -93,7 +93,7 @@ pub async fn run_at(pool: &SqlitePool, paths: &SwitchPaths) -> Result<(), Switch
     if !v1.transcribe_cmd.trim().is_empty() {
         tracing::warn!(
             cmd = %v1.transcribe_cmd,
-            "telegram v1 transcribe_cmd is not carried over; configure voice transcription again"
+            "telegram v1 transcribe_cmd is not carried over; set stt_command in voice.yaml to transcribe voice messages"
         );
     }
     let doctrine = non_blank(&read_mapping(&paths.old_yaml)?, "doctrine");
