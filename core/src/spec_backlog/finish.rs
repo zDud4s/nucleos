@@ -2736,10 +2736,11 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         let broken = add_spec(&pool, "errs", SpecStatus::Extracted).await;
         let fine = add_spec(&pool, "independent", SpecStatus::Extracted).await;
-        sqlx::query(&format!(
+        // Audited: `broken` is an id this test minted through `add_spec`; no outside input.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TRIGGER fail_one_tree_id BEFORE UPDATE OF tree_id ON specs \
              WHEN NEW.id = '{broken}' BEGIN SELECT RAISE(ABORT, 'injected fault'); END"
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();
