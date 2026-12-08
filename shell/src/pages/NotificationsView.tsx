@@ -390,10 +390,10 @@ function ChannelScopeSelector({
 }
 
 /**
- * The desktop channel's switch: this computer's own toasts, next to Telegram's.
+ * The desktop channel's switch: this computer's own toasts, next to the messaging channels'.
  *
  * Not part of the draft below it. It is a preference of this window, saved the moment it is
- * flipped, and the policy the Telegram switches write is the one the toasts obey too — so there is
+ * flipped, and the default policy the switches write is the one the toasts obey too — so there is
  * nothing here to send to the núcleo.
  */
 function DesktopSwitch() {

@@ -1,9 +1,9 @@
-//! Chat commands (flow D, Anexo D D.8): the port of `shortcuts/router.go`. P0 holds the `Intent`
-//! type; A2 owns the real routing and `execute`.
+//! Chat commands (flow D, Anexo D D.8): the port of `shortcuts/router.go`. `route` turns typed text
+//! into an `Intent`, `route_transcript` refuses any command heard in a voice note, and `execute`
+//! runs one through service functions and enqueues the answer.
 //!
 //! `execute`, `answer_capture` and `capture_target` take `ingest::Inbound` and `contract::InMessage`
-//! as annex D says. In A1 the placeholder `route` only ever yields `Pair` and `Chat`, and
-//! `capture_target` finds nothing, so `execute` and `answer_capture` are unreachable until A2.
+//! as annex D says. A capture answer must be typed: `answer_capture` refuses a transcript or media.
 
 use super::strings::{self, Text};
 use super::{access, contract, ingest, media, outbox};
@@ -188,8 +188,7 @@ fn has_prefix_fold(s: &str, prefix: &str) -> bool {
 }
 
 /// Runs a command and enqueues its answer in the same conversation, through service functions only
-/// (no HTTP). C2a covers help, budget, proposals, projects and a refused voice command; the rest
-/// arrive with C2b (mail, inbox, note) and C3 (kill, cancel, approve, reject), and C4 (cap).
+/// (no HTTP): the same ones the HTTP handlers call, so a command and its route cannot drift apart.
 pub async fn execute(
     state: &AppState,
     at: &ingest::Inbound<'_>,
@@ -275,7 +274,7 @@ async fn run_mail(state: &AppState, now: chrono::DateTime<chrono::Utc>) -> Strin
     match crate::governance::triage::triage_on_request(state, now).await {
         Ok(outcome) => strings::render_triage(&outcome),
         Err(crate::governance::triage::TriageError(status)) => strings::render(&Text::NotSent {
-            refusal: format!("mail triage failed ({status})"),
+            refusal: strings::refusal::mail_triage_failed(status),
         }),
     }
 }
@@ -403,7 +402,7 @@ async fn apply_decision(
         // A blank answer settles the question with nothing: refuse it, write nothing.
         if text.trim().is_empty() {
             return Ok(strings::render(&Text::NotSent {
-                refusal: "the answer is empty".to_owned(),
+                refusal: strings::refusal::EMPTY_ANSWER.to_owned(),
             }));
         }
         let said = match crate::spec_backlog::answer(&state.pool, id, text, at.channel).await {
@@ -429,7 +428,7 @@ async fn apply_decision(
                     "a spec question did not take its answer"
                 );
                 Text::NotSent {
-                    refusal: format!("decision {id} could not take the answer ({error})"),
+                    refusal: strings::refusal::decision_not_taken(id, error),
                 }
             }
         };
@@ -452,7 +451,7 @@ async fn apply_decision(
                 "a decision did not take its answer"
             );
             Text::NotSent {
-                refusal: format!("decision {id} could not take the answer ({error})"),
+                refusal: strings::refusal::decision_not_taken(id, error),
             }
         }
     };
@@ -479,7 +478,7 @@ fn decision_reply(result: Result<(), crate::proposals::DecideError>, done: Text)
                 {
                     message
                 }
-                _ => "the decision could not be recorded".to_string(),
+                _ => strings::refusal::DECISION_NOT_RECORDED.to_string(),
             };
             strings::render(&Text::NotSent { refusal })
         }
@@ -585,7 +584,7 @@ async fn run_capture(at: &ingest::Inbound<'_>, state: &AppState, job: i64, text:
         Err(error) => {
             tracing::warn!(channel = at.channel, job, %error, "a capture answer was not recorded");
             strings::render(&Text::NotSent {
-                refusal: format!("capture request #{job} could not take the answer ({error})"),
+                refusal: strings::refusal::capture_not_taken(job, error),
             })
         }
     }
@@ -753,6 +752,60 @@ mod tests {
         assert_eq!(route(""), chat(""));
         assert_eq!(route("héllo wörld"), chat("héllo wörld"));
         assert_eq!(route("ß"), chat("ß"));
+    }
+
+    /// The help text is the owner's only list of commands, so every form it names must be one
+    /// `route` runs: no `/unkill` it does not know, no command it knows left out.
+    #[test]
+    fn every_command_in_the_help_text_routes_to_that_command() {
+        let help = strings::render(&Text::Help);
+        let mut named = Vec::new();
+        for line in help.lines().skip(1) {
+            let (form, _) = line
+                .split_once(" - ")
+                .expect("a help line is `form - meaning`");
+            let typed: Vec<&str> = form
+                .split_whitespace()
+                .map(|word| match word {
+                    "N" | "<N>" => "7",
+                    "<text>" => "hi",
+                    "<id>" => "d1",
+                    "<code>" => "123456",
+                    "[filter]" => "demo",
+                    other => other,
+                })
+                .collect();
+            let typed = typed.join(" ");
+            let intent = route(&typed);
+            match (form, &intent) {
+                ("/help", Intent::Help) => {}
+                (_, Intent::Help | Intent::Chat(_)) => {
+                    panic!("help names `{form}`, but `{typed}` routes to {intent:?}")
+                }
+                _ => {}
+            }
+            named.push(std::mem::discriminant(&intent));
+        }
+        for command in [
+            route("/help"),
+            route("/kill on"),
+            route("/cancel"),
+            route("/budget"),
+            route("/proposals"),
+            route("/proj"),
+            route("/mail"),
+            route("/inbox"),
+            route("/note hi"),
+            route("/pair 123456"),
+            route("/cap 7 hi"),
+            route("approve 7"),
+            route("reject 7"),
+        ] {
+            assert!(
+                named.contains(&std::mem::discriminant(&command)),
+                "the help text leaves out {command:?}"
+            );
+        }
     }
 
     fn conversation() -> contract::Conversation {
