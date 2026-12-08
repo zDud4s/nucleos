@@ -174,8 +174,8 @@ async fn origins_of(
     let ids = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
     let rows = sqlx::query_as::<_, (i64, Option<String>)>(sql)
         .bind(ids)
-    .fetch_all(pool)
-    .await?;
+        .fetch_all(pool)
+        .await?;
     Ok(rows
         .into_iter()
         .filter_map(|(id, origin)| origin.map(|origin| (id, origin)))
@@ -193,7 +193,12 @@ pub(super) async fn with_origins(
         entries.iter().filter_map(|entry| entry.run_id).collect(),
     )
     .await?;
-    let jobs = origins_of(pool, JOB_ORIGINS, entries.iter().filter_map(job_of).collect()).await?;
+    let jobs = origins_of(
+        pool,
+        JOB_ORIGINS,
+        entries.iter().filter_map(job_of).collect(),
+    )
+    .await?;
     Ok(entries
         .into_iter()
         .map(|entry| {
