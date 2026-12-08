@@ -708,11 +708,27 @@ async fn post_branch(
             format!("base branch {base} is not in this tree"),
         ));
     }
+    // Set when a parked parent takes this branch as the one its wait now hangs on (the waited
+    // child itself, or the replacement of a dead one): the park record is pointed at it below.
+    let mut takes_the_wait = false;
     if let Some(parent) = parent.as_deref() {
+        let waited_alive =
+            super::waits_for::waited_node_alive(&state.pool, &job.manifest, parent).await;
         match job.manifest.branches.get(parent) {
             Some(found) if super::engine::may_attach_child(found) => {}
+            // Asked before the queued replay's own right, so that a replayed replacement also
+            // takes over the wait.
+            Some(_)
+                if super::engine::parent_takes_child(
+                    &job.manifest,
+                    parent,
+                    &name,
+                    waited_alive,
+                ) =>
+            {
+                takes_the_wait = true;
+            }
             Some(found) if queued && found.state == "parked" => {}
-            Some(_) if super::engine::parent_waits_for_child(&job.manifest, parent, &name) => {}
             Some(found) => {
                 return Err(refuse(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -792,6 +808,11 @@ async fn post_branch(
     }
     let queued = branch.state.clone();
     job.manifest.branches.insert(name.clone(), branch);
+    if takes_the_wait && let Some(parent) = parent.as_deref() {
+        // A replacement for a dead waited child: the parent now waits for it, so the later
+        // exact-match checks (`branch_start`, `nesting`) and the wait's release see it.
+        super::engine::retarget_wait(&mut job.manifest, parent, &name);
+    }
     job.updated_at = now();
     store::update(&state.pool, &job)
         .await
@@ -3789,6 +3810,88 @@ mod tests {
         let job = loaded(&state.pool, JOB).await;
         assert_eq!(job.manifest.branches["api"].state, "queued");
         assert_eq!(job.manifest.branches["api"].layer, FREE_LAYER);
+    }
+
+    /// `ledger` parked waiting for its child `ledger-store-3` (node `node-store-3`, `running`).
+    async fn seed_parked_on_child(pool: &SqlitePool) {
+        let mut ledger = with_node(
+            branch(
+                "ledger",
+                "parked",
+                FREE_LAYER,
+                &["core/src/ledger/a.rs"],
+                None,
+            ),
+            "node-ledger",
+        );
+        ledger.park = Some(json!({"prev_state": "building", "waits_for": "ledger-store-3"}));
+        let mut waited = with_node(
+            branch(
+                "ledger-store-3",
+                "building",
+                FREE_LAYER,
+                &["core/src/ledger/b.rs"],
+                None,
+            ),
+            "node-store-3",
+        );
+        waited.parent = Some("ledger".to_owned());
+        let costs = [(FREE_LAYER, 0.0)];
+        seed_job(pool, JOB, "open", vec![ledger, waited], &costs).await;
+    }
+
+    fn child_of_ledger(name: &str) -> Value {
+        json!({
+            "name": name, "paths": ["core/src/ledger/c.rs"], "layer": FREE_LAYER, "parent": "ledger",
+        })
+    }
+
+    #[tokio::test]
+    async fn post_branch_under_a_parent_parked_on_a_dead_child_takes_the_replacement() {
+        let state = test_state().await;
+        seed_parked_on_child(&state.pool).await;
+        // Leaked: the node still reads `running`, but its run is not in flight.
+        sqlx::query("UPDATE work_nodes SET run_id = '987654' WHERE id = 'node-store-3'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let response = post(
+            &app(&state),
+            &branches_uri(JOB),
+            child_of_ledger("ledger-store"),
+        )
+        .await;
+
+        assert_first_call(&response);
+        let job = loaded(&state.pool, JOB).await;
+        assert_eq!(
+            job.manifest.branches["ledger-store"].parent.as_deref(),
+            Some("ledger")
+        );
+        let ledger = &job.manifest.branches["ledger"];
+        assert_eq!(ledger.state, "parked");
+        assert_eq!(ledger.park.as_ref().unwrap()["waits_for"], "ledger-store");
+        assert_eq!(ledger.park.as_ref().unwrap()["prev_state"], "building");
+    }
+
+    #[tokio::test]
+    async fn post_branch_under_a_parent_parked_on_a_live_child_refuses_another() {
+        let state = test_state().await;
+        seed_parked_on_child(&state.pool).await;
+
+        let response = post(
+            &app(&state),
+            &branches_uri(JOB),
+            child_of_ledger("ledger-other"),
+        )
+        .await;
+
+        assert_error_naming(&response, StatusCode::UNPROCESSABLE_ENTITY, "ledger");
+        let job = loaded(&state.pool, JOB).await;
+        assert!(!job.manifest.branches.contains_key("ledger-other"));
+        let park = job.manifest.branches["ledger"].park.clone().unwrap();
+        assert_eq!(park["waits_for"], "ledger-store-3");
     }
 
     #[tokio::test]
