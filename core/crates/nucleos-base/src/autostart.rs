@@ -567,10 +567,9 @@ fn user_id_from(domain: Option<&str>, name: Option<&str>) -> Option<String> {
 /// or `<repo_root>/core/target/{debug,release}/`, and there the repo root is the answer. Every
 /// other layout uses the exe's own directory: installed ones (`%LOCALAPPDATA%\NucleOS\`,
 /// `/usr/bin`, `NucleOS.app/Contents/MacOS`), and also the shared `.cargo-target-*` directories
-/// and `.nucleos-run`, which are not inside a repo. The daemon reads nothing repo-relative except
-/// the one-time copy of a legacy `.ai/`, so the exe's directory is a sound default — and better
-/// than omitting `<WorkingDirectory>`, which Task Scheduler does NOT default to the exe's own
-/// directory on its own.
+/// and `.nucleos-run`, which are not inside a repo. The daemon reads nothing repo-relative, so
+/// the exe's directory is a sound default — and better than omitting `<WorkingDirectory>`, which
+/// Task Scheduler does NOT default to the exe's own directory on its own.
 fn working_directory_for(exe_path: &Path) -> PathBuf {
     let name_is = |p: &Path, names: &[&str]| {
         p.file_name()
