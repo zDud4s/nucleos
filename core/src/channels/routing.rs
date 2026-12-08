@@ -279,7 +279,7 @@ mod tests {
             .set_secrets_present("fake", Vec::new());
         sqlx::query(
             "INSERT INTO channel_identities (channel, sender_ref, conversation_ref, \
-             conversation_kind, home, created_at) VALUES ('fake', '7', 'fake-home', 'dm', 1, 't')",
+             conversation_kind, home, created_at) VALUES ('fake', '7', 'fake-home', 'private', 1, 't')",
         )
         .execute(&state.pool)
         .await
