@@ -435,22 +435,38 @@ impl Live {
         h: i64,
         now: f64,
     ) {
-        advance_live(self, numbers, snapshot, h, now);
+        let numbers: Vec<Number> = numbers
+            .iter()
+            .map(|(key, mode, fixed)| (key.clone(), mode.clone(), *fixed, h))
+            .collect();
+        advance_live(self, &numbers, snapshot, now);
+    }
+
+    /// [`Live::advance`] with a hardware ceiling `H` of its own per number.
+    pub fn advance_each(
+        &mut self,
+        numbers: &[Number],
+        snapshot: Result<Snapshot, Fallback>,
+        now: f64,
+    ) {
+        advance_live(self, numbers, snapshot, now);
     }
 }
 
+/// One configured number: (key, mode, fixed, hardware ceiling `H`).
+pub type Number = (String, String, i64, i64);
+
 fn advance_live(
     live: &mut Live,
-    numbers: &[(String, String, i64)],
+    numbers: &[Number],
     snapshot: Result<Snapshot, Fallback>,
-    h: i64,
     now: f64,
 ) {
     let f = snapshot.ok().map(|s| s.f);
     let mut entries = BTreeMap::new();
     let mut readout = Vec::new();
-    for (key, mode, fixed) in numbers {
-        let fixed = *fixed;
+    for (key, mode, fixed, h) in numbers {
+        let (fixed, h) = (*fixed, *h);
         if !is_auto(mode) {
             readout.push(NumberReadout {
                 key: key.clone(),
@@ -503,17 +519,22 @@ fn advance_live(
 /// One tick: reads the settings, the snapshot (probing at most once when it is stale and some
 /// number is `auto`) and advances every auto number. Called by the scheduler loop. Never fails.
 pub async fn tick(pool: &SqlitePool) {
-    let numbers = configured(pool).await;
     let h = i64::from(capacity_for_cores(num_cpus::get_physical() as u32));
+    let mut numbers: Vec<Number> = configured(pool)
+        .await
+        .into_iter()
+        .map(|(key, mode, fixed)| (key, mode, fixed, h))
+        .collect();
+    numbers.extend(speed::configured(&speed::project_roots(pool).await, h));
     let dir = heavy_state_dir();
-    let any_auto = numbers.iter().any(|(_, mode, _)| is_auto(mode));
+    let any_auto = numbers.iter().any(|(_, mode, _, _)| is_auto(mode));
     let (snapshot, probed) = if any_auto {
         snapshot_for_tick(dir.as_deref(), num_cpus::get() as u64).await
     } else {
         (Err(Fallback::Absent), false)
     };
     if let Ok(mut live) = live().lock() {
-        live.advance(&numbers, snapshot, h, epoch_now());
+        live.advance_each(&numbers, snapshot, epoch_now());
         live.readout.heavy_dir = dir.map(|d| d.display().to_string());
         live.readout.probed = probed;
         if !any_auto {
@@ -522,6 +543,8 @@ pub async fn tick(pool: &SqlitePool) {
         }
     }
 }
+
+pub mod speed;
 
 #[cfg(test)]
 mod tests;
