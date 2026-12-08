@@ -1,7 +1,7 @@
 //! The self-check a tree leaf may run before closing, each form wrapped by
 //! `python scripts/heavy.py`: the formatter, the invariant checker and (only with the setting on)
-//! a crate check. PURE form checks plus one comparison of the scripts with the main checkout's
-//! copies.
+//! a crate check (`cargo check -p <crate> --tests` or `cargo clippy -p <crate> --tests`). PURE
+//! form checks plus one comparison of the scripts with the main checkout's copies.
 
 use std::path::Path;
 
@@ -10,8 +10,9 @@ use super::write_guards::{heavy_wrapper_arguments, main_checkout_of, split_first
 
 /// PURE: whether `command` is exactly one of the self-check forms, each wrapped by
 /// `python scripts/heavy.py`: `cargo fmt -p <crate>`, `python scripts/check_invariants.py`, and
-/// (only with `self_check`) `cargo check -p <crate> --tests`. Any metacharacter, quote or other
-/// shape is `false`. Script trust is `leaf_self_check_scripts_intact`'s job.
+/// (only with `self_check`) `cargo check -p <crate> --tests` or `cargo clippy -p <crate> --tests`.
+/// Any metacharacter, quote or other shape is `false`. Script trust is
+/// `leaf_self_check_scripts_intact`'s job.
 pub fn leaf_self_check_form(command: &str, self_check: bool) -> bool {
     // Harmless dressing (`timeout N`, `2>&1`, `| tail -N`, `; echo rc=$?`) is parsed as whole
     // pieces, so the core below still sees no metacharacter.
@@ -94,7 +95,7 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
     };
     match words.as_slice() {
         ["cargo", "fmt", "-p", name] => crate_name_ok(name),
-        ["cargo", "check", "-p", name, "--tests"] => self_check && crate_name_ok(name),
+        ["cargo", "check" | "clippy", "-p", name, "--tests"] => self_check && crate_name_ok(name),
         [py, script] => is_python(py) && script_is(script, "scripts/check_invariants.py"),
         _ => false,
     }
