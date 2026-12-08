@@ -1245,4 +1245,95 @@ mod tests {
         let woke = tokio::time::timeout(StdDuration::from_secs(2), notified).await;
         assert!(woke.is_ok());
     }
+
+    fn leased_ids(poll: &contract::OutboxPoll) -> Vec<i64> {
+        poll.actions
+            .iter()
+            .map(|a| match &a.action {
+                contract::OutAction::Send { id, .. }
+                | contract::OutAction::Edit { id, .. }
+                | contract::OutAction::AnswerAction { id, .. } => *id,
+            })
+            .collect()
+    }
+
+    /// Section 6.2: a non-retryable failure without a fallback leaves the action `failed` and the
+    /// conversation unblocked, so its next ordered action is leased on the very next poll.
+    #[tokio::test]
+    async fn a_non_retryable_failure_unblocks_the_next_action_of_the_conversation() {
+        let state = crate::channels::testkit::state().await;
+        let first = push(&state).await;
+        let second = push(&state).await;
+
+        let got = lease(&state, "fake", StdDuration::ZERO, at(0))
+            .await
+            .unwrap();
+        assert_eq!(leased_ids(&got), vec![first]);
+        // While the first is out, the second waits behind it.
+        let got = lease(&state, "fake", StdDuration::ZERO, at(1))
+            .await
+            .unwrap();
+        assert!(got.actions.is_empty());
+
+        let got = settle(&state, first, failed(false, None, "chat_blocked"), at(2)).await;
+        assert_eq!(got, outcome(ActionState::Failed, false));
+        let got = lease(&state, "fake", StdDuration::ZERO, at(3))
+            .await
+            .unwrap();
+        assert_eq!(leased_ids(&got), vec![second]);
+    }
+
+    /// Section 6.1 field table: a leased `edit` carries `id >= 1`, the conversation `ref` without
+    /// the `<channel>:` prefix, every platform ref of its target, and no `reply_to` /
+    /// `reply_to_platform_ref` at all.
+    #[tokio::test]
+    async fn a_leased_edit_has_the_wire_shape_of_the_field_table() {
+        let state = crate::channels::testkit::state().await;
+        // The channel can edit, so the edit below is delivered as an edit, not degraded to a send.
+        sqlx::query(
+            "INSERT INTO channel_presence (channel, kind, contract, capabilities, hello_at) \
+             VALUES ('fake', 'fake', '1', '{\"edit\":true,\"max_text\":4096}', 't')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let target = push(&state).await;
+        deliver(&state, at(0)).await;
+        settle(&state, target, ok(&["p1", "p2"]), at(1)).await;
+        let edit = {
+            let mut conn = state.pool.acquire().await.unwrap();
+            enqueue(
+                &mut conn,
+                &ConversationKey::new("fake", "c1"),
+                NewAction::Edit {
+                    target,
+                    parts: vec![OutPart::Text {
+                        text: "final".to_string(),
+                    }],
+                    buttons: None,
+                },
+                Class::Turn,
+                None,
+                at(2),
+            )
+            .await
+            .unwrap()
+        };
+
+        let got = lease(&state, "fake", StdDuration::ZERO, at(2))
+            .await
+            .unwrap();
+        assert_eq!(leased_ids(&got), vec![edit]);
+        let wire = serde_json::to_value(&got.actions[0].action).unwrap();
+        assert_eq!(wire["type"], "edit", "{wire}");
+        assert!(wire["id"].as_i64().unwrap() >= 1, "{wire}");
+        assert_eq!(wire["conversation"], "c1", "{wire}");
+        assert_eq!(wire["target"], target, "{wire}");
+        assert_eq!(
+            wire["target_platform_refs"],
+            serde_json::json!(["p1", "p2"])
+        );
+        assert!(wire.get("reply_to").is_none(), "{wire}");
+        assert!(wire.get("reply_to_platform_ref").is_none(), "{wire}");
+    }
 }
