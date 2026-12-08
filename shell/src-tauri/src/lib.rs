@@ -17,6 +17,8 @@ mod machines;
 pub mod notch;
 /// The small always-on-top window the capture chord opens, to take one note from anywhere.
 pub mod quick_capture;
+/// Where the daemon token is: a mirror of `nucleos-base`'s `token_store`.
+mod token_store;
 /// Dictation decisions. `pub` because it is genuinely this crate's surface: the platform layer
 /// calls into it, and a private module of not-yet-wired functions would be dead code under the
 /// `-D warnings` clippy gate that `scripts/gates.sh` runs over this package.
@@ -114,12 +116,20 @@ fn allow_the_microphone(webview: &webkit2gtk::WebView) {
 // the crate root is already visible to every module below it.
 #[tauri::command]
 fn get_daemon_token() -> Result<String, String> {
-    // The token lives in the OS Credential Manager, written by the daemon's core under
-    // service "nucleos", key "daemon-token". The shell runs as the same OS user, so
-    // it reads the same entry via keyring — no shared file, no path resolution.
-    keyring::Entry::new("nucleos", "daemon-token")
-        .and_then(|entry| entry.get_password())
-        .map_err(|e| e.to_string())
+    // The token is where the daemon put it: by default the OS credential store (service "nucleos",
+    // key "daemon-token", or "daemon-token@<hash>" for a non-default NUCLEOS_DATA_DIR), or
+    // `<data dir>/daemon-token` under NUCLEOS_TOKEN_STORE=file. `token_store` mirrors the daemon's
+    // derivation; the shell runs as the same OS user, so it reads the same entry.
+    match token_store::current()? {
+        token_store::TokenStore::Credential { key } => {
+            keyring::Entry::new(token_store::SERVICE, &key)
+                .and_then(|entry| entry.get_password())
+                .map_err(|e| e.to_string())
+        }
+        token_store::TokenStore::File { path } => token_store::read_token_file(&path)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))?
+            .ok_or_else(|| format!("no daemon token in {} yet", path.display())),
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

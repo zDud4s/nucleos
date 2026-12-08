@@ -41,6 +41,7 @@ use super::model::{JOB_TERMINAL_STATE, Manifest};
 use super::no_change::NO_CHANGE_KEY;
 use super::no_change::parked_as_no_change;
 use super::open::{FIX_PREFIX, relaunch_node, run_is_live};
+use super::pending_start::has_pending_starts;
 use super::relaunch::{budget_refusal, refusal_question};
 use super::rescue;
 use super::retry;
@@ -568,6 +569,10 @@ async fn at_work(
             return Ok(());
         }
     }
+    // The deletions the leaf listed are carried out before the checkpoint commits its worktree.
+    if let Some(branch) = job.manifest.branches.get(name) {
+        super::pending_deletions::apply_for_branch(pool, branch).await;
+    }
     // Rust the branch owns is formatted before its gate, so a rustfmt red does not happen.
     let owned_ctx = super::checkpoint_ctx::for_branch(job, name, false);
     if let Some(branch) = job.manifest.branches.get(name)
@@ -1019,15 +1024,6 @@ async fn root_is_done(pool: &SqlitePool, root_id: &str) -> Result<bool, String> 
     }
     let report = node_report(pool, root_id).await?;
     Ok(!report.live && report.result.as_deref() == Some("done"))
-}
-
-/// PURE: whether a start is still waiting to be replayed. Its branch may not be in the tree yet.
-fn has_pending_starts(manifest: &Manifest) -> bool {
-    manifest
-        .extra
-        .get("pending_starts")
-        .and_then(Value::as_object)
-        .is_some_and(|pending| !pending.is_empty())
 }
 
 /// PURE: a tree with nothing to land. No start is pending, no branch was merged and every branch is

@@ -670,7 +670,40 @@ async fn submit_with(
                 argv: &unit.argv,
                 fingerprint,
             };
-            match verify_store::cache_lookup(pool, &key, now, executor.config.cache_days).await {
+            let mut lookup =
+                verify_store::cache_lookup(pool, &key, now, executor.config.cache_days).await;
+            if matches!(lookup, Ok(None))
+                && args.kind == Kind::Test
+                && let Some(group) = group
+            {
+                // A narrowed request is a part of the group, so the group's whole green (same
+                // project, group, kind and fingerprint) answers it. Never the reverse: the whole
+                // group's request keeps looking up only its own argv.
+                //
+                // Sound only when the narrowed argv is the whole command plus appended args: a
+                // `select` with another runner or other flags (this repo's `core` group runs a
+                // gate script whole and a nextest invocation narrowed) is no subset of the whole
+                // green, so it is never served from it.
+                let full = crate::gate::split_command(&group.command).unwrap_or_default();
+                if !full.is_empty() && unit.argv.len() > full.len() && unit.argv.starts_with(&full)
+                {
+                    let whole_key = CacheKey {
+                        project_id: &project_id,
+                        group: group_name,
+                        kind,
+                        argv: &full,
+                        fingerprint,
+                    };
+                    lookup = verify_store::cache_lookup(
+                        pool,
+                        &whole_key,
+                        now,
+                        executor.config.cache_days,
+                    )
+                    .await;
+                }
+            }
+            match lookup {
                 Ok(Some(hit)) => {
                     let recorded = verify_store::record_cache_hit(
                         pool,
@@ -822,6 +855,46 @@ async fn submit_with(
     }
 
     Ok((id, map_trusted))
+}
+
+/// Whether `worktree` holds, clean, a tree some green `test`/`scope` request of `project_id`
+/// already measured from one of `bases` (see `covering_request`). The merge gate takes this as the
+/// same proof a fresh scope run would give. Any doubt (dirty checkout, other tree, unlisted base,
+/// a git or database error) answers `false`, so the caller measures for real.
+pub async fn cover_for_tree(
+    pool: &SqlitePool,
+    project_id: &str,
+    worktree: &Path,
+    bases: &[&str],
+) -> bool {
+    let Ok(Some(tree)) = clean_tree(worktree, Instant::now() + OPERATION_TIMEOUT).await else {
+        return false;
+    };
+    matches!(
+        covering_request(pool, project_id, &tree, bases).await,
+        Ok(Some(_))
+    )
+}
+
+/// `cover_for_tree` for the merge queue's integration worktree, against the base a scope run of
+/// that worktree would diff from (`resolve_base` with nothing named).
+pub async fn cover_for_merge(pool: &SqlitePool, project_id: &str, integration: &Path) -> bool {
+    let Ok(Some(project_root)) = inspect::project_root(pool, project_id).await else {
+        return false;
+    };
+    let Ok(base) = resolve_base(
+        pool,
+        project_id,
+        Path::new(&project_root),
+        integration,
+        None,
+        Instant::now() + OPERATION_TIMEOUT,
+    )
+    .await
+    else {
+        return false;
+    };
+    cover_for_tree(pool, project_id, integration, &[base.as_str()]).await
 }
 
 /// Records, once request `id`'s ticket is done, the tree its `test`/`scope` run measured, and only
@@ -2973,6 +3046,57 @@ tests:
         assert_nothing_recorded(&f.pool, id).await;
     }
 
+    /// A clean `test`/`scope` request over `f`'s root from `c1`, waited to a recorded tree.
+    async fn measured_integration_tree(f: &Fixture) -> String {
+        let request = args(
+            Kind::Test,
+            ScopeArg::Scope,
+            f.repo.path(),
+            None,
+            Some(&f.c1),
+        );
+        let id = submit(&f.ex, Caller::Owner, &request).await.unwrap();
+        let (ticket, _) = finished(&f.pool, id).await;
+        assert_eq!(ticket.verdict.as_deref(), Some("passed"), "{ticket:?}");
+        wait_measured(&f.pool, id)
+            .await
+            .expect("a clean, trusted-map request records its tree")
+    }
+
+    #[tokio::test]
+    async fn merge_gate_finds_cover_for_a_measured_integration_tree() {
+        let f = fixture(Some(&plain_map()), Some("git --version"), true).await;
+        let tree = measured_integration_tree(&f).await;
+        assert_eq!(tree, head_tree(f.repo.path()));
+
+        // The integration worktree holds exactly that tree, clean, and the request's base is one
+        // the merge gate lists.
+        assert!(cover_for_tree(&f.pool, "alpha", f.repo.path(), &[f.c1.as_str()]).await);
+    }
+
+    #[tokio::test]
+    async fn merge_gate_cover_ignores_a_dirty_or_other_tree_or_unlisted_base() {
+        let f = fixture(Some(&plain_map()), Some("git --version"), true).await;
+        let _ = measured_integration_tree(&f).await;
+        let root = f.repo.path();
+
+        // A base the request was not measured from.
+        assert!(!cover_for_tree(&f.pool, "alpha", root, &[f.c2.as_str()]).await);
+
+        // The same tree, now unclean: an untracked file is part of what would be merged.
+        std::fs::write(root.join("py/new.py"), "y = 2\n").unwrap();
+        assert!(!cover_for_tree(&f.pool, "alpha", root, &[f.c1.as_str()]).await);
+        std::fs::remove_file(root.join("py/new.py")).unwrap();
+        // Control: with the file gone the proof applies again, so the assertions above were about
+        // the dirt and the base, not a proof that never matched.
+        assert!(cover_for_tree(&f.pool, "alpha", root, &[f.c1.as_str()]).await);
+
+        // A tree nobody measured.
+        std::fs::write(root.join("core/a.rs"), "fn a() { let _ = 3; }\n").unwrap();
+        git_in(root, &["commit", "-q", "-am", "other tree"]);
+        assert!(!cover_for_tree(&f.pool, "alpha", root, &[f.c1.as_str()]).await);
+    }
+
     // `cover` asks the daemon to choose the base itself, from the post-merge gate's state,
     // so a green run over it can be taken as evidence for the tip it was measured against.
 
@@ -3842,6 +3966,112 @@ tests:
         assert_eq!(whole.units[0].cached_from, None, "{whole:?}");
         assert_eq!(whole.units[0].status, "passed", "{whole:?}");
         assert_eq!(whole.units[0].skipped_reason, None, "{whole:?}");
+    }
+
+    #[tokio::test]
+    async fn a_whole_group_green_serves_a_narrowed_request() {
+        let f = fixture(Some(&filtered_core_map()), None, true).await;
+        let request = args(
+            Kind::Test,
+            ScopeArg::Scope,
+            f.repo.path(),
+            None,
+            Some(&f.c1),
+        );
+        let whole = submit(&f.ex, Caller::Job(1), &request).await.unwrap();
+        let (whole, _) = finished(&f.pool, whole).await;
+        assert_eq!(whole.verdict.as_deref(), Some("passed"), "{whole:?}");
+        assert_eq!(whole.units[0].argv, ["git", "--version"]);
+        let ran = whole.units[0].run_id.unwrap();
+        wait_for_cache(&f.pool).await;
+
+        // The whole group is a superset of the filtered one: the narrowed request is answered at
+        // submit time from the whole group's green, and nothing is spawned for it.
+        let narrow = submit_narrowed(&f.ex, Caller::Job(1), &request)
+            .await
+            .unwrap();
+        let (narrow, _) = read_ticket(&f.pool, narrow).await.unwrap().unwrap();
+        assert!(narrow.done, "{narrow:?}");
+        assert_eq!(narrow.verdict.as_deref(), Some("passed"), "{narrow:?}");
+        let unit = &narrow.units[0];
+        assert_eq!(unit.argv, ["git", "--version", "test(/^a::/)"]);
+        assert_eq!(
+            unit.status,
+            verify_runs::STATUS_SKIPPED_CACHED,
+            "{narrow:?}"
+        );
+        assert_eq!(unit.cached_from, Some(ran), "{narrow:?}");
+    }
+
+    #[tokio::test]
+    async fn a_whole_group_green_does_not_serve_a_select_that_is_not_the_command_plus_a_filter() {
+        // The group's `select` is another invocation (other flags), not `command` + filter, so
+        // its narrowed argv does not start with the whole command.
+        let map = map_with(
+            "git --version",
+            "      select: git version --build-options {filter}\n      filters:\n        - paths: [core/a.rs]\n          expr: 'test(/^a::/)'\n",
+        );
+        let f = fixture(Some(&map), None, true).await;
+        let request = args(
+            Kind::Test,
+            ScopeArg::Scope,
+            f.repo.path(),
+            None,
+            Some(&f.c1),
+        );
+        let whole = submit(&f.ex, Caller::Job(1), &request).await.unwrap();
+        let (whole, _) = finished(&f.pool, whole).await;
+        assert_eq!(whole.verdict.as_deref(), Some("passed"), "{whole:?}");
+        assert_eq!(whole.units[0].argv, ["git", "--version"]);
+        wait_for_cache(&f.pool).await;
+
+        let narrow = submit_narrowed(&f.ex, Caller::Job(1), &request)
+            .await
+            .unwrap();
+        let (narrow, _) = finished(&f.pool, narrow).await;
+        let unit = &narrow.units[0];
+        assert_eq!(
+            unit.argv,
+            ["git", "version", "--build-options", "test(/^a::/)"]
+        );
+        assert_eq!(unit.cached_from, None, "{narrow:?}");
+        assert_ne!(
+            unit.status,
+            verify_runs::STATUS_SKIPPED_CACHED,
+            "{narrow:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_whole_group_green_does_not_serve_a_request_with_another_fingerprint() {
+        let f = fixture(Some(&filtered_core_map()), None, true).await;
+        let request = args(
+            Kind::Test,
+            ScopeArg::Scope,
+            f.repo.path(),
+            None,
+            Some(&f.c1),
+        );
+        let whole = submit(&f.ex, Caller::Job(1), &request).await.unwrap();
+        let (whole, _) = finished(&f.pool, whole).await;
+        assert_eq!(whole.verdict.as_deref(), Some("passed"), "{whole:?}");
+        wait_for_cache(&f.pool).await;
+
+        // A core file changes: the group's content hash, so its fingerprint, differs from the one
+        // the whole green was stored under.
+        let root = f.repo.path();
+        std::fs::write(root.join("core/a.rs"), "fn a() { let _ = 2; }\n").unwrap();
+        git_in(root, &["commit", "-q", "-am", "three"]);
+
+        let narrow = submit_narrowed(&f.ex, Caller::Job(1), &request)
+            .await
+            .unwrap();
+        let (narrow, _) = finished(&f.pool, narrow).await;
+        assert_eq!(narrow.verdict.as_deref(), Some("passed"), "{narrow:?}");
+        let unit = &narrow.units[0];
+        assert_eq!(unit.argv, ["git", "--version", "test(/^a::/)"]);
+        assert_eq!(unit.cached_from, None, "{narrow:?}");
+        assert_eq!(unit.status, "passed", "{narrow:?}");
     }
 
     #[tokio::test]
