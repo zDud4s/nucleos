@@ -2729,6 +2729,51 @@ mod tests {
         assert!(report.needs_owner.is_empty());
     }
 
+    /// AC14 / E1: an error in one spec's drive (here its tree id cannot be written) stays in that
+    /// spec: it is handed back in `retry`, not to the owner, and the independent spec finishes.
+    #[tokio::test]
+    async fn an_error_in_one_spec_does_not_stop_the_independent_ones() {
+        let pool = crate::testdb::fresh_pool().await;
+        let broken = add_spec(&pool, "errs", SpecStatus::Extracted).await;
+        let fine = add_spec(&pool, "independent", SpecStatus::Extracted).await;
+        sqlx::query(&format!(
+            "CREATE TRIGGER fail_one_tree_id BEFORE UPDATE OF tree_id ON specs \
+             WHEN NEW.id = '{broken}' BEGIN SELECT RAISE(ABORT, 'injected fault'); END"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = FakePreparer::new(&pool, &log, &[&broken, &fine]);
+        let mut config = cfg();
+        config.owned_paths = disjoint(&[&broken, &fine]);
+        let deps = FinishDeps {
+            launcher: &launcher,
+            preparer: &prep,
+        };
+
+        let first = finish_with(&pool, &deps, &config, scope_all())
+            .await
+            .expect("one spec's error does not fail the pass");
+
+        assert_eq!(first.retry, vec![broken.clone()], "{first:?}");
+        assert_eq!(first.done, vec![fine.clone()], "{first:?}");
+        assert!(first.needs_owner.is_empty(), "{first:?}");
+        assert_ne!(status_of(&pool, &broken).await, SpecStatus::NeedsOwner);
+
+        // The fault gone, a later pass finishes the spec that errored.
+        sqlx::query("DROP TRIGGER fail_one_tree_id")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let second = finish_with(&pool, &deps, &config, scope_all())
+            .await
+            .unwrap();
+        assert_eq!(second.done, vec![broken.clone()], "{second:?}");
+        assert!(second.retry.is_empty(), "{second:?}");
+    }
+
     struct RefusingLauncher {
         ids: Mutex<Vec<String>>,
         refuse: AtomicUsize,
