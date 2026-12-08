@@ -79,6 +79,53 @@ else
   fail=1
 fi
 
+# The hooks gate also imports two packages outside the standard library: PyYAML for the bundled
+# nucleos-dev scripts and pytest for their tests. CI pins both (.github/workflows/ci.yml); the
+# install line quotes the same pins. A warning, like the commit guards below: no build needs them,
+# only `scripts/gates.sh hooks` does.
+if [ -n "$python_found" ]; then
+  if "$python_found" -c 'import yaml, pytest' >/dev/null 2>&1; then
+    printf 'ok   pymods pyyaml and pytest importable\n'
+  else
+    printf 'warn pymods pyyaml or pytest missing — scripts/gates.sh hooks needs both; run: %s -m pip install pyyaml==6.0.3 pytest==9.2.0\n' "$python_found"
+  fi
+fi
+
+# The `shell: csp` gate (scripts/csp-gate.mjs) drives a Chromium-family browser headless. This
+# mirrors its search: NUCLEOS_CSP_BROWSER first, then fixed install paths on Windows and macOS, then
+# executable names on PATH elsewhere. A warning: only that gate needs it.
+csp_browser=""
+if [ -n "${NUCLEOS_CSP_BROWSER:-}" ]; then
+  if [ -e "$NUCLEOS_CSP_BROWSER" ]; then
+    csp_browser="$NUCLEOS_CSP_BROWSER"
+  else
+    printf 'warn csp    NUCLEOS_CSP_BROWSER names %s, which does not exist\n' "$NUCLEOS_CSP_BROWSER"
+  fi
+else
+  case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*)
+      for b in "C:/Program Files/Google/Chrome/Application/chrome.exe" \
+               "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe" \
+               "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" \
+               "C:/Program Files/Microsoft/Edge/Application/msedge.exe"; do
+        if [ -e "$b" ]; then csp_browser="$b"; break; fi
+      done ;;
+    Darwin)
+      for b in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+               "/Applications/Chromium.app/Contents/MacOS/Chromium" \
+               "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"; do
+        if [ -e "$b" ]; then csp_browser="$b"; break; fi
+      done ;;
+    *)
+      for b in google-chrome google-chrome-stable chromium chromium-browser microsoft-edge; do
+        if command -v "$b" >/dev/null 2>&1; then csp_browser="$(command -v "$b")"; break; fi
+      done ;;
+  esac
+  [ -z "$csp_browser" ] &&
+    printf 'warn csp    no Chrome, Chromium or Edge found — the shell: csp gate needs one (on macOS in /Applications), or set NUCLEOS_CSP_BROWSER to a browser executable\n'
+fi
+[ -n "$csp_browser" ] && printf 'ok   csp    %s\n' "$csp_browser"
+
 # Nine tests in `gate::` and `transcribe::` spawn `echo` as a PROGRAM. A shell builtin does not
 # satisfy them, and on Windows the only real echo.exe is Git's, under /usr/bin. Checked with
 # `type -P`, which reports the external executable and ignores the builtin — the whole distinction
@@ -114,6 +161,20 @@ esac
 if command -v rustc >/dev/null 2>&1; then
   printf 'info rust host: %s\n' "$(rustc -vV | sed -n 's/^host: //p')"
   [ -f rust-toolchain.toml ] && printf 'info rust-toolchain.toml present (repo pins the active toolchain)\n'
+  # The pin only works through rustup's proxies. A rustc earlier on PATH (Homebrew's `rust`, a
+  # distro package) ignores rust-toolchain.toml silently and builds with whatever version it is,
+  # which drifts `cargo fmt --check` and clippy from CI. Compared only when the channel is an exact
+  # version; a named channel ("stable") has nothing to compare against.
+  pin=""
+  [ -f rust-toolchain.toml ] &&
+    pin=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' rust-toolchain.toml | head -n1)
+  if [ -n "$pin" ]; then
+    active=$(rustc --version 2>/dev/null | sed -n 's/^rustc \([0-9][0-9.]*\).*/\1/p')
+    if [ "$active" != "$pin" ]; then
+      printf 'warn rustc  %s is not the pinned %s (rust-toolchain.toml) — %s is probably not rustup'"'"'s proxy (a Homebrew or distro rust earlier on PATH); put ~/.cargo/bin first: PATH="$HOME/.cargo/bin:$PATH"\n' \
+        "${active:-unknown}" "$pin" "$(command -v rustc)"
+    fi
+  fi
 fi
 
 # The commit guards are untracked by design (.gitignore) and core.hooksPath is local config, so a
