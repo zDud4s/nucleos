@@ -189,4 +189,32 @@ mod tests {
             .unwrap();
         assert_eq!(denials, 0);
     }
+
+    /// D8 (AC26): a leaf reads and stops the tasks it started itself, through the whole hook and
+    /// not only the classifier: no earlier rule parks or refuses them, and none is counted.
+    #[tokio::test]
+    async fn a_leaf_reads_and_stops_its_own_tasks() {
+        let state = crate::channels::testkit::state().await;
+        let leaf = seed(&state, "leaf").await;
+        for tool in ["TaskOutput", "BashOutput", "KillShell", "TaskStop"] {
+            let payload = PreToolUsePayload {
+                run_id: leaf,
+                tool_name: tool.to_owned(),
+                tool_input: serde_json::json!({ "task_id": "b1", "shell_id": "b1" }),
+                agent_id: None,
+                agent_type: None,
+                subagent: false,
+            };
+            let Json(decision) =
+                pretooluse_decision_from(state.clone(), Scope::Run(leaf), payload, Instant::now())
+                    .await;
+            assert_eq!(decision.decision, "allow", "{tool}: {}", decision.reason);
+        }
+        let denials: i64 = sqlx::query_scalar("SELECT denials FROM runs WHERE id = ?")
+            .bind(leaf)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(denials, 0);
+    }
 }

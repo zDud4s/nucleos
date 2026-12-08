@@ -113,7 +113,10 @@ async fn a_warm_read_costs_at_most_two_statements() {
     let state = crate::channels::testkit::state().await;
     let run_id = seed_leaf_run(&state).await;
     // The cold call fills the cache (and the throttled heartbeat); it is not what F2 bounds.
-    assert_eq!(read(&state, run_id, "cold.rs").await.decision.decision, "allow");
+    assert_eq!(
+        read(&state, run_id, "cold.rs").await.decision.decision,
+        "allow"
+    );
 
     for call in 0..2 {
         let probe = tracing::info_span!(PROBE);
@@ -122,7 +125,8 @@ async fn a_warm_read_costs_at_most_two_statements() {
             .expect("the counting subscriber must be the global one")
             .into_u64();
         let answer = read(&state, run_id, &format!("warm{call}.rs"))
-            .instrument(probe.clone()).await;
+            .instrument(probe.clone())
+            .await;
         assert_eq!(
             answer.decision.decision, "allow",
             "warm read {call}: {}",
