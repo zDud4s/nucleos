@@ -163,7 +163,7 @@ impl DaemonClient {
     }
 
     /// Stores `text` as a synthetic turn for the shell to speak; answers its turn id.
-    pub async fn say(&self, text: &str) -> Result<i64, String> {
+    pub async fn speak(&self, text: &str) -> Result<i64, String> {
         let reply = self
             .post("/voice/turns/synthetic", &json!({ "text": text }))
             .await?;
@@ -287,9 +287,9 @@ pub struct TurnOutcome {
 }
 
 impl TurnOutcome {
-    async fn say(&mut self, client: &DaemonClient, text: impl Into<String>) {
+    async fn speak(&mut self, client: &DaemonClient, text: impl Into<String>) {
         let text = text.into();
-        match client.say(&text).await {
+        match client.speak(&text).await {
             Ok(turn) => self.speech_turns.push(turn),
             Err(error) => tracing::warn!(%error, "voice supervisor could not store speech"),
         }
@@ -317,7 +317,7 @@ pub async fn run_turn(
             execute(client, &mut out, &action, "Opened.").await;
             return out;
         }
-        out.say(client, "Not opened.").await;
+        out.speak(client, "Not opened.").await;
     }
 
     let decision = route(&state, &sentence, router, &ctx.policy);
@@ -326,14 +326,14 @@ pub async fn run_turn(
         out.to_focused_chat = true;
         if !memo.degraded_spoken {
             memo.degraded_spoken = true;
-            out.say(client, DEGRADED_NOTICE).await;
+            out.speak(client, DEGRADED_NOTICE).await;
         }
         return out;
     }
     memo.degraded_spoken = false;
 
     if let Some(question) = decision.question() {
-        out.say(client, question.to_string()).await;
+        out.speak(client, question.to_string()).await;
         return out;
     }
     if let Some(steer) = decision.steer_call() {
@@ -343,8 +343,8 @@ pub async fn run_turn(
             .await
         {
             Ok(reply) if reply.ok() => {}
-            Ok(reply) => out.say(client, reply.text()).await,
-            Err(error) => out.say(client, error).await,
+            Ok(reply) => out.speak(client, reply.text()).await,
+            Err(error) => out.speak(client, error).await,
         }
         return out;
     }
@@ -381,22 +381,23 @@ async fn supervise(
         Ok(plan) => plan,
         Err(error) => {
             out.detail = error;
-            out.say(client, "The supervisor did not answer.").await;
+            out.speak(client, "The supervisor did not answer.").await;
             return;
         }
     };
     out.detail = plan.detail.clone();
     let Some(action) = plan.action.clone() else {
-        out.say(client, plan.speech).await;
+        out.speak(client, plan.speech).await;
         return;
     };
     if action.route().is_none() {
-        out.say(client, format!("I can't do {}.", action.op)).await;
+        out.speak(client, format!("I can't do {}.", action.op))
+            .await;
         return;
     }
     if action.is_create() {
         let word = ctx.confirm_words.first().map_or("yes", String::as_str);
-        out.say(
+        out.speak(
             client,
             format!("{} Say {word} to open it.", plan.speech.trim()),
         )
@@ -417,19 +418,19 @@ async fn approve(client: &DaemonClient, out: &mut TurnOutcome, action: &PlannedA
     let id = action.id.clone().unwrap_or_default();
     let listed = match client.get("/proposals").await {
         Ok(reply) if reply.ok() => reply.body,
-        Ok(reply) => return out.say(client, reply.text()).await,
-        Err(error) => return out.say(client, error).await,
+        Ok(reply) => return out.speak(client, reply.text()).await,
+        Err(error) => return out.speak(client, error).await,
     };
     let found = listed.as_array().and_then(|all| {
         all.iter()
             .find(|p| p.get("id").map(|v| v.to_string().trim_matches('"') == id) == Some(true))
     });
     let Some(proposal) = found else {
-        out.say(client, format!("There is no pending proposal {id}."))
+        out.speak(client, format!("There is no pending proposal {id}."))
             .await;
         return;
     };
-    out.say(client, naming(&id, proposal)).await;
+    out.speak(client, naming(&id, proposal)).await;
     execute(client, out, action, "Approved.").await;
 }
 
@@ -453,7 +454,9 @@ pub fn naming(id: &str, proposal: &Value) -> String {
 /// Makes the planned call once; says `done` on success and the refusal otherwise.
 async fn execute(client: &DaemonClient, out: &mut TurnOutcome, action: &PlannedAction, done: &str) {
     let Some((method, path)) = action.route() else {
-        return out.say(client, format!("I can't do {}.", action.op)).await;
+        return out
+            .speak(client, format!("I can't do {}.", action.op))
+            .await;
     };
     let body = match (method, &action.body) {
         ("GET", _) => None,
@@ -466,9 +469,9 @@ async fn execute(client: &DaemonClient, out: &mut TurnOutcome, action: &PlannedA
         Method::POST
     };
     match client.call(method, &path, body.as_ref()).await {
-        Ok(reply) if reply.ok() => out.say(client, done.to_string()).await,
-        Ok(reply) => out.say(client, reply.text()).await,
-        Err(error) => out.say(client, error).await,
+        Ok(reply) if reply.ok() => out.speak(client, done.to_string()).await,
+        Ok(reply) => out.speak(client, reply.text()).await,
+        Err(error) => out.speak(client, error).await,
     }
 }
 
