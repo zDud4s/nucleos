@@ -62,6 +62,8 @@ pub(super) struct FeedQuery {
     pub(super) since: Option<String>,
     pub(super) until: Option<String>,
     pub(super) limit: Option<String>,
+    /// Only lines whose run or job carries this origin (`voice`); see `feed::SearchFilter::origin`.
+    pub(super) origin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -139,36 +141,63 @@ pub(super) fn parse_search_limit(value: Option<String>) -> Result<i64, StatusCod
 pub(super) struct FeedLine {
     #[serde(flatten)]
     pub(super) entry: FeedEntry,
-    /// `null` when the run has no origin, the line has no `run_id`, or the run is unknown.
+    /// The origin of the line's run, or, for a line with no `run_id` whose subject is `job:N`, of
+    /// that job. `null` when neither is known or neither recorded one.
     pub(super) origin: Option<String>,
 }
 
-/// Wraps `entries` with the origin of their runs, from one query over the distinct `run_id`s.
+/// The job a line with no run is about, from its `job:N` subject.
+fn job_of(entry: &FeedEntry) -> Option<i64> {
+    match entry.run_id {
+        Some(_) => None,
+        None => entry.subject.as_deref()?.strip_prefix("job:")?.parse().ok(),
+    }
+}
+
+/// The recorded origins of the rows of `table` (`runs` or `jobs`) among `ids`, in one query.
+async fn origins_of(
+    pool: &sqlx::SqlitePool,
+    table: &str,
+    mut ids: Vec<i64>,
+) -> sqlx::Result<std::collections::HashMap<i64, String>> {
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let ids = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
+    let rows = sqlx::query_as::<_, (i64, Option<String>)>(&format!(
+        "SELECT id, origin FROM {table} WHERE id IN (SELECT value FROM json_each(?))"
+    ))
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, origin)| origin.map(|origin| (id, origin)))
+        .collect())
+}
+
+/// Wraps `entries` with the origin of their runs (or jobs), one query per table.
 pub(super) async fn with_origins(
     pool: &sqlx::SqlitePool,
     entries: Vec<FeedEntry>,
 ) -> sqlx::Result<Vec<FeedLine>> {
-    let mut run_ids: Vec<i64> = entries.iter().filter_map(|entry| entry.run_id).collect();
-    run_ids.sort_unstable();
-    run_ids.dedup();
-    let mut origins: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
-    if !run_ids.is_empty() {
-        let ids = serde_json::to_string(&run_ids).unwrap_or_else(|_| "[]".to_owned());
-        let rows = sqlx::query_as::<_, (i64, Option<String>)>(
-            "SELECT id, origin FROM runs WHERE id IN (SELECT value FROM json_each(?))",
-        )
-        .bind(ids)
-        .fetch_all(pool)
-        .await?;
-        origins.extend(
-            rows.into_iter()
-                .filter_map(|(id, origin)| origin.map(|origin| (id, origin))),
-        );
-    }
+    let runs = origins_of(
+        pool,
+        "runs",
+        entries.iter().filter_map(|entry| entry.run_id).collect(),
+    )
+    .await?;
+    let jobs = origins_of(pool, "jobs", entries.iter().filter_map(job_of).collect()).await?;
     Ok(entries
         .into_iter()
         .map(|entry| {
-            let origin = entry.run_id.and_then(|id| origins.get(&id).cloned());
+            let origin = match (entry.run_id, job_of(&entry)) {
+                (Some(run), _) => runs.get(&run).cloned(),
+                (None, Some(job)) => jobs.get(&job).cloned(),
+                (None, None) => None,
+            };
             FeedLine { entry, origin }
         })
         .collect())
@@ -189,7 +218,8 @@ pub(super) async fn get_feed(
         || query.kind.is_some()
         || query.since.is_some()
         || query.until.is_some()
-        || query.limit.is_some();
+        || query.limit.is_some()
+        || query.origin.is_some();
     if !has_search_filters {
         let entries = if query.scope.as_deref() == Some("all") {
             feed::list_all(&state.pool, 50).await
@@ -219,6 +249,7 @@ pub(super) async fn get_feed(
             since: parse_time_bound(query.since)?,
             until: parse_time_bound(query.until)?,
             limit: parse_search_limit(query.limit)?,
+            origin: query.origin,
         },
     )
     .await;
@@ -684,12 +715,11 @@ pub(super) async fn post_run_message(
     headers: axum::http::HeaderMap,
     Json(body): Json<RunMessageRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    // No per-message origin column: a voice message is only logged.
-    if headers
+    let voice = headers
         .get(runs::ORIGIN_HEADER)
         .and_then(|value| value.to_str().ok())
-        == Some(crate::assistant_types::Origin::Voice.as_wire())
-    {
+        == Some(crate::assistant_types::Origin::Voice.as_wire());
+    if voice {
         tracing::info!(
             run_id = id,
             origin = crate::assistant_types::Origin::Voice.as_wire(),
@@ -741,7 +771,32 @@ pub(super) async fn post_run_message(
             stop_task: None,
         })
         .map_err(|_| StatusCode::CONFLICT)?;
+    if voice {
+        record_message_origin(
+            &state.pool,
+            id,
+            crate::assistant_types::Origin::Voice.as_wire(),
+        )
+        .await;
+    }
     Ok(StatusCode::ACCEPTED)
+}
+
+/// One row in `run_message_origins` (migration 0396) for a message the run accepted. After the send,
+/// so a refused message leaves no row. A failed write is logged, not returned: the message is
+/// already queued, and a 500 would make the caller send it twice.
+pub(super) async fn record_message_origin(pool: &sqlx::SqlitePool, run_id: i64, origin: &str) {
+    let written = sqlx::query(
+        "INSERT INTO run_message_origins (run_id, origin, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(run_id)
+    .bind(origin)
+    .bind(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    .execute(pool)
+    .await;
+    if let Err(error) = written {
+        tracing::warn!(run_id, %error, "recording a message's origin failed");
+    }
 }
 
 /// Says the turn just sent was the last one: closing the channel gives a steerable run
@@ -1102,5 +1157,138 @@ mod feed_origin_tests {
         assert_eq!(origin("a").as_deref(), Some("voice"));
         assert_eq!(origin("b"), None);
         assert_eq!(origin("c"), None);
+    }
+
+    async fn job_with_origin(state: &AppState, origin: Option<&str>) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO jobs (project_id, project_root, status, max_items, origin, created_at)
+             VALUES ('p', '/r', 'done', 3, ?, ?) RETURNING id",
+        )
+        .bind(origin)
+        .bind(now())
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn job_line(state: &AppState, job: i64, summary: &str) {
+        sqlx::query(
+            "INSERT INTO feed (project_id, kind, summary, subject, created_at)
+             VALUES (NULL, 'job_done', ?, ?, ?)",
+        )
+        .bind(summary)
+        .bind(format!("job:{job}"))
+        .bind(now())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    fn summaries(rows: &serde_json::Value) -> Vec<String> {
+        let mut found: Vec<String> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["summary"].as_str().unwrap().to_owned())
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[tokio::test]
+    async fn a_job_line_carries_the_origin_of_its_job() {
+        let state = test_state().await;
+        let voice = job_with_origin(&state, Some("voice")).await;
+        let plain = job_with_origin(&state, None).await;
+        job_line(&state, voice, "voice-job").await;
+        job_line(&state, plain, "plain-job").await;
+        let rows = get_json(&state, "/feed?scope=all").await;
+        assert_eq!(line(&rows, "voice-job")["origin"], "voice");
+        assert!(line(&rows, "plain-job")["origin"].is_null());
+    }
+
+    #[tokio::test]
+    async fn origin_voice_keeps_only_the_voice_runs_and_jobs() {
+        let state = test_state().await;
+        let voice_run = run_with_origin(&state, Some("voice")).await;
+        let plain_run = run_with_origin(&state, None).await;
+        let voice_job = job_with_origin(&state, Some("voice")).await;
+        let plain_job = job_with_origin(&state, None).await;
+        feed_line(&state, Some(voice_run), "voice-run").await;
+        feed_line(&state, Some(plain_run), "plain-run").await;
+        feed_line(&state, None, "no-run").await;
+        job_line(&state, voice_job, "voice-job").await;
+        job_line(&state, plain_job, "plain-job").await;
+
+        let rows = get_json(&state, "/feed?scope=all&origin=voice").await;
+        assert_eq!(summaries(&rows), vec!["voice-job", "voice-run"]);
+        for row in rows.as_array().unwrap() {
+            assert_eq!(row["origin"], "voice", "{row}");
+        }
+        // The filter is applied before the limit, not to the page.
+        let one = get_json(&state, "/feed?scope=all&origin=voice&limit=1").await;
+        assert_eq!(one.as_array().unwrap().len(), 1);
+        // Without it, every line is still there.
+        assert_eq!(get_json(&state, "/feed?scope=all").await.as_array().unwrap().len(), 5);
+    }
+
+    async fn message_origins(state: &AppState, run: i64) -> Vec<String> {
+        sqlx::query_scalar("SELECT origin FROM run_message_origins WHERE run_id = ? ORDER BY id")
+            .bind(run)
+            .fetch_all(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn post_message(state: &AppState, run: i64, origin: Option<&str>) -> StatusCode {
+        let app = routes()
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::auth::require_token,
+            ))
+            .with_state(state.clone());
+        let mut request = HttpRequest::builder()
+            .method("POST")
+            .uri(format!("/runs/{run}/message"))
+            .header("Authorization", format!("Bearer {CONTROL}"))
+            .header("Content-Type", "application/json");
+        if let Some(origin) = origin {
+            request = request.header(runs::ORIGIN_HEADER, origin);
+        }
+        app.oneshot(
+            request
+                .body(Body::from(r#"{"message":"go on"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+    }
+
+    #[tokio::test]
+    async fn a_voice_message_to_a_run_is_recorded_and_others_are_not() {
+        let state = test_state().await;
+        let run: i64 = sqlx::query_scalar(
+            "INSERT INTO runs (prompt, status, mode, steerable, created_at)
+             VALUES ('p', 'running', 'headless', 1, ?) RETURNING id",
+        )
+        .bind(now())
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        let (sender, mut receiver) =
+            tokio::sync::mpsc::unbounded_channel::<crate::execution::runner::LaterTurn>();
+        state.run_messages.lock().unwrap().insert(run, sender);
+
+        assert_eq!(post_message(&state, run, Some("voice")).await, StatusCode::ACCEPTED);
+        assert_eq!(post_message(&state, run, None).await, StatusCode::ACCEPTED);
+        assert_eq!(post_message(&state, run, Some("shell")).await, StatusCode::ACCEPTED);
+        assert_eq!(message_origins(&state, run).await, vec!["voice"]);
+        assert_eq!(receiver.recv().await.unwrap().text, "go on");
+
+        // A refused message leaves no row: the channel is gone, so the send fails with 409.
+        state.run_messages.lock().unwrap().remove(&run);
+        assert_eq!(post_message(&state, run, Some("voice")).await, StatusCode::CONFLICT);
+        assert_eq!(message_origins(&state, run).await, vec!["voice"]);
     }
 }
