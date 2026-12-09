@@ -204,6 +204,18 @@ pub(super) fn routes() -> Router<AppState> {
             "/voice/turns/{turn_id}/speech/{index}",
             get(crate::integrations::voice::get_turn_speech),
         )
+        // Text the core says itself (discard question, `create` confirmation, degradation notice)
+        // becomes a turn with no owner question; the speech route above then speaks it. This route
+        // only STORES text — there is deliberately no `POST /voice/speak`.
+        .route(
+            "/voice/turns/synthetic",
+            post(crate::integrations::voice::synthetic::post_synthetic_turn),
+        )
+        // The long half of a two-field answer, synthesized only on an explicit "read me that".
+        .route(
+            "/voice/turns/{turn_id}/detail/{index}",
+            get(crate::integrations::voice::synthetic::get_turn_detail_speech),
+        )
         .route("/voice/memos", get(crate::integrations::voice::list_memos))
         // Read by hand for prompt tuning, not by the shell — see voice.rs's `list_dictations`.
         .route(
