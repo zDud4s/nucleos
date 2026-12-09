@@ -355,17 +355,69 @@ async fn configured(pool: &SqlitePool) -> Vec<(String, String, i64)> {
         }
         out.push((WAVE_WORKERS.to_owned(), workers_mode, workers.max(1)));
     }
-    let overrides: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT project_id, max_concurrent_slots FROM autopilot_state
-         WHERE max_concurrent_slots IS NOT NULL AND max_concurrent_slots_mode = 'auto'",
+    // Every override with a value, fixed ones too: the readout must list a fixed override so it
+    // can be switched back to auto.
+    let overrides: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT project_id, max_concurrent_slots, max_concurrent_slots_mode FROM autopilot_state
+         WHERE max_concurrent_slots IS NOT NULL",
     )
     .fetch_all(pool)
     .await
     .unwrap_or_default();
-    for (project, slots) in overrides {
-        out.push((project_key(&project), "auto".to_owned(), slots.max(1)));
+    for (project, slots, mode) in overrides {
+        out.push((project_key(&project), mode, slots.max(1)));
     }
     out
+}
+
+/// Why [`set_mode`] wrote nothing.
+#[derive(Debug)]
+pub enum SetModeError {
+    /// The key is not a number this module keeps (`slots`, `total`, `wave_workers`, `slots:<project>`).
+    UnknownKey,
+    /// The mode is neither `fixed` nor `auto`.
+    BadMode,
+    /// A `slots:<project>` key whose project has no `autopilot_state` row; none is invented.
+    NoSuchProject,
+    Database(sqlx::Error),
+}
+
+/// Writes one number's mode (`fixed` or `auto`) and refreshes the readout, so the next
+/// `GET /concurrency/capacity` shows it without waiting for the scheduler's next tick.
+pub async fn set_mode(pool: &SqlitePool, key: &str, mode: &str) -> Result<(), SetModeError> {
+    if mode != "fixed" && !is_auto(mode) {
+        return Err(SetModeError::BadMode);
+    }
+    // Column names come from this closed list, never from the caller.
+    let global_column = match key {
+        SLOTS => Some("max_concurrent_slots_mode"),
+        TOTAL => Some("max_concurrent_total_mode"),
+        WAVE_WORKERS => Some("max_wave_workers_mode"),
+        _ => None,
+    };
+    let result = if let Some(column) = global_column {
+        sqlx::query(&format!("UPDATE autopilot_global SET {column} = ?"))
+            .bind(mode)
+            .execute(pool)
+            .await
+    } else {
+        let project = key
+            .strip_prefix(SLOTS)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .filter(|project| !project.is_empty())
+            .ok_or(SetModeError::UnknownKey)?;
+        sqlx::query("UPDATE autopilot_state SET max_concurrent_slots_mode = ? WHERE project_id = ?")
+            .bind(mode)
+            .bind(project)
+            .execute(pool)
+            .await
+    }
+    .map_err(SetModeError::Database)?;
+    if result.rows_affected() == 0 {
+        return Err(SetModeError::NoSuchProject);
+    }
+    tick(pool).await;
+    Ok(())
 }
 
 fn epoch_now() -> f64 {

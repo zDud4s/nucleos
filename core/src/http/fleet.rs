@@ -44,6 +44,10 @@ pub(super) fn routes() -> Router<AppState> {
         // Each concurrency number's mode and live value (`capacity_auto`), and why. Admin by being
         // in no table in `auth.rs`.
         .route("/concurrency/capacity", get(get_capacity))
+        // Sets one number's mode, `fixed` or `auto`; the key is a readout key (`slots`, `total`,
+        // `wave_workers`, `slots:<project>`). Admin by being in no table in `auth.rs`: it changes
+        // how much the fleet runs at once.
+        .route("/concurrency/capacity/{key}", put(put_capacity_mode))
         // The heavy-command budget the runs and verify share: who holds it, who waits. Control/Admin
         // by being in no table in `auth.rs`.
         .route("/admission", get(get_admission))
@@ -604,6 +608,36 @@ pub(super) async fn post_fleet_exclusion(
 /// The auto capacity readout of the scheduler's last tick: in memory, so it never fails.
 pub(super) async fn get_capacity() -> Json<crate::execution::capacity_auto::Readout> {
     Json(crate::execution::capacity_auto::readout())
+}
+
+#[derive(Deserialize)]
+pub(super) struct CapacityModeRequest {
+    pub(super) mode: String,
+}
+
+/// `PUT /concurrency/capacity/{key}`: one number's mode. 204 once written and the readout
+/// refreshed; 422 for an unknown key or a mode other than `fixed`/`auto`; 404 for a project with
+/// no autopilot state row.
+pub(super) async fn put_capacity_mode(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Json(body): Json<CapacityModeRequest>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    use crate::execution::capacity_auto::{SetModeError, set_mode};
+    match set_mode(&state.pool, &key, &body.mode).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(SetModeError::UnknownKey) => {
+            Err(refusal(StatusCode::UNPROCESSABLE_ENTITY, "unknown_capacity_key"))
+        }
+        Err(SetModeError::BadMode) => {
+            Err(refusal(StatusCode::UNPROCESSABLE_ENTITY, "bad_capacity_mode"))
+        }
+        Err(SetModeError::NoSuchProject) => Err(refusal(StatusCode::NOT_FOUND, "no_such_project")),
+        Err(SetModeError::Database(error)) => {
+            tracing::warn!(%key, %error, "setting a capacity mode failed");
+            Err(refusal(StatusCode::INTERNAL_SERVER_ERROR, "database"))
+        }
+    }
 }
 
 pub(super) async fn get_concurrency(
