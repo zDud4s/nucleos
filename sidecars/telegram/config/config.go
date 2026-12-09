@@ -46,9 +46,9 @@ func LoadOffset(path string) int64 {
 	return offset
 }
 
-// SaveOffset records the offset before the batch it covers is handled. That ordering is deliberate:
-// a crash mid-handling must not redeliver the batch, because re-executing `/kill off` re-arms an
-// autonomous agent nobody asked to re-arm.
+// SaveOffset records the offset of the next update to fetch. The poll loop calls it only after the
+// core settled the update before it (2xx, or a permanent 400 it counts), so a crash redelivers the
+// same event_id and the core deduplicates it.
 func SaveOffset(path string, offset int64) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create offset directory: %w", err)
