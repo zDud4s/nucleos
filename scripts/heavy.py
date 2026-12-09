@@ -77,6 +77,14 @@ NUCLEOS_HEAVY_MIN_FREE_GB (default 30, 0 = off; default 0 when NUCLEOS_HEAVY_TD_
 free-space floor of the target-dir pool. Before cargo runs in a leased slot, below the floor the
 broker reclaims incremental dirs, then whole free slots (see heavy_disk.py), and builds anyway.
 
+Light lane: while the budget is full, a class that light.json (heavy_cost.build_light) learned as
+small starts without a token, as `light/<pid>`, at most NUCLEOS_HEAVY_LIGHT_MAX (default 2) at
+once, if the live probe has room for it (`light_fits`). Cargo never takes it, except `cargo fmt`
+(static entry); warm runs never do. `go test`/`go vet` and `npx`/`npm exec` vitest/tsc that have
+no qualifying learned entry use a static one (heavy_cost.tool_light_entry); those records carry
+`"tool": true` and count only against their own cap, NUCLEOS_HEAVY_LIGHT_TOOL_MAX (default 2), so
+they never take the places python/fmt steps use.
+
 Standard library only. Never `os.kill(pid, 0)` on Windows: CPython maps it to
 TerminateProcess.
 """
@@ -1819,8 +1827,9 @@ _FMT_LIGHT_ENTRY = {"n": 0, "mem_mb": 300.0, "run_s": 10.0, "cores": 1.0, "light
 def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: str,
                    warm: bool) -> bool:
     """Start a proven-small class without a token while the budget is full. On True the run
-    is registered in `light/<pid>` (counted against NUCLEOS_HEAVY_LIGHT_MAX, reaped like any
-    holder) and the caller must `release_light` when it ends. Never raises: any doubt is False,
+    is registered in `light/<pid>` (counted against NUCLEOS_HEAVY_LIGHT_MAX, or
+    NUCLEOS_HEAVY_LIGHT_TOOL_MAX for a static go/npx entry; reaped like any holder) and the
+    caller must `release_light` when it ends. Never raises: any doubt is False,
     which leaves the request in the ordinary queue. The light lane is not disk-gated: it only
     runs proven-small, non-build classes, which write little."""
     try:
@@ -1840,6 +1849,10 @@ def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: s
         entry = hc.light_entry(hc.load_light(directory), cls)
         if entry is None and fmt:
             entry = dict(_FMT_LIGHT_ENTRY)  # nothing learned yet: rustfmt is small by nature
+        # go/npx with no qualifying learned entry: a static one, under its own cap (tool runs).
+        tool = entry is None and not fmt and hc.tool_light_entry(cls) is not None
+        if tool:
+            entry = hc.tool_light_entry(cls)
         if entry is None:
             return False
         p = hc.probe()
@@ -1852,10 +1865,14 @@ def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: s
         light_dir = directory / "light"
         with Mutex(directory):
             light_dir.mkdir(parents=True, exist_ok=True)
-            if len(_entries(light_dir)) >= hc.light_max():
+            runs = _entries(light_dir)
+            n_tool = sum(1 for _, r in runs if r.get("tool"))
+            if (n_tool >= hc.light_tool_max() if tool
+                    else len(runs) - n_tool >= hc.light_max()):
                 return False
             (light_dir / str(os.getpid())).write_text(
-                json.dumps({"pid": os.getpid(), "ctime": rec.get("ctime"), "cls": cls}),
+                json.dumps({"pid": os.getpid(), "ctime": rec.get("ctime"), "cls": cls,
+                            "tool": tool}),
                 encoding="utf-8")
         return True
     except Exception:
