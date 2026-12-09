@@ -5,7 +5,8 @@
 //! with no report and no live run. The driver calls [`record_done_from_file`] for such a node: a file
 //! that parses as a valid `done` report is recorded through `close::close_node`, the same path
 //! `node_close` takes (so the same validation), and the gate starts. Anything else is `Ok(false)`
-//! and the caller falls through to the rescue and the owner decision.
+//! and the caller falls through to the rescue and the owner decision. A `split` file (status
+//! `done`) goes the same path: the close path records it for a top node whose branch has a child.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -57,7 +58,9 @@ pub(super) async fn record_done_from_file(
         return Ok(false);
     };
     let parsed = parse_report(&text);
-    if parsed.status != "done" || parsed.outcome != "done" {
+    // A `split` file is the report of a top node that handed its work to children (ticket #787):
+    // the close path records it only while the branch has a child, and refuses it otherwise.
+    if parsed.status != "done" || !matches!(parsed.outcome.as_str(), "done" | "split") {
         return Ok(false);
     }
     if written_before_latest_launch(pool, node_id, &file).await? {
@@ -264,6 +267,41 @@ mod tests {
             f.write(&report(&f.leaf, outcome));
             assert!(!f.go().await, "{outcome}");
         }
+        assert!(f.recorded().await.is_empty());
+    }
+
+    /// An orchestrator's `split` report, as a top node that handed its work to children writes it.
+    fn split_report(node: &Node) -> String {
+        report(node, "split")
+            .replace("Role: leaf", "Role: orchestrator")
+            .replace("## Files touched\n- a.rs", "## Files touched\nnone")
+    }
+
+    /// Ticket #787: a top node's `split` file is recorded while its branch has a child, so the
+    /// driver sees a report and does not rescue the node.
+    #[tokio::test]
+    async fn a_split_file_of_a_top_node_with_a_child_is_recorded() {
+        let f = fixture().await;
+        let mut job = store::load(&f.pool, JOB).await.unwrap().unwrap();
+        let mut kid = Branch::new("b-x", &[], "core", None);
+        kid.state = "queued".to_owned();
+        kid.parent = Some("b".to_owned());
+        job.manifest.branches.insert("b-x".to_owned(), kid);
+        store::update(&f.pool, &job).await.unwrap();
+        f.write(&split_report(&f.leaf));
+
+        assert!(f.go().await);
+        assert_eq!(f.recorded().await, [("7".to_owned(), "done".to_owned())]);
+        let row = work_nodes::get(&f.pool, &f.leaf.id).await.unwrap();
+        assert_eq!(row.closed_at, None);
+    }
+
+    /// With no child the close path refuses the split, so nothing is recorded.
+    #[tokio::test]
+    async fn a_split_file_of_a_top_node_with_no_child_records_nothing() {
+        let f = fixture().await;
+        f.write(&split_report(&f.leaf));
+        assert!(!f.go().await);
         assert!(f.recorded().await.is_empty());
     }
 
