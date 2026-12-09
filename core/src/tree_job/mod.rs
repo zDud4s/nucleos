@@ -84,6 +84,7 @@ pub mod run_end;
 pub mod self_check;
 pub mod session_wake;
 pub(crate) mod slots;
+mod split_wait;
 mod stale_rollup;
 mod stalled;
 mod standing_answers;
