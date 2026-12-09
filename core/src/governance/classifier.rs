@@ -5419,7 +5419,7 @@ mod tests {
     /// It means the code; `shadow_decisions.policy_digest` covers the policy files.
     ///
     /// 27: a deploy SCRIPT (`./deploy.sh`, `bash deploy.sh`, `npm run deploy`, `make deploy`) is
-    /// push-merge-deploy, so a leaf no longer runs `./deploy.sh` as a confined command.
+    /// push-merge-deploy, so a leaf's `./deploy.sh` is not a confined command.
     #[test]
     fn exposes_current_classifier_version() {
         assert_eq!(CLASSIFIER_VERSION, 27);
