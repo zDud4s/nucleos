@@ -75,24 +75,16 @@ pub(super) async fn older_takes_the_slot(
     if older == 0 {
         return false;
     }
-    // A VIP start competes only for the VIP cap, so only VIP leaves count against it.
+    // A VIP start competes only for the VIP cap, so only VIP leaves count against it. The leaf limit
+    // counts the same capacity-consuming leaves as the global cap, so one count serves both.
     let free = if vip {
         let live = super::slots::project_live_vip_branches(pool, root).await;
-        let leaves = super::budget::live_leaves_elsewhere(
-            jobs.iter()
-                .map(|j| &j.manifest)
-                .filter(|manifest| super::slots::is_vip(manifest)),
-            root,
-            None,
-        );
-        super::slots::vip_cap(root).saturating_sub(live.max(leaves))
+        super::slots::vip_cap(root).saturating_sub(live)
     } else {
         let live = project_live_branches(pool, root).await;
-        let leaves =
-            super::budget::live_leaves_elsewhere(jobs.iter().map(|j| &j.manifest), root, None);
         global_cap(root)
             .saturating_sub(live)
-            .min(super::budget::max_live_leaves(root).saturating_sub(leaves))
+            .min(super::budget::max_live_leaves(root).saturating_sub(live))
     };
     older >= free
 }
