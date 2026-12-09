@@ -1806,6 +1806,12 @@ use crate::{needle}s;"
             if crate::source_scan::module_path(&path).starts_with("route_index/generated/") {
                 continue;
             }
+            // Brain folders' note SQL (`brain_folders/notes.rs` only, not the whole directory):
+            // it writes `owner_notes.folder_id` and reads a note's first line for tree titles and
+            // paths (the brain folders spec, section 5).
+            if crate::source_scan::module_path(&path) == "brain_folders/notes.rs" {
+                continue;
+            }
             // The submodules of this module (`owner_notes/embeddings.rs`, ...) are this module,
             // but only under `core/src`: another crate's `owner_notes/` folder is scanned.
             if is_owner_notes_submodule_file(
@@ -1813,15 +1819,6 @@ use crate::{needle}s;"
                 &built_in.join("src"),
                 &crate::source_scan::module_path(&path),
             ) {
-                continue;
-            }
-            // `brain_folders/notes.rs` (brain-folders spec, section 5) places a note in a folder: it
-            // writes the note's `folder_id` only and reads its first line as the title the owner's
-            // tree shows. That one file, under `core/src` only; the rest of `brain_folders/` is
-            // scanned like any other module.
-            if path.starts_with(built_in.join("src"))
-                && crate::source_scan::module_path(&path) == "brain_folders/notes.rs"
-            {
                 continue;
             }
             // An out-of-line `#[cfg(test)] mod x;` is test code from its first line.
