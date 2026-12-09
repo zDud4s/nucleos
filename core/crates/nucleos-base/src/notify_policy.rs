@@ -6,8 +6,8 @@
 //! This module GUARDS, VALIDATES and OBSERVES the machine-wide rows. It does not resolve the
 //! policy against a feed row. The núcleo resolves it for the channel hub (`channels::routing`
 //! merges these rows with a channel's own overrides and decides what is announced, Telegram's
-//! included). The decision is made where the message is sent, never here, so a filter bug in one channel cannot silence the feed
-//! the shell reads.
+//! included). The decision is made where the message is sent, never here, so a filter bug in one
+//! channel cannot silence the feed the shell reads.
 
 use std::collections::HashSet;
 
@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 /// close; a longer one is accidental input.
 const MAX_SELECTOR_BYTES: usize = 64;
 
-/// The ceiling on rules in one payload. The sidecar rereads the policy every few seconds and the
-/// screen that writes it cannot produce more than a few dozen rows; a payload past this is either
-/// a bug or abuse, and the check costs one line.
+/// The ceiling on rules in one payload. The channel router (`channels::routing`) rereads the
+/// policy on every pass and the screen that writes it cannot produce more than a few dozen rows; a
+/// payload past this is either a bug or abuse, and the check costs one line.
 const MAX_RULES: usize = 500;
 
 /// One rule the owner has set: a family prefix or a kind literal, and whether it may reach a

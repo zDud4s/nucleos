@@ -126,6 +126,7 @@ pub(super) struct CreateJobResponse {
 /// A second job for a project that already has one is a 409, from the unique index.
 pub(super) async fn create_job(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<crate::execution::job::CreateJobRequest>,
 ) -> Result<(StatusCode, Json<CreateJobResponse>), (StatusCode, String)> {
     match crate::governance::autopilot::kill_switch_engaged(&state.pool).await {
@@ -172,8 +173,9 @@ pub(super) async fn create_job(
     )
     .await;
 
+    let voice = stated_voice(&headers);
     let outcome = uncancellable(async move {
-        crate::execution::job::start(
+        let outcome = crate::execution::job::start(
             &state,
             &crate::execution::job::StartRequest {
                 project_id: &request.project_id,
@@ -201,15 +203,20 @@ pub(super) async fn create_job(
                 workflow: request.workflow.as_deref(),
             },
         )
-        .await
+        .await;
+        // Inside the uncancellable block: a dropped request must not leave a voice job unlabelled.
+        // The tick may already have provisioned a node; migration 0396's triggers hand the label to
+        // any run linked before or after this write.
+        if let (true, crate::execution::job::JobStart::Started(job_id)) = (voice, &outcome) {
+            tag_job_voice(&state.pool, *job_id).await;
+        }
+        outcome
     })
     .await
     .map_err(|status| (status, "the job could not be started".to_string()))?;
 
     match outcome {
         crate::execution::job::JobStart::Started(job_id) => {
-            // Known gap: `x-nucleos-origin` is NOT applied here. `start` only inserts the job; its
-            // runs are created later by the job tick, so job runs stay origin NULL.
             Ok((StatusCode::CREATED, Json(CreateJobResponse { job_id })))
         }
         // A 409, not a 500. The reason travels because the two ceilings have different remedies:
@@ -229,6 +236,29 @@ pub(super) async fn create_job(
             StatusCode::INTERNAL_SERVER_ERROR,
             "the job was created and could not be provisioned; it has been retired".to_string(),
         )),
+    }
+}
+
+/// Whether the request said it came from the voice supervisor. Only `voice` counts, as in
+/// `runs::tag_origin`: any other value is ignored, never stored.
+fn stated_voice(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(crate::execution::runs::ORIGIN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        == Some(crate::assistant_types::Origin::Voice.as_wire())
+}
+
+/// Labels job `job_id` voice; a job that already carries an origin keeps it. A failed write is
+/// logged, not returned: the job exists and runs either way, and refusing it would only make the
+/// supervisor retry into the one-job-per-project 409.
+async fn tag_job_voice(pool: &sqlx::SqlitePool, job_id: i64) {
+    let written = sqlx::query("UPDATE jobs SET origin = ? WHERE id = ? AND origin IS NULL")
+        .bind(crate::assistant_types::Origin::Voice.as_wire())
+        .bind(job_id)
+        .execute(pool)
+        .await;
+    if let Err(error) = written {
+        tracing::warn!(job_id, %error, "create_job: could not label the job voice");
     }
 }
 
@@ -1107,5 +1137,117 @@ mod tests {
         assert_eq!(value["unlinked"][0]["id"], id);
         assert!(value["resurfaced"].as_array().unwrap().is_empty());
         assert_eq!(value["waiting_proposals"], 0);
+    }
+}
+
+#[cfg(test)]
+mod voice_origin_tests {
+    use super::*;
+
+    async fn pool() -> sqlx::SqlitePool {
+        crate::testdb::fresh_pool().await
+    }
+
+    async fn insert_job(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO jobs (project_id, project_root, status, max_items, created_at) \
+             VALUES ('p', '/r', 'planning', 3, '2026-12-08T00:00:00Z') RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("a job row")
+    }
+
+    async fn insert_run(pool: &sqlx::SqlitePool, job_id: Option<i64>) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO runs (prompt, status, created_at, job_id) \
+             VALUES ('x', 'queued', '2026-12-08T00:00:00Z', ?) RETURNING id",
+        )
+        .bind(job_id)
+        .fetch_one(pool)
+        .await
+        .expect("a run row")
+    }
+
+    async fn run_origin(pool: &sqlx::SqlitePool, id: i64) -> Option<String> {
+        sqlx::query_scalar("SELECT origin FROM runs WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("the run")
+    }
+
+    async fn job_origin(pool: &sqlx::SqlitePool, id: i64) -> Option<String> {
+        sqlx::query_scalar("SELECT origin FROM jobs WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("the job")
+    }
+
+    #[test]
+    fn only_the_voice_header_counts() {
+        let mut headers = axum::http::HeaderMap::new();
+        assert!(!stated_voice(&headers));
+        headers.insert(
+            crate::execution::runs::ORIGIN_HEADER,
+            axum::http::HeaderValue::from_static("shell"),
+        );
+        assert!(!stated_voice(&headers));
+        headers.insert(
+            crate::execution::runs::ORIGIN_HEADER,
+            axum::http::HeaderValue::from_static("voice"),
+        );
+        assert!(stated_voice(&headers));
+    }
+
+    #[tokio::test]
+    async fn a_voice_job_labels_runs_linked_before_and_after_the_label() {
+        let pool = pool().await;
+        let job = insert_job(&pool).await;
+        // The tick won the race: a node exists before `POST /jobs` wrote the label.
+        let early = insert_run(&pool, None).await;
+        sqlx::query("UPDATE runs SET job_id = ? WHERE id = ?")
+            .bind(job)
+            .bind(early)
+            .execute(&pool)
+            .await
+            .expect("link the early run");
+        assert_eq!(run_origin(&pool, early).await, None);
+
+        tag_job_voice(&pool, job).await;
+        assert_eq!(job_origin(&pool, job).await.as_deref(), Some("voice"));
+        assert_eq!(run_origin(&pool, early).await.as_deref(), Some("voice"));
+
+        // A node provisioned after the label: linked by UPDATE, as `runs/create.rs` does.
+        let linked = insert_run(&pool, None).await;
+        sqlx::query("UPDATE runs SET job_id = ? WHERE id = ?")
+            .bind(job)
+            .bind(linked)
+            .execute(&pool)
+            .await
+            .expect("link the later run");
+        assert_eq!(run_origin(&pool, linked).await.as_deref(), Some("voice"));
+
+        // And one inserted with its job id already set.
+        let inserted = insert_run(&pool, Some(job)).await;
+        assert_eq!(run_origin(&pool, inserted).await.as_deref(), Some("voice"));
+    }
+
+    #[tokio::test]
+    async fn an_unlabelled_job_leaves_its_runs_null_and_a_stated_origin_stands() {
+        let pool = pool().await;
+        let job = insert_job(&pool).await;
+        let run = insert_run(&pool, Some(job)).await;
+        assert_eq!(run_origin(&pool, run).await, None);
+
+        sqlx::query("UPDATE jobs SET origin = 'shell' WHERE id = ?")
+            .bind(job)
+            .execute(&pool)
+            .await
+            .expect("label the job");
+        // `tag_job_voice` only fills a NULL.
+        tag_job_voice(&pool, job).await;
+        assert_eq!(job_origin(&pool, job).await.as_deref(), Some("shell"));
     }
 }
