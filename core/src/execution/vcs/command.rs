@@ -56,11 +56,16 @@ pub fn directed_segments(command: &str) -> Vec<DirectedSegment> {
             lost = Some(format!("`{}`", segment.trim()));
             continue;
         }
+        // The directory a `cd`/`-C` names is read from quote-aware words, so `"C:/My Repo"` is one
+        // target and not two; the scans above stay on the plain tokens, where over-reading a quoted
+        // `cd` only ever refuses.
+        let owned_words = quoted_words(segment);
+        let words: Vec<&str> = owned_words.iter().map(String::as_str).collect();
         if moves(first) {
             // A subshell's `cd` does not outlive it, and `shell_segments` splits on the parens
             // without saying where they were — so in a line holding any paren at all, no `cd` is
             // followed. Refusing a line that merely quotes one is the cheap direction to be wrong.
-            let target = match tokens.as_slice() {
+            let target = match words.as_slice() {
                 [_, target] if bare != "popd" && !command.contains(['(', ')']) => {
                     followable_dir(target)
                 }
@@ -76,17 +81,17 @@ pub fn directed_segments(command: &str) -> Vec<DirectedSegment> {
         let mut own_steps = Vec::new();
         let mut parsed = segment.trim().to_owned();
         let mut own_lost = None;
-        if first.eq_ignore_ascii_case("git") && tokens.get(1) == Some(&"-C") {
+        if first.eq_ignore_ascii_case("git") && words.get(1) == Some(&"-C") {
             let mut index = 1;
-            while tokens.get(index) == Some(&"-C") {
-                match tokens.get(index + 1).and_then(|dir| followable_dir(dir)) {
+            while words.get(index) == Some(&"-C") {
+                match words.get(index + 1).and_then(|dir| followable_dir(dir)) {
                     Some(dir) => own_steps.push(dir),
                     None => own_lost = Some(format!("`{}`", segment.trim())),
                 }
                 index += 2;
             }
             parsed = std::iter::once(*first)
-                .chain(tokens.get(index..).unwrap_or(&[]).iter().copied())
+                .chain(words.get(index..).unwrap_or(&[]).iter().copied())
                 .collect::<Vec<_>>()
                 .join(" ");
         }
@@ -136,6 +141,48 @@ fn without_quiet_redirects(segment: &str) -> String {
         tokens.pop();
     }
     tokens.join(" ")
+}
+/// PURE: `segment` split on whitespace outside single or double quotes, each word as typed (its
+/// quotes kept, so `followable_dir` still sees and strips them). `git -C "C:/My Repo" merge x` was
+/// cut at the space, the half path read as unfollowable, and the refusal's own suggested spelling
+/// failed the same way. An unterminated quote runs to the end of the segment and stays refused.
+fn quoted_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = segment.chars();
+    while let Some(character) = chars.next() {
+        // An escaped character is literal outside single quotes: `\"` opens no quote, so it cannot
+        // swallow the words after it (`git branch \"x -D y` must still show its `-D`).
+        if character == '\\' && quote != Some('\'') {
+            current.push(character);
+            current.extend(chars.next());
+            continue;
+        }
+        match quote {
+            Some(open) => {
+                current.push(character);
+                if character == open {
+                    quote = None;
+                }
+            }
+            None if character.is_whitespace() => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            None => {
+                if character == '"' || character == '\'' {
+                    quote = Some(character);
+                }
+                current.push(character);
+            }
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
 }
 /// PURE: a `cd`/`-C` target this reader can follow without a shell, unquoted, or `None`.
 pub(super) fn followable_dir(raw: &str) -> Option<String> {
@@ -499,12 +546,35 @@ pub(super) fn shell_unescaped(word: &str, escapes: &[char]) -> String {
 /// that touch only the caller's own worktree or index, and read-only ones, stay silent. This is a
 /// refusal, not an admission: the caller is told which spelling the queue does read.
 pub fn unqueueable_but_shared(command: &str) -> Option<String> {
+<<<<<<< HEAD
     let raw: Vec<&str> = command.split_whitespace().collect();
     // The segment must BEGIN with git, which separates a command from a mention (segments split on
     // newlines, so a prose line like "git push --force was allowed" would otherwise match). Every
     // word is read as the shell hands it to git, with both shells' escape characters, so
     // `"git" push --force` and `git pu\sh --force` are the same forced push; over-reading only
     // refuses. The program is also tried with its backslashes kept, where they separate a Windows path.
+=======
+    // Quote-aware, so a quoted `-C "C:/My Repo"` is one value for the verb scan to skip: split on
+    // whitespace, `Repo"` stood where the verb is read, matched no arm and the merge was ALLOWED.
+    let owned_raw = quoted_words(command);
+    let raw: Vec<&str> = owned_raw.iter().map(String::as_str).collect();
+    // **The segment must BEGIN with git, and that is what separates a command from a mention.**
+    // Scanning for `git` anywhere inside it is what the first version did, and it refused this
+    // feature's own commit message: segments split on newlines, so that `cd repo` and `git push` on
+    // two lines are judged apart — which also turns a line of prose reading "git push --force was
+    // allowed" into something shaped exactly like a command. Measured, not imagined: the commit
+    // could not be written, and neither could the probe that found it.
+    //
+    // Requiring the program first costs nothing real. `cd x && git push` has already become two
+    // segments by the time it arrives here, and the second begins with git. What it stops is every
+    // quoted and narrated occurrence — most of them, in a repository whose commit messages argue
+    // about git commands for a living.
+    //
+    // Every word is read as the shell hands it to git, with both shells' escape characters:
+    // `"git" push --force`, `git pu\sh --force` and ``git pu`sh --force`` are the same forced push,
+    // and read raw they matched no arm and were allowed. Over-reading here only ever refuses. The program is
+    // also tried with its backslashes kept, because there they separate a Windows path, not escape.
+>>>>>>> tree/spec-3560f79cd362-r1-42a8881d/w5-hooks
     let first = raw.first()?;
     let names_git = |word: &str| {
         let path = word.replace('\\', "/");

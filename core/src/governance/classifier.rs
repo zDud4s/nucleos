@@ -40,7 +40,7 @@ use self::verify_client::*;
 use self::write_guards::*;
 pub use self::write_guards::{heavy_wrapper_arguments, path_has_suffix, split_first_token};
 
-pub const CLASSIFIER_VERSION: u32 = 26;
+pub const CLASSIFIER_VERSION: u32 = 27;
 
 /// Tools that change nothing outside the session: they bring information in, or move the agent's own
 /// bookkeeping.
@@ -1159,6 +1159,160 @@ fn unrecognized_reason() -> String {
     "unrecognized shell commands and code execution require approval. Allowed instead: read with Read/Grep/Glob, change files with Edit/Write (not `sed -i`, `tee` or redirects), and leave builds and tests beyond the allowed list to the gate.".to_owned()
 }
 
+<<<<<<< HEAD
+=======
+/// PURE: whether `text`, or any simple command inside it, has an approval command word (`deploy`,
+/// `git tag`) as its COMMAND WORD. See `names_approval_command_word`.
+fn runs_an_approval_command_word(text: &str, shell: crate::command_reader::Shell) -> bool {
+    names_approval_command_word(&normalize_command(&strip_fd_duplications(text)))
+        || crate::command_reader::segments(text, shell)
+            .iter()
+            .any(|piece| {
+                names_approval_command_word(&normalize_command(&strip_fd_duplications(piece)))
+            })
+}
+
+/// PURE: whether one normalized simple command runs `deploy` or `git tag`. The program is the first
+/// word after leading `NAME=value` assignments, so `grep deploy x` and `echo deploy` do not match,
+/// and `git -C dir tag v1` does. A deploy SCRIPT is a deploy too (spec D2, AC26): `./deploy.sh`,
+/// `bash scripts/deploy.sh`, `npm run deploy`, `yarn deploy:prod`, `make deploy`.
+fn names_approval_command_word(normalized: &str) -> bool {
+    let mut words = normalized
+        .split(' ')
+        .skip_while(|w| w.contains('=') && !w.starts_with('-'));
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let mut operands = words
+        .clone()
+        .filter(|w| !w.starts_with('-'))
+        .map(|w| w.trim_matches(['"', '\'']));
+    match program_name(first) {
+        "deploy" => true,
+        // A package script or a build target named `deploy` (`deploy:prod` is the npm convention).
+        "npm" | "pnpm" | "yarn" | "bun" | "make" | "just" => operands
+            .find(|w| !matches!(*w, "run" | "run-script"))
+            .is_some_and(|w| w == "deploy" || w.starts_with("deploy:")),
+        // An interpreter handed a deploy script: its first operand is the program that runs.
+        "sh" | "bash" | "zsh" | "pwsh" | "powershell" | "python" | "python3" | "node" => {
+            operands.next().is_some_and(is_deploy_script)
+        }
+        "git" => {
+            while let Some(word) = words.next() {
+                if matches!(word, "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+                    words.next();
+                } else if !word.starts_with('-') {
+                    return word == "tag";
+                }
+            }
+            false
+        }
+        _ => is_deploy_script(first),
+    }
+}
+
+/// PURE: whether a word names a script file called `deploy` (`./deploy.sh`, `scripts\deploy.ps1`).
+/// The extension is required, so the bare `deploy` program stays the arm above.
+fn is_deploy_script(word: &str) -> bool {
+    program_name(word)
+        .split_once('.')
+        .is_some_and(|(stem, _)| stem == "deploy")
+}
+
+/// Whether `command` is exactly `nucleos-core --verify-ticket <digits>` or `nucleos-core --verify`,
+/// each optionally followed by `--verify-wait <digits>` (and the `=` spellings of both flags).
+///
+/// Both ask the RUNNING daemon about a worktree or an existing ticket and print its verdict: they
+/// never start a daemon, never submit anything the daemon would not accept from the session's own
+/// worktree, and write nothing. Every other word after `nucleos-core` (`--land`, `--set-*`, a
+/// second flag, a path) is left to the rest of the classifier, which asks a person.
+///
+/// The program word is the bare `nucleos-core` or the full path of THIS daemon's own executable
+/// (`std::env::current_exe`), which is what the IDE box's `wait_with` names because the binary is
+/// not on PATH; a double-quoted path may hold spaces. Any other path, even to a file with the same
+/// name, is not the daemon and is left to the rest of the classifier.
+///
+/// `command` is the normalized (lower-cased) segment and `raw` the same segment as written: the
+/// flags are read from the first, but a path is compared as written, since only Windows folds case.
+fn is_verify_client_call(command: &str, raw: &str) -> bool {
+    fn digits(text: &str) -> bool {
+        !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+    }
+    // The words below are decoded by `flag_words`, and the allow side never trusts a decoded
+    // `$'...'` or `$"..."` word: refused here too, not only by the caller's shape guard.
+    if has_ansi_c_or_locale_quote(command) || has_ansi_c_or_locale_quote(raw) {
+        return false;
+    }
+    // PowerShell runs a quoted path with its call operator: `& "C:/x/nucleos-core.exe" --verify`.
+    let command = command.trim_start().strip_prefix("& ").unwrap_or(command);
+    let raw = raw.trim_start().strip_prefix("& ").unwrap_or(raw);
+    let Some((program, arguments)) = split_program(command) else {
+        return false;
+    };
+    let named_as_written = split_program(raw).is_some_and(|(word, _)| {
+        is_daemon_exe(&word)
+            || word
+                .replace('\\', "/")
+                .eq_ignore_ascii_case("c:/nucleos-dev/run/nucleos-core.exe")
+    });
+    if program != "nucleos-core" && !named_as_written {
+        return false;
+    }
+    let words = flag_words(arguments);
+    let mut rest: &[String] = &words;
+    // The command proper: `--verify` (optionally `--full`), `--verify-ticket <n>` or
+    // `--verify-ticket=<n>`.
+    rest = match rest {
+        [flag, full, tail @ ..] if flag == "--verify" && full == "--full" => tail,
+        [flag, tail @ ..] if flag == "--verify" => tail,
+        [flag, id, tail @ ..] if flag == "--verify-ticket" && digits(id) => tail,
+        [flag, tail @ ..] if flag.strip_prefix("--verify-ticket=").is_some_and(digits) => tail,
+        _ => return false,
+    };
+    // An optional wait limit, then nothing.
+    match rest {
+        [] => true,
+        [flag, secs] => flag == "--verify-wait" && digits(secs),
+        [flag] => flag.strip_prefix("--verify-wait=").is_some_and(digits),
+        _ => false,
+    }
+}
+
+/// PURE: the program word of `command` and the text after it. A word opening with a quote ends at
+/// the next one of the same kind and must be followed by a space or the end; its backslashes are
+/// kept as written, which `flag_words` would have eaten as escapes.
+fn split_program(command: &str) -> Option<(String, &str)> {
+    let command = command.trim_start();
+    if let Some(quote @ ('"' | '\'')) = command.chars().next() {
+        let quoted = &command[1..];
+        let end = quoted.find(quote)?;
+        let rest = &quoted[end + 1..];
+        if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+            return None;
+        }
+        return Some((quoted[..end].to_owned(), rest));
+    }
+    let end = command.find(char::is_whitespace).unwrap_or(command.len());
+    Some((command[..end].to_owned(), &command[end..]))
+}
+
+/// Whether `program`, as written in the command, names the running daemon's own executable.
+fn is_daemon_exe(program: &str) -> bool {
+    std::env::current_exe().is_ok_and(|exe| same_executable(program, &exe.to_string_lossy()))
+}
+
+/// PURE: `program` is the path `exe`. Windows compares without case and with `/` for `\`, as the
+/// file system does; elsewhere the paths must be identical, so a case-variant is not accepted.
+fn same_executable(program: &str, exe: &str) -> bool {
+    if cfg!(windows) {
+        let fold = |path: &str| path.replace('\\', "/").to_ascii_lowercase();
+        !program.is_empty() && fold(program) == fold(exe)
+    } else {
+        !program.is_empty() && program == exe
+    }
+}
+
+>>>>>>> tree/spec-3560f79cd362-r1-42a8881d/w5-hooks
 fn classify_segment(
     segment: &str,
     cwd: Option<&Path>,
@@ -2916,9 +3070,16 @@ mod tests {
             "grep deploy notes.md",
             "echo deploy",
             "git commit -m \"fix deploy\"",
-            "./deploy.sh",
+            "grep deploy docs/x.md",
+            "cat deploy.sh",
             "git log --oneline",
             "echo git tag",
+            "npm test",
+            "npm run build",
+            "yarn add deployer",
+            "python -m pytest",
+            "make",
+            "./deployer.sh",
         ] {
             let got = classify("Bash", &json!({"command": command}), None);
             assert_ne!(got.action_class, "push-merge-deploy", "{command}");
@@ -2928,7 +3089,49 @@ mod tests {
         assert!(!names_approval_command_word(""));
     }
 
+<<<<<<< HEAD
     /// `package.json` is guarded like `Cargo.toml`, in every tool that writes.
+=======
+    /// D2 / AC26: a deploy SCRIPT runs a deploy whatever spelling launches it, and a tree leaf may
+    /// not run it as a confined command just because `./deploy.sh` points inside its worktree.
+    #[test]
+    fn a_deploy_script_is_still_push_merge_deploy() {
+        let worktree = Path::new("C:/work/repo");
+        for command in [
+            "./deploy.sh",
+            "scripts/deploy.sh prod",
+            "bash ./deploy.sh",
+            "sh -x scripts/deploy.sh",
+            "pwsh -File deploy.ps1",
+            "python deploy.py",
+            "npm run deploy",
+            "npm run-script deploy:prod",
+            "pnpm deploy",
+            "yarn deploy:staging",
+            "make deploy",
+            "just deploy",
+            "cargo test && ./deploy.sh",
+            "FOO=1 ./deploy.sh",
+        ] {
+            for unrecognized in [Unrecognized::AsksAPerson, Unrecognized::MayBeConfined] {
+                assert_classification(
+                    super::classify(
+                        "Bash",
+                        &json!({ "command": command }),
+                        Some(worktree),
+                        &crate::integrations::github::Policy::empty(),
+                        &shell_rules(&[], &[]),
+                        unrecognized,
+                    ),
+                    "pending_approval",
+                    "push-merge-deploy",
+                );
+            }
+        }
+    }
+
+    /// D4: `package.json` stays guarded like `Cargo.toml`, in every tool that writes.
+>>>>>>> tree/spec-3560f79cd362-r1-42a8881d/w5-hooks
     #[test]
     fn package_json_is_guarded_for_every_writing_tool() {
         let cwd = Some(Path::new(r"C:\work\repo"));
@@ -2941,12 +3144,49 @@ mod tests {
         }
     }
 
+<<<<<<< HEAD
     /// Every refusal of an unrecognized line says what to do instead, naming only tools a worktree
     /// run always has.
+=======
+    /// D4 / AC26: a tree leaf (the `MayBeConfined` caller) runs `npm test` and `npx vitest run`
+    /// while a write to `package.json` still asks: running the tests is not editing the manifest.
+    #[test]
+    fn a_leaf_runs_the_js_tests_while_package_json_stays_guarded() {
+        let worktree = Path::new("C:/work/repo");
+        let leaf = |tool: &str, input: serde_json::Value| {
+            super::classify(
+                tool,
+                &input,
+                Some(worktree),
+                &crate::integrations::github::Policy::empty(),
+                &shell_rules(&[], &[]),
+                Unrecognized::MayBeConfined,
+            )
+        };
+        for command in ["npm test", "npx vitest run", "npx vitest run src/a.test.ts"] {
+            assert_classification(
+                leaf("Bash", json!({ "command": command })),
+                "allow",
+                "read-local",
+            );
+        }
+        for (tool, path) in [("Edit", "package.json"), ("Write", "Cargo.toml")] {
+            assert_classification(
+                leaf(tool, json!({ "file_path": path })),
+                "pending_approval",
+                "executes-on-next-command",
+            );
+        }
+    }
+
+    /// D1: every refusal of an unrecognized line says what to do instead, and names only tools a
+    /// worktree run always has.
+>>>>>>> tree/spec-3560f79cd362-r1-42a8881d/w5-hooks
     #[test]
     fn an_unrecognized_refusal_names_the_allowed_alternative() {
         for (command, alternative) in [
             ("pip install requests", "Allowed instead"),
+            ("sed -i 's/a/b/' f", "Edit/Write"),
             ("PATH=/x ls", "Do not set PATH"),
             ("LD_PRELOAD=/x ls", "Run without it"),
         ] {
@@ -3646,7 +3886,7 @@ mod tests {
         assert_classification(
             classify(
                 "Bash",
-                &json!({"command": "cargo test && ./deploy.sh"}),
+                &json!({"command": "cargo test && ./frobnicate.sh"}),
                 None,
             ),
             "pending_approval",
@@ -5337,12 +5577,93 @@ mod tests {
         }
     }
 
+<<<<<<< HEAD
     /// Bumped once per policy change. The version is stamped onto every `shadow_decisions` row, so
     /// it is the only thing that tells two differently-classified decisions apart after the fact.
     /// It means the code; `shadow_decisions.policy_digest` covers the policy files.
+=======
+    /// Bumped once per policy change: 3 widened the allow list, 4 made the classifier read a line
+    /// as the sequence it is, 5 stopped counting a stream join as a file write and let `echo`/`test`
+    /// through, 6 let `mkdir` place a directory inside the workspace, 7 let the agent read a skill
+    /// and stopped it writing one, 8 took the git subcommands that cannot mutate as a group, 9
+    /// stopped counting output thrown at the null device as a file write, 10 gave the classifier
+    /// a fourth argument and a class to go with it — `github-read`, the first verdict in this
+    /// file that a person's own file decides, 11 stopped the guards reading a quoted separator as
+    /// a separator, took the text filters and three more read-only `git` subcommands into the safe
+    /// list, and added `confined-to-workspace` — the first class whose verdict depends on WHO asked
+    /// for the work, since it is offered only to an unattended node of a job the owner commissioned,
+    /// and 12 gave a project's alçada a second dimension — a tool name — so that `deny` can now name
+    /// a PATH an `Edit` or a `Write` may not touch here, where before it could only name a
+    /// command, and 13 admitted `NotebookEdit` to `WRITE_TOOLS` — the first bump on this list
+    /// that ALLOWS more than the version before it at the same rung, since an in-workspace
+    /// notebook write used to ask and now does not. Narrated that way deliberately: read as a
+    /// tightening it would be read wrong. What made it safe to make was `written_path` landing
+    /// in the same commit, so the workspace boundary and the self-governing guards find a
+    /// `notebook_path` where they would otherwise have found no path at all and waved the
+    /// write through. 14 followed this machine's settings to `~/.nucleos/`: a write to any of the
+    /// nine files there or in their old `.ai/`, or to anything under a home-spelled `.nucleos/`,
+    /// is a `self-governing-file`, and no project `allow` or workspace confinement widens a shell
+    /// command that names one — a tightening only. 15 followed each project's own state there too:
+    /// `autopilot.yaml` and `workflows.yaml` under any `.nucleos/projects/<id>/`, however that
+    /// directory is rooted, and the old `.ai/workflows.yaml` a startup migration then copied from,
+    /// are `self-governing-file` — a tightening only. (A home-spelled path was already refused by
+    /// 14; what 15 adds is the absolute spelling and the legacy pins file.) 16 adds the onboarding
+    /// marker, `onboarded.yaml`, to that set: it is what lets a project be activated at all, so an
+    /// agent writing its own is an agent onboarding itself — a tightening only. 17 adds the
+    /// materialization record, `materialized.yaml`, and the per-worktree records under
+    /// `materialized/`: rewriting one is how an agent would make the next materialization overwrite
+    /// a file a person edited — a tightening only. 18 (spec A D13, 2026-09-27) adds the agent's own
+    /// session tools — `ToolSearch`, `ScheduleWakeup`, `TaskCreate`/`TaskUpdate`/`TaskList`/
+    /// `TaskGet` — to `READ_LOCAL_TOOLS`: they change nothing outside the session, exactly like
+    /// `TodoWrite` beside them, and were parking autonomous runs. 19 (spec A D13, 2026-09-27) admits
+    /// the shell reads that still parked a run on the daemon's own ledger — `git stash list`/`show`,
+    /// `cygpath`, `which`, `npm root`, `diff`, `comm`, `tasklist`, `git --version`/`version` — and,
+    /// under PowerShell only, the output shapers `Select-Object`/`Sort-Object`/`Format-*`/`ft`/`fl`
+    /// with no script block, subexpression, variable or splat in them; `git stash list` was pinned
+    /// pending since the porcelain-not-spelling decision above and is reversed here, the one case in
+    /// this list that is a loosening on a name rather than a plain addition. 21 (2026-10-14) admits
+    /// read-only spellings by grammar: `uniq` with one operand at most, `git branch` in list mode,
+    /// `git -C <dir>` reads where `<dir>` lands inside the workspace, `sed -n` print scripts with
+    /// several addresses and regex ranges, pattern-only `awk` programs, and under PowerShell only
+    /// `Test-Path`/`Get-ChildItem`/`Select-String` with literal arguments and a bare string. It
+    /// also stops reading a QUOTED `'-i'` after a `sed -n` script as a file name, which is a
+    /// tightening. (20 went unnarrated.) 22 (2026-10-15) reads POSIX lines with brush-parser into
+    /// simple commands: substitutions, loop and branch bodies and subshells are judged command by
+    /// command where they used to ask whole, and an assigned literal is spelled out by scope inside
+    /// an area; eval, source, functions, case, process substitution and `[[ ]]` still ask. A
+    /// loosening on shape, not on any rule. 23 (2026-10-17) stops guarding the old `.ai/` copies —
+    /// `.ai/autopilot.yaml`, `.ai/workflows.yaml` and the nine `.ai/<setting>` files — because the
+    /// daemon no longer reads or migrates anything from `.ai/`, so a write there decides nothing (a
+    /// loosening on names nothing reads), and guards a project's ejected workflow copies under
+    /// `.nucleos/workflows/` the way `.claude/skills/` is guarded, since those are what every new
+    /// worktree is given (a tightening). 24 (settings in the database, 2026-10-11) adds the
+    /// `nucleos-data` hard deny: an agent's shell line, write or `Read`/`Grep`/`Glob` that reaches
+    /// the daemon's data directory or its SQLite database, and an agent running
+    /// `--settings-reset`/`--settings-rollback` — a tightening only.
+    /// The
+    /// version is stamped onto every `shadow_decisions` row, so it is the only thing that tells two
+    /// differently-classified decisions apart after the fact — leaving it at 2 would have made the
+    /// night of 2026-08-08 and everything after it look alike.
+    ///
+    /// **9 went unnarrated for a release**, which is how a list that exists to be read fails: the
+    /// constant moved, the test moved with it, and the sentence saying what moved did not. It is
+    /// written above now, a version late.
+    ///
+    /// And from 10 the number stops being enough on its own. Two machines on version 10 can decide
+    /// a `gh` line differently, because that policy lives in a file — which is what
+    /// `shadow_decisions.policy_digest` is for. This constant goes on meaning THE CODE.
+    ///
+    /// 25: `deploy` and `git tag` match as the command word, `npm test` and `npx vitest run` are
+    /// allowed, a run's own task tools are allowed, and refusals name their alternative.
+    /// 26: a leaf's shell edits inside its own worktree, `cd` elsewhere followed by pure reads,
+    /// `git merge` in the worktree, `date`/`gofmt -l`/`sed -n`/`git -C` reads, new branches, the
+    /// task tools and the `--verify --full` client are allowed.
+    /// 27: a deploy SCRIPT (`./deploy.sh`, `bash deploy.sh`, `npm run deploy`, `make deploy`) is
+    /// push-merge-deploy, so a leaf no longer runs `./deploy.sh` as a confined command.
+>>>>>>> tree/spec-3560f79cd362-r1-42a8881d/w5-hooks
     #[test]
     fn exposes_current_classifier_version() {
-        assert_eq!(CLASSIFIER_VERSION, 26);
+        assert_eq!(CLASSIFIER_VERSION, 27);
     }
 
     /// `(decision, action_class)` of a Bash line, with the cwd every test in this group uses.
