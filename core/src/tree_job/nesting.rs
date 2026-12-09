@@ -248,14 +248,16 @@ pub fn merge_target(manifest: &Manifest, branch: &str) -> Result<String, String>
 }
 
 /// The parent's git branch for `child`. A parent parked waiting for this very child still takes it:
-/// the child is what ends the wait, so it starts from and merges into the parent's branch.
+/// the child is what ends the wait, so it starts from and merges into the parent's branch. So does
+/// one parked waiting for a dead child (`engine::parent_takes_child`); the route has pointed the
+/// wait at the replacement by now, so the manifest alone decides here.
 fn live_parent_ref(manifest: &Manifest, parent: &str, child: &str) -> Result<String, String> {
     let Some(found) = manifest.branches.get(parent) else {
         return Err(format!("parent branch {parent} is not in this tree"));
     };
     if found.state == "dropped"
         || (found.state == "parked"
-            && !super::engine::parent_waits_for_child(manifest, parent, child))
+            && !super::engine::parent_takes_child(manifest, parent, child, true))
     {
         return Err(format!(
             "parent branch {parent} is {}: its children merge nowhere",

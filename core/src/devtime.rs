@@ -26,9 +26,13 @@ pub mod map;
 pub mod parse;
 pub mod precision;
 pub mod rules;
+mod scan;
 pub mod store;
 pub mod unexplained;
 mod walk;
+
+pub use scan::path_key;
+use scan::{is_unchanged, mtime_text};
 
 use crate::config::DevtimeConfig;
 use crate::devtime::actions as devtime_actions;
@@ -94,23 +98,6 @@ impl From<sqlx::Error> for Fail {
     fn from(error: sqlx::Error) -> Self {
         Fail::Db(error)
     }
-}
-
-/// The key a transcript is stored under in `devtime_files`.
-pub fn path_key(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-fn mtime_text(time: SystemTime) -> String {
-    chrono::DateTime::<chrono::Utc>::from(time)
-        .format("%Y-%m-%dT%H:%M:%S%.9fZ")
-        .to_string()
-}
-
-/// True when the stored state says this transcript was fully ingested at exactly this size and
-/// mtime, so nothing in it can have changed since.
-fn is_unchanged(state: &devtime_store::FileState, size: i64, mtime: &str) -> bool {
-    state.status == "ok" && state.size == size && state.mtime.as_deref() == Some(mtime)
 }
 
 // ---- reading ---------------------------------------------------------------------------------

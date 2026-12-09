@@ -130,6 +130,9 @@ tests:
         - scripts/test_begin_invariants.py
         - scripts/check-landing-branch-literal.py
         - scripts/test-check-landing-branch-literal.py
+        # The offline database measurement script and its hermetic test.
+        - scripts/db_measure.py
+        - scripts/tests/test_db_measure.py
       reads:
         - core/
         - sidecars/
@@ -197,6 +200,9 @@ tests:
         - scripts/test_begin_invariants.py
         - scripts/check-landing-branch-literal.py
         - scripts/test-check-landing-branch-literal.py
+        # The offline database measurement script and its hermetic test.
+        - scripts/db_measure.py
+        - scripts/tests/test_db_measure.py
       command: bash scripts/gates.sh hooks
     broker:
       # The machine-wide build broker, its classifier and hook, and their tests.
