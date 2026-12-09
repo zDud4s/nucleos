@@ -1,12 +1,21 @@
-//! Which self-governing paths an owner-approved ticket may open (#483): files under a
-//! `.claude/skills/` or `.claude/agents/` directory, and nothing else.
+//! Which paths an owner-approved ticket may open (#483): files under a `.claude/skills/`,
+//! `.claude/agents/` or `.claude/hooks/` directory, `nucleos.tests.yaml` and
+//! `core/hooks/ask_daemon.py`, and nothing else.
 
 use super::write_guards::{
     names_machine_settings, targets_file_that_runs_on_next_command, writes_outside_cwd,
 };
 use super::*;
 
-const APPROVABLE_DIRS: [&str; 2] = [".claude/skills/", ".claude/agents/"];
+const APPROVABLE_DIRS: [&str; 3] = [".claude/skills/", ".claude/agents/", ".claude/hooks/"];
+
+const TEST_MAP: &str = "nucleos.tests.yaml";
+
+/// The source of the hook; its `.claude/hooks/` copy must stay byte-equal to it.
+const HOOK_SOURCE: &str = "core/hooks/ask_daemon.py";
+
+/// Where state and never-committed material (memory, decisions, plans, specs) live.
+const NEVER_APPROVABLE_SEGMENTS: [&str; 2] = [".nucleos", ".ai"];
 
 /// PURE: `relative` (worktree-root relative) in the classifier's normal form, when it is a path the
 /// owner may approve; `None` for anything else, including absolute and climbing paths.
@@ -15,7 +24,11 @@ pub fn approvable_relative_path(relative: &str) -> Option<String> {
         return None;
     }
     let normalized = normalize_path(relative, None);
-    if normalized.contains(':') || normalized.split('/').any(|part| part == "..") {
+    if normalized.contains(':')
+        || normalized.split('/').any(|part| {
+            part == ".." || NEVER_APPROVABLE_SEGMENTS.contains(&fold_for_match(part).as_str())
+        })
+    {
         return None;
     }
     let folded = fold_for_match(&normalized);
@@ -25,8 +38,11 @@ pub fn approvable_relative_path(relative: &str) -> Option<String> {
         .any(|dir| !APPROVABLE_DIRS.contains(dir) && under(dir))
         || SELF_GOVERNING_FILES
             .iter()
-            .any(|file| path_has_suffix(&folded, file));
-    if !APPROVABLE_DIRS.iter().any(|dir| under(dir))
+            .any(|file| *file != TEST_MAP && path_has_suffix(&folded, file));
+    let listed = APPROVABLE_DIRS.iter().any(|dir| under(dir))
+        || path_has_suffix(&folded, TEST_MAP)
+        || folded == HOOK_SOURCE;
+    if !listed
         || guarded_otherwise
         || names_machine_settings(&normalized)
         || targets_file_that_runs_on_next_command(
@@ -65,8 +81,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_skill_and_agent_files_are_approvable() {
+    fn only_the_listed_files_are_approvable() {
         for path in [
+            ".claude/hooks/ask_daemon.py",
+            "core/hooks/ask_daemon.py",
+            "nucleos.tests.yaml",
             ".claude/skills/x/SKILL.md",
             ".claude\\agents\\wf-leaf.md",
             "core/assets/nucleos-dev/.claude/skills/x/SKILL.md",
@@ -75,10 +94,22 @@ mod tests {
         }
         for path in [
             ".claude/settings.json",
-            ".claude/hooks/a.py",
+            ".claude/settings.local.json",
+            ".claude/commands/x.md",
+            ".nucleos/workflows/x.md",
+            ".nucleos/projects/p/memory.md",
+            ".nucleos/projects/p/decisions.md",
+            ".nucleos/projects/p/plans/x.md",
+            ".ai/specs/x.md",
+            "memory.md",
+            "decisions.md",
+            "plans/x.md",
+            "docs/specs/x.md",
+            "core/hooks/stop_timer.py",
+            ".claude/hooks/conftest.py",
             ".claude/skills/../settings.json",
             "../.claude/skills/x/SKILL.md",
-            ".claude/skills/x/.claude/hooks/a.py",
+            ".claude/skills/x/.claude/commands/a.md",
             ".claude/skills/x/package.json",
             ".agents/skills/x/SKILL.md",
             "C:/work/repo/.claude/skills/x",
