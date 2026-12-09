@@ -1377,34 +1377,54 @@ mod tests {
         (HOSTED_TOOLS, "a hosted turn"),
     ];
 
-    /// The dispatch in `LocalToolBox::call` is a second list of names beside the three above, and
-    /// two lists that must agree are two lists that will not. This is what makes them agree: a tool
-    /// offered to anybody and forgotten in the match fails here rather than at runtime, where it
-    /// would look like the model choosing badly.
-    #[tokio::test]
-    async fn every_offered_tool_can_be_dispatched() {
-        use crate::models::local_agent::ToolBox;
-
-        let pool = { crate::testdb::fresh_shared_pool().await };
-
+    /// The dispatch in `LocalToolBox::call` (`LOCAL_DISPATCH`) is a second list of names beside the
+    /// offered ones, and two lists that must agree are two lists that will not. This is what makes
+    /// them agree: a tool offered to anybody and missing from the dispatch table fails here rather
+    /// than at runtime, where it would look like the model choosing badly.
+    ///
+    /// Pure, with no box and no network: `call` answers "has no local dispatch" exactly when
+    /// `local_tool` answers `None` (and the match on `LocalTool` is exhaustive), so asking
+    /// `local_tool` is the same check as calling every tool against a dead port.
+    #[test]
+    fn every_offered_tool_can_be_dispatched() {
         for (list, audience) in EVERY_OFFERED_LIST {
-            // Pointed at a port nothing listens on: a dispatched call fails to CONNECT, which is a
-            // different error from "no local dispatch" and is what tells the two apart without a
-            // daemon. Built per list because `allowed` is what `call` refuses an unoffered name by.
-            let toolbox = LocalToolBox::with_tools(
-                "http://127.0.0.1:1".to_string(),
-                "unused".to_string(),
-                pool.clone(),
-                list,
-            );
             for name in *list {
-                let answer = toolbox.call(name, &serde_json::json!({})).await;
                 assert!(
-                    !answer.text.contains("has no local dispatch"),
+                    local_tool(name).is_some(),
                     "{name} is offered to {audience} and has no arm in LocalToolBox::call"
                 );
             }
         }
+        // The loadout doors are offered through `granted`, not through any list above.
+        for name in BOX_ONLY_TOOLS {
+            assert!(
+                local_tool(name).is_some(),
+                "{name} is a loadout door and has no arm in LocalToolBox::call"
+            );
+        }
+    }
+
+    /// `call` still answers an unknown name with "has no local dispatch": the table above is what
+    /// `call` consults, not a parallel list.
+    #[tokio::test]
+    async fn a_name_outside_the_dispatch_table_has_no_local_dispatch() {
+        use crate::models::local_agent::ToolBox;
+
+        const UNDISPATCHED: &[&str] = &["no_such_tool"];
+        assert!(local_tool("no_such_tool").is_none());
+        let pool = crate::testdb::fresh_shared_pool().await;
+        let toolbox = LocalToolBox::with_tools(
+            "http://127.0.0.1:1".to_string(),
+            "unused".to_string(),
+            pool,
+            UNDISPATCHED,
+        );
+        let answer = toolbox.call("no_such_tool", &serde_json::json!({})).await;
+        assert!(
+            answer.text.contains("no_such_tool has no local dispatch"),
+            "{}",
+            answer.text
+        );
     }
 
     /// The names a local box advertises, read from its schemas the way a model reads them.
