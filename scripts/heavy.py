@@ -77,6 +77,14 @@ NUCLEOS_HEAVY_MIN_FREE_GB (default 30, 0 = off; default 0 when NUCLEOS_HEAVY_TD_
 free-space floor of the target-dir pool. Before cargo runs in a leased slot, below the floor the
 broker reclaims incremental dirs, then whole free slots (see heavy_disk.py), and builds anyway.
 
+Light lane: while the budget is full, a class that light.json (heavy_cost.build_light) learned as
+small starts without a token, as `light/<pid>`, at most NUCLEOS_HEAVY_LIGHT_MAX (default 2) at
+once, if the live probe has room for it (`light_fits`). Cargo never takes it, except `cargo fmt`
+(static entry); warm runs never do. `go test`/`go vet` and `npx`/`npm exec` vitest/tsc that have
+no qualifying learned entry use a static one (heavy_cost.tool_light_entry); those records carry
+`"tool": true` and count only against their own cap, NUCLEOS_HEAVY_LIGHT_TOOL_MAX (default 2), so
+they never take the places python/fmt steps use.
+
 Standard library only. Never `os.kill(pid, 0)` on Windows: CPython maps it to
 TerminateProcess.
 """
@@ -1819,8 +1827,9 @@ _FMT_LIGHT_ENTRY = {"n": 0, "mem_mb": 300.0, "run_s": 10.0, "cores": 1.0, "light
 def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: str,
                    warm: bool) -> bool:
     """Start a proven-small class without a token while the budget is full. On True the run
-    is registered in `light/<pid>` (counted against NUCLEOS_HEAVY_LIGHT_MAX, reaped like any
-    holder) and the caller must `release_light` when it ends. Never raises: any doubt is False,
+    is registered in `light/<pid>` (counted against NUCLEOS_HEAVY_LIGHT_MAX, or
+    NUCLEOS_HEAVY_LIGHT_TOOL_MAX for a static go/npx entry; reaped like any holder) and the
+    caller must `release_light` when it ends. Never raises: any doubt is False,
     which leaves the request in the ordinary queue. The light lane is not disk-gated: it only
     runs proven-small, non-build classes, which write little."""
     try:
@@ -1840,6 +1849,10 @@ def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: s
         entry = hc.light_entry(hc.load_light(directory), cls)
         if entry is None and fmt:
             entry = dict(_FMT_LIGHT_ENTRY)  # nothing learned yet: rustfmt is small by nature
+        # go/npx with no qualifying learned entry: a static one, under its own cap (tool runs).
+        tool = entry is None and not fmt and hc.tool_light_entry(cls) is not None
+        if tool:
+            entry = hc.tool_light_entry(cls)
         if entry is None:
             return False
         p = hc.probe()
@@ -1852,10 +1865,14 @@ def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: s
         light_dir = directory / "light"
         with Mutex(directory):
             light_dir.mkdir(parents=True, exist_ok=True)
-            if len(_entries(light_dir)) >= hc.light_max():
+            runs = _entries(light_dir)
+            n_tool = sum(1 for _, r in runs if r.get("tool"))
+            if (n_tool >= hc.light_tool_max() if tool
+                    else len(runs) - n_tool >= hc.light_max()):
                 return False
             (light_dir / str(os.getpid())).write_text(
-                json.dumps({"pid": os.getpid(), "ctime": rec.get("ctime"), "cls": cls}),
+                json.dumps({"pid": os.getpid(), "ctime": rec.get("ctime"), "cls": cls,
+                            "tool": tool}),
                 encoding="utf-8")
         return True
     except Exception:
@@ -3412,10 +3429,16 @@ def pin_sccache_env(env: dict) -> dict:
     """Make every cargo child talk to ONE sccache server with ONE cache. The server is per port
     and takes its dir/size from whichever client starts it first, so jobs that differ in these
     vars (or in the user env they inherit) split the cache. Existing values win (override).
+
+    CARGO_INCREMENTAL=0: the dev profile compiles workspace members incrementally, and sccache
+    refuses every incremental compile (`CannotCache(incremental)` in its log, measured
+    2026-12-09 for nucleos_base). With it off the members become cacheable across target dirs.
+    The value is a constant, so it is byte-identical in every worktree.
     Edits env in place and returns it."""
     env.setdefault("SCCACHE_DIR", str(_dev_home() / "sccache"))
     env.setdefault("SCCACHE_CACHE_SIZE", "10G")
     env.setdefault("SCCACHE_SERVER_PORT", SCCACHE_DEFAULT_PORT)
+    env.setdefault("CARGO_INCREMENTAL", "0")
     return env
 
 
@@ -3642,6 +3665,25 @@ def _rehome(value: str, own: str) -> tuple[str, bool]:
     return _PROFILE_PATH_RE.sub(sub, value), changed
 
 
+REPRO_LINK_ARG = "link-arg=-Wl,--no-insert-timestamp"
+
+
+def with_reproducible_link(flags: list, triple: str) -> list:
+    """`flags` plus `-C link-arg=-Wl,--no-insert-timestamp` for a windows-gnu triple.
+
+    Why: sccache cannot cache proc-macro crates, so each target dir links its own proc-macro
+    DLL. The MinGW linker stamps the build time into the PE header (TimeDateStamp, offset 128
+    here). Measured 2026-12-09: serde_derive's DLL in three target dirs differed in that ONE
+    byte. sccache hashes every `--extern` file, so all crates that use a proc-macro
+    (serde, tokio, sqlx, ...: 53 of 303 units for nucleos-base) missed in every new target
+    dir. Without the stamp the DLL is byte-identical. Same flag as in .cargo/config.toml.
+    Returns a new list. Other triples, or a flag already present, are left as they were."""
+    flags = list(flags)
+    if "windows-gnu" in triple and REPRO_LINK_ARG not in flags:
+        flags += ["-C", REPRO_LINK_ARG]
+    return flags
+
+
 def foreign_profile_env(environ, config_path=None) -> dict:
     """Env overrides for a user-level cargo config that names ANOTHER user's profile.
 
@@ -3667,7 +3709,7 @@ def foreign_profile_env(environ, config_path=None) -> dict:
             if changed:
                 out["CARGO_BUILD_RUSTC_WRAPPER"] = new if Path(new).is_file() else ""
         if not any(k in environ for k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")):
-            for tbl in (cfg.get("target") or {}).values():
+            for triple, tbl in (cfg.get("target") or {}).items():
                 flags = tbl.get("rustflags") if isinstance(tbl, dict) else None
                 if isinstance(flags, str):
                     flags = flags.split()
@@ -3675,7 +3717,10 @@ def foreign_profile_env(environ, config_path=None) -> dict:
                     continue
                 fixed = [_rehome(str(f), own) for f in flags]
                 if any(c for _, c in fixed):
-                    out["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(f for f, _ in fixed)
+                    # This env var replaces every config tier's rustflags, the repo's
+                    # .cargo/config.toml included, so it must carry the repo's flag too.
+                    flags = with_reproducible_link([f for f, _ in fixed], str(triple))
+                    out["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
                     break
         return out
     except Exception:
