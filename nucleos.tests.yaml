@@ -215,6 +215,7 @@ tests:
         - scripts/heavy_disk.py
         - scripts/heavy_fastlane.py
         - scripts/heavy_loadtest.py
+        - scripts/heavy_dedup.py
         - scripts/tree_view.py
         - scripts/broker_view.py
         - scripts/heavy_tests/
@@ -234,6 +235,7 @@ tests:
         - scripts/heavy_disk.py
         - scripts/heavy_fastlane.py
         - scripts/heavy_loadtest.py
+        - scripts/heavy_dedup.py
         - scripts/tree_view.py
         - scripts/broker_view.py
         - scripts/heavy_tests/
