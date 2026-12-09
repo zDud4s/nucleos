@@ -320,16 +320,17 @@ class LockTests(unittest.TestCase):
         # B (prio 1) spends the whole machine budget (cargo test = weight 2).
         blocker = self.broker("blocker", self.repo_b, sub="test", capacity=cap)
         self.assert_started("blocker")
-        # S (prio 2) takes the lock of worktree A, then waits in the machine queue for a token.
-        s = self.broker("s", self.repo_a, sub="test", prio=2, capacity=cap)
+        # A queued request holds no lock, so the holder here is a hold-worktree session on A
+        # (a lock and no token) and S (prio 2) is a step inside it, queued for a token.
+        hw = self.hold("hw", self.repo_a, capacity=cap)
+        self.assert_started("hw")
+        s = self.broker("s", self.repo_a, sub="test", prio=2, capacity=cap,
+                        NUCLEOS_HEAVY_HELD=str(hw.pid))
         self.assertTrue(wait_for(lambda: len(self.queue_files()) == 1), "S never queued")
-        self.assertTrue(wait_for(lambda: any(
-            json.loads(f.read_text())["pid"] == s.pid for f in self.lock_files())),
-            "S does not hold the lock while it queues")
         # Q (prio 1, worktree C) queues behind S in arrival order but ahead of it by priority.
         q = self.broker("q", self.repo_c, sub="test", prio=1, capacity=cap)
         self.assertTrue(wait_for(lambda: len(self.queue_files()) == 2), "Q never queued")
-        # G (prio 0, worktree A) waits for S's lock: S inherits prio 0 and outranks Q.
+        # G (prio 0, worktree A) waits for the session's lock: S inherits prio 0 and outranks Q.
         g = self.broker("g", self.repo_a, sub="test", prio=0, capacity=cap)
         self.waiters(1)
         time.sleep(0.5)               # let an admission cycle see the waiter
@@ -337,10 +338,14 @@ class LockTests(unittest.TestCase):
         self.stop("blocker")
         self.assertEqual(self.finish(blocker)[0], 0)
         self.assert_started("s")
-        self.assertFalse(self.started("q"), "Q went ahead of a lock holder lifted to prio 0")
+        self.assertFalse(self.started("q"), "Q went ahead of a step lifted to prio 0")
+        # The session ends: G leaves the lock waiters and joins the token queue next to Q.
+        self.stop("hw")
+        self.assertEqual(self.finish(hw)[0], 0)
+        self.assertTrue(wait_for(lambda: len(self.queue_files()) == 2), "G never queued")
         self.stop("s")
         self.assertEqual(self.finish(s)[0], 0)
-        # G now owns the lock and its own prio 0 still beats Q.
+        # G's own prio 0 beats Q, and it takes the lock at admission.
         self.assert_started("g")
         self.assertFalse(self.started("q"))
         self.stop("g")
