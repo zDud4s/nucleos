@@ -19,6 +19,7 @@ mod merge_scope;
 mod moot;
 mod parent_red;
 mod prefmt;
+pub(crate) mod premark;
 mod prompt;
 mod refusal_store;
 mod skips;
@@ -281,13 +282,15 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
         return 0;
     }
     let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
+    // A red that was conflict markers left in is carried as their `file:line` list.
+    premark::relabel_marked(pool, &ids_json).await;
     // A failed gate may be a real regression the agent introduced, so the next attempt is shown the
     // gate's output. The link to the old run is cleared by the release below, so the tail is
     // carried on the request's `output_tail` (which `launch_once` puts in the prompt) first, bounded.
     let carried = sqlx::query(
         "UPDATE vcs_requests
             SET output_tail = COALESCE(output_tail, '')
-                || char(10) || char(10) || 'The previous resolution attempt failed the verification gate:'
+                || char(10) || char(10) || ?
                 || char(10) || (SELECT substr(gate_output, -?) FROM runs
                                  WHERE runs.id = vcs_requests.resolution_run_id)
           WHERE status = 'escalated'
@@ -302,6 +305,7 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
                    AND successor_run_id IS NULL AND gate_output IS NOT NULL
             )",
     )
+    .bind(premark::PREVIOUS_FAILURE)
     .bind(GATE_TAIL_CHARS)
     .bind(MAX_RESOLUTION_ATTEMPTS)
     .execute(pool)
@@ -845,6 +849,8 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
             )
         }
     };
+    // A retry reads what the last attempt got wrong (markers left in, or its gate's tail) first.
+    let prompt = premark::lead_with_previous_failure(prompt, candidate.output_tail.as_deref());
     let attempts_before = candidate.resolution_attempts;
     let resolution = crate::execution::runs::Resolution {
         request_id: candidate.id,
@@ -1317,6 +1323,12 @@ async fn land_finished_with(
                 );
                 continue;
             }
+        }
+        // Conflict markers left in fail the attempt before any gate is spent on it: recorded as a
+        // failed gate with the `file:line` list, which `release_unfinished` frees under the cap.
+        if premark::refuse_marked(pool, row.run_id, &row.worktree_path).await {
+            refused.insert(pool, (row.id, head)).await;
+            continue;
         }
         // A formatting-only red must never fail a resolution (once per head).
         prefmt::before_gate(row.id, &head, &row.worktree_path, &row.gate_status).await;
@@ -2651,6 +2663,87 @@ mod tests {
             .fetch_all(pool)
             .await
             .unwrap()
+    }
+
+    /// Request 2931: a resolution committed with `<<<<<<<` still in seed.txt.
+    async fn marked_resolution(pool: &sqlx::SqlitePool, prefix: &str) -> Scenario {
+        let scenario = resolution_scenario(pool, prefix, "completed", Progress::Committed).await;
+        let tree: String = sqlx::query_scalar("SELECT cwd FROM runs WHERE id = 7")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let tree = std::path::Path::new(&tree);
+        std::fs::write(
+            tree.join("seed.txt"),
+            "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feat/x\n",
+        )
+        .unwrap();
+        assert!(git_at(
+            tree,
+            &["commit", "-q", "-a", "--amend", "--no-edit"]
+        ));
+        scenario
+    }
+
+    /// A completed resolution whose tip still has conflict markers is failed before any gate runs,
+    /// with the `file:line` list as its gate output, and never handed to the queue.
+    #[tokio::test]
+    async fn a_resolution_left_with_conflict_markers_fails_before_the_gate() {
+        let pool = test_pool().await;
+        let scenario = marked_resolution(&pool, "nucleos-resolver-premark-").await;
+        gate(&pool, "passed").await;
+        let (runner, runs) = fake_gate(vec![true]);
+
+        let mut refused = Default::default();
+        for _ in 0..2 {
+            tick(&pool, &mut refused, &runner).await;
+        }
+
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no gate is spent on a tree with markers in it"
+        );
+        let (status, output): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT gate_status, gate_output FROM runs WHERE id = 7")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status.as_deref(), Some("failed"));
+        let output = output.unwrap_or_default();
+        for line in ["seed.txt:1", "seed.txt:3", "seed.txt:5"] {
+            assert!(output.contains(line), "{line} missing from: {output}");
+        }
+        assert!(admitted_resolutions(&pool, &scenario).await.is_empty());
+    }
+
+    /// The marker failure is freed under the cap like a red gate, and the next attempt's prompt
+    /// opens with it rather than repeating the last attempt blind.
+    #[tokio::test]
+    async fn the_next_attempt_prompt_leads_with_the_previous_failure() {
+        let pool = test_pool().await;
+        let scenario = marked_resolution(&pool, "nucleos-resolver-premark-retry-").await;
+        // The run's own gate already went red on rustfmt, as in request 2931.
+        gate(&pool, "failed").await;
+        sqlx::query("UPDATE runs SET gate_output = 'error: encountered diff marker' WHERE id = 7")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(release_unfinished(&pool).await, 1);
+        let next = next_conflict(&pool)
+            .await
+            .unwrap()
+            .expect("the freed conflict");
+        assert_eq!(next.id, scenario.request);
+
+        let prompt = premark::lead_with_previous_failure(
+            resolution_prompt("feat/x", "master", &prompt::Facts::default(), None),
+            next.output_tail.as_deref(),
+        );
+        assert!(prompt.starts_with("Previous attempt failed."), "{prompt}");
+        let (lead, _) = prompt.split_once("---").expect("the lead, then the task");
+        assert!(lead.contains("seed.txt:1"), "{lead}");
     }
 
     /// `completed` says the agent stopped, not that the project's gate passed, and the queue's land

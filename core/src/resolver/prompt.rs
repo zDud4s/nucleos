@@ -187,8 +187,10 @@ pub(super) fn resolution_prompt(
          holds compound shell, and nobody is awake to approve it: it is refused, and a resolution \
          that stops there is one nobody gets the benefit of. This costs you a few extra calls and \
          saves the whole run.\n\
-         - Before you commit, run `python scripts/check_invariants.py` as the final check, and fix \
-         what it reports.\n\
+         - No conflict marker (`<<<<<<<`, `=======`, `>>>>>>>`) may remain in any file when you \
+         commit. After `git add` and before `git commit`, run `git diff --cached --check` as its \
+         own command and fix every leftover marker it reports; the Grep tool for `<<<<<<<` across \
+         the files you touched is a fine second look.\n\
          \n\
          If the two sides genuinely cannot be reconciled — contradictory intent, not merely awkward \
          — stop and say so instead of committing a guess. Leaving it for a person is a correct \
@@ -282,7 +284,9 @@ pub(super) fn continuation_prompt(target: &str, work: &NewWork) -> String {
     } else {
         format!(
             "The merge is ALREADY STAGED and conflicts in:\n{}Resolve only those, keeping your \
-             earlier resolution everywhere else, and commit.",
+             earlier resolution everywhere else, and commit. No conflict marker (`<<<<<<<`, \
+             `=======`, `>>>>>>>`) may remain: after `git add`, run `git diff --cached --check` \
+             as its own command before `git commit`.",
             list(&work.conflicted)
         )
     };
@@ -375,6 +379,38 @@ mod tests {
         assert!(
             prompt.contains("as its own command, never chained"),
             "{prompt}"
+        );
+    }
+
+    #[test]
+    fn no_prompt_asks_for_the_invariant_checker() {
+        // A resolver run is not a tree node: the classifier parks `check_invariants.py` for it,
+        // and the gate runs the invariants anyway.
+        let prompt = resolution_prompt("feat/x", "master", &facts(), None);
+        assert!(!prompt.contains("check_invariants"), "{prompt}");
+        let work = NewWork {
+            conflicted: vec!["core/src/a.rs".into()],
+            ..NewWork::default()
+        };
+        let continued = continuation_prompt("master", &work);
+        assert!(!continued.contains("check_invariants"), "{continued}");
+    }
+
+    #[test]
+    fn the_prompt_forbids_leftover_conflict_markers_and_says_how_to_check() {
+        let prompt = resolution_prompt("feat/x", "master", &facts(), None);
+        for needle in ["<<<<<<<", "=======", ">>>>>>>", "git diff --cached --check"] {
+            assert!(prompt.contains(needle), "missing {needle}: {prompt}");
+        }
+        let work = NewWork {
+            conflicted: vec!["core/src/a.rs".into()],
+            ..NewWork::default()
+        };
+        let continued = continuation_prompt("master", &work);
+        assert!(continued.contains("<<<<<<<"), "{continued}");
+        assert!(
+            continued.contains("git diff --cached --check"),
+            "{continued}"
         );
     }
 
