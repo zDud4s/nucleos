@@ -2202,18 +2202,21 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(column, "auto");
-        assert_eq!(put("slots%3Ap1", fixed.clone()).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            put("slots%3Ap1", fixed.clone()).await,
+            StatusCode::NO_CONTENT
+        );
 
         let bad_mode = serde_json::json!({ "mode": "turbo" });
-        assert_eq!(put("slots", bad_mode).await, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            put("slots", bad_mode).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
         assert_eq!(
             put("bogus", fixed.clone()).await,
             StatusCode::UNPROCESSABLE_ENTITY
         );
-        assert_eq!(
-            put("slots%3Anobody", fixed).await,
-            StatusCode::NOT_FOUND
-        );
+        assert_eq!(put("slots%3Anobody", fixed).await, StatusCode::NOT_FOUND);
     }
 
     /// The state machines come back grouped by (table, column), with the absolute folder the shell

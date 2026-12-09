@@ -626,12 +626,14 @@ pub(super) async fn put_capacity_mode(
     use crate::execution::capacity_auto::{SetModeError, set_mode};
     match set_mode(&state.pool, &key, &body.mode).await {
         Ok(()) => Ok(StatusCode::NO_CONTENT),
-        Err(SetModeError::UnknownKey) => {
-            Err(refusal(StatusCode::UNPROCESSABLE_ENTITY, "unknown_capacity_key"))
-        }
-        Err(SetModeError::BadMode) => {
-            Err(refusal(StatusCode::UNPROCESSABLE_ENTITY, "bad_capacity_mode"))
-        }
+        Err(SetModeError::UnknownKey) => Err(refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unknown_capacity_key",
+        )),
+        Err(SetModeError::BadMode) => Err(refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "bad_capacity_mode",
+        )),
         Err(SetModeError::NoSuchProject) => Err(refusal(StatusCode::NOT_FOUND, "no_such_project")),
         Err(SetModeError::Database(error)) => {
             tracing::warn!(%key, %error, "setting a capacity mode failed");
