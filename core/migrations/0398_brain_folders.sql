@@ -1,4 +1,4 @@
--- Brain folders (spec 2026-12-06 "brain em árvore", §5): one folder tree the owner and the agent
+-- Brain folders (spec "brain em árvore", §5): one folder tree the owner and the agent
 -- organise notes and lessons in. A folder is the item's place only; it never changes scope_* or
 -- status, which keep driving what the agent reads.
 --

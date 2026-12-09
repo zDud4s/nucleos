@@ -1815,7 +1815,7 @@ use crate::{needle}s;"
             ) {
                 continue;
             }
-            // `brain_folders/notes.rs` (spec 2026-12-06 section 5) places a note in a folder: it
+            // `brain_folders/notes.rs` (brain-folders spec, section 5) places a note in a folder: it
             // writes the note's `folder_id` only and reads its first line as the title the owner's
             // tree shows. That one file, under `core/src` only; the rest of `brain_folders/` is
             // scanned like any other module.

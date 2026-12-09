@@ -1,5 +1,5 @@
 //! Where a new item goes by default, and the background fill of `folder_id` on the rows that
-//! existed before migration 0394.
+//! existed before migration 0398.
 //!
 //! The default folder (spec section 5): a note goes to the Inbox; a project lesson to
 //! `Projects/<scope_id>` (created on first use); a machine lesson to `General`; every other lesson
