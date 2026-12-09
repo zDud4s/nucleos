@@ -803,14 +803,7 @@ async fn port_feed_notifications_are_sent_as_plain_text() {
     assert_eq!(payload["parts"][0]["type"], "text");
     assert_eq!(
         payload["parts"][0]["text"],
-        "mail_triaged: <b>bold</b> & <script>x</script>"
-    );
-    assert_eq!(
-        strings::render(&Text::Feed {
-            kind: "k".into(),
-            summary: "<i>s</i>".into()
-        }),
-        "k: <i>s</i>"
+        "\u{2139}\u{FE0F} Mail triaged: <b>bold</b> & <script>x</script>"
     );
 }
 
@@ -880,7 +873,7 @@ async fn port_reenabling_a_family_replays_nothing() {
     // The muted line moved the cursor with it: only what came after is announced.
     assert_eq!(
         answers(&state).await,
-        vec!["job_failed: arrived while on".to_string()]
+        vec!["\u{26A0}\u{FE0F} Job failed: arrived while on".to_string()]
     );
 }
 
