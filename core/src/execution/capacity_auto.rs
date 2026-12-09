@@ -388,18 +388,15 @@ pub async fn set_mode(pool: &SqlitePool, key: &str, mode: &str) -> Result<(), Se
     if mode != "fixed" && !is_auto(mode) {
         return Err(SetModeError::BadMode);
     }
-    // Column names come from this closed list, never from the caller.
-    let global_column = match key {
-        SLOTS => Some("max_concurrent_slots_mode"),
-        TOTAL => Some("max_concurrent_total_mode"),
-        WAVE_WORKERS => Some("max_wave_workers_mode"),
+    // Literal SQL per key: nothing from the caller is ever spliced into a statement.
+    let global_sql = match key {
+        SLOTS => Some("UPDATE autopilot_global SET max_concurrent_slots_mode = ?"),
+        TOTAL => Some("UPDATE autopilot_global SET max_concurrent_total_mode = ?"),
+        WAVE_WORKERS => Some("UPDATE autopilot_global SET max_wave_workers_mode = ?"),
         _ => None,
     };
-    let result = if let Some(column) = global_column {
-        sqlx::query(&format!("UPDATE autopilot_global SET {column} = ?"))
-            .bind(mode)
-            .execute(pool)
-            .await
+    let result = if let Some(sql) = global_sql {
+        sqlx::query(sql).bind(mode).execute(pool).await
     } else {
         let project = key
             .strip_prefix(SLOTS)
