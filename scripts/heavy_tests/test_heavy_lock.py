@@ -88,7 +88,8 @@ sys.exit(int(os.environ.get("HOLDER_EXIT", "0")))
 '''
 
 
-def wait_for(pred, timeout: float = 30.0, step: float = 0.1) -> bool:
+def wait_for(pred, timeout: float = 120.0, step: float = 0.1) -> bool:
+    # Backstop only: success returns at once, so a long default costs nothing when green.
     deadline = time.time() + timeout
     while time.time() < deadline:
         if pred():
@@ -237,8 +238,8 @@ class LockTests(unittest.TestCase):
             wait_for(lambda: len(self.waiter_files()) >= n), f"waiters never reached {n}"
         )
 
-    def finish(self, p: subprocess.Popen) -> tuple[int, str, str]:
-        out, err = p.communicate(timeout=40)
+    def finish(self, p: subprocess.Popen, timeout: float = 120) -> tuple[int, str, str]:
+        out, err = p.communicate(timeout=timeout)
         return p.returncode, out, err
 
     # 29
@@ -430,13 +431,16 @@ class LockTests(unittest.TestCase):
         hw = self.hold("hw", self.repo_a)
         self.assert_started("hw")
         t0 = time.time()
-        ag = self.broker("ag", self.repo_a, agent="main", wait_max="30")
-        rc, _, err = self.finish(ag)
+        # The wait cap is far above the time bound, so a broker that waited it out cannot pass.
+        # The bound is only a load-proof backstop; the stderr checks name the early exit.
+        ag = self.broker("ag", self.repo_a, agent="main", wait_max="300")
+        rc, _, err = self.finish(ag, timeout=120)
         self.assertEqual(rc, 75, err)
-        self.assertLess(time.time() - t0, 10, "the agent waited behind the gate")
+        self.assertLess(time.time() - t0, 60, "the agent waited behind the gate")
         self.assertFalse(self.started("ag"))
         self.assertIn(f"pid {hw.pid}", err)
-        self.assertIn("gate", err)
+        self.assertIn("held by a gate run", err)
+        self.assertNotIn("QUEUE TIMEOUT", err)
         self.assertNotIn("try again", err)
 
         # Without an agent (a person, the daemon) the old behaviour stays: it waits its turn.
@@ -457,21 +461,26 @@ class LockTests(unittest.TestCase):
                 f.write(json.dumps({"v": 1, "argv": argv, "run_s": run_s, "exit": 0}) + "\n")
 
     def test_an_agent_behind_a_long_holder_fails_fast_with_an_estimate(self) -> None:
-        # The log says this command takes ten minutes; an agent that can wait 30 s behind it
-        # is told at once (and told how long is left) rather than idling to a timeout.
+        # The log says this command takes ten minutes; an agent that can wait five behind it
+        # is told at once (and told how long is left) rather than idling to a timeout. The
+        # estimate (600 s less the holder's age) must stay above the 300 s wait cap.
         self.seed_log([str(self.cargo), "check", "h"])
         h = self.broker("h", self.repo_a, agent="other")
         self.assert_started("h")
         t0 = time.time()
-        ag = self.broker("ag", self.repo_a, agent="main", wait_max="30")
-        rc, _, err = self.finish(ag)
+        ag = self.broker("ag", self.repo_a, agent="main", wait_max="300")
+        rc, _, err = self.finish(ag, timeout=120)
         self.assertEqual(rc, 75, err)
-        self.assertLess(time.time() - t0, 10, "the agent waited behind a long holder")
+        # A load-proof backstop, far below the 300 s a broker that waited would take.
+        self.assertLess(time.time() - t0, 60, "the agent waited behind a long holder")
         self.assertFalse(self.started("ag"))
         self.assertIn(f"pid {h.pid}", err)
         self.assertIn("agent other", err)
         self.assertIn("check h", err)
         self.assertIn("estimated", err)
+        # A lock timeout also names the holder and its estimate: only these tell the two apart.
+        self.assertIn("will not be free", err)
+        self.assertNotIn("QUEUE TIMEOUT", err)
 
         # Without an agent (a person, the daemon) the old behaviour stays: it waits its turn.
         out = self.broker("out", self.repo_a)

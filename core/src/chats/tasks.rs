@@ -1,8 +1,8 @@
-//! Work a chat turn launched that can outlive it (spec 2026-10-04 §3 option C.2, §6 slice 5).
+//! Work a chat turn launched that can outlive it.
 //!
 //! Written at two points only: `record_turn` at a turn's terminal write, over its whole stdout, and
 //! `apply_line` from the between-turns reader. A row only ever leaves `running`. This module owns
-//! the `chat_tasks` SQL and nothing else — not who may act for a task (slice 6), not
+//! the `chat_tasks` SQL and nothing else — not who may act for a task, not
 //! pinning/reaping (`assistant.rs`), and never a price estimate.
 
 use sqlx::SqlitePool;
@@ -300,7 +300,7 @@ pub async fn apply_live(
     }
 }
 
-/// Startup: every task still `running` was cut by the restart (spec §4.2 item 5).
+/// Startup: every task still `running` was cut by the restart.
 pub async fn orphan_running(pool: &SqlitePool) -> sqlx::Result<u64> {
     let done = sqlx::query(
         "UPDATE chat_tasks SET status = 'orphaned', finished_at = COALESCE(finished_at, ?)

@@ -18,16 +18,13 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 /// What a finished gate process's exit status means, as a pure function of that status.
 ///
-/// Split out because the async body around it spawns a real process, so the classification could
-/// only ever be tested by arranging a subprocess to die in the right way — which for the signal case
-/// means depending on POSIX signals from a suite that also runs on Windows.
+/// Pure, so it is testable without POSIX signals from a suite that also runs on Windows.
 #[derive(Debug, PartialEq, Eq)]
 enum ExitVerdict {
     Passed,
     Failed(i32),
-    /// No exit code at all: a signal took the process. The OOM killer reaping a large suite is the
-    /// common case. That is a measurement that never finished, not a suite that failed — reporting
-    /// it as `Failed` is the exact conflation `GateOutcome`'s variants exist to prevent.
+    /// No exit code at all: a signal took the process (e.g. the OOM killer). That is a measurement
+    /// that never finished, not a suite that failed — never report it as `Failed`.
     Signalled,
 }
 
@@ -64,15 +61,13 @@ fn worktree_scripts(worktree: &Path, words: &[String]) -> Vec<String> {
 
 /// Whether the gate is about to run a script the run it measures could have rewritten.
 ///
-/// The configuration was already safe: `runs.rs` reads `gate_command` from the project root before
-/// the worktree exists, so an agent cannot repoint the gate. The script that configuration NAMES
-/// was not. `scripts/gates.sh core` resolves inside the worktree and is an ordinary tracked file, so
-/// an agent that could not make the suite green could make the gate green instead — and the verdict
-/// stopped being independent of the work it judges.
+/// `runs.rs` reads `gate_command` from the project root before the worktree exists, so an agent
+/// cannot repoint the gate; but the script it NAMES (`scripts/gates.sh core`) resolves inside the
+/// worktree, and an agent could make the gate green instead of the suite, so the verdict would no
+/// longer be independent of the work it judges.
 ///
-/// Compared against the project root rather than against a base commit: the question is whether this
-/// is the gate the operator configured, and the project root is where they configured it. It also
-/// catches an uncommitted edit, which a git comparison would miss.
+/// Compared against the project root rather than a base commit: the question is whether this is
+/// the gate the operator configured. It also catches an uncommitted edit.
 fn tampered_gate_script(
     project_root: &Path,
     worktree: &Path,
@@ -94,7 +89,8 @@ fn tampered_gate_script(
             (Ok(_), Ok(_)) => {
                 return Some(format!(
                     "gate script `{relative}` differs from the project root's copy; the run modified \
-                     the command that measures it"
+                     the command that measures it (compared against {})",
+                    crate::gate_trunk::compared_references(project_root, worktree)
                 ));
             }
             (Err(error), _) => {
@@ -118,7 +114,7 @@ fn tampered_gate_script(
 ///
 /// The same defence `run_gate` applies to the gate command, for callers that run commands they did
 /// not write (a test map's group commands). A command that does not split is reported rather than
-/// skipped: a line this check cannot read is a line it cannot vouch for.
+/// skipped.
 pub fn tampered_command_scripts<'a>(
     project_root: &Path,
     worktree: &Path,
@@ -140,22 +136,18 @@ pub fn tampered_command_scripts<'a>(
 
 /// Leading `NAME=value` words, taken off the front of the command they precede.
 ///
-/// A gate command is spawned directly and never through a shell, so a project that needs a variable
-/// set for its own suite had no way to ask for one: written as a prefix it named a program that
-/// does not exist, and there was nowhere else to put it. What a given project needs set, and why,
-/// belongs to that project's `gate_command` rather than here.
+/// A gate command is spawned directly and never through a shell, so a variable the suite needs is
+/// written as a prefix and read here.
 ///
 /// **Read here rather than by wrapping the configured line in `bash -c`, because the wrapper costs
 /// the tamper check.** [`worktree_scripts`] looks for the gate's script among the command's WORDS,
-/// and `-c "…"` collapses the whole line into a single word that names no file: the check would
-/// find nothing to compare and pass in silence, which is the one failure mode it exists to prevent.
-/// A prefix keeps the script a word of its own.
+/// and `-c "…"` collapses the line into a single word that names no file: the check would pass in
+/// silence. A prefix keeps the script a word of its own.
 ///
-/// Only a PREFIX is honoured. A `NAME=value` after the program is an ordinary argument, which is
-/// what a shell does with it too, and a gate command that passes one to its script must keep being
-/// able to. A word counts as an assignment only when the name before `=` is non-empty and spelled
-/// the way an environment variable is — otherwise a relative path such as `a=b/script.sh` would be
-/// eaten, and the script it names would stop being checked.
+/// Only a PREFIX is honoured; a `NAME=value` after the program is an ordinary argument, as in a
+/// shell. A word counts as an assignment only when the name before `=` is non-empty and spelled
+/// like an environment variable — otherwise a path such as `a=b/script.sh` would be eaten and its
+/// script no longer checked.
 fn split_environment(mut words: Vec<String>) -> (Vec<(String, String)>, Vec<String>) {
     let is_assignment = |word: &String| match word.split_once('=') {
         Some((name, _)) => {
@@ -244,10 +236,8 @@ pub async fn run_gate(
 ///
 /// **Without this a bare `bash` on Windows is WSL.** The search for an unqualified program reaches
 /// `System32` before the `PATH` entries Git adds, and `System32\bash.exe` is the WSL launcher — a
-/// different OS with none of the toolchain in it. Every scoped gate on 2026-10-15 ran
-/// `bash scripts/gates.sh core` from `nucleos.tests.yaml` that way and failed on `cargo: command
-/// not found` under `/mnt/c/...`, which reads as a red suite and is not one. The full gate escaped
-/// only because its `gate_command` spells Git's bash out absolutely.
+/// different OS with none of the toolchain, which fails on `cargo: command not found` and reads as
+/// a red suite.
 ///
 /// Only a bare name is replaced: a command that names a path chose its program and gets it.
 /// `git_bin` is a function so the rule is testable without a Git install.
@@ -366,8 +356,7 @@ pub async fn run_argv(
 
     // Pattern bindings are declared in the order written, so `tree_killer` comes after `child` and
     // drops first, while the process handle still pins the pid — the invariant
-    // `process_tree::TreeKiller` documents. The tree rather than the child because a gate command
-    // is whatever the project put in it, and a shell may have spawned the actual work.
+    // `process_tree::TreeKiller` documents. The tree, because a shell may have spawned the work.
     let Launched {
         mut child,
         killer: mut tree_killer,
@@ -415,10 +404,9 @@ pub async fn run_argv(
 
     // Draining needs its own bound. `drain_output` reads until EOF, and EOF arrives only when EVERY
     // holder of the write end has closed it — a background process the gate script left behind
-    // inherited that handle and keeps it open after the direct child is gone. Nothing above this
-    // call has a deadline: `runs.rs` wraps the agent run in one but not the gate, so blocking here
-    // would leave the run row `running` for ever and migration 0009 would then refuse every later
-    // worktree run for that project, until a daemon restart reconciled it.
+    // keeps it open. Nothing above this call has a deadline (`runs.rs` bounds the agent run, not the
+    // gate), so blocking here would leave the run row `running` and refuse every later worktree run
+    // for that project until a daemon restart.
     let drain = async {
         for task in [stdout_task, stderr_task] {
             match task.await {
@@ -611,7 +599,7 @@ mod tests {
 
     /// The defect this exists for: `bash scripts/gates.sh core` from `nucleos.tests.yaml` resolved
     /// to `System32\bash.exe`, which is WSL, and every scoped gate failed on `cargo: command not
-    /// found` under `/mnt/c/...` (run 900667, 2026-10-15).
+    /// found` under `/mnt/c/...`.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_bare_bash_on_windows_is_gits_and_never_wsl() {
@@ -632,7 +620,7 @@ mod tests {
     }
 
     /// A gate step that backgrounds a process with its pipes redirected exits 0 and drains cleanly,
-    /// so the old `disarm` path left the stray running. The run must reap it before returning.
+    /// so a `disarm` path would leave the stray running. The run must reap it before returning.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_background_process_left_by_a_gate_step_is_reaped() {
@@ -751,12 +739,14 @@ mod tests {
         let worktree = tempfile::tempdir().expect("create temporary worktree");
 
         let outcome = tokio::time::timeout(
-            Duration::from_secs(2),
+            // Generous harness bound: only a real hang may trip it, never scheduler load. The
+            // command blocks far beyond it, so finishing in time proves the deadline fired.
+            Duration::from_secs(60),
             run_gate(
                 worktree.path(),
                 worktree.path(),
-                r#"sh -c "sleep 5""#,
-                Duration::from_millis(100),
+                r#"sh -c "sleep 600""#,
+                Duration::from_millis(300),
             ),
         )
         .await
@@ -771,9 +761,8 @@ mod tests {
         }
     }
 
-    /// The gate runs a script from inside the worktree the agent just wrote to. The CONFIG was
-    /// already safe — read from the project root before the worktree exists — but the script it
-    /// names was not, so an agent that could not make the suite green could make the gate green.
+    /// The gate runs a script from inside the worktree the agent just wrote to; the CONFIG is read
+    /// from the project root, but the script it names must be compared too.
     #[tokio::test]
     async fn a_gate_script_the_run_rewrote_is_not_a_measurement() {
         let project = tempfile::tempdir().expect("project root");
@@ -824,10 +813,8 @@ mod tests {
         );
     }
 
-    /// A signal death carries no exit code, and `unwrap_or(-1)` used to turn that into
-    /// `Failed { exit_code: -1 }` — a suite the OOM killer reaped, reported as a suite that failed.
-    /// Pure, because arranging the real thing means sending POSIX signals from a suite that also
-    /// runs on Windows.
+    /// A signal death carries no exit code, and must not become `Failed { exit_code: -1 }`. Pure,
+    /// because the real thing means POSIX signals from a suite that also runs on Windows.
     #[test]
     fn a_signal_death_is_a_measurement_that_did_not_happen() {
         assert_eq!(classify_exit(None), ExitVerdict::Signalled);
@@ -863,9 +850,8 @@ mod tests {
         assert_eq!(rest, vec!["sh".to_owned(), "scripts/g.sh".to_owned(), "MODE=fast".to_owned()]);
     }
 
-    /// A word with `=` in it is not an assignment unless the name is spelled like one. Without this
-    /// the FIRST word of `a/g.sh=x sh` would be swallowed as environment, and a path that should
-    /// have been compared against the project root would stop being compared at all.
+    /// A word with `=` in it is not an assignment unless the name is spelled like one, or the FIRST
+    /// word of `a/g.sh=x sh` would be swallowed and its path never compared.
     #[test]
     fn a_path_that_merely_contains_an_equals_sign_is_not_environment() {
         let (environment, rest) = split_environment(words("scripts/a=b.sh --now"));
@@ -901,8 +887,7 @@ mod tests {
 
     /// **The reason the prefix is parsed here instead of wrapping the whole line in `bash -c`.**
     /// A wrapper collapses the command into one word that names no file, so `worktree_scripts`
-    /// finds nothing, `tampered_gate_script` compares nothing, and a run that rewrote its own gate
-    /// is measured by the rewritten copy — silently, with a verdict that looks ordinary. This
+    /// finds nothing and a run that rewrote its own gate is measured by the rewritten copy. This
     /// asserts the check still fires with an assignment in front of the script.
     #[tokio::test]
     async fn an_environment_prefix_does_not_blind_the_tamper_check() {

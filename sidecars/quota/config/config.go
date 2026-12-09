@@ -2,8 +2,7 @@
 //
 // Like the web and email sidecars, this process holds no config file of its own. The one thing it
 // reads off disk that is not a variable is the owner's Claude credential file, and that is read at
-// the point of use by package claude — never copied here, never logged, never persisted (design
-// D2).
+// the point of use by package claude — never copied here, never logged, never persisted.
 package config
 
 import (
@@ -37,9 +36,8 @@ const DefaultAddr = "127.0.0.1:8796"
 
 const (
 	defaultFetchTimeout = 15 * time.Second
-	// 60s on success and 10s on error are not invented here: they are the TTLs the Python dashboard
-	// settled on against this same endpoint (`.ai/dashboard/server/usage.py`), and the whole point
-	// of a quota reader is that it must not itself become a reason to run out of quota.
+	// 60s on success and 10s on error: a quota reader must not itself become a reason to run out
+	// of quota.
 	defaultSuccessTTL = 60 * time.Second
 	defaultErrorTTL   = 10 * time.Second
 )
@@ -72,10 +70,8 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("%w — this sidecar is never served off this machine", err)
 	}
 
-	// The bounds below are seconds, and must be scaled by time.Second before being passed in: min
-	// and max are time.Duration parameters, and a bare untyped constant assigned to a Duration is
-	// nanoseconds. Passing plain "60" here once clamped every fetch to 60 NANOSECONDS instead of 60
-	// seconds — silently, since a valid QUOTA_FETCH_TIMEOUT_SECS is exactly what triggers the clamp.
+	// The bounds below are seconds and must be scaled by time.Second: a bare untyped constant as a
+	// Duration is nanoseconds, which silently clamped every fetch to 60 NANOSECONDS.
 	timeout, err := seconds("QUOTA_FETCH_TIMEOUT_SECS", defaultFetchTimeout, 1*time.Second, 60*time.Second)
 	if err != nil {
 		return Config{}, err

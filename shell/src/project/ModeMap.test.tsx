@@ -254,7 +254,7 @@ describe("the number on a door", () => {
     await screen.findByText("2 files in 2 sides.");
     expect(screen.getByRole("button", { name: /^Junction/ }).textContent).toContain("12");
     // Two different questions and two different numbers: what is on your desk, and what a model
-    // asked for your eyes on. One chip carrying both would be the flattening §5 refuses.
+    // asked for your eyes on. One chip carrying both would be the flattening the design refuses.
     expect(screen.getByRole("button", { name: /^Stamps/ }).textContent).toContain("5");
     expect(screen.getByRole("button", { name: /^Triage/ }).textContent).toContain("3");
   });
@@ -269,8 +269,8 @@ describe("the number on a door", () => {
 });
 
 /**
- * Principle 1: every screen answers "is everything fine?" before anything else. The map used to
- * lead with its size — `245` at display size — and bury the exceptions in three paragraphs.
+ * Principle 1: every screen answers "is everything fine?" before anything else; the map leads with
+ * its exceptions, not its size.
  */
 describe("the answer before the detail", () => {
   it("leads with the size of the ground, and says when it was read", async () => {
@@ -311,7 +311,6 @@ describe("a map that could not be read", () => {
     expect(await screen.findByText(/could not read this project/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /^Specs/ }));
-    // (The failure was a toast; it stays until it times out, wherever the person goes next.)
     expect(await screen.findByRole("region", { name: "Read a spec" })).toBeTruthy();
   });
 });

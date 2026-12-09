@@ -67,7 +67,7 @@ pub fn heartbeat_is_active(
 
 /// Whether a foreground client is beating right now, globally.
 ///
-/// The web pillar's trust rule (spec §5.2) is a conjunction, and this answers its first half: is
+/// The web pillar's trust rule is a conjunction, and this answers its first half: is
 /// somebody looking? A page's text reaches an agent as written only when a person asked for it in
 /// the foreground, never when a scheduled run did the asking at three in the morning.
 ///

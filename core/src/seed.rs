@@ -20,7 +20,7 @@
 //! the thing the name refers to.
 //!
 //! Somebody who wants their own autopilot publishes `1.0.1` or ejects it into their project — the
-//! two exits §6.3 already lays side by side so that ejecting is a deliberate choice rather than the
+//! two exits already laid side by side so that ejecting is a deliberate choice rather than the
 //! default one.
 //!
 //! # What it does NOT do
@@ -163,7 +163,7 @@ mod tests {
         );
 
         // The replan round is a DECISION and not a condition written on the edge out of the fan.
-        // §4.4 gives the condition to the decision node and leaves `when` on any other edge as a
+        // The condition belongs to the decision node; `when` on any other edge stays a `when` on any other edge as a
         // label nothing evaluates — so the second spelling would be a branch nothing ever takes.
         let more = parsed.nodes.iter().find(|n| n.id == "more").unwrap();
         assert_eq!(more.kind, crate::workflows::graph::Kind::Decision);

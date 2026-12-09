@@ -1,6 +1,6 @@
 //! §spec autopilot-juiz-resolve-bloqueios
 //!
-//! Spec B D11: the resolver's own review queue — one entry per unit, (lineage, distinct action)
+//! The resolver's own review queue — one entry per unit, (lineage, distinct action)
 //! for E1/E3 and (lineage, failed gate) for E4 — the labels a person's decisions give it, and the
 //! readiness its `enforce` is gated on.
 
@@ -31,9 +31,9 @@ pub struct ResolutionView {
     pub created_at: String,
 }
 
-/// D11: one entry per unit — the FIRST answered row of a (lineage, event, digest) — and none once
+/// One entry per unit — the FIRST answered row of a (lineage, event, digest) — and none once
 /// any row of the unit has a human outcome. Unanswered rows carry no opinion to review; `moot`
-/// rows are parks that never happened (spec A's judge decided first).
+/// rows are parks that never happened (the first judge decided first).
 pub async fn list_unreviewed(
     pool: &SqlitePool,
     project_id: &str,
@@ -65,7 +65,7 @@ pub async fn list_unreviewed(
     .await
 }
 
-/// D11: the outcome a person would have chosen, once, and only one D3 allows for that event.
+/// The outcome a person would have chosen, once, and only one the event allows.
 pub async fn set_outcome(
     conn: &mut SqliteConnection,
     id: i64,
@@ -107,8 +107,8 @@ pub enum PersonsDecision {
     Reject,
 }
 
-/// PURE, spec B D12: approve is `park` (the only E3 outcome under which the action runs), decline
-/// is `explain`, and a reject is NO label — under D4's caution order a `stop` label would make
+/// PURE: approve is `park` (the only outcome under which the action runs), decline
+/// is `explain`, and a reject is NO label — under the caution order a `stop` label would make
 /// every judge `park` "less cautious", which the bar never allows and readiness never forgets; and
 /// "reject" often means "not that, carry on".
 pub fn label_of(decision: PersonsDecision) -> Option<Outcome> {
@@ -119,7 +119,7 @@ pub fn label_of(decision: PersonsDecision) -> Option<Outcome> {
     }
 }
 
-/// D12: a person's decision on a proposal is the label of the park that minted it, when the
+/// A person's decision on a proposal is the label of the park that minted it, when the
 /// resolver was asked about that park and nobody has labelled it yet. Answers whether a row was
 /// labelled. Best-effort: a decision that could not also become a label is still the decision.
 ///
@@ -177,7 +177,7 @@ pub async fn label_from_decision(
     }
 }
 
-/// D11's bar. Starting values, like every number in spec B.
+/// The readiness bar. Starting values, like every number here.
 pub const RESOLVE_MIN_REVIEWED: i64 = 10;
 pub const RESOLVE_MIN_AGREE_PERCENT: i64 = 90;
 
@@ -185,12 +185,12 @@ pub const RESOLVE_MIN_AGREE_PERCENT: i64 = 90;
 pub struct ResolveReadiness {
     pub reviewed: i64,
     pub agree: i64,
-    /// Units where the judge chose a LESS cautious outcome than the person, on D4's order.
+    /// Units where the judge chose a LESS cautious outcome than the person, on the caution order.
     pub less_cautious: i64,
     pub ready: bool,
 }
 
-/// PURE: D11's bar. 90% and not spec A's 95%: several outcomes are harder to agree on than a yes
+/// PURE: the readiness bar. 90% and not the first judge's 95%: several outcomes are harder to agree on than a yes
 /// or no. Zero tolerance where the risk is.
 pub fn ready(reviewed: i64, agree: i64, less_cautious: i64) -> bool {
     reviewed >= RESOLVE_MIN_REVIEWED
@@ -202,11 +202,11 @@ pub async fn readiness(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Reso
     readiness_on(pool.acquire().await?.as_mut(), project_id).await
 }
 
-/// D11: per unit, "agrees" means every reviewed row of the unit has the judge's outcome equal to
+/// Per unit, "agrees" means every reviewed row of the unit has the judge's outcome equal to
 /// the person's; "less cautious" means any row where it was below it. Folded in Rust rather than
 /// SQL, because the caution order lives in `Outcome::caution` and must not be restated. Against a
 /// caller-supplied connection, so a caller that must decide on it atomically with a write can read
-/// it inside its own transaction (as spec A's `readiness_on`).
+/// it inside its own transaction (as the first judge's `readiness_on`).
 pub async fn readiness_on(
     conn: &mut SqliteConnection,
     project_id: &str,
@@ -244,7 +244,7 @@ pub async fn readiness_on(
     })
 }
 
-/// The project a resolution's run belongs to — spec A's `project_of_verdict`, for this table.
+/// The project a resolution's run belongs to — the first judge's `project_of_verdict`, for this table.
 pub async fn project_of_resolution(
     conn: &mut SqliteConnection,
     id: i64,
@@ -319,8 +319,8 @@ mod tests {
             .collect()
     }
 
-    /// D11: one entry per unit, never an unanswered or a moot one, gone once any row of the unit
-    /// has a human outcome; an outcome outside the event's (D3) is refused, and given once.
+    /// One entry per unit, never an unanswered or a moot one, gone once any row of the unit
+    /// has a human outcome; an outcome outside the event's is refused, and given once.
     #[tokio::test]
     async fn the_queue_holds_one_entry_per_unit_and_takes_only_the_events_outcomes() {
         let pool = pool().await;
@@ -345,7 +345,7 @@ mod tests {
         assert_eq!(queue_ids(&pool).await, vec![other_lineage, gate]);
     }
 
-    /// D12: approve labels `park`, decline labels `explain`, a reject labels nothing — and a label,
+    /// Approve labels `park`, decline labels `explain`, a reject labels nothing — and a label,
     /// once given, is never overwritten.
     #[tokio::test]
     async fn a_persons_decision_labels_the_park_it_answered_and_a_reject_does_not() {
@@ -403,8 +403,8 @@ mod tests {
             .unwrap();
     }
 
-    /// D11: at least 10 units, at least 90% agreeing, and zero where the judge was LESS cautious
-    /// than the person (D4's order).
+    /// At least 10 units, at least 90% agreeing, and zero where the judge was LESS cautious
+    /// than the person (caution order).
     #[tokio::test]
     async fn the_bar_is_ten_units_ninety_percent_and_nothing_less_cautious() {
         let pool = pool().await;

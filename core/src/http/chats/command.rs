@@ -818,7 +818,7 @@ mod tests {
         assert_eq!(claude, openrouter, "claude vs openrouter");
     }
 
-    // ---- Phase b: the state-bearing built-ins ----
+    // ---- the state-bearing built-ins ----
     //
     // The contract these fix, for the GREEN step to meet:
     // - a notice is `{"kind":"card","card":{"kind":"notice","data":{"text":..}}}`;

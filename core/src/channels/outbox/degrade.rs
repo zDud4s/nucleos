@@ -1,4 +1,4 @@
-//! Outbox degradation of unsupported content (section 6.5, Anexo D D.10.2). Applied to the copy
+//! Outbox degradation of unsupported content. Applied to the copy
 //! handed to the adapter at lease time; the outbox row itself stays as it was enqueued.
 
 use sqlx::SqliteConnection;
@@ -130,7 +130,7 @@ fn append_hint(parts: &mut Vec<OutPart>, hint: Text) {
 }
 
 /// Without `reply_to`: a capture request (`subject = capture:<job>`) says how to answer it, the
-/// typed `/cap <job>` form (§6.5). Anything else is left as it is.
+/// typed `/cap <job>` form. Anything else is left as it is.
 async fn degrade_capture(
     conn: &mut SqliteConnection,
     caps: &Capabilities,
@@ -263,7 +263,8 @@ pub(super) async fn degrade(
                 silent: false,
             }))
         }
-        answer @ OutAction::AnswerAction { .. } => Ok(Some(answer)),
+        // Nothing to rewrite: neither has a poorer form. `create_topic` is never degraded.
+        other @ (OutAction::AnswerAction { .. } | OutAction::CreateTopic { .. }) => Ok(Some(other)),
     }
 }
 
@@ -567,6 +568,22 @@ mod tests {
             let got = run(pool, &full_caps(), edit(id, t)).await;
             assert_eq!(got["type"], "send", "{got}");
             assert_eq!(got["conversation"], "c1");
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_of_a_failed_target_becomes_a_send() {
+        let state = crate::channels::testkit::state().await;
+        let pool = &state.pool;
+        // Failed with nothing to point at, and failed but delivered before (refs kept).
+        let bare = insert(pool, "c1", "failed", None, None, None).await;
+        let with_refs = insert(pool, "c1", "failed", Some("[\"p1\"]"), None, None).await;
+        let id = insert(pool, "c1", "pending", None, None, None).await;
+        for t in [bare, with_refs] {
+            let got = run(pool, &full_caps(), edit(id, t)).await;
+            assert_eq!(got["type"], "send", "{got}");
+            assert_eq!(got["conversation"], "c1");
+            assert_eq!(texts(&got), vec!["hi".to_string()]);
         }
     }
 

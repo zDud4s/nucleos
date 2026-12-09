@@ -48,7 +48,7 @@ function clock(ms: number): string {
 /**
  * Asks the daemon for a pairing code when it opens and shows it with the command to send.
  *
- * The code leaves the daemon only in the POST answer (annex E.4), so it lives in this component's
+ * The code leaves the daemon only in the POST answer, so it lives in this component's
  * `useState` and nowhere else: not the react-query cache (the mutation is reset as soon as the code
  * is taken), not storage, not logs. Closing cancels the code; reopening asks for a new one.
  *

@@ -69,7 +69,21 @@
     },
     "aging_seconds": {
       "default": 1800,
-      "description": "A queued request moves up one priority level for every period this long it has waited.",
+      "description": "A queued request moves up one priority level once it has waited this long, and no further.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "bypass_after_seconds": {
+      "default": 120,
+      "description": "How long a head that does not fit waits before smaller queued units may start around it.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "bypass_window_seconds": {
+      "default": 600,
+      "description": "How long that bypass lasts; after it the queue drains until the head fits. 0 turns bypass off.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
@@ -84,7 +98,7 @@
     },
     "cache_days": {
       "default": 7,
-      "description": "Days a green unit stays reusable by the cache (spec §5.3).",
+      "description": "Days a green unit stays reusable by the cache.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
@@ -100,6 +114,13 @@
       "default": 60,
       "description": "The ceiling, in GB, on the whole machine's warm state.",
       "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "max_concurrent_units": {
+      "default": 3,
+      "description": "Verify/gate units that may run at once across all trees, whatever their weight; the rest stay queued (not failed). Orphans requeued by a restart wait their turn under it too.",
+      "format": "uint32",
       "minimum": 0,
       "type": "integer"
     },

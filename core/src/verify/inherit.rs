@@ -1,4 +1,4 @@
-//! Telling an inherited red from the session's own (task-claims spec 2026-10-22, section 3 Verify).
+//! Telling an inherited red from the session's own.
 //!
 //! The pure half (`decide`) is below; the half that reads git and the claims store (`apply`,
 //! `ensure_fresh`, `refresh_master_red`) follows it.
@@ -262,10 +262,12 @@ impl Classification {
             .iter()
             .map(|entry| entry.class.clone())
             .collect();
-        let clean = ticket
-            .units
-            .iter()
-            .all(|unit| !matches!(unit.status.as_str(), "errored" | "unknown" | "superseded"));
+        let clean = ticket.units.iter().all(|unit| {
+            !matches!(
+                unit.status.as_str(),
+                "errored" | "infra" | "unknown" | "superseded"
+            )
+        });
         if clean && only_inherited(&classes) {
             ticket.verdict = Some("inherited".to_owned());
             let ids: Vec<String> = inherited.iter().map(|id| format!("#{id}")).collect();
@@ -643,10 +645,12 @@ pub async fn inherited_red(
 fn failed_test_ids(ticket: &Ticket) -> Option<BTreeSet<String>> {
     if !ticket.done
         || ticket.verdict.as_deref() != Some("failed")
-        || ticket
-            .units
-            .iter()
-            .any(|unit| matches!(unit.status.as_str(), "errored" | "unknown" | "superseded"))
+        || ticket.units.iter().any(|unit| {
+            matches!(
+                unit.status.as_str(),
+                "errored" | "infra" | "unknown" | "superseded"
+            )
+        })
     {
         return None;
     }
@@ -666,9 +670,12 @@ async fn master_red_note(pool: &SqlitePool, ticket: &Ticket, now: DateTime<Utc>)
     let units = &ticket.units;
     if !ticket.done
         || ticket.verdict.as_deref() != Some("failed")
-        || units
-            .iter()
-            .any(|unit| matches!(unit.status.as_str(), "errored" | "unknown" | "superseded"))
+        || units.iter().any(|unit| {
+            matches!(
+                unit.status.as_str(),
+                "errored" | "infra" | "unknown" | "superseded"
+            )
+        })
     {
         return None;
     }
@@ -1112,7 +1119,7 @@ mod pure_tests {
     #[test]
     fn a_branch_from_before_the_red_was_proven_is_not_inherited_and_says_so() {
         // `red_since_sha` is the head the red was first proven at: a session branched earlier does
-        // not contain it. Spec section 3 Verify: its failure, with a rebase note.
+        // not contain it: its failure, with a rebase note.
         let ids = failed(&["a::boom"]);
         let inc = incident(
             Status::Claimed,

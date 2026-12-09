@@ -296,6 +296,15 @@ pub async fn guard_apply(pool: &SqlitePool) {
     }
 }
 
+/// The report plus whether `runs` may be promoted (shown only; the owner flips the switch).
+#[derive(Serialize)]
+pub struct AgentReportResponse {
+    #[serde(flatten)]
+    report: AgentReport,
+    #[serde(flatten)]
+    runs_gate: crate::agent_report::RunsGate,
+}
+
 #[derive(Deserialize)]
 pub struct AgentReportQuery {
     days: Option<i64>,
@@ -304,18 +313,21 @@ pub struct AgentReportQuery {
 pub async fn get_agent_report(
     State(state): State<AppState>,
     Query(query): Query<AgentReportQuery>,
-) -> Result<Json<AgentReport>, StatusCode> {
+) -> Result<Json<AgentReportResponse>, StatusCode> {
     let now = chrono::Utc::now().timestamp();
     let days = query.days.unwrap_or(DEFAULT_DAYS).clamp(1, MAX_DAYS);
     // A dead agent must not sit "in progress" and skew the figures.
     super::agent_spawns::sweep_lost(&state.pool, LOST_AFTER_SECS).await;
-    load_since(&state.pool, now - days * 86_400)
+    let rows = load_since(&state.pool, now - days * 86_400)
         .await
-        .map(|rows| Json(evaluate(&rows, now)))
         .map_err(|err| {
             tracing::error!(error = %err, "agent report query failed");
             StatusCode::INTERNAL_SERVER_ERROR
-        })
+        })?;
+    Ok(Json(AgentReportResponse {
+        report: evaluate(&rows, now),
+        runs_gate: crate::agent_report::runs_gate(&state.pool).await,
+    }))
 }
 
 #[cfg(test)]

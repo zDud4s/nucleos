@@ -11,11 +11,8 @@ export { runStages, type RunShape, type Stage, type StageKey };
  * A run's four stages, drawn as the line they are — and, when the run was one leg of a longer
  * piece of work, the whole chain of runs it went through.
  *
- * The page already says everything about a run and nothing about its SHAPE: which stage it
- * reached, and where it is standing now. That is the question somebody opens a run to answer
- * first — *is it still thinking, is it at the gate, did it come out the other side* — and until
- * now it was assembled by reading a badge, a second badge and an exit code in three different
- * blocks.
+ * It shows the run's SHAPE: which stage it reached and where it is standing now (*still
+ * thinking, at the gate, out the other side*).
  *
  * **A chain replaces PROMPT and AGENT with one box per leg.** A run that filled its context, or
  * waited on an approval, is continued by a successor; the legs are drawn left to right, the one
@@ -25,22 +22,16 @@ export { runStages, type RunShape, type Stage, type StageKey };
  * response with no lineage) is drawn exactly as the four stages.
  *
  * **Nothing here is a second reading of a number.** `Instruments` above it carries the cost, the
- * token counts and the context bar, and a figure that changes every three seconds must have
- * exactly one place on a page or the two drift by a poll and read as a contradiction. This draws
- * the stages and their states; it never draws a total (a leg shows its turns, which are fixed
- * once the leg ended, and never a cost).
+ * token counts and the context bar; a live figure must have exactly one place on a page or two
+ * copies drift by a poll. This never draws a total (a leg shows its turns, never a cost).
  *
- * **It authors no tone.** Every colour on it comes out of `state-map.ts` through `readState`, for
- * the same reason every badge does: the run and gate vocabularies are §7 distinctions, and a
- * fourteenth surface picking its own green is how they stop meaning one thing. The two stages
- * that are not núcleo states — the prompt that went in and the exit code that came out — are
- * drawn in the neutral grey that makes no claim at all, because neither of them is a state.
+ * **It authors no tone.** Every colour comes out of `state-map.ts` through `readState`, like every
+ * badge. The two stages that are not núcleo states (the prompt in, the exit code out) are drawn
+ * in the neutral grey that makes no claim.
  *
- * **Hand-drawn SVG, not React Flow.** The graph is a few boxes on a straight line with no
- * panning or dragging; the canvas library on the other side of this app exists for graphs that
- * are panned and dragged, and shipping its machinery to draw a fixed row would be paying for a
- * runtime this never uses. Because an `<svg>` cannot hold a router `<Link>`, a leg that opens
- * another run is a `role="link"` group that calls `onOpenRun`.
+ * **Hand-drawn SVG, not React Flow:** a few boxes on a straight line need none of its runtime.
+ * Because an `<svg>` cannot hold a router `<Link>`, a leg that opens another run is a
+ * `role="link"` group that calls `onOpenRun`.
  */
 
 /* --------------------------------------------------------------- geometry -- */
@@ -73,8 +64,7 @@ const END_W = 130;
 /**
  * Where each line sits inside its box, from the box's top. Three lines and, in the agent box, the
  * working dots under them: each baseline is far enough below the last that the title's
- * descenders (`--text-sm`, 13px) clear the `--text-xs` (11px) line under it, which they did not at
- * 56 units tall.
+ * descenders (`--text-sm`, 13px) clear the `--text-xs` (11px) line under it.
  */
 const LINES = {
   short: { kind: 19, title: 40, sub: 56 },

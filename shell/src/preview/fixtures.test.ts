@@ -1,7 +1,8 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { READINESS_MIN_AGREE_PERCENT, READINESS_MIN_REVIEWED, RESOLVE_MIN_REVIEWED } from "../data/autopilot";
-import { previewPipeline, judgeResolveFixture, JUDGE_RESOLUTIONS, JUDGE_RESOLVE_STATUS, FEED, FEED_SEEN, FEED_TIMELINE, JUDGE_STATUS, JUDGE_VERDICTS, NOTES_GRAPH, CHANNELS, CHANNEL_IDENTITIES, CHANNEL_NOTIFY_POLICY, NOW, OWNER_NOTES, PAIRING_CODE, PAIRING_STATUS, answer, PROJECTS, SCOREBOARD, THEMES, VCS_REQUESTS } from "./daemon";
+import { AGENTS, AREA_LIST, previewPipeline, judgeResolveFixture, JUDGE_RESOLUTIONS, JUDGE_RESOLVE_STATUS, FEED, FEED_SEEN, FEED_TIMELINE, JUDGE_STATUS, JUDGE_VERDICTS, NOTES_GRAPH, CHANNELS, CHANNEL_IDENTITIES, CHANNEL_NOTIFY_POLICY, NOW, OWNER_NOTES, PAIRING_CODE, PAIRING_STATUS, answer, PROJECTS, SCOREBOARD, THEMES, VCS_REQUESTS } from "./daemon";
+import type { AreaView } from "../data/areas";
 import type { ThemeDetail, ThemeRow } from "../data/themes";
 import type { RelatedNote, TargetNote, WeeklyReview } from "../data/owner-notes";
 import { sidecarKeyOf } from "../data/system";
@@ -16,14 +17,28 @@ import { feedGravityOf, feedLaneOf } from "../ui";
  * The states the preview must be able to photograph, pinned as facts about the fixtures.
  *
  * Not a test of the app — nothing under `src/` imports the preview daemon, and this file is the
- * only thing in the suite that does. It exists because a fixture is the only reason a shot shows
- * anything, and a state with no fixture is a state nobody has ever seen: the third mode segment
- * was disabled on all four projects, so no shot had ever photographed it enabled, and the armed
- * label that wrapped and grew the roster row shipped unseen. A missing fixture fails silently by
- * construction — the daemon answers `[]` for a route it has no branch for, and an empty panel is
- * a legitimate state — so the claim has to be made here, out loud.
+ * only thing in the suite that does. A missing fixture fails silently by construction — the
+ * daemon answers `[]` for a route it has no branch for, and an empty panel is a legitimate
+ * state — so the claim has to be made here, out loud.
  */
 describe("the preview fixtures", () => {
+  it("answers the areas routes with the typed fixtures", () => {
+    expect(AREA_LIST).toHaveLength(3);
+    expect(answer("/areas")).toBe(AREA_LIST);
+    const view = answer("/areas/coding") as AreaView;
+    const tagged = view.rows.find((row) => row.evidence !== null && row.evidence !== "");
+    expect(JSON.parse(tagged?.evidence ?? "[]")).toEqual([{ t: "run", id: 812 }]);
+    const counts = Object.fromEntries(AREA_LIST.map((a) => [a.slug, a.agents]));
+    const owned: Record<string, number> = {};
+    for (const a of AGENTS) if (a.area) owned[a.area] = (owned[a.area] ?? 0) + 1;
+    expect(counts).toEqual({ coding: owned.coding ?? 0, review: owned.review ?? 0, research: owned.research ?? 0 });
+    expect(view.rows.some((row) => row.trial)).toBe(true);
+    expect(view.rows.some((row) => !row.trial)).toBe(true);
+    expect(view.rows.filter((row) => row.trial && row.exam?.gain != null)).toHaveLength(1);
+    expect(answer("/agents/controller/area", { method: "PUT", body: "{}" })).toBeUndefined();
+    expect(answer("/areas/nope")).toBeNull();
+  });
+
   it("the pipeline answer fills every block, every window, with one project red in the global view", () => {
     for (const raw of ["7", "30", "90", null]) {
       const days = raw === null ? 30 : Number(raw);
@@ -54,10 +69,8 @@ describe("the preview fixtures", () => {
   });
 
   it("no badge restates its own row", () => {
-    // The P3 of the 2026-09-09 critique, held as a property of the fixture rather than as taste:
-    // six of twelve pairs were the same string, because the summaries had been written from the
-    // labels. A summary in the núcleo's shape carries an id, a path or a branch; the badge carries
-    // the class, which is also the page's filter facet.
+    // A summary in the núcleo's shape carries an id, a path or a branch; the badge carries
+    // the class, which is also the page's filter facet, so the two must not be the same string.
     for (const row of FEED) {
       const label = readFeedKind(row.kind)?.label ?? row.kind;
       expect(row.summary.trim().toLowerCase(), row.kind).not.toBe(label.toLowerCase());
@@ -66,7 +79,7 @@ describe("the preview fixtures", () => {
 
   it("the rows that carry a second reading are written so it can be read", () => {
     // Both readings are parsed out of the summary, so a generic fixture sentence silently
-    // switches the device off. Neither had ever been photographed.
+    // switches the device off.
     const waiting = FEED.find((row) => row.kind === "job_waiting");
     expect(waitReasonFromSummary(waiting!.summary)).toBe("slot");
     const efficiency = FEED.find((row) => row.kind === "token_efficiency");

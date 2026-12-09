@@ -211,7 +211,7 @@ impl FakeAdapter {
     }
 }
 
-// ---- the `core` stimuli of the capability scenarios (Anexo C, C.10.1) --------------------------
+// ---- the `core` stimuli of the capability scenarios --------------------------
 
 /// What a stimulus did: `Err` names why it could not be applied.
 pub type Stimulated = Result<(), String>;

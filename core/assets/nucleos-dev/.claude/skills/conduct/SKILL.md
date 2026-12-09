@@ -23,6 +23,9 @@ run as daemon runs, not in your session, so closing the laptop or dropping a tun
 stop them. If those tools are not offered in your session, fall back to `Agent` + `orchestrate`
 and say so.
 
+`tree_launch` needs a `title` and a `purpose` in plain language: what the work is and what it is
+for, for someone who has not read the spec.
+
 For "finish everything", call `spec_finish` with `project_root` set to the session's project root; the daemon refuses a call that names no spec and no project.
 
 ## The mandate stands
@@ -32,8 +35,9 @@ until the spec is done. Do not ask "the branch finished, how should I proceed?":
 the next branch, land, take the next spec item. Answer state-determined tree decisions yourself
 (retry, re-run a transient red gate, merge the base, drop a branch already merged or with no
 change). Escalate only: edits to governance files (`nucleos.tests.yaml`, `scripts/gates.sh`,
-skills), widening a branch's declared paths, raising a budget, ticket ownership, and a tree still
-stalled after its own decision run.
+skills), widening a branch's declared paths, raising a budget, parked tickets (decision
+`ticket-<id>`), and a tree still stalled after its own decision run. Ticket assignment belongs to
+the dispatcher: do not assign tickets or ask the owner who takes one.
 
 ## Escape
 

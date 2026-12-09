@@ -7,12 +7,9 @@ import { describe, expect, it } from "vitest";
 /**
  * The two Content-Security-Policies, read as the configuration rather than as a running page.
  *
- * `scripts/csp-gate.mjs` is the real measurement and this is not trying to be it: a policy is
- * enforced by an engine, and only a browser can say what one refuses. What a browser cannot say
- * anything about is `devCsp`, because the gate builds the app and runs it under the shipped `csp` —
- * so the policy that `tauri dev` serves, which is the one somebody develops against all day, has no
- * measurement anywhere. This file is the cheap always-on half: it reads both policies and asserts
- * the one property that was found missing by spending a session on its consequences.
+ * `scripts/csp-gate.mjs` is the real measurement, run under the shipped `csp`, so `devCsp` (what
+ * `tauri dev` serves) has no measurement anywhere. This file is the cheap always-on half: it reads
+ * both policies and asserts the properties that were once found missing.
  */
 /* From the runner's root — `shell/` — and not from `import.meta.url`, which in a transformed module
    is not a `file:` URL and cannot be turned into a path. */
@@ -27,21 +24,12 @@ const POLICIES: [string, Record<string, string>][] = [
 
 describe.each(POLICIES)("the %s policy", (_name, policy) => {
   /**
-   * Silero VAD runs in onnxruntime-web, which is WebAssembly, and Chromium — which is what WebView2
-   * is — refuses to compile any WebAssembly at all unless `script-src` grants it. Measured on
-   * 2026-09-19 in headless Chrome under this repository's own policy:
+   * Silero VAD runs in onnxruntime-web (WebAssembly), and Chromium (WebView2) refuses to compile
+   * any WebAssembly unless `script-src` grants it (`CompileError ... 'unsafe-eval' is not an
+   * allowed source`). Adding `'wasm-unsafe-eval'` alone fixed it.
    *
-   * > `CompileError: WebAssembly.instantiate(): Compiling or instantiating WebAssembly module
-   * > violates the following Content Security policy directive because 'unsafe-eval' is not an
-   * > allowed source of script in the following Content Security Policy directive: "script-src
-   * > 'self'"`
-   *
-   * With `'wasm-unsafe-eval'` added and nothing else changed, the same page loaded the same model and
-   * scored the same silence at 0.0017.
-   *
-   * The cost of not having this is what makes it worth a test: `loadSileroSession` falls back to an
-   * energy threshold, the app keeps working, and the only sign is one line of status text saying it
-   * is listening by loudness. A fan, a fridge and a hard drive all clear an energy threshold.
+   * Without it `loadSileroSession` silently falls back to an energy threshold, which a fan or a
+   * fridge clears; the only sign is one line of status text.
    *
    * `'wasm-unsafe-eval'` and NOT `'unsafe-eval'`: the narrow one permits WebAssembly compilation and
    * nothing else, where the broad one would hand `eval` back to every script on the page.
@@ -56,9 +44,7 @@ describe.each(POLICIES)("the %s policy", (_name, policy) => {
   /**
    * The conversation mode plays every spoken answer from a `blob:` URL (`data/conversation.ts`,
    * `play`). With no `media-src` the directive falls back to `default-src 'self'`, which refuses
-   * `blob:` — the `<audio>` element fires `error` and the window says "the answer could not be
-   * played", after the turn was heard and answered. Same shape as the WebAssembly case above: the
-   * pipeline works end to end and the last step is refused by a policy nobody looked at.
+   * `blob:`: the `<audio>` element errors after the turn was heard and answered.
    */
   it("lets an answer play from a blob: URL", () => {
     const mediaSrc = (policy["media-src"] ?? "").split(/\s+/);

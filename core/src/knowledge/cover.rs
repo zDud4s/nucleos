@@ -1,4 +1,4 @@
-//! A general lesson covers the undecided rows it was made from (spec 5.5): approving it archives them, reverting it
+//! A general lesson covers the undecided rows it was made from: approving it archives them, reverting it
 //! gives them back. Nothing here decides for the owner: a covered row's question expires, it is never rejected.
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
@@ -23,7 +23,7 @@ fn knowledge_ids(evidence: Option<&str>) -> Vec<i64> {
 /// proposals (`expired`, not `rejected`: the owner said nothing) and note `covers:[ids]` on the lesson. Returns rows covered.
 pub async fn tidy_covered(pool: &SqlitePool) -> sqlx::Result<u64> {
     let lessons: Vec<(i64, Option<String>)> = sqlx::query_as(
-        // Only the permanent covers: a lesson still on trial covers nothing (spec §7.2).
+        // Only the permanent covers: a lesson still on trial covers nothing.
         "SELECT id, evidence FROM knowledge
           WHERE distill_cause = 'generalised' AND status = 'active' AND trial = 0 ORDER BY id",
     )

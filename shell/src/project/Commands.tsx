@@ -28,10 +28,8 @@ import { DAEMON_NAME } from "../copy";
 /**
  * What this project can be asked to do to itself.
  *
- * **This is the section a page like this usually dies of**, and §4.6 names the death: a row of
- * buttons at the foot of the screen with no owner, which is how every dashboard ends up with
- * fourteen of them. Three rules keep it away, and all three are about *placement* rather than about
- * restraint:
+ * Guard against a row of ownerless buttons at the foot of the screen. Three rules about
+ * *placement*:
  *
  * 1. **A command that acts on a thing lives in that thing.** Reviewing a run is an action about
  *    that slot, so it is drawn inside the slot — it is not here and never will be.
@@ -68,10 +66,8 @@ export function Commands({ projectId }: CommandsProps) {
       ),
       match: `${row.name} ${row.command}`,
       disabled: row.last?.outcome === "running",
-      // The outcome belongs to the palette's own trailing slot and is drawn there ONCE. It
-      // used to be in the label as well, left over from the page-local palette this group
-      // replaced: two `margin-left: auto` spans in one flex row split the free space between
-      // them, so the same sentence appeared twice with a gap torn through the middle.
+      // The outcome belongs to the palette's own trailing slot and is drawn there ONCE: two
+      // `margin-left: auto` spans in one flex row split the free space between them.
       hint: outcomeSentence(row.last),
       run: () => run.mutate({ projectId, id: row.id }),
     })),
@@ -181,13 +177,11 @@ export function Commands({ projectId }: CommandsProps) {
 /**
  * Declaring one, and forgetting one.
  *
- * Behind a disclosure rather than on the page, because this is the rarest thing anybody does here —
- * you declare `gate` once and press it for a year — and a form permanently occupying the foot of
- * the page would be the drawer by another route.
+ * Behind a disclosure rather than on the page: declaring is rare, and a permanent form would be a
+ * drawer by another route.
  *
- * **A form and not a text box**, which is the same call `Settings` makes about the same layer: the
- * app knows the shape, so there is no way to declare a command with no name, and `is_gate` is a
- * checkbox rather than a word somebody has to spell. What the app does NOT know is whether the
+ * **A form and not a text box**, as `Settings` does: there is no way to declare a command with no
+ * name, and `is_gate` is a checkbox. What the app does NOT know is whether the
  * words will spawn — an unbalanced quote, a folder that is not there — and the núcleo answers that
  * with the reason, which is what `detail` carries.
  */

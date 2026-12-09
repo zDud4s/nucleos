@@ -1,5 +1,4 @@
-//! Agent packages: the versioned, file-based source of the factory agents (spec
-//! 2026-10-20-agentes-agnosticos-design, §3). Each submodule has exactly one owner.
+//! Agent packages: the versioned, file-based source of the factory agents. Each submodule has exactly one owner.
 
 pub mod capabilities;
 pub mod harness;

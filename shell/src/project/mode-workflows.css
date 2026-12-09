@@ -1,0 +1,178 @@
+/**
+ * The Workflows tab (`ModeWorkflows.tsx`).
+ *
+ * Moved out of `workspace.css` unchanged. Every rule is scoped to this tab's own `ws-` classes;
+ * the shared frame, card and row primitives stay in `pages/workspace.css`.
+ */
+
+/* An empty state sits flush with the section heading above it: the same double indent that `.ui-panel-body > .ui-teach` removes. */
+.ws-teach > .ui-teach {
+  padding-inline: 0;
+}
+
+/* The empty state: the words left, a ghost chain right; stacked below 48rem. */
+.ws-flows .ws-teach {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5) var(--space-7, 2rem);
+  min-height: 11rem;
+}
+
+.ws-flows .ws-teach > .ui-teach {
+  flex: 1 1 18rem;
+  min-width: 0;
+}
+
+.ws-flows .ws-ghost {
+  flex: none;
+  width: 17.5rem;
+  height: auto;
+  opacity: 0.9;
+}
+
+.ws-flows .ws-ghost-node {
+  fill: var(--surface-sunken);
+  stroke: var(--text-faint);
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+}
+
+.ws-flows .ws-ghost-link {
+  fill: none;
+  stroke: var(--text-faint);
+  stroke-width: 1.5;
+  stroke-dasharray: 2 4;
+  stroke-linecap: round;
+}
+
+.ws-flows .ws-ghost-dot {
+  fill: var(--text-faint);
+}
+
+/* ------------------------------------------------------------------ bar -- */
+
+/* New workflow on the left, when the page last read on the right. */
+.ws-flows .ws-flows-bar {
+  justify-content: space-between;
+}
+
+.ws-flows .ws-flows-new {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.ws-flows .ws-flows-new > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ws-flows .ws-flows-input {
+  height: var(--hit-min);
+  padding-inline: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-sunken);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.ws-flows .ws-flows-read {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+/* ------------------------------------------------------------- workflow -- */
+
+/* One installed workflow: its card, then its canvas, a section-gap apart. */
+.ws-flows .ws-flow {
+  display: flex;
+  flex-direction: column;
+  gap: var(--section-gap);
+  min-width: 0;
+}
+
+/* The standing as a pill: tone ground behind the word. */
+.ws-flows .ws-flow-standing {
+  padding: 0.125rem var(--space-3);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.ws-flows .ui-panel-aside:has(.ws-flow-standing) {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.ws-flows .ws-flow-version {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+/* The standing leads the card's corner: tone word with its dot, at body size. */
+.ws-flows .ws-flow-standing {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+
+.ws-flows .ws-flow-says {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.ws-flows .ws-flow-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-5);
+  margin: 0 0 var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+/* The gestures: a hairline-separated region of the card, the one that is destructive at the far end. */
+.ws-flows .ws-flow-actions {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-row);
+}
+
+.ws-flows .ws-flow-end {
+  margin-inline-start: auto;
+}
+
+.ws-flows .ui-panel-body > .ui-well,
+.ws-flows .ui-panel-body > [role="group"],
+.ws-flows .ui-panel-body > .ui-well-reading {
+  margin-top: var(--space-3);
+  max-width: none;
+}
+
+/* --------------------------------------------------------- library, pins -- */
+
+.ws-flows .ws-flows-cell {
+  min-width: 0;
+}
+
+/* Alone (the library hidden or the pins unreadable), the cell takes the whole row. */
+.ws-flows .ws-flows-lower:has(> :only-child) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ws-flows .ws-flow-desc {
+  margin-inline-start: var(--space-2);
+}

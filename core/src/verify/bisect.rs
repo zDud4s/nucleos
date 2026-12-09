@@ -1,9 +1,8 @@
-//! Pure stepper over the first-parent merges of a red batch (spec 2026-10-05
-//! §6.2 step 2). `next` asks for one sha or answers the verdict and `record`
-//! takes the probe's result, so a driver can run each probe through the executor
-//! and resume after a restart. Candidates are the merges in `(last_green, tip]`,
-//! oldest first: the one before the first is known green and the last is known
-//! red. Runs and reverts nothing; called by nothing until F3-3.
+//! Pure stepper over the first-parent merges of a red batch. `next` asks for one sha or answers
+//! the verdict and `record` takes the probe's result, so a driver can run each probe through the
+//! executor and resume after a restart. Candidates are the merges in `(last_green, tip]`, oldest
+//! first: the one before the first is known green and the last is known red. Runs and reverts
+//! nothing.
 
 use std::collections::BTreeSet;
 

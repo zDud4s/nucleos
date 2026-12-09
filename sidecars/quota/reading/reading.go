@@ -12,8 +12,7 @@ package reading
 import "time"
 
 // Fidelity says how much the number below is worth, and therefore whether a brake may act on it.
-// The ladder is the design's (D3): a reading that was not measured must never stop the owner's
-// work, however alarming it looks.
+// A reading that was not measured must never stop the owner's work, however alarming it looks.
 type Fidelity string
 
 const (
@@ -35,13 +34,10 @@ type Window struct {
 	Name string `json:"window"`
 	// UsedFraction is in [0,1]. Never a percentage — see the package comment.
 	UsedFraction float64 `json:"used_fraction"`
-	// ResetsAt is when this window rolls over. Nil is a real answer, not a defect: the captured
-	// payload of 2026-09-19 carried a populated window (`nimbus_quill`) whose reset was null, so a
-	// window that never says when it reopens must not crash a caller that assumed it would.
+	// ResetsAt is when this window rolls over. Nil is a real answer, not a defect: a populated
+	// window can carry a null reset, and callers must not assume one.
 	ResetsAt *time.Time `json:"resets_at"`
-	// Stale marks a reading whose ResetsAt is already in the past — the rule `_annotate_stale`
-	// applies to the Codex rollouts in the Python dashboard, generalised here to both providers
-	// because a window past its own reset is equally meaningless whoever reported it.
+	// Stale marks a reading whose ResetsAt is already in the past, for every provider.
 	Stale bool `json:"stale"`
 }
 
@@ -58,10 +54,9 @@ type Provider struct {
 	// Detail carries why a reading is Unmeasured, for the feed line and the tooltip. Empty
 	// otherwise. It never carries a token, a header or a URL with credentials in it.
 	Detail string `json:"detail,omitempty"`
-	// Severity is the vendor's own word for how bad this is ("normal" in the 2026-09-19 capture).
-	// Recorded and never acted on: the design's states come from UsedFraction against the owner's
-	// own thresholds, which are configurable, and borrowing the vendor's vocabulary would hand a
-	// brake to a word we do not control.
+	// Severity is the vendor's own word for how bad this is ("normal"). Recorded and never acted
+	// on: states come from UsedFraction against the owner's thresholds, and the vendor's vocabulary
+	// would hand a brake to a word we do not control.
 	Severity string `json:"severity,omitempty"`
 }
 

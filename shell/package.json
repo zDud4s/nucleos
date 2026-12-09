@@ -6,9 +6,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "tsc && vite build && node scripts/stage-docs.mjs dist",
     "build:panel": "vite build --config panel.vite.config.mjs",
-    "build:remote": "vite build --config remote.vite.config.mjs",
+    "build:remote": "vite build --config remote.vite.config.mjs && node scripts/stage-docs.mjs dist-remote",
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run",

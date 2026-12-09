@@ -149,6 +149,11 @@ memory-archive.md
 design/
 docs/*
 !docs/.gitkeep
+!docs/index.md
+!docs/use/
+!docs/use/**
+!docs/develop/
+!docs/develop/**
 shell/target-test/
 
 # Python bytecode. Never needed an entry before: the only test that imported a module

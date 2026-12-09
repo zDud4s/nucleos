@@ -17,7 +17,7 @@ use crate::execution::runner::ToolPolicy;
 /// The server every run has, which is not in the registry and cannot be switched off.
 pub const FIXED_SERVER: &str = "nucleos";
 
-/// §12 Q2: unverified on the installed Codex, so a Codex-imported server cannot be switched off.
+/// Unverified on the installed Codex, so a Codex-imported server cannot be switched off.
 ///
 /// Emitting `-c mcp_servers.<name>.enabled=false` for a key Codex may not know risks refusing
 /// every Codex turn at start; leaving it out only costs a line on the card.

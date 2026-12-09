@@ -2,7 +2,7 @@
 
 // Package config reads the sidecar's entire configuration from the environment.
 //
-// Everything arrives from the núcleo (spec §3.4): this process holds no config file of its own and
+// Everything arrives from the núcleo: this process holds no config file of its own and
 // stores no state on disk, which is what keeps the cursor a property of the database rather than a
 // convention shared between two programs.
 package config
@@ -29,10 +29,9 @@ type Config struct {
 	PollInterval time.Duration
 	// FetchAddr is the loopback address this sidecar serves attachments on.
 	FetchAddr string
-	// SMTPHost is empty when the person has not configured sending. Reading a mailbox and sending
-	// from it are two separate grants, and the first has always worked without the second — so an
-	// empty value here is a configuration, not a failure: the send route answers 503 and the poll
-	// loop carries on.
+	// SMTPHost is empty when the person has not configured sending. Reading and sending are
+	// separate grants, so an empty value is a configuration, not a failure: the send route answers
+	// 503 and the poll loop carries on.
 	SMTPHost string
 	SMTPPort int
 }
@@ -115,9 +114,8 @@ func Load() (Config, error) {
 	}
 	// Refuse to open the attachment listener to anything but this machine.
 	//
-	// The núcleo sets this variable, so a bad value is a wiring mistake rather than an attack — but the
-	// mistake would put a service that reads a person's mailbox on the network, which is worth one
-	// check rather than one day of trust.
+	// A bad value is a wiring mistake, not an attack, but it would put a service that reads a
+	// person's mailbox on the network.
 	if err := netguard.RequireLoopbackAddr("EMAIL_FETCH_ADDR", fetchAddr); err != nil {
 		return Config{}, fmt.Errorf("%w — attachments are never served off this machine", err)
 	}

@@ -1,15 +1,10 @@
-//! What a leaf run does all day and the classifier used to park, each judged as narrowly as the
-//! Edit/Write tools it stands in for (CLASSIFIER_VERSION 26).
+//! Shell forms a leaf run uses all day, each judged as narrowly as the Edit/Write tools it stands
+//! in for.
 //!
-//! Everything here is PURE: it reads the words of one segment (and, for a heredoc body, the raw
-//! command) and answers a shape question. None of it widens on its own: `classify_shell_command`
-//! asks, and every function that names a path to be WRITTEN is paired with `write_target_ok`, which
-//! asks the Write chain's own guards about that path, so a shell edit is never allowed on ground an
-//! `Edit` of the same path would be refused on.
-//!
-//! The shape is deliberately small. A form not recognised here falls through to the rest of the
-//! classifier, which parks it as it always did: this file can only turn a park into an allow for a
-//! form it names exactly.
+//! Everything here is PURE: it answers a shape question about one segment (and, for a heredoc,
+//! the raw command). Every function that names a path to be WRITTEN is paired with
+//! `write_target_ok`, so a shell edit is never allowed where an `Edit` of the same path would be
+//! refused. A form not named exactly here falls through to the rest of the classifier.
 
 use std::path::Path;
 
@@ -22,14 +17,13 @@ use super::write_guards::{
     writes_nucleos_data, writes_outside_cwd,
 };
 
-/// Directories a shell edit never writes into, even inside the worktree: governance, hooks, git
-/// internals and cargo's config. A `Write` to most of these is already refused by the chain below;
-/// this names them again so `.git` and `.cargo` (which the chain does not all cover) hold too.
+/// Directories a shell edit never writes into, even inside the worktree. Named again here because
+/// the Write chain does not cover all of them (`.git`, `.cargo`).
 const PROTECTED_COMPONENTS: &[&str] = &[".claude", ".githooks", ".git", ".cargo", ".nucleos"];
 
-/// Whether `path` may be written by a shell edit: the Write chain's guards, in the same order, plus
-/// the protected directories above. `false` for anything the shell would rewrite first (`~`, `$`,
-/// `%`, a glob, a backtick) or that climbs (`..`): the allow side cannot see where those land.
+/// Whether `path` may be written by a shell edit: the Write chain's guards plus the protected
+/// directories. `false` for anything the shell would rewrite first (`~`, `$`, `%`, glob, backtick)
+/// or that climbs (`..`): the allow side cannot see where those land.
 pub(super) fn write_target_ok(
     path: &str,
     cwd: &Path,
@@ -63,14 +57,11 @@ pub(super) fn write_target_ok(
 // Shell edits: `sed -i`, `tee`, `cat > f <<EOF`, `python - <<EOF`.
 // ---------------------------------------------------------------------------------------------
 
-/// The paths a segment WRITES when it is one of the edit shapes this file knows, else `None`.
-///
-/// `segment` is one simple command as the reader cut it (a heredoc segment holds only its opener);
-/// `command` is the raw line, which holds the heredoc body. `Some(vec![])` is a recognised shape
-/// that writes nothing (a `python -` that only prints). The caller still runs `write_target_ok` on
-/// every path: this only says what the shape writes.
+/// The paths a segment WRITES when it is a known edit shape, else `None`. `command` is the raw line
+/// (it holds the heredoc body); `Some(vec![])` writes nothing. The caller still runs
+/// `write_target_ok` on every path.
 pub(super) fn shell_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
-    if has_ansi_c_or_locale_quote(segment) || has_ansi_c_or_locale_quote(command) {
+    if has_ansi_c_or_locale_quote_outside_body(segment, command) {
         return None;
     }
     if segment.contains("<<") {
@@ -84,9 +75,8 @@ pub(super) fn shell_edit_targets(segment: &str, command: &str) -> Option<Vec<Str
     }
 }
 
-/// `sed -i [-E|-r|-n] 's<d>pat<d>repl<d>flags' file...`: one substitution, flags limited to the
-/// harmless ones (never `e`, which runs the result, nor `w`, which writes a second file), no `-e`
-/// or `-f` script, no backup suffix.
+/// `sed -i [-E|-r|-n] 's<d>pat<d>repl<d>flags' file...`: one substitution, harmless flags only
+/// (never `e`, which runs the result, nor `w`), no `-e`/`-f` script, no backup suffix.
 fn sed_in_place_targets(words: &[String]) -> Option<Vec<String>> {
     let mut in_place = false;
     let mut script: Option<&str> = None;
@@ -146,10 +136,21 @@ fn tee_targets(words: &[String]) -> Option<Vec<String>> {
     if files.is_empty() { None } else { Some(files) }
 }
 
-/// A segment holding a heredoc opener: `cat > f <<EOF` (and `>>`, and `cat <<EOF > f`) or
-/// `python - <<EOF`.
-fn heredoc_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
-    // One heredoc on the line, so the body is unambiguous.
+/// Whether the line has a `$'..'` or `$".."` form the shell would decode. A heredoc body is data,
+/// so `r'x$'` inside a python body is not one.
+pub(super) fn has_ansi_c_or_locale_quote_outside_body(segment: &str, command: &str) -> bool {
+    match heredoc_parts(segment, command) {
+        Some((_, body, _)) if !body.is_empty() => {
+            has_ansi_c_or_locale_quote(&segment.replacen(&body, "", 1))
+                || has_ansi_c_or_locale_quote(&command.replacen(&body, "", 1))
+        }
+        _ => has_ansi_c_or_locale_quote(segment) || has_ansi_c_or_locale_quote(command),
+    }
+}
+
+/// The words of a heredoc segment, its body, and whether the delimiter was quoted (body not
+/// expanded). Only one heredoc per line, so the body is unambiguous.
+pub(super) fn heredoc_parts(segment: &str, command: &str) -> Option<(Vec<String>, String, bool)> {
     if command.matches("<<").count() != 1 || segment.matches("<<").count() != 1 {
         return None;
     }
@@ -177,6 +178,13 @@ fn heredoc_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
     let mut words = shell_words(&segment[..at]);
     words.extend(shell_words(&after[token_end..]));
     let body = heredoc_body(command, delimiter, dash)?;
+    Some((words, body, quoted))
+}
+
+/// A segment holding a heredoc opener: `cat > f <<EOF` (and `>>`, and `cat <<EOF > f`) or
+/// `python - <<EOF`.
+fn heredoc_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
+    let (words, body, quoted) = heredoc_parts(segment, command)?;
     match words.first().map(String::as_str)? {
         "cat" => {
             if !quoted && body.contains(['$', '`']) {
@@ -186,6 +194,10 @@ fn heredoc_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
         }
         "python" | "python3" | "py" => {
             if words.len() != 2 || words[1] != "-" {
+                return None;
+            }
+            // An unquoted delimiter lets the shell expand the body before python sees it.
+            if !quoted && body.contains(['$', '`']) {
                 return None;
             }
             python_body_paths(&body)
@@ -284,9 +296,8 @@ const PYTHON_IMPORTS: &[&str] = &[
     "from pathlib import Path",
 ];
 
-/// The literal paths a `python -` body opens or constructs, or `None` when the body is anything but
-/// a small file-editing script: only the imports above, none of `PYTHON_FORBIDDEN`, no `/` join, and
-/// every `open(` and `Path(` taking a quoted literal as its first argument.
+/// The literal paths a `python -` body opens, or `None` unless it is a small file-editing script:
+/// only the imports above, no `PYTHON_FORBIDDEN`, no `/` join, every `open(`/`Path(` given a literal.
 fn python_body_paths(body: &str) -> Option<Vec<String>> {
     let mut code = String::new();
     for line in body.lines() {
@@ -310,8 +321,7 @@ fn python_body_paths(body: &str) -> Option<Vec<String>> {
             let start = from + found;
             let end = start + name.len();
             from = end;
-            // The name is part of a longer word (`reopen`, `Pathology`) only if a word character
-            // touches it; `open` NOT followed by `(` is an alias and refused.
+            // Skip longer words (`reopen`); `open` not followed by `(` is an alias and refused.
             let before = code[..start].chars().next_back();
             if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
                 continue;
@@ -363,9 +373,8 @@ fn first_literal_argument(call: &str) -> Option<String> {
 // Safe-list additions that need more than a prefix.
 // ---------------------------------------------------------------------------------------------
 
-/// Reads this file adds to the safe list: `date`, `gofmt -l`, and
-/// `git -C <path> show|log|status|diff`. `segment` is the raw text; the shape guards the other
-/// reads clear (`shell_form_is_readable`) are the caller's.
+/// Reads added to the safe list: `date`, `gofmt -l`, `git -C <path> show|log|status|diff`. The
+/// caller applies the shape guards (`shell_form_is_readable`).
 pub(super) fn is_added_read(segment: &str) -> bool {
     let words = shell_words(segment);
     let Some(program) = words.first().map(String::as_str) else {
@@ -456,10 +465,8 @@ pub(super) fn is_plain_cd(segment: &str) -> bool {
     })
 }
 
-/// Whether the bare `cd <dir>` in `segment` lands inside the project checkout that holds the run's
-/// worktree (`<checkout>/.claude/worktrees/<name>` or `<checkout>/.nucleos/worktrees/<name>`).
-/// Only that checkout is read this way: a `cd` to any other directory, or one whose target is
-/// relative or climbs with `..`, keeps its park.
+/// Whether the bare `cd <dir>` lands inside the checkout holding the run's worktree
+/// (`<checkout>/.claude|.nucleos/worktrees/<name>`). Any other target, relative or with `..`, parks.
 pub(super) fn cd_lands_in_the_project_checkout(segment: &str, cwd: &Path) -> bool {
     let words = shell_words(segment);
     let [_, target] = words.as_slice() else {
@@ -500,10 +507,8 @@ pub(super) fn is_pure_read(normalized: &str) -> bool {
     }
 }
 
-/// A shell edit of files inside the run's own worktree, judged like an `Edit`/`Write` of the same
-/// paths: `Some(ReadLocal)` only when the shape is one this file names exactly AND every path it
-/// writes clears `write_target_ok`. `None` means "not this", and the ordinary chain (which parks
-/// the shape) judges the segment. POSIX with a workspace only.
+/// A shell edit inside the run's own worktree, judged like an `Edit`/`Write`: `Some(ReadLocal)`
+/// only for a named shape whose every path clears `write_target_ok`. POSIX with a workspace only.
 pub(super) fn shell_edit_verdict(
     command: &str,
     segment: &str,
@@ -522,8 +527,8 @@ pub(super) fn shell_edit_verdict(
         .then_some(super::Segment::ReadLocal)
 }
 
-/// `git merge ...` as the program's first two words: a merge into the checked-out branch, which for
-/// a run is its own worktree's. `git -C dir merge` and `sudo git merge` are not this.
+/// `git merge ...` as the first two words (the run's own checked-out branch); `git -C dir merge` and
+/// `sudo git merge` are not this.
 pub(super) fn is_plain_git_merge(normalized: &str) -> bool {
     let mut words = normalized.split(' ');
     words.next() == Some("git") && words.next() == Some("merge")

@@ -7,35 +7,22 @@ pub(super) fn routes() -> Router<AppState> {
         // Static segments ahead of `{turn_id}`; matchit prefers the literal, so a chat named like a
         // number cannot shadow a turn id.
         .route("/assistant/local-model", get(get_local_model))
-        // Fetching one this machine does not have, and watching it arrive. Under the route above
-        // rather than beside it because it is the same subject — what this machine can answer with
-        // — and a person reading the table should see the two together.
         .route(
             "/assistant/local-model/pull",
             get(get_local_model_pull).post(post_local_model_pull),
         )
-        // What it weighs, and whether this machine can carry it. Beside the pull because it is the
-        // question asked immediately before one — and the one the pull itself asks to decide
-        // whether to refuse.
         .route("/assistant/local-model/size", get(get_local_model_size))
         .route("/assistant/ide-sessions", get(list_ide_sessions))
-        // The conversation behind one of them. A GET on the session itself rather than a
-        // `/messages` under it: what a session IS, to anything outside this daemon, is what was
-        // said in it — the id and the directory are how it is found, not what it holds.
         .route(
             "/assistant/ide-sessions/{session_id}",
             get(read_ide_session),
         )
-        // Writing this daemon's classifier hook into the project a session was had in. POST
-        // because it changes that project, and under the session because the session is what says
-        // WHICH project — the request never names a directory.
+        // Writes this daemon's classifier hook into the session's project; the session names the
+        // project, the request never names a directory.
         .route(
             "/assistant/ide-sessions/{session_id}/tools",
             post(wire_ide_session_tools),
         )
-        // Which models a conversation may be moved to. Its own route and not a field on the chat,
-        // because it is the same answer for every chat and a per-chat copy would be fetched once
-        // per row in the list.
         .route("/assistant/models", get(get_assistant_models))
         .route("/assistant/models/groups", get(get_model_groups))
         .route("/assistant/tools", get(get_deniable_tools))
@@ -44,35 +31,21 @@ pub(super) fn routes() -> Router<AppState> {
 
 /// Whether this machine has a model that can answer a conversation.
 ///
-/// Exists so a client can offer the choice honestly. Without it the window would show "local" as an
-/// option, take the switch, and only discover on the next message that nothing on this machine can
-/// answer — leaving the conversation set to a model that does not exist. An option that is not
-/// there and an option that is unavailable today are different facts, and only one of them is
-/// something the user can act on.
-///
-/// Reports what STARTUP resolved, not a live probe: `local_assistant` is `Some` only if the daemon
-/// managed to build one, and a probe here would be a second, differently-timed opinion about the
-/// same thing.
+/// Lets a client offer "local" only when something on this machine can answer. Reports what
+/// startup resolved, not a live probe.
 pub(super) async fn get_local_model(State(state): State<AppState>) -> Json<serde_json::Value> {
-    // `state.local_assistant.is_some()` before the migration to the assistant factory: the field
-    // this read no longer exists, so this call site is one of the lines that migration is allowed
-    // to touch beyond the `AppState` literal.
     let available = state.assistants.serves(crate::chats::Brain::Local).is_ok();
     Json(serde_json::json!({ "available": available }))
 }
 
 /// One download of a local model: what it is, where it has got to, and how it ended.
 ///
-/// `outcome` is `None` while it runs, and that single field is what "in flight" means here — there
-/// is no separate flag, because two ways to say the same thing is two ways for them to disagree.
-/// A finished pull is KEPT rather than cleared: the window polls, and clearing on completion would
-/// mean the poll that arrives one tick after a successful download finds nothing and cannot tell
-/// "it worked" from "nothing ever happened".
+/// `outcome` is `None` while it runs; that is what "in flight" means. A finished pull is kept, so
+/// a poll arriving after completion can tell "it worked" from "nothing happened".
 #[derive(Clone)]
 pub(super) struct Pull {
     pub(super) model: String,
-    /// Ollama's own word for what it is doing, carried through untranslated —
-    /// `capabilities::PullProgress` explains why.
+    /// Ollama's own word for what it is doing, untranslated (see `capabilities::PullProgress`).
     pub(super) status: String,
     pub(super) completed: u64,
     pub(super) total: u64,
@@ -81,34 +54,19 @@ pub(super) struct Pull {
 
 /// The one download this machine is doing, or the last one it did.
 ///
-/// A process-global rather than a field on `AppState`, for the reason `sidecar::SIDECARS` and
-/// `assistant::LIVE_CHATS` are: this is not per-request state that a handler was handed, it is a
-/// fact about the machine — there is one Ollama on it, one disk, and at most one download being
-/// watched. It also sits beside `OLLAMA_TAGS_CLIENT`, which is a static in this module for exactly
-/// the same argument.
+/// A process-global, not an `AppState` field: it is a fact about the machine (one Ollama, one disk).
 ///
-/// **One at a time, deliberately.** Two multi-gigabyte downloads sharing one disk finish later than
-/// the same two in sequence, and the window has one progress bar; a second request while one runs
-/// is refused rather than queued, because a queue nobody can see or cancel is worse than a refusal
-/// somebody can retry.
+/// **One at a time, deliberately**: a second request while one runs is refused rather than queued.
 ///
-/// The one way this can wedge: a task that panicked between its last progress frame and writing its
-/// outcome would leave `outcome: None` forever, and every later pull would be refused until the
-/// daemon restarts. What it runs has no panic path — `pull_local_model` returns its failures — and
-/// the alternative (keeping the `JoinHandle` to ask `is_finished`) costs this type its `Clone` and
-/// the readout its pure test, which is a worse trade for a case that needs a bug to reach.
+/// A task that panicked before writing its outcome would leave `outcome: None` and refuse every
+/// later pull until restart; `pull_local_model` returns its failures, so it has no panic path.
 pub(super) static LOCAL_PULL: std::sync::LazyLock<std::sync::Mutex<Option<Pull>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 
 /// PURE: a pull -> what the window is told about it.
 ///
-/// `percent` is `null` and not `0` when nothing has said how big the download is. Every pull opens
-/// on `pulling manifest`, which carries no counts, and a bar sitting at 0% says a download is
-/// stuck — which one that has not started measuring itself is not.
-///
-/// `state` collapses to three words because three is what a window can draw. `done` and `failed`
-/// stay apart, though both mean "not running": collapsing them would either swallow the reason a
-/// download failed or leave a spinner up after one that worked.
+/// `percent` is `null`, not `0`, when nothing has said how big the download is (every pull opens on
+/// `pulling manifest`, which carries no counts). `state` is `running`, `done` or `failed`.
 pub(super) fn pull_readout(pull: &Pull) -> serde_json::Value {
     serde_json::json!({
         "model": pull.model,
@@ -126,23 +84,9 @@ pub(super) fn pull_readout(pull: &Pull) -> serde_json::Value {
     })
 }
 
-/// The client a download runs on, built once and shared.
-///
-/// Emphatically NOT `ollama_tags_client()`: that one is built with `OLLAMA_TAGS_TIMEOUT` so a
-/// wedged Ollama cannot hold up a menu, and a whole-request timeout of a couple of seconds would
-/// abort every download that was working. A pull runs for minutes by design. The connect timeout
-/// stays short, because failing to DIAL is still a fast failure and the person is watching.
-/// The client the model REGISTRY is read over, built once and shared.
-///
-/// Also emphatically not `ollama_tags_client()`, and this one is a correction rather than a
-/// precaution: the size route shipped reusing that client, which is built for a localhost probe
-/// with a two-second whole-request budget. `registry.ollama.ai` is across the internet and behind
-/// a TLS handshake. It measured 0.37s from this machine so two seconds was not actually the bug —
-/// the bug was the missing TLS backend, and this reuse was simply wrong for a reason that would
-/// have surfaced later, on a slower connection, as a size that was sometimes unknown.
-///
-/// Ten seconds, and a short connect timeout for the same reason the pull client keeps one: failing
-/// to dial is a fast failure, and somebody is looking at the row while it happens.
+/// The client the model registry is read over, built once and shared. Not `ollama_tags_client()`:
+/// the registry is across the internet behind TLS, not a localhost probe. Ten-second budget and a
+/// short connect timeout, since somebody is looking at the row.
 pub(super) fn model_registry_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -154,6 +98,8 @@ pub(super) fn model_registry_client() -> &'static reqwest::Client {
     })
 }
 
+/// The client a download runs on, built once and shared. Not `ollama_tags_client()`: a pull runs
+/// for minutes, so it has no whole-request timeout, only a short connect timeout.
 pub(super) fn ollama_pull_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -166,7 +112,7 @@ pub(super) fn ollama_pull_client() -> &'static reqwest::Client {
 
 #[derive(serde::Deserialize)]
 pub(super) struct PullRequest {
-    /// A choice id from `GET /assistant/models`, and checked against that list — see the handler.
+    /// A choice id from `GET /assistant/models`, checked against that list.
     pub(super) model: String,
 }
 
@@ -177,11 +123,8 @@ pub(super) struct SizeQuery {
 
 /// PURE: what the window draws under a model this machine does not have yet.
 ///
-/// Both numbers travel, not just the verdict. "17.4 GB, and this machine has 15.8" is something a
-/// person can act on — a smaller quantisation, a different model, more memory — while a bare
-/// `too_big` is a wall with no door in it. `null` rather than `0` on either side for the reason
-/// `capabilities::interpret_manifest` returns `None`: a zero is a real number that grades as the
-/// most permissive verdict there is, which is the last thing a failed read should produce.
+/// Both numbers travel, not just the verdict. `null` rather than `0` on either side, as in
+/// `capabilities::interpret_manifest`: a zero would grade as the most permissive verdict.
 pub(super) fn size_readout(
     model: &str,
     bytes: Option<u64>,
@@ -204,14 +147,9 @@ pub(super) fn size_readout(
 
 /// Whether this daemon KNOWS a model will not run here — never merely suspects it.
 ///
-/// The name says `known` because the answer is asymmetric and the asymmetry is the whole point.
-/// `true` requires two successful reads: a size the registry gave and a memory figure Windows gave.
-/// Every other outcome is `false` — an unreachable registry, a manifest that did not parse, a
-/// machine that could not be measured — because refusing on a failure to MEASURE would hand a third
-/// party on the far side of the internet the power to switch downloads off on this machine.
-///
-/// Its own function rather than a condition inline: the caller is a guard clause whose reader wants
-/// to know what is being refused, not how it was determined.
+/// `true` requires two successful reads: a size from the registry and a memory figure from the OS.
+/// Any other outcome (unreachable registry, unparseable manifest, unmeasurable machine) is `false`,
+/// so a third party cannot switch off downloads here by failing to answer.
 pub(super) async fn known_too_big(model: &str) -> bool {
     let Ok(bytes) = crate::capabilities::registry_model_size(
         model_registry_client(),
@@ -230,18 +168,13 @@ pub(super) async fn known_too_big(model: &str) -> bool {
 
 /// What a model weighs, and whether this machine can carry it.
 ///
-/// Answers the question the download confirmation needs and cannot ask any other way: the local
-/// `/api/tags` knows the size of models already here, which is the case already settled. This reads
-/// the public registry — no key, no account — over the same short-timeout client the `/api/tags`
-/// probes use, because like them it runs to decorate a menu somebody is looking at.
+/// Reads the public registry (no key needed) for a model's size.
 ///
-/// Two failures, answered differently on purpose. A name `registry_path` refuses is a `400`: it can
-/// never work and will not start working on its own. A registry that could not be reached is a
-/// `200` carrying `unknown`, because it is transient and a picker that broke whenever a third party
-/// on the far side of the internet was slow would be a feature that breaks the app it decorates.
+/// A name `registry_path` refuses is a `400`; an unreachable registry is a `200` carrying
+/// `unknown`, because it is transient and must not break the picker.
 ///
-/// Reachable by the control token and an admin key alone — it is in no scope table, and
-/// `auth::the_pull_routes_are_out_of_an_agents_reach` is where that is held.
+/// Reachable by the control token and an admin key alone: it is in no scope table, and
+/// `auth::the_pull_routes_are_out_of_an_agents_reach` holds that.
 pub(super) async fn get_local_model_size(
     Query(query): Query<SizeQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -267,19 +200,15 @@ pub(super) async fn get_local_model_size(
 
 /// Fetch a local model this machine does not have yet.
 ///
-/// Answers `202` the moment the download starts rather than when it finishes, because it finishes
-/// in minutes and no HTTP client on either end would wait. The body is the same readout `GET` on
-/// this path returns, so the window has a first frame to draw without waiting for its own first
-/// poll.
+/// Answers `202` when the download starts, with the same readout `GET` on this path returns.
 ///
-/// **`menu()` is the allowlist, not the request body.** This is the one route in this file that
-/// makes the machine fetch gigabytes from a name somebody sent, so the name has to be one that was
-/// already written into `~/.nucleos/nucleos-models.yaml` or that Ollama already has. Refused with the same
-/// `400` a model the catalogue does not offer gets from `patch_chat`, and for the same reason:
-/// it is the person's name that is wrong, not this daemon's state.
+/// **`menu()` is the allowlist, not the request body.** This route makes the machine fetch
+/// gigabytes from a name somebody sent, so the name must already be in
+/// `~/.nucleos/nucleos-models.yaml` or installed in Ollama; otherwise the same `400` `patch_chat`
+/// gives.
 ///
-/// Reachable by the control token and an admin key alone — it is in no scope table, and
-/// `auth::the_pull_routes_are_out_of_an_agents_reach` is where that is held.
+/// Reachable by the control token and an admin key alone: it is in no scope table, and
+/// `auth::the_pull_routes_are_out_of_an_agents_reach` holds that.
 pub(super) async fn post_local_model_pull(
     Json(body): Json<PullRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
@@ -291,15 +220,8 @@ pub(super) async fn post_local_model_pull(
         return Err(refusal(StatusCode::BAD_REQUEST, "unknown_model"));
     }
 
-    // Refused BEFORE the download rather than discovered after it. A model larger than this machine
-    // does not become runnable by arriving, so the gigabytes would be spent to prove a thing the
-    // registry will say in one small request.
-    //
-    // Fails OPEN, and that asymmetry is deliberate: only a size this daemon actually read and
-    // actually graded `TooBig` stops anything. An unreachable registry, a manifest it could not
-    // parse, a machine whose memory it could not measure — all of those proceed, because refusing
-    // on a failure to measure would make a third party on the far side of the internet able to
-    // switch off downloads here.
+    // Refused before the download, not discovered after it. Fails open on purpose: only a size
+    // actually read and graded `TooBig` stops anything (see `known_too_big`).
     if known_too_big(&body.model).await {
         return Err(refusal(StatusCode::BAD_REQUEST, "model_too_big"));
     }
@@ -325,9 +247,8 @@ pub(super) async fn post_local_model_pull(
     };
 
     let model = body.model;
-    // The download in a task of its own, awaited by this one, so a panic inside it still closes
-    // the slot. A slot left with no outcome reads as `pull_in_flight` to every later request, and
-    // nothing short of a restart would ever clear it.
+    // The download runs in a task of its own so a panic still closes the slot; one left with no
+    // outcome would read as `pull_in_flight` until restart.
     tokio::spawn(async move {
         let outcome = tokio::spawn(async move {
             crate::capabilities::pull_local_model(
@@ -351,9 +272,8 @@ pub(super) async fn post_local_model_pull(
             tracing::error!(%error, "the local model download's task ended without a result");
             Err(format!("the download ended without a result: {error}"))
         });
-        // A panic inside the progress callback poisons the lock while holding it; the slot it
-        // guards is still whole, so it is taken back and the poison cleared rather than leaving
-        // every later request on `pull_state_poisoned`.
+        // A panic in the progress callback poisons the lock, but the slot is still whole: take it
+        // back and clear the poison so later requests are not stuck on `pull_state_poisoned`.
         let mut slot = LOCAL_PULL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -369,9 +289,8 @@ pub(super) async fn post_local_model_pull(
 
 /// How the download is going.
 ///
-/// `204` when this daemon has not been asked to fetch anything since it started — the same way
-/// `get_assistant_live` above answers a turn nothing is writing. It is emphatically not "the
-/// download failed": a window that read it as one would put an error up on every fresh install.
+/// `204` when this daemon has not been asked to fetch anything since it started; that is not a
+/// failed download.
 pub(super) async fn get_local_model_pull() -> Result<Json<serde_json::Value>, StatusCode> {
     let slot = LOCAL_PULL
         .lock()
@@ -380,29 +299,20 @@ pub(super) async fn get_local_model_pull() -> Result<Json<serde_json::Value>, St
     Ok(Json(pull_readout(pull)))
 }
 
-/// One session as it is OFFERED: what it is, plus what continuing it would be able to do.
-///
-/// The second half is not decoration. A conversation continued in a directory with no classifier
-/// hook runs on the MCP server alone — no `Read`, no `Edit`, no `Bash` — so picking up a coding
-/// session there gets a model that cannot open the file being discussed. That was invisible until
-/// the first turn came back empty-handed, and it is the single thing that made continuing a
-/// session feel like nothing had happened.
+/// One session as offered: what it is, plus what continuing it could do. A conversation continued
+/// in a directory with no classifier hook runs on the MCP server alone (no `Read`, `Edit`, `Bash`).
 #[derive(serde::Serialize)]
 pub(super) struct OfferedSession {
     #[serde(flatten)]
     pub(super) session: crate::sessions::IdeSession,
-    /// Whether a turn continued here would get the project's tools.
-    ///
-    /// Answered by asking `tool_policy_for` — the same function the turn itself asks — rather than
-    /// by restating the rule here. A second opinion about this would be a window promising tools
-    /// the turn then does not get.
+    /// Whether a turn continued here would get the project's tools, answered by `tool_policy_for`,
+    /// the function the turn itself asks.
     pub(super) tools: bool,
 }
 
 /// The conversations already had in the IDE that this daemon could continue.
 ///
-/// Ones already continued are dropped: a second conversation resuming the same session would put
-/// two threads on one context, and the window would show them as unrelated.
+/// Ones already continued are dropped: a second conversation would put two threads on one context.
 pub(super) async fn list_ide_sessions(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<OfferedSession>>, StatusCode> {
@@ -416,21 +326,17 @@ pub(super) async fn list_ide_sessions(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-    // Read on the request rather than kept warm in memory. The store is the CLI's, it changes
-    // whenever a session is typed into, and a cache would be a second copy of somebody else's truth.
+    // Read per request, not cached: the store is the CLI's and changes whenever a session is used.
     let found = tokio::task::spawn_blocking(move || {
         crate::sessions::discover(&root, IDE_SESSIONS_SHOWN)
             .into_iter()
             .filter(|session| !taken.contains(&session.session_id))
             .map(|session| {
-                // Read here and never cached: the hook can be wired between two openings of this
-                // list, including by the route below, and a stale `false` would go on offering to
-                // fix what is already fixed.
+                // Never cached: the hook can be wired between two openings of this list.
                 let wired = crate::governance::autopilot::classifier_hook_is_wired(
                     std::path::Path::new(&session.cwd),
                 );
-                // `Typed` for the reason the route above gives: an offered session is something
-                // the person would type into themselves.
+                // `Typed`: an offered session is one the person would type into themselves.
                 let policy = crate::assistant::tool_policy_for(
                     Some(session.cwd.as_str()),
                     crate::assistant::Origin::Shell,
@@ -452,18 +358,13 @@ pub(super) async fn list_ide_sessions(
 
 /// Puts this daemon's classifier hook into the project a session was had in.
 ///
-/// The most consequential thing this daemon does to a directory it does not own: afterwards every
-/// session had there — this one, and the ones opened in the editor — has its tool calls routed
-/// through the classifier, and conversations continued there get the CLI's whole tool surface
-/// instead of the MCP server alone. So it is a POST somebody presses, never something inferred
-/// from picking a session up.
+/// Afterwards every session had there has its tool calls routed through the classifier, so this is
+/// an explicit POST, never inferred from picking a session up.
 ///
-/// The directory comes from the transcript by way of `sessions::find`, exactly as `create_chat`
-/// gets it and for a sharper version of the same reason: a caller that could name the directory
-/// could have this daemon write an executable hook into any folder on the machine.
+/// The directory comes from the transcript via `sessions::find`, as in `create_chat`: a caller that
+/// could name the directory could have this daemon write an executable hook into any folder.
 ///
-/// A 409 for a settings file this cannot parse. That is not the daemon failing — it is the project
-/// saying no — and the one thing the caller can do about it is go and look at that file.
+/// A 409 means a settings file this cannot parse; the caller must look at that file.
 pub(super) async fn wire_ide_session_tools(
     Path(session_id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
@@ -487,18 +388,11 @@ pub(super) async fn wire_ide_session_tools(
 
 /// What was said in one conversation had in the editor, oldest first.
 ///
-/// Read off disk on the request, like the list above and for the same reason: the store is the
-/// CLI's and changes whenever a session is typed into, so anything kept here would be a second copy
-/// of somebody else's truth. This one reads a whole file rather than its head, which is why it is
-/// on the blocking pool.
+/// Read off disk per request, like the list above, on the blocking pool since it reads a whole
+/// file. Keyed by session, not chat id: two routes for the same bytes could disagree on bounds.
 ///
-/// Not behind a chat id, though the window only ever asks about sessions it holds one for. The
-/// session is the thing that has a conversation in it; a chat merely points at one, and two routes
-/// for the same bytes would be two places for the bounds to differ.
-///
-/// A transcript this machine does not have is a 404. An empty conversation is a 200 with nothing in
-/// it, and the window says different things about the two — "nothing was said here" is a claim, and
-/// it must not be made about a file that was never found.
+/// A transcript this machine does not have is a 404; an empty conversation is a 200 with nothing in
+/// it.
 pub(super) async fn read_ide_session(
     Path(session_id): Path<String>,
 ) -> Result<Json<IdeConversationOut>, StatusCode> {
@@ -521,14 +415,9 @@ pub(super) async fn read_ide_session(
 
 /// A conversation had in the editor, and the largest one this daemon can pick up whole.
 ///
-/// The number rides with it for the reason it rides with a turn: it is a property of this daemon
-/// and not of the session, and the window keeping its own copy of a rule this side owns is a second
-/// source of truth that drifts silently the day the constant changes. Here it also answers the
-/// question the estimate is being asked for — whether picking this up continues it or hands it on.
-///
-/// It is the LARGEST window minus the CLI's own compaction headroom, and not the default window,
-/// because a picked-up conversation is given a window wide enough to hold it. What it cannot be
-/// given is a window wider than the model has, and that is the line this names.
+/// `largest_window` is a property of this daemon, not the session: the largest window minus the
+/// CLI's compaction headroom (a picked-up conversation is given a window wide enough to hold it,
+/// but never wider than the model has).
 #[derive(serde::Serialize)]
 pub(super) struct IdeConversationOut {
     #[serde(flatten)]
@@ -538,8 +427,7 @@ pub(super) struct IdeConversationOut {
 
 /// How many past sessions the list offers.
 ///
-/// There are hundreds on this machine and they are ordered by recency, so this is a question about
-/// how far back a person reaches for a conversation they mean to continue — not about completeness.
+/// Ordered by recency; this bounds how far back a person reaches, not completeness.
 pub(super) const IDE_SESSIONS_SHOWN: usize = 40;
 
 /// Query parameters for the assistant model menu.
@@ -553,17 +441,11 @@ pub(super) struct ModelsQuery {
 
 /// Which models a conversation may be moved to, and how hard each can be asked to think.
 ///
-/// Built from the same `menu()` `chosen_brain` uses, above — installed models included, over
-/// `OLLAMA_TAGS_CLIENT` — rather than a second copy of the merge; see `menu()`'s doc comment for the
-/// fail-closed reasoning. Always pays for the installed-models read, unlike `chosen_brain`'s fast
-/// path: this route serves the WHOLE menu, so there is no cheap subset it could answer from instead.
+/// Built from the same `menu()` as `chosen_brain`; unlike its fast path, it always pays for the
+/// installed-models read because it serves the whole menu.
 ///
-/// Each choice is then marked (`config::marked_with`) with what `state.assistants.declared_for`
-/// found — grouped by route because that trait method answers for one `Brain` at a time, and this
-/// menu mixes cloud, local and hosted choices in one list. A route with no choices on the menu
-/// (the common case for the hosted route, and for local when nothing is configured) is skipped
-/// rather than asked with an empty slice, so an untouched install costs this route nothing beyond
-/// the network read `menu()` already pays for.
+/// Each choice is marked (`config::marked_with`) with what `state.assistants.declared_for` found,
+/// asked per `Brain` since that method answers for one at a time; a brain with no choices is skipped.
 pub(super) async fn get_assistant_models(
     State(state): State<AppState>,
     Query(query): Query<ModelsQuery>,
@@ -595,22 +477,17 @@ pub(super) async fn get_assistant_models(
     let choices = crate::config::marked_with(choices, &declared);
 
     Json(serde_json::json!({
-        // Each choice carries its OWN effort levels, which is what the picker draws: they differ
-        // per model, and a menu built from the union below would offer levels that die at spawn.
+        // Each choice carries its own effort levels; they differ per model, so a union would offer
+        // levels that die at spawn.
         "choices": choices,
-        // What an unpinned conversation runs on, so the window can NAME that state rather than
-        // showing an empty selection and letting a person guess.
+        // What an unpinned conversation runs on.
         "configured": config.configured_model(),
-        // The same model as a person reads it, from the daemon's one naming function.
         "configured_label": crate::models::model_catalog::display_name(config.configured_model()),
-        // The union, for the one case with no model chosen yet — the front door before anybody
-        // picks. Also what the door validates against. Unaffected by the installed merge: an
-        // installed model carries no effort levels of its own, `effort_levels()` keeps calling the
-        // sync `catalogue()`, and there is nothing for the network read to add here.
+        // The union, for when no model is chosen yet (the front door). Unaffected by the installed
+        // merge: an installed model carries no effort levels of its own.
         "efforts": config.effort_levels(),
-        // Why `nucleos-models.yaml` is not the file in force, or null. A typo on the first load
-        // serves the built-in catalogue, and the log line alone leaves the owner wondering where
-        // their local model went. Read after `menu()` above, which is what refreshes it.
+        // Why `nucleos-models.yaml` is not the file in force, or null (a first-load typo serves the
+        // built-in catalogue). Read after `menu()`, which refreshes it.
         "config_problem": crate::config::models_config_problem(),
     }))
 }
@@ -663,18 +540,12 @@ pub(super) async fn get_model_groups() -> Json<serde_json::Value> {
 
 /// The commands a slash offers before there is a conversation to offer them for.
 ///
-/// The front door has a box you type into and no chat behind it yet, so the chat-scoped route
-/// cannot answer — and until this, a slash there did nothing at all. Typing `/` where you land is
-/// the first thing anybody does.
-///
-/// The same `available` the chat route calls, with no project: personal commands and installed
-/// plugins' travel wherever the conversation ends up, and a project's belong to a directory this
-/// conversation does not have yet. So the front door offers exactly what will still be true after
-/// the first message, and never a command that stops existing the moment the chat is opened.
+/// For the front door, where there is no chat for the chat-scoped route to answer. Calls the same
+/// `available` with no project, so it offers only personal and plugin commands, which stay true
+/// after the first message.
 pub(super) async fn get_commands(Query(query): Query<MentionQuery>) -> Json<serde_json::Value> {
     let typed: String = query.q.chars().take(MENTION_QUERY_LIMIT).collect();
-    // Off the async runtime like its chat-scoped twin: this reads several directories and every
-    // command file's front matter, which is short and is still disk on a request thread.
+    // Off the async runtime like its chat-scoped twin: it reads several directories.
     let commands = tokio::task::spawn_blocking(move || {
         let available = crate::commands::available(None, crate::commands::home().as_deref());
         crate::commands::matching(&available, &typed)
@@ -687,14 +558,9 @@ pub(super) async fn get_commands(Query(query): Query<MentionQuery>) -> Json<serd
 
 /// Which built-in tools a conversation can be told not to reach for.
 ///
-/// Served rather than hardcoded in the window, because there is exactly one list and it is the one
-/// `cli_args` writes into the flag. A second copy in the UI would offer a name the door refuses, or
-/// — worse — stop offering one the daemon can still deny, so a restriction somebody set becomes
-/// invisible and unremovable.
-///
-/// The list is deliberately WIDER than any single CLI version's tool set: see `BUILTIN_TOOLS`,
-/// where the margin is the point. Denying a name this CLI does not have costs one line on stderr;
-/// missing one it does have costs the restriction.
+/// Served, not hardcoded in the window: it is the one list `cli_args` writes into the flag. It is
+/// deliberately wider than any single CLI version's tool set (see `BUILTIN_TOOLS`): denying an
+/// unknown name costs one stderr line, missing a real one costs the restriction.
 pub(super) async fn get_deniable_tools() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "tools": crate::execution::runner::BUILTIN_TOOLS }))
 }

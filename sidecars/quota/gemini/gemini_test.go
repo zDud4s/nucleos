@@ -14,7 +14,7 @@ import (
 	"nucleosquota/reading"
 )
 
-// The shape third-party readers captured from the daily host in 2026-09: one bucket per window,
+// The shape third-party readers captured from the daily host: one bucket per window,
 // what is LEFT as a fraction, and a sentence about it that this package ignores.
 const summaryShape = `{
   "buckets": [

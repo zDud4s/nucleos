@@ -41,9 +41,10 @@ export default defineConfig({
     // 'config' of undefined). Pinning the pool explicitly sidesteps it.
     pool: "forks",
     execArgv: webstorageOff,
-    // Three times the default. Insurance, and NOT a diagnosis — the difference
-    // matters, because the next person to read this should not think the
-    // intermittent failure was understood.
+    // Nine times the default; the same value as `src/test-setup.ts`, which says
+    // how it pairs with the query budget. Insurance, and NOT a diagnosis — the
+    // difference matters, because the next person to read this should not think
+    // the intermittent failure was understood.
     //
     // What is known: the gate went red on 2026-08-16 in `Runs.test.tsx`, a file
     // nobody had touched, with "Test timed out in 5000ms". The same file on its
@@ -72,10 +73,12 @@ export default defineConfig({
     // happens — because a one-in-twenty that survives sixteen tries is not
     // going to be cornered by a seventeenth.
     //
-    // The value is kept anyway because it is not paid for unless it is needed:
-    // a timeout costs nothing when nothing times out, 15s still fails a test
-    // that is genuinely stuck, and a red gate that is not a defect costs more
-    // than a slow test — it teaches everyone to re-run rather than to read.
-    testTimeout: 15_000,
+    // It was 15s until ticket #536, when a loaded machine went past that too
+    // (load again inferred, not reproduced). The margin is kept because it is
+    // not paid for unless it is needed: a timeout costs nothing when nothing
+    // times out, 45s still fails a test that is genuinely stuck, and a red gate
+    // that is not a defect costs more than a slow test — it teaches everyone to
+    // re-run rather than to read.
+    testTimeout: 45_000,
   },
 });

@@ -32,7 +32,37 @@ pub fn spawn_watch(state: AppState, id: i64, run_id: i64) {
 /// `spawn_watch` with its own span: `verify_wake::rearm` watches a ticket the restart requeued for
 /// less than a full `WATCH_LIMIT`.
 pub fn spawn_watch_for(state: AppState, id: i64, run_id: i64, limit: Duration) {
-    tokio::spawn(async move { watch(&state, id, run_id, limit).await });
+    let Some(guard) = WatchGuard::claim(id) else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _guard = guard;
+        watch(&state, id, run_id, limit).await
+    });
+}
+
+/// Tickets that have a watcher right now: a second request for one of them spawns nothing.
+static WATCHING: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+
+/// Holds a ticket's slot in `WATCHING` for the life of its watcher task.
+struct WatchGuard(i64);
+
+impl WatchGuard {
+    fn claim(id: i64) -> Option<Self> {
+        let mut watching = WATCHING.lock().unwrap_or_else(|e| e.into_inner());
+        if watching.contains(&id) {
+            return None;
+        }
+        watching.push(id);
+        Some(Self(id))
+    }
+}
+
+impl Drop for WatchGuard {
+    fn drop(&mut self) {
+        let mut watching = WATCHING.lock().unwrap_or_else(|e| e.into_inner());
+        watching.retain(|id| *id != self.0);
+    }
 }
 
 async fn watch(state: &AppState, id: i64, run_id: i64, limit: Duration) {
@@ -69,5 +99,20 @@ async fn watch(state: &AppState, id: i64, run_id: i64, limit: Duration) {
             .await;
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_claim_for_the_same_ticket_is_refused_until_the_first_ends() {
+        const ID: i64 = 987_654_321;
+        let first = WatchGuard::claim(ID).expect("first claim");
+        assert!(WatchGuard::claim(ID).is_none());
+        assert!(WatchGuard::claim(ID + 1).is_some());
+        drop(first);
+        assert!(WatchGuard::claim(ID).is_some());
     }
 }

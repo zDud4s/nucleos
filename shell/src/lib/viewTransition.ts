@@ -1,5 +1,5 @@
 /**
- * View transitions between routes (#9).
+ * View transitions between routes.
  *
  * `canViewTransition()` is true only when the browser has `document.startViewTransition` AND the
  * user has not asked for reduced motion. `startViewTransition(update)` runs `update` inside a

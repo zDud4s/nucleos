@@ -483,6 +483,32 @@ describe("the Agent panel", () => {
     await renderPanel();
 
     expect(await screen.findByText("owner_away")).toBeDefined();
+    // Said in the panel too, so it outlives the toast.
+    expect(screen.getByText("Not delivered to the conversation: owner_away")).toBeDefined();
+  });
+
+  it("says when the child opened headless", async () => {
+    browser.useBrowserSessions.mockReturnValue(
+      done([{ id: 9, chat_id: "last-1", embedded: false, visible: false }]),
+    );
+    agentChat.useLastBrowserChat.mockReturnValue(done({ chat_id: "last-1", title: "Browser · laptops" }));
+    act(() => setActiveTab({ scope: "p1", tab: null }));
+    await renderPanel();
+
+    expect(
+      await screen.findByText("This task opened its page headless: there is no tab to show it in."),
+    ).toBeDefined();
+  });
+
+  it("no tab shows the latest browser chat of the scope, with no headless claim", async () => {
+    agentChat.useLastBrowserChat.mockReturnValue(done({ chat_id: "last-1", title: "Browser · laptops" }));
+    act(() => setActiveTab({ scope: "p1", tab: null }));
+    await renderPanel();
+
+    expect(await screen.findByText("Compare three laptops")).toBeDefined();
+    expect(agentChat.useLastBrowserChat).toHaveBeenCalledWith("p1");
+    expect(composer()).not.toBeNull();
+    expect(screen.queryByText(/opened its page headless/)).toBeNull();
   });
 
   it("the composer sends through the shown conversation", async () => {

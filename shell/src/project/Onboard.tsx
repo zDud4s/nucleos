@@ -7,11 +7,10 @@ import { Button, ErrorNote, Field, RefusalNote } from "../ui";
 /**
  * Onboarding one project: what is in its folder, the gate command to confirm, and the button.
  *
- * The mode door asks this of a project before it will watch it or let it act, beside the
- * classifier hook, and the Autopilot page offers it where that refusal lands. Small on purpose:
- * the harnesses as found, the gate as a field that starts from what the project already names
- * (or, failing that, what the núcleo proposes), and one confirmation. A blank gate is a real
- * answer — nobody confirmed one — and it leaves the project's rules as they were.
+ * The mode door asks this of a project before it will watch it or let it act, and the Autopilot
+ * page offers it where that refusal lands. The gate field starts from what the project already
+ * names (or, failing that, what the núcleo proposes). A blank gate is a real answer (nobody
+ * confirmed one) and leaves the project's rules as they were.
  *
  * `root` is the folder, for a project with none on record; empty uses the one on record.
  */

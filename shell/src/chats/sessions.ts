@@ -21,7 +21,7 @@ export interface SessionCounts {
 }
 
 /**
- * The dot beside a session (D4). Colour comes from the tone tokens in the stylesheet; this only
+ * The dot beside a session. Colour comes from the tone tokens in the stylesheet; this only
  * names the state. A closed tab with nothing to report shows no dot at all.
  */
 export function dotFor(chat: ChatSummary, tabOpen: boolean): Dot | null {

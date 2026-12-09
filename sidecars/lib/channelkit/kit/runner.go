@@ -12,11 +12,11 @@ import (
 	"nucleoschannelkit/contract"
 )
 
-// outboxWaitSecs is the server-side wait of every outbox long-poll (spec 6.1).
+// outboxWaitSecs is the server-side wait of every outbox long-poll.
 const outboxWaitSecs = 30
 
 // Runner drives the outbox: it keeps a long-poll open and dispatches what the
-// core leases to the Adapter, each action in its own goroutine (D-B6).
+// core leases to the Adapter, each action in its own goroutine.
 type Runner struct {
 	Client   *Client
 	Adapter  Adapter
@@ -24,7 +24,7 @@ type Runner struct {
 	Inflight *Inflight   // nil means a fresh set
 	Stats    *Stats      // nil means a private set of counters
 	// Guard may veto an action before Execute by returning the ack to send
-	// instead (capability guard, D-B7). Nil means no guard.
+	// instead (capability guard). Nil means no guard.
 	Guard func(contract.Capabilities, contract.Action) *contract.Ack
 	// ShutdownGrace bounds how long Run, once its context is cancelled, waits for
 	// in-flight executions and their final acks. Zero means DefaultShutdownGrace.

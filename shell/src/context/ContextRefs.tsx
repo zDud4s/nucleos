@@ -197,13 +197,11 @@ export function ContextRefs({ ownerKind, ownerId, variant }: ContextRefsProps) {
         <SectionHead
           title="Context"
           count={refs.data === undefined || refs.data.length === 0 ? undefined : refs.data.length}
+          tip={tip}
           aside={
-            <>
-              {tip}
-              <Button variant="quiet" aria-expanded={adding} onClick={() => setAdding((open) => !open)}>
-                {adding ? "Close" : "+ Add"}
-              </Button>
-            </>
+            <Button variant="quiet" aria-expanded={adding} onClick={() => setAdding((open) => !open)}>
+              {adding ? "Close" : "+ Add"}
+            </Button>
           }
         />
       ) : (

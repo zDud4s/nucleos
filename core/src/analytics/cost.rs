@@ -1,5 +1,5 @@
 //! The cost block: what a window cost, per day, by project (global) or mode (project), with the
-//! judge as a key of its own (spec §4.4, §4.9). Measured and time-estimated cost are never folded
+//! judge as a key of its own. Measured and time-estimated cost are never folded
 //! into one number.
 
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use sqlx::SqlitePool;
 use super::sessions::{Priced, RunRow, day_of};
 use super::{Scope, Window};
 
-/// The judge's cost, a key of its own in both scopes, always last (spec §4.9).
+/// The judge's cost, a key of its own in both scopes, always last.
 pub const JUDGE_KEY: &str = "judge";
 /// Every project past the eighth, on the global page.
 pub const OTHER_KEY: &str = "__other__";
@@ -18,7 +18,7 @@ pub const OTHER_KEY: &str = "__other__";
 pub const NO_PROJECT_KEY: &str = "__none__";
 const MAX_PROJECT_KEYS: usize = 8;
 
-/// What a window cost. Measured, estimated and judge are three numbers, never one (spec §4.4, §4.9).
+/// What a window cost. Measured, estimated and judge are three numbers, never one.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct CostTotal {
     pub measured_usd: f64,
@@ -309,7 +309,7 @@ mod tests {
         .unwrap();
     }
 
-    /// Spec test 3 (cost): two runs of one session each count their own cost on their own day —
+    /// Two runs of one session each count their own cost on their own day —
     /// `compute_spend`'s rule, not the token rule.
     #[tokio::test]
     async fn the_cost_of_a_session_is_summed_run_by_run_each_on_its_day() {
@@ -343,7 +343,7 @@ mod tests {
         assert_eq!(report.cost.total.runs, 2);
     }
 
-    /// Spec test 4 (cost): an unknown cost is estimated from time and shown apart, never folded in.
+    /// An unknown cost is estimated from time and shown apart, never folded in.
     #[tokio::test]
     async fn an_unknown_cost_is_estimated_and_kept_apart_from_the_measured_one() {
         let pool = crate::testdb::fresh_pool().await;
@@ -376,7 +376,7 @@ mod tests {
         assert!(close(measured, 1.25) && close(estimated, 3.0));
     }
 
-    /// Spec test 9: a run started one day and finished another is that other day's cost.
+    /// A run started one day and finished another is that other day's cost.
     #[tokio::test]
     async fn a_run_lands_on_the_day_it_completed_not_the_day_it_started() {
         let pool = crate::testdb::fresh_pool().await;
@@ -396,7 +396,7 @@ mod tests {
         assert!(close(cost_on(&report, "2026-10-03", "alpha").0, 2.0));
     }
 
-    /// Spec test 10: global stacks by project, eight at most plus `__other__`, the judge last;
+    /// Global stacks by project, eight at most plus `__other__`, the judge last;
     /// a project stacks by mode.
     #[tokio::test]
     async fn global_stacks_eight_projects_and_the_rest_project_stacks_modes() {
@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(report.cost.total, CostTotal::default());
     }
 
-    /// Spec test 12: the judge is its own key, bucketed by the VERDICT's day; and a project's
+    /// The judge is its own key, bucketed by the VERDICT's day; and a project's
     /// analytics cost equals `project_spend` for the same window when every run and verdict sits
     /// inside it by both clocks.
     #[tokio::test]
@@ -539,7 +539,7 @@ mod tests {
         judge_verdict(&pool, other, "2026-10-05T09:00:00Z", 0.75).await;
 
         let window = Window::new(30, now()).unwrap();
-        let alpha = report(&pool, Scope::Project("alpha"), window, now())
+        let alpha = report(&pool, Scope::Project("alpha"), window, now(), None)
             .await
             .unwrap();
 
@@ -574,7 +574,9 @@ mod tests {
         // 1.5 measured + 3.0 estimated + 0.75 judge, worked out by hand.
         assert!(close(spend.usd, 5.25));
 
-        let global = report(&pool, Scope::Global, window, now()).await.unwrap();
+        let global = report(&pool, Scope::Global, window, now(), None)
+            .await
+            .unwrap();
         let all = crate::governance::budget::judge_spend(
             &pool,
             Some(window.start()),

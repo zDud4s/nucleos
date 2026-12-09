@@ -1,14 +1,13 @@
-//! HTTP routes for the owner tabs a person lends to the agent (spec
-//! `2026-11-18-agente-nas-abas-do-dono-design` §2, §3, §7). The state lives in [`super::owner_tabs`].
+//! HTTP routes for the owner tabs a person lends to the agent. The state lives in [`super::owner_tabs`].
 //!
 //! # Routes for the shell (control token only; the pillar must be on, else 409 `pillar_off`)
 //!
 //! - `POST /browser/embedded/tabs/{tab}/bind` — body `{conversation_id | tree_id (exactly one),
-//!   target_id, url, project?}`. `project` is the scope key the tab's shell registered under: absent or
-//!   the no-project key lets the tab bind to any project; a project key binds only to a holder of that
-//!   project (409 `project_mismatch`). 200 `{tab, project, conversation_id | tree_id}`. 400 bad body or
-//!   tab name, 404 unknown conversation / tree, 409 `conversation_archived` / `tree_finished` /
-//!   `project_mismatch`.
+//!   target_id, url, project?}`. `project` is the scope the tab's shell registered under: absent or
+//!   null (no project) lets the tab bind to any project; a project binds only to a holder of that
+//!   project (409 `project_mismatch`). 200 `{tab, project, conversation_id | tree_id}`, `project`
+//!   null for a holder with no project. 400 bad body or tab name, 404 unknown conversation / tree,
+//!   409 `conversation_archived` / `tree_finished` / `project_mismatch`.
 //! - `DELETE /browser/embedded/tabs/{tab}/bind` — 204, also when nothing was bound.
 //! - `GET /browser/embedded/tabs` — `{tabs: [{tab, project, conversation_id, tree_id, title, url,
 //!   site, state}]}`, `state` one of `idle | leased | busy | human`.
@@ -32,7 +31,7 @@
 //! `{"outcome":"refused","refusal":{"consequence":"owner_has_control",..}}` while the person holds
 //! the tab.
 //!
-//! # Sites (spec §4)
+//! # Sites
 //!
 //! A binding starts authorized for the tab's own eTLD+1. After each verb the daemon asks the sidecar
 //! for the cross-site top-level navigations it suspended:
@@ -62,7 +61,6 @@ use serde::Deserialize;
 use serde_json::json;
 use sqlx::SqlitePool;
 
-use super::NO_PROJECT_KEY;
 use super::embedded::{bad_request, pillar_off, sidecar_error};
 use super::owner_tabs::{Caller, Claim, Holder, Lease, TabError, valid_tab};
 use crate::auth::Scope;
@@ -145,8 +143,8 @@ async fn detach_all(state: &AppState, leases: impl IntoIterator<Item = Lease>) {
     }
 }
 
-/// The registration key of the project a holder works in.
-async fn project_of(pool: &SqlitePool, holder: &Holder) -> String {
+/// The scope a holder works in: its project, or `None` for none.
+async fn project_of(pool: &SqlitePool, holder: &Holder) -> Option<String> {
     match holder {
         Holder::Chat(chat_id) => {
             let cwd = crate::chats::cwd_of(pool, chat_id)
@@ -154,16 +152,13 @@ async fn project_of(pool: &SqlitePool, holder: &Holder) -> String {
                 .ok()
                 .flatten()
                 .filter(|cwd| !cwd.is_empty());
-            let Some(cwd) = cwd else {
-                return NO_PROJECT_KEY.to_owned();
-            };
             crate::execution::vcs::project_for_worktree(
                 pool,
-                Path::new(&cwd),
+                Path::new(&cwd?),
                 Instant::now() + PROJECT_LOOKUP,
             )
             .await
-            .unwrap_or_else(|_| NO_PROJECT_KEY.to_owned())
+            .ok()
         }
         Holder::Tree(tree_id) => {
             sqlx::query_scalar::<_, Option<String>>("SELECT project_id FROM tree_jobs WHERE id = ?")
@@ -174,7 +169,6 @@ async fn project_of(pool: &SqlitePool, holder: &Holder) -> String {
                 .flatten()
                 .flatten()
                 .filter(|project| !project.is_empty())
-                .unwrap_or_else(|| NO_PROJECT_KEY.to_owned())
         }
     }
 }
@@ -254,7 +248,7 @@ async fn lease_for(state: &AppState, tab: &str, caller: &Caller) -> Result<Strin
         Ok(Claim::Ready { session_id }) => return Ok(session_id),
         Ok(Claim::NeedAttach { binding }) => binding,
     };
-    for cdp in registry.owner_cdp_candidates(&binding.project) {
+    for cdp in registry.owner_cdp_candidates(binding.project.as_deref()) {
         match state
             .browser
             .client
@@ -296,7 +290,7 @@ async fn lease_for(state: &AppState, tab: &str, caller: &Caller) -> Result<Strin
 }
 
 // ---------------------------------------------------------------------------------------------
-// Sites (spec §4)
+// Sites
 // ---------------------------------------------------------------------------------------------
 
 /// How often a waiting approval looks at its verdict.
@@ -721,16 +715,16 @@ pub struct BindBody {
     pub target_id: String,
     #[serde(default)]
     pub url: String,
-    /// The scope key of the tab's shell registration; see the module doc.
+    /// The scope of the tab's shell registration; see the module doc.
     #[serde(default)]
     pub project: Option<String>,
 }
 
 /// A project tab binds only to its own project; a no-project tab binds to any.
-fn project_allows(tab_scope: Option<&str>, holder_project: &str) -> bool {
+fn project_allows(tab_scope: Option<&str>, holder_project: Option<&str>) -> bool {
     match tab_scope {
-        None | Some("") | Some(NO_PROJECT_KEY) => true,
-        Some(scope) => scope == holder_project,
+        None | Some("") => true,
+        Some(scope) => holder_project == Some(scope),
     }
 }
 
@@ -768,14 +762,22 @@ pub async fn post_bind(
         return response;
     }
     let project = project_of(&state.pool, &holder).await;
-    if !project_allows(body.project.as_deref(), &project) {
+    if !project_allows(body.project.as_deref(), project.as_deref()) {
         return (
             StatusCode::CONFLICT,
             Json(json!({ "error": "project_mismatch" })),
         )
             .into_response();
     }
-    bind_to(&state, &tab, &project, holder, &body.target_id, &body.url).await
+    bind_to(
+        &state,
+        &tab,
+        project.as_deref(),
+        holder,
+        &body.target_id,
+        &body.url,
+    )
+    .await
 }
 
 async fn holder_bindable(pool: &SqlitePool, holder: &Holder) -> Result<(), Response> {
@@ -816,7 +818,7 @@ async fn holder_bindable(pool: &SqlitePool, holder: &Holder) -> Result<(), Respo
 async fn bind_to(
     state: &AppState,
     tab: &str,
-    project: &str,
+    project: Option<&str>,
     holder: Holder,
     target_id: &str,
     url: &str,
@@ -967,25 +969,24 @@ fn short(text: &str, max: usize) -> String {
 }
 
 /// The conversations and trees a tab of `project` may be bound to.
-pub async fn bindable(pool: &SqlitePool, project: &str) -> serde_json::Value {
-    let root = if project == NO_PROJECT_KEY {
-        None
-    } else {
-        crate::governance::autopilot::root_of(pool, project)
+pub async fn bindable(pool: &SqlitePool, project: Option<&str>) -> serde_json::Value {
+    let root = match project {
+        None => None,
+        Some(project) => crate::governance::autopilot::root_of(pool, project)
             .await
             .ok()
-            .flatten()
+            .flatten(),
     };
     let chats = crate::chats::list(pool).await.unwrap_or_default();
     let conversations: Vec<serde_json::Value> = chats
         .into_iter()
-        .filter(|chat| match (&root, project == NO_PROJECT_KEY) {
-            (_, true) => true,
-            (Some(root), false) => chat
+        .filter(|chat| match (project, &root) {
+            (None, _) => true,
+            (Some(_), Some(root)) => chat
                 .cwd
                 .as_deref()
                 .is_some_and(|cwd| same_folder_tree(cwd, root)),
-            (None, false) => false,
+            (Some(_), None) => false,
         })
         .map(|chat| {
             let title = chat
@@ -998,22 +999,14 @@ pub async fn bindable(pool: &SqlitePool, project: &str) -> serde_json::Value {
             json!({ "id": chat.chat_id, "title": title })
         })
         .collect();
-    let rows: Vec<(String, String, String)> = if project == NO_PROJECT_KEY {
-        sqlx::query_as(
-            "SELECT id, goal, state FROM tree_jobs
-              WHERE state != 'finished' AND project_id IS NULL ORDER BY created_at DESC",
-        )
-        .fetch_all(pool)
-        .await
-    } else {
-        sqlx::query_as(
-            "SELECT id, goal, state FROM tree_jobs
-              WHERE state != 'finished' AND project_id = ? ORDER BY created_at DESC",
-        )
-        .bind(project)
-        .fetch_all(pool)
-        .await
-    }
+    // `IS` matches NULL against NULL, so one statement serves both scopes.
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, goal, state FROM tree_jobs
+          WHERE state != 'finished' AND project_id IS ? ORDER BY created_at DESC",
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await
     .unwrap_or_default();
     let trees: Vec<serde_json::Value> = rows
         .into_iter()
@@ -1030,11 +1023,8 @@ pub async fn get_bindable(
     if !state.browser.enabled {
         return pillar_off();
     }
-    let project = query
-        .project
-        .filter(|project| !project.is_empty())
-        .unwrap_or_else(|| NO_PROJECT_KEY.to_owned());
-    Json(bindable(&state.pool, &project).await).into_response()
+    let project = query.project.filter(|project| !project.is_empty());
+    Json(bindable(&state.pool, project.as_deref()).await).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1061,10 +1051,7 @@ pub async fn post_new_conversation(
     if let Err(response) = target_ok(&body.target_id, &body.url) {
         return *response;
     }
-    let project = body
-        .project
-        .filter(|project| !project.is_empty())
-        .unwrap_or_else(|| NO_PROJECT_KEY.to_owned());
+    let project = body.project.filter(|project| !project.is_empty());
     let created = crate::chats::create_on(
         &state.pool,
         crate::chats::Brain::Cloud,
@@ -1083,8 +1070,8 @@ pub async fn post_new_conversation(
                 .into_response();
         }
     };
-    if project != NO_PROJECT_KEY
-        && let Ok(Some(root)) = crate::governance::autopilot::root_of(&state.pool, &project).await
+    if let Some(project) = project.as_deref()
+        && let Ok(Some(root)) = crate::governance::autopilot::root_of(&state.pool, project).await
         && Path::new(&root).is_dir()
     {
         let _ = crate::chats::set_cwd(&state.pool, &chat_id, &root).await;
@@ -1095,7 +1082,7 @@ pub async fn post_new_conversation(
     let response = bind_to(
         &state,
         &tab,
-        &project,
+        project.as_deref(),
         Holder::Chat(chat_id.clone()),
         &body.target_id,
         &body.url,
@@ -1250,27 +1237,28 @@ mod tests {
         seed_tree(&pool, "t-none", "r2", "open", None).await;
 
         assert_eq!(
-            project_of(&pool, &Holder::Tree("t-proj".into())).await,
-            "proj-a"
+            project_of(&pool, &Holder::Tree("t-proj".into()))
+                .await
+                .as_deref(),
+            Some("proj-a")
         );
         assert_eq!(
             project_of(&pool, &Holder::Tree("t-none".into())).await,
-            NO_PROJECT_KEY
+            None
         );
         assert_eq!(
             project_of(&pool, &Holder::Chat("no-such-chat".into())).await,
-            NO_PROJECT_KEY
+            None
         );
     }
 
     #[test]
     fn a_project_tab_binds_only_to_its_own_project() {
-        assert!(project_allows(None, "proj-a"));
-        assert!(project_allows(Some(NO_PROJECT_KEY), "proj-a"));
-        assert!(project_allows(Some(NO_PROJECT_KEY), NO_PROJECT_KEY));
-        assert!(project_allows(Some("proj-a"), "proj-a"));
-        assert!(!project_allows(Some("proj-a"), "proj-b"));
-        assert!(!project_allows(Some("proj-a"), NO_PROJECT_KEY));
+        assert!(project_allows(None, Some("proj-a")));
+        assert!(project_allows(None, None));
+        assert!(project_allows(Some("proj-a"), Some("proj-a")));
+        assert!(!project_allows(Some("proj-a"), Some("proj-b")));
+        assert!(!project_allows(Some("proj-a"), None));
     }
 
     #[tokio::test]
@@ -1281,7 +1269,7 @@ mod tests {
         seed_tree(&pool, "t-done", "r3", "finished", Some("proj-a")).await;
         seed_tree(&pool, "t-none", "r4", "open", None).await;
 
-        let a = bindable(&pool, "proj-a").await;
+        let a = bindable(&pool, Some("proj-a")).await;
         let ids: Vec<&str> = a["trees"]
             .as_array()
             .unwrap()
@@ -1289,7 +1277,7 @@ mod tests {
             .map(|tree| tree["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["t-a"]);
-        let none = bindable(&pool, NO_PROJECT_KEY).await;
+        let none = bindable(&pool, None).await;
         assert_eq!(none["trees"][0]["id"], "t-none");
         assert_eq!(none["trees"][0]["title"], "ship it");
     }

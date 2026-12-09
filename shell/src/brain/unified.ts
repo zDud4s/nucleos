@@ -51,6 +51,8 @@ const KIND_ORDER: Record<BrainItem["kind"], number> = { note: 0, knowledge: 1, c
 export function scopeKey(row: Known): string {
   // Observations are not a project's: their scope id is `<project|->:chat:<key>`, not a bucket.
   if (row.scope_kind === "observation") return "observations";
+  // An area slug is not a project id: keep the two apart in the Scope filter.
+  if (row.scope_kind === "area") return `area:${row.scope_id}`;
   return row.scope_kind === "machine" ? "machine" : (row.scope_id ?? "machine");
 }
 

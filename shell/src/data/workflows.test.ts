@@ -14,8 +14,8 @@ import {
 /**
  * The four standings, said in four sentences, without a render.
  *
- * §13 asks for the pure modules to be tested this way, and this is the one where it matters most:
- * §12's contract is that `referenced` ≠ `ejected` ≠ `drifted`, and a contract about words is kept
+ * The pure modules are tested this way, and this is the one where it matters most:
+ * the contract is that `referenced` ≠ `ejected` ≠ `drifted`, and a contract about words is kept
  * by asserting the words. A component test would assert them too, through three layers of markup
  * that can change for reasons that have nothing to do with the distinction.
  */
@@ -56,7 +56,7 @@ describe("standingSentence", () => {
   });
 
   /**
-   * §6.1's second named weakness, in one clause: an ejected copy freezes in silence, and the
+   * A named weakness, in one clause: an ejected copy freezes in silence, and the
    * sentence is what breaks the silence. A copy with no recorded date still gets a sentence rather
    * than a blank — it is still ejected, and only the *how long* is unknown.
    */

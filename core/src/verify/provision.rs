@@ -1,11 +1,10 @@
-//! Makes the `verify` box available to the IDE worktrees of a project (spec 2026-10-05 section
-//! 4.7.1; F2c-2).
+//! Makes the `verify` box available to the IDE worktrees of a project.
 //!
 //! With a project's `ide_verify` switch on, [`reconcile`] writes a daemon-owned `.mcp.json` and the
 //! Claude Code approval (`enabledMcpjsonServers`) into each of its IDE worktrees and hides both
 //! through `info/exclude`; with it off, [`reconcile`] removes exactly that and nothing else.
 //!
-//! The switch is on by default (migration 0203, plan 2026-10-17 F1): the final verification of a
+//! The switch is on by default: the final verification of a
 //! task goes through `verify`, so every session in a rostered project needs the box, the main
 //! checkout's included. [`run_reconcile_loop`] therefore reconciles every project whose switch is
 //! on at startup and every [`RECONCILE_EVERY`], which is what reaches a worktree somebody added by
@@ -61,12 +60,29 @@ static RECONCILE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 /// The MCP config an IDE session in `worktree` is launched with: the worktree box, no token and no
 /// `env` (the box falls back to the Credential Manager).
 pub fn worktree_mcp_config(exe: &str, worktree: &str) -> Value {
+    worktree_mcp_config_only(exe, worktree, &[])
+}
+
+/// [`worktree_mcp_config`] narrowed to `only` by a trailing `--only a,b,c`. An empty list emits no
+/// `--only`, so the box is served whole, exactly as `worktree_mcp_config` does.
+pub fn worktree_mcp_config_only(exe: &str, worktree: &str, only: &[&str]) -> Value {
+    let mut args = vec![
+        "--mcp-tools".to_owned(),
+        "--box".to_owned(),
+        "worktree".to_owned(),
+        "--worktree".to_owned(),
+        worktree.to_owned(),
+    ];
+    if !only.is_empty() {
+        args.push("--only".to_owned());
+        args.push(only.join(","));
+    }
     serde_json::json!({
         "mcpServers": {
             SERVER_NAME: {
                 "type": "stdio",
                 "command": exe,
-                "args": ["--mcp-tools", "--box", "worktree", "--worktree", worktree]
+                "args": args
             }
         }
     })
@@ -965,7 +981,7 @@ mod tests {
         );
     }
 
-    /// Plan 2026-10-17 F1: a project rostered with nothing said about the switch is on, so the
+    /// A project rostered with nothing said about the switch is on, so the
     /// background pass provisions it, worktree added by hand included; a project switched off is
     /// not walked at all.
     #[tokio::test]
@@ -1026,6 +1042,27 @@ mod tests {
         let text = config.to_string().to_lowercase();
         assert!(!text.contains("token"), "{text}");
         assert!(!text.contains("bearer"), "{text}");
+    }
+
+    #[test]
+    fn a_narrowed_entry_appends_only_and_an_empty_list_changes_nothing() {
+        let config = worktree_mcp_config_only(EXE, "/w/a", &["record", "verify", "verify_status"]);
+        assert_eq!(
+            config["mcpServers"]["nucleos"]["args"],
+            serde_json::json!([
+                "--mcp-tools",
+                "--box",
+                "worktree",
+                "--worktree",
+                "/w/a",
+                "--only",
+                "record,verify,verify_status"
+            ])
+        );
+        assert_eq!(
+            worktree_mcp_config_only(EXE, "/w/a", &[]),
+            worktree_mcp_config(EXE, "/w/a")
+        );
     }
 
     #[tokio::test]

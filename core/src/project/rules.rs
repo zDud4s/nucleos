@@ -50,6 +50,13 @@ pub fn browser_project(
     read_from(&crate::settings::global().snapshot(), project_id)
 }
 
+/// The project's engine choice per role. Absent is empty: every role is left to the router.
+pub fn engine_choice(
+    project_id: &str,
+) -> Result<crate::engines::choice::RoleMap, DocumentUnreadable> {
+    read_from(&crate::settings::global().snapshot(), project_id)
+}
+
 /// The project's pins plus the stored version they were read at, from ONE snapshot.
 ///
 /// An absent document is `(Pins::default(), 0)`: `expected: Some(0)` on a `put` means "must not exist yet".
@@ -215,7 +222,7 @@ mod tests {
         assert!(is_stored("alpha", "workflow_pins"));
     }
 
-    /// D2: when `settings::init` fails the snapshot is empty, which reads as "nothing stored" (gate off). It must
+    /// When `settings::init` fails the snapshot is empty, which reads as "nothing stored" (gate off). It must
     /// read as unreadable instead, so every caller takes its safe side. (A plain never-initialised handle stays the
     /// default: `Home::new()` and most tests above depend on that, so the failure has to be recorded by `init`.)
     #[tokio::test]

@@ -1,9 +1,6 @@
-//! The one autonomy ladder behind every retry limit of the tree driver (autonomy-trees spec B1).
+//! The one autonomy ladder behind every retry limit of the tree driver.
 //!
-//! Each limit used to be a constant of its own in the module that spent it (`wrap` WRAPPED / DIED,
-//! `watchdog` FAILURE_CAP, `driver` FIX_CAP / CONFLICT_ATTEMPTS, `rescue` one rescue, `retry`
-//! GATE_ATTEMPTS / LAND_ATTEMPTS, and the 6 h wait cap of a starved gate). Each site still persists
-//! its own count, as before, and asks this module what comes next:
+//! Each site persists its own count and asks this module what comes next:
 //!
 //! 1. retry, after a backoff of minutes where the site has a way to wait ([`Step::Retry`]);
 //! 2. once the kind's cap of retries is spent, one fresh "diagnose and decide" run
@@ -60,18 +57,16 @@ pub(super) enum Kind {
     Gate,
     /// Landings of a job that failed in the queue or were refused (`retry`).
     Land,
-    /// The accumulated wait of a gate starved by infrastructure: a time cap, not a count
-    /// (spec A1).
+    /// The accumulated wait of a gate starved by infrastructure: a time cap, not a count.
     GateLoadWait,
     /// Merges of a branch the queue refused for a passing cause: a lock, a fetch, the queue itself
-    /// (`merge_recovery`, spec B4).
+    /// (`merge_recovery`).
     Merge,
-    /// Detections of a tree that stood still with nothing running and nobody asked (`stalled`,
-    /// spec B8).
+    /// Detections of a tree that stood still with nothing running and nobody asked (`stalled`).
     Stalled,
 }
 
-/// How long a starved gate may wait in total before it leaves rung 1 (autonomy-trees spec A1).
+/// How long a starved gate may wait in total before it leaves rung 1.
 pub(super) const LOAD_CAP_SECS: i64 = 6 * 3600;
 
 /// What a site has already spent of one kind since the owner's last answer.

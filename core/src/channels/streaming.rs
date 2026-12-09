@@ -1,4 +1,4 @@
-//! Progress streaming of a running channel turn (the optimisation phase of the channel hub).
+//! Progress streaming of a running channel turn.
 //!
 //! While a turn runs, its ack message ("Working on it (turn N).") is edited, throttled, with the
 //! tail of the text the model has produced so far. When the turn ends the ack is edited once more
@@ -161,7 +161,7 @@ async fn enqueue_progress(
     snippet: String,
     now: DateTime<Utc>,
 ) -> sqlx::Result<bool> {
-    let mut tx = state.pool.begin().await?;
+    let mut tx = crate::storage::begin_write(&state.pool).await?;
     // Re-checked inside the transaction: an edit enqueued after the turn's "finished" edit would
     // overwrite it with a stale snippet.
     let open: Option<i64> = sqlx::query_scalar(
