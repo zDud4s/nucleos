@@ -29,6 +29,9 @@ const BACKOFF_BASE_MS: i64 = 2_000;
 const BACKOFF_MAX_MS: i64 = 5 * 60 * 1_000;
 /// The adapter reason that triggers the home-conversation fallback.
 const THREAD_NOT_FOUND: &str = "thread_not_found";
+/// The adapter reason of an edit whose new parts differ in shape from the target's refs (section
+/// 6.2): the core sends the content anew instead.
+const EDIT_UNSUPPORTED_SHAPE: &str = "edit_unsupported_shape";
 
 /// What `POST .../outbox/{id}/ack` answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -257,6 +260,21 @@ pub async fn ack(
                     now,
                 )
                 .await?;
+            } else if action == "edit"
+                && reason == FailReason::Adapter(EDIT_UNSUPPORTED_SHAPE.to_string())
+                && class != Class::Progress.as_str()
+            {
+                resend(
+                    &mut tx,
+                    channel,
+                    id,
+                    &conversation,
+                    &payload,
+                    &class,
+                    subject.as_deref(),
+                    now,
+                )
+                .await?;
             }
             ActionState::Failed
         }
@@ -322,6 +340,46 @@ async fn fall_back(
         NewAction::Send {
             reply_to: None,
             parts,
+            buttons: body.buttons,
+            silent: body.silent,
+        },
+        class,
+        subject.and_then(Subject::from_text),
+        now,
+    )
+    .await?;
+    sqlx::query("UPDATE channel_outbox SET replaced_by = ? WHERE id = ?")
+        .bind(replacement)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// An `edit` the adapter refused as `edit_unsupported_shape`: its content becomes a new `send` in
+/// the same conversation and the failed edit points at it (`replaced_by`), so a later edit of the
+/// same target follows the chain to the message that now carries it.
+#[allow(clippy::too_many_arguments)]
+async fn resend(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    channel: &'static str,
+    id: i64,
+    conversation: &str,
+    payload: &str,
+    class: &str,
+    subject: Option<&str>,
+    now: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    let (Ok(body), Some(class)) = (serde_json::from_str::<Body>(payload), Class::parse(class))
+    else {
+        return Ok(());
+    };
+    let replacement = enqueue(
+        tx,
+        &ConversationKey::new(channel, conversation),
+        NewAction::Send {
+            reply_to: None,
+            parts: body.parts,
             buttons: body.buttons,
             silent: body.silent,
         },
@@ -922,6 +980,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_edit_refused_as_unsupported_shape_becomes_a_new_send() {
+        let state = crate::channels::testkit::state().await;
+        // The channel can edit, so the edit below is delivered as an edit.
+        sqlx::query(
+            "INSERT INTO channel_presence (channel, kind, contract, capabilities, hello_at) \
+             VALUES ('fake', 'fake', '1', '{\"edit\":true,\"max_text\":4096}', 't')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let target = push(&state).await;
+        deliver(&state, at(0)).await;
+        settle(&state, target, ok(&["p1"]), at(1)).await;
+        let edit = {
+            let mut conn = state.pool.acquire().await.unwrap();
+            enqueue(
+                &mut conn,
+                &ConversationKey::new("fake", "c1"),
+                NewAction::Edit {
+                    target,
+                    parts: vec![OutPart::Text {
+                        text: "final".to_string(),
+                    }],
+                    buttons: None,
+                },
+                Class::Turn,
+                None,
+                at(2),
+            )
+            .await
+            .unwrap()
+        };
+        deliver(&state, at(2)).await;
+        let action: String = sqlx::query_scalar("SELECT action FROM channel_outbox WHERE id = ?")
+            .bind(edit)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(action, "edit");
+
+        let got = settle(
+            &state,
+            edit,
+            failed(false, None, EDIT_UNSUPPORTED_SHAPE),
+            at(3),
+        )
+        .await;
+        assert_eq!(got, outcome(ActionState::Failed, false));
+        let (st, _, reason, _, _, _) = row(&state.pool, edit).await;
+        assert_eq!(st, "failed");
+        assert_eq!(reason.as_deref(), Some(EDIT_UNSUPPORTED_SHAPE));
+        let replaced_by: Option<i64> =
+            sqlx::query_scalar("SELECT replaced_by FROM channel_outbox WHERE id = ?")
+                .bind(edit)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        let new_id = replaced_by.expect("the refused edit points at its new send");
+
+        let (conversation, action, class, new_state, payload): (
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = sqlx::query_as(
+            "SELECT conversation, action, class, state, payload FROM channel_outbox WHERE id = ?",
+        )
+        .bind(new_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (conversation.as_str(), action.as_str(), class.as_str()),
+            ("c1", "send", "turn")
+        );
+        assert_eq!(new_state, "pending");
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["parts"][0]["text"], "final");
+        assert!(payload.get("target").is_none());
+    }
+
+    #[tokio::test]
     async fn a_permanent_failure_without_fallback_just_fails() {
         let state = crate::channels::testkit::state().await;
         let id = push(&state).await;
@@ -1156,5 +1297,97 @@ mod tests {
         settle(&state, id, ok(&["1"]), at(1)).await;
         let woke = tokio::time::timeout(StdDuration::from_secs(2), notified).await;
         assert!(woke.is_ok());
+    }
+
+    fn leased_ids(poll: &contract::OutboxPoll) -> Vec<i64> {
+        poll.actions
+            .iter()
+            .map(|a| match &a.action {
+                contract::OutAction::Send { id, .. }
+                | contract::OutAction::Edit { id, .. }
+                | contract::OutAction::AnswerAction { id, .. }
+                | contract::OutAction::CreateTopic { id, .. } => *id,
+            })
+            .collect()
+    }
+
+    /// Section 6.2: a non-retryable failure without a fallback leaves the action `failed` and the
+    /// conversation unblocked, so its next ordered action is leased on the very next poll.
+    #[tokio::test]
+    async fn a_non_retryable_failure_unblocks_the_next_action_of_the_conversation() {
+        let state = crate::channels::testkit::state().await;
+        let first = push(&state).await;
+        let second = push(&state).await;
+
+        let got = lease(&state, "fake", StdDuration::ZERO, at(0))
+            .await
+            .unwrap();
+        assert_eq!(leased_ids(&got), vec![first]);
+        // While the first is out, the second waits behind it.
+        let got = lease(&state, "fake", StdDuration::ZERO, at(1))
+            .await
+            .unwrap();
+        assert!(got.actions.is_empty());
+
+        let got = settle(&state, first, failed(false, None, "chat_blocked"), at(2)).await;
+        assert_eq!(got, outcome(ActionState::Failed, false));
+        let got = lease(&state, "fake", StdDuration::ZERO, at(3))
+            .await
+            .unwrap();
+        assert_eq!(leased_ids(&got), vec![second]);
+    }
+
+    /// Section 6.1 field table: a leased `edit` carries `id >= 1`, the conversation `ref` without
+    /// the `<channel>:` prefix, every platform ref of its target, and no `reply_to` /
+    /// `reply_to_platform_ref` at all.
+    #[tokio::test]
+    async fn a_leased_edit_has_the_wire_shape_of_the_field_table() {
+        let state = crate::channels::testkit::state().await;
+        // The channel can edit, so the edit below is delivered as an edit, not degraded to a send.
+        sqlx::query(
+            "INSERT INTO channel_presence (channel, kind, contract, capabilities, hello_at) \
+             VALUES ('fake', 'fake', '1', '{\"edit\":true,\"max_text\":4096}', 't')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let target = push(&state).await;
+        deliver(&state, at(0)).await;
+        settle(&state, target, ok(&["p1", "p2"]), at(1)).await;
+        let edit = {
+            let mut conn = state.pool.acquire().await.unwrap();
+            enqueue(
+                &mut conn,
+                &ConversationKey::new("fake", "c1"),
+                NewAction::Edit {
+                    target,
+                    parts: vec![OutPart::Text {
+                        text: "final".to_string(),
+                    }],
+                    buttons: None,
+                },
+                Class::Turn,
+                None,
+                at(2),
+            )
+            .await
+            .unwrap()
+        };
+
+        let got = lease(&state, "fake", StdDuration::ZERO, at(2))
+            .await
+            .unwrap();
+        assert_eq!(leased_ids(&got), vec![edit]);
+        let wire = serde_json::to_value(&got.actions[0].action).unwrap();
+        assert_eq!(wire["type"], "edit", "{wire}");
+        assert!(wire["id"].as_i64().unwrap() >= 1, "{wire}");
+        assert_eq!(wire["conversation"], "c1", "{wire}");
+        assert_eq!(wire["target"], target, "{wire}");
+        assert_eq!(
+            wire["target_platform_refs"],
+            serde_json::json!(["p1", "p2"])
+        );
+        assert!(wire.get("reply_to").is_none(), "{wire}");
+        assert!(wire.get("reply_to_platform_ref").is_none(), "{wire}");
     }
 }

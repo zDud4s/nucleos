@@ -49,6 +49,7 @@ pub fn scan_secrets(input: &str) -> Vec<Finding> {
     findings.extend(basic_auth_tokens(input));
     findings.extend(url_credentials(input));
     findings.extend(telegram_bot_tokens(input));
+    findings.extend(manifest_patterns(input));
     findings.extend(daemon_tokens(input));
     findings.extend(nucleos_secrets(input));
     findings.extend(checksummed_numbers(input));
@@ -404,6 +405,50 @@ fn telegram_bot_tokens(input: &str) -> Vec<Finding> {
         }
     }
     findings
+}
+
+/// The extra secret shapes each channel kind registers in its manifest
+/// (`channels::registry::Manifest::redact_patterns`), compiled once for the life of the process.
+fn manifest_patterns(input: &str) -> Vec<Finding> {
+    static COMPILED: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    let compiled = COMPILED.get_or_init(|| {
+        compile_patterns(
+            crate::channels::registry::all()
+                .iter()
+                .flat_map(|manifest| manifest.redact_patterns.iter().copied()),
+        )
+    });
+    pattern_findings(input, compiled)
+}
+
+/// Compiles every pattern; an invalid one is skipped with a warning, never a panic, so one bad
+/// manifest entry cannot disarm the rest of the scan.
+fn compile_patterns<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Vec<regex::Regex> {
+    patterns
+        .into_iter()
+        .filter_map(|pattern| match regex::Regex::new(pattern) {
+            Ok(regex) => Some(regex),
+            Err(error) => {
+                // The pattern is a code constant, not a secret, so it may be logged.
+                tracing::warn!(pattern, %error, "channel redact pattern skipped: invalid regex");
+                None
+            }
+        })
+        .collect()
+}
+
+/// PURE: one `[CHANNEL_SECRET]` finding per non-empty match of any of `patterns`.
+fn pattern_findings(input: &str, patterns: &[regex::Regex]) -> Vec<Finding> {
+    patterns
+        .iter()
+        .flat_map(|regex| regex.find_iter(input))
+        .filter(|found| !found.is_empty())
+        .map(|found| Finding {
+            start: found.start(),
+            end: found.end(),
+            label: "[CHANNEL_SECRET]",
+        })
+        .collect()
 }
 
 /// The daemon's own credentials as `auth.rs` mints them: `api:`/`team:`/`chat:`/`assistant:` plus
@@ -941,6 +986,43 @@ mod tests {
         assert!(redacted.contains("[SECRET:telegram]"), "{redacted:?}");
         assert!(!redacted.contains("AAHabc"), "{redacted:?}");
         assert!(redacted.ends_with("/getMe"), "{redacted:?}");
+    }
+
+    /// A fake channel-secret shape, only for these tests; no manifest registers it.
+    const FAKE_CHANNEL_PATTERN: &str = r"fakech_[A-Za-z0-9]{16}";
+
+    #[test]
+    fn a_manifest_pattern_match_is_labelled_as_a_channel_secret() {
+        let compiled = super::compile_patterns([FAKE_CHANNEL_PATTERN]);
+        let input = "key fakech_abcdefgh12345678 end";
+        let findings = super::pattern_findings(input, &compiled);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let finding = findings[0];
+        assert_eq!(
+            &input[finding.start..finding.end],
+            "fakech_abcdefgh12345678"
+        );
+        assert_eq!(finding.label, "[CHANNEL_SECRET]");
+        assert!(super::pattern_findings("fakech_short", &compiled).is_empty());
+    }
+
+    #[test]
+    fn an_invalid_manifest_pattern_is_skipped_without_panicking() {
+        let compiled = super::compile_patterns(["(unclosed", FAKE_CHANNEL_PATTERN]);
+        assert_eq!(compiled.len(), 1);
+        let findings = super::pattern_findings("fakech_abcdefgh12345678", &compiled);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+    }
+
+    #[test]
+    fn an_empty_manifest_pattern_match_is_not_a_finding() {
+        let compiled = super::compile_patterns(["x*"]);
+        assert!(super::pattern_findings("abc", &compiled).is_empty());
+    }
+
+    #[test]
+    fn the_registered_manifest_patterns_compile_and_scan_without_panicking() {
+        assert_eq!(redact_secrets("nothing secret here"), "nothing secret here");
     }
 
     #[test]

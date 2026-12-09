@@ -32,6 +32,9 @@ mod final_verify;
 mod fix_prompt;
 mod gate;
 mod gate_preexisting;
+// Callers arrive with the driver/gate_task.rs wiring (gate-queue branch); until then only tests use it.
+#[allow(dead_code)]
+mod gate_queue;
 mod gate_summary;
 #[cfg(test)]
 mod gate_tests;
@@ -63,6 +66,7 @@ mod owner_notice;
 mod park_heal;
 pub mod partition;
 mod path_fence;
+mod pending_deletions;
 mod pending_order;
 mod pending_start;
 mod registry_wait;

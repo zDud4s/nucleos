@@ -46,6 +46,7 @@ pub mod test_select;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testdb;
 pub mod tests_map;
+pub mod token_store;
 pub mod transcribe;
 pub mod trust;
 pub mod verify_sched;
