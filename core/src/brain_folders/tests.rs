@@ -181,7 +181,11 @@ async fn migration_seeds_fixed_folders_and_the_fill_files_by_scope_once() {
     let statements = seed_statements();
     assert_eq!(statements.len(), 3);
     for statement in statements {
-        sqlx::query(&statement).execute(&pool).await.unwrap();
+        // The statements are the migration file's own text, not outside input.
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&pool)
+            .await
+            .unwrap();
     }
     run_backfill(&pool).await;
     assert_eq!(backfill_batch(&pool).await.unwrap(), 0);
