@@ -848,8 +848,8 @@ def config_max_jobs(directory=None) -> int | None:
     return None
 
 
-def dynamic_max_jobs(p=None) -> int:
-    """Ceiling on held jobs in dynamic admission. Precedence: (1) `max_jobs` in the broker's
+def fixed_max_jobs(p=None) -> int:
+    """The configured ceiling on held jobs. Precedence: (1) `max_jobs` in the broker's
     config.json (state dir; an int >= 1; re-read on change, so it reaches already-running
     requesters); (2) NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS (an int >= 1) verbatim; (3) the default 12,
     limited by RAM when the probe `p` carries a usable
@@ -880,6 +880,20 @@ def dynamic_max_jobs(p=None) -> int:
         return min(DEFAULT_DYNAMIC_MAX_JOBS,
                    max(MIN_DYNAMIC_MAX_JOBS, round(total / CEILING_JOB_BUDGET_MB)))
     return DEFAULT_DYNAMIC_MAX_JOBS
+
+
+def dynamic_max_jobs(p=None) -> int:
+    """Ceiling on held jobs in dynamic admission: `fixed_max_jobs`, or in mode `auto` (config
+    `max_jobs_mode` / NUCLEOS_HEAVY_MAX_JOBS_MODE) the live value from a fresh headroom.json,
+    never below the fixed value and never below MIN_DYNAMIC_MAX_JOBS (4). Any failure answers
+    the fixed value."""
+    fx = fixed_max_jobs(p)
+    try:
+        if auto_mode("max_jobs") == "auto":
+            return max(MIN_DYNAMIC_MAX_JOBS, auto_effective("max_jobs", fx)[0])
+    except Exception:
+        pass
+    return fx
 
 
 def min_avail_mb(p) -> float:
@@ -1063,7 +1077,8 @@ def logical_of(p=None) -> int:
 
 
 def suite_cap_source(p=None) -> tuple[int, str]:
-    """(cap, source) with source "env" or "default"."""
+    """(fixed cap, source) with source "env" or "default". In auto mode the fixed cap is the
+    floor."""
     try:
         v = int(os.environ.get("NUCLEOS_HEAVY_SUITE_CAP", ""))
         if v >= 0:
@@ -1073,10 +1088,9 @@ def suite_cap_source(p=None) -> tuple[int, str]:
     return DEFAULT_SUITE_CAP, "default"
 
 
-def suite_cap(p=None) -> int:
-    """Max concurrent full suites held. NUCLEOS_HEAVY_SUITE_CAP verbatim when an int >= 0 (0 =
-    off); otherwise DEFAULT_SUITE_CAP, whatever the probe says."""
-    return suite_cap_source(p)[0]
+def suite_cap_fixed() -> int:
+    """The configured suite cap (NUCLEOS_HEAVY_SUITE_CAP, default DEFAULT_SUITE_CAP; 0 = off)."""
+    return suite_cap_source()[0]
 
 
 def cpu_share(logical, suites_held) -> int:
@@ -1089,13 +1103,77 @@ def derived_target_slots(logical) -> int:
     return max(4, 2 * max(2, int(logical) // 8))
 
 
+def suite_cap(p=None) -> int:
+    """Max concurrent full suites held: the fixed cap, or in mode `auto` (config `suite_cap_mode`
+    / NUCLEOS_HEAVY_SUITE_CAP_MODE) the live value from a fresh headroom.json, never below the
+    fixed cap. 0 (off) stays off. Any failure answers the fixed cap."""
+    fx = suite_cap_fixed()
+    if fx <= 0:
+        return fx
+    try:
+        return auto_effective("suite_cap", fx)[0]
+    except Exception:
+        return fx
+
+
+# Value flags of `cargo nextest` that take the next argument; without them a full suite run with
+# `--profile ci` or `-j 8` reads as filtered (the value looks like a test filter).
+_SUITE_VALUE_FLAGS = {"--profile", "-j", "--jobs", "--test-threads", "--retries", "--partition",
+                      "--archive-file", "--cargo-profile", "--build-jobs", "--run-ignored",
+                      "--message-format", "--user-config-file", "--config-file", "--target",
+                      "--features", "-F", "--manifest-path", "--target-dir", "--cargo-quiet",
+                      "--max-fail", "--final-status-level", "--status-level", "--no-fail-fast"}
+
+
+def is_suite_argv(argv) -> bool:
+    """Whether a cargo nextest/test argv is a full suite: no test filter (a stray positional) and
+    a workspace or several crates (`-p a -p b`). Value flags such as `--profile ci` are not
+    filters. Never raises; False when unsure."""
+    try:
+        a = [str(x) for x in argv]
+        i = next(k for k, x in enumerate(a) if x == "cargo" or x.endswith(("cargo", "cargo.exe")))
+        rest = a[i + 1:]
+        if rest and rest[0].startswith("+"):
+            rest = rest[1:]
+        if len(rest) < 2 or rest[0] not in ("nextest", "test"):
+            return False
+        if rest[0] == "nextest" and rest[1] == "run":
+            rest = rest[1:]
+        crates, ws, k = 0, False, 1
+        while k < len(rest):
+            x = rest[k]
+            if x == "--":
+                break
+            if x in ("-p", "--package"):
+                crates += 1
+                k += 2
+                continue
+            if x.startswith("--package=") or (x.startswith("-p") and len(x) > 2):
+                crates += 1
+            elif x == "--workspace" or x == "--all":
+                ws = True
+            elif x in _SUITE_VALUE_FLAGS:
+                k += 2
+                continue
+            elif not x.startswith("-"):
+                return False  # a test filter
+            k += 1
+        return ws or crates >= 2 or crates == 0
+    except Exception:
+        return False
+
+
 def held_suites(held_recs) -> int:
     """How many held records (rec dicts or (Path, rec) tuples) are full suites, whatever their
-    weight: the weight drops to 1 after the compile, the test phase is what this counts."""
+    weight: the weight drops to 1 after the compile, the test phase is what this counts. A record
+    counts when its class says suite or its argv does (a nextest-only value flag such as
+    `--profile ci` once made the classifier call a full suite filtered, so it went uncounted)."""
     n = 0
     for item in held_recs or []:
         rec = item[1] if isinstance(item, tuple) else item
-        if isinstance(rec, dict) and is_suite_class(rec.get("cls")):
+        if isinstance(rec, dict) and (is_suite_class(rec.get("cls"))
+                                      or (rec.get("filtered") is not True
+                                          and is_suite_argv(rec.get("argv") or []))):
             n += 1
     return n
 
@@ -1195,6 +1273,260 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     if n_held >= int(ceiling) + (1 if vip else 0):
         why.append("ceiling")
     return not why, adm("room")
+
+
+# ------------------------------------------------------------------------------------------------
+# Auto capacity limits (spec 2026-11-28-limites-auto-capacidade-design, broker side).
+# A number in mode `auto` floats between its fixed value (the floor) and a hardware ceiling H,
+# following the live slack f. Any failure answers the fixed value. The pure functions below are
+# shared BY CONTRACT with the Rust daemon through core/tests/vectors/capacity_auto.json (read by
+# both test suites):
+#   auto_rnd(x)            floor(x + 0.5) (half rounds up, no banker's rounding)
+#   auto_h_suite_cap       max(1, min(logical // 4, total_mb // 8192))
+#   auto_h_max_jobs        max(1, min(logical, rnd(total_mb / 6144)))   (H of TARGET_SLOTS too)
+#   auto_slack             f = min(free RAM, idle cores, 1 - disk busy); 0 if disk queue is high
+#   auto_target            max(fixed, min(H, rnd(H * ema)))
+#   auto_step              EMA(tau); rise one step per interval only if f stayed above rise_f the
+#                          whole interval; fall one step per tick with f below fall_f; hold in
+#                          between (hysteresis); value in [fixed, max(fixed, H)]; bad f => fixed.
+# ------------------------------------------------------------------------------------------------
+AUTO_HEADROOM_NAME = "headroom.json"
+AUTO_STATE_NAME = "auto.json"
+AUTO_STALE_S = 30.0  # a snapshot older than this is unreadable: every number is fixed
+AUTO_TAU_S = 90.0  # EMA time constant (window ~60-120 s)
+AUTO_RISE_INTERVAL_S = 30.0
+AUTO_RISE_F = 0.5
+AUTO_FALL_F = 0.3
+AUTO_NUMBERS = ("suite_cap", "max_jobs", "target_slots")
+AUTO_QUEUE_LIMIT = 4.0
+AUTO_WRITE_REF_MB = 500.0
+
+
+def auto_rnd(x: float) -> int:
+    return int(math.floor(x + 0.5))
+
+
+def _aok(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _a01(x: float) -> float:
+    return 0.0 if x < 0 else 1.0 if x > 1 else float(x)
+
+
+def auto_h_suite_cap(logical, total_mb) -> int:
+    try:
+        return max(1, min(int(logical) // 4, int(total_mb) // 8192))
+    except Exception:
+        return 1
+
+
+def auto_h_max_jobs(logical, total_mb) -> int:
+    try:
+        return max(1, min(int(logical), auto_rnd(float(total_mb) / 6144.0)))
+    except Exception:
+        return 1
+
+
+def auto_slack(p, disk=None, queue_limit: float = AUTO_QUEUE_LIMIT) -> float | None:
+    """The live slack f in [0, 1], or None when RAM or cores are unreadable. Free RAM is
+    avail/(total/2), idle cores (logical - busy)/logical, disk 1 - busy_pct/100 (skipped without
+    a disk signal). A disk queue above `queue_limit` forces 0."""
+    try:
+        total, avail = p.get("total_mb"), p.get("avail_mb")
+        lg, busy = p.get("logical"), p.get("busy_cores")
+        if not (_aok(total) and total > 0 and _aok(avail) and _aok(lg) and lg > 0 and _aok(busy)):
+            return None
+        parts = [_a01(avail / (total / 2.0)), _a01((lg - busy) / lg)]
+        if isinstance(disk, dict):
+            b, q = disk.get("busy_pct"), disk.get("queue")
+            if _aok(q) and queue_limit > 0 and q > queue_limit:
+                return 0.0
+            if _aok(b):
+                parts.append(_a01(1.0 - b / 100.0))
+        return min(parts)
+    except Exception:
+        return None
+
+
+def auto_suite_slack(f, disk=None, write_ref_mb: float = AUTO_WRITE_REF_MB):
+    """f for suite_cap: also bounded by write pressure, 1 - write_mb/ref (MB/s written)."""
+    if f is None or not isinstance(disk, dict):
+        return f
+    w = disk.get("write_mb")
+    if _aok(w) and write_ref_mb > 0:
+        return min(f, _a01(1.0 - w / write_ref_mb))
+    return f
+
+
+def auto_target(fixed: int, h: int, ema: float) -> int:
+    return max(int(fixed), min(int(h), auto_rnd(h * ema)))
+
+
+def auto_new_state(fixed: int) -> dict:
+    return {"value": int(fixed), "ema": None, "t": None, "calm_since": None,
+            "last_change": None, "reason": "start"}
+
+
+def auto_step(state, p: dict, t: float, f) -> dict:
+    """Advance one tick; returns a NEW state {value, ema, t, calm_since, last_change, reason}.
+    `p`: fixed, H, optional tau_s, rise_interval_s, rise_f, fall_f."""
+    fixed = int(p["fixed"])
+    top = max(fixed, int(p["H"]))
+    tau = float(p.get("tau_s", AUTO_TAU_S))
+    ivl = float(p.get("rise_interval_s", AUTO_RISE_INTERVAL_S))
+    rise_f = float(p.get("rise_f", AUTO_RISE_F))
+    fall_f = float(p.get("fall_f", AUTO_FALL_F))
+    if not _aok(f) or not _aok(t):
+        return {**auto_new_state(fixed), "reason": "fallback: unreadable"}
+    st = state if isinstance(state, dict) else auto_new_state(fixed)
+    f = _a01(f)
+    try:
+        value = min(top, max(fixed, int(st.get("value", fixed))))
+    except (TypeError, ValueError):
+        value = fixed
+    last_t, ema = st.get("t"), st.get("ema")
+    if not (_aok(ema) and _aok(last_t)) or t < last_t:
+        ema = f
+    else:
+        ema = ema + (1.0 - math.exp(-(t - last_t) / tau)) * (f - ema)
+    calm = st.get("calm_since")
+    reason, last_change = st.get("reason", "hold"), st.get("last_change")
+    if f < fall_f:
+        calm = None
+        if value > fixed:
+            value, reason, last_change = value - 1, f"down: f={f:.2f}<{fall_f}", t
+        else:
+            reason = "hold: at floor"
+    elif f > rise_f:
+        if not _aok(calm):
+            calm = t
+        goal = auto_target(fixed, top, ema)
+        if t - calm >= ivl and value < goal:
+            value, calm, reason, last_change = value + 1, t, f"up: f>{rise_f} for {ivl:.0f}s", t
+        elif value >= goal:
+            reason = "hold: at target"
+    else:
+        calm = None
+        reason = "hold: band"
+    return {"value": value, "ema": ema, "t": t, "calm_since": calm,
+            "last_change": last_change, "reason": reason}
+
+
+def _a_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _a_read(path: Path):
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def auto_mode(name: str, cfg: dict | None = None) -> str:
+    """`fixed` or `auto` for suite_cap / max_jobs / target_slots / cap_max: config.json
+    `<name>_mode` wins, then env NUCLEOS_HEAVY_<NAME>_MODE, else `fixed`. Anything else: fixed."""
+    if cfg is None:
+        cfg = read_config()
+    v = cfg.get(f"{name}_mode")
+    if v not in ("fixed", "auto"):
+        v = os.environ.get(f"NUCLEOS_HEAVY_{name.upper()}_MODE", "").strip().lower()
+    return v if v in ("fixed", "auto") else "fixed"
+
+
+def auto_read_headroom(directory=None, now: float | None = None) -> dict | None:
+    """The snapshot when present, parseable and fresh (ts within AUTO_STALE_S), else None."""
+    try:
+        d = _a_read((Path(directory) if directory else heavy_state_dir()) / AUTO_HEADROOM_NAME)
+        t = time.time() if now is None else now
+        if d and _aok(d.get("ts")) and -1.0 <= t - d["ts"] <= AUTO_STALE_S:
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def auto_effective(name: str, fixed: int, directory=None, now: float | None = None) -> tuple[int, dict]:
+    """(value, info) of one auto number: `fixed` unless its mode is auto AND a fresh readable
+    snapshot carries `ceiling_<name>`; never below `fixed`. info: mode, fixed, H, f,
+    last_change, reason (for `heavy.py status`)."""
+    m = auto_mode(name)
+    info = {"mode": m, "fixed": fixed, "H": None, "f": None, "last_change": None,
+            "reason": "fixed mode" if m == "fixed" else "fallback: no fresh snapshot"}
+    if m != "auto":
+        return fixed, info
+    try:
+        snap = auto_read_headroom(directory, now)
+        c = snap.get(f"ceiling_{name}") if snap else None
+        if not (_aok(c) and c >= 1):
+            return fixed, info
+        meta = (snap.get("auto") or {}).get(name) or {}
+        info.update(H=meta.get("H"), f=meta.get("f"), last_change=meta.get("last_change"),
+                    reason=meta.get("reason") or "snapshot")
+        return max(int(fixed), int(c)), info
+    except Exception:
+        return fixed, info
+
+
+def auto_fixed_values(p=None) -> dict:
+    """The fixed (floor) value of every auto number."""
+    try:
+        slots = max(1, int(os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS") or 4))
+    except ValueError:
+        slots = 4
+    return {"suite_cap": max(1, suite_cap_fixed()), "max_jobs": max(MIN_DYNAMIC_MAX_JOBS,
+            fixed_max_jobs(p)), "target_slots": slots}
+
+
+def auto_tick(directory, p, disk, fixed: dict | None = None, now: float | None = None):
+    """One broker sample: advance the three controllers (state in auto.json), write headroom.json
+    atomically and return it. None, nothing written, when the probe is unreadable: the old
+    snapshot goes stale and every number is fixed. Never raises."""
+    try:
+        d = Path(directory) if directory else heavy_state_dir()
+        t = time.time() if now is None else now
+        try:
+            qlim = float(os.environ.get("NUCLEOS_HEAVY_AUTO_DISK_QUEUE", AUTO_QUEUE_LIMIT))
+        except ValueError:
+            qlim = AUTO_QUEUE_LIMIT
+        f = auto_slack(p, disk, qlim)
+        if f is None:
+            return None
+        fixed = fixed or auto_fixed_values(p)
+        lg, total = p["logical"], p["total_mb"]
+        hs = {"suite_cap": auto_h_suite_cap(lg, total), "max_jobs": auto_h_max_jobs(lg, total)}
+        hs["target_slots"] = hs["max_jobs"]
+        fs = {"suite_cap": auto_suite_slack(f, disk), "max_jobs": f, "target_slots": f}
+        old = (_a_read(d / AUTO_STATE_NAME) or {}).get("numbers") or {}
+        new, meta = {}, {}
+        for n in AUTO_NUMBERS:
+            fx = max(1, int(fixed.get(n) or 1))
+            st = auto_step(old.get(n), {"fixed": fx, "H": hs[n]}, t, fs[n])
+            new[n] = st
+            meta[n] = {"H": hs[n], "f": round(fs[n], 3), "fixed": fx,
+                       "last_change": st["last_change"], "reason": st["reason"]}
+        _a_atomic(d / AUTO_STATE_NAME, {"v": 1, "numbers": new})
+        dk = disk if isinstance(disk, dict) else {}
+        snap = {
+            "v": 1, "ts": t,
+            "ram_avail_gb": round(float(p["avail_mb"]) / 1024.0, 2),
+            "ram_total_gb": round(float(total) / 1024.0, 2),
+            "logical": lg,
+            "idle_cores": round(max(0.0, float(lg) - float(p["busy_cores"])), 1),
+            "disk_busy_pct": dk.get("busy_pct"), "disk_queue": dk.get("queue"),
+            "write_mb": dk.get("write_mb"),
+            "f": round(f, 3), "auto": meta,
+            **{f"ceiling_{n}": new[n]["value"] for n in AUTO_NUMBERS},
+        }
+        _a_atomic(d / AUTO_HEADROOM_NAME, snap)
+        return snap
+    except Exception:
+        return None
 
 
 def any_suspended(held_recs) -> bool:

@@ -2994,33 +2994,44 @@ mod tests {
     #[test]
     fn the_leaf_self_check_admits_exactly_the_broker_wrapped_forms() {
         for command in [
-            "python scripts/heavy.py -- cargo fmt -p nucleos-core",
-            "python scripts/heavy.py cargo fmt -p nucleos_core",
-            "python ./scripts/heavy.py --prio 2 -- cargo fmt -p core",
-            r"python scripts\heavy.py -- cargo fmt -p core",
-            "python3 scripts/heavy.py -- python scripts/check_invariants.py",
-            "py scripts/heavy.py -- python scripts/check_invariants.py",
+            "python scripts/heavy.py --agent leaf-fec35b57 -- cargo fmt -p nucleos-core",
+            "python scripts/heavy.py --agent=leaf-a_1 cargo fmt -p nucleos_core",
+            "python ./scripts/heavy.py --prio 2 --agent leaf-x -- cargo fmt -p core",
+            r"python scripts\heavy.py --agent leaf-x -- cargo fmt -p core",
+            "python3 scripts/heavy.py --agent leaf-x -- python scripts/check_invariants.py",
+            "py scripts/heavy.py --kind fmt --agent leaf-x -- python scripts/check_invariants.py",
         ] {
             assert!(leaf_self_check_form(command, false), "{command}");
         }
         for command in [
             "cargo fmt -p core",
             "python scripts/check_invariants.py",
-            "python scripts/heavy.py -- cargo fmt",
-            "python scripts/heavy.py -- cargo fmt --all",
-            "python scripts/heavy.py -- cargo fmt -p core --check",
-            "python scripts/heavy.py -- cargo fmt -p -x",
-            "python scripts/heavy.py -- cargo fmt -p core; rm x",
-            "python scripts/heavy.py -- cargo fmt -p core && ls",
-            "python scripts/heavy.py -- cargo fmt -p $(x)",
-            "python scripts/heavy.py -- cargo fmt -p \"core\"",
-            "python scripts/heavy.py -- cargo check -p core --tests",
-            "python scripts/heavy.py -- cargo test -p core",
-            "python scripts/heavy.py -- cargo clippy -p core",
-            "python scripts/heavy.py -- cargo build -p core",
-            "python scripts/heavy.py -- cargo fmt --workspace",
-            "python scripts/heavy.py -- python scripts/other.py",
-            "python scripts/heavy.py -- python scripts/check_invariants.py --fix",
+            "python scripts/heavy.py -- cargo fmt -p core",
+            "python scripts/heavy.py --prio 2 -- python scripts/check_invariants.py",
+            "python scripts/heavy.py --agent orchestrator-x -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf- -- cargo fmt -p core",
+            "python scripts/heavy.py --agent= -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-a.b -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-a/b -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-$N -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-a;b -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-a --agent leaf-b -- cargo fmt -p core",
+            "python scripts/heavy.py --agent -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt --all",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p core --check",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p -x",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p core; rm x",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p core && ls",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p $(x)",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p \"core\"",
+            "python scripts/heavy.py --agent leaf-x -- cargo check -p core --tests",
+            "python scripts/heavy.py --agent leaf-x -- cargo test -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo clippy -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo build -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt --workspace",
+            "python scripts/heavy.py --agent leaf-x -- python scripts/other.py",
+            "python scripts/heavy.py --agent leaf-x -- python scripts/check_invariants.py --fix",
             "python tools/heavy.py -- cargo fmt -p core",
             "python ../scripts/heavy.py -- cargo fmt -p core",
             "node scripts/heavy.py -- cargo fmt -p core",
@@ -3036,7 +3047,7 @@ mod tests {
     #[test]
     fn the_leaf_self_check_admits_its_harmless_dressing() {
         let fmt = "python scripts/heavy.py --agent leaf-b1835318 cargo fmt -p nucleos-core";
-        let inv = "python scripts/heavy.py -- python scripts/check_invariants.py";
+        let inv = "python scripts/heavy.py --agent leaf-x -- python scripts/check_invariants.py";
         for command in [
             format!("{fmt} 2>&1 | tail -5"),
             format!("{fmt} 2>&1 | tail -n 5"),
@@ -3056,7 +3067,7 @@ mod tests {
     /// Nothing the dressing could smuggle in.
     #[test]
     fn the_leaf_self_check_dressing_admits_no_execution_or_writes() {
-        let fmt = "python scripts/heavy.py cargo fmt -p core";
+        let fmt = "python scripts/heavy.py --agent leaf-x cargo fmt -p core";
         for command in [
             format!("{fmt} | sh"),
             format!("{fmt} | tail -5 | sh"),
@@ -3082,14 +3093,16 @@ mod tests {
 
     #[test]
     fn the_leaf_cargo_check_needs_the_flag() {
-        let command = "python scripts/heavy.py -- cargo check -p nucleos-core --tests";
+        let command =
+            "python scripts/heavy.py --agent leaf-x -- cargo check -p nucleos-core --tests";
         assert!(!leaf_self_check_form(command, false));
         assert!(leaf_self_check_form(command, true));
         for refused in [
-            "python scripts/heavy.py -- cargo check -p core",
-            "python scripts/heavy.py -- cargo check --workspace --tests",
-            "python scripts/heavy.py -- cargo check -p core --tests --release",
-            "python scripts/heavy.py -- cargo test -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo check -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo check --workspace --tests",
+            "python scripts/heavy.py -- cargo check -p core --tests",
+            "python scripts/heavy.py --agent leaf-x -- cargo check -p core --tests --release",
+            "python scripts/heavy.py --agent leaf-x -- cargo test -p core",
         ] {
             assert!(!leaf_self_check_form(refused, true), "{refused}");
         }

@@ -8,6 +8,7 @@ import { AreaPrinciples } from "./AreaPrinciples";
 import { EngineOptIn } from "./EngineOptIn";
 import { DistillerModel } from "./DistillerModel";
 import { CaptureWait } from "./CaptureWait";
+import { CapacityNumbers } from "./CapacityNumbers";
 import { EmbeddingModel } from "./EmbeddingModel";
 import { DAEMON_NAME } from "../copy";
 import { plural } from "../lib/plural";
@@ -76,6 +77,11 @@ export function MachineSettings({ lead, trail }: { lead?: ReactNode; trail?: Rea
           <Panel title="Engines">
             <Rows label="Engines">
               <EngineOptIn engine="agy" label="Antigravity CLI (agy)" />
+            </Rows>
+          </Panel>
+          <Panel title="Capacity">
+            <Rows label="Capacity">
+              <CapacityNumbers />
             </Rows>
           </Panel>
           <Panel title="Area principles">

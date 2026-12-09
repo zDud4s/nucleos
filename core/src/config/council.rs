@@ -289,7 +289,7 @@ pub struct CouncilConfig {
 /// of paid deliberation in front of something that was going to happen anyway, so neither is
 /// inherited — and neither decides anything: the job's `review` node still runs and still writes
 /// its own opinion, and a proposal gets a NOTE on its event log while the human keeps the verdict.
-/// `.ai/decisions.md` fixed that second half — the arbiter of an ambiguity is the person, and the
+/// A standing decision fixed that second half — the arbiter of an ambiguity is the person, and the
 /// council gates nothing — so a flag here that approved anything would contradict a standing
 /// decision rather than extend a feature.
 #[derive(
