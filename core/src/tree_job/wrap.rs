@@ -21,7 +21,7 @@ use crate::state::AppState;
 
 use super::decisions;
 use super::engine::branch_node_may_close;
-use super::ladder::{Kind, Spent, Step, next_step, retry_cap};
+use super::ladder::{AutonomyLimits, Kind, Spent, Step};
 use super::model::JOB_TERMINAL_STATE;
 use super::open::{DIED_PREFIX, WRAP_PREFIX, latest_launch, relaunch_node, run_is_live};
 use super::relaunch::{
@@ -42,14 +42,28 @@ struct Chain {
     prefix: &'static str,
     kind: Option<Kind>,
     question: fn(&str, i64) -> String,
-    /// The cap of a chain with no ladder kind.
-    own_cap: i64,
+    /// The cap of a chain with no ladder kind, read from the project's limits.
+    own_cap: fn(&AutonomyLimits) -> i64,
 }
 
 impl Chain {
-    fn cap(&self) -> i64 {
-        self.kind.map_or(self.own_cap, retry_cap)
+    /// The links that may follow one another under the project's `limits` (`speed.yaml`).
+    fn cap(&self, limits: &AutonomyLimits) -> i64 {
+        self.kind
+            .map_or_else(|| (self.own_cap)(limits), |kind| limits.retry_cap(kind))
     }
+}
+
+fn ladder_cap(_: &AutonomyLimits) -> i64 {
+    0
+}
+
+fn transient_cap(limits: &AutonomyLimits) -> i64 {
+    limits.transient_cap
+}
+
+fn no_cap(_: &AutonomyLimits) -> i64 {
+    i64::MAX
 }
 
 fn ended_question(node_id: &str, cap: i64) -> String {
@@ -76,14 +90,14 @@ const WRAPPED: Chain = Chain {
     prefix: WRAP_PREFIX,
     kind: Some(Kind::Wrapped),
     question: ended_question,
-    own_cap: 0,
+    own_cap: ladder_cap,
 };
 /// The relaunches of a run that died without a report.
 const DIED: Chain = Chain {
     prefix: DIED_PREFIX,
     kind: Some(Kind::Died),
     question: ended_question,
-    own_cap: 0,
+    own_cap: ladder_cap,
 };
 /// The relaunches of a run the watchdog ended because the node gave no sign of life: a hang, not a
 /// death of the node's work, so it spends nothing of the `DIED` cap (spec B5).
@@ -91,15 +105,16 @@ const WATCHDOG: Chain = Chain {
     prefix: WATCHDOG_PREFIX,
     kind: Some(Kind::WatchdogFailure),
     question: watchdog_question,
-    own_cap: 0,
+    own_cap: ladder_cap,
 };
-/// The relaunches of a run that died on a transient API error. With the backoff below, sixteen
-/// links wait about six hours in all, past a subscription's usage window.
+/// The relaunches of a run that died on a transient API error, `transient_cap` of them. With the
+/// backoff below, the default sixteen links wait about six hours in all, past a subscription's
+/// usage window.
 const TRANSIENT: Chain = Chain {
     prefix: TRANSIENT_PREFIX,
     kind: None,
     question: transient_question,
-    own_cap: TRANSIENT_CAP,
+    own_cap: transient_cap,
 };
 /// The relaunches after a weekly quota reset (spec B10): the wait is the reset itself, so the chain
 /// has no cap and spends nothing.
@@ -107,13 +122,12 @@ const QUOTA: Chain = Chain {
     prefix: QUOTA_PREFIX,
     kind: None,
     question: transient_question,
-    own_cap: i64::MAX,
+    own_cap: no_cap,
 };
 /// How long a weekly limit whose message names no readable reset is waited, from the run's end.
 const QUOTA_UNKNOWN_RESET_WAIT_SECS: i64 = 3600;
 /// Added to the named reset, so the relaunch does not land in the second the limit lifts.
 const QUOTA_RESET_MARGIN_SECS: i64 = 60;
-const TRANSIENT_CAP: i64 = 16;
 /// The wait after a transient death before its relaunch: the first, doubled per earlier link of
 /// the chain, and never more than the last.
 const TRANSIENT_FIRST_BACKOFF_SECS: i64 = 60;
@@ -259,6 +273,8 @@ async fn wrap_node(
     .fetch_optional(pool)
     .await
     .map_err(|e| e.to_string())?;
+    // The caps and waits of the chains are the project's (`speed.yaml`, spec "Decidido").
+    let limits = &AutonomyLimits::load(&job.manifest.project_root);
 
     match (live, report.as_deref()) {
         (true, Some("handoff" | "done" | "blocked" | "failed")) => {
@@ -272,11 +288,11 @@ async fn wrap_node(
         (true, _) => Ok(false),
         (false, Some("handoff")) => {
             let suffix = handoff.as_deref().map(|path| with_handoff("", path));
-            relaunch_or_stop(state, &job.id, node_id, &run_id, &WRAPPED, suffix).await
+            relaunch_or_stop(state, limits, &job.id, node_id, &run_id, &WRAPPED, suffix).await
         }
         (false, Some(_)) => Ok(false),
         (false, None) if super::watchdog::ended_by_watchdog(pool, node_id, &run_id).await => {
-            relaunch_or_stop(state, &job.id, node_id, &run_id, &WATCHDOG, None).await
+            relaunch_or_stop(state, limits, &job.id, node_id, &run_id, &WATCHDOG, None).await
         }
         (false, None) => {
             // A death on the ACCOUNT's limit (usage limit or 429) is judged before anything else:
@@ -284,7 +300,10 @@ async fn wrap_node(
             // the node wait, until the earliest reset. It spends no allowance, like the quota.
             match account_limit::judge(pool, &PoolState::global(), node_id, &run_id).await? {
                 account_limit::Verdict::Relaunch => {
-                    return relaunch_or_stop(state, &job.id, node_id, &run_id, &QUOTA, None).await;
+                    return relaunch_or_stop(
+                        state, limits, &job.id, node_id, &run_id, &QUOTA, None,
+                    )
+                    .await;
                 }
                 account_limit::Verdict::Wait { .. } => return Ok(false),
                 account_limit::Verdict::NotAccountLimit => {}
@@ -295,13 +314,16 @@ async fn wrap_node(
                 if Utc::now() < resume {
                     return Ok(false);
                 }
-                return relaunch_or_stop(state, &job.id, node_id, &run_id, &QUOTA, None).await;
+                return relaunch_or_stop(state, limits, &job.id, node_id, &run_id, &QUOTA, None)
+                    .await;
             }
             match transient_death(pool, &run_id).await? {
                 Some(ended) => {
-                    relaunch_after_backoff(state, &job.id, node_id, &run_id, ended).await
+                    relaunch_after_backoff(state, limits, &job.id, node_id, &run_id, ended).await
                 }
-                None => relaunch_or_stop(state, &job.id, node_id, &run_id, &DIED, None).await,
+                None => {
+                    relaunch_or_stop(state, limits, &job.id, node_id, &run_id, &DIED, None).await
+                }
             }
         }
     }
@@ -379,6 +401,7 @@ fn transient_backoff(prior: i64) -> chrono::Duration {
 /// its backoff after `ended` has passed. `Ok(false)` while it waits: the node was left alone.
 async fn relaunch_after_backoff(
     state: &AppState,
+    limits: &AutonomyLimits,
     job_id: &str,
     node_id: &str,
     dead_run: &str,
@@ -386,10 +409,10 @@ async fn relaunch_after_backoff(
 ) -> Result<bool, String> {
     let key = format!("{}{dead_run}", TRANSIENT.prefix);
     let prior = links_since_answer(&state.pool, node_id, TRANSIENT.prefix, &key).await?;
-    if prior < TRANSIENT.cap() && Utc::now() < ended + transient_backoff(prior) {
+    if prior < TRANSIENT.cap(limits) && Utc::now() < ended + transient_backoff(prior) {
         return Ok(false);
     }
-    relaunch_or_stop(state, job_id, node_id, dead_run, &TRANSIENT, None).await
+    relaunch_or_stop(state, limits, job_id, node_id, dead_run, &TRANSIENT, None).await
 }
 
 /// When `run_id` ended: its completion time, else its creation, else long ago (nothing holds a
@@ -530,6 +553,7 @@ async fn closed_as_done(
 /// the branch, or opening the question on a root that tops none (`decisions::park_or_ask`).
 async fn relaunch_or_stop(
     state: &AppState,
+    limits: &AutonomyLimits,
     job_id: &str,
     node_id: &str,
     dead_run: &str,
@@ -539,8 +563,9 @@ async fn relaunch_or_stop(
     let pool = &state.pool;
     let key = format!("{}{dead_run}", chain.prefix);
     let prior = links_since_answer(pool, node_id, chain.prefix, &key).await?;
+    let cap = chain.cap(limits);
     let step = match chain.kind {
-        Some(kind) => next_step(
+        Some(kind) => limits.next_step(
             kind,
             Spent {
                 retries: prior,
@@ -549,7 +574,7 @@ async fn relaunch_or_stop(
         ),
         // The transient chain has its own cap and wait (see `relaunch_after_backoff`), and a rate
         // limit says nothing about the node's work, so there is nothing for a diagnose run to read.
-        None if prior < chain.cap() => Step::Retry {
+        None if prior < cap => Step::Retry {
             after: std::time::Duration::ZERO,
         },
         None => Step::Park,
@@ -593,9 +618,9 @@ async fn relaunch_or_stop(
     // spent, or the tree's budget refuses it, the owner is asked as before.
     if step == Step::Diagnose {
         let handoff = rescue::handoff_text(pool, node_id).await;
-        let outcome = format!("{} times in a row without finishing", chain.cap());
+        let outcome = format!("{cap} times in a row without finishing");
         let suffix = rescue::stopped_suffix(&outcome, handoff.as_deref());
-        if rescue::attempt(state, node_id, dead_run, &suffix).await? {
+        if rescue::attempt_within(state, limits, node_id, dead_run, &suffix).await? {
             return Ok(true);
         }
     }
@@ -622,13 +647,10 @@ async fn relaunch_or_stop(
     }
     // A branch is parked; a root that tops no branch is asked on itself, so the job never waits
     // in silence. `park_or_ask` takes the job's lock itself, so none is held here.
-    let question = (chain.question)(node_id, chain.cap());
+    let question = (chain.question)(node_id, cap);
     // The chain stopped on a node that kept ending: one more start with fresh context and the
     // diagnosis is the safe default if the owner stays silent (spec B2).
-    let evidence = format!(
-        "the node ended {} times in a row without finishing",
-        chain.cap()
-    );
+    let evidence = format!("the node ended {cap} times in a row without finishing");
     super::auto_default::park_or_ask_with_default(
         pool,
         job_id,
@@ -656,6 +678,7 @@ mod tests {
 
     use super::*;
     use crate::tree_job::decisions;
+    use crate::tree_job::ladder::retry_cap;
     use crate::tree_job::model::{Branch, Manifest};
     use crate::tree_job::node_run;
     use crate::tree_job::open::{self, StoredLaunch};
@@ -664,6 +687,8 @@ mod tests {
     const JOB: &str = "wrap-job";
     const NODE: &str = "wrap-node";
     const CREATED: &str = "2026-10-31T00:00:00+00:00";
+    /// The diagnose runs of the defaults (the seeded project has no `speed.yaml`).
+    const RESCUES: i64 = 2;
 
     async fn state() -> AppState {
         let (state, runner) = crate::execution::runs::testkit::test_state_with_runner(
@@ -846,8 +871,8 @@ mod tests {
         seed_launch(&state, NODE).await;
         report(&state, NODE, 43, "handoff").await;
         chain_links(&state, NODE, "wrap-old", retry_cap(Kind::Wrapped)).await;
-        // The diagnose run was spent too.
-        prior_link(&state, NODE, "rescue-old").await;
+        // The diagnose runs were spent too.
+        chain_links(&state, NODE, "rescue-old", RESCUES).await;
 
         tick(&state).await;
 
@@ -884,7 +909,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_run_that_died_without_a_report_is_relaunched_up_to_the_cap_then_diagnosed_once_then_parked()
+    async fn a_run_that_died_without_a_report_is_relaunched_up_to_the_cap_then_diagnosed_then_parked()
      {
         let state = state().await;
         seed_node(&state, Some("building"), "open", NODE, Some(44)).await;
@@ -896,15 +921,17 @@ mod tests {
             assert_eq!(launches(&state, NODE, "died-").await, spent);
             kill_current_run(&state).await;
         }
-        // Past the cap: one diagnose run, not a died link.
+        // Past the cap: the diagnose runs, not died links.
+        for rescued in 1..=RESCUES {
+            tick(&state).await;
+            assert_eq!(launches(&state, NODE, "died-").await, retry_cap(Kind::Died));
+            assert_eq!(launches(&state, NODE, "rescue-").await, rescued);
+            assert_eq!(parked_and_asked(&state).await.0, "building");
+            kill_current_run(&state).await;
+        }
+        // The diagnose runs died too: now the owner is asked.
         tick(&state).await;
-        assert_eq!(launches(&state, NODE, "died-").await, retry_cap(Kind::Died));
-        assert_eq!(launches(&state, NODE, "rescue-").await, 1);
-        assert_eq!(parked_and_asked(&state).await.0, "building");
-        kill_current_run(&state).await;
-        // The diagnose run died too: now the owner is asked.
-        tick(&state).await;
-        assert_eq!(launches(&state, NODE, "rescue-").await, 1);
+        assert_eq!(launches(&state, NODE, "rescue-").await, RESCUES);
 
         let parked = store::load(&state.pool, JOB)
             .await
@@ -1718,7 +1745,7 @@ mod tests {
         seed_run(&state, 66, "interrupted").await;
         seed_launch(&state, "wrap-root").await;
         chain_links(&state, "wrap-root", "died-old", retry_cap(Kind::Died)).await;
-        prior_link(&state, "wrap-root", "rescue-old").await;
+        chain_links(&state, "wrap-root", "rescue-old", RESCUES).await;
 
         tick(&state).await;
         tick(&state).await;
