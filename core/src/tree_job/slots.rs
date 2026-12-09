@@ -283,14 +283,22 @@ pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
 
 /// The [`slot_candidates`] of `manifest` that really [consume capacity](consumes_capacity). Every
 /// project-wide count (`max_live_branches_global`, `max_live_vip`, `max_live_leaves`) sums this.
-pub(crate) async fn consuming_leaves(pool: &sqlx::SqlitePool, manifest: &Manifest) -> usize {
-    let mut live = 0;
-    for branch in slot_candidates(manifest) {
-        if consumes_capacity(pool, branch).await {
-            live += 1;
+///
+/// The future is boxed and type-erased on purpose: it is awaited deep inside the background
+/// task's future, and its nested type there overflowed rustc's query depth limit (#748).
+pub(crate) fn consuming_leaves<'a>(
+    pool: &'a sqlx::SqlitePool,
+    manifest: &'a Manifest,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + 'a>> {
+    Box::pin(async move {
+        let mut live = 0;
+        for branch in slot_candidates(manifest) {
+            if consumes_capacity(pool, branch).await {
+                live += 1;
+            }
         }
-    }
-    live
+        live
+    })
 }
 
 /// Whether a candidate leaf really consumes build/test capacity: its node has a live run, or a gate
