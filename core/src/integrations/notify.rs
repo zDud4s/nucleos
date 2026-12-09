@@ -1,11 +1,12 @@
 //! Deferred notification delivery: the one module that knows a feed row IS a notification.
 //!
-//! The Telegram sidecar forwards new `feed` entries, so DEFERRING a notification means **not
-//! writing the feed row yet**: this module is the feed's waiting room, not a second channel.
+//! The channel hub (`channels::routing`) announces new `feed` rows by cursor and has no queue of
+//! its own, so DEFERRING a notification means **not writing the feed row yet**: this module is the
+//! feed's waiting room, not a second channel.
 //!
-//! `notify_policy.rs` answers WHETHER a kind is wanted at all (in the sidecar, and in
-//! `channels::routing` for the primary channel); this module answers WHEN a wanted one is written,
-//! for every channel at once. The selection deliberately stays out of this module.
+//! `channels::routing` answers WHETHER a kind is wanted at all, per channel (`notify_policy` merged
+//! with `channel_notify_policy` overrides; never in a sidecar); this module answers WHEN a wanted
+//! one is written, for every channel at once. The selection deliberately stays out of this module.
 //!
 //! `feed.rs` is purely observational and `calendar.rs` knows nothing about notifications; this
 //! module is the only place the two meet.
@@ -307,11 +308,7 @@ mod tests {
             .expect("the write to succeed");
 
         assert!(!delivered);
-        assert_eq!(
-            feed_count(&pool).await,
-            0,
-            "nothing reaches the sidecar yet"
-        );
+        assert_eq!(feed_count(&pool).await, 0, "nothing reaches a channel yet");
         assert_eq!(undelivered_count(&pool).await, 1);
     }
 
