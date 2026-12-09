@@ -32,6 +32,23 @@ autonomy:
   # Ceilings on such answers, counted over decisions answered with origin `auto` or `driver`.
   decision_runs_per_node: 3
   decision_runs_per_job: 10
+  # The B1 ladder (tree_job/ladder.rs): retry with backoff, then diagnose runs, then park.
+  # Retries after the first failure: a red gate (fix), a run that died without a report, a
+  # handoff report (wrapped). Old limits: fix_cap 2, died_cap 2, wrapped_cap 3.
+  fix_cap: 4
+  died_cap: 4
+  wrapped_cap: 4
+  # Attempts, the first one included: failed relaunches in a row, merge requests to the conflict
+  # resolver, gates that measured nothing, landings. Old: 2, 2, 3, 3.
+  failure_cap: 4
+  conflict_attempts: 4
+  gate_attempts: 5
+  land_attempts: 5
+  # Diagnose runs per allowance (old: 1), and relaunches after an API error or overload.
+  rescues: 2
+  transient_cap: 16
+  # Waits between failure retries, in minutes; the last value repeats.
+  backoff_minutes: [1, 5, 15, 30, 60]
 # Node trees (hierarchical orchestration). The daemon enforces depth, width and summary size;
 # the budgets are planning targets for the decomposition. subtree_verify: see workflow.md.
 nodes:
