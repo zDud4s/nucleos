@@ -1090,6 +1090,24 @@ pub(super) async fn pretooluse_decision_from(
         });
     }
 
+    // A path the owner approved on a ticket (#483): decided before the refusals below can preempt
+    // it, for the tree and resolver runs that cannot wait.
+    if classification.decision.decision == "pending_approval"
+        && classification.action_class == "self-governing-file"
+        && is_in_flight
+        && let Some(decision) = approved_ticket::gate(
+            &state,
+            &payload,
+            run_id,
+            cwd.as_deref(),
+            project_id.as_deref(),
+            &classification.reason,
+        )
+        .await
+    {
+        return Json(decision);
+    }
+
     // **A park that cannot be answered is a refusal that also destroys an item, so it is spelled as
     // a refusal.** See `a_park_here_would_only_destroy` for the whole argument; the short of it is
     // that a job node's park never becomes an `action-approval` — it becomes a `skipped-item` — so
@@ -1174,19 +1192,6 @@ pub(super) async fn pretooluse_decision_from(
             None
         };
         if let Some(sentence) = cannot_wait {
-            // The one lift such a run has: a path the owner approved on its ticket (#483).
-            if classification.action_class == "self-governing-file"
-                && let Some(allow) = approved_ticket::allow(
-                    &state,
-                    &payload,
-                    run_id,
-                    cwd.as_deref(),
-                    project_id.as_deref(),
-                )
-                .await
-            {
-                return Json(allow);
-            }
             tracing::info!(
                 run_id,
                 tool_name = %payload.tool_name,
@@ -1317,6 +1322,8 @@ pub(super) async fn pretooluse_decision_from(
 
 #[cfg(test)]
 mod tests {
+    mod approved_scope;
+
     use super::*;
     use crate::conductor::context::handoff_path;
     use crate::tree_job::{

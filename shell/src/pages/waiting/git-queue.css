@@ -1,0 +1,41 @@
+/* The git queue as a full-page list: one compact line per request, the rest behind "Details". */
+
+.waiting-git-row {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+/* Id, state, branches, project, run, age, then the actions pushed to the end. */
+.waiting-row-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.waiting-row-line > .waiting-cluster {
+  margin-left: auto;
+}
+
+/* What the line leaves out: the next step, the repo, the conflicts and the long reason. */
+.waiting-git-details {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-top: var(--space-1);
+}
+
+/* The list now carries the class itself (it used to sit inside a wrapper of that name). */
+ul.waiting-git-conflicts {
+  max-height: 16rem;
+  margin: 0;
+  padding-left: var(--space-2);
+  overflow-y: auto;
+  list-style: none;
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}

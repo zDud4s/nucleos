@@ -629,6 +629,21 @@ mod tests {
         state
     }
 
+    /// A fake repository root in the platform's own path syntax, so a file under it is an
+    /// absolute path inside the run's cwd on Windows and on unix alike.
+    #[cfg(windows)]
+    const WORK_REPO: &str = r"C:\work\repo";
+    #[cfg(not(windows))]
+    const WORK_REPO: &str = "/work/repo";
+
+    /// `name` joined under [`WORK_REPO`] with the platform's separator.
+    fn work_repo_file(name: &str) -> String {
+        std::path::Path::new(WORK_REPO)
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
     fn call(run_id: i64, tool: &str, input: serde_json::Value) -> String {
         serde_json::json!({"run_id": run_id, "tool_name": tool, "tool_input": input}).to_string()
     }
@@ -659,8 +674,7 @@ mod tests {
     }
 
     async fn resolving_run(state: &AppState, resolve: &str) -> i64 {
-        let run_id =
-            in_flight_run(state, "worktree", Some("p"), Some("C:\\work\\repo"), None).await;
+        let run_id = in_flight_run(state, "worktree", Some("p"), Some(WORK_REPO), None).await;
         sqlx::query("UPDATE runs SET judge_resolve = ?, prompt = 'Fix the build' WHERE id = ?")
             .bind(resolve)
             .bind(run_id)
@@ -1355,7 +1369,7 @@ mod tests {
         decide(
             &app,
             &serde_json::json!({"run_id": run_id, "tool_name": "Write",
-                "tool_input": {"file_path": "C:\\work\\repo\\a.rs", "content": "x"}})
+                "tool_input": {"file_path": work_repo_file("a.rs"), "content": "x"}})
             .to_string(),
         )
         .await;
@@ -1833,8 +1847,9 @@ mod tests {
         let state = judged_state(judge.clone()).await;
         let run_id = sqlx::query(
             "INSERT INTO runs (prompt, status, mode, project_id, cwd, judge, created_at)
-             VALUES ('x', 'running', 'worktree', 'p', 'C:\\work\\repo', 'observe', '2026-09-27T00:00:00Z')",
+             VALUES ('x', 'running', 'worktree', 'p', ?, 'observe', '2026-09-27T00:00:00Z')",
         )
+        .bind(WORK_REPO)
         .execute(&state.pool)
         .await
         .unwrap()
@@ -1846,7 +1861,7 @@ mod tests {
             &call(
                 run_id,
                 "Write",
-                serde_json::json!({"file_path": "C:\\work\\repo\\a.rs", "content": "x"}),
+                serde_json::json!({"file_path": work_repo_file("a.rs"), "content": "x"}),
             ),
         )
         .await;
