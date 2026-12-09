@@ -64,12 +64,27 @@ fn curated_purpose(name: &str) -> &'static str {
     }
 }
 
-/// The prompt text built from the index entries plus each example.
+/// The exact request body of an index entry, as the prompt states it: the JSON schema when the
+/// type derives one, the type name when it does not, and "none" for a route without a body.
+fn body_text(entry: &super::RouteEntry) -> String {
+    match entry.body {
+        super::Body::None => "none".to_string(),
+        super::Body::Schema(name) => match super::schema_of(name) {
+            Some(schema) => format!("{name} {schema}"),
+            None => name.to_string(),
+        },
+        super::Body::Shapeless(name) => name.to_string(),
+    }
+}
+
+/// The prompt text built from the index entries plus each example: one line per operation with
+/// its name, method, path, purpose, authority, exact body and an example body.
 pub fn render_prompt_block() -> String {
     let mut out = String::new();
     for op in hot_ops() {
         out.push_str(&format!(
-            "- {} {} - {}",
+            "- {}: {} {} - {}",
+            op.name,
             op.method,
             op.path,
             curated_purpose(op.name)
@@ -79,9 +94,10 @@ pub fn render_prompt_block() -> String {
             .find(|e| e.method == op.method && e.path == op.path)
         {
             out.push_str(&format!(" (authority: {})", authority_of(entry).as_str()));
+            out.push_str(&format!(" body: {}", body_text(entry)));
         }
-        if op.method == "POST" && op.example.as_object().is_some_and(|o| !o.is_empty()) {
-            out.push_str(&format!(" body: {}", op.example));
+        if op.method == "POST" {
+            out.push_str(&format!(" example: {}", op.example));
         }
         out.push('\n');
     }
