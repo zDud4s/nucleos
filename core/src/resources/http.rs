@@ -356,7 +356,12 @@ mod tests {
         let state = test_state().await;
         let root = tempfile::tempdir().unwrap();
         add_project_root(&state, root.path()).await;
-        let outside = tempfile::tempdir().unwrap();
+        // Not a tempdir: the temp dir may itself live under the dev home (a managed root).
+        let outside = if cfg!(windows) {
+            PathBuf::from(r"C:\Windows\nucleos-outside-managed-roots")
+        } else {
+            PathBuf::from("/usr/nucleos-outside-managed-roots")
+        };
 
         let (status, _) = post(
             &state,
@@ -372,11 +377,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        let (status, _) = post(
-            &state,
-            site_body(&outside.path().join("x"), "scratch", None),
-        )
-        .await;
+        let (status, _) = post(&state, site_body(&outside.join("x"), "scratch", None)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
         // A `..` that climbs out of a managed root is outside it too.
