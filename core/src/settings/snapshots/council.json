@@ -2,7 +2,7 @@
   "$defs": {
     "CouncilConsumers": {
       "additionalProperties": false,
-      "description": "The internal callers a configured council is allowed to advise.\n\n**Both false by default, and both are advice rather than authority.** A consumer costs minutes\nof paid deliberation in front of something that was going to happen anyway, so neither is\ninherited — and neither decides anything: the job's `review` node still runs and still writes\nits own opinion, and a proposal gets a NOTE on its event log while the human keeps the verdict.\n`.ai/decisions.md` fixed that second half — the arbiter of an ambiguity is the person, and the\ncouncil gates nothing — so a flag here that approved anything would contradict a standing\ndecision rather than extend a feature.",
+      "description": "The internal callers a configured council is allowed to advise.\n\n**Both false by default, and both are advice rather than authority.** A consumer costs minutes\nof paid deliberation in front of something that was going to happen anyway, so neither is\ninherited — and neither decides anything: the job's `review` node still runs and still writes\nits own opinion, and a proposal gets a NOTE on its event log while the human keeps the verdict.\nA standing decision fixed that second half — the arbiter of an ambiguity is the person, and the\ncouncil gates nothing — so a flag here that approved anything would contradict a standing\ndecision rather than extend a feature.",
       "properties": {
         "job_review": {
           "default": false,

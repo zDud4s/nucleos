@@ -129,12 +129,23 @@ The module map and extension points are in [`core/MODULE_MAP.md`](core/MODULE_MA
 | Rust | Pinned in [`rust-toolchain.toml`](rust-toolchain.toml); installed by rustup |
 | Go | 1.26 |
 | Node.js | Current LTS |
-| Python | 3.x |
+| Python | 3.x, with `pyyaml` and `pytest` for the `hooks` gate: `python -m pip install pyyaml==6.0.3 pytest==9.2.0` (the CI pins) |
+| Chromium-family browser | Chrome, Chromium or Edge for the `shell: csp` gate (on macOS, in `/Applications`), or set `NUCLEOS_CSP_BROWSER` to its executable |
 | An agent runner | At least one: `claude` (Claude Code) or `codex` on `PATH` and logged in, or a local model served by Ollama |
 | Tauri v2 | Platform prerequisites from [v2.tauri.app](https://v2.tauri.app/start/prerequisites/) |
 
 Run `scripts/doctor.sh` to check your environment. It reports each missing tool and how to install
-it.
+it. It also warns when `rustc` is not the version pinned in `rust-toolchain.toml`, which happens
+when another Rust (for example Homebrew's) comes before `~/.cargo/bin` on `PATH`; put
+`~/.cargo/bin` first.
+
+<details>
+<summary><strong>macOS notes</strong></summary>
+
+- Known and left as is: `paths_equal` (`core/src/execution/worktree.rs`) compares paths
+  case-sensitively off Windows, while APFS is case-insensitive by default.
+
+</details>
 
 <details>
 <summary><strong>Windows notes</strong></summary>

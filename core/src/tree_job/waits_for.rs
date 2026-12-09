@@ -30,7 +30,7 @@ use super::driver::{git, persist};
 use super::engine::apply_transition;
 use super::http::job_lock;
 use super::model::{Branch, JOB_TERMINAL_STATE, Manifest};
-use super::relaunch::{budget_refusal, relaunch_node, run_is_live};
+use super::relaunch::{BudgetGate, budget_gate, relaunch_node, run_is_live};
 use super::rescue;
 use super::store;
 use crate::state::AppState;
@@ -350,9 +350,15 @@ pub(super) async fn release(state: &AppState, job_id: &str) -> Result<(), String
         }
         // A tree whose budget refuses a paid run does not start the node: its branch is resumed and
         // its blocked report takes the normal path (a wait is not taken again).
+        // A budget that could not be read neither starts the node nor spends its waits: nothing of
+        // this release is persisted, so the branches stay parked and the next tick plans again.
         for item in resumed.iter_mut().filter(|item| item.landed) {
             let refused = match &item.node {
-                Some(node) => budget_refusal(pool, node).await.is_some(),
+                Some(node) => match budget_gate(pool, node).await {
+                    BudgetGate::Open => false,
+                    BudgetGate::Refused(_) => true,
+                    BudgetGate::Unreadable => return Ok(()),
+                },
                 None => true,
             };
             if refused {
@@ -489,7 +495,8 @@ pub(super) async fn close_decided(state: &AppState, job_id: &str) -> Result<(), 
             if !sibling(&job.manifest, &me, &target).is_some_and(landed) {
                 continue;
             }
-            if budget_refusal(pool, &node_id).await.is_some() {
+            // Refused or unreadable: no paid start, and the decision stays as it is.
+            if budget_gate(pool, &node_id).await != BudgetGate::Open {
                 continue;
             }
             if unpark_on_decision(&mut job.manifest, &id).is_none() {
@@ -701,7 +708,8 @@ pub(super) async fn release_git(state: &AppState, job_id: &str) -> Result<(), St
             let Some(node) = branch.node_id.clone() else {
                 continue;
             };
-            if budget_refusal(pool, &node).await.is_some() {
+            // Refused or unreadable: no paid start, and the branch stays parked.
+            if budget_gate(pool, &node).await != BudgetGate::Open {
                 continue;
             }
             let prev_state = branch
