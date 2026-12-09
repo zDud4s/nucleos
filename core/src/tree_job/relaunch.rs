@@ -387,15 +387,11 @@ async fn branch_is_parked(
     })
 }
 
-/// Why the tree budget refuses an automatic relaunch of `node_id`, or `None` when it permits one
-/// (or the node has no tree row). The owner's answer relaunch does not ask: the owner decided.
-pub(super) async fn budget_refusal(pool: &SqlitePool, node_id: &str) -> Option<String> {
-    match budget_gate(pool, node_id).await {
-        // A budget that could not be read is no limit: it is not a refusal to park on.
-        BudgetGate::Open | BudgetGate::Unreadable => None,
-        BudgetGate::Refused(reason) => Some(reason),
-    }
-}
+/// The error a paid start returns when the tree budget could not be read: nothing started and
+/// nothing is parked, so the caller waits for a later tick. It reads as a "try later" refusal
+/// (see `rescue::is_exec_refusal`).
+pub(super) const BUDGET_UNREADABLE: &str =
+    "try later: the tree budget could not be read, so no paid run was started";
 
 /// What the tree budget says about an automatic relaunch of a node.
 #[derive(Debug, PartialEq)]
@@ -409,7 +405,8 @@ pub(super) enum BudgetGate {
     Unreadable,
 }
 
-/// [`budget_refusal`] that keeps a database error apart from "permitted".
+/// What the tree budget says about an automatic relaunch of `node_id`, keeping a database error
+/// apart from "permitted". The owner's answer relaunch does not ask: the owner decided.
 pub(super) async fn budget_gate(pool: &SqlitePool, node_id: &str) -> BudgetGate {
     let root: Result<Option<String>, _> =
         sqlx::query_scalar("SELECT root_id FROM work_nodes WHERE id = ?")
@@ -521,14 +518,24 @@ pub async fn relaunch_resumed(state: &AppState, resumed: &store::Resumed) -> Rel
             if run_ended_for_good(pool, &run_id).await.unwrap_or(true) {
                 continue;
             }
-            if let Some(reason) = budget_refusal(pool, &node).await {
-                // The boot does not spend past the tree's limit: the owner is asked once.
-                let question = refusal_question(&node, &reason);
-                if let Err(error) = decisions::park_or_ask(pool, job_id, &node, &question).await {
-                    tracing::warn!(%node, %error, "could not park a node over the tree budget");
+            match budget_gate(pool, &node).await {
+                BudgetGate::Open => {}
+                BudgetGate::Refused(reason) => {
+                    // The boot does not spend past the tree's limit: the owner is asked once.
+                    let question = refusal_question(&node, &reason);
+                    if let Err(error) = decisions::park_or_ask(pool, job_id, &node, &question).await
+                    {
+                        tracing::warn!(%node, %error, "could not park a node over the tree budget");
+                    }
+                    note_skipped(pool, &mut relaunched, &node, reason).await;
+                    continue;
                 }
-                note_skipped(pool, &mut relaunched, &node, reason).await;
-                continue;
+                // Unknown is not permitted: nothing is spent and nothing is parked; a later pass
+                // (or the watchdog) asks again.
+                BudgetGate::Unreadable => {
+                    note_skipped(pool, &mut relaunched, &node, BUDGET_UNREADABLE.to_owned()).await;
+                    continue;
+                }
             }
             let proposed = format!("{RESUME_PREFIX}{run_id}");
             // The sweep may have claimed this dead run first: its key is then ours too.
@@ -1097,16 +1104,9 @@ mod tests {
         assert_eq!(started, 1);
     }
 
-    /// The boot relaunch is automatic, so the tree budget stops it: the node keeps its dead run and
-    /// the owner is asked, once.
-    #[tokio::test]
-    async fn a_resumed_node_at_boot_is_not_relaunched_past_the_budget() {
-        let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
-            Some(Duration::from_secs(60)),
-            Duration::from_secs(600),
-        )
-        .await;
-        let pool = &state.pool;
+    /// A building branch whose `running` node lost its run (72, `interrupted`, $5 spent) to a
+    /// restart, with a stored launch: what the boot relaunch starts again.
+    async fn seed_interrupted_boot_node(pool: &SqlitePool) {
         let mut manifest = Manifest::new(JOB, "feat/relaunch", "Resume it", "C:/nowhere", &[]);
         let mut branch = Branch::new("branch", &["core/src/**".to_owned()], "core", None);
         branch.state = "building".to_owned();
@@ -1163,6 +1163,19 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// The boot relaunch is automatic, so the tree budget stops it: the node keeps its dead run and
+    /// the owner is asked, once.
+    #[tokio::test]
+    async fn a_resumed_node_at_boot_is_not_relaunched_past_the_budget() {
+        let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
+            Some(Duration::from_secs(60)),
+            Duration::from_secs(600),
+        )
+        .await;
+        let pool = &state.pool;
+        seed_interrupted_boot_node(pool).await;
         sqlx::query(
             "INSERT INTO tree_budgets (tree_id, limit_usd, soft_pct, created_at, updated_at) \
              VALUES (?, 1.0, 80.0, ?, ?)",
@@ -1199,6 +1212,54 @@ mod tests {
         assert!(asked[0].to_lowercase().contains("budget"), "{:?}", asked[0]);
         let stored = store::load(pool, JOB).await.unwrap().unwrap();
         assert_eq!(stored.manifest.branches["branch"].state, "parked");
+    }
+
+    /// A budget that could not be read is no permission: the boot starts no paid run, and it is no
+    /// refusal either, so nothing is parked or asked (AC23). A later pass asks again.
+    #[tokio::test]
+    async fn a_resumed_node_at_boot_is_left_alone_when_the_budget_is_unreadable() {
+        let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
+            Some(Duration::from_secs(60)),
+            Duration::from_secs(600),
+        )
+        .await;
+        let pool = &state.pool;
+        seed_interrupted_boot_node(pool).await;
+        // The budget read fails: `permits_next_node` answers `Retry`.
+        sqlx::query("DROP TABLE tree_budgets")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(budget_gate(pool, NODE).await, BudgetGate::Unreadable);
+        let resumed = store::Resumed {
+            jobs: vec![JOB.to_owned()],
+            ..Default::default()
+        };
+
+        let relaunched = relaunch_resumed(&state, &resumed).await;
+
+        assert!(relaunched.started.is_empty(), "{relaunched:?}");
+        assert!(
+            relaunched
+                .skipped
+                .iter()
+                .any(|(node, reason)| node == NODE && reason == BUDGET_UNREADABLE),
+            "{relaunched:?}"
+        );
+        let run: String = sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
+            .bind(NODE)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(run, "72", "no new run was started");
+        let asked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM decisions WHERE node_id = ?")
+            .bind(NODE)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(asked, 0, "nothing is asked on an unreadable budget");
+        let stored = store::load(pool, JOB).await.unwrap().unwrap();
+        assert_eq!(stored.manifest.branches["branch"].state, "building");
     }
 
     #[test]

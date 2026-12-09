@@ -27,7 +27,6 @@ use std::sync::Arc;
 use cli::*;
 use startup::*;
 
-const TOKEN_KEY: &str = "daemon-token";
 /// The mailbox password. An app password, in Credential Manager rather than in
 /// `~/.nucleos/email.yaml`, so the one secret the pillar needs never sits in a file next to the config.
 const EMAIL_PASSWORD_KEY: &str = "email-imap-password";
@@ -312,13 +311,17 @@ async fn daemon_main() -> std::process::ExitCode {
     execution::runner::watch_claude_auth(pool.clone());
     execution::runs::limit_brake::install_pool(pool.clone());
 
-    let token_value = match secrets::daemon_token(
-        secrets::load_secret(TOKEN_KEY),
-        // Only a FIRST start mints: a token already in the store is returned as it is, prefixed or
-        // not, so the shell, the telegram sidecar and every hook holding it keep working.
-        || auth::mint_secret("ctl"),
-        |fresh| secrets::store_secret(TOKEN_KEY, fresh),
-    ) {
+    // Where the token lives (the credential store by default, scoped per data dir; a file under
+    // NUCLEOS_TOKEN_STORE=file) is decided in one place, `token_store`.
+    let token_home = token_store::current();
+    let token_value = match token_home.clone().and_then(|store| {
+        token_store::startup_token(
+            &store,
+            // Only a FIRST start mints: a token already in the store is returned as it is, prefixed
+            // or not, so the shell, the telegram sidecar and every hook holding it keep working.
+            || auth::mint_secret("ctl"),
+        )
+    }) {
         Ok(token) => token,
         Err(sentence) => {
             // Said on stderr as well as in the log: whoever launched a daemon that refuses to
@@ -330,7 +333,9 @@ async fn daemon_main() -> std::process::ExitCode {
             std::process::exit(supervise::EXIT_CREDENTIAL_STORE);
         }
     };
-    tracing::info!("nucleos-core token loaded from the system credential store");
+    if let Ok(store) = &token_home {
+        tracing::info!("nucleos-core token loaded from {}", store.describe());
+    }
 
     // This machine's settings live in the database. `machine_config::root()` (`~/.nucleos/`) is
     // where the one-time import finds the YAML files and where the files not in the database are

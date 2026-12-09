@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use super::driver::{Park, persist};
 use super::engine::apply_transition;
 use super::ladder::{self, Kind, Spent, Step};
-use super::relaunch::{RESOLVE_PREFIX, budget_refusal, relaunch_node};
+use super::relaunch::{BUDGET_UNREADABLE, BudgetGate, RESOLVE_PREFIX, budget_gate, relaunch_node};
 use super::retry::{is_load_reason, is_permanent_spawn_error};
 use super::store::TreeJob;
 use crate::state::AppState;
@@ -156,7 +156,8 @@ pub(super) fn resolve_suffix(integration: &str, reason: &str) -> String {
 
 /// Starts the branch's node again as a resolve-conflict run, inside the tree. `Ok(true)` when it was
 /// started (the branch is `fixing` again); `Ok(false)` when the ladder's attempts are spent, the
-/// tree's budget refuses a paid run, or the node cannot be started: the caller asks the owner.
+/// tree's budget refuses a paid run, or the node cannot be started: the caller asks the owner. A
+/// budget that could not be read is `Err(BUDGET_UNREADABLE)`: nothing started, nothing to ask.
 pub(super) async fn resolve_in_tree(
     state: &AppState,
     job: &mut TreeJob,
@@ -186,8 +187,14 @@ pub(super) async fn resolve_in_tree(
             ..Spent::default()
         },
     );
-    if !matches!(step, Step::Retry { .. }) || budget_refusal(pool, node).await.is_some() {
+    if !matches!(step, Step::Retry { .. }) {
         return Ok(false);
+    }
+    match budget_gate(pool, node).await {
+        BudgetGate::Open => {}
+        BudgetGate::Refused(_) => return Ok(false),
+        // Neither started nor refused: the caller must not ask the owner; a later tick retries.
+        BudgetGate::Unreadable => return Err(BUDGET_UNREADABLE.to_owned()),
     }
     let dead_run: Option<Option<String>> =
         sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
