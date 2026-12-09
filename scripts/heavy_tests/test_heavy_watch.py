@@ -137,9 +137,15 @@ class WatchTests(unittest.TestCase):
         self.assertIsNone(W.exit75_in(100, 540))
         self.assertEqual(W.exit75_in(500, 540), 40)
         self.assertEqual(W.exit75_in(600, 540), 0)
-        # The cap is an assumption: agents wait up to 540 s, other callers up to 3600 s.
-        self.assertEqual(W.waiter_cap({"agent": "main"}), heavy.AGENT_WAIT_MAX_S)
-        self.assertEqual(W.waiter_cap({}), heavy.CALLER_WAIT_MAX_S)
+        # The queue wait is unbounded by default (no cap by age): there is no countdown, and
+        # an opt-in NUCLEOS_HEAVY_WAIT_MAX is the only cap a waiter can be assumed to have.
+        with mock.patch.dict(os.environ):
+            os.environ.pop("NUCLEOS_HEAVY_WAIT_MAX", None)
+            self.assertEqual(W.waiter_cap({"agent": "main"}), float("inf"))
+            self.assertEqual(W.waiter_cap({}), float("inf"))
+            self.assertIsNone(W.exit75_in(10 ** 6, W.waiter_cap({})))
+            os.environ["NUCLEOS_HEAVY_WAIT_MAX"] = "540"
+            self.assertEqual(W.waiter_cap({"agent": "main"}), 540.0)
 
     # ---- queue ---------------------------------------------------------------------
     def test_queue_reason_names_the_token_shortfall(self) -> None:
@@ -310,6 +316,10 @@ class WatchTests(unittest.TestCase):
         self.assertIn("ORPHAN LOCKS", text)
 
     def test_alerts_survive_a_tall_queue(self) -> None:
+        # The wait is unbounded by default: the exit-75 countdown needs an explicit cap.
+        cap_env = mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_WAIT_MAX": "540"})
+        cap_env.start()
+        self.addCleanup(cap_env.stop)
         base = time.time_ns()
         for i in range(40):
             f = self.dir / "queue" / f"1-{base + i}-{os.getpid()}"

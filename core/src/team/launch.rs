@@ -263,13 +263,21 @@ async fn resolve_node_loadout(
     with_tools: bool,
     prompt: &str,
 ) -> (crate::loadout::RunTools, String) {
+    let area = match crate::area::area_of(&state.pool, &agent.id).await {
+        Ok(area) => area,
+        Err(error) => {
+            tracing::warn!(team_run = %run.id, run_id, %error, "could not read the agent's area");
+            None
+        }
+    };
     let loadout = crate::loadout::resolve(
         &state.pool,
         &crate::loadout::LoadoutInput {
             agent: Some(&agent.id),
             team: Some(&run.team_id),
-            // The area block is rendered by `area::block`, not by the generic brief.
-            area: None,
+            // Named so the resolver knows it; the rows themselves are rendered and traced by
+            // `area::block`, never by the generic brief.
+            area: area.as_deref(),
             project: None,
             job: None,
             task_text: prompt,
@@ -483,7 +491,7 @@ pub(super) async fn spawn_agent(
               max_budget_usd: Option<f64>| crate::execution::runner::RunRequest {
             prompt,
             // The RUN's own key, never `state.token`. `auth::TEAM_ROUTES` is what it reaches.
-            env: crate::execution::runs::run_env(&token, run_id, None, capacity),
+            env: crate::execution::runs::run_env(&token, run_id, None, capacity, false),
             // An empty folder of the run's own: no project, so the `PreToolUse` hook may never fire
             // and the route table has to hold alone, but never the daemon's checkout either.
             cwd: seat_dir.clone(),
@@ -1010,6 +1018,169 @@ mod tests {
             error.contains("the zed engine is not available for agents, teams or council"),
             "{error}"
         );
+    }
+
+    async fn state_with_root() -> (AppState, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let state =
+            crate::team::test_support::state_with(std::fs::canonicalize(root.path()).unwrap())
+                .await;
+        (state, root)
+    }
+
+    /// Two teams, `marketing` and `sales`, sharing a director, a copywriter and a researcher.
+    async fn two_teams(state: &AppState) {
+        for id in ["director", "copywriter", "researcher"] {
+            sqlx::query(
+                "INSERT INTO agents
+                     (id, name, speciality, prompt, engine, model, capabilities, created_at,
+                      updated_at)
+                 VALUES (?, ?, 'writes things', 'you write things', 'claude', NULL,
+                         '[\"mcp.nucleos\"]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+        for name in ["Marketing", "Sales"] {
+            create(
+                &state.pool,
+                TeamRequest {
+                    name: name.to_owned(),
+                    mission: "sell the thing".to_owned(),
+                    director_agent_id: "director".to_owned(),
+                    max_rounds: 3,
+                    max_parallel: 2,
+                    budget_usd: None,
+                    max_open_actions: DEFAULT_MAX_OPEN_ACTIONS,
+                    max_live_runs: 1,
+                    grants: Vec::new(),
+                    members: vec!["copywriter".to_owned(), "researcher".to_owned()],
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn started(state: &AppState, team: &str) -> TeamRun {
+        let id = start(state, team, "zanzibar launch", None).await.unwrap();
+        sqlx::query_as(
+            "SELECT id, team_id, request, workspace, state, director_node, director_run_id, round,
+                    next_ordinal, dry_rounds, plan_retries, replanned, outcome, why, created_at,
+                    updated_at, finished_at, trigger_id, parent_id, root_id, depth
+             FROM team_runs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn seed_coding_rule(state: &AppState, title: &str) {
+        sqlx::query(
+            "INSERT INTO knowledge
+               (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at)
+             VALUES ('semantic', 'area', 'coding', 'seed', 'memory', ?, 'do it well', 'active', 0,
+                     '2026-11-30T00:00:00+00:00')",
+        )
+        .bind(title)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    fn pending_item(agent_id: &str) -> TeamItem {
+        TeamItem {
+            ordinal: 1,
+            round: 0,
+            agent_id: agent_id.to_owned(),
+            description: "draft the post".to_owned(),
+            state: "pending".to_owned(),
+            run_id: None,
+            output_path: None,
+        }
+    }
+
+    /// F1: the area belongs to the agent, not to a team.
+    #[tokio::test]
+    async fn an_area_agent_in_two_teams_sees_the_same_lines_and_an_agent_without_one_sees_none() {
+        let (state, _root) = state_with_root().await;
+        two_teams(&state).await;
+        seed_coding_rule(&state, "first rule").await;
+        seed_coding_rule(&state, "second rule").await;
+        crate::area::set_agent_area(&state.pool, "copywriter", Some("coding"))
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        for team in ["marketing", "sales"] {
+            let run = started(&state, team).await;
+            let (prompt, ids) = specialist_prompt_with_area(
+                &state,
+                &run,
+                "the mission",
+                &pending_item("copywriter"),
+            )
+            .await;
+            let lines: Vec<String> = prompt
+                .lines()
+                .filter(|line| line.contains(" rule: do it well"))
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(lines.len(), 2, "{prompt}");
+            seen.push((lines, ids));
+
+            let (other, ids) = specialist_prompt_with_area(
+                &state,
+                &run,
+                "the mission",
+                &pending_item("researcher"),
+            )
+            .await;
+            assert!(!other.contains("do it well") && ids.is_empty(), "{other}");
+        }
+        assert_eq!(seen[0], seen[1]);
+    }
+
+    /// The launch's two writers of `run_knowledge` do not overlap: area rows are traced once.
+    #[tokio::test]
+    async fn the_node_loadout_of_an_area_agent_neither_renders_nor_re_records_area_rows() {
+        let (state, _root) = state_with_root().await;
+        two_teams(&state).await;
+        seed_coding_rule(&state, "zanzibar rule").await;
+        crate::area::set_agent_area(&state.pool, "copywriter", Some("coding"))
+            .await
+            .unwrap();
+        let run = started(&state, "marketing").await;
+        let (prompt, area_ids) =
+            specialist_prompt_with_area(&state, &run, "the mission", &pending_item("copywriter"))
+                .await;
+        assert_eq!(area_ids.len(), 1);
+        let (run_id, _session) = open_run(&state, &run.id, &prompt, false).await.unwrap();
+        crate::area::block::record_shown(&state.pool, run_id, &area_ids)
+            .await
+            .unwrap();
+
+        let agent = crate::agent::get(&state.pool, "copywriter")
+            .await
+            .unwrap()
+            .unwrap();
+        let (_tools, block) =
+            resolve_node_loadout(&state, &run, &agent, run_id, true, &prompt).await;
+
+        assert!(!block.contains("zanzibar rule: do it well"), "{block}");
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM run_knowledge WHERE run_id = ? AND knowledge_id = ?",
+        )
+        .bind(run_id)
+        .bind(area_ids[0])
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 1);
     }
 
     /// E16 F3: a member with no pin falls to `state.runner`, which is agy under `primary_runner: agy`.

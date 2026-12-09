@@ -17,9 +17,9 @@ pub mod claim_gate;
 pub mod migration_gate;
 mod tree_migrations;
 
+pub(crate) use tree_migrations::{delete_refusal, is_tree_branch, steps_for};
 #[cfg(test)]
 pub(crate) use tree_migrations::{implicit_migration_step, seed_tree};
-pub(crate) use tree_migrations::{is_tree_branch, steps_for};
 
 /// The feed kind for a conflict resolution the agent could not produce, or that admission
 /// otherwise refused. Named so it reads as this module's own line among `vcs_request_finished` and

@@ -27,7 +27,7 @@ use super::engine::branch_node_may_close;
 use super::ladder::{self, Kind, Spent, Step};
 use super::model::JOB_TERMINAL_STATE;
 use super::open::{latest_launch, relaunch_node, run_is_live};
-use super::relaunch::{budget_refusal, refusal_question};
+use super::relaunch::{BudgetGate, budget_gate, refusal_question};
 use super::store;
 
 /// A live run with no sign of life for this long has lost its session. Safe to keep short because
@@ -396,15 +396,20 @@ async fn relaunch_orphan(
     leaf: bool,
 ) -> Result<(), String> {
     let pool = &state.pool;
-    if let Some(reason) = budget_refusal(pool, node_id).await {
-        if leaf {
-            return fail_leaf(pool, node_id, &reason).await;
+    match budget_gate(pool, node_id).await {
+        BudgetGate::Open => {}
+        BudgetGate::Refused(reason) => {
+            if leaf {
+                return fail_leaf(pool, node_id, &reason).await;
+            }
+            let question = refusal_question(node_id, &reason);
+            decisions::park_or_ask(pool, job_id, node_id, &question)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(());
         }
-        let question = refusal_question(node_id, &reason);
-        decisions::park_or_ask(pool, job_id, node_id, &question)
-            .await
-            .map_err(|e| e.to_string())?;
-        return Ok(());
+        // An unknown budget starts nothing and parks nothing: the next sweep asks again.
+        BudgetGate::Unreadable => return Ok(()),
     }
     let failures = record_of(pool, node_id)
         .await?
@@ -443,7 +448,7 @@ async fn opened_within(pool: &SqlitePool, node_id: &str, secs: i64) -> bool {
 /// the reason, and the sweep's feed announces it.
 async fn fail_leaf(pool: &SqlitePool, node_id: &str, reason: &str) -> Result<(), String> {
     let now = Utc::now().to_rfc3339();
-    sqlx::query(
+    let changed = sqlx::query(
         "UPDATE work_nodes SET status = 'failed', summary = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status = 'running'",
     )
     .bind(format!("Watchdog: the leaf has no run and could not be started: {reason}"))
@@ -452,8 +457,12 @@ async fn fail_leaf(pool: &SqlitePool, node_id: &str, reason: &str) -> Result<(),
     .bind(node_id)
     .execute(pool)
     .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+    if changed == 1 {
+        crate::work_nodes::journal_daemon_close(pool, node_id).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

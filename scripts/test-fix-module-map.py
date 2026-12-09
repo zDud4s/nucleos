@@ -90,6 +90,28 @@ class SpecRefs(unittest.TestCase):
         row = "| `src/a.rs` | Holds the `F3` key and the `spec` field; routes `/api/x`. |"
         self.assertEqual(rows_of(fm.fix(doc(row))), [row])
 
+    KEPT = [
+        r"runs `find . \( -name x \)` here",
+        "formats with gofmt -w . first",
+        "takes the rest ... and stops",
+        "calls `f()` or () with  two spaces , then ; and : too",
+    ]
+
+    def test_rows_without_a_reference_are_unchanged(self):
+        for case in self.KEPT:
+            with self.subTest(case=case):
+                row = f"| `src/a.rs` | {case}  |"
+                self.assertEqual(fm.strip_spec_refs(row), row)
+
+    def test_only_the_removal_site_is_tidied(self):
+        for case in self.KEPT:
+            for ref in ("(spec `2026-01-01-x`)", "D4", "((D4))"):
+                with self.subTest(case=case, ref=ref):
+                    row = f"| `src/a.rs` | {case} {ref}; {case} {ref} |"
+                    self.assertEqual(fm.strip_spec_refs(row), f"| `src/a.rs` | {case}; {case} |")
+                    row = f"| `src/a.rs` | {ref} {case} |"
+                    self.assertEqual(fm.strip_spec_refs(row), f"| `src/a.rs` | {case} |")
+
     def test_the_key_cell_is_never_edited(self):
         row = "| `src/s3.rs` | plain |"
         self.assertEqual(rows_of(fm.fix(doc(row))), [row])

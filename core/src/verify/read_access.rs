@@ -38,6 +38,33 @@ pub(super) async fn run_reads_tree_gate(
     })
 }
 
+/// Whether a row's caller label is the gate of a tree job the daemon knows. The id range alone does
+/// not tell: other scope labels (`spec_backlog`) share it, so the label is matched against the tree
+/// jobs themselves. It grants nothing here; `POST /verify/status` reports it so that a box holding
+/// a reader to its own worktree can let its repository's tree gate through.
+pub(super) async fn is_tree_gate(pool: &SqlitePool, row_caller: &str) -> bool {
+    let scoped = row_caller
+        .strip_prefix("job:")
+        .and_then(|id| id.parse::<i64>().ok())
+        .is_some_and(|id| id > i64::from(u32::MAX));
+    if !scoped {
+        return false;
+    }
+    let trees: Vec<String> = match sqlx::query_scalar("SELECT id FROM tree_jobs")
+        .fetch_all(pool)
+        .await
+    {
+        Ok(trees) => trees,
+        Err(error) => {
+            tracing::warn!(%error, "could not look up the tree jobs of a gate ticket");
+            return false;
+        }
+    };
+    trees.iter().any(|tree| {
+        Caller::Job(crate::tree_job::landing::scope_caller_id(tree)).label() == row_caller
+    })
+}
+
 /// A finished ticket handed back to the run that asked for it is a verdict that run has seen, so
 /// the daemon does not wake it for that ticket (`seen_at`, read by `verify_wake::deliver`).
 pub(super) async fn mark_seen(pool: &SqlitePool, caller: Caller, ticket: &Ticket) {

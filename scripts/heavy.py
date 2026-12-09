@@ -2,7 +2,7 @@
 """Heavy-command broker: runs one build/test command under a per-machine admission
 scheme and appends one telemetry line per run.
 
-    heavy.py [--prio 0|1|2] [--agent ID] [--kind auto|cargo|node|go] [--] argv...
+    heavy.py [--prio -1|0|1|2] [--agent ID] [--kind auto|cargo|node|go] [--] argv...
     heavy.py status
     heavy.py report [--since YYYY-MM-DD]
     heavy.py hold-worktree [--prio N] [--] argv...
@@ -41,6 +41,49 @@ length of NUCLEOS_HEAVY_DISK_QUEUE (default off). A sample takes NUCLEOS_HEAVY_D
 (default 1.0) and is cached NUCLEOS_HEAVY_DISK_CACHE_S (default 3) in `disk.json`. The head is
 still admitted when nothing is held; the light lane is not gated. NUCLEOS_HEAVY_FAKE_DISK is a
 JSON test hook (e.g. {"busy_pct": 97}). Each run's telemetry also records `write_mb`.
+
+Start marker: the verify executor sets NUCLEOS_START_MARKER (a base path) and NUCLEOS_START_GUARD
+for a unit it runs behind this broker. Each real command (never `hold-worktree`) writes
+`<base>.seen` when it enters the queue and `<base>.started` when it is admitted, just before it
+spawns the command; `.started` is then followed by a wait for the guard file to be gone (the
+executor's warm sweep raises it while it decides about, and removes, the unit's warm dir). Until
+`.started` exists the executor may remove that dir, since nothing of this unit uses it yet. Both
+steps are fail-open: without the variables, or when a file cannot be written, the command runs as
+it always did. See `mark_seen` and `mark_started`.
+
+VIP lane: priority -1 (`--prio -1` or NUCLEOS_HEAVY_PRIO=-1) orders before every other request and
+is never overtaken (aging only lifts down to 0). Its queue file is named `v-<epoch_ns>-<pid>`. At
+the head it gets ONE reserved slot above the ceiling (NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS + 1, never
+more) and ignores the suite cap and the disk-busy rule; the RAM, idle-core and settle checks still
+apply, so a VIP never starves the machine. `status` marks its entries `VIP`.
+
+Auto capacity limits (spec 2026-11-28-limites-auto-capacidade-design; logic in heavy_cost.py
+`auto_*`, shared with the Rust daemon through core/tests/vectors/capacity_auto.json). suite_cap,
+max_jobs, TARGET_SLOTS and CAP_MAX each have a mode, `fixed` (default, behaviour unchanged) or
+`auto`: config.json `<name>_mode` (suite_cap_mode, max_jobs_mode, target_slots_mode,
+cap_max_mode) or env NUCLEOS_HEAVY_<NAME>_MODE. In auto the configured number is the floor and
+the value floats up to a hardware ceiling H following the live slack f. Any failure gives `fixed`.
+`<state dir>/headroom.json`, written atomically (tmp + replace) on each dynamic admission sample
+(at most 1/s per process) and by `heavy.py probe` (one-shot, fail-open, always exit 0):
+  {"v": 1, "ts": <epoch s>, "ram_avail_gb", "ram_total_gb", "logical", "idle_cores",
+   "disk_busy_pct", "disk_queue", "write_mb" (the last three null when unknown),
+   "f": <slack 0..1>, "auto": {<number>: {"H", "f", "fixed", "last_change", "reason"}},
+   "ceiling_suite_cap", "ceiling_max_jobs", "ceiling_target_slots": <int>}
+`ceiling_*` is the controller's current value (>= fixed). A reader treats the file as unreadable,
+and every number as `fixed`, when it is absent, corrupt, lacks a numeric `ts`, or `ts` is older
+than 30 s. The controller state lives next to it in `auto.json` (broker-owned).
+
+NUCLEOS_HEAVY_MIN_FREE_GB (default 30, 0 = off; default 0 when NUCLEOS_HEAVY_TD_ROOT is set):
+free-space floor of the target-dir pool. Before cargo runs in a leased slot, below the floor the
+broker reclaims incremental dirs, then whole free slots (see heavy_disk.py), and builds anyway.
+
+Light lane: while the budget is full, a class that light.json (heavy_cost.build_light) learned as
+small starts without a token, as `light/<pid>`, at most NUCLEOS_HEAVY_LIGHT_MAX (default 2) at
+once, if the live probe has room for it (`light_fits`). Cargo never takes it, except `cargo fmt`
+(static entry); warm runs never do. `go test`/`go vet` and `npx`/`npm exec` vitest/tsc that have
+no qualifying learned entry use a static one (heavy_cost.tool_light_entry); those records carry
+`"tool": true` and count only against their own cap, NUCLEOS_HEAVY_LIGHT_TOOL_MAX (default 2), so
+they never take the places python/fmt steps use.
 
 Standard library only. Never `os.kill(pid, 0)` on Windows: CPython maps it to
 TerminateProcess.
@@ -103,7 +146,7 @@ GDB_FIXED_PATH = r"C:\Projects\mingw64\bin\gdb.exe"
 GDB_DEFAULT_TIMEOUT_S = 120.0
 GDB_MAX_PROCESSES = 6
 
-SUBCOMMANDS = ("status", "report", "hold-worktree", "warm", "idle", "gc", "config")
+SUBCOMMANDS = ("status", "report", "hold-worktree", "warm", "idle", "gc", "config", "probe")
 SWEEP_EVERY_S = 3600.0
 PROGRESS_LEGACY_STALE_S = 86400.0
 TMP_STALE_S = 3600.0
@@ -231,6 +274,11 @@ def _alive_c(pid, ctime=None) -> bool:
 # The mutex dirs this process holds right now; an owner record naming this process for a dir
 # not in here is a leftover of its own (see Mutex._stale).
 _MUTEX_HELD: set[str] = set()
+# Makes "the dir changes" and "_MUTEX_HELD changes" one step for the threads of this process:
+# mkdir+add (acquire), remove+discard (release), and _stale's owner read + set test (with the
+# stale rmtree). Without it a thread could mkdir between another's remove and discard, lose its
+# entry to that discard, and a third thread would call the live mutex its own leftover.
+_HELD_LOCK = threading.RLock()
 
 
 class _NoMutex:
@@ -347,6 +395,10 @@ class Mutex:
         self._trace(row)
 
     def _stale(self) -> bool:
+        with _HELD_LOCK:
+            return self._stale_locked()
+
+    def _stale_locked(self) -> bool:
         try:
             age = time.time() - self.path.stat().st_mtime
         except OSError:
@@ -379,8 +431,9 @@ class Mutex:
                 pass
             return False
         try:
-            if self._stale():
-                shutil.rmtree(self.path, ignore_errors=True)
+            with _HELD_LOCK:  # verdict and removal as one step against this process's threads
+                if self._stale():
+                    shutil.rmtree(self.path, ignore_errors=True)
             return True
         finally:
             shutil.rmtree(brk, ignore_errors=True)
@@ -394,7 +447,9 @@ class Mutex:
         perm_streak = 0
         while True:
             try:
-                self.path.mkdir()
+                with _HELD_LOCK:
+                    self.path.mkdir()
+                    _MUTEX_HELD.add(str(self.path))
                 break
             except (FileExistsError, PermissionError) as exc:
                 # Windows answers a mkdir on a directory whose delete is still pending
@@ -428,7 +483,6 @@ class Mutex:
         self.held = True
         global MUTEX_ACQUIRES
         MUTEX_ACQUIRES += 1
-        _MUTEX_HELD.add(str(self.path))
         hw = _wait_mod()
         if hw is not None:
             try:
@@ -452,8 +506,9 @@ class Mutex:
             self.held = False
             held = time.time() - self.t_held
             self.mark("release")
-            self._remove()
-            _MUTEX_HELD.discard(str(self.path))
+            with _HELD_LOCK:  # no thread may mkdir between the removal and the discard
+                self._remove()
+                _MUTEX_HELD.discard(str(self.path))
             if self._boost is not None:
                 hw = _wait_mod()
                 if hw is not None:
@@ -766,14 +821,15 @@ def capacity() -> int:
 
 
 def wait_max_s(opt, agent) -> float:
-    """--wait-max > NUCLEOS_HEAVY_WAIT_MAX > 540 s with an agent, 3600 s without."""
+    """--wait-max > NUCLEOS_HEAVY_WAIT_MAX > unbounded (inf). AGENT_WAIT_MAX_S and
+    CALLER_WAIT_MAX_S stay as constants for importers; they are no longer the default cap."""
     for raw in (opt, os.environ.get("NUCLEOS_HEAVY_WAIT_MAX")):
         try:
             if raw not in (None, "") and float(raw) > 0:
                 return float(raw)
         except ValueError:
             pass
-    return AGENT_WAIT_MAX_S if agent else CALLER_WAIT_MAX_S
+    return float("inf")
 
 
 def _unlink(path: Path) -> None:
@@ -829,16 +885,37 @@ def _epoch_ns(path: Path) -> int:
         return 0
 
 
+VIP_PRIO = -1  # the VIP lane: orders before everything, never aged, see the module docs
+VIP_TAG = "v"  # its queue-file-name prefix: a bare "-1" would be eaten by the split on "-"
+
+
+def _prio_tag(prio) -> str:
+    """The `<prio>` part of a `<prio>-<epoch_ns>-<pid>` queue file name."""
+    return VIP_TAG if prio == VIP_PRIO else str(prio)
+
+
+def _prio_label(prio: int) -> str:
+    """`prio=N`, or `prio=VIP` for the VIP lane, as `status` shows it."""
+    return "prio=VIP" if prio == VIP_PRIO else f"prio={prio}"
+
+
 def _wkey(path: Path) -> tuple[int, int]:
     """(priority, arrival) encoded in a `<prio>-<epoch_ns>-<pid>` file name."""
-    try:
-        prio = int(path.name.split("-")[0])
-    except (IndexError, ValueError):
-        prio = 1
+    head = path.name.split("-")[0]
+    if head == VIP_TAG:
+        prio = VIP_PRIO
+    else:
+        try:
+            prio = int(head)
+        except ValueError:
+            prio = 1
     return prio, _epoch_ns(path)
 
 
 LOCK_AGE_STEP_S = 600.0  # a worktree-lock waiter gains one priority level per step waited
+
+
+QUEUE_AGE_STEP_S = 600.0  # an admission-queue waiter gains one priority level per step waited
 
 
 def _wkey_aged(path: Path, now_ns: int | None = None) -> tuple[int, int]:
@@ -887,8 +964,48 @@ def _effective_prios(state: Path, items: list[tuple[Path, dict]], alive=None
 def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, alive=None
                  ) -> list[tuple[Path, dict]]:
     eff = _effective_prios(state, items, alive) if state is not None else {}
-    return sorted(items, key=lambda it: (
-        eff.get(it[0].name, _int_prio(it[1].get("prio"))), _epoch_ns(it[0])))
+    try:  # not `_env_float`: it reads "0" as unset, and 0 must turn aging off
+        step = float(os.environ.get("NUCLEOS_HEAVY_QUEUE_AGE_S", ""))
+    except ValueError:
+        step = QUEUE_AGE_STEP_S
+    now = time.time_ns()  # once per call, so every entry is aged against the same instant
+
+    def base(it: tuple[Path, dict]) -> tuple[int, int]:
+        prio = eff.get(it[0].name, _int_prio(it[1].get("prio")))
+        arrival = _epoch_ns(it[0])
+        # Aging comes after priority inheritance: the lifted priority is what ages.
+        if step > 0 and arrival > 0 and prio > 0:
+            prio = max(0, prio - int(max(0, now - arrival) / 1e9 // step))
+        return prio, arrival
+
+    # Round-robin across trees: inside one effective priority, an entry's rank is its position
+    # among its own tree's entries (by arrival), so trees alternate and none can monopolise.
+    keyed = {id(it): base(it) for it in items}
+    rank: dict[int, int] = {}
+    seen: dict[tuple, int] = {}
+    for it in sorted(items, key=lambda i: (keyed[id(i)], i[0].name)):
+        grp = (keyed[id(it)][0], _tree_key(it[1]))
+        rank[id(it)] = seen.get(grp, 0)
+        seen[grp] = rank[id(it)] + 1
+    return sorted(items, key=lambda it: (keyed[id(it)][0], rank[id(it)], keyed[id(it)][1]))
+
+
+def _tree_key(rec: dict) -> str | None:
+    """The tree a queue record belongs to: its tree id when it has one, else its worktree
+    path cut at `.claude/worktrees/<name>`, else None (one shared group)."""
+    tree = rec.get("tree")
+    if tree:
+        return str(tree)
+    wt = rec.get("worktree")
+    if not wt:
+        return None
+    norm = str(wt).replace("\\", "/").rstrip("/")
+    marker = "/.claude/worktrees/"
+    i = norm.find(marker)
+    if i >= 0:
+        rest = norm[i + len(marker):].split("/", 1)[0]
+        return "wt:" + norm[: i + len(marker)] + rest
+    return "wt:" + norm
 
 
 def _disk_sample(hc, directory: Path, force: bool = False) -> dict | None:
@@ -960,6 +1077,22 @@ def _write_shared_probe(directory: Path, p: dict, ts: float | None = None) -> No
             tmp.unlink()
         except OSError:
             pass
+
+
+_LAST_SNAPSHOT = [0.0]
+
+
+def _auto_snapshot(hc, directory: Path, p: dict, dk: dict | None, force: bool = False):
+    """Write headroom.json (and advance the auto controllers) from one sample, at most once a
+    second per process unless `force`. Fail-open: returns the snapshot or None."""
+    try:
+        now = time.time()
+        if not force and now - _LAST_SNAPSHOT[0] < _env_float("NUCLEOS_HEAVY_SNAPSHOT_MIN_S", 1.0):
+            return None
+        _LAST_SNAPSHOT[0] = now
+        return hc.auto_tick(directory, p, dk)
+    except Exception:
+        return None
 
 
 def _poll_probe(hc, directory: Path, was_head: bool) -> tuple[dict | None, bool]:
@@ -1049,7 +1182,8 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
                                          suites_held=hc.held_suites(reserve),
                                          reserved_mb=hc.held_reserved_mb(reserve),
                                          head_pred_mem_mb=r.get("pred_mem_mb"),
-                                         head_pred_cores=r.get("pred_cores"))
+                                         head_pred_cores=r.get("pred_cores"),
+                                         vip=_int_prio(r.get("prio")) == VIP_PRIO)
             except Exception:
                 break
             if not ok:
@@ -1168,7 +1302,8 @@ def _bypass_head(hc, order: list, held_ents: list, pr: dict | None, dk: dict | N
             held_pred_cores=hc.held_pred_cores(held_ents), head_cls=head.get("cls"),
             reserved_mb=hc.held_reserved_mb(held_ents),
             head_pred_mem_mb=head.get("pred_mem_mb"), head_pred_cores=head.get("pred_cores"),
-            suspended=hc.any_suspended(held_ents))
+            suspended=hc.any_suspended(held_ents),
+            vip=_int_prio(head.get("prio")) == VIP_PRIO)
         ceiling = hc.dynamic_max_jobs(pr)
         ok, adm = hc.dynamic_fit(len(recs), pr, since, ceiling, static_fit, disk=dk,
                                  suites_held=hc.held_suites(held_ents), **common)
@@ -1289,7 +1424,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
     me = os.getpid()
     poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
     t0 = time.time()
-    qfile = queue_dir / f"{rec['prio']}-{arrival_ns or time.time_ns()}-{me}"
+    qfile = queue_dir / f"{_prio_tag(rec['prio'])}-{arrival_ns or time.time_ns()}-{me}"
     queued = False
     last_report = t0
     denials = DenialLog(directory)
@@ -1382,6 +1517,8 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
             pr, probed = (_poll_probe(hc, directory, last_pos <= 1 or cand) if dyn and need
                           else (None, False))
             dk = (_disk_sample(hc, directory, force=lqueued > 1) if probed else None)
+            if probed and pr is not None:
+                _auto_snapshot(hc, directory, pr, dk)
             with (Mutex(directory) if need else _NoMutex()) as mx:
               if need:
                 q_ents = _entries(queue_dir, alive=_alive_c)
@@ -1469,7 +1606,8 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                     reserved_mb=hc.held_reserved_mb(held_ents),
                                     head_pred_mem_mb=rec.get("pred_mem_mb"),
                                     head_pred_cores=rec.get("pred_cores"),
-                                    suspended=hc.any_suspended(held_ents))
+                                    suspended=hc.any_suspended(held_ents),
+                                    vip=_int_prio(rec.get("prio")) == VIP_PRIO)
                                 if bp is not None and isinstance(adm, dict):
                                     adm["bypass_of"] = bp  # the head this admission went ahead of
                                 if (not fit and position == 1 and isinstance(adm, dict)
@@ -1689,8 +1827,9 @@ _FMT_LIGHT_ENTRY = {"n": 0, "mem_mb": 300.0, "run_s": 10.0, "cores": 1.0, "light
 def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: str,
                    warm: bool) -> bool:
     """Start a proven-small class without a token while the budget is full. On True the run
-    is registered in `light/<pid>` (counted against NUCLEOS_HEAVY_LIGHT_MAX, reaped like any
-    holder) and the caller must `release_light` when it ends. Never raises: any doubt is False,
+    is registered in `light/<pid>` (counted against NUCLEOS_HEAVY_LIGHT_MAX, or
+    NUCLEOS_HEAVY_LIGHT_TOOL_MAX for a static go/npx entry; reaped like any holder) and the
+    caller must `release_light` when it ends. Never raises: any doubt is False,
     which leaves the request in the ordinary queue. The light lane is not disk-gated: it only
     runs proven-small, non-build classes, which write little."""
     try:
@@ -1710,6 +1849,10 @@ def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: s
         entry = hc.light_entry(hc.load_light(directory), cls)
         if entry is None and fmt:
             entry = dict(_FMT_LIGHT_ENTRY)  # nothing learned yet: rustfmt is small by nature
+        # go/npx with no qualifying learned entry: a static one, under its own cap (tool runs).
+        tool = entry is None and not fmt and hc.tool_light_entry(cls) is not None
+        if tool:
+            entry = hc.tool_light_entry(cls)
         if entry is None:
             return False
         p = hc.probe()
@@ -1722,10 +1865,14 @@ def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: s
         light_dir = directory / "light"
         with Mutex(directory):
             light_dir.mkdir(parents=True, exist_ok=True)
-            if len(_entries(light_dir)) >= hc.light_max():
+            runs = _entries(light_dir)
+            n_tool = sum(1 for _, r in runs if r.get("tool"))
+            if (n_tool >= hc.light_tool_max() if tool
+                    else len(runs) - n_tool >= hc.light_max()):
                 return False
             (light_dir / str(os.getpid())).write_text(
-                json.dumps({"pid": os.getpid(), "ctime": rec.get("ctime"), "cls": cls}),
+                json.dumps({"pid": os.getpid(), "ctime": rec.get("ctime"), "cls": cls,
+                            "tool": tool}),
                 encoding="utf-8")
         return True
     except Exception:
@@ -1850,7 +1997,7 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
     poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
     t0 = time.time()
     arrival = time.time_ns()
-    wfile = wdir / f"{rec['prio']}-{arrival}-{me}"
+    wfile = wdir / f"{_prio_tag(rec['prio'])}-{arrival}-{me}"
     mine = (int(rec["prio"]), arrival)
     queued = False
     queued_reaped = False
@@ -2022,12 +2169,17 @@ def release_lock(directory: Path, h: str):
         return wrec["pid"], wrec.get("ctime"), not wrec.get("hold")
 
 
-def await_successor(directory: Path, succ, limit: float = 2.0) -> None:
+def await_successor(directory: Path, succ, limit: float | None = None) -> None:
     """Keep the token until the lock's new owner is in the machine queue (or holds a token),
-    so a request that was already queued cannot slip in between the two."""
+    so a request that was already queued cannot slip in between the two. The wait is bounded
+    (NUCLEOS_HEAVY_SUCCESSOR_WAIT_S, default 10 s): a successor on a loaded machine can need
+    more than the old 2 s to wake, poll and enqueue, and a shorter bound let an already-queued
+    lower-priority request take the token first (ticket #648)."""
     if not succ or not succ[2]:
         return
     pid, ctime, _ = succ
+    if limit is None:
+        limit = _env_float("NUCLEOS_HEAVY_SUCCESSOR_WAIT_S", 10.0)
     end = time.time() + limit
     queue_dir = directory / "queue"
     while time.time() < end:
@@ -3247,6 +3399,97 @@ def apply_cargo_jobs(env: dict | None, argv: list[str], pred_cores,
         return None
 
 
+def apply_test_threads(env: dict | None, cls, logical: int, suites_held: int) -> int | None:
+    """Give a full-suite child its share of the CPUs through the environment: NEXTEST_TEST_THREADS
+    and RUST_TEST_THREADS = max(2, logical // suites_held), plus NUCLEOS_HEAVY_CPU_SHARE for the
+    record. A variable already in `env` is never overridden; NUCLEOS_HEAVY_CPU_SHARE=0 turns the
+    whole thing off. Returns the share, or None when nothing was set. Never raises."""
+    try:
+        if env is None:
+            return None
+        hc = _cost_mod()
+        if hc is None or not hc.is_suite_class(cls):
+            return None
+        if env.get("NUCLEOS_HEAVY_CPU_SHARE") == "0" or os.environ.get("NUCLEOS_HEAVY_CPU_SHARE") == "0":
+            return None
+        n = int(hc.cpu_share(logical, suites_held))
+        for k in ("NEXTEST_TEST_THREADS", "RUST_TEST_THREADS"):
+            if not env.get(k):
+                env[k] = str(n)
+        env.setdefault("NUCLEOS_HEAVY_CPU_SHARE", str(n))
+        return n
+    except Exception:
+        return None
+
+
+SCCACHE_DEFAULT_PORT = "4226"  # sccache's own default, pinned so every job meets one server
+
+
+def pin_sccache_env(env: dict) -> dict:
+    """Make every cargo child talk to ONE sccache server with ONE cache. The server is per port
+    and takes its dir/size from whichever client starts it first, so jobs that differ in these
+    vars (or in the user env they inherit) split the cache. Existing values win (override).
+
+    CARGO_INCREMENTAL=0: the dev profile compiles workspace members incrementally, and sccache
+    refuses every incremental compile (`CannotCache(incremental)` in its log, measured
+    2026-12-09 for nucleos_base). With it off the members become cacheable across target dirs.
+    The value is a constant, so it is byte-identical in every worktree.
+    Edits env in place and returns it."""
+    env.setdefault("SCCACHE_DIR", str(_dev_home() / "sccache"))
+    env.setdefault("SCCACHE_CACHE_SIZE", "10G")
+    env.setdefault("SCCACHE_SERVER_PORT", SCCACHE_DEFAULT_PORT)
+    env.setdefault("CARGO_INCREMENTAL", "0")
+    return env
+
+
+def _sccache_exe(env: dict) -> str | None:
+    wrapper = env.get("RUSTC_WRAPPER") or ""
+    if wrapper and "sccache" in os.path.basename(wrapper).lower() and os.path.exists(wrapper):
+        return wrapper
+    return shutil.which("sccache", path=env.get("PATH"))
+
+
+def sccache_counters(env: dict, timeout: float = 5.0) -> dict | None:
+    """Server-wide hit/miss/non-cacheable totals from `sccache --show-stats`, or None on any
+    failure (no sccache, timeout, bad JSON). Best effort: it must never fail a job."""
+    try:
+        exe = _sccache_exe(env)
+        if not exe:
+            return None
+        out = subprocess.run([exe, "--show-stats", "--stats-format=json"], env=env,
+                             capture_output=True, timeout=timeout)
+        if out.returncode != 0:
+            return None
+        return parse_sccache_stats(out.stdout.decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def parse_sccache_stats(text: str) -> dict | None:
+    try:
+        st = json.loads(text)
+        st = st.get("stats", st)
+
+        def total(v) -> int:
+            if isinstance(v, dict):
+                return sum(int(x) for x in (v.get("counts") or {}).values())
+            return int(v or 0)
+
+        return {"hits": total(st.get("cache_hits")), "misses": total(st.get("cache_misses")),
+                "noncacheable": int(st.get("requests_not_cacheable") or 0)}
+    except Exception:
+        return None
+
+
+def sccache_delta(before: dict | None, after: dict | None) -> dict:
+    """Row fields for the counter change across one job. The server is shared, so with
+    concurrent jobs the delta also holds their requests: read it as a per-window aggregate."""
+    if not before or not after:
+        return {}
+    return {f"sccache_{k}": max(0, after[k] - before[k])
+            for k in ("hits", "misses", "noncacheable")}
+
+
 def sanitize_cargo_env(env: dict, home: str | None = None) -> dict:
     """Neutralise stale toolchain paths a cargo child would inherit: a `-B <dir>` link arg
     (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, or rustflags in $CARGO_HOME/config.toml) naming a
@@ -3422,6 +3665,25 @@ def _rehome(value: str, own: str) -> tuple[str, bool]:
     return _PROFILE_PATH_RE.sub(sub, value), changed
 
 
+REPRO_LINK_ARG = "link-arg=-Wl,--no-insert-timestamp"
+
+
+def with_reproducible_link(flags: list, triple: str) -> list:
+    """`flags` plus `-C link-arg=-Wl,--no-insert-timestamp` for a windows-gnu triple.
+
+    Why: sccache cannot cache proc-macro crates, so each target dir links its own proc-macro
+    DLL. The MinGW linker stamps the build time into the PE header (TimeDateStamp, offset 128
+    here). Measured 2026-12-09: serde_derive's DLL in three target dirs differed in that ONE
+    byte. sccache hashes every `--extern` file, so all crates that use a proc-macro
+    (serde, tokio, sqlx, ...: 53 of 303 units for nucleos-base) missed in every new target
+    dir. Without the stamp the DLL is byte-identical. Same flag as in .cargo/config.toml.
+    Returns a new list. Other triples, or a flag already present, are left as they were."""
+    flags = list(flags)
+    if "windows-gnu" in triple and REPRO_LINK_ARG not in flags:
+        flags += ["-C", REPRO_LINK_ARG]
+    return flags
+
+
 def foreign_profile_env(environ, config_path=None) -> dict:
     """Env overrides for a user-level cargo config that names ANOTHER user's profile.
 
@@ -3447,7 +3709,7 @@ def foreign_profile_env(environ, config_path=None) -> dict:
             if changed:
                 out["CARGO_BUILD_RUSTC_WRAPPER"] = new if Path(new).is_file() else ""
         if not any(k in environ for k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")):
-            for tbl in (cfg.get("target") or {}).values():
+            for triple, tbl in (cfg.get("target") or {}).items():
                 flags = tbl.get("rustflags") if isinstance(tbl, dict) else None
                 if isinstance(flags, str):
                     flags = flags.split()
@@ -3455,7 +3717,10 @@ def foreign_profile_env(environ, config_path=None) -> dict:
                     continue
                 fixed = [_rehome(str(f), own) for f in flags]
                 if any(c for _, c in fixed):
-                    out["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(f for f, _ in fixed)
+                    # This env var replaces every config tier's rustflags, the repo's
+                    # .cargo/config.toml included, so it must carry the repo's flag too.
+                    flags = with_reproducible_link([f for f, _ in fixed], str(triple))
+                    out["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
                     break
         return out
     except Exception:
@@ -3607,6 +3872,41 @@ def _own_target_dir_config(argv: list[str], root: str, cwd: str | None) -> bool:
             return False
 
 
+MIN_FREE_GB_DEFAULT = 20.0  # gate_seed.py seeds from 10 GB; a debug build needs more headroom
+
+
+def disk_floor_check(argv: list[str], root: str | None = None) -> str | None:
+    """Free-disk preflight (#680): a cargo build/test job whose target dir sits on a drive with
+    less than NUCLEOS_HEAVY_MIN_FREE_GB (default 20, 0 = off) free must not start: it died
+    half-way with os error 112 / Errno 28 and corrupted the broker's own writes. Returns the
+    one-line refusal, or None. NUCLEOS_HEAVY_FAKE_FREE_GB fakes the free space (tests). Fails
+    open: a drive that cannot be measured never blocks."""
+    try:
+        if not _is_cargo(argv) or _cargo_subcommand(argv) in _NO_TD_SUBCOMMANDS:
+            return None
+        raw = os.environ.get("NUCLEOS_HEAVY_MIN_FREE_GB")
+        floor = float(raw) if raw not in (None, "") else MIN_FREE_GB_DEFAULT
+        if floor <= 0:
+            return None
+        flagged = _flag_values(_cargo_args(argv), "--target-dir")
+        td = ((flagged[-1] if flagged else None) or os.environ.get("CARGO_TARGET_DIR")
+              or os.environ.get("CARGO_BUILD_TARGET_DIR")
+              or injected_target_dir(argv, root or os.getcwd()) or os.getcwd())
+        probe = Path(td).absolute()
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        fake = os.environ.get("NUCLEOS_HEAVY_FAKE_FREE_GB")
+        free = float(fake) if fake else shutil.disk_usage(str(probe)).free / 1024 ** 3
+        if free >= floor:
+            return None
+        drive = probe.drive or str(probe)
+        return (f"heavy: only {free:.1f} GB free on {drive} (target dir {td}), below the "
+                f"{floor:g} GB floor; nothing was compiled - free space or set "
+                "NUCLEOS_HEAVY_MIN_FREE_GB (0 = off)")
+    except Exception:
+        return None
+
+
 def injected_target_dir(argv: list[str], root: str, cwd: str | None = None) -> str | None:
     """Whether a cargo child that named no target dir gets one from the broker's pool: the
     root the pool dirs live in when it does, else None. WHICH pool dir is decided by a lease
@@ -3636,17 +3936,50 @@ def injected_target_dir(argv: list[str], root: str, cwd: str | None = None) -> s
 # in the broker's state dir, never under the td root.
 
 
-def target_slots() -> int:
+def _derived_slots() -> int:
     try:
-        return max(1, int(os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS") or 4))
-    except ValueError:
+        return int(_cost_mod().derived_target_slots(os.cpu_count() or 1))
+    except Exception:
         return 4
 
 
+def _auto_value(name: str, fixed: int) -> tuple[int, dict | None]:
+    """(effective value, info) of an auto number: `fixed` when its mode is fixed or anything
+    fails (see heavy_cost.auto_effective)."""
+    try:
+        hc = _cost_mod()
+        if hc is not None:
+            return hc.auto_effective(name, fixed, state_dir())
+    except Exception:
+        pass
+    return fixed, None
+
+
+def target_slots_fixed() -> int:
+    try:
+        return max(1, int(os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS") or _derived_slots()))
+    except ValueError:
+        return _derived_slots()
+
+
+def target_slots() -> int:
+    """Pool slots in use: the fixed count (NUCLEOS_HEAVY_TARGET_SLOTS, default derived), or in
+    mode `auto` (config `target_slots_mode` / NUCLEOS_HEAVY_TARGET_SLOTS_MODE) the live value,
+    never below the fixed count, its ceiling H(max_jobs)."""
+    return _auto_value("target_slots", target_slots_fixed())[0]
+
+
 def target_slots_source() -> str:
-    """Where `target_slots()` read its value: `default` or `env NUCLEOS_HEAVY_TARGET_SLOTS=<raw>`."""
+    """Where `target_slots()` read its value: `derived` (from the CPU count) or
+    `env NUCLEOS_HEAVY_TARGET_SLOTS=<raw>`."""
     raw = os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS")
-    return f"env NUCLEOS_HEAVY_TARGET_SLOTS={raw}" if raw else "default"
+    if raw:
+        try:
+            int(raw)
+            return f"env NUCLEOS_HEAVY_TARGET_SLOTS={raw}"
+        except ValueError:
+            pass
+    return "derived"
 
 
 def _wait_split(wait_token: float, wait_slot: float) -> dict:
@@ -4034,6 +4367,19 @@ def registry_write(directory: Path, target_dir: str, fingerprint: str, worktree:
     os.replace(tmp, path)
 
 
+def _ensure_disk_floor(directory: Path, lease) -> None:
+    """Reclaim pool disk below the free-space floor (heavy_disk.py). Fail-open."""
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import heavy_disk  # type: ignore
+
+        heavy_disk.ensure_floor(directory, lease, globals())
+    except Exception as exc:
+        sys.stderr.write(f"heavy: disk floor check skipped: {exc}\n")
+
+
 def registry_forget(directory: Path, target_dir: str) -> None:
     try:
         _td_path(directory, target_dir).unlink()
@@ -4217,7 +4563,7 @@ def _append_whole_nt(path: Path, data: bytes) -> bool:
 
 def _int_prio(value, default=1) -> int:
     try:
-        return max(0, min(WARM_PRIO, int(value)))
+        return max(VIP_PRIO, min(WARM_PRIO, int(value)))
     except (TypeError, ValueError):
         return default
 
@@ -4282,7 +4628,20 @@ def cap_prefix() -> str:
 
 
 def cap_max() -> int:
-    """Most concurrent brokers one prefix may have in flight; 0 turns the cap off."""
+    """Most concurrent brokers one prefix may have in flight; 0 turns the cap off. In mode `auto`
+    (config `cap_max_mode` / NUCLEOS_HEAVY_CAP_MAX_MODE) it follows the effective suite_cap - 1,
+    never below the fixed value: the last suite place stays free for the gate."""
+    fx = cap_max_fixed()
+    try:
+        hc = _cost_mod()
+        if fx > 0 and hc is not None and hc.auto_mode("cap_max") == "auto":
+            return max(fx, hc.suite_cap() - 1)
+    except Exception:
+        pass
+    return fx
+
+
+def cap_max_fixed() -> int:
     try:
         return max(0, int(os.environ.get("NUCLEOS_HEAVY_CAP_MAX", DEFAULT_CAP_MAX)))
     except ValueError:
@@ -4372,6 +4731,84 @@ def _broker_run(args: list[str], held: bool = False) -> int:
         time.sleep(_env_float("NUCLEOS_HEAVY_POLL_S", 0.5))
 
 
+START_MARKER_ENV = "NUCLEOS_START_MARKER"
+START_GUARD_ENV = "NUCLEOS_START_GUARD"
+# How long an admitted command waits for the executor's removal guard to drop before it spawns
+# anyway (NUCLEOS_START_GUARD_WAIT_S). The guard only outlives a removal that is still running.
+START_GUARD_WAIT_S = 1800.0
+
+
+def _touch(path: str) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o644))
+
+
+def mark_seen(held: bool = False) -> None:
+    """Tell the verify executor this command is queued: `<NUCLEOS_START_MARKER>.seen`. Until the
+    command is admitted nothing of it uses the unit's warm dir, so the executor may remove it. A
+    session that only holds the worktree (`hold-worktree`) is not a command and writes nothing.
+    Fail-open: no variable or no write means the executor keeps the dir pinned, as before."""
+    base = os.environ.get(START_MARKER_ENV)
+    if held or not base:
+        return
+    try:
+        _touch(base + ".seen")
+    except Exception:
+        pass
+
+
+def _guard_up(guard: str) -> bool:
+    """The executor's sweep is still deciding about, or removing, the warm dir: the guard file
+    exists and the process that raised it is alive. The content is `<pid>` or `<pid> <creation
+    time>`; with a creation time a reused pid is not the daemon. A guard a dead daemon left behind
+    does not count."""
+    if not os.path.exists(guard):
+        return False
+    try:
+        parts = Path(guard).read_text().split()
+        pid = int(parts[0])
+        ctime = int(parts[1]) if len(parts) > 1 else None
+    except (OSError, ValueError, IndexError):
+        return True  # being written or deleted right now: assume it is up
+    return is_alive(pid, ctime)
+
+
+def mark_started(held: bool = False) -> int | None:
+    """Tell the verify executor this command is admitted, before it spawns anything: create
+    `<NUCLEOS_START_MARKER>.started`, THEN wait while the removal guard exists. The sweep creates
+    the guard and THEN looks for `.started`, so whichever file is created second sees the other:
+    either the sweep keeps the dir, or this call returns only after the sweep finished with it
+    (the command then recreates what it needs). Fail-open: when `.started` cannot be written the
+    `.seen` mark is withdrawn, so the executor keeps the dir pinned rather than think it queued.
+    Returns None to go on and spawn, or EXIT_QUEUE_TIMEOUT (retry) when the command must not run:
+    the guard is still up at the deadline, or neither marker could be written or withdrawn."""
+    base = os.environ.get(START_MARKER_ENV)
+    if held or not base:
+        return None
+    try:
+        _touch(base + ".started")
+    except Exception:
+        try:
+            os.unlink(base + ".seen")
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return EXIT_QUEUE_TIMEOUT  # still looks queued, and would run under a removal
+        return None
+    guard = os.environ.get(START_GUARD_ENV)
+    if not guard:
+        return None
+    try:
+        deadline = time.time() + _env_float("NUCLEOS_START_GUARD_WAIT_S", START_GUARD_WAIT_S)
+        while time.time() < deadline and _guard_up(guard):
+            time.sleep(0.05)
+        if _guard_up(guard):
+            return EXIT_QUEUE_TIMEOUT
+    except Exception:
+        pass
+    return None
+
+
 def _spawn_failed(argv: list[str], exc: BaseException) -> int:
     """Report that the wrapped program could not be started; the caller returns the code."""
     sys.stderr.write(f"{SPAWN_FAILED_MARKER}{argv[0]}: {exc}\n")
@@ -4384,10 +4821,17 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     if not argv:
         sys.stderr.write("heavy: no command given\n")
         return 2
+    refusal = disk_floor_check(argv)
+    if refusal:
+        sys.stderr.write(refusal + "\n")
+        return EXIT_QUEUE_TIMEOUT  # transient: the gate requeues the unit instead of failing it
     env = None
     warm = os.environ.get("NUCLEOS_HEAVY_WARM") == "1"
 
     if os.environ.get("NUCLEOS_HEAVY") == "0":
+        stop = mark_started(held)
+        if stop is not None:
+            return stop
         try:
             code, _ = run_child(argv, env, None)
         except OSError as exc:
@@ -4410,6 +4854,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     light = False  # admitted through the light lane (light/<pid>, no token)
     lease = None  # (k, slot dir, previous owner) of a leased target-dir pool slot
     root = None
+    mark_seen(held)
     try:
         if held:
             # hold-worktree: the session's priority is --prio, default 0 (never the env's).
@@ -4444,6 +4889,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         rec = {
             "pid": os.getpid(), "ctime": ctime, "weight": weight, "prio": prio,
             "agent": agent, "worktree": os.getcwd(), "argv": argv,
+            "tree": os.environ.get("NUCLEOS_TREE_ID") or None,
         }
         # Claude Code exports its session id to every command it runs; heavy_watch turns it
         # into the session's title. Absent for a terminal, the daemon's own gates, CI.
@@ -4689,6 +5135,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             try:
                 prepare_slot(directory, lease, wt, cargo_argv[0] if cargo_argv else "cargo",
                              os.getcwd(), cargo_argv or argv)
+                _ensure_disk_floor(directory, lease)
                 inject = lease[1]
                 if crate is not None and not nested and not held and (
                         fp is None or fp[1] != _real(inject)):
@@ -4718,6 +5165,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 run_argv = moved[0]
                 for k in moved[1]:
                     stripped[k] = env.pop(k)
+        if env is not None:
+            pin_sccache_env(env)  # one server, one cache for every job (also a wrapper's cargo)
         if env is not None and _is_cargo(argv):
             env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
         ff = _failfirst_plan(argv, run_argv, directory)
@@ -4772,6 +5221,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             env.update(stripped)  # the fallback re-runs the original argv: give back the dirs
         had_token = bool(holding)  # _release_all hands it back; the row says what it WAS
         _release_all(directory, lock_hash, holding, lease)
+        stop = mark_started(held)
+        if stop is not None:
+            return stop
         try:
             code, stats = run_child(argv, env, None)
         except OSError as exc2:
@@ -4788,6 +5240,10 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         }, _safe_state_dir())
         return code
 
+    stop = mark_started(held)  # admitted: the unit's warm dir is in use from here on
+    if stop is not None:
+        _release_all(directory, lock_hash, holding, lease)
+        return stop
     t_run = time.time()
     drop_at: list[float] = []
     try:
@@ -4809,6 +5265,17 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             if cj is not None:
                 held_extra = {"cargo_jobs": cj}
                 row["cargo_jobs"] = cj
+            try:
+                hc_t = _cost_mod()
+                if hc_t is not None and hc_t.is_suite_class(rec.get("cls")):
+                    n_suites = hc_t.held_suites(_entries(directory / "held", reap=False))
+                    share = apply_test_threads(env, rec.get("cls"), hc_t.logical_of(None),
+                                               n_suites)
+                    if share is not None:
+                        row["cpu_share"] = share
+            except Exception:
+                pass  # fail-open: no share, the child runs as before
+        sc_before = sccache_counters(env) if env is not None and _is_cargo(argv) else None
         code, stats = run_child(run_argv, env, job, low=warm,
                                 progress=directory / "progress" / str(os.getpid()),
                                 yield_check=yield_check, on_test_phase=on_test_phase,
@@ -4821,6 +5288,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     except BaseException:
         _release_all(directory, lock_hash, holding, lease)
         raise
+    if sc_before is not None:
+        row.update(sccache_delta(sc_before, sccache_counters(env)))
     stalled = bool(stats.get("stalled"))
     pressure = bool(stats.get("pressure")) and not stalled
     preempted = bool(stats.get("preempted")) and not stalled
@@ -4869,8 +5338,11 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         row.pop("cls", None)
     # Register and log BEFORE releasing: the lock's next owner reads the registry the moment
     # it holds the lock, and must see what this run just built.
-    if fp is not None:
-        _record_fingerprint(directory, fp, root, code, stats)
+    try:
+        if fp is not None:
+            _record_fingerprint(directory, fp, root, code, stats)
+    except Exception as exc:  # a full disk must never change the job's exit code
+        sys.stderr.write(f"heavy: could not record the fingerprint: {exc}\n")
     append_log(row, directory)
     _release_all(directory, lock_hash, holding, lease)
     try:
@@ -5140,13 +5612,54 @@ def cmd_status_json() -> int:
     return 0
 
 
+def _auto_status_lines(d: Path) -> list[str]:
+    """One line per auto number: effective value, mode, H, f, last change and reason. Reads the
+    snapshot only (status never samples). Never raises."""
+    out: list[str] = []
+    try:
+        hc = _cost_mod()
+        fx = hc.auto_fixed_values()
+        fx["cap_max"] = cap_max_fixed()
+        eff = {"suite_cap": hc.suite_cap(), "max_jobs": hc.dynamic_max_jobs(),
+               "target_slots": target_slots(), "cap_max": cap_max()}
+        for n in ("suite_cap", "max_jobs", "target_slots", "cap_max"):
+            if n == "cap_max":
+                m = hc.auto_mode(n)
+                info = {"mode": m, "H": None, "f": None, "last_change": None,
+                        "reason": "suite_cap - 1" if m == "auto" else "fixed mode"}
+            else:
+                _v, info = hc.auto_effective(n, fx[n], d)
+            lc = info.get("last_change")
+            when = f"{max(0, int(time.time() - lc))}s ago" if isinstance(lc, (int, float)) else "never"
+            f = info.get("f")
+            out.append(f"auto {n}: {eff[n]}  mode={info['mode']} fixed={fx[n]} H={info.get('H', '-')} "
+                       f"f={'-' if f is None else f} last change {when}  reason: {info['reason']}")
+    except Exception as exc:
+        out.append(f"auto: unreadable ({exc})")
+    return out
+
+
+def cmd_probe() -> int:
+    """One-shot: sample the machine, write headroom.json, print it. Fail-open: always exit 0, a
+    failed sample writes nothing (the old snapshot goes stale and every number is fixed)."""
+    try:
+        hc = _cost_mod()
+        p = hc.dynamic_probe()
+        dk = _disk_sample(hc, state_dir(), force=True)
+        snap = _auto_snapshot(hc, state_dir(), p, dk, force=True) if p else None
+        print(json.dumps(snap) if snap else "heavy: probe unavailable, auto limits stay fixed")
+    except Exception as exc:
+        print(f"heavy: probe failed ({exc}), auto limits stay fixed")
+    return 0
+
+
 def cmd_status() -> int:
     d = state_dir()
     print(f"state: {d}  capacity: {capacity()}")
     order = _queue_order(_entries(d / "queue", reap=False), d)
     print(f"queue: {len(order)}")
     for f, rec in order:
-        print(_line(rec, f"prio={_int_prio(rec.get('prio'))} age={_age(f)}"))
+        print(_line(rec, f"{_prio_label(_int_prio(rec.get('prio')))} age={_age(f)}"))
     held = _entries(d / "held", reap=False)
     print(f"held: {len(held)}  weight: {sum(int(r.get('weight') or 1) for _, r in held)}")
     for f, rec in held:
@@ -5175,11 +5688,33 @@ def cmd_status() -> int:
         print(f"disk: unreadable ({exc})")
     try:
         hc = _cost_mod()
-        cap_n = hc.suite_cap()
-        state = "off" if cap_n <= 0 else f"rule suite_cap, max {cap_n}"
-        print(f"suites: {hc.held_suites(held)} held  ({state})")
+        cap_n, cap_src = hc.suite_cap_source(hc.dynamic_probe())
+
+        def _int_env(name: str, lo: int) -> bool:
+            try:
+                return int(os.environ.get(name, "")) >= lo
+            except ValueError:
+                return False
+
+        state = f"cap {cap_n}: {cap_src}" if cap_n > 0 else f"off, {cap_src}"
+        n_suites = hc.held_suites(held)
+        print(f"suites: {n_suites} held  ({state})")
+        if hc.config_max_jobs(d) is not None:
+            ceil_src = "file"
+        elif _int_env("NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS", 1):
+            ceil_src = "env"
+        else:
+            ceil_src = "derived"
+        print(f"ceiling: {hc.dynamic_max_jobs()} ({ceil_src})")
+        print(f"settle: {hc.settle_window(None, None):g}s")
+        if os.environ.get("NUCLEOS_HEAVY_CPU_SHARE") == "0":
+            print("cpu share: off")
+        else:
+            print(f"cpu share: {hc.cpu_share(hc.logical_of(None), max(1, n_suites))}")
     except Exception as exc:
         print(f"suites: unreadable ({exc})")
+    for line in _auto_status_lines(d):
+        print(line)
     light_runs = _entries(d / "light", reap=False)
     print(f"light: {len(light_runs)}")
     for f, rec in light_runs:
@@ -5202,7 +5737,7 @@ def cmd_status() -> int:
         lock_lines.append(_line(rec, f"lock={lock.name[: -len('.lock')]} age={_age(lock, rec)} "
                                      f"waiters={len(waiting)} state={'live' if alive else 'dead'}"))
         for f, wrec in waiting:
-            lock_lines.append(_line(wrec, f"  waiting prio={_wkey(f)[0]} age={_age(f)}"))
+            lock_lines.append(_line(wrec, f"  waiting {_prio_label(_wkey(f)[0])} age={_age(f)}"))
     print(f"worktree locks: {len(locks)} (dead: {dead})")
     if reaped:
         print(f"reaped dead locks: {len(reaped)} ({', '.join(reaped)})")
@@ -5482,6 +6017,8 @@ def main(argv: list[str]) -> int:
     try:
         if argv and argv[0] == "status":
             return cmd_status_json() if argv[1:] == ["--json"] else cmd_status()
+        if argv and argv[0] == "probe":
+            return cmd_probe()
         if argv and argv[0] == "report":
             return cmd_report(argv[1:])
         if argv and argv[0] == "warm":

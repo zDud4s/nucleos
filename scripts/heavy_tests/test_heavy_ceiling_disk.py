@@ -42,7 +42,14 @@ class Base(unittest.TestCase):
 
 class CeilingConfig(Base):
     def test_default_without_file(self):
+        # No probe: the old rule (12) stands, logical is unknown.
         self.assertEqual(hc.dynamic_max_jobs(), 12)
+        # A probe with a known logical derives min(logical // 2, max(4, round(total / 6144))),
+        # with no 12 cap: 64 logical / 128 GB -> min(32, 21) = 21; 16 logical -> 8.
+        big = {"logical": 64, "total_mb": 131072, "avail_mb": 90000, "busy_cores": 2.0}
+        self.assertEqual(hc.dynamic_max_jobs(big), 21)
+        small = {"logical": 16, "total_mb": 131072, "avail_mb": 90000, "busy_cores": 2.0}
+        self.assertEqual(hc.dynamic_max_jobs(small), 8)
 
     def test_file_wins_over_env(self):
         os.environ["NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS"] = "7"
@@ -57,7 +64,8 @@ class CeilingConfig(Base):
         hc.write_config({"max_jobs": None})
         self.assertEqual(hc.dynamic_max_jobs(), 7)
         del os.environ["NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS"]
-        self.assertEqual(hc.dynamic_max_jobs(), 12)
+        self.assertEqual(hc.dynamic_max_jobs(), 12)  # no probe: the old default
+        self.assertEqual(hc.dynamic_max_jobs(ROOMY), 11)  # 32 logical, 64 GB: derived
 
     def test_reread_on_change_for_running_process(self):
         hc.write_config({"max_jobs": 3})
@@ -138,6 +146,7 @@ class SustainedDisk(Base):
         self.assertEqual(adm["disk_busy_pct"], 97)
 
     def test_suite_cap_still_applies_when_disk_ok(self):
+        os.environ["NUCLEOS_HEAVY_SUITE_CAP"] = "4"  # the default is derived from the machine now
         cls = "cargo|nextest|nucleos-base+nucleos-core|a|c"
         ok, adm = hc.dynamic_fit(4, ROOMY, 999.0, 12, True, head_cls=cls, suites_held=4,
                                  disk={"busy_pct": 10, "hist": self.hist(10, 10, 10, 10)})

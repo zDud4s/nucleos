@@ -90,11 +90,18 @@ pub(super) fn package_name(manifest: &str) -> Option<String> {
     None
 }
 
-/// `argv` wrapped so the broker admits it: `python scripts/heavy.py --agent <agent> -- argv...`.
-pub(super) fn brokered(agent: &str, argv: &[String]) -> Vec<String> {
-    let mut full: Vec<String> = ["python", "scripts/heavy.py", "--agent", agent, "--"]
-        .map(str::to_owned)
-        .to_vec();
+/// `argv` wrapped so the broker admits it: `python <worktree>/scripts/heavy.py --agent <agent> --
+/// argv...`. The script path is absolute from the worktree root because a step runs in its own
+/// directory (`core`), where a relative `scripts/heavy.py` does not exist.
+pub(super) fn brokered(worktree: &Path, agent: &str, argv: &[String]) -> Vec<String> {
+    let script = worktree.join("scripts").join("heavy.py");
+    let mut full: Vec<String> = vec![
+        "python".to_owned(),
+        script.to_string_lossy().into_owned(),
+        "--agent".to_owned(),
+        agent.to_owned(),
+        "--".to_owned(),
+    ];
     full.extend(argv.iter().cloned());
     full
 }
@@ -199,7 +206,7 @@ pub(super) async fn format_resolution(worktree: &Path, agent: &str) -> Outcome {
     for step in &steps {
         // `gofmt` is not a build tool: only cargo goes through the broker.
         let argv = if step.argv[0] == "cargo" {
-            brokered(agent, &step.argv)
+            brokered(worktree, agent, &step.argv)
         } else {
             step.argv.clone()
         };
@@ -246,7 +253,8 @@ async fn precheck(worktree: &Path, agent: &str, steps: &[Step]) -> Option<String
     let mut argv = step.argv.clone();
     argv[1] = "check".to_owned();
     argv.push("--tests".to_owned());
-    match run(worktree, &step.dir, &brokered(agent, &argv), CHECK_TIMEOUT).await {
+    let command = brokered(worktree, agent, &argv);
+    match run(worktree, &step.dir, &command, CHECK_TIMEOUT).await {
         Ok(_) => None,
         Err(text) => {
             let start = text.len().saturating_sub(CHECK_TAIL);
@@ -318,11 +326,30 @@ mod tests {
 
     #[test]
     fn commands_go_through_the_broker() {
-        let argv = brokered("resolver-1", &files(&["cargo", "fmt", "-p", "x"]));
+        let worktree = Path::new("wt");
+        let argv = brokered(worktree, "resolver-1", &files(&["cargo", "fmt", "-p", "x"]));
+        let script = worktree.join("scripts").join("heavy.py");
         assert_eq!(
             argv.join(" "),
-            "python scripts/heavy.py --agent resolver-1 -- cargo fmt -p x"
+            format!(
+                "python {} --agent resolver-1 -- cargo fmt -p x",
+                script.display()
+            )
         );
+    }
+
+    #[test]
+    fn the_broker_script_is_the_worktree_roots_for_a_step_in_a_subdirectory() {
+        let worktree = Path::new("wt");
+        let steps = steps_for(&files(&["core/src/a.rs"]), pkgs, |_| false);
+        assert_eq!(steps[0].dir, "core");
+        let argv = brokered(worktree, "resolver-1", &steps[0].argv);
+        // The step runs with its cwd in `wt/core`, so the script path must not be relative.
+        assert_eq!(
+            Path::new(&argv[1]),
+            worktree.join("scripts").join("heavy.py")
+        );
+        assert_ne!(argv[1], "scripts/heavy.py");
     }
 
     #[test]

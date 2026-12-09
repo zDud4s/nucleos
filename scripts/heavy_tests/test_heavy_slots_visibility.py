@@ -56,7 +56,8 @@ class SlotsVisibilityTests(unittest.TestCase):
     def test_status_says_default_source(self) -> None:
         heavy = load_heavy()
         out = self.status_text(heavy)
-        self.assertRegex(out, r"target slots: 4 \(source: default\)")
+        # The default is derived from the machine (heavy_cost.derived_target_slots), not a fixed 4.
+        self.assertRegex(out, r"target slots: \d+ \(source: derived\)")
 
     def test_status_says_env_source(self) -> None:
         heavy = load_heavy()
@@ -66,7 +67,7 @@ class SlotsVisibilityTests(unittest.TestCase):
 
     def test_source_helper(self) -> None:
         heavy = load_heavy()
-        self.assertEqual(heavy.target_slots_source(), "default")
+        self.assertEqual(heavy.target_slots_source(), "derived")
         with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_TARGET_SLOTS": "3"}):
             self.assertEqual(heavy.target_slots_source(), "env NUCLEOS_HEAVY_TARGET_SLOTS=3")
 

@@ -109,6 +109,8 @@ pub async fn extract(
     let kind = kind.unwrap_or(SpecKind::Unknown);
     let count = criteria.len();
     store::replace_criteria(pool, &spec.id, &spec.content_sha, &criteria).await?;
+    // Another spelling of the spec's own path resolves to it: never a self-edge.
+    dependencies.retain(|dependency| dependency != &spec.path);
     let dependencies: Vec<String> = dependencies
         .iter()
         .map(|dependency| super::model::spec_id(spec.project_id.as_deref(), dependency))

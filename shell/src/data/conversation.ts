@@ -117,6 +117,11 @@ export interface ConversationOptions {
    * without waiting for "câmbio".
    */
   pushToTalk?: boolean;
+  /**
+   * AEC switch (spec fase 2 §1.1). Default `true`: `speechEnded` is ignored while the answer plays.
+   * Pass `false` only once AEC is known to hold; the caller reads that, not this hook.
+   */
+  suppressSpeechEndedWhileSpeaking?: boolean;
 }
 
 /**
@@ -131,6 +136,8 @@ export function useVoiceConversation(
 ): ConversationView {
   const pushToTalkRef = useRef(options.pushToTalk === true);
   pushToTalkRef.current = options.pushToTalk === true;
+  const suppressEndedRef = useRef(true);
+  suppressEndedRef.current = options.suppressSpeechEndedWhileSpeaking ?? true;
   const [phase, setPhase] = useState<ConversationPhase>("off");
   const [heard, setHeard] = useState<string | null>(null);
   const [trouble, setTrouble] = useState<string | null>(null);
@@ -576,7 +583,9 @@ export function useVoiceConversation(
   const dispatch = useCallback(
     (event: ConversationEvent) => {
       const was = phaseRef.current;
-      const next = onConversationEvent(was, event);
+      const next = onConversationEvent(was, event, {
+        suppressSpeechEndedWhileSpeaking: suppressEndedRef.current,
+      });
       if (event.type === "answerEnded") answerEndedAtRef.current = performance.now();
       if (event.type === "toggled" && next.phase === "off") setIgnoredEcho(0);
       phaseRef.current = next.phase;

@@ -12,6 +12,65 @@ pub struct Resolution {
     pub target: String,
 }
 
+/// The worktree a resolution session worked in, handed to `new_run` instead of a fresh one: the
+/// session is resumed there, so the CLI finds it and the earlier edits are still in the tree.
+///
+/// Ownership of the `worktrees` row (its path and branch stay) moves to the new run, as a resume
+/// child takes a tree over, so exactly one live owner points at the directory. An error says the
+/// tree is gone, and the run then fails to start rather than resuming a session in the wrong place.
+pub(super) async fn adopt_prior_tree(
+    pool: &sqlx::SqlitePool,
+    session_id: &str,
+    new_run: i64,
+) -> std::io::Result<crate::execution::worktree::WorktreeInfo> {
+    let row: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT w.owner_id, w.path, w.branch
+           FROM runs AS r
+           JOIN worktrees AS w
+             ON w.owner_kind = 'run' AND w.removed_at IS NULL AND w.path = r.cwd
+          WHERE r.session_id = ?
+          ORDER BY r.id DESC, w.owner_id DESC LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(std::io::Error::other)?;
+    let (owner, path, branch) = row.ok_or_else(|| {
+        std::io::Error::other("the worktree of the session to continue is no longer recorded")
+    })?;
+    if !std::path::Path::new(&path).join(".git").exists() {
+        return Err(std::io::Error::other(format!(
+            "the worktree of the session to continue is gone: {path}"
+        )));
+    }
+    sqlx::query(
+        "UPDATE worktrees SET owner_id = ?
+          WHERE owner_kind = 'run' AND owner_id = ? AND removed_at IS NULL",
+    )
+    .bind(new_run)
+    .bind(owner)
+    .execute(pool)
+    .await
+    .map_err(std::io::Error::other)?;
+    Ok(crate::execution::worktree::WorktreeInfo {
+        path: path.into(),
+        branch,
+        base_sha: None,
+    })
+}
+
+/// Brings the target's new commits into a continued resolution's worktree. Unlike
+/// `worktree::stage_conflict`, a clean merge is not an error: the earlier resolution simply holds
+/// the new commits as well, and the agent is told so and only checks them.
+pub(super) async fn stage_new_commits(
+    worktree: &std::path::Path,
+    target: &str,
+) -> std::io::Result<()> {
+    crate::execution::worktree::catch_up(worktree, target)
+        .await
+        .map(|_| ())
+}
+
 /// Settles a conflict whose resolution tree cannot be born because its TARGET branch does not
 /// exist. Returns whether it did. Only a ref git positively says is absent counts; a git that could
 /// not be asked leaves the failure transient. The request and its open twins are settled with

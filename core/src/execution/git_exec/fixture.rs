@@ -507,10 +507,9 @@ fn template_key(spec: &RepoSpec) -> Option<String> {
                 if let Some(real) = std::fs::canonicalize(&exe)
                     .ok()
                     .and_then(|real| real.parent().map(Path::to_path_buf))
+                    && !exe_dirs.contains(&real)
                 {
-                    if !exe_dirs.contains(&real) {
-                        exe_dirs.push(real);
-                    }
+                    exe_dirs.push(real);
                 }
             }
             for dir in &exe_dirs {

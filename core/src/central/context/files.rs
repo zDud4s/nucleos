@@ -458,6 +458,79 @@ mod tests {
             .unwrap();
     }
 
+    async fn insert_version(pool: &SqlitePool, id: &str, rel: &str, content: &str) {
+        sqlx::query(
+            "INSERT INTO context_files (version_id, project_id, rel_path, sha256, content, \
+             origin_machine_id, created_at) VALUES (?, 'app', ?, 'sha', ?, 'm', '2026-01-01T00:00:00+00:00')",
+        )
+        .bind(id)
+        .bind(rel)
+        .bind(content)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn hits(pool: &SqlitePool, query: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM context_files_fts WHERE context_files_fts MATCH ?")
+            .bind(crate::search::fts_query(query))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_files_index_follows_insert_update_and_delete() {
+        let pool = crate::testdb::fresh_pool().await;
+        insert_version(&pool, "v1", "plans/migration.md", "the aardvark plan").await;
+        assert_eq!(hits(&pool, "aardvark").await, 1, "insert trigger");
+        assert_eq!(hits(&pool, "migration").await, 1, "the path is indexed too");
+
+        // Replication bookkeeping must not disturb the index.
+        sqlx::query("UPDATE context_files SET central_seq = 1 WHERE version_id = 'v1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(hits(&pool, "aardvark").await, 1);
+
+        sqlx::query("UPDATE context_files SET content = 'the zebra plan' WHERE version_id = 'v1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits(&pool, "aardvark").await,
+            0,
+            "update trigger drops old terms"
+        );
+        assert_eq!(hits(&pool, "zebra").await, 1);
+
+        sqlx::query("DELETE FROM context_files WHERE version_id = 'v1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(hits(&pool, "zebra").await, 0, "delete trigger");
+    }
+
+    /// The backfill statement of 0388, replayed over rows the triggers never saw.
+    #[tokio::test]
+    async fn the_files_index_backfills_rows_that_predate_it() {
+        let pool = crate::testdb::fresh_pool().await;
+        insert_version(&pool, "v1", "notes/a.md", "pelican").await;
+        sqlx::query("INSERT INTO context_files_fts(context_files_fts) VALUES('delete-all')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(hits(&pool, "pelican").await, 0);
+        sqlx::query(
+            "INSERT INTO context_files_fts (rowid, rel_path, content) \
+             SELECT rowid, rel_path, content FROM context_files",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(hits(&pool, "pelican").await, 1);
+    }
+
     #[tokio::test]
     async fn scan_versions_a_changed_file_once_and_an_unchanged_one_never() {
         let pool = crate::testdb::fresh_pool().await;

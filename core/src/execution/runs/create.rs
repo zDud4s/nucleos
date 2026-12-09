@@ -115,6 +115,30 @@ pub async fn create_resolution_run(
     .await
 }
 
+/// [`create_resolution_run`] that continues `resume_session_id` (`-p --resume`) in the worktree
+/// that session worked in, instead of a fresh tree and a fresh session.
+///
+/// The caller (`resolver::continuation`) has already decided the session fits and its tree is
+/// usable. Only the target's new commits are merged into that tree, so the agent sees nothing but
+/// what moved since its own resolution. The claim and its attempt count are the ordinary ones.
+pub async fn create_resolution_run_resuming(
+    state: &AppState,
+    prompt: String,
+    project_id: String,
+    project_root: String,
+    resolution: Resolution,
+    resume_session_id: String,
+) -> Result<i64, CreateRunError> {
+    let mut run = NewRun::provisioned(
+        prompt,
+        project_id,
+        project_root,
+        Provisioning::Resolution(resolution),
+    );
+    run.resume_session_id = Some(resume_session_id);
+    create_run_with(state, run).await
+}
+
 /// Starts the correction run the post-merge gate opens over a reverted merge, in a worktree born on
 /// the `fix/` branch prepared for it. Shape and shared reasoning in [`NewRun::provisioned`].
 pub async fn create_correction_run(
@@ -630,7 +654,13 @@ async fn create_run_with_policy(
                 // from the attempt this one is retrying, or from a crash between creating the tree
                 // and recording it; `adopt_or_create_at` lets a retry continue instead of failing for
                 // ever on a name only it can use.
+                // A continued resolution works in the tree its session worked in: the CLI finds a
+                // session by the directory it ran in, and the earlier edits are in it.
                 let created = match item {
+                    None if resolution.is_some() && resume_session_id.is_some() => {
+                        let session = resume_session_id.as_deref().unwrap_or_default();
+                        super::resolution::adopt_prior_tree(&state.pool, session, id).await
+                    }
                     Some(_) => {
                         crate::execution::worktree::adopt_or_create_at(
                             std::path::Path::new(project_root),
@@ -810,9 +840,14 @@ async fn create_run_with_policy(
             }
             // The daemon does the merging; the agent only resolves. `worktree::stage_conflict`
             // carries why the other way round cannot work at all.
-            if let Err(error) =
+            // A continued session already holds its own resolution, so only the target's new
+            // commits are brought in (`old_tip..new_tip`); a cold one stages the whole merge.
+            let staged = if resume_session_id.is_some() {
+                super::resolution::stage_new_commits(&info.path, &resolution.target).await
+            } else {
                 crate::execution::worktree::stage_conflict(&info.path, &resolution.source).await
-            {
+            };
+            if let Err(error) = staged {
                 fail_provisioning(
                     state,
                     id,
@@ -1117,6 +1152,7 @@ async fn create_run_with_policy(
             id,
             node_artifacts.as_deref(),
             crate::speed::Capacity::solo(),
+            tree.is_some() && run_is_vip(&state.pool, id).await,
         ),
         steerable,
         run_timeout_for_mode(state.run_timeout, mode),
