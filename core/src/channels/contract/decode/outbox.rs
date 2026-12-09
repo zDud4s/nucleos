@@ -9,6 +9,7 @@ pub enum OutActionType {
     Edit,
     AnswerAction,
     CreateTopic,
+    RenameTopic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +47,7 @@ pub struct ButtonWire {
     pub token: String,
 }
 
-/// The raw outbound action: `send`, `edit`, `answer_action` and `create_topic` flattened into
+/// The raw outbound action: `send`, `edit`, `answer_action`, `create_topic` and `rename_topic` flattened into
 /// optional fields; `validate_out_action` demands the right ones per type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,9 +74,12 @@ pub struct OutActionWire {
     pub action_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// The topic name of a `create_topic`.
+    /// The topic name of a `create_topic` or `rename_topic`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The topic a `rename_topic` renames, a decimal string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
     /// The lease generation of this delivery (contract 1.1), at least 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<i64>,
@@ -115,7 +119,10 @@ impl OutActionWire {
     pub fn lane(&self) -> Lane {
         match self.kind {
             OutActionType::AnswerAction => Lane::Immediate,
-            OutActionType::Send | OutActionType::Edit | OutActionType::CreateTopic => Lane::Ordered,
+            OutActionType::Send
+            | OutActionType::Edit
+            | OutActionType::CreateTopic
+            | OutActionType::RenameTopic => Lane::Ordered,
         }
     }
 }
@@ -224,6 +231,7 @@ fn validate_out_action(action: &OutActionWire, base: &str) -> Result<(), Contrac
         ("action_ref", action.action_ref.is_some()),
         ("text", action.text.is_some()),
         ("name", action.name.is_some()),
+        ("thread_id", action.thread_id.is_some()),
     ];
     let (allowed, required): (&[&str], &[&str]) = match action.kind {
         OutActionType::Send => (
@@ -242,6 +250,7 @@ fn validate_out_action(action: &OutActionWire, base: &str) -> Result<(), Contrac
         ),
         OutActionType::AnswerAction => (&["action_ref", "text"], &["action_ref", "text"]),
         OutActionType::CreateTopic => (&["name"], &["name"]),
+        OutActionType::RenameTopic => (&["thread_id", "name"], &["thread_id", "name"]),
     };
     for &(name, here) in present.iter() {
         check(
@@ -288,10 +297,15 @@ fn validate_out_action(action: &OutActionWire, base: &str) -> Result<(), Contrac
     if let Some(name) = &action.name {
         check_ref(name, &at("name"))?;
     }
+    if let Some(thread) = &action.thread_id {
+        let decimal = !thread.is_empty() && thread.bytes().all(|b| b.is_ascii_digit());
+        check(decimal, ErrorCode::Grammar, &at("thread_id"))?;
+    }
     Ok(())
 }
 
-/// Shape `action`: one outbound action (`send`, `edit`, `answer_action` or `create_topic`).
+/// Shape `action`: one outbound action (`send`, `edit`, `answer_action`, `create_topic` or
+/// `rename_topic`).
 pub struct OutActionShape;
 
 impl Shape for OutActionShape {
@@ -609,6 +623,25 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_topic_needs_a_decimal_thread_and_a_name() {
+        assert_fails::<OutActionShape>(
+            r#"{"id":63,"type":"rename_topic","conversation":"-100123","name":"Work"}"#,
+            ErrorCode::RequiredIf,
+            Some("/thread_id"),
+        );
+        assert_fails::<OutActionShape>(
+            r#"{"id":63,"type":"rename_topic","conversation":"-100123","thread_id":"x1","name":"Work"}"#,
+            ErrorCode::Grammar,
+            Some("/thread_id"),
+        );
+        assert_fails::<OutActionShape>(
+            r#"{"id":63,"type":"create_topic","conversation":"-100123","thread_id":"42","name":"Work"}"#,
+            ErrorCode::Forbidden,
+            Some("/thread_id"),
+        );
+    }
+
+    #[test]
     fn a_generated_poll_validates() {
         let poll = OutboxPoll {
             actions: [
@@ -660,6 +693,12 @@ mod tests {
                     conversation: "-100123".to_string(),
                     name: "nucleos".to_string(),
                 },
+                OutAction::RenameTopic {
+                    id: 61,
+                    conversation: "-100123".to_string(),
+                    thread_id: "42".to_string(),
+                    name: "Work".to_string(),
+                },
             ]
             .into_iter()
             .map(|action| LeasedAction {
@@ -674,7 +713,7 @@ mod tests {
         let bytes = serde_json::to_vec(&poll).unwrap();
         let valid = decode::<OutboxResponseShape>(&bytes)
             .expect("what the núcleo emits must pass its own validation");
-        assert_eq!(valid.actions.len(), 4);
+        assert_eq!(valid.actions.len(), 5);
         assert!(valid.actions.iter().all(|a| a.generation == Some(3)));
         assert_eq!(valid.ephemeral.len(), 1);
     }
