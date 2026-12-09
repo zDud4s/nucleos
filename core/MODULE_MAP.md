@@ -887,6 +887,25 @@ the contract, not a snapshot.
 | `resolver/prompt.rs` | Builds the merge-conflict resolver's prompt (conflicted files, merge-base and tip shas, scope and "fmt and gate run after you" notes) and names the tools the resolver agent may use. |
 | `resolver/refusal_store.rs` | The (request, head) pairs the resolver refused, kept in `backoff_store` (kind `resolver`, key `<request_id>/<head>`) so a restart does not forget them. |
 | `resolver/skips.rs` | Rows the resolver loop sets aside for an hour (in memory, ticket #316): `launch_once` picks `ORDER BY id LIMIT 1`, so a head refused without spending an attempt (a stored op that does not parse, or is not a merge) would hide every younger escalated merge. `refuse_row` skips it, logs, and tells the owner once in the feed (`vcs_resolution_skipped`); `active` feeds `next_conflict_except`. `Busy` is the project's: `pass_over_project` leaves its rows out of the current pass only (ticket #392). `NoRoomOnDisk` and `AccountLimit` are global and end the pass. |
+| `resources/caches.rs` | Relocation of tool caches into managed directories through the child environment (`RELOCATED_KEYS`, `relocation_env`, per-project opt-out). |
+| `resources/config.rs` | `ResourceConfig`: spec defaults, environment overrides and the ledger, retention and relocation flags, which `enabled` does not gate. |
+| `resources/http.rs` | Request handling behind the `/resources` routes. |
+| `resources/kinds.rs` | Shared vocabulary of the resource manager: `SiteKind` with its default retention and cap, `Retention`, `Owner`, `Creator`, `SiteState`, `SiteSpec`. |
+| `resources/ledger.rs` | The write-site ledger in `nucleos.db`: `SiteRow`, `SiteFilter` and the queries over them. |
+| `resources/mod.rs` | Parent of `resources/`: the resource manager's ledger, retention and reclaim (functions over `&SqlitePool`, not part of `AppState`). |
+| `resources/owners.rs` | Looks up whether a site's owner is still alive. |
+| `resources/pool_config.rs` | The pool limits the daemon writes for `scripts/heavy.py` to enforce. |
+| `resources/prune.rs` | Prunes the contents of system sites: logs, backups, staged binaries and scratch. |
+| `resources/reclaim.rs` | The reclaim loop by retention; parent of `reclaim/`. |
+| `resources/reclaim/delete.rs` | Removes a reclaimed site from disk. |
+| `resources/reclaim/order.rs` | The order in which due sites are reclaimed. |
+| `resources/reclaim/rules.rs` | The safety checks a site must pass before it may be reclaimed. |
+| `resources/reconcile.rs` | Compares the managed roots on disk with the ledger. |
+| `resources/retention.rs` | Decides when each site becomes due, from its policy and its owner's state. |
+| `resources/samples_db.rs` | The separate `resources.db` that holds size samples; losing it loses no ledger state. |
+| `resources/service.rs` | The daemon task that runs the resource manager's periodic passes. |
+| `resources/sites.rs` | The one point through which persistent directories are created and registered (`ensure_dir`, `register_path`, the pending queue and its `flush`). |
+| `resources/sizer.rs` | Measures how much each write site occupies. |
 | `restart_cli.rs` | `nucleos-core --restart [--force] [--timeout-secs N]`: calls `POST /system/restart`, follows `GET /system/update-readiness` and exits 0 (restart under way), 4 (limit passed, `waiting_on` on stderr), 1 (no daemon) or 2 (usage). `requester_run` comes from `NUCLEOS_RUN_ID`. |
 | `role_policy.rs` | The role policy table: `Role` (root, orchestrator, leaf, reviewer), `policy(role)` with the conductor fence, node fence, git queue and open-children flags, and `resolve`, which takes the role from the `work_nodes` row (by `agent_id`, then `run_id`) and uses `agent_type` only as a hint that never raises a caller past a leaf. A call with subagent markers and no usable `agent_id` is the most restricted role, never the root. Read by `POST /nodes/scope`, the session git gate and `tree_branch_start`. |
 | `route_index/generated.rs` | The generated route table (`ROUTES`, the parts below joined in order at compile time) and `schema_of`; written by `scripts/route_index_gate.py --write`, never by hand. |
