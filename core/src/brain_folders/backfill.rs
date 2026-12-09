@@ -117,10 +117,10 @@ async fn ensure_fixed(
     if let Some(id) = tree::child_named(conn, None, name).await? {
         return Ok(id);
     }
-    if kind == KIND_INBOX {
-        if let Ok(id) = tree::inbox_id(conn).await {
-            return Ok(id);
-        }
+    if kind == KIND_INBOX
+        && let Ok(id) = tree::inbox_id(conn).await
+    {
+        return Ok(id);
     }
     Ok(ops::insert_folder(conn, None, name, kind).await?)
 }

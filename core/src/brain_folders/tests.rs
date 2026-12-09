@@ -708,16 +708,16 @@ async fn the_tree_lists_counts_items_and_unfiled() {
 async fn defaults_pick_a_place_by_scope() {
     let pool = fresh_pool().await;
     let mut tx = crate::storage::begin_write(&pool).await.unwrap();
-    let p1 = default_for(&mut *tx, "project", Some("nucleos"))
+    let p1 = default_for(&mut tx, "project", Some("nucleos"))
         .await
         .unwrap();
-    let again = default_for(&mut *tx, "project", Some("NucleOS"))
+    let again = default_for(&mut tx, "project", Some("NucleOS"))
         .await
         .unwrap();
-    let general = default_for(&mut *tx, "machine", None).await.unwrap();
-    let other = default_for(&mut *tx, "team", Some("t")).await.unwrap();
-    let bare = default_for(&mut *tx, "project", None).await.unwrap();
-    let for_note = default_for_note(&mut *tx).await.unwrap();
+    let general = default_for(&mut tx, "machine", None).await.unwrap();
+    let other = default_for(&mut tx, "team", Some("t")).await.unwrap();
+    let bare = default_for(&mut tx, "project", None).await.unwrap();
+    let for_note = default_for_note(&mut tx).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(p1, again, "one folder per project, found ignoring case");
     assert_eq!(path_of(&pool, p1).await, "Projects/nucleos");

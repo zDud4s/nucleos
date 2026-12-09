@@ -153,7 +153,7 @@ pub async fn move_item(
     folder_id: i64,
 ) -> Result<(), FolderError> {
     let mut tx = crate::storage::begin_write(pool).await?;
-    move_item_in(&mut *tx, who, item, folder_id).await?;
+    move_item_in(&mut tx, who, item, folder_id).await?;
     tx.commit().await?;
     Ok(())
 }

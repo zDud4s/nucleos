@@ -283,13 +283,17 @@ pub struct FolderTree {
     pub inbox_id: i64,
 }
 
+/// One `brain_folders` row as [`list_tree`] reads it: id, parent_id, name, kind, stored
+/// agent_visible, has text.
+type TreeRow = (i64, Option<i64>, String, String, i64, bool);
+
 /// Lists the whole tree. Every note and every lesson is listed, whatever its state or status;
 /// [`TreeItem::status`] lets the caller hide the ones it does not show.
 pub async fn list_tree(pool: &SqlitePool) -> Result<FolderTree, FolderError> {
     let mut conn = pool.acquire().await?;
     let conn = &mut *conn;
     let inbox = inbox_id(conn).await?;
-    let rows: Vec<(i64, Option<i64>, String, String, i64, bool)> = sqlx::query_as(
+    let rows: Vec<TreeRow> = sqlx::query_as(
         "SELECT id, parent_id, name, kind, agent_visible, text IS NOT NULL AND text <> ''
            FROM brain_folders ORDER BY id",
     )
@@ -326,8 +330,7 @@ pub async fn list_tree(pool: &SqlitePool) -> Result<FolderTree, FolderError> {
             *child_counts.entry(parent).or_default() += 1;
         }
     }
-    let by_id: HashMap<i64, &(i64, Option<i64>, String, String, i64, bool)> =
-        rows.iter().map(|row| (row.0, row)).collect();
+    let by_id: HashMap<i64, &TreeRow> = rows.iter().map(|row| (row.0, row)).collect();
 
     let mut folders = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -368,7 +371,7 @@ pub async fn list_tree(pool: &SqlitePool) -> Result<FolderTree, FolderError> {
             folders: child_counts.get(&id).copied().unwrap_or(0),
         });
     }
-    folders.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
+    folders.sort_by_key(|a| a.path.to_lowercase());
     let unfiled = item_counts.get(&inbox).copied().unwrap_or(0);
     Ok(FolderTree {
         folders,

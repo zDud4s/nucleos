@@ -121,10 +121,10 @@ pub async fn rename_folder(
     if row.name == name {
         return Ok(());
     }
-    if let Some(other) = tree::child_named(conn, row.parent_id, name).await? {
-        if other != folder_id {
-            return Err(exists(name));
-        }
+    if let Some(other) = tree::child_named(conn, row.parent_id, name).await?
+        && other != folder_id
+    {
+        return Err(exists(name));
     }
     sqlx::query("UPDATE brain_folders SET name = ?, name_key = ?, updated_at = ? WHERE id = ?")
         .bind(name)
@@ -159,11 +159,11 @@ pub async fn move_folder(
     new_parent: Option<i64>,
 ) -> Result<(), FolderError> {
     let mut tx = crate::storage::begin_write(pool).await?;
-    let row = tree::require_folder(&mut *tx, folder_id).await?;
+    let row = tree::require_folder(&mut tx, folder_id).await?;
     if row.is_fixed() {
         return Err(fixed(&row));
     }
-    move_folder_in(&mut *tx, who, &row, new_parent).await?;
+    move_folder_in(&mut tx, who, &row, new_parent).await?;
     tx.commit().await?;
     Ok(())
 }
