@@ -485,6 +485,11 @@ async fn at_work(
                 .map_err(|e| e.to_string())?;
             if closed_done {
                 Some("done")
+            } else if super::split_wait::waits_for_children(&job.manifest, name) {
+                // Ticket #787: a top node whose children are still at work or pending a slot did
+                // not end "without a report": the branch waits for them, with no rescue and no
+                // owner question. Once they settle, a node still without a report is rescued.
+                return Ok(());
             } else {
                 Some("failed")
             }
@@ -603,8 +608,9 @@ async fn at_work(
         }
         return Ok(());
     }
-    // An orchestrator branch waits for its children: its gate runs after they merged into it.
-    if !super::nesting::children_settled(&job.manifest, name) {
+    // An orchestrator branch waits for its children, built or still pending a slot: its gate runs
+    // after they merged into it.
+    if super::split_wait::waits_for_children(&job.manifest, name) {
         return Ok(());
     }
     if super::nesting::all_children_dropped(&job.manifest, name) {
@@ -4347,6 +4353,36 @@ pub(crate) mod tests {
         let asked = fx.open_questions(JOB, "api-node").await;
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert!(asked[0].contains("without a report"), "{:?}", asked[0]);
+        assert!(gate.calls().is_empty());
+    }
+
+    /// Ticket #787: a top node that split ends its run while a child is still at work. That is not
+    /// a run "without a report": the branch waits for the child, parked on nothing and asking
+    /// nobody, even with its rescue already spent.
+    #[tokio::test]
+    async fn a_top_node_whose_child_is_at_work_is_not_read_as_ending_without_a_report() {
+        const JOB: &str = "drv-no-report-split";
+        let fx = Fixture::new().await;
+        let mut kid = code_branch("api-x", "building", Some("api-x-node"));
+        kid.parent = Some("api".to_owned());
+        fx.seed_job(
+            JOB,
+            vec![code_branch("api", "building", Some("api-node")), kid],
+            None,
+        )
+        .await;
+        fx.add_node(JOB, "api-node", "orchestrator").await;
+        fx.save_launch("api-node").await;
+        fx.save_launch_keyed("api-node", "rescue-0").await;
+        fx.run_ended("api-node", None).await;
+        fx.add_node(JOB, "api-x-node", "leaf").await;
+        fx.run_live("api-x-node").await;
+        let gate = FakeGate::answering(vec![]);
+
+        fx.tick(JOB, &gate).await;
+
+        assert_eq!(fx.branch(JOB, "api").await.state, "building");
+        assert!(fx.open_questions(JOB, "api-node").await.is_empty());
         assert!(gate.calls().is_empty());
     }
 
