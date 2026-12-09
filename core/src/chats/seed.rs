@@ -3,18 +3,18 @@
 //! A linked worktree is a checkout of TRACKED files, and the workflow lives in gitignored ones —
 //! `.claude/skills`, `.claude/agents`, `.agents/skills` — so a chat rooted in a worktree finds no
 //! skills, no phase cockpits and no classifier hook, and falls to `McpOnly` without a word. The owner's decision: the chat seeds the workflow itself, but only into a worktree that has NONE of it,
-//! never over a version of its own, and never `.ai/` — that holds memory, plans and state only
-//! that worktree may have, and a copy would overwrite them with no backup.
+//! never over a version of its own, and nothing else: memory, plans and state live in the
+//! project's state directory, outside every checkout, so a worktree needs no copy of them.
 //!
-//! The settings file is not copied. The main checkout's may register hooks that run scripts from
-//! `.ai/`, which is exactly what is not seeded, and a hook that cannot run is non-blocking — the
+//! The settings file is not copied. The main checkout's may register hooks that run scripts which
+//! are not seeded, and a hook that cannot run is non-blocking — the
 //! call goes through unclassified. The classifier hook is wired instead, with the same
 //! `wire_classifier_hook` every other door uses, and only when the main checkout has it wired: a
 //! worktree gets the project's policy, never a wider one.
 
 use std::path::{Path, PathBuf};
 
-/// What is copied, relative to the checkout root. `.ai/` is deliberately absent.
+/// What is copied, relative to the checkout root. Nothing else is.
 const SEEDED: [&str; 3] = [".claude/skills", ".claude/agents", ".agents/skills"];
 
 /// What happened when a turn asked for the seed. Returned rather than only logged, so a test can

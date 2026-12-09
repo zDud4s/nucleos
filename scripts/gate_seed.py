@@ -14,12 +14,16 @@ Fails open: any error leaves the target dir as it was and the exit code 0. One l
 
 Usage: gate_seed.py <target_dir> [kind[,kind...]]   (kinds: check, build, test; default check)
 Donors: warm siblings and the heavy.py pool dirs (NUCLEOS_HEAVY_TD_ROOT / NUCLEOS_DEV_HOME). One that
-holds the wanted kind's artifacts wins over a more recent one that does not.
+holds the wanted kind's artifacts wins over a more recent one that does not. Among equal coverage the
+master checkout's warm dir wins over a more recent sibling (its deps follow master's Cargo.lock, which
+most worktrees share); otherwise the most recent candidate wins.
 Env:   NUCLEOS_GATE_SEED=0 disables.
 """
+import hashlib
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 
@@ -117,12 +121,57 @@ def pool_dirs(env):
         return []
 
 
-def find_donor(target_dir, now, kinds=("check",), env=os.environ, with_reason=False):
+def warm_id(worktree):
+    """The warm dir name of a worktree path, as `nucleos-base/src/warm.rs::worktree_id` computes it:
+    first 16 hex of sha256 of the lexical, lowercased path ('/'-separated, no `//?/`, no trailing '/')."""
+    text = worktree.replace("\\", "/")
+    if text.startswith("//?/"):
+        text = text[4:]
+    text = text.rstrip("/")
+    return hashlib.sha256(text.lower().encode("utf-8")).hexdigest()[:16]
+
+
+def master_worktree(porcelain):
+    """From `git worktree list --porcelain`: the worktree whose branch is master (or main), else the
+    main worktree (always the first entry). None when the text names no worktree."""
+    entries = []
+    for line in porcelain.splitlines():
+        if line.startswith("worktree "):
+            entries.append({"path": line[len("worktree "):].strip()})
+        elif line.startswith("branch ") and entries:
+            entries[-1]["branch"] = line[len("branch "):].strip()
+    for ref in ("refs/heads/master", "refs/heads/main"):
+        for e in entries:
+            if e.get("branch") == ref:
+                return e["path"]
+    return entries[0]["path"] if entries else None
+
+
+def master_target(target_dir, cwd=None):
+    """The master checkout's warm target dir `<warm>/<warm_id(master)>/<target name>`, or None.
+
+    One `git worktree list --porcelain` in cwd (gates.sh runs inside the worktree it verifies). Any
+    failure answers None, and the caller falls back to the most recent sibling. Only computes a path:
+    whether that dir exists, is fresh and holds the wanted artifacts is find_donor's check."""
+    try:
+        out = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=cwd, capture_output=True,
+                             text=True, timeout=10)
+        path = master_worktree(out.stdout) if out.returncode == 0 else None
+    except Exception:
+        return None
+    if not path:
+        return None
+    own = os.path.abspath(target_dir)
+    return os.path.join(os.path.dirname(os.path.dirname(own)), warm_id(path), os.path.basename(own))
+
+
+def find_donor(target_dir, now, kinds=("check",), env=os.environ, with_reason=False, master=None):
     """Best donor among the warm siblings `<warm>/*/<target name>` and the heavy.py pool dirs.
 
     A candidate must have a `.fingerprint`, be at most MAX_AGE old, and not be busy (`.fingerprint`
     touched within BUSY_AGE, or `.cargo-lock` held). Candidates are ranked by how many of the wanted
-    `kinds` their artifacts cover, then by recency; a candidate covering none is not used, because
+    `kinds` their artifacts cover, then `master` (the master checkout's warm target dir, see
+    master_target) before any other, then by recency; a candidate covering none is not used, because
     a nextest-only donor has no rmeta-only deps and would leave a clippy build cold."""
     own = os.path.abspath(target_dir)
     leaf = os.path.basename(own)
@@ -133,6 +182,7 @@ def find_donor(target_dir, now, kinds=("check",), env=os.environ, with_reason=Fa
     except OSError:
         pass
     cands += pool_dirs(env)
+    master = os.path.normcase(os.path.abspath(master)) if master else None
     ranked, busy, uncovered = [], 0, 0
     for cand in cands:
         fp = os.path.join(cand, "debug", ".fingerprint")
@@ -148,9 +198,10 @@ def find_donor(target_dir, now, kinds=("check",), env=os.environ, with_reason=Fa
         if cover == 0:
             uncovered += 1
             continue
-        ranked.append((-cover, age, cand))
+        not_master = os.path.normcase(os.path.abspath(cand)) != master
+        ranked.append((-cover, not_master, age, cand))
     ranked.sort()
-    best = ranked[0][2] if ranked else None
+    best = ranked[0][-1] if ranked else None
     if with_reason:
         return best, f"{busy} busy, {uncovered} without {'/'.join(kinds)} artifacts"
     return best
@@ -285,7 +336,7 @@ def main(argv, env=os.environ, now=None):
         try:
             if os.path.exists(os.path.join(target, "debug")):
                 return 0
-            donor, why = find_donor(target, now, kinds, env, with_reason=True)
+            donor, why = find_donor(target, now, kinds, env, with_reason=True, master=master_target(target))
             if donor is None:
                 print(f"gates: seed skipped, no warm donor for kind={'/'.join(kinds)} ({why})", file=sys.stderr)
                 return 0

@@ -143,6 +143,84 @@ impl LocalToolBox {
     }
 }
 
+/// One variant per name `LocalToolBox::call` dispatches. `call` matches on it exhaustively, so a
+/// variant without an arm does not compile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocalTool {
+    ListProjects,
+    ListProposals,
+    ListTeams,
+    LatestModels,
+    GetBudget,
+    GetKill,
+    GetRun,
+    GetJob,
+    ListJobs,
+    ListRuns,
+    GetEmailQueue,
+    GetEmail,
+    ListFiles,
+    ReadTeamFile,
+    DeclareRefinement,
+    Recall,
+    ProposeAction,
+    ProposeTeammate,
+    ReportToOwner,
+    SuggestModel,
+    SendTeamNote,
+    WebSearch,
+    WebRead,
+    ReadContext,
+    RequestTool,
+    VcsTicket,
+    CreateRun,
+    CreateJob,
+}
+
+/// The ONE place a dispatchable name is spelled: `call` resolves a name through it before
+/// dispatching, and `every_offered_tool_can_be_dispatched` checks every offered list against it,
+/// so the two cannot drift apart. A tool added to `LOCAL_TOOLS`, `COUNCIL_TOOLS`, `TEAM_TOOLS`,
+/// `HOSTED_TOOLS` or `BOX_ONLY_TOOLS` needs a row here.
+pub(super) const LOCAL_DISPATCH: &[(&str, LocalTool)] = &[
+    ("list_projects", LocalTool::ListProjects),
+    ("list_proposals", LocalTool::ListProposals),
+    ("list_teams", LocalTool::ListTeams),
+    ("latest_models", LocalTool::LatestModels),
+    ("get_budget", LocalTool::GetBudget),
+    ("get_kill", LocalTool::GetKill),
+    ("get_run", LocalTool::GetRun),
+    ("get_job", LocalTool::GetJob),
+    ("list_jobs", LocalTool::ListJobs),
+    ("list_runs", LocalTool::ListRuns),
+    ("get_email_queue", LocalTool::GetEmailQueue),
+    ("get_email", LocalTool::GetEmail),
+    ("list_files", LocalTool::ListFiles),
+    ("read_team_file", LocalTool::ReadTeamFile),
+    ("declare_refinement", LocalTool::DeclareRefinement),
+    ("recall", LocalTool::Recall),
+    ("propose_action", LocalTool::ProposeAction),
+    ("propose_teammate", LocalTool::ProposeTeammate),
+    ("report_to_owner", LocalTool::ReportToOwner),
+    ("suggest_model", LocalTool::SuggestModel),
+    ("send_team_note", LocalTool::SendTeamNote),
+    ("web_search", LocalTool::WebSearch),
+    ("web_read", LocalTool::WebRead),
+    ("read_context", LocalTool::ReadContext),
+    ("request_tool", LocalTool::RequestTool),
+    ("vcs_ticket", LocalTool::VcsTicket),
+    ("create_run", LocalTool::CreateRun),
+    ("create_job", LocalTool::CreateJob),
+];
+
+/// PURE: the dispatch arm `call` takes for `name`, or `None` where it answers "has no local
+/// dispatch".
+pub(super) fn local_tool(name: &str) -> Option<LocalTool> {
+    LOCAL_DISPATCH
+        .iter()
+        .find(|(listed, _)| *listed == name)
+        .map(|(_, tool)| *tool)
+}
+
 #[async_trait::async_trait]
 impl crate::models::local_agent::ToolBox for LocalToolBox {
     /// Derived from the router's own list, so a tool's description and schema reach a local model
@@ -213,39 +291,46 @@ impl crate::models::local_agent::ToolBox for LocalToolBox {
             };
         }
 
-        let answer = match name {
-            "list_projects" => self.tools.list_projects().await,
-            "list_proposals" => self.tools.list_proposals().await,
-            "list_teams" => self.tools.list_teams().await,
-            "latest_models" => {
+        // A tool on any offered list must also get a row in `LOCAL_DISPATCH`: this box dispatches
+        // to the methods DIRECTLY rather than through the router, so a name offered and unhandled
+        // is a tool the model is shown and then told does not exist.
+        // `every_offered_tool_can_be_dispatched` catches that; the match on `LocalTool` below is
+        // exhaustive, so a row without an arm does not compile.
+        let Some(tool) = local_tool(name) else {
+            // Unreachable while `LOCAL_DISPATCH` covers every offered list. Answered after
+            // `effect` and through the same redaction and fencing as any other answer, as before.
+            let answer = error_json(format!("{name} has no local dispatch"));
+            return finish_answer(&self.tools, &answer, effect);
+        };
+        let answer = match tool {
+            LocalTool::ListProjects => self.tools.list_projects().await,
+            LocalTool::ListProposals => self.tools.list_proposals().await,
+            LocalTool::ListTeams => self.tools.list_teams().await,
+            LocalTool::LatestModels => {
                 self.tools
                     .latest_models(Parameters(parsed!(LatestModelsParams)))
                     .await
             }
-            "get_budget" => self.tools.get_budget().await,
-            "get_kill" => self.tools.get_kill().await,
-            "get_run" => self.tools.get_run(Parameters(parsed!(RunGetParams))).await,
-            // A tool on `LOCAL_TOOLS` must also get an arm here: this box dispatches to the methods
-            // DIRECTLY rather than through the router, so a name offered and unhandled is a tool the
-            // model is shown and then told does not exist. `every_offered_tool_can_be_dispatched`
-            // catches that.
-            "get_job" => self.tools.get_job(Parameters(parsed!(IdParams))).await,
-            "list_jobs" => {
+            LocalTool::GetBudget => self.tools.get_budget().await,
+            LocalTool::GetKill => self.tools.get_kill().await,
+            LocalTool::GetRun => self.tools.get_run(Parameters(parsed!(RunGetParams))).await,
+            LocalTool::GetJob => self.tools.get_job(Parameters(parsed!(IdParams))).await,
+            LocalTool::ListJobs => {
                 self.tools
                     .list_jobs(Parameters(parsed!(JobsListParams)))
                     .await
             }
-            "list_runs" => {
+            LocalTool::ListRuns => {
                 self.tools
                     .list_runs(Parameters(parsed!(RunsListParams)))
                     .await
             }
-            "get_email_queue" => self.tools.get_email_queue().await,
-            "get_email" => self.tools.get_email(Parameters(parsed!(IdParams))).await,
+            LocalTool::GetEmailQueue => self.tools.get_email_queue().await,
+            LocalTool::GetEmail => self.tools.get_email(Parameters(parsed!(IdParams))).await,
             // `list_files` is on `COUNCIL_TOOLS` and not `LOCAL_TOOLS`, so the dispatch test must
             // walk every list this box is built with.
-            "list_files" => self.tools.list_files(Parameters(parsed!(PathParams))).await,
-            "read_team_file" => {
+            LocalTool::ListFiles => self.tools.list_files(Parameters(parsed!(PathParams))).await,
+            LocalTool::ReadTeamFile => {
                 self.tools
                     .read_team_file(Parameters(parsed!(PathParams)))
                     .await
@@ -253,28 +338,28 @@ impl crate::models::local_agent::ToolBox for LocalToolBox {
             // No `spend_is_permitted` guard, unlike `create_run` below: asking for an action starts
             // no model and costs nothing. What governs it is the alçada and the queue ceiling, both
             // read by the daemon on the other side of this call.
-            "declare_refinement" => {
+            LocalTool::DeclareRefinement => {
                 self.tools
                     .declare_refinement(Parameters(parsed!(DeclareRefinementParams)))
                     .await
             }
-            "recall" => self.tools.recall(Parameters(parsed!(RecallParams))).await,
-            "propose_action" => {
+            LocalTool::Recall => self.tools.recall(Parameters(parsed!(RecallParams))).await,
+            LocalTool::ProposeAction => {
                 self.tools
                     .propose_action(Parameters(parsed!(ProposeActionParams)))
                     .await
             }
-            "propose_teammate" => {
+            LocalTool::ProposeTeammate => {
                 self.tools
                     .propose_teammate(Parameters(parsed!(ProposeTeammateParams)))
                     .await
             }
-            "report_to_owner" => {
+            LocalTool::ReportToOwner => {
                 self.tools
                     .report_to_owner(Parameters(parsed!(ReportParams)))
                     .await
             }
-            "suggest_model" => {
+            LocalTool::SuggestModel => {
                 self.tools
                     .suggest_model(Parameters(parsed!(SuggestModelParams)))
                     .await
@@ -282,38 +367,38 @@ impl crate::models::local_agent::ToolBox for LocalToolBox {
             // No `spend_is_permitted` guard, for `propose_action`'s reason: leaving words for a
             // colleague starts no model and costs nothing. What governs it is the per-run ceiling,
             // read by the daemon on the other side of this call.
-            "send_team_note" => {
+            LocalTool::SendTeamNote => {
                 self.tools
                     .send_team_note(Parameters(parsed!(TeamNoteParams)))
                     .await
             }
-            "web_search" => {
+            LocalTool::WebSearch => {
                 self.tools
                     .web_search(Parameters(parsed!(SearchParams)))
                     .await
             }
-            "web_read" => self.tools.web_read(Parameters(parsed!(UrlParams))).await,
+            LocalTool::WebRead => self.tools.web_read(Parameters(parsed!(UrlParams))).await,
             // The two loadout doors, reachable only through `granted`. Both go over the same
             // loopback route as the MCP box, as this run (`RUN_ID_HEADER`), so the daemon decides
             // the scope: `read_context` opens only the refs of the run's own loadout, and
             // `request_tool` files a request for the run's own agent. `read_context` grades
             // `ReadsUntrusted`, so `effect` above already fenced it and marks the turn tainted.
-            "read_context" => {
+            LocalTool::ReadContext => {
                 self.tools
                     .read_context(Parameters(parsed!(PathParams)))
                     .await
             }
-            "request_tool" => {
+            LocalTool::RequestTool => {
                 self.tools
                     .request_tool(Parameters(parsed!(RequestToolParams)))
                     .await
             }
-            "vcs_ticket" => {
+            LocalTool::VcsTicket => {
                 self.tools
                     .vcs_ticket(Parameters(parsed!(VcsTicketParams)))
                     .await
             }
-            "create_run" | "create_job" => {
+            LocalTool::CreateRun | LocalTool::CreateJob => {
                 if let Err(reason) = self.spend_is_permitted().await {
                     // Answered as a tool result rather than as a failure, so the model can tell the
                     // person WHY nothing started instead of falling silent or trying again.
@@ -321,36 +406,44 @@ impl crate::models::local_agent::ToolBox for LocalToolBox {
                         "no work can start right now: {reason}"
                     )));
                 }
-                match name {
-                    "create_run" => self.tools.create_run(Parameters(parsed!(RunParams))).await,
+                match tool {
+                    LocalTool::CreateRun => {
+                        self.tools.create_run(Parameters(parsed!(RunParams))).await
+                    }
                     _ => self.tools.create_job(Parameters(parsed!(JobParams))).await,
                 }
             }
-            // Unreachable while this match covers `LOCAL_TOOLS`, which
-            // `every_local_tool_can_be_dispatched` is what proves.
-            other => error_json(format!("{other} has no local dispatch")),
         };
 
-        // Filtered by the same redaction `filter_outgoing` uses on the MCP path (never a second copy
-        // of the rule). Every result goes through it, untrusted or not: `get_run` hands back a whole
-        // run row, stdout included, where a transcript can carry a token it echoed, and the answer
-        // reaches Telegram either way.
-        let text = redact_rendered(&answer);
-
-        // And fenced by the same function as over MCP: `answer.text` goes straight back to the local
-        // model as a tool result, so a page's words would otherwise arrive undelimited.
-        //
-        // Keyed on `effect` (`effect_of_call`, not the table): this side holds the pool, so it knows
-        // a triage run's stdout is a stranger's words even though `get_run` reads `ReadsOwn` by name.
-        let untrusted = effect == ToolEffect::ReadsUntrusted;
-        let text = if untrusted {
-            fence_untrusted(&text, self.tools.boundary_nonce())
-        } else {
-            text
-        };
-
-        crate::models::local_agent::ToolAnswer { text, untrusted }
+        finish_answer(&self.tools, &answer, effect)
     }
+}
+
+/// Every dispatched answer's last step: redacted, then fenced when `effect` says untrusted.
+fn finish_answer(
+    tools: &NucleosTools,
+    answer: &str,
+    effect: ToolEffect,
+) -> crate::models::local_agent::ToolAnswer {
+    // Filtered by the same redaction `filter_outgoing` uses on the MCP path (never a second copy
+    // of the rule). Every result goes through it, untrusted or not: `get_run` hands back a whole
+    // run row, stdout included, where a transcript can carry a token it echoed, and the answer
+    // reaches Telegram either way.
+    let text = redact_rendered(answer);
+
+    // And fenced by the same function as over MCP: `answer.text` goes straight back to the local
+    // model as a tool result, so a page's words would otherwise arrive undelimited.
+    //
+    // Keyed on `effect` (`effect_of_call`, not the table): this side holds the pool, so it knows
+    // a triage run's stdout is a stranger's words even though `get_run` reads `ReadsOwn` by name.
+    let untrusted = effect == ToolEffect::ReadsUntrusted;
+    let text = if untrusted {
+        fence_untrusted(&text, tools.boundary_nonce())
+    } else {
+        text
+    };
+
+    crate::models::local_agent::ToolAnswer { text, untrusted }
 }
 
 pub(super) fn json_result<T: Serialize>(result: Result<T, String>) -> String {

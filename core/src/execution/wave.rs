@@ -26,8 +26,30 @@ pub fn cutoff(now: DateTime<Utc>) -> String {
     stamp(now - chrono::Duration::seconds(LEASE_SECONDS))
 }
 
-/// The most workers one wave may ask for; more is a caller bug, refused at the route.
+/// The most workers one wave may ask for when the setting cannot be read; the setting
+/// (`autopilot_global.max_wave_workers`, migration 0395) defaults to the same 4.
 pub const MAX_WORKERS: i64 = 4;
+
+/// The most workers one wave may ask for now; more is a caller bug, refused at the route. The
+/// setting in its mode (`auto` floats it up from the setting, `capacity_auto`), or `MAX_WORKERS`
+/// when it cannot be read.
+pub async fn max_workers(pool: &SqlitePool) -> i64 {
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT max_wave_workers, max_wave_workers_mode FROM autopilot_global LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    match row {
+        Some((workers, mode)) if mode == "auto" => crate::execution::capacity_auto::effective(
+            crate::execution::capacity_auto::WAVE_WORKERS,
+            workers.max(1),
+        ),
+        Some((workers, _)) => workers.max(1),
+        None => MAX_WORKERS,
+    }
+}
 
 /// What a grant came to.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
