@@ -76,3 +76,21 @@ fn shared_routes_stay_registered() {
         "routes no longer registered in core/src/http*: {missing:?}"
     );
 }
+
+/// The reverse guard: `GET /assistant/{turn_id}` only served the v1 sidecar's poll of a turn and
+/// phase 4 removed it (spec §11). Its `/live` and `/live/stream` children are separate literals
+/// and stay; `registers` matches the closing quote, so they do not trip this.
+#[test]
+fn v1_only_routes_stay_removed() {
+    let text = http_sources();
+    let gone = [concat!("/assistant/", "{turn_id}")];
+    let back: Vec<&str> = gone
+        .iter()
+        .copied()
+        .filter(|r| registers(&text, r))
+        .collect();
+    assert!(
+        back.is_empty(),
+        "v1-only routes registered again in core/src/http*: {back:?}"
+    );
+}
