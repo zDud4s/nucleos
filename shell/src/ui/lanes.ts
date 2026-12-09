@@ -204,7 +204,6 @@ const LANE_OF: Record<string, FeedLane> = {
   backup_taken: "machine",
   backup_failed: "machine",
   claude_run_limit: "machine",
-  "voice.memo": "machine",
 };
 
 /** The kinds this module places by name. For the completeness test. */
