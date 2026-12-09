@@ -12,8 +12,18 @@ const BACKOFF_MS: [u64; 3] = [100, 300, 700];
 
 /// Whether an error text says the database was momentarily busy: SQLite's `database is locked`,
 /// `database table is locked`, `SQLITE_BUSY`, or the pool out of connections (`pool timed out`).
+///
+/// Never for a text naming Windows `os error 206` (command line or file name too long) or `267`
+/// (directory name invalid), whatever else it says: a spawn refused that way fails the same way on
+/// every try, so it must fail the branch at the first attempt rather than be waited out as `_held`.
 pub fn is_transient_message(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
+    if ["os error 206", "os error 267"]
+        .iter()
+        .any(|marker| message.contains(marker))
+    {
+        return false;
+    }
     [
         "database is locked",
         "database table is locked",
@@ -95,6 +105,26 @@ mod tests {
         }
         assert!(is_transient_error(&sqlx::Error::PoolTimedOut));
         assert!(!is_transient_error(&sqlx::Error::RowNotFound));
+    }
+
+    /// AC3: a residual 206/267 is never a passing fault, even beside a busy-database text.
+    #[test]
+    fn a_permanent_spawn_error_is_never_transient() {
+        for text in [
+            "failed to spawn claude: The filename or extension is too long. (os error 206)",
+            "failed to spawn claude: The directory name is invalid. (os error 267)",
+            "database is locked (os error 206)",
+            "pool timed out; then failed to spawn git (OS ERROR 267)",
+        ] {
+            assert!(!is_transient_message(text), "{text}");
+        }
+        assert_eq!(
+            feed_kind_for(
+                "worktree_provision_failed",
+                "database is locked (os error 206)"
+            ),
+            "worktree_provision_failed"
+        );
     }
 
     #[test]
