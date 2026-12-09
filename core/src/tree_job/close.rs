@@ -264,7 +264,8 @@ pub async fn close_node(
     {
         return Err(NodeError::Conflict(format!(
             "node {node_id} is the top node of branch {}, which is {}; it closes only once the \
-             branch is merged or dropped, and a {} report cannot be recorded meanwhile",
+             branch is merged or dropped, and a {} report cannot be recorded meanwhile (only done, blocked, failed, handoff or \
+             split can)",
             branch.name, branch.state, parsed.outcome
         ))
         .into());
