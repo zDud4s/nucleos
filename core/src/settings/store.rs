@@ -369,6 +369,8 @@ impl Settings {
             ),
             Change::Delete => snapshot.remove(scope, doc.name),
         }
+        // A write to `automations` or `autopilot` may leave an automation on that can never fire.
+        crate::automations::preconditions::warn_on_change(&snapshot, scope, doc.name);
         self.swap(snapshot);
         Ok(next)
     }

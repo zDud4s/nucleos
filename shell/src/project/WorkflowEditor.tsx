@@ -84,6 +84,23 @@ function inTextField(target: EventTarget | null): boolean {
   return target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
 }
 
+/** Field edits coalesce per node and field; a type change (it clears other keys) stays its own step. */
+function nodePatchKey(id: string, patch: NodePatch): string | undefined {
+  const fields = Object.keys(patch);
+  if (fields.length === 0 || fields.includes("type")) return undefined;
+  return `node:${id}:${fields.sort().join(",")}`;
+}
+
+/** Typing in an existing `when` coalesces; switching the edge's kind (none/when/pass/fail) does not. */
+function edgePatchKey(
+  index: number,
+  current: { when?: string },
+  patch: { when?: string; verdict?: "pass" | "fail" },
+): string | undefined {
+  if (current.when === undefined || patch.verdict !== undefined || patch.when === undefined) return undefined;
+  return `edge:${index}:when`;
+}
+
 function EditorBody({
   projectId,
   name,
@@ -109,8 +126,9 @@ function EditorBody({
   const dirty = isDirty(history);
   const guard = useLeaveGuard(dirty);
 
-  function edit(change: (d: Draft) => Draft) {
-    setHistory((h) => commit(h, change(h.present)));
+  /** `key` coalesces a run of edits to one field into one undo step; structural edits pass none. */
+  function edit(change: (d: Draft) => Draft, key?: string) {
+    setHistory((h) => commit(h, change(h.present), key));
   }
 
   // Validation follows the draft, debounced; an answer for an older draft is dropped.
@@ -189,11 +207,11 @@ function EditorBody({
     else onExit();
   }
 
-  const maps = problemMaps(problems);
+  const maps = problemMaps(problems, draft.graph.edges.length);
   const nodeRaw = draft.graph.nodes.find((n) => n.id === node) ?? null;
   const edgeRaw = edge === null ? null : (draft.graph.edges[edge] ?? null);
   const messagesFor = (pick: (p: Problem) => boolean) => problems.filter(pick).map((p) => p.message);
-  const loose = problems.filter((p) => p.node === undefined && p.edge === undefined);
+  const loose = maps.general;
 
   return (
     <div className="flex flex-col gap-3">
@@ -255,9 +273,9 @@ function EditorBody({
       ) : null}
       {loose.length === 0 ? null : (
         <ul className="flex flex-col gap-1">
-          {loose.map((p) => (
-            <li key={p.message}>
-              <ErrorNote>{p.message}</ErrorNote>
+          {loose.map((message) => (
+            <li key={message}>
+              <ErrorNote>{message}</ErrorNote>
             </li>
           ))}
         </ul>
@@ -298,7 +316,7 @@ function EditorBody({
               node={nodeRaw}
               body={nodeRaw.body === undefined ? undefined : (draft.bodies[nodeRaw.body] ?? "")}
               problems={messagesFor((p) => p.node === nodeRaw.id && p.edge === undefined)}
-              onChange={(patch: NodePatch) => edit((d) => patchNode(d, nodeRaw.id, patch))}
+              onChange={(patch: NodePatch) => edit((d) => patchNode(d, nodeRaw.id, patch), nodePatchKey(nodeRaw.id, patch))}
               onRename={(next) => {
                 const result = renameNode(draft, nodeRaw.id, next);
                 if ("error" in result) return result.error;
@@ -307,7 +325,8 @@ function EditorBody({
                 return null;
               }}
               onBody={(text) => {
-                if (nodeRaw.body !== undefined) edit((d) => setBody(d, nodeRaw.body as string, text));
+                const path = nodeRaw.body;
+                if (path !== undefined) edit((d) => setBody(d, path, text), `body:${path}`);
               }}
               onRemove={() => {
                 edit((d) => removeNodes(d, [nodeRaw.id]));
@@ -319,7 +338,7 @@ function EditorBody({
               key={edge}
               edge={edgeRaw}
               problems={messagesFor((p) => p.edge === edge)}
-              onChange={(patch) => edit((d) => patchEdge(d, edge, patch))}
+              onChange={(patch) => edit((d) => patchEdge(d, edge, patch), edgePatchKey(edge, edgeRaw, patch))}
               onRemove={() => {
                 edit((d) => removeEdges(d, [edge]));
                 setEdge(null);

@@ -120,6 +120,7 @@ pub(crate) fn check_bind_scope(
 }
 
 /// `targetInfo.targetId` of a `Target.getTargetInfo` reply.
+#[cfg(any(windows, test))]
 fn parse_target_id(reply: &str) -> Result<String, String> {
     let value: serde_json::Value =
         serde_json::from_str(reply).map_err(|_| "target_info_invalid".to_string())?;
@@ -198,6 +199,7 @@ async fn get_target_id(app: &AppHandle, tab_id: &str) -> Result<String, String> 
 /// `Fetch.enable` params that pause only `Document` requests at the request stage (spike d). CDP
 /// patterns cannot tell frames apart, so the receiver of `Fetch.requestPaused` must keep
 /// only main-frame events (`frameId` equal to the page's); sub-resources never match.
+#[cfg(any(windows, test))]
 pub(crate) fn main_frame_fetch_params() -> serde_json::Value {
     serde_json::json!({
         "patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]
