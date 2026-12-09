@@ -131,6 +131,8 @@ pub fn get_named<T: Clone + 'static>(scope: &Scope, name: &str) -> Option<T> {
 pub async fn init(pool: &SqlitePool) -> Result<Settings, SettingsError> {
     let settings = global();
     settings.load(pool).await?;
+    // One warn line per automation that is switched on but can never fire.
+    crate::automations::preconditions::warn_all(&settings.snapshot());
     Ok(settings)
 }
 
