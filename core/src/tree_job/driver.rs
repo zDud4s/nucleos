@@ -42,7 +42,7 @@ use super::no_change::NO_CHANGE_KEY;
 use super::no_change::parked_as_no_change;
 use super::open::{FIX_PREFIX, relaunch_node, run_is_live};
 use super::pending_start::has_pending_starts;
-use super::relaunch::{budget_refusal, refusal_question};
+use super::relaunch::{BUDGET_UNREADABLE, BudgetGate, budget_gate, refusal_question};
 use super::rescue;
 use super::retry;
 use super::store::{self, TreeJob};
@@ -313,6 +313,9 @@ async fn root_step(state: &AppState, job: &TreeJob, parks: &mut Vec<Park>) -> Re
             match rescue::attempt(state, root, run, &suffix).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
+                // The budget could not be read: nothing started and nothing was spent, so the
+                // root waits for a later tick instead of asking the owner.
+                Err(error) if error == BUDGET_UNREADABLE => return Ok(()),
                 Err(error) => {
                     tracing::warn!(job = %job.id, %error, "tree driver could not rescue the root");
                 }
@@ -482,6 +485,11 @@ async fn at_work(
                 .map_err(|e| e.to_string())?;
             if closed_done {
                 Some("done")
+            } else if super::split_wait::waits_for_children(&job.manifest, name) {
+                // Ticket #787: a top node whose children are still at work or pending a slot did
+                // not end "without a report": the branch waits for them, with no rescue and no
+                // owner question. Once they settle, a node still without a report is rescued.
+                return Ok(());
             } else {
                 Some("failed")
             }
@@ -569,6 +577,10 @@ async fn at_work(
             return Ok(());
         }
     }
+    // The deletions the leaf listed are carried out before the checkpoint commits its worktree.
+    if let Some(branch) = job.manifest.branches.get(name) {
+        super::pending_deletions::apply_for_branch(pool, branch).await;
+    }
     // Rust the branch owns is formatted before its gate, so a rustfmt red does not happen.
     let owned_ctx = super::checkpoint_ctx::for_branch(job, name, false);
     if let Some(branch) = job.manifest.branches.get(name)
@@ -596,8 +608,9 @@ async fn at_work(
         }
         return Ok(());
     }
-    // An orchestrator branch waits for its children: its gate runs after they merged into it.
-    if !super::nesting::children_settled(&job.manifest, name) {
+    // An orchestrator branch waits for its children, built or still pending a slot: its gate runs
+    // after they merged into it.
+    if super::split_wait::waits_for_children(&job.manifest, name) {
         return Ok(());
     }
     if super::nesting::all_children_dropped(&job.manifest, name) {
@@ -818,10 +831,15 @@ async fn red(
         return Ok(());
     }
 
-    if let Some(reason) = budget_refusal(pool, &node).await {
-        // A fix run is paid for: past the tree's limit the owner is asked, and the run id stays.
-        parks.push((node.clone(), refusal_question(&node, &reason)));
-        return Ok(());
+    match budget_gate(pool, &node).await {
+        BudgetGate::Open => {}
+        BudgetGate::Refused(reason) => {
+            // A fix run is paid for: past the tree's limit the owner is asked, and the run id stays.
+            parks.push((node.clone(), refusal_question(&node, &reason)));
+            return Ok(());
+        }
+        // An unknown budget pays for nothing and asks nothing: the branch stays red for next tick.
+        BudgetGate::Unreadable => return Ok(()),
     }
     let suffix = fix_suffix(&findings);
     relaunch_node(state, &node, &run, &key, Some(&suffix)).await?;
@@ -862,11 +880,13 @@ async fn merge(
     if queued {
         let before = conflict_attempts(job, name);
         // Past the tree's budget no resolution is paid for: the conflict is claimed (so the
-        // resolver never picks it up) and the owner is asked at once.
-        let claim = matches!(
-            tree_budget::permits_next_node(pool, &job.root_node_id).await,
-            Permit::No { .. }
-        );
+        // resolver never picks it up) and the owner is asked at once. A budget that could not be
+        // read neither claims (the resolver would be paid for) nor asks: the next tick settles.
+        let claim = match tree_budget::permits_next_node(pool, &job.root_node_id).await {
+            Permit::Yes => false,
+            Permit::No { .. } => true,
+            Permit::Retry { .. } => return Ok(()),
+        };
         let settled = settle_merge(pool, job, name, Duration::ZERO, claim)
             .await
             .map_err(|e| e.to_string())?;
@@ -4336,6 +4356,36 @@ pub(crate) mod tests {
         assert!(gate.calls().is_empty());
     }
 
+    /// Ticket #787: a top node that split ends its run while a child is still at work. That is not
+    /// a run "without a report": the branch waits for the child, parked on nothing and asking
+    /// nobody, even with its rescue already spent.
+    #[tokio::test]
+    async fn a_top_node_whose_child_is_at_work_is_not_read_as_ending_without_a_report() {
+        const JOB: &str = "drv-no-report-split";
+        let fx = Fixture::new().await;
+        let mut kid = code_branch("api-x", "building", Some("api-x-node"));
+        kid.parent = Some("api".to_owned());
+        fx.seed_job(
+            JOB,
+            vec![code_branch("api", "building", Some("api-node")), kid],
+            None,
+        )
+        .await;
+        fx.add_node(JOB, "api-node", "orchestrator").await;
+        fx.save_launch("api-node").await;
+        fx.save_launch_keyed("api-node", "rescue-0").await;
+        fx.run_ended("api-node", None).await;
+        fx.add_node(JOB, "api-x-node", "leaf").await;
+        fx.run_live("api-x-node").await;
+        let gate = FakeGate::answering(vec![]);
+
+        fx.tick(JOB, &gate).await;
+
+        assert_eq!(fx.branch(JOB, "api").await.state, "building");
+        assert!(fx.open_questions(JOB, "api-node").await.is_empty());
+        assert!(gate.calls().is_empty());
+    }
+
     /// No misfire: a live run with no report yet, and a node closed `done` with no report row, are
     /// neither parked nor asked about.
     #[tokio::test]
@@ -4518,6 +4568,42 @@ pub(crate) mod tests {
         let asked = fx.open_questions(JOB, NODE).await;
         assert_eq!(asked.len(), 1, "the owner is told once: {asked:?}");
         assert!(asked[0].to_lowercase().contains("budget"), "{:?}", asked[0]);
+    }
+
+    #[tokio::test]
+    async fn a_red_gate_with_an_unreadable_budget_neither_relaunches_nor_parks() {
+        const JOB: &str = "drv-fix-budget-unreadable";
+        const NODE: &str = "api-node";
+        let fx = Fixture::new().await;
+        fx.seed_job(JOB, vec![code_branch("api", "red", Some(NODE))], None)
+            .await;
+        fx.add_node(JOB, NODE, "orchestrator").await;
+        fx.run_ended(NODE, Some("done")).await;
+        fx.save_launch(NODE).await;
+        // The budget cannot be read: no paid run, and nothing for the owner either.
+        sqlx::query("DROP TABLE tree_budgets")
+            .execute(&fx.state.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            budget_gate(&fx.state.pool, NODE).await,
+            BudgetGate::Unreadable
+        );
+        let run_before = fx.current_run(NODE).await;
+        let gate = FakeGate::answering(vec![]);
+
+        fx.tick(JOB, &gate).await;
+        fx.tick(JOB, &gate).await;
+
+        assert_eq!(
+            fx.launches(NODE, "fix-").await,
+            0,
+            "no paid run was started"
+        );
+        assert_eq!(fx.current_run(NODE).await, run_before);
+        assert_eq!(fx.branch(JOB, "api").await.state, "red", "not parked");
+        let asked = fx.open_questions(JOB, NODE).await;
+        assert!(asked.is_empty(), "nothing is asked: {asked:?}");
     }
 
     // ---- a start refused for disk alone is retried by the driver ---------------------------

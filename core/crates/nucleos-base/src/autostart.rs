@@ -567,10 +567,9 @@ fn user_id_from(domain: Option<&str>, name: Option<&str>) -> Option<String> {
 /// or `<repo_root>/core/target/{debug,release}/`, and there the repo root is the answer. Every
 /// other layout uses the exe's own directory: installed ones (`%LOCALAPPDATA%\NucleOS\`,
 /// `/usr/bin`, `NucleOS.app/Contents/MacOS`), and also the shared `.cargo-target-*` directories
-/// and `.nucleos-run`, which are not inside a repo. The daemon reads nothing repo-relative except
-/// the one-time copy of a legacy `.ai/`, so the exe's directory is a sound default — and better
-/// than omitting `<WorkingDirectory>`, which Task Scheduler does NOT default to the exe's own
-/// directory on its own.
+/// and `.nucleos-run`, which are not inside a repo. The daemon reads nothing repo-relative, so
+/// the exe's directory is a sound default — and better than omitting `<WorkingDirectory>`, which
+/// Task Scheduler does NOT default to the exe's own directory on its own.
 fn working_directory_for(exe_path: &Path) -> PathBuf {
     let name_is = |p: &Path, names: &[&str]| {
         p.file_name()
@@ -736,9 +735,48 @@ fn write_entry(path: &Path, content: &str) -> std::io::Result<()> {
     crate::storage::write_atomic(path, content.as_bytes())
 }
 
-/// PURE: the macOS LaunchAgent. `exe` and `workdir` come from [`one_line`].
+/// The directories launchd's default PATH holds; kept last so the system tools stay reachable.
 #[cfg(any(target_os = "macos", test))]
-fn launch_agent_plist(exe: &str, workdir: &str) -> String {
+const SYSTEM_PATH: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// PURE: the PATH a daemon started by launchd (or from Finder) should run with on macOS.
+///
+/// launchd hands a LaunchAgent only `/usr/bin:/bin:/usr/sbin:/sbin`, so `claude` in
+/// `~/.local/bin` and `codex`/`node`/`python3` from Homebrew look missing. The user directories
+/// come first, then `extra` (e.g. a login shell's or the inherited PATH), then the system
+/// directories. Empty and relative entries are dropped and the first occurrence of each wins.
+#[cfg(any(target_os = "macos", test))]
+fn daemon_path(home: Option<&str>, extra: &[&str]) -> String {
+    let home_bin = home
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("{}/.local/bin", h.trim_end_matches('/')));
+    let preferred = home_bin
+        .into_iter()
+        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(String::from));
+    let rest = extra
+        .iter()
+        .flat_map(|p| p.split(':'))
+        .map(str::to_owned)
+        .chain(SYSTEM_PATH.map(String::from));
+    let mut entries: Vec<String> = Vec::new();
+    for entry in preferred.chain(rest) {
+        if entry.starts_with('/') && !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+    entries.join(":")
+}
+
+/// PURE: the macOS LaunchAgent. `exe`, `workdir` and `path` come from [`one_line`] (`path` via
+/// [`daemon_path`]).
+///
+/// `KeepAlive` with `SuccessfulExit = false` makes launchd restart a daemon that crashed or exited
+/// non-zero, while a clean exit (a deliberate stop or relaunch, `relaunch::exit_code_for_stop`)
+/// stays down. launchd has no restart cap like the systemd unit's `StartLimitBurst`, so
+/// `ThrottleInterval` spaces restarts a minute apart, as `RestartSec=60` does there: a daemon that
+/// leaves because another one already answers on the port exits non-zero before touching data.
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent_plist(exe: &str, workdir: &str, path: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -747,13 +785,17 @@ fn launch_agent_plist(exe: &str, workdir: &str) -> String {
   <key>Label</key><string>{LAUNCH_AGENT_LABEL}</string>
   <key>ProgramArguments</key><array><string>{}</string></array>
   <key>WorkingDirectory</key><string>{}</string>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{}</string></dict>
   <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
   <key>AbandonProcessGroup</key><true/>
 </dict>
 </plist>
 "#,
         xml_escape(exe),
-        xml_escape(workdir)
+        xml_escape(workdir),
+        xml_escape(path)
     )
 }
 
@@ -848,7 +890,11 @@ fn launch_agent_path() -> std::io::Result<PathBuf> {
 fn launch_agent_for(exe_path: &Path) -> std::io::Result<String> {
     let exe = one_line(exe_path)?;
     let workdir = one_line(&working_directory_for(exe_path))?;
-    Ok(launch_agent_plist(&exe, &workdir))
+    // Deterministic on purpose: `is_registered` compares the file byte for byte, so a PATH taken
+    // from the environment would make a terminal-started and a launchd-started daemon rewrite it.
+    let home = directories::BaseDirs::new().and_then(|b| one_line(b.home_dir()).ok());
+    let path = daemon_path(home.as_deref(), &[]);
+    Ok(launch_agent_plist(&exe, &workdir, &path))
 }
 
 #[cfg(target_os = "macos")]
@@ -1427,7 +1473,7 @@ mod tests {
 
     #[test]
     fn a_launch_agent_runs_this_exe_at_login_from_its_working_directory() {
-        let plist = launch_agent_plist("/opt/n/nucleos-core", "/opt/n");
+        let plist = launch_agent_plist("/opt/n/nucleos-core", "/opt/n", "/u/.local/bin:/usr/bin");
         assert!(
             plist.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"),
             "{plist}"
@@ -1436,7 +1482,10 @@ mod tests {
             "<key>Label</key><string>dev.nucleos.core</string>",
             "<array><string>/opt/n/nucleos-core</string></array>",
             "<key>WorkingDirectory</key><string>/opt/n</string>",
+            "<key>EnvironmentVariables</key><dict><key>PATH</key><string>/u/.local/bin:/usr/bin</string></dict>",
             "<key>RunAtLoad</key><true/>",
+            "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>",
+            "<key>ThrottleInterval</key><integer>60</integer>",
             "<key>AbandonProcessGroup</key><true/>",
         ] {
             assert!(plist.contains(line), "missing {line:?} in {plist}");
@@ -1445,10 +1494,42 @@ mod tests {
 
     #[test]
     fn a_launch_agent_escapes_xml_in_the_path() {
-        let plist = launch_agent_plist("/opt/R&D <x>/nucleos-core", "/opt/R&D <x>");
+        let plist = launch_agent_plist(
+            "/opt/R&D <x>/nucleos-core",
+            "/opt/R&D <x>",
+            "/Users/R&D <x>/.local/bin:/usr/bin",
+        );
         assert!(plist.contains("<string>/opt/R&amp;D &lt;x&gt;/nucleos-core</string>"));
         assert!(plist.contains("<string>/opt/R&amp;D &lt;x&gt;</string>"));
+        assert!(plist.contains("<string>/Users/R&amp;D &lt;x&gt;/.local/bin:/usr/bin</string>"));
         assert!(!plist.contains("R&D"), "{plist}");
+    }
+
+    #[test]
+    fn a_daemon_path_puts_user_dirs_first_and_keeps_the_system_dirs() {
+        assert_eq!(
+            daemon_path(Some("/Users/me/"), &[]),
+            "/Users/me/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+        assert_eq!(
+            daemon_path(None, &[]),
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+    }
+
+    #[test]
+    fn a_daemon_path_dedupes_and_drops_empty_and_relative_entries() {
+        let path = daemon_path(
+            Some("/Users/me"),
+            &[
+                "/usr/bin:/opt/x/bin::.:bin",
+                "/opt/homebrew/bin:/opt/x/bin:/opt/y",
+            ],
+        );
+        assert_eq!(
+            path,
+            "/Users/me/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/opt/x/bin:/opt/y:/bin:/usr/sbin:/sbin"
+        );
     }
 
     /// systemd splits `ExecStart=` on whitespace unless a word is quoted, and expands `%` specifiers

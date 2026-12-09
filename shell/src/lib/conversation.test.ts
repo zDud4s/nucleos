@@ -196,6 +196,33 @@ describe("the conversation mode", () => {
     });
   });
 
+  it("suppression defaults to on and can be set explicitly", () => {
+    const ended = { type: "speechEnded" } as const;
+    const ignored = { phase: "speaking", action: "nothing" };
+    expect(onConversationEvent("speaking", ended, {})).toEqual(ignored);
+    expect(
+      onConversationEvent("speaking", ended, { suppressSpeechEndedWhileSpeaking: true }),
+    ).toEqual(ignored);
+  });
+
+  it("with suppression off (AEC holds) a speechEnded while speaking is transcribed", () => {
+    expect(
+      onConversationEvent(
+        "speaking",
+        { type: "speechEnded" },
+        { suppressSpeechEndedWhileSpeaking: false },
+      ),
+    ).toEqual({ phase: "hearing", action: "transcribeSegment" });
+    // Barge-in is unchanged by the switch.
+    expect(
+      onConversationEvent(
+        "speaking",
+        { type: "speechStarted" },
+        { suppressSpeechEndedWhileSpeaking: false },
+      ),
+    ).toEqual({ phase: "hearing", action: "stopPlaybackAndRecord" });
+  });
+
   it("knows when the microphone is open, so the window can say so", () => {
     expect(micIsOpen("off")).toBe(false);
     for (const phase of PHASES.filter((p) => p !== "off")) {
