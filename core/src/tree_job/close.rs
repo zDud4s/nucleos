@@ -251,6 +251,9 @@ pub async fn close_node(
         None => None,
     };
 
+    // A held top node records its split in every state (tickets #786, #787): the report stands
+    // under its run (status `done`) and the driver keeps the branch waiting for the children, so
+    // the run ending is not read as a run without a report.
     let records = holds
         && matches!(
             parsed.outcome.as_str(),
@@ -1322,6 +1325,40 @@ mod tests {
 
             let recorded = fx.send(top, &report, None).await.unwrap();
 
+            fx.assert_recorded(top, &recorded, &report, "7", "done")
+                .await;
+        }
+    }
+
+    /// Ticket #787: a top node that split while its branch builds records the split (as `done`)
+    /// and stays running when the branch has a child, built or still pending a slot, so its run
+    /// ending is not read as a run without a report.
+    #[tokio::test]
+    async fn a_branch_top_node_with_a_child_records_its_split_and_stays_running() {
+        for pending in [false, true] {
+            let fx = Fixture::new(None).await;
+            let top = &fx.leaf;
+            let mut branches = vec![branch("api", "backend", "building", &top.id)];
+            if !pending {
+                let mut kid = branch("api-x", "backend", "building", "kid-node");
+                kid.parent = Some("api".to_owned());
+                branches.push(kid);
+            }
+            fx.set_branches(branches).await;
+            if pending {
+                let mut job = store::load(&fx.pool, JOB).await.unwrap().unwrap();
+                job.manifest.extra.insert(
+                    "pending_starts".to_owned(),
+                    serde_json::json!({ "api-x": { "caller": top.id, "parent": "api" } }),
+                );
+                store::update(&fx.pool, &job).await.unwrap();
+            }
+            set_run(&fx.pool, &top.id, "7").await;
+            let report = outcome_report(top, "split");
+
+            let recorded = fx.send(top, &report, None).await.unwrap();
+
+            assert_eq!(recorded.status, "running", "pending: {pending}");
             fx.assert_recorded(top, &recorded, &report, "7", "done")
                 .await;
         }
