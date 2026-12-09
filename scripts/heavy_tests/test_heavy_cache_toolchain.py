@@ -100,7 +100,7 @@ class ToolchainTests(unittest.TestCase):
         self.run_cmd(self.ARGV)
         self.run_cmd(self.ARGV, NUCLEOS_HEAVY_FORCE="1")
         self.assertEqual(self.cache_rows()[-1]["cache"], "skip_forced")
-        self.run_cmd(self.ARGV, NUCLEOS_HEAVY_FULL="1")
+        self.run_cmd(self.ARGV + ["a::one"], NUCLEOS_HEAVY_FULL="1")
         self.assertEqual(self.cache_rows()[-1]["cache"], "skip_full")
         self.run_cmd(["cargo", "build"])
         self.assertEqual(self.cache_rows()[-1]["cache"], "uncacheable")
