@@ -31,7 +31,7 @@ pub use self::shell_shape::*;
 use self::write_guards::*;
 pub use self::write_guards::{heavy_wrapper_arguments, path_has_suffix, split_first_token};
 
-pub const CLASSIFIER_VERSION: u32 = 26;
+pub const CLASSIFIER_VERSION: u32 = 27;
 
 /// Tools that change nothing outside the session: they bring information in, or move the agent's own
 /// bookkeeping.
@@ -1548,8 +1548,9 @@ fn runs_an_approval_command_word(text: &str, shell: crate::command_reader::Shell
 }
 
 /// PURE: whether one normalized simple command runs `deploy` or `git tag`. The program is the first
-/// word after leading `NAME=value` assignments, so `grep deploy x`, `echo deploy` and `./deploy.sh`
-/// do not match, and `git -C dir tag v1` does.
+/// word after leading `NAME=value` assignments, so `grep deploy x` and `echo deploy` do not match,
+/// and `git -C dir tag v1` does. A deploy SCRIPT is a deploy too (spec D2, AC26): `./deploy.sh`,
+/// `bash scripts/deploy.sh`, `npm run deploy`, `yarn deploy:prod`, `make deploy`.
 fn names_approval_command_word(normalized: &str) -> bool {
     let mut words = normalized
         .split(' ')
@@ -1557,8 +1558,20 @@ fn names_approval_command_word(normalized: &str) -> bool {
     let Some(first) = words.next() else {
         return false;
     };
+    let mut operands = words
+        .clone()
+        .filter(|w| !w.starts_with('-'))
+        .map(|w| w.trim_matches(['"', '\'']));
     match program_name(first) {
         "deploy" => true,
+        // A package script or a build target named `deploy` (`deploy:prod` is the npm convention).
+        "npm" | "pnpm" | "yarn" | "bun" | "make" | "just" => operands
+            .find(|w| !matches!(*w, "run" | "run-script"))
+            .is_some_and(|w| w == "deploy" || w.starts_with("deploy:")),
+        // An interpreter handed a deploy script: its first operand is the program that runs.
+        "sh" | "bash" | "zsh" | "pwsh" | "powershell" | "python" | "python3" | "node" => {
+            operands.next().is_some_and(is_deploy_script)
+        }
         "git" => {
             while let Some(word) = words.next() {
                 if matches!(word, "-c" | "--git-dir" | "--work-tree" | "--namespace") {
@@ -1569,8 +1582,16 @@ fn names_approval_command_word(normalized: &str) -> bool {
             }
             false
         }
-        _ => false,
+        _ => is_deploy_script(first),
     }
+}
+
+/// PURE: whether a word names a script file called `deploy` (`./deploy.sh`, `scripts\deploy.ps1`).
+/// The extension is required, so the bare `deploy` program stays the arm above.
+fn is_deploy_script(word: &str) -> bool {
+    program_name(word)
+        .split_once('.')
+        .is_some_and(|(stem, _)| stem == "deploy")
 }
 
 /// Whether `command` is exactly `nucleos-core --verify-ticket <digits>` or `nucleos-core --verify`,
@@ -3500,9 +3521,16 @@ mod tests {
             "grep deploy notes.md",
             "echo deploy",
             "git commit -m \"fix deploy\"",
-            "./deploy.sh",
+            "grep deploy docs/x.md",
+            "cat deploy.sh",
             "git log --oneline",
             "echo git tag",
+            "npm test",
+            "npm run build",
+            "yarn add deployer",
+            "python -m pytest",
+            "make",
+            "./deployer.sh",
         ] {
             let got = classify("Bash", &json!({"command": command}), None);
             assert_ne!(got.action_class, "push-merge-deploy", "{command}");
@@ -3510,6 +3538,44 @@ mod tests {
         assert!(names_approval_command_word("git -c a=b tag v1"));
         assert!(!names_approval_command_word("git status"));
         assert!(!names_approval_command_word(""));
+    }
+
+    /// D2 / AC26: a deploy SCRIPT runs a deploy whatever spelling launches it, and a tree leaf may
+    /// not run it as a confined command just because `./deploy.sh` points inside its worktree.
+    #[test]
+    fn a_deploy_script_is_still_push_merge_deploy() {
+        let worktree = Path::new("C:/work/repo");
+        for command in [
+            "./deploy.sh",
+            "scripts/deploy.sh prod",
+            "bash ./deploy.sh",
+            "sh -x scripts/deploy.sh",
+            "pwsh -File deploy.ps1",
+            "python deploy.py",
+            "npm run deploy",
+            "npm run-script deploy:prod",
+            "pnpm deploy",
+            "yarn deploy:staging",
+            "make deploy",
+            "just deploy",
+            "cargo test && ./deploy.sh",
+            "FOO=1 ./deploy.sh",
+        ] {
+            for unrecognized in [Unrecognized::AsksAPerson, Unrecognized::MayBeConfined] {
+                assert_classification(
+                    super::classify(
+                        "Bash",
+                        &json!({ "command": command }),
+                        Some(worktree),
+                        &crate::integrations::github::Policy::empty(),
+                        &shell_rules(&[], &[]),
+                        unrecognized,
+                    ),
+                    "pending_approval",
+                    "push-merge-deploy",
+                );
+            }
+        }
     }
 
     /// D4: `package.json` stays guarded like `Cargo.toml`, in every tool that writes.
@@ -3525,12 +3591,44 @@ mod tests {
         }
     }
 
+    /// D4 / AC26: a tree leaf (the `MayBeConfined` caller) runs `npm test` and `npx vitest run`
+    /// while a write to `package.json` still asks: running the tests is not editing the manifest.
+    #[test]
+    fn a_leaf_runs_the_js_tests_while_package_json_stays_guarded() {
+        let worktree = Path::new("C:/work/repo");
+        let leaf = |tool: &str, input: serde_json::Value| {
+            super::classify(
+                tool,
+                &input,
+                Some(worktree),
+                &crate::integrations::github::Policy::empty(),
+                &shell_rules(&[], &[]),
+                Unrecognized::MayBeConfined,
+            )
+        };
+        for command in ["npm test", "npx vitest run", "npx vitest run src/a.test.ts"] {
+            assert_classification(
+                leaf("Bash", json!({ "command": command })),
+                "allow",
+                "read-local",
+            );
+        }
+        for (tool, path) in [("Edit", "package.json"), ("Write", "Cargo.toml")] {
+            assert_classification(
+                leaf(tool, json!({ "file_path": path })),
+                "pending_approval",
+                "executes-on-next-command",
+            );
+        }
+    }
+
     /// D1: every refusal of an unrecognized line says what to do instead, and names only tools a
     /// worktree run always has.
     #[test]
     fn an_unrecognized_refusal_names_the_allowed_alternative() {
         for (command, alternative) in [
             ("pip install requests", "Allowed instead"),
+            ("sed -i 's/a/b/' f", "Edit/Write"),
             ("PATH=/x ls", "Do not set PATH"),
             ("LD_PRELOAD=/x ls", "Run without it"),
         ] {
@@ -4285,7 +4383,7 @@ mod tests {
         assert_classification(
             classify(
                 "Bash",
-                &json!({"command": "cargo test && ./deploy.sh"}),
+                &json!({"command": "cargo test && ./frobnicate.sh"}),
                 None,
             ),
             "pending_approval",
@@ -6125,9 +6223,11 @@ mod tests {
     /// 26: a leaf's shell edits inside its own worktree, `cd` elsewhere followed by pure reads,
     /// `git merge` in the worktree, `date`/`gofmt -l`/`sed -n`/`git -C` reads, new branches, the
     /// task tools and the `--verify --full` client are allowed.
+    /// 27: a deploy SCRIPT (`./deploy.sh`, `bash deploy.sh`, `npm run deploy`, `make deploy`) is
+    /// push-merge-deploy, so a leaf no longer runs `./deploy.sh` as a confined command.
     #[test]
     fn exposes_current_classifier_version() {
-        assert_eq!(CLASSIFIER_VERSION, 26);
+        assert_eq!(CLASSIFIER_VERSION, 27);
     }
 
     /// `(decision, action_class)` of a Bash line, with the cwd every test in this group uses.
