@@ -356,8 +356,35 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                         }
                         outcome
                     }
-                    // Computing failed, which IS how this request ended.
-                    Err(outcome) => outcome,
+                    // Computing failed, which IS how this request ended — except that a conflict of a
+                    // run's merge into its own checked-out branch is staged in that worktree.
+                    Err(outcome) => {
+                        let own = match (&outcome, request.run_id, self.pool.as_ref()) {
+                            (Outcome::Escalated { .. }, Some(run_id), Some(pool)) => {
+                                sqlx::query_scalar::<_, String>("SELECT cwd FROM runs WHERE id = ?")
+                                    .bind(run_id)
+                                    .fetch_optional(pool)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                            }
+                            _ => None,
+                        };
+                        match own {
+                            Some(cwd) => {
+                                stage_conflict_in_own_worktree(
+                                    project_root,
+                                    Path::new(&cwd),
+                                    source.as_str(),
+                                    target.as_str(),
+                                    outcome,
+                                    deadline,
+                                )
+                                .await
+                            }
+                            None => outcome,
+                        }
+                    }
                 }
             }
             crate::execution::vcs::Op::Push { remote, branch } => {
@@ -956,6 +983,14 @@ pub(super) async fn gate_the_merge_into(
                 vcs_request_id = request_id,
                 "the merge carries no test map the project root vouches for (absent, invalid, or the map or a script its groups run differs from the root's copy); measuring with the full gate"
             );
+        } else if let Some(pool) = pool
+            && crate::verify::cover_for_merge(pool, project_id, integration).await
+        {
+            tracing::info!(
+                vcs_request_id = request_id,
+                "this exact tree already has a green scope verification from the merge's base; not measuring it again"
+            );
+            return Ok(MergeGate::Scope);
         } else if matches!(moved, MasterDelta::Wide) {
             tracing::info!(
                 vcs_request_id = request_id,
