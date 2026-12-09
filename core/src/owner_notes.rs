@@ -1808,7 +1808,7 @@ use crate::{needle}s;"
             }
             // Brain folders' note SQL (`brain_folders/notes.rs` only, not the whole directory):
             // it writes `owner_notes.folder_id` and reads a note's first line for tree titles and
-            // paths (spec 2026-12-06 section 5).
+            // paths (the brain folders spec, section 5).
             if crate::source_scan::module_path(&path) == "brain_folders/notes.rs" {
                 continue;
             }
