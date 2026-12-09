@@ -1815,6 +1815,15 @@ use crate::{needle}s;"
             ) {
                 continue;
             }
+            // `brain_folders/notes.rs` (spec 2026-12-06 section 5) places a note in a folder: it
+            // writes the note's `folder_id` only and reads its first line as the title the owner's
+            // tree shows. That one file, under `core/src` only; the rest of `brain_folders/` is
+            // scanned like any other module.
+            if path.starts_with(built_in.join("src"))
+                && crate::source_scan::module_path(&path) == "brain_folders/notes.rs"
+            {
+                continue;
+            }
             // An out-of-line `#[cfg(test)] mod x;` is test code from its first line.
             if crate::source_scan::is_test_only_module(&path) {
                 continue;
