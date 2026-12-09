@@ -3465,6 +3465,34 @@ def sccache_counters(env: dict, timeout: float = 5.0) -> dict | None:
         return None
 
 
+def ensure_sccache_server(env: dict, timeout: float = 10.0) -> None:
+    """Start the shared sccache server from the broker, outside the job's kill-on-close Job
+    object (#811). Left to the first rustc wrapper call, it is born inside one job's tree, dies
+    when that job closes, and resets every other worktree's compile (os error 10054). An
+    "already running" failure is fine. Best effort: it must never fail a job.
+    NUCLEOS_HEAVY_SCCACHE_START=0 turns it off."""
+    try:
+        if os.environ.get("NUCLEOS_HEAVY_SCCACHE_START") == "0":
+            return
+        exe = _sccache_exe(env)
+        if not exe:
+            return
+        cmd = [exe, "--start-server"]
+        # No pipe the server could hold open, and no cwd inside a worktree it would pin.
+        kw: dict = dict(env=env, cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+        if os.name != "nt":
+            subprocess.run(cmd, start_new_session=True, **kw)
+            return
+        base = 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        try:
+            subprocess.run(cmd, creationflags=base | 0x01000000, **kw)  # breakaway
+        except OSError:
+            subprocess.run(cmd, creationflags=base, **kw)  # an outer job forbids breakaway
+    except Exception:
+        pass
+
+
 def parse_sccache_stats(text: str) -> dict | None:
     try:
         st = json.loads(text)
@@ -5275,6 +5303,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                         row["cpu_share"] = share
             except Exception:
                 pass  # fail-open: no share, the child runs as before
+        if env is not None and (_is_cargo(argv) or kind == "cargo"):
+            ensure_sccache_server(env)  # before the child, so it is not born inside `job`
         sc_before = sccache_counters(env) if env is not None and _is_cargo(argv) else None
         code, stats = run_child(run_argv, env, job, low=warm,
                                 progress=directory / "progress" / str(os.getpid()),
