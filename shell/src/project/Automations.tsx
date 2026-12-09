@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { classifyWriteFailure, useSettingDoc, useSettingsIndex, useWriteSetting } from "../data/settings";
-import { Button, ConfirmButton, ConflictNote, Switch } from "../ui";
+import { Badge, Button, ConfirmButton, ConflictNote, Switch, Tip } from "../ui";
 import { RuleForm } from "./RuleForm";
 import { blankDraft, draftOf, readRules, ruleOf, summarize, type Draft, type Rule } from "./automations-model";
 
@@ -57,6 +57,7 @@ function Editor({ scope }: { scope: string }) {
 
   const rules = readRules(doc.data.body);
   const version = doc.data.version;
+  const inertRules = doc.data.inert ?? [];
 
   function put(next: Rule[], where: "form" | "list", onDone?: () => void, at: number = version, rule = "") {
     setNotice(null);
@@ -126,46 +127,54 @@ function Editor({ scope }: { scope: string }) {
         </p>
       ) : (
         <ul className="flex flex-col gap-2">
-          {rules.map((rule, at) => (
-            <li key={`${at}-${rule.name}`} className="flex flex-wrap items-center gap-x-4 gap-y-1">
-              <span className="font-medium">{rule.name}</span>
-              <Switch
-                label={`Enable ${rule.name}`}
-                labelHidden
-                checked={rule.enabled}
-                disabled={write.isPending}
-                onChange={(enabled) =>
-                  put(rules.map((old, i) => (i === at ? { ...old, enabled } : old)), "list")
-                }
-              />
-              <span className="text-sm text-text-muted">{summarize(rule)}</span>
-              <span className="flex items-center gap-2">
-                <Button
-                  variant="quiet"
+          {rules.map((rule, at) => {
+            const inert = inertRules.find((entry) => entry.rule === rule.name);
+            return (
+              <li key={`${at}-${rule.name}`} className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span className="font-medium">{rule.name}</span>
+                <Switch
+                  label={`Enable ${rule.name}`}
+                  labelHidden
+                  checked={rule.enabled}
                   disabled={write.isPending}
-                  onClick={() => {
-                    setNotice(null);
-                    setForm({ at, was: rule.name, draft: draftOf(rule), version, stale: false });
-                  }}
-                >
-                  {`Edit ${rule.name}`}
-                </Button>
-                <ConfirmButton
-                  variant="quiet"
-                  label={`Delete ${rule.name}`}
-                  confirmLabel={`Delete ${rule.name}? This cannot be undone.`}
-                  disabled={write.isPending}
-                  onConfirm={() =>
-                    put(
-                      rules.filter((_, i) => i !== at),
-                      "list",
-                      () => setForm(null),
-                    )
+                  onChange={(enabled) =>
+                    put(rules.map((old, i) => (i === at ? { ...old, enabled } : old)), "list")
                   }
                 />
-              </span>
-            </li>
-          ))}
+                {inert === undefined ? null : (
+                  <Tip tip={inert.reason} persist>
+                    <Badge tone="paused">Inert</Badge>
+                  </Tip>
+                )}
+                <span className="text-sm text-text-muted">{summarize(rule)}</span>
+                <span className="flex items-center gap-2">
+                  <Button
+                    variant="quiet"
+                    disabled={write.isPending}
+                    onClick={() => {
+                      setNotice(null);
+                      setForm({ at, was: rule.name, draft: draftOf(rule), version, stale: false });
+                    }}
+                  >
+                    {`Edit ${rule.name}`}
+                  </Button>
+                  <ConfirmButton
+                    variant="quiet"
+                    label={`Delete ${rule.name}`}
+                    confirmLabel={`Delete ${rule.name}? This cannot be undone.`}
+                    disabled={write.isPending}
+                    onConfirm={() =>
+                      put(
+                        rules.filter((_, i) => i !== at),
+                        "list",
+                        () => setForm(null),
+                      )
+                    }
+                  />
+                </span>
+              </li>
+            );
+          })}
         </ul>
       )}
 
