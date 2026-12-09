@@ -894,7 +894,10 @@ async fn port_the_notifier_fails_open_when_the_policy_cannot_be_read() {
         routing::route_once(&state, now(), wanted(true, false, false))
             .await
             .expect("an unreadable policy failed the pass instead of failing open");
-        assert_eq!(answers(&state).await, vec!["run: fresh".to_string()]);
+        assert_eq!(
+            answers(&state).await,
+            vec!["\u{2139}\u{FE0F} Run: fresh".to_string()]
+        );
     }
 }
 
