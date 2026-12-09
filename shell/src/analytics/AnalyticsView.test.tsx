@@ -516,7 +516,7 @@ describe("refused and stale", () => {
   it("reserves the page's height while reading, instead of one card that jumps", async () => {
     daemon.apiFetch.mockImplementation(() => new Promise(() => {}));
     await renderWithRouter(<AnalyticsView />);
-    // M1: drawn only once the read has taken a moment.
+    // Drawn only once the read has taken a moment.
     expect((await screen.findAllByText(/Loading analytics/)).length).toBeGreaterThan(0);
   });
 
@@ -570,7 +570,7 @@ describe("development time", () => {
     await screen.findByText("Could not read analytics: the background service may be stopped.");
     await choose("Development time");
     expect(await screen.findByRole("region", { name: "Development time" })).toBeTruthy();
-    // Spec 3.3: the Summary is unmounted, so its failure note is not drawn under another section.
+    // The Summary is unmounted, so its failure note is not drawn under another section.
     // (Its error toast is a notification, not part of the section, and may still be on screen.)
     expect(screen.queryByRole("region", { name: "Summary" })).toBeNull();
     expect(asked().some((path) => path.startsWith("/analytics/devtime?days=30"))).toBe(true);

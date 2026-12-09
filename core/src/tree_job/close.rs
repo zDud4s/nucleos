@@ -1,7 +1,7 @@
-//! The daemon's close path for a node of a tree job (R2): it validates the agent's report before
+//! The daemon's close path for a node of a tree job: it validates the agent's report before
 //! accepting the close, returns every problem to the agent while it still lives, writes the handoff
 //! from the report, and only then closes the node. It also holds the two rules that decide whether
-//! a valid report may close at all: the node checklist (R10) and the top branch node's cycle (R3).
+//! a valid report may close at all: the node checklist and the top branch node's cycle.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -14,9 +14,9 @@ use super::checklist::may_close;
 use super::engine::branch_node_may_close;
 use super::model::JOB_TERMINAL_STATE;
 use super::node_run::{self, NodeRunError};
-use super::report::{Report, parse_report, render_handoff, report_problems};
+use super::report::{Report, parse_findings, parse_report, render_handoff, report_problems};
 use super::store::{self, StoreError};
-use crate::work_nodes::{self, CloseArgs, Node, NodeError, NodeLimits};
+use crate::work_nodes::{self, CloseArgs, Node, NodeError, NodeLimits, OwnerFields};
 
 /// The longest report the daemon accepts, in non-blank lines: the default of `tree_state.py`.
 pub const REPORT_MAX_LINES: usize = 60;
@@ -171,21 +171,23 @@ fn table_id(trimmed: &str) -> Option<String> {
     after.starts_with('|').then(|| id.to_owned())
 }
 
-/// Closes a node of a tree job from the agent's report (R2).
+/// Closes a node of a tree job from the agent's report.
 ///
 /// Everything is checked before anything is written: the node must be open, must belong to a tree
 /// job and must not be a branch's top node whose branch is still at work; then the report (against
-/// the job's contract), the node it names and the checklist (R10) are validated, and every problem
+/// the job's contract), the node it names and the checklist are validated, and every problem
 /// is returned together as `Invalid`. Only then does the daemon write the handoff from the parsed
 /// report, into `<state_dir>/nodes/<root>/<node>.md` (the node's own ids, never the report's),
 /// and close the node.
 ///
 /// A top branch node whose branch is not `merged` or `dropped` (a docs branch: `done` or `dropped`),
 /// and the root of a job that is not finished, do not close on a report. A valid `done`, `blocked`,
-/// `failed` or `handoff` report is recorded instead: the handoff file is written, `handoff_path` is
-/// set, the `report` transition is stored under the node's run id, and the node stays `running`
-/// for the driver to close later. A `contract_request` or `split` report on a top branch node is
-/// still refused (409); a node with no run cannot record and is refused too.
+/// `failed`, `handoff` or `split` report is recorded instead: the handoff file is written,
+/// `handoff_path` is set, the `report` transition is stored under the node's run id (a `split`
+/// stores its status, `done`), and the node stays `running` for the driver to close later. An
+/// orchestrator at the top of a branch splits while its branch is building, so its `split` report
+/// must be recorded, or its run ends with no report. A `contract_request` report on a top branch
+/// node is still refused (409); a node with no run cannot record and is refused too.
 pub async fn close_node(
     pool: &SqlitePool,
     state_dir: &Path,
@@ -193,6 +195,7 @@ pub async fn close_node(
     limits: &NodeLimits,
     report: &str,
     checklist: Option<&str>,
+    owner: Option<&OwnerFields>,
 ) -> Result<Node, CloseError> {
     let node = work_nodes::get(pool, node_id).await?;
     let Some(job_id) = tree_job_of(pool, node_id).await? else {
@@ -240,36 +243,64 @@ pub async fn close_node(
     if !problems.is_empty() {
         return Err(CloseError::Invalid(problems));
     }
+    // Every close state answers the three owner questions; checked before anything is written.
+    // `None` is a close the daemon writes itself (a recovered handoff): it has no owner fields and
+    // leaves a daemon-authored journal entry instead.
+    let checked = match owner {
+        Some(fields) => Some(fields.check(limits)?),
+        None => None,
+    };
 
+    // A held top node records its split in every state (tickets #786, #787): the report stands
+    // under its run (status `done`) and the driver keeps the branch waiting for the children, so
+    // the run ending is not read as a run without a report.
     let records = holds
         && matches!(
             parsed.outcome.as_str(),
-            "done" | "blocked" | "failed" | "handoff"
+            "done" | "blocked" | "failed" | "handoff" | "split"
         );
     if let Some(branch) = held_branch
         && !records
     {
         return Err(NodeError::Conflict(format!(
             "node {node_id} is the top node of branch {}, which is {}; it closes only once the \
-             branch is merged or dropped, and a {} report cannot be recorded meanwhile",
+             branch is merged or dropped, and a {} report cannot be recorded meanwhile (only done, blocked, failed, handoff or \
+             split can)",
             branch.name, branch.state, parsed.outcome
         ))
         .into());
     }
     if records {
-        return record_report(pool, state_dir, &node, &parsed).await;
+        return record_report(
+            pool,
+            state_dir,
+            &job_id,
+            &node,
+            &parsed,
+            report,
+            checked.as_ref(),
+        )
+        .await;
     }
 
     let dir = state_dir.join("nodes").join(&node.root_id);
     tokio::fs::create_dir_all(&dir).await?;
     let file = dir.join(format!("{}.md", node.id));
     tokio::fs::write(&file, render_handoff(&parsed)).await?;
+    record_review_findings(pool, &job_id, &node, &parsed, report).await?;
     let args = CloseArgs {
         status: parsed.status.clone(),
         summary: parsed.summary.clone(),
         handoff_path: file.to_string_lossy().into_owned(),
     };
-    Ok(work_nodes::close(pool, &node.id, limits, &args).await?)
+    match owner {
+        Some(owner) => Ok(work_nodes::close_owned(pool, &node.id, limits, &args, owner).await?),
+        None => {
+            let closed = work_nodes::close(pool, &node.id, limits, &args).await?;
+            work_nodes::journal_daemon_close(pool, &closed.id).await;
+            Ok(closed)
+        }
+    }
 }
 
 /// Records a valid report on a node that may not close yet, and leaves the node `running`.
@@ -281,8 +312,11 @@ pub async fn close_node(
 async fn record_report(
     pool: &SqlitePool,
     state_dir: &Path,
+    job_id: &str,
     node: &Node,
     parsed: &Report,
+    text: &str,
+    owner: Option<&work_nodes::CheckedOwnerFields>,
 ) -> Result<Node, CloseError> {
     let Some(run_id) = node.run_id.as_deref() else {
         return Err(NodeError::Conflict(format!(
@@ -306,15 +340,53 @@ async fn record_report(
     tokio::fs::create_dir_all(&dir).await?;
     let file = dir.join(format!("{}.md", node.id));
     tokio::fs::write(&file, render_handoff(parsed)).await?;
-    sqlx::query("UPDATE work_nodes SET handoff_path = ? WHERE id = ?")
-        .bind(file.to_string_lossy().into_owned())
-        .bind(&node.id)
-        .execute(pool)
-        .await?;
+    record_review_findings(pool, job_id, node, parsed, text).await?;
+    sqlx::query(
+        "UPDATE work_nodes SET handoff_path = ?, purpose = COALESCE(?, purpose), \
+         what_it_did = COALESCE(?, what_it_did), \
+         what_changes_for_you = COALESCE(?, what_changes_for_you) WHERE id = ?",
+    )
+    .bind(file.to_string_lossy().into_owned())
+    .bind(owner.map(|o| o.purpose.as_str()))
+    .bind(owner.map(|o| o.what_it_did.as_str()))
+    .bind(owner.map(|o| o.what_changes_for_you.as_str()))
+    .bind(&node.id)
+    .execute(pool)
+    .await?;
     node_run::apply(pool, &node.id, "report", run_id, &parsed.status)
         .await
         .map_err(report_error)?;
-    Ok(work_nodes::get(pool, &node.id).await?)
+    let recorded = work_nodes::get(pool, &node.id).await?;
+    // The journal entry is best effort: the report is already recorded and must stand.
+    match owner {
+        Some(owner) => {
+            let mut entry = recorded.clone();
+            entry.status = parsed.status.clone();
+            if let Err(error) = work_nodes::journal_close(pool, &entry, owner).await {
+                tracing::warn!(node = %node.id, %error, "could not write the close journal entry");
+            }
+        }
+        None => work_nodes::journal_daemon_close(pool, &node.id).await,
+    }
+    Ok(recorded)
+}
+
+/// R12: a reviewer's `## Findings` become rows the daemon keeps, keyed by the node and its run. Any
+/// other role's report has no findings to record. Re-recording replaces the run's rows, so a retried
+/// close never doubles them.
+async fn record_review_findings(
+    pool: &SqlitePool,
+    job_id: &str,
+    node: &Node,
+    parsed: &Report,
+    text: &str,
+) -> Result<(), CloseError> {
+    if parsed.role != "review" {
+        return Ok(());
+    }
+    let run_id = node.run_id.as_deref().unwrap_or_default();
+    store::record_findings(pool, job_id, &node.id, run_id, &parse_findings(text)).await?;
+    Ok(())
 }
 
 /// `node_run::apply` only fails on the database or, never here, on the store.
@@ -340,7 +412,16 @@ mod tests {
     use crate::tree_job::model::{BRANCH_STATES, Branch, Manifest};
     use crate::tree_job::report::{OUTCOME_STATUS, parse_report, render_handoff, report_problems};
     use crate::tree_job::store::{self, StoreError, TreeJob};
-    use crate::work_nodes::{self, Node, NodeError, NodeLimits, OpenArgs};
+    use crate::work_nodes::{self, Node, NodeError, NodeLimits, OpenArgs, OwnerFields};
+
+    /// The three owner answers every close carries.
+    fn owner_ok() -> OwnerFields {
+        OwnerFields {
+            purpose: Some("Keeps the journal honest.".to_owned()),
+            what_it_did: Some("Added the close fields.".to_owned()),
+            what_changes_for_you: Some("Closes now explain themselves.".to_owned()),
+        }
+    }
 
     const JOB: &str = "job-1";
     const STAMP: &str = "2026-10-30T10:00:00+00:00";
@@ -410,6 +491,7 @@ mod tests {
                 &NodeLimits::default(),
                 report,
                 checklist,
+                Some(&owner_ok()),
             )
             .await
         }
@@ -639,6 +721,124 @@ mod tests {
         }
     }
 
+    // --- R12: a reviewer's findings are recorded as data --------------------------------------
+
+    /// A valid reviewer report: the review role edits no file, and `findings` is its own section.
+    fn review_report(node: &Node, findings: &str) -> String {
+        let base = done_report(node)
+            .replace("Role: leaf", "Role: review")
+            .replace("- core/src/tree_job/close.rs", "none");
+        format!("{base}\n## Findings\n{findings}\n")
+    }
+
+    async fn finding_texts(fx: &Fixture, node: &Node) -> Vec<String> {
+        store::findings_of_job(&fx.pool, JOB)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|finding| finding.node_id == node.id)
+            .map(|finding| finding.text)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_reviewers_findings_are_stored_as_rows_in_report_order_when_the_node_closes() {
+        let fx = Fixture::new(None).await;
+        set_run(&fx.pool, &fx.leaf.id, "run-7").await;
+        let report = review_report(
+            &fx.leaf,
+            "- core/a.rs:10 unchecked unwrap\n- missing test for B2",
+        );
+
+        let closed = fx.send(&fx.leaf, &report, None).await.unwrap();
+
+        fx.assert_closed(&fx.leaf, &closed, &report).await;
+        let rows = store::findings_of_job(&fx.pool, JOB).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["core/a.rs:10 unchecked unwrap", "missing test for B2"]
+        );
+        let keys: Vec<(&str, &str, i64)> = rows
+            .iter()
+            .map(|r| (r.node_id.as_str(), r.run_id.as_str(), r.idx))
+            .collect();
+        let leaf = fx.leaf.id.as_str();
+        assert_eq!(keys, [(leaf, "run-7", 0), (leaf, "run-7", 1)]);
+    }
+
+    #[tokio::test]
+    async fn a_review_with_no_findings_closes_and_records_nothing() {
+        let fx = Fixture::new(None).await;
+
+        fx.send(&fx.leaf, &review_report(&fx.leaf, "none"), None)
+            .await
+            .unwrap();
+
+        let rows = store::findings_of_job(&fx.pool, JOB).await.unwrap();
+        assert!(rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_review_records_findings_another_role_keeps_its_section_in_prose() {
+        let fx = Fixture::new(None).await;
+        let report = format!("{}\n## Findings\n- not a reviewer\n", done_report(&fx.leaf));
+
+        fx.send(&fx.leaf, &report, None).await.unwrap();
+
+        let rows = store::findings_of_job(&fx.pool, JOB).await.unwrap();
+        assert!(rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_review_report_records_no_finding_and_the_corrected_one_records_them() {
+        let fx = Fixture::new(None).await;
+        let good = review_report(&fx.leaf, "- one finding");
+        let bad = good.replace("Status: done", "Status: failed");
+
+        assert!(!invalid(fx.send(&fx.leaf, &bad, None).await).is_empty());
+        assert!(finding_texts(&fx, &fx.leaf).await.is_empty());
+
+        fx.send(&fx.leaf, &good, None).await.unwrap();
+        assert_eq!(finding_texts(&fx, &fx.leaf).await, ["one finding"]);
+    }
+
+    #[tokio::test]
+    async fn a_held_reviewer_records_findings_once_and_a_replay_does_not_double_them() {
+        let fx = Fixture::new(None).await;
+        set_run(&fx.pool, &fx.root.id, "run-root").await;
+        let report = review_report(&fx.root, "- first\n- second");
+
+        fx.send(&fx.root, &report, None).await.unwrap();
+        fx.send(&fx.root, &report, None).await.unwrap();
+
+        let row = work_nodes::get(&fx.pool, &fx.root.id).await.unwrap();
+        assert_eq!(row.status, "running", "the unfinished root only records");
+        assert_eq!(finding_texts(&fx, &fx.root).await, ["first", "second"]);
+    }
+
+    #[tokio::test]
+    async fn recording_findings_again_for_a_run_replaces_the_earlier_set() {
+        let fx = Fixture::new(None).await;
+        let again = |texts: &[&str]| {
+            let texts: Vec<String> = texts.iter().map(|t| (*t).to_owned()).collect();
+            let pool = fx.pool.clone();
+            let node = fx.leaf.id.clone();
+            async move {
+                store::record_findings(&pool, JOB, &node, "run-1", &texts)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert_eq!(again(&["a", "b", "c"]).await, 3);
+        assert_eq!(again(&["a", "b", "c"]).await, 3);
+        assert_eq!(finding_texts(&fx, &fx.leaf).await, ["a", "b", "c"]);
+        assert_eq!(again(&["only"]).await, 1);
+        assert_eq!(finding_texts(&fx, &fx.leaf).await, ["only"]);
+        assert_eq!(again(&[]).await, 0);
+        assert!(finding_texts(&fx, &fx.leaf).await.is_empty());
+    }
+
     // --- Behaviour 1: a valid report closes the node ------------------------------------------
 
     #[tokio::test]
@@ -754,8 +954,8 @@ mod tests {
         fx.assert_closed(&fx.leaf, &closed, &at_limit).await;
     }
 
-    /// `limits` reaches `work_nodes::close`. Only the 422 is pinned: GREEN may refuse this as
-    /// `Invalid` or as `Node(Unprocessable)`, and may or may not leave a file the row never names.
+    /// `limits` reaches `work_nodes::close`. Only the 422 is pinned: it may be `Invalid` or
+    /// `Node(Unprocessable)`, and may or may not leave a file the row never names.
     #[tokio::test]
     async fn a_summary_over_the_node_limit_refuses_and_a_shorter_one_closes() {
         let fx = Fixture::new(None).await;
@@ -772,6 +972,7 @@ mod tests {
             &limits,
             &done_report(&fx.leaf),
             None,
+            Some(&owner_ok()),
         )
         .await
         .unwrap_err();
@@ -782,10 +983,107 @@ mod tests {
         assert_eq!(row.closed_at, None);
 
         let short = report_for(&fx.leaf.id, &fx.leaf.root_id, "done", "none", "Done.");
-        let closed = close_node(&fx.pool, state_dir, &fx.leaf.id, &limits, &short, None)
+        let closed = close_node(
+            &fx.pool,
+            state_dir,
+            &fx.leaf.id,
+            &limits,
+            &short,
+            None,
+            Some(&owner_ok()),
+        )
+        .await
+        .unwrap();
+        fx.assert_closed(&fx.leaf, &closed, &short).await;
+    }
+
+    // --- Owner fields: every close state answers the three questions ---------------------------
+
+    #[tokio::test]
+    async fn a_close_without_owner_fields_is_refused_naming_every_missing_one() {
+        let fx = Fixture::new(None).await;
+        let error = close_node(
+            &fx.pool,
+            fx.dir.path(),
+            &fx.leaf.id,
+            &NodeLimits::default(),
+            &done_report(&fx.leaf),
+            None,
+            Some(&OwnerFields {
+                purpose: Some("   ".to_owned()),
+                ..OwnerFields::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+        let text = error.to_string();
+        for field in ["purpose", "what_it_did", "what_changes_for_you"] {
+            assert!(text.contains(field), "{field} missing from {text:?}");
+        }
+        fx.assert_untouched(&fx.leaf).await;
+    }
+
+    #[tokio::test]
+    async fn an_owner_field_over_the_limit_is_refused_for_every_close_state() {
+        for outcome in ["done", "failed", "blocked", "handoff"] {
+            let fx = Fixture::new(None).await;
+            let report = report_for(&fx.leaf.id, &fx.leaf.root_id, outcome, "none", SUMMARY);
+            let owner = OwnerFields {
+                what_it_did: Some("x".repeat(301)),
+                ..owner_ok()
+            };
+            let error = close_node(
+                &fx.pool,
+                fx.dir.path(),
+                &fx.leaf.id,
+                &NodeLimits::default(),
+                &report,
+                None,
+                Some(&owner),
+            )
+            .await
+            .unwrap_err();
+
+            assert_eq!(
+                error.status_code(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{outcome}"
+            );
+            assert!(error.to_string().contains("what_it_did"), "{outcome}");
+            fx.assert_untouched(&fx.leaf).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_valid_close_stores_the_owner_fields_and_writes_a_journal_close_entry() {
+        let fx = Fixture::new(None).await;
+        let closed = fx
+            .send(&fx.leaf, &done_report(&fx.leaf), None)
             .await
             .unwrap();
-        fx.assert_closed(&fx.leaf, &closed, &short).await;
+
+        let row: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT purpose, what_it_did, what_changes_for_you FROM work_nodes WHERE id = ?",
+        )
+        .bind(&closed.id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        let owner = owner_ok();
+        assert_eq!(row.0, owner.purpose);
+        assert_eq!(row.1, owner.what_it_did);
+        assert_eq!(row.2, owner.what_changes_for_you);
+
+        let kind: String = sqlx::query_scalar(
+            "SELECT kind FROM tree_journal WHERE node_id = ? AND kind = 'close'",
+        )
+        .bind(&closed.id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(kind, "close");
     }
 
     // --- Behaviour 3: the report must be this node's ------------------------------------------
@@ -865,7 +1163,7 @@ mod tests {
         fx.assert_closed(&fx.leaf, &closed, &any_id).await;
     }
 
-    // --- Behaviour 5: the checklist (R10) -----------------------------------------------------
+    // --- Behaviour 5: the checklist -----------------------------------------------------
 
     #[tokio::test]
     async fn a_checklist_that_may_not_close_is_invalid_with_the_reason_of_may_close() {
@@ -908,9 +1206,9 @@ mod tests {
         fx.assert_closed(&fx.leaf, &closed, &report).await;
     }
 
-    // --- Behaviour 6: the top branch node (R3) ------------------------------------------------
+    // --- Behaviour 6: the top branch node ------------------------------------------------
 
-    /// R3 still holds, but a top node that has finished its work must be able to say so: a
+    /// A top node that has finished its work must be able to say so: a
     /// `done`, `blocked`, `failed` or `handoff` report is recorded as the node's result for its run
     /// and the node stays `running`, so the driver can see the work is finished while the branch
     /// is still ahead of its merge. The node closes later, when the branch is merged or dropped.
@@ -978,8 +1276,7 @@ mod tests {
     }
 
     /// Recording is not a way round the checks: a broken report is returned to the agent as before,
-    /// and a report that is not about the node's own work (a contract request, a split) is still
-    /// a 409 while the branch is at work. Neither leaves a trace.
+    /// and a contract request is still a 409 while the branch is at work. Neither leaves a trace.
     #[tokio::test]
     async fn a_branch_top_node_still_refuses_an_invalid_report() {
         let fx = Fixture::new(None).await;
@@ -1001,12 +1298,70 @@ mod tests {
         fx.assert_untouched(top).await;
         assert!(transitions(&fx.pool, &top.id).await.is_empty());
 
-        for outcome in ["contract_request", "split"] {
-            let message = conflict(fx.send(top, &outcome_report(top, outcome), None).await);
+        let message = conflict(
+            fx.send(top, &outcome_report(top, "contract_request"), None)
+                .await,
+        );
 
-            assert!(message.contains("building"), "{outcome}: {message:?}");
-            fx.assert_untouched(top).await;
-            assert!(transitions(&fx.pool, &top.id).await.is_empty(), "{outcome}");
+        assert!(message.contains("building"), "{message:?}");
+        fx.assert_untouched(top).await;
+        assert!(transitions(&fx.pool, &top.id).await.is_empty());
+    }
+
+    /// Ticket #786: an orchestrator at the top of a branch splits while its branch is building (its
+    /// child may even be `pending`). The split report is recorded as its status, `done`, and the
+    /// node stays running, so its run does not end without a report.
+    #[tokio::test]
+    async fn a_top_branch_node_records_a_split_report_in_every_state_short_of_merged_or_dropped() {
+        for state in BRANCH_STATES {
+            if matches!(state, "merged" | "dropped") {
+                continue;
+            }
+            let fx = Fixture::new(None).await;
+            let top = &fx.leaf;
+            fx.set_branches(vec![branch("api", "backend", state, &top.id)])
+                .await;
+            set_run(&fx.pool, &top.id, "7").await;
+            let report = outcome_report(top, "split");
+
+            let recorded = fx.send(top, &report, None).await.unwrap();
+
+            fx.assert_recorded(top, &recorded, &report, "7", "done")
+                .await;
+        }
+    }
+
+    /// Ticket #787: a top node that split while its branch builds records the split (as `done`)
+    /// and stays running when the branch has a child, built or still pending a slot, so its run
+    /// ending is not read as a run without a report.
+    #[tokio::test]
+    async fn a_branch_top_node_with_a_child_records_its_split_and_stays_running() {
+        for pending in [false, true] {
+            let fx = Fixture::new(None).await;
+            let top = &fx.leaf;
+            let mut branches = vec![branch("api", "backend", "building", &top.id)];
+            if !pending {
+                let mut kid = branch("api-x", "backend", "building", "kid-node");
+                kid.parent = Some("api".to_owned());
+                branches.push(kid);
+            }
+            fx.set_branches(branches).await;
+            if pending {
+                let mut job = store::load(&fx.pool, JOB).await.unwrap().unwrap();
+                job.manifest.extra.insert(
+                    "pending_starts".to_owned(),
+                    serde_json::json!({ "api-x": { "caller": top.id, "parent": "api" } }),
+                );
+                store::update(&fx.pool, &job).await.unwrap();
+            }
+            set_run(&fx.pool, &top.id, "7").await;
+            let report = outcome_report(top, "split");
+
+            let recorded = fx.send(top, &report, None).await.unwrap();
+
+            assert_eq!(recorded.status, "running", "pending: {pending}");
+            fx.assert_recorded(top, &recorded, &report, "7", "done")
+                .await;
         }
     }
 
@@ -1167,6 +1522,7 @@ mod tests {
             &NodeLimits::default(),
             &report,
             None,
+            Some(&owner_ok()),
         )
         .await;
 
@@ -1321,6 +1677,7 @@ mod tests {
             &NodeLimits::default(),
             &report,
             None,
+            Some(&owner_ok()),
         )
         .await
         .unwrap_err();

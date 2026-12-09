@@ -2,11 +2,8 @@
 
 use super::*;
 
-/// What `POST /jobs` accepts.
-///
-/// Neither the mode nor the root appears here, and neither ever will: both are resolved from the
-/// project's own autopilot state (`resolve_start`), because a caller that could name its own root
-/// would be naming a directory this daemon then creates a worktree in and writes to.
+/// What `POST /jobs` accepts. Neither mode nor root is here: both come from the project's own
+/// autopilot state, so a caller cannot name a directory the daemon would write a worktree into.
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct CreateJobRequest {
     pub project_id: String,
@@ -18,14 +15,8 @@ pub struct CreateJobRequest {
     /// this number comes from a model filling in a tool call, and a ceiling applied at read time is
     /// a ceiling one forgetful caller can walk past. `None` is one round.
     pub max_rounds: Option<i64>,
-    /// The team to direct this job, by id. `None` is the sequential job in one shared checkout,
-    /// which is what every job before this existed was and what every caller that says nothing gets.
-    ///
-    /// A field the caller fills in, unlike `max_items` — and the asymmetry is the same one
-    /// `max_rounds` and `budget_usd` already have. `max_items` has a ceiling nobody may raise
-    /// because it is fan-out the daemon pays for; a team is a choice about WHO does the work, and
-    /// the ceiling that bounds what it costs is the project's slot count, applied on the way in by
-    /// `room_for` and again by every item that asks for a checkout.
+    /// The team to direct this job, by id. `None` is the sequential job in one shared checkout.
+    /// What a team costs is bounded by the project's slot count, not by a ceiling on this field.
     #[serde(default)]
     pub team_id: Option<String>,
     /// The workflow to run, by pin name. `None` is `autopilot`. A name selects one of the
@@ -35,11 +26,8 @@ pub struct CreateJobRequest {
     pub workflow: Option<String>,
 }
 
-/// Why a job cannot be started for a project.
-///
-/// Three refusals rather than one error string, because a caller answers them differently: an
-/// unknown project is a 404, and the other two are a 422 about a machine configured differently
-/// from what the request assumed rather than a request that is malformed.
+/// Why a job cannot be started for a project; three variants because callers answer them
+/// differently (404 for an unknown project, 422 for the other two).
 #[derive(Debug, PartialEq, Eq)]
 pub enum StartRefusal {
     UnknownProject,
@@ -64,26 +52,14 @@ impl StartRefusal {
 }
 
 /// What a start resolved to.
-///
-/// One field today. It is a value rather than a bare `String` because Chunk 4 adds the claimed slot
-/// number beside it, and a caller that had unwrapped a `String` would have to be rewritten then.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ResolvedStart {
     pub project_root: String,
 }
 
-/// PURE: what a job request resolves to, or why it does not.
-///
-/// Neither the mode nor the root is ever chosen by whoever asks — both are read off the project's
-/// own autopilot state, exactly as `resolve_run_request` does for runs.
-///
-/// **A job REQUIRES `Mode::Active`, and that is where this deliberately differs from that
-/// function.** `resolve_run_request` maps `Shadow` onto the `shadow` run mode, which is right for a
-/// run because a run can be plan-only. A job cannot: its plan node has to write the `plan.json`
-/// that the queue is taken from, and a plan-only node writes nothing — so a job quietly demoted to
-/// shadow would do nothing whatsoever while reporting that it was working all night. `Shadow` and
-/// `Off` are refusals with reasons of their own, never fallbacks. Copying that table across without
-/// noticing is the natural mistake here, which is why it has a test of its own.
+/// PURE: what a job request resolves to, or why it does not. Requires `Mode::Active`: a job's plan
+/// node must write `plan.json`, which a plan-only (shadow) node cannot, so shadow is a refusal and
+/// never a fallback.
 pub fn resolve_start(
     roster: &[crate::governance::autopilot::ProjectSummary],
     project_id: &str,
@@ -101,49 +77,24 @@ pub fn resolve_start(
     Ok(ResolvedStart { project_root })
 }
 
-/// How a start attempt ended.
-///
-/// `NoRoom` replaced `AlreadyLive` when `one_live_job_per_project` came out (migration 0053). The
-/// two are the same answer at different ceilings — that index could only ever say "one" — and they
-/// are still not a check that failed here: the slot `INSERT` is the lock, so a scheduler tick and a
-/// manual request racing for the same project cannot both pass a count and then both proceed.
-///
-/// Kept apart from `Failed` because the caller turns them into different answers: no room is a 409
-/// the asker can act on by waiting, and `Failed` is a 500 nothing they do would have helped.
-///
-/// `Debug` so a test that expected a start and got a refusal can say WHICH refusal. Without it the
-/// panic reads "the job did not start" and the next hour goes on finding out why.
+/// How a start attempt ended. `NoRoom` is a 409 the asker can wait out; the slot `INSERT` is the
+/// lock, so two racing starts cannot both pass a count. `Failed` is a 500.
 #[derive(Debug)]
 pub enum JobStart {
     Started(i64),
     NoRoom(String),
-    /// The request named a team the catalogue does not have.
-    ///
-    /// Its own answer and not `Failed`, because it is the caller's mistake and a fixable one: a
-    /// mistyped id, or a team deleted since the rule that names it was written. `Failed` would tell
-    /// them the daemon broke.
-    ///
-    /// **Refused rather than run without one**, and that is the decision worth writing down.
-    /// Starting the job with no team would do the work sequentially and report `completed`, and the
-    /// only symptom would be that the parallelism somebody configured never seemed to happen — the
-    /// exact failure this design has already walked into twice.
+    /// The request named a team the catalogue does not have. Refused rather than run without a team,
+    /// which would run sequentially and report `completed` with the configured parallelism missing.
     NoTeam(String),
     /// The workflow the job runs has no usable graph: a pin whose `graph.yaml` does not parse, or
-    /// a workflow the project does not pin.
-    ///
-    /// **Refused rather than replaced by the embedded autopilot**, for the reason `NoTeam` is
-    /// refused rather than run without a team: a fallback would run a different workflow from the
-    /// one the project pinned and report `completed`. A 422, the caller's to fix.
+    /// a workflow the project does not pin. Refused rather than replaced by the embedded autopilot,
+    /// which would run a different workflow from the pinned one.
     NoGraph(String),
     Failed,
 }
 
-/// Everything `start` needs, with no trace of who is asking.
-///
-/// Deliberately plain values rather than the `&ScheduleRule` + `&GraphConfig` this used to take.
-/// Those types made the scheduler the only caller that could exist — a rule and a graph config are
-/// what a *rule* has — and the request now arrives from `POST /jobs` as well. Whatever ceiling the
-/// caller applies to `max_items` is applied before it gets here, so this function has one job.
+/// Everything `start` needs, with no trace of who is asking: plain values, so the scheduler and
+/// `POST /jobs` both call it. Any ceiling on `max_items` is applied before it gets here.
 pub struct StartRequest<'a> {
     pub project_id: &'a str,
     pub project_root: &'a str,
@@ -160,14 +111,10 @@ pub struct StartRequest<'a> {
     /// round under the house limit — exactly what it did before rounds existed.
     pub max_rounds: Option<i64>,
     pub budget_usd: Option<f64>,
-    /// The team that will direct this job, or `None` for the job of today.
-    ///
-    /// `None` is not a lesser job: it is the sequential queue in one shared checkout that every
-    /// job in this repository has been until now, and it stays the default in both callers. A team
-    /// is asked for, per request and per rule, and never acquired.
+    /// The team that will direct this job, or `None` for the sequential queue in one shared checkout.
     pub team_id: Option<&'a str>,
     /// The workflow this job runs, by pin name. `None` is [`crate::seed::NAME`] (`autopilot`),
-    /// which is what every job has run until now (D13). Resolved to a graph and frozen on the row
+    /// which is what every job has run until now. Resolved to a graph and frozen on the row
     /// at start by [`resolve_job_graph`]; never re-resolved afterwards.
     pub workflow: Option<&'a str>,
 }
@@ -199,11 +146,8 @@ fn embedded_graph(
     })
 }
 
-/// Where a pin's `graph.yaml` is read from, or `None` when no trustworthy source exists.
-///
-/// The project's own copy (adopted or ejected) wins, as it does in `materialize::source_of`; the
-/// library is used only while it still hashes to the pin, because a drifted bundle is bytes nobody
-/// pinned.
+/// Where a pin's `graph.yaml` is read from, or `None` when no trustworthy source exists. The
+/// project's own copy wins; the library is used only while it still hashes to the pin.
 fn pinned_graph_dir(
     project_root: &Path,
     library_root: Option<&Path>,
@@ -223,12 +167,6 @@ fn pinned_graph_dir(
 }
 
 /// PURE (reads files, touches no database): the graph `workflow` resolves to for a project.
-///
-/// Stored pins -> pin named `workflow` -> project copy else library bundle -> `graph::parse` ->
-/// `effective(graph, pin.nodes)`. No stored pins, no such pin, or an unavailable source resolves to
-/// the embedded autopilot, but ONLY for the `autopilot` workflow: asking for any other name that
-/// the project does not pin is a refusal, not a different workflow. A source that is present but
-/// does not parse is always a refusal.
 pub fn resolve_graph_from(
     library_root: Option<&Path>,
     project_id: &str,
@@ -279,7 +217,9 @@ pub fn resolve_graph_from(
     }
 }
 
-/// The graph a job starting now runs, resolved off the daemon's own pins and library.
+/// The graph a job starting now runs, resolved off the daemon's own pins and library. An absent or
+/// unreadable source falls back to the embedded autopilot only for the `autopilot` workflow; any
+/// other name that is unpinned or does not parse is a refusal.
 pub async fn resolve_job_graph(
     state: &AppState,
     project_id: &str,
@@ -297,25 +237,11 @@ pub async fn resolve_job_graph(
     .map_err(|error| format!("the graph resolution did not finish: {error}"))?
 }
 
-/// Creates a job and provisions the worktree it will live in.
-///
-/// The worktree belongs to the JOB, not to any of its nodes — that is the whole reason a job can
-/// outlive one context window, and it is why this provisions it here rather than letting the first
-/// node do it.
-///
-/// This lives in `job.rs` rather than in `scheduler.rs` because creating jobs is what this module
-/// is for; the module map describes the scheduler as firing runs "through `runs::create_run_inner`;
-/// never defining them", and the same applies to jobs. It moved here when a second caller appeared:
-/// two copies of this sequence would mean one of them learning a fix the other never learns.
+/// Creates a job and provisions the worktree it will live in. The worktree belongs to the job, not
+/// to a node, so the job can outlive one context window.
 pub async fn start(state: &AppState, request: &StartRequest<'_>) -> JobStart {
-    // Before the row, and before the slot, because it is the one refusal here that costs nothing to
-    // discover and everything to discover late. `foreign_keys` is on, so an id naming no team would
-    // fail the INSERT below with a raw constraint error, and the caller would report "the job was
-    // created and could not be provisioned" — a sentence whose two halves are both untrue.
-    //
-    // Read rather than trusted even for a rule, because the file that names the team and the table
-    // that holds it are edited in different places at different times: a team deleted this morning
-    // leaves a `graph:` rule from last month naming it, and nothing anywhere would have complained.
+    // Read before the row: `foreign_keys` is on, so an unknown team id would otherwise fail the INSERT
+    // with a raw constraint error. Checked even for a rule, since a deleted team can outlive the rule.
     if let Some(team_id) = request.team_id {
         let known: Option<i64> = match sqlx::query_scalar("SELECT 1 FROM teams WHERE id = ?")
             .bind(team_id)
@@ -336,7 +262,7 @@ pub async fn start(state: &AppState, request: &StartRequest<'_>) -> JobStart {
         }
     }
 
-    // The workflow's graph, resolved ONCE here and frozen on the row (spec 5). Before the row for the
+    // The workflow's graph, resolved ONCE here and frozen on the row. Before the row for the
     // same reason as the team: a refusal costs nothing now and a retired row later. Body files are
     // not re-read after start; `into_worktree` below materialises them.
     let resolved = match resolve_job_graph(
@@ -362,10 +288,8 @@ pub async fn start(state: &AppState, request: &StartRequest<'_>) -> JobStart {
         }
     };
 
-    // Asked before the row exists, and it is not the decision — `claim` below is. A job cannot claim
-    // until it has an id, so the authoritative answer costs a row, and a scheduler firing at a full
-    // project every half hour would leave a retired job behind every time. This turns that into the
-    // rare case where two starts actually crossed.
+    // Advisory only; `claim` below decides. It spares a full project a retired job row per scheduler
+    // tick, and the common case never inserts.
     match crate::execution::concurrency::room_for(&state.pool, request.project_id).await {
         Ok(Some(full)) => return JobStart::NoRoom(full.reason()),
         Ok(None) => {}
@@ -413,11 +337,8 @@ pub async fn start(state: &AppState, request: &StartRequest<'_>) -> JobStart {
 
     let owner = crate::execution::worktree::Owner::Job(job_id);
 
-    // AFTER the row, not before it, and the reason is arithmetic rather than taste: a slot is keyed
-    // on its owner's id, and the job has no id until it is inserted. So the row goes in first and is
-    // retired again if there is no room — the same shape this function already uses when a worktree
-    // cannot be provisioned, and it keeps the claim itself an INSERT that two racing jobs resolve on
-    // the primary key rather than on a read.
+    // After the row: a slot is keyed on its owner's id, which exists only once the row is inserted.
+    // The row is retired again if there is no room, as it is when the worktree cannot be provisioned.
     match crate::execution::concurrency::claim(&state.pool, request.project_id, owner).await {
         Ok(crate::execution::concurrency::ClaimOutcome::Claimed(_)) => {}
         // The race the pre-check cannot cover: somebody took the last slot in between. No room is
@@ -449,11 +370,7 @@ pub async fn start(state: &AppState, request: &StartRequest<'_>) -> JobStart {
     // The project's workflow, into the tree its nodes will read it from. `.nucleos/workflow/`,
     // `.claude/` and their like are usually gitignored, so a fresh worktree has none of them;
     // without this every job ran without the rules its project pinned, and nothing said so.
-    // Fail-soft: a missing workflow is a feed line, never a failed job
-    // (`workflow_materialize::into_worktree`).
-    //
-    // BEFORE the tree is recorded, not after: the record is what makes the tree visible to the
-    // tick, and a tick landing between the two would start the first node in a tree with no rules.
+    // Fail-soft, and before `record`: a tick landing between would start a node in a tree with no rules.
     crate::workflows::materialize::into_worktree(
         &state.pool,
         state.machine_config_root.as_deref(),
@@ -500,7 +417,6 @@ pub async fn start(state: &AppState, request: &StartRequest<'_>) -> JobStart {
     // Asked once more before saying `Started`, because the row has been live the whole time this
     // function was in git: a cancel, or a pass past `PROVISIONING_GRACE`, may have ended it. A
     // caller told `Started` about a job that is already over reports work that will never happen.
-    // The tree is recorded by now, so the worktree GC collects it with the ended job.
     match load_job(&state.pool, job_id).await {
         Ok(job) if LIVE_STATUSES.contains(&job.status.as_str()) => {}
         Ok(job) => {
@@ -546,9 +462,7 @@ pub async fn start(state: &AppState, request: &StartRequest<'_>) -> JobStart {
 }
 
 /// Retires a job that never got as far as its first node, and says so where a person will see it.
-///
-/// A job left live with no worktree would be ticked forever and hold a concurrency slot,
-/// which would take the whole project's autonomy down with it — silently, since nothing else logs.
+/// A job left live with no worktree would be ticked forever and hold a concurrency slot.
 pub(super) async fn fail_early(
     state: &AppState,
     project_id: &str,

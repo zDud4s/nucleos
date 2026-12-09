@@ -1,5 +1,5 @@
 //! Guided login: a new account is created by running the provider's own login command in the
-//! account's own directory (spec section 15, B8). The daemon opens no browser: it surfaces
+//! account's own directory. The daemon opens no browser: it surfaces
 //! `auth_url` and the shell opens it. A device-code CLI (Codex) also gets `device_code`, which the
 //! owner types into the browser. A CLI that wants a code gets it through `submit_code`; a CLI
 //! that needs a terminal is an error state (no pseudo-terminal is served).

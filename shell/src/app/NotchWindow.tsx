@@ -9,15 +9,12 @@ import { isVertical, useNotchPlace } from "./notch-place";
  * The whole page of the floating notch window: the notch, and nothing else.
  *
  * **The window is as big as the drawing, and no bigger.** A transparent window still takes the
- * clicks that land on it, so a window sized for the unfolded notch would swallow a strip of the
- * desktop the owner can see straight through. The page measures itself instead and asks the Rust
- * side to fit the window round it (`notch_fit`), which is also how the notch unfolds: the pointer
- * reaches the rings, the drawing grows, and the window grows with it. A drawing of nothing measures
- * zero, and zero hides the window — nothing measured yet puts nothing on screen.
+ * clicks that land on it, so one sized for the unfolded notch would swallow a strip of desktop. The
+ * page measures itself and asks the Rust side to fit the window round it (`notch_fit`), which is
+ * also how the notch unfolds. A drawing of nothing measures zero, and zero hides the window.
  *
- * No router and no `ConnectionGate` here. A daemon that is not answering leaves the quota query
- * without data, which draws nothing — the right picture for a column on the edge of the screen, where
- * a takeover explaining the handshake would cover whatever the owner was doing.
+ * No router and no `ConnectionGate` here: a daemon that is not answering leaves the quota query
+ * without data, which draws nothing, where a handshake takeover would cover the owner's work.
  */
 export function NotchWindow() {
   const frame = useRef<HTMLDivElement>(null);
@@ -35,9 +32,8 @@ export function NotchWindow() {
     if (element === null) return;
     // The drawing's length along its edge the last time it was measured folded — its height on a
     // side edge, its width on the top or bottom. The Rust side centres the window on THIS rather
-    // than on the window's own length, so an unfold opens away from where the folded notch's start
-    // was instead of re-centring — which moved the rings out from under the pointer that had just
-    // reached them (`notch.rs`, `hang`).
+    // than on the window's own length, so an unfold does not move the rings out from under the
+    // pointer (`notch.rs`, `hang`).
     let rest: number | undefined;
     const fit = () => {
       const box = element.getBoundingClientRect();

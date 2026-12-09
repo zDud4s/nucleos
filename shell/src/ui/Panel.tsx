@@ -13,9 +13,7 @@ export interface PanelProps {
   /**
    * The corner of the heading row: a count, a filter, a link out.
    *
-   * Kept out of `children` so that every panel in the app puts its secondary
-   * control in the same place, and so a heading row never becomes a layout
-   * problem a page has to solve again.
+   * Kept out of `children` so every panel puts its secondary control in the same place.
    */
   aside?: ReactNode;
   /** The info mark that explains the title, drawn on the same line right after it (never in the corner). */
@@ -27,10 +25,8 @@ export interface PanelProps {
 /**
  * A titled block of the page.
  *
- * The unit almost every screen is assembled from. It exists so that section
- * headings, their spacing and the rule under them are decided once — a page
- * built from raw `div`s and `h2`s drifts within a week, and the drift shows up
- * as pages that feel subtly different for no reason anyone chose.
+ * The unit almost every screen is assembled from, so section headings, their spacing and the
+ * rule under them are decided once.
  */
 export function Panel({ title, aside, tip, variant, children }: PanelProps) {
   const classes = variant === undefined ? "ui-panel" : `ui-panel ui-panel-${variant}`;

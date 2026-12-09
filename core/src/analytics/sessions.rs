@@ -33,7 +33,7 @@ pub struct RunRow {
 }
 
 impl RunRow {
-    /// The UTC day this run lands on: the day it COMPLETED (spec §4.2).
+    /// The UTC day this run lands on: the day it COMPLETED.
     pub fn day(&self) -> &str {
         day_of(&self.completed_at)
     }
@@ -61,8 +61,8 @@ pub fn day_of(timestamp: &str) -> &str {
 }
 
 /// Every run that completed in `[from, to)`, for one project or for all, on every machine or on
-/// the one `machine` names (an unknown id answers nothing). Replicated runs of the nodes are read
-/// through `unified_runs` (migration 0324); with no replicas that is exactly `runs`.
+/// the one `machine` names (an unknown id answers nothing). Covers the same rows as `unified_runs`
+/// (migration 0324): `runs` plus the nodes' replicas; with no replicas that is exactly `runs`.
 ///
 /// `from`/`to` are `YYYY-MM-DD` day bounds: a day string sorts before every timestamp of that day
 /// and after every timestamp of the day before, so the comparison is exact whatever offset spelling
@@ -74,31 +74,46 @@ pub async fn finished_runs(
     to: &str,
     machine: Option<&str>,
 ) -> sqlx::Result<Vec<RunRow>> {
-    sqlx::query_as::<_, RunRow>(
-        "SELECT CAST(source_id AS INTEGER) AS id,
-                COALESCE(machine_id, (SELECT value FROM schema_meta WHERE key = 'machine.id'), '')
-                    AS machine_id,
-                project_id, mode, session_id, created_at, completed_at, cost_usd,
-                input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, gate_status,
-                model_watch, model_requested_at
-           FROM unified_runs
-          WHERE completed_at IS NOT NULL AND completed_at >= ?1 AND completed_at < ?2
-            AND (?3 IS NULL OR project_id = ?3)
-            AND imported_at IS NULL
-            AND (?4 IS NULL OR COALESCE(machine_id,
-                    (SELECT value FROM schema_meta WHERE key = 'machine.id'), '') = ?4)
-          ORDER BY completed_at, id, 2",
-    )
-    .bind(from)
-    .bind(to)
-    .bind(project)
-    .bind(machine)
-    .fetch_all(pool)
-    .await
+    sqlx::query_as::<_, RunRow>(FINISHED_RUNS_SQL)
+        .bind(from)
+        .bind(to)
+        .bind(project)
+        .bind(machine)
+        .fetch_all(pool)
+        .await
 }
 
+// The two arms of `unified_runs` spelled out, each with its own filter: the view's arms differ in
+// column affinity, so SQLite does not push an outer `WHERE` into them and reads all of `runs`.
+const FINISHED_RUNS_SQL: &str = "SELECT id,
+        COALESCE(machine_id, (SELECT value FROM schema_meta WHERE key = 'machine.id'), '')
+            AS machine_id,
+        project_id, mode, session_id, created_at, completed_at, cost_usd,
+        input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, gate_status,
+        model_watch, model_requested_at
+   FROM runs
+  WHERE completed_at IS NOT NULL AND completed_at >= ?1 AND completed_at < ?2
+    AND (?3 IS NULL OR project_id = ?3)
+    AND imported_at IS NULL
+    AND (?4 IS NULL OR COALESCE(machine_id,
+            (SELECT value FROM schema_meta WHERE key = 'machine.id'), '') = ?4)
+  UNION ALL
+ SELECT CAST(source_id AS INTEGER),
+        COALESCE(machine_id, (SELECT value FROM schema_meta WHERE key = 'machine.id'), ''),
+        project_id, mode, session_id, created_at, completed_at, cost_usd,
+        input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, gate_status,
+        model_watch, model_requested_at
+   FROM replica_rows
+  WHERE kind = 'runs'
+    AND completed_at IS NOT NULL AND completed_at >= ?1 AND completed_at < ?2
+    AND (?3 IS NULL OR project_id = ?3)
+    AND imported_at IS NULL
+    AND (?4 IS NULL OR COALESCE(machine_id,
+            (SELECT value FROM schema_meta WHERE key = 'machine.id'), '') = ?4)
+  ORDER BY completed_at, id, 2";
+
 /// One run with what it cost: its reported cost, or — when it reported none — the time
-/// approximation the spend ceiling uses, marked so the page can show it apart (spec §4.4).
+/// approximation the spend ceiling uses, marked so the page can show it apart.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Priced<'a> {
     pub row: &'a RunRow,
@@ -238,6 +253,25 @@ pub fn top_sessions(priced: &[Priced<'_>], window: Window, limit: usize) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_finished_runs_read_never_touches_the_runs_table() {
+        let pool = crate::testdb::fresh_pool().await;
+        let sql = format!("EXPLAIN QUERY PLAN {FINISHED_RUNS_SQL}");
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind("2026-10-01")
+            .bind("2026-10-08")
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.3.contains("COVERING INDEX runs_analytics_cover")),
+            "{plan:?}"
+        );
+    }
 
     fn row(
         id: i64,

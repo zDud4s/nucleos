@@ -1,38 +1,31 @@
-//! What a run is allowed: its environment, job-node MCP token, untrusted-context marks, tool policy and timeouts.
+//! What a run is allowed: its environment, job-node MCP token, untrusted-context marks, tool policy
+//! and timeouts.
 
 /// Autonomous runs (mode shadow/worktree) retry a launch failure up to this many TOTAL attempts.
-/// Only the pre-execution launch-failure path retries (the CLI never ran, so no work is double-applied);
-/// a run that executed and failed, and a timeout, are never retried.
+/// Only the pre-execution launch-failure path retries (the CLI never ran, so no work is
+/// double-applied); a run that executed and failed, and a timeout, are never retried.
 pub(super) const MAX_AUTONOMOUS_ATTEMPTS: u32 = 2;
 
-/// The environment every autopilot/assistant CLI run needs: the daemon URL + token so the
-/// PreToolUse hook can call back, and NUCLEOS_RUN_ID (== runs.id, spec §3.3) so the hook echoes it
-/// back and the core can validate — and, for a `pending_approval`, terminate — the right run.
+/// The environment every autopilot/assistant CLI run needs: the daemon URL and token so the
+/// PreToolUse hook can call back, and `NUCLEOS_RUN_ID` (== `runs.id`) so the core can validate the
+/// right run.
 ///
-/// `token` is the caller's decision and not read from `state` on purpose. It used to be
-/// `state.token` for every run, which handed a `shadow` run — a mode that has Bash and whose
-/// classifier calls `echo $NUCLEOS_DAEMON_TOKEN` a `read-local` action — the key that approves
-/// proposals and disengages the kill switch. Autonomous runs now get their own scoped key
-/// (`auth::mint_run_token`), and orchestrator turns get an `assistant:` key
-/// (`sandbox::assistant_routes::mint_assistant_token`). No caller of this function holds the control token.
-///
-/// `artifacts` is the directory a job's nodes hand work to each other through, and is `Some` only
-/// for a node of a job. An ordinary run has no successor to write to, and handing it the variable
-/// anyway would advertise a protocol nothing in its prompt describes.
-///
-/// `capacity` is the speed/ceiling contract every session is handed (`speed::Capacity::env`), set
-/// here once rather than at each launcher so no launcher can forget it. A lone run passes
-/// `Capacity::solo()`; a department's session passes what its round was granted.
+/// `token` is the caller's decision and not read from `state` on purpose: autonomous runs get their
+/// own scoped key (`auth::mint_run_token`), orchestrator turns an `assistant:` key
+/// (`sandbox::assistant_routes::mint_assistant_token`), and no caller holds the control token.
+/// `artifacts` is `Some` only for a node of a job; `capacity` is the speed/ceiling contract every
+/// session is handed, set here so no launcher can forget it. `vip` marks a run of a VIP tree: it
+/// sets `NUCLEOS_HEAVY_PRIO=-1` so the heavy broker lets its commands queue-jump.
 pub fn run_env(
     token: &str,
     id: i64,
     artifacts: Option<&std::path::Path>,
     capacity: crate::speed::Capacity,
+    vip: bool,
 ) -> Vec<(String, String)> {
     let mut env = vec![
-        // Derived, never written out again. This is the address every tool a run calls will use to
-        // come back, and a literal here is what lets a daemon bind one port and send its own tools
-        // to another — which presents as every tool answering 404, from a route that exists.
+        // Derived, never written out again: a literal lets the daemon bind one port and send its
+        // tools to another.
         (
             "NUCLEOS_DAEMON_URL".to_string(),
             crate::daemon_client::daemon_url(),
@@ -47,20 +40,45 @@ pub fn run_env(
         ));
     }
     env.extend(capacity.env());
+    if vip {
+        env.push((HEAVY_PRIO_ENV.to_string(), "-1".to_string()));
+    }
     env
 }
+
+/// Whether run `run_id` is a node of a VIP tree: the tree job of the work node bound to the run
+/// carries `priority`. Fails open (`false`): a storage error or a run outside a tree is not VIP.
+pub async fn run_is_vip(pool: &sqlx::SqlitePool, run_id: i64) -> bool {
+    let job_id: Option<String> = sqlx::query_scalar(
+        "SELECT tree_job_id FROM work_nodes WHERE run_id = ? AND tree_job_id IS NOT NULL LIMIT 1",
+    )
+    .bind(run_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let Some(job_id) = job_id else {
+        return false;
+    };
+    matches!(
+        crate::tree_job::store::load(pool, &job_id).await,
+        Ok(Some(job)) if crate::tree_job::http::is_vip(&job.manifest)
+    )
+}
+
+/// The env var the heavy broker reads for a queue-jumping priority (`heavy.py --prio`).
+pub const HEAVY_PRIO_ENV: &str = "NUCLEOS_HEAVY_PRIO";
 
 pub struct JobNodeMcp {
     pub(super) path: std::path::PathBuf,
     /// Zero represents the worktree-box variant, which has no job behind it.
     pub(super) job_id: i64,
-    /// The tool names the CLI is allowed to call on the box's server. Today's fixed list until a
-    /// loadout narrows or widens it.
+    /// The tool names the CLI is allowed to call on the box's server.
     pub(super) allowed: Vec<String>,
     /// The directories the CLI is widened to with `--add-dir`; empty unless a loadout names some.
     pub(super) add_dirs: Vec<std::path::PathBuf>,
-    /// Built-in tool schemas the CLI may be started without (a hint, see `RunRequest::schema_diet`);
-    /// empty unless the run's creator asked.
+    /// Built-in tool schemas the CLI may be started without (a hint, see
+    /// `RunRequest::schema_diet`); empty unless the run's creator asked.
     pub(super) schema_diet: Vec<String>,
 }
 
@@ -69,7 +87,8 @@ impl JobNodeMcp {
     /// fixed list.
     pub fn with_loadout(mut self, run: &crate::loadout::RunTools) -> Self {
         // Only NucleOS tools: the engine built-ins a loadout can list (`WebFetch`, `WebSearch`) are
-        // the hook's business, and `--allowedTools` would otherwise read them as `mcp__nucleos__WebFetch`.
+        // the hook's business, and `--allowedTools` would otherwise read them as
+        // `mcp__nucleos__WebFetch`.
         self.allowed = run
             .tools
             .iter()
@@ -152,8 +171,7 @@ impl JobNodeMcp {
 
     /// The restricted worktree box of a plain (non-job, non-tree) `worktree` run: the same server
     /// and per-run config file as [`Self::for_worktree_box`], but the CLI is pre-approved for the
-    /// verification tools and the ledger only. The run's own key reaches no broader route than
-    /// `/verify`, `/verify/status` and `/workflow/records` for these (see `auth::grants`).
+    /// verification tools and the ledger only.
     pub fn for_plain_worktree(run_id: i64, cwd: Option<&std::path::Path>) -> Option<Self> {
         // The server itself is narrowed too (`--only`), so the box announces and dispatches just
         // these tools and not only the CLI's allow-list.
@@ -169,9 +187,8 @@ impl JobNodeMcp {
 
 /// Whether a run of this `mode` is launched with the `verify` tool on an MCP box: every `worktree`
 /// run is (a tree node and a job node through their box, a plain run through
-/// [`JobNodeMcp::for_plain_worktree`]); shadow, real, triage and the other modes keep no MCP server.
-/// The one predicate behind the box choice in `create_run` and the wording of the verification
-/// guard's refusal, so the two cannot drift apart.
+/// [`JobNodeMcp::for_plain_worktree`]); shadow, real, triage and the other modes keep no MCP
+/// server.
 pub fn mode_has_verify_tool(mode: &str) -> bool {
     mode == "worktree"
 }
@@ -187,11 +204,10 @@ impl Drop for JobNodeMcp {
 }
 
 /// Mints a run's own daemon key and stores its secret, returning what goes in the environment.
-///
 /// Called before the CLI is spawned, never after: the hook fires on the run's first tool call, and
-/// a secret that lands in the row a moment later would 401 that call for reasons no log explains.
-/// A failure to store is not fatal — the run proceeds with a key that authenticates nothing, so its
-/// tool calls are refused rather than ungoverned, which is the right direction to fail in.
+/// a secret that lands in the row a moment later would 401 that call for reasons no log explains. A
+/// failure to store is not fatal: the key then authenticates nothing, so tool calls are refused
+/// rather than ungoverned.
 pub async fn mint_run_token(pool: &sqlx::SqlitePool, id: i64) -> String {
     let (token, secret) = crate::auth::mint_run_token(id);
     if let Err(error) = sqlx::query("UPDATE runs SET token = ? WHERE id = ?")
@@ -209,18 +225,9 @@ pub async fn mint_run_token(pool: &sqlx::SqlitePool, id: i64) -> String {
     token
 }
 
-/// Records that a run's context now holds text a third party wrote.
-///
-/// One direction only: a turn that has read a mail body cannot un-read it, and every tool call that
-/// follows in that turn is downstream of it.
-///
-/// On the row rather than in memory because the two readers are not the same task — `hooks.rs`
-/// decides the next tool call, `assistant.rs` decides whether the turn may leave a resumable
-/// session behind — and because a daemon restart in between must not lose it. A resumed session
-/// carries the same words whether or not the process that read them is still alive.
-///
-/// Only the FIRST mark of a turn notifies: the UPDATE matches a row that is not yet marked, so a
-/// second call changes nothing and posts nothing.
+/// Records that a run's context now holds text a third party wrote. One direction only: a turn that
+/// has read a mail body cannot un-read it, and every tool call that follows in that turn is
+/// downstream of it.
 pub async fn mark_untrusted_context(pool: &sqlx::SqlitePool, id: i64) -> sqlx::Result<()> {
     let newly: Option<(Option<String>, Option<String>)> = sqlx::query_as(
         "UPDATE runs SET read_untrusted = 1 WHERE id = ? AND read_untrusted = 0
@@ -266,23 +273,11 @@ pub(super) async fn notify_untrusted(pool: &sqlx::SqlitePool, run_id: i64, chat_
 }
 
 /// Writes down WHICH stranger, once [`mark_untrusted_context`] has recorded that there was one.
-///
-/// Separate from the marking above, and the separation is the security argument rather than tidiness.
-/// The mark fails closed: `hooks.rs` refuses the read when it cannot be written, because a turn
-/// holding a stranger's words with no record of it is the state every later refusal depends on not
-/// existing. This one must NOT fail closed — a provenance able to refuse a read would be a
-/// convenience holding a veto over the pillar's main verb — so it is called after the mark, its
-/// error is logged by the caller, and the read proceeds either way.
-///
-/// The cost is stated where it is paid: a run can carry the mark and no rows here, and a reader has
-/// to say "not recorded" instead of "read nothing". Those are different facts and only one of them
-/// is ever true of a turn the barrier refused.
-///
-/// `arguments` is the call's arguments verbatim. Not prettied into a source string: `browser_open`
-/// and `web_read` both carry the url that decides the question, and a per-tool extractor would be a
-/// second per-tool table beside `TOOL_EFFECTS` for someone to keep in step by hand. `None` is for
-/// the entries that come from no call at all, where `tool` names the source in words rather than
-/// borrowing a tool name for a call that never happened.
+/// Separate from the marking above on purpose: the mark fails closed (`hooks.rs` refuses the read
+/// when it cannot be written), this one must NOT, so it is called after the mark, its error is
+/// logged by the caller and the read proceeds. A run can thus carry the mark and no rows here
+/// ("not recorded", not "read nothing"). `arguments` is the call's arguments verbatim; `None` is
+/// for entries that come from no call, where `tool` names the source in words.
 pub async fn record_untrusted_read(
     pool: &sqlx::SqlitePool,
     id: i64,
@@ -299,14 +294,10 @@ pub async fn record_untrusted_read(
         .map(|_| ())
 }
 
-/// What this run has read, oldest first, as the JSON a proposal carries away.
-///
-/// `None` when nothing was recorded, which a caller must not render as "read nothing" — see
-/// [`record_untrusted_read`] for why the two are different and why the empty case is real.
-///
-/// Read once, at the moment a refusal is written, and copied onto the proposal: `runs` rows are
-/// pruned on their own schedule, and a record answering "where did this idea come from" with a
-/// dangling id answers nothing.
+/// What this run has read, oldest first, as the JSON a proposal carries away. `None` when nothing
+/// was recorded, which a caller must not render as "read nothing" — see [`record_untrusted_read`]
+/// for why the two are different and why the empty case is real. Read once, when a refusal is
+/// written, and copied onto the proposal, since `runs` rows are pruned on their own schedule.
 pub async fn untrusted_reads_json(
     pool: &sqlx::SqlitePool,
     id: i64,
@@ -317,10 +308,7 @@ pub async fn untrusted_reads_json(
     .bind(id)
     .fetch_all(pool)
     .await?;
-    // Silence and an empty answer are not the same fact, so they do not share a representation. A
-    // turn refused by the barrier read something by definition; an empty list here means the
-    // recording failed, and handing that back as `Some("[]")` would let a reader print "read
-    // nothing" over a turn that read plenty.
+    // Silence and an empty answer are not the same fact, so they do not share a representation.
     if rows.is_empty() {
         return Ok(None);
     }
@@ -333,11 +321,8 @@ pub async fn untrusted_reads_json(
     Ok(Some(serde_json::Value::Array(listed).to_string()))
 }
 
-/// Whether this run has read third-party text.
-///
-/// A row that is not there answers `true`. The callers use this to decide whether to REFUSE
-/// something, so the absent-row case has to fail in the direction that refuses: an id naming no run
-/// is not evidence that a turn is clean.
+/// Whether this run has read third-party text. A row that is not there answers `true`: callers use
+/// this to decide whether to REFUSE, so the absent case fails toward refusing.
 pub async fn read_untrusted_context(pool: &sqlx::SqlitePool, id: i64) -> sqlx::Result<bool> {
     sqlx::query_scalar::<_, i64>("SELECT read_untrusted FROM runs WHERE id = ?")
         .bind(id)
@@ -362,25 +347,11 @@ pub async fn read_untrusted_since(pool: &sqlx::SqlitePool, id: i64) -> sqlx::Res
     .map(|flag| flag != 0)
 }
 
-/// PURE: barrier 1 of spec §5.5 — the tools a run in `mode` launches with.
-///
-/// One function rather than the same `if` at each reader, because the two readers ask opposite
-/// questions about the same fact: `create_run_inner` asks what to launch, and
-/// `http::post_run_message` asks whether a live run may be given a second author. A toolless run
-/// exists to read words nobody vouches for, so it is the last run that may be spoken to — and the day
-/// a second such mode appears, both answers have to change together or the barrier narrows to one
-/// mode without anyone deciding to narrow it.
-/// `'team'` answers `None` and that is a deliberate under-statement rather than the truth about
-/// every team run.
-///
-/// A specialist may well hold `McpOnly` — its agent's `tool_policy` decides, and `team.rs` builds
-/// the `RunRequest` itself, so this function never launches one. What it is actually asked, by both
-/// its other readers, is whether a run of this mode may gain a SECOND AUTHOR: `http::post_run_message`
-/// refuses `None`, and `create_run_inner` refuses to create such a run `steerable`. For a
-/// department the answer is no in every case, so the most restrictive value is the honest one to
-/// return — and the alternative, `Unrestricted`, is worse than merely wrong: it is what this
-/// function returns for everything it does not recognise, and it would have handed a team run Bash,
-/// Edit and Write on any path that ever did read it to launch.
+/// PURE: the tools a run in `mode` launches with. One function for two readers asking opposite
+/// questions: `create_run_inner` asks what to launch, and `http::post_run_message` asks whether a
+/// live run may be given a second author (refused for `None`). `'team'` answers `None` as the most
+/// restrictive value, since `Unrestricted` is what unrecognised modes get and would hand a team run
+/// Bash, Edit and Write.
 pub fn tool_policy_for_mode(mode: &str) -> crate::execution::runner::ToolPolicy {
     if mode == crate::integrations::email::TRIAGE_MODE || mode == crate::team::TEAM_MODE {
         crate::execution::runner::ToolPolicy::None
@@ -389,43 +360,20 @@ pub fn tool_policy_for_mode(mode: &str) -> crate::execution::runner::ToolPolicy 
     }
 }
 
-/// PURE: whether a run in `mode` proceeds with nobody there to answer it.
-///
-/// Three policies read this, for the same reason each time — there is no human in the loop: how
-/// many attempts a failure gets, how long the wall clock runs, and whether the classifier replaces
-/// the CLI's permission surface. `email_triage` is unattended too and is deliberately NOT in this
-/// set: it is one toolless classification against a local model, so it has no tools to permit, no
-/// build to outlast, and nothing a retry would fix.
-///
-/// One definition rather than the same `if` at each reader, because the day a fourth unattended
-/// mode appears, three policies have to learn about it together or two of them quietly won't.
-///
-/// That day arrived with `'team'`, and it is here for the reason the sentence above predicted:
-/// inside a team run there is nobody to answer the CLI. The third policy does not fire on it all
-/// the same — `classifier_governs_tools` also demands `Unrestricted`, and a department never is
-/// (`tool_policy_for_mode` above) — which is the AND doing its job rather than an exception.
+/// PURE: whether a run in `mode` proceeds with nobody there to answer it. Three policies read this,
+/// for the same reason each time — there is no human in the loop: how many attempts a failure gets,
+/// how long the wall clock runs, and whether the classifier replaces the CLI's permission surface.
+/// `email_triage` is unattended too but deliberately not in this set: one toolless classification
+/// has nothing to permit, outlast or retry.
 pub fn runs_unattended(mode: &str) -> bool {
     mode == "shadow" || mode == "worktree" || mode == crate::team::TEAM_MODE
 }
 
 /// Whether this run's actions are governed by the classifier rather than by the CLI's allow-list.
-///
 /// Reads the disk, so not pure: the answer depends on what is wired up in `dir`, which for a
-/// worktree run is the worktree the CLI will start in and not the project root.
-///
-/// Every condition is a refusal, and the AND between them is the point:
-///
-///   * unattended only — an interactive run has somebody who can approve, and taking that decision
-///     away from them is not this function's business;
-///   * `Unrestricted` only — a run with no tools has no permissions worth changing;
-///   * classifier verified present — the load-bearing one. Standing the CLI's barrier down is only
-///     safe because another barrier takes over. With no hook there is no second barrier, and the
-///     run would be governed by nothing at all.
-///
-/// The third condition means a project that has not wired the hook keeps today's behaviour, which
-/// is also today's failure: its unattended runs still cannot execute what the interactive list
-/// omits. That is the right trade — the answer for such a project is to wire the classifier, not
-/// to stand the barrier down without one.
+/// worktree run is the worktree the CLI will start in and not the project root. True only for an
+/// unattended, `Unrestricted` run with the classifier hook verified present: standing the CLI's
+/// barrier down is safe only because the hook takes over.
 pub(super) fn classifier_governs_tools(
     mode: &str,
     tool_policy: crate::execution::runner::ToolPolicy,
@@ -437,17 +385,11 @@ pub(super) fn classifier_governs_tools(
     dir.is_some_and(crate::governance::autopilot::classifier_hook_is_wired)
 }
 
-/// Gives a provisioned tree the classifier hook its project root wires.
-///
-/// 4711d292 stopped tracking `.claude/settings.json`, so a worktree checked out from the repository
-/// no longer carries the hook, and `classifier_governs_tools` then (rightly) refused to stand the
-/// CLI's barrier down for it. The opt-in stays the root's: a root that does not wire the hook
-/// leaves its trees unwired, and a tree that already wires it is not touched. The script already
-/// in the tree is kept, because a project may track its own copy.
-///
-/// `Err` carries the reason when the root wires the hook and the tree still does not after the
-/// attempt. A node start turns that into a failed start instead of letting the run fall back to the
-/// `manual` permission mode in silence (spec D7); other callers may only log it.
+/// Gives a provisioned tree the classifier hook its project root wires. The opt-in stays the root's: a root that does not wire the hook leaves its trees unwired, and a
+/// tree that already wires it is not touched. The script already in the tree is kept, because a
+/// project may track its own copy. `Err` carries the reason when the root wires the hook and the
+/// tree still does not afterwards; a node start turns that into a failed start rather than a silent
+/// fall back to the `manual` permission mode.
 pub(super) fn inherit_classifier_hook(
     project_root: &std::path::Path,
     worktree: &std::path::Path,
@@ -479,16 +421,10 @@ pub(super) fn inherit_classifier_hook(
     }
 }
 
-/// PURE: the wall clock a run in `mode` gets, given the interactive default `base`.
-///
-/// `shadow` and `worktree` are the modes that check out a tree, edit it, build it and run a gate,
-/// and they are the ones measured dying on the 600-second deadline with work still open (see
-/// `state::AUTONOMOUS_RUN_TIMEOUT_MULTIPLIER`). `email_triage` is autonomous too and deliberately
-/// stays on the short clock: it classifies one message against a local model, so a triage run still
-/// going after ten minutes is stuck, not busy.
-///
-/// Derived from `base` rather than given a constant of its own, so a test that shortens the clock
-/// still gets a short one, and an operator who tunes the deadline moves both together.
+/// PURE: the wall clock a run in `mode` gets, given the interactive default `base`. `email_triage`
+/// is autonomous too and deliberately stays on the short clock: it classifies one message against a
+/// local model, so a triage run still going after ten minutes is stuck, not busy. Derived from `base`
+/// so an operator who tunes the deadline moves both together.
 pub fn run_timeout_for_mode(base: std::time::Duration, mode: &str) -> std::time::Duration {
     if runs_unattended(mode) {
         base * crate::state::AUTONOMOUS_RUN_TIMEOUT_MULTIPLIER
@@ -497,16 +433,9 @@ pub fn run_timeout_for_mode(base: std::time::Duration, mode: &str) -> std::time:
     }
 }
 
-/// PURE: the silence a run in `mode` is allowed, given the interactive default `base`.
-///
-/// The same shape as `run_timeout_for_mode` and the same modes, because the two deadlines fail
-/// unattended runs for the same reason: both were sized for work somebody is watching. A single
-/// tool call that compiles this workspace streams nothing for minutes (see
-/// `state::AUTONOMOUS_PROGRESS_TIMEOUT_MULTIPLIER`), so the deadline meant to catch a stuck run
-/// was killing runs that were merely building.
-///
-/// `email_triage` stays on the short one for its own reason, unchanged: it classifies one message
-/// against a local model, and a triage run silent for five minutes is stuck rather than busy.
+/// PURE: the silence a run in `mode` is allowed, given the interactive default `base`. The same
+/// shape as `run_timeout_for_mode` and the same modes, because the two deadlines fail unattended
+/// runs for the same reason: both were sized for work somebody is watching.
 pub fn progress_timeout_for_mode(base: std::time::Duration, mode: &str) -> std::time::Duration {
     if runs_unattended(mode) {
         base * crate::state::AUTONOMOUS_PROGRESS_TIMEOUT_MULTIPLIER

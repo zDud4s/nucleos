@@ -1,4 +1,4 @@
-//! Claude Code agent files generated from agent packages (plan C1).
+//! Claude Code agent files generated from agent packages.
 //!
 //! Every installed package is exposed to interactive Claude Code sessions as
 //! `<claude_home>/agents/<name>.md`, the user-level agents directory (the same place hand-made
@@ -91,7 +91,7 @@ fn context_refs(pkg: &Package) -> ContextRefs {
 /// The full text of `<name>.md` for Claude Code. Pure given the installed package files.
 pub fn render_claude_agent(pkg: &Package) -> Result<String, super::capabilities::Unsupported> {
     let tools = translate(subagent_engine(), &pkg.capabilities)?;
-    // Verified in a real session on 2026-10-21 (plan C1, open question Q3): a subagent defined
+    // Verified in a real session: a subagent defined
     // with `tools: Read, mcp__nucleos__*` received `mcp__nucleos__record`, `verify` and
     // `verify_status`, so the wildcard is accepted in a subagent's `tools` line.
     let tools_line = tools.claude_allowed_tools.join(", ");
@@ -875,5 +875,167 @@ mod tests {
             ],
         };
         assert_eq!(report.summary(), "claude agents: 1 written");
+    }
+
+    /// The source package `core/assets/agents/<name>/<version>`, parsed like the installer does.
+    fn source_package(name: &str, version: &str) -> Package {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/agents")
+            .join(name)
+            .join(version);
+        let reference = PackageRef {
+            name: name.to_owned(),
+            version: version.to_owned(),
+        };
+        super::super::package::parse_package(&dir, &reference).unwrap()
+    }
+
+    #[test]
+    fn the_first_batch_declares_the_specified_capabilities() {
+        assert_eq!(
+            source_package("researcher", "1.0.0").capabilities,
+            [Capability::FsRead, Capability::Web, Capability::MemoryRead]
+        );
+        assert_eq!(
+            source_package("coder", "1.0.0").capabilities,
+            [Capability::FsRead, Capability::FsWrite, Capability::Shell]
+        );
+        assert_eq!(
+            source_package("reviewer", "1.0.0").capabilities,
+            [Capability::FsRead]
+        );
+    }
+
+    #[test]
+    fn the_first_batch_output_forms_name_the_specified_sections() {
+        for (name, sections) in [
+            ("researcher", &["## Synthesis", "## Sources", "## Gaps"][..]),
+            (
+                "coder",
+                &["## Changes", "## Commands to run", "## Risks"][..],
+            ),
+            ("reviewer", &["## Findings", "## Verdict"][..]),
+        ] {
+            let pkg = source_package(name, "1.0.0");
+            for section in sections {
+                assert!(
+                    pkg.output_md.contains(section),
+                    "{name} output.md lacks {section}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_coder_injects_the_executor_walls_and_renders_without_a_reviewer_s_tools() {
+        let coder = source_package("coder", "1.0.0");
+        assert_eq!(coder.inject, vec!["knowledge/invariants.md".to_owned()]);
+        let rendered = render_claude_agent(&coder).unwrap();
+        for wall in ["No deletions", "No history", "No tests, builds or checks"] {
+            assert!(rendered.contains(wall), "rendered coder lacks {wall}");
+        }
+        let reviewer = render_claude_agent(&source_package("reviewer", "1.0.0")).unwrap();
+        let tools = |text: &str| {
+            text.lines()
+                .find(|l| l.starts_with("tools:"))
+                .unwrap()
+                .to_owned()
+        };
+        assert!(tools(&rendered).contains("Bash"), "{}", tools(&rendered));
+        assert!(!tools(&reviewer).contains("Bash"), "{}", tools(&reviewer));
+        assert!(!tools(&reviewer).contains("Write"), "{}", tools(&reviewer));
+    }
+
+    #[test]
+    fn the_first_batch_gets_a_codex_prefix_with_the_right_sandbox() {
+        let refs = ContextRefs::default();
+        let researcher =
+            super::super::prefix::codex_prefix(&source_package("researcher", "1.0.0"), &refs)
+                .unwrap();
+        assert_eq!(researcher.sandbox, "read-only");
+        assert!(researcher.web_search);
+        assert_eq!(researcher.dropped, ["memory.read"]);
+        let coder =
+            super::super::prefix::codex_prefix(&source_package("coder", "1.0.0"), &refs).unwrap();
+        assert_eq!(coder.sandbox, "workspace-write");
+        assert!(coder.prefix.contains("No deletions"));
+        let reviewer =
+            super::super::prefix::codex_prefix(&source_package("reviewer", "1.0.0"), &refs)
+                .unwrap();
+        assert_eq!(reviewer.sandbox, "read-only");
+        assert!(!reviewer.web_search);
+    }
+
+    #[test]
+    fn the_run_pipeline_skill_names_no_legacy_ai_path() {
+        let skill = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/nucleos-dev/.claude/skills/run-pipeline/SKILL.md");
+        let text = std::fs::read_to_string(skill).unwrap();
+        assert!(
+            !text.contains(".ai/"),
+            "run-pipeline still names a `.ai/` path"
+        );
+        assert!(text.contains("agent-prefix"));
+    }
+
+    #[test]
+    fn the_first_batch_text_is_english() {
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/agents");
+        let mut stack = vec![assets];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap().to_lowercase();
+                for portuguese in [" não ", " para o ", " deve ", " com o "] {
+                    assert!(!text.contains(portuguese), "{path:?} contains{portuguese}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_source_versions_of_an_agent_never_share_content() {
+        // The installer refuses changed content without a bump; this is the converse: a bump that
+        // changed nothing is a version nobody can explain.
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/agents");
+        let mut seen: std::collections::BTreeMap<(String, String), String> = Default::default();
+        for name_dir in std::fs::read_dir(&assets).unwrap() {
+            let name_dir = name_dir.unwrap().path();
+            let name = name_dir.file_name().unwrap().to_string_lossy().into_owned();
+            for version_dir in std::fs::read_dir(&name_dir).unwrap() {
+                let version_dir = version_dir.unwrap().path();
+                let version = version_dir
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                let mut files = Vec::new();
+                let mut stack = vec![version_dir.clone()];
+                while let Some(dir) = stack.pop() {
+                    for entry in std::fs::read_dir(&dir).unwrap() {
+                        let path = entry.unwrap().path();
+                        if path.is_dir() {
+                            stack.push(path);
+                        } else {
+                            let rel = path
+                                .strip_prefix(&version_dir)
+                                .unwrap()
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            files.push((rel, std::fs::read(&path).unwrap()));
+                        }
+                    }
+                }
+                let hash = super::super::install::content_hash(&files);
+                let reference = format!("{name}@{version}");
+                if let Some(other) = seen.insert((name.clone(), hash), reference.clone()) {
+                    panic!("{other} and {reference} have identical content");
+                }
+            }
+        }
     }
 }

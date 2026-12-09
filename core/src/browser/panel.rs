@@ -1,4 +1,4 @@
-//! Spec browser-com-painel §4.3: who owns a browsing session, whether that owner is still there,
+//! Who owns a browsing session, whether that owner is still there,
 //! and how text typed in the browser panel reaches it.
 
 use sqlx::SqlitePool;
@@ -150,7 +150,7 @@ async fn announce_return(state: &AppState, row: &SessionRow, text: &str) {
     }
 }
 
-/// The person hands the wheel back from the panel (spec browser-com-painel §4.2).
+/// The person hands the wheel back from the panel.
 ///
 /// Idempotent: a row that is no longer the person's is left alone and nothing is delivered. With the
 /// owner gone the session closes as a plain return. Otherwise the stretch ends, the chain is
@@ -711,7 +711,7 @@ mod tests {
     }
 
     /// A session opened from the Web page has no run, only `owner_chat_id` — and that chat is its
-    /// owner (spec browser-com-painel-pela-pagina-web §3.2 "Dono").
+    /// owner.
     #[tokio::test]
     async fn the_owner_of_a_session_with_an_owner_chat_is_that_chat_without_any_run() {
         let db = crate::storage::TempDb::new().await;
@@ -843,7 +843,7 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec §4.3: text for a chat owner goes through `say_now_from` as the panel, and says which
+    /// Text for a chat owner goes through `say_now_from` as the panel, and says which
     /// session and page it was typed about.
     #[tokio::test]
     async fn a_panel_say_is_delivered_through_say_now_with_the_browser_panel_origin() {

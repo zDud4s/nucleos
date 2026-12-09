@@ -1,16 +1,113 @@
-//! The `local_green` event of the project automations (spec 2026-11-15, plan A T6).
+//! The `local_green` event of the project automations.
 //!
 //! Without a release branch, the green sha of the integration branch is what a `push` rule on
 //! `published_green` answers; with one, the `Promote` executor emits `promoted` instead. No state of
 //! its own: a firing is recorded once per rule and sha (`automations::firings`), so emitting the same
 //! green on every tick queues one push.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::automations::{self, Event};
 use crate::config::AutopilotRules;
 use crate::execution::git_exec;
 use crate::verify::postgate::{State, covers_local_targets};
+
+/// Why `local_green` was not emitted on this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SkipReason {
+    /// A release branch is set: the `Promote` executor emits `promoted` instead. The normal path.
+    ReleaseBranchSet,
+    /// Autopilot has no `gate_targets`: no green can ever say it covered the local targets.
+    NoGateTargets,
+    /// The last green did not record which targets it covered.
+    GreenTargetsMissing,
+    /// The last green did not cover every local target.
+    GreenNotCovering,
+    /// The gate state has no green sha that can be promoted (red, not yet green, or unreachable).
+    NoPromotableGreen,
+}
+
+impl SkipReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ReleaseBranchSet => "release_branch_set",
+            Self::NoGateTargets => "no_gate_targets",
+            Self::GreenTargetsMissing => "green_targets_missing",
+            Self::GreenNotCovering => "green_not_covering_local_targets",
+            Self::NoPromotableGreen => "no_promotable_green",
+        }
+    }
+}
+
+/// Names which synchronous precondition of `local_green` failed, in the order they are checked.
+/// Mirrors `release_branch().is_none() && covers_local_targets(state, rules)`.
+fn local_green_precondition(
+    release_branch_set: bool,
+    gate_targets_set: bool,
+    green_targets: Option<&[String]>,
+    local_targets: &[String],
+) -> Result<(), SkipReason> {
+    if release_branch_set {
+        return Err(SkipReason::ReleaseBranchSet);
+    }
+    if !gate_targets_set {
+        return Err(SkipReason::NoGateTargets);
+    }
+    let Some(covered) = green_targets else {
+        return Err(SkipReason::GreenTargetsMissing);
+    };
+    if !local_targets.iter().all(|target| covered.contains(target)) {
+        return Err(SkipReason::GreenNotCovering);
+    }
+    Ok(())
+}
+
+/// At most one skip line per `(project_id, reason)` per this interval.
+const SKIP_LOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// When each `(project_id, reason)` skip was last logged.
+static SKIP_LOGGED: LazyLock<Mutex<HashMap<(String, SkipReason), Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Whether a line is due: never logged, or logged at least `interval` ago.
+fn should_log(last: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= interval)
+}
+
+/// Logs why `local_green` was skipped, rate-limited per project and reason.
+fn log_skip(project_id: &str, reason: SkipReason) {
+    let now = Instant::now();
+    {
+        let Ok(mut logged) = SKIP_LOGGED.lock() else {
+            return;
+        };
+        let key = (project_id.to_owned(), reason);
+        if !should_log(logged.get(&key).copied(), now, SKIP_LOG_INTERVAL) {
+            return;
+        }
+        logged.insert(key, now);
+    }
+    match reason {
+        SkipReason::ReleaseBranchSet => tracing::info!(
+            project_id,
+            reason = reason.as_str(),
+            "local_green not emitted here: the promote emits `promoted`"
+        ),
+        SkipReason::NoPromotableGreen => tracing::info!(
+            project_id,
+            reason = reason.as_str(),
+            "local_green not emitted: no promotable green sha"
+        ),
+        _ => tracing::warn!(
+            project_id,
+            reason = reason.as_str(),
+            "local_green not emitted: push-when-green automations cannot fire"
+        ),
+    }
+}
 
 /// Emits `local_green` for the gate's green sha when there is one and no release branch.
 pub(super) async fn emit_local_green_if_due(
@@ -21,10 +118,21 @@ pub(super) async fn emit_local_green_if_due(
     rules: &AutopilotRules,
 ) {
     if rules.release_branch().is_some() || !covers_local_targets(state, rules) {
+        // The guard above decides; the pure function only names which precondition failed.
+        let reason = local_green_precondition(
+            rules.release_branch().is_some(),
+            rules.gate_targets.is_some(),
+            state.green_targets.as_deref(),
+            &rules.local_targets(),
+        )
+        .err()
+        .unwrap_or(SkipReason::GreenNotCovering);
+        log_skip(project_id, reason);
         return;
     }
     let deadline = std::time::Instant::now() + git_exec::OPERATION_TIMEOUT;
     let Some(sha) = state.promotable_green(project_root, deadline).await else {
+        log_skip(project_id, SkipReason::NoPromotableGreen);
         return;
     };
     automations::dispatch(
@@ -44,6 +152,85 @@ mod tests {
     use super::*;
     use crate::project::rules::testing::publish_automations;
     use crate::verify::postgate as verify_postgate;
+
+    fn targets(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn precondition_names_the_release_branch_first() {
+        assert_eq!(
+            local_green_precondition(true, false, None, &[]),
+            Err(SkipReason::ReleaseBranchSet)
+        );
+    }
+
+    #[test]
+    fn precondition_names_missing_gate_targets() {
+        let covered = targets(&["core"]);
+        assert_eq!(
+            local_green_precondition(false, false, Some(&covered), &[]),
+            Err(SkipReason::NoGateTargets)
+        );
+    }
+
+    #[test]
+    fn precondition_names_a_green_without_recorded_targets() {
+        assert_eq!(
+            local_green_precondition(false, true, None, &targets(&["core"])),
+            Err(SkipReason::GreenTargetsMissing)
+        );
+    }
+
+    #[test]
+    fn precondition_names_a_green_that_misses_a_local_target() {
+        let covered = targets(&["core"]);
+        assert_eq!(
+            local_green_precondition(false, true, Some(&covered), &targets(&["core", "hooks"])),
+            Err(SkipReason::GreenNotCovering)
+        );
+    }
+
+    #[test]
+    fn precondition_passes_when_every_local_target_is_covered() {
+        let covered = targets(&["core", "hooks"]);
+        assert_eq!(
+            local_green_precondition(false, true, Some(&covered), &targets(&["core"])),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn should_log_when_never_logged() {
+        assert!(should_log(None, Instant::now(), SKIP_LOG_INTERVAL));
+    }
+
+    #[test]
+    fn should_not_log_again_within_the_interval() {
+        let last = Instant::now();
+        let now = last + Duration::from_secs(59 * 60);
+        assert!(!should_log(Some(last), now, SKIP_LOG_INTERVAL));
+    }
+
+    #[test]
+    fn should_log_again_once_the_interval_has_passed() {
+        let last = Instant::now();
+        assert!(should_log(
+            Some(last),
+            last + SKIP_LOG_INTERVAL,
+            SKIP_LOG_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn should_not_log_when_the_clock_is_behind_the_last_line() {
+        let now = Instant::now();
+        assert!(!should_log(
+            Some(now + Duration::from_secs(1)),
+            now,
+            SKIP_LOG_INTERVAL
+        ));
+    }
 
     const RULE_ON: &str = "rules:\n  - name: push-when-green\n    enabled: true\n    on: {event: published_green}\n    do: {action: push, remote: origin}\n";
     const RULE_OFF: &str = "rules:\n  - name: push-when-green\n    enabled: false\n    on: {event: published_green}\n    do: {action: push, remote: origin}\n";

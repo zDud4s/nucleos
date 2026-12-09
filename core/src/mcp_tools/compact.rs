@@ -227,8 +227,24 @@ fn branch_entry(name: &str, branch: &Value, nodes: &[Value], deep: bool) -> Valu
             entry.insert(key.to_owned(), value.clone());
         }
     }
+    let waiting = branch
+        .get("gate_progress")
+        .and_then(Value::as_array)
+        .filter(|views| {
+            views
+                .iter()
+                .any(|view| view.get("waiting_on_verify") == Some(&json!(true)))
+        });
     if let Some(reason) = reason_of(branch) {
         entry.insert("reason".to_owned(), json!(reason));
+    } else if waiting.is_some() {
+        entry.insert("reason".to_owned(), json!("waiting_on_verify"));
+    }
+    if let Some(views) = branch.get("gate_progress").filter(|v| !v.is_null()) {
+        entry.insert(
+            "gate_progress".to_owned(),
+            compact_value(views.clone(), 400, 6, 3000, FULL_HINT),
+        );
     }
     entry.insert("last_gate".to_owned(), last_of(branch, "gates"));
     entry.insert("last_review".to_owned(), last_of(branch, "reviews"));
@@ -562,6 +578,19 @@ mod tests {
         assert!(Detail::parse(Some("everything")).is_err());
     }
 
+    #[test]
+    fn a_branch_waiting_on_a_gate_ticket_says_so_and_shows_its_units() {
+        let status = json!({"manifest": {"branches": {"api": {
+            "state": "green",
+            "gate_progress": [{"ticket": 9, "waiting_on_verify": true,
+                "units": [{"status": "queued"}], "last_failing_output_tail": "Diff in a.rs"}],
+        }}}, "nodes": []});
+        let out = summarize_tree(status, None);
+        let text = out.to_string();
+        assert!(text.contains("waiting_on_verify"), "{text}");
+        assert!(text.contains("Diff in a.rs"), "{text}");
+    }
+
     fn big_tree() -> Value {
         let mut branches = Map::new();
         for i in 0..60 {
@@ -597,6 +626,23 @@ mod tests {
         assert_eq!(branches[0]["kind"], json!("leaf"));
         assert!(branches[0]["reason"].as_str().unwrap().contains("chars]"));
         assert!(out["goal"].as_str().unwrap().len() < 600);
+    }
+
+    #[test]
+    fn tree_brief_with_spend_stays_under_16000_even_for_a_huge_tree() {
+        let mut tree = big_tree();
+        for i in 0..400 {
+            tree["manifest"]["branches"][format!("live-{i}")] = json!({
+                "state": "running", "node_id": format!("l{i}"),
+                "park": {"question": "q".repeat(3000)},
+            });
+        }
+        let brief = with_spent_usd(
+            summarize_tree(tree, None),
+            Some(&json!({"spent_usd": 12.25})),
+        );
+        assert!(size(&brief) <= 16_000, "{}", size(&brief));
+        assert_eq!(brief["spent_usd"], json!(12.25));
     }
 
     #[test]

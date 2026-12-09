@@ -2,16 +2,15 @@
 //!
 //! The tree's landing goes through the merge queue, and with the project's `gate_before_publish`
 //! the queue measures the computed merge (every group, never narrowed) before it publishes
-//! anything. So the whole verify before the land already exists, at the very commit that would
-//! land, and a second one here would only measure the same tree twice. What this module adds is
+//! anything. So the verify already runs at the very commit that would land; this module only adds
 //! what the driver does with the queue's answer:
 //!
 //! - a red there is a verdict about an unchanged tip, so retrying the landing would repeat it:
-//!   instead of asking the owner at once (autonomy-trees spec B3), the root node is started again
-//!   with the failing tests as a "fix the integrated tip" run, and when it ends the landing runs
-//!   the final verify again. The runs are counted on the ladder (`Kind::FinalFix`: its retries,
-//!   then one rescue run, then the park), and only the park asks the owner, with the failing tests;
-//! - an errored gate, or any other failure, stays a counted attempt as before.
+//!   the root node is started again with the failing tests as a "fix the integrated tip" run, and
+//!   when it ends the landing runs the final verify again. The runs are counted on the ladder
+//!   (`Kind::FinalFix`: its retries, then one rescue run, then the park), and only the park asks
+//!   the owner, with the failing tests;
+//! - an errored gate, or any other failure, stays a counted attempt.
 //!
 //! The state lives in `manifest.extra.final_fix`: `{state, retries, diagnosed, failing}`, with the
 //! state `requested` (a red was seen, no run started), `running` (the fix run is on), `settled`
@@ -25,7 +24,7 @@ use super::driver::{Park, persist};
 use super::ladder::{Kind, Spent, Step, next_step};
 use super::landing::LandSettlement;
 use super::open::run_is_live;
-use super::relaunch::{FINAL_FIX_PREFIX, budget_refusal, refusal_question, relaunch_node};
+use super::relaunch::{BudgetGate, FINAL_FIX_PREFIX, budget_gate, refusal_question, relaunch_node};
 use super::rescue::{self, tail};
 use super::retry::{LAND_ATTEMPTS, land_question, set_land_record};
 use super::store::TreeJob;
@@ -191,9 +190,14 @@ pub(super) async fn step(
                 .and_then(Value::as_str)
                 .unwrap_or("the final verify failed without output")
                 .to_owned();
-            if let Some(reason) = budget_refusal(pool, &root).await {
-                park(pool, job, refusal_question(&root, &reason), &failing, parks).await?;
-                return Ok(true);
+            match budget_gate(pool, &root).await {
+                BudgetGate::Open => {}
+                BudgetGate::Refused(reason) => {
+                    park(pool, job, refusal_question(&root, &reason), &failing, parks).await?;
+                    return Ok(true);
+                }
+                // An unknown budget starts no fix and asks nothing: the landing waits this tick.
+                BudgetGate::Unreadable => return Ok(true),
             }
             let dead_run = work_nodes::get(pool, &root)
                 .await

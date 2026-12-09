@@ -1,5 +1,5 @@
 //! Conflict bookkeeping of a branch merge: the attempts the resolver was given, the grace stamp of
-//! an unclaimed conflict, and the park of one nobody picked up. A pure move out of `driver.rs`.
+//! an unclaimed conflict, and the park of one nobody picked up.
 
 use std::time::Duration;
 
@@ -77,6 +77,18 @@ pub(super) async fn park_if_unclaimed(
         }
         return Ok(());
     }
+    // One owner per conflict: the resolver loop still has a live run or attempts on the request.
+    let requested = job
+        .manifest
+        .branches
+        .get(name)
+        .and_then(|branch| branch.extra.get("conflict_request_id"))
+        .and_then(Value::as_i64);
+    if let Some(requested) = requested
+        && crate::tree_job::land_resolver::resolver_owns(pool, requested).await
+    {
+        return Ok(());
+    }
     if let Some(branch) = job.manifest.branches.get_mut(name) {
         branch.extra.remove("conflict_since");
         branch.extra.remove("conflict_since_request");
@@ -87,18 +99,23 @@ pub(super) async fn park_if_unclaimed(
     if let MergeSettlement::NotMerged { reason: queue_said } = &settled
         && let Some(node) = node
     {
-        // The tree resolves it itself with a resolve-conflict run (B4); the owner is asked only
+        // The tree resolves it itself with a resolve-conflict run; the owner is asked only
         // when that cannot start or its attempts are spent.
         if merge_recovery::resolve_in_tree(state, job, name, node, queue_said).await? {
             return Ok(());
         }
-        parks.push((
-            node.to_owned(),
-            format!(
-                "The merge of branch {name} conflicts and no conflict resolver picked it up within {} minutes: {reason}",
+        let ran = match requested {
+            Some(requested) => crate::tree_job::land_resolver::history(pool, requested).await,
+            None => None,
+        };
+        let said = match ran {
+            Some(ran) => format!("The merge of branch {name} conflicts and {ran}: {reason}"),
+            None => format!(
+                "The merge of branch {name} conflicts and no resolver started within {} minutes: {reason}",
                 RESOLVER_GRACE.as_secs() / 60
             ),
-        ));
+        };
+        parks.push((node.to_owned(), said));
     }
     Ok(())
 }

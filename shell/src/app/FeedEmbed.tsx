@@ -13,7 +13,7 @@ import { KindBadge } from "../pages/Feed";
 */
 import "../pages/autopilot.css";
 
-/** How many lines the cockpit shows. Design §6.1: the last ten, and a way to the rest. */
+/** How many lines the cockpit shows. The last ten, and a way to the rest. */
 export const EMBED_LINES = 10;
 
 export interface FeedEmbedProps {
@@ -24,17 +24,12 @@ export interface FeedEmbedProps {
 /**
  * The last few lines, without freezing them.
  *
- * `useRecentFeed` rather than `useFeed({ limit: 10 })`, and the difference is
- * not cosmetic: `limit` is one of the daemon's *search* fields, so asking for it
- * flips `GET /feed` from a listing to a question about the past and the hook
- * turns its poll off. An embed that stopped refreshing the moment it was drawn
- * would be a cockpit showing this morning's news all afternoon.
+ * `useRecentFeed` rather than `useFeed({ limit: 10 })`: `limit` is one of the daemon's *search*
+ * fields, so asking for it flips `GET /feed` from a listing to a question about the past and the
+ * hook turns its poll off, leaving a cockpit showing this morning's news all afternoon.
  *
- * **In `app/` rather than in a page, because two pages want it.** It was inside
- * `pages/Autopilot.tsx`, which made "the last few lines" a thing you could only have by
- * importing a page from another page. It is not in `ui/` either: everything there is a
- * pure primitive that renders what it is handed, and this asks the daemon a question of
- * its own.
+ * **In `app/` rather than in a page, because two pages want it.** Not in `ui/` either: everything
+ * there is a pure primitive that renders what it is handed, and this asks the daemon a question.
  */
 export function FeedEmbed({ lines = EMBED_LINES }: FeedEmbedProps) {
   const feed = useRecentFeed();

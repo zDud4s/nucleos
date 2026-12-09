@@ -23,6 +23,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::project;
 use crate::settings::Scope;
+use crate::tuner::{self, Evidence};
 use crate::workflows;
 use crate::workflows::param_file;
 use crate::workflows::param_manifest::{self, ParamDecl};
@@ -103,7 +104,14 @@ pub enum Refusal {
     OutOfBounds(String),
     FixedByOwner,
     TierNotAutonomous(u8),
-    HandEdited { file_value: Value, recorded: Value },
+    /// The evidence behind an autonomous change used an untrusted-content tool: proposal only.
+    ProposalOnly(Vec<String>),
+    /// A tuner gate refused the change (an untouchable invariant, or a capability to request).
+    Gated(String),
+    HandEdited {
+        file_value: Value,
+        recorded: Value,
+    },
     FileUnsafe(String),
     FileAbsent,
     NotAScalar(String),
@@ -119,6 +127,8 @@ impl Refusal {
             Self::OutOfBounds(_) => "out_of_bounds",
             Self::FixedByOwner => "fixed_by_owner",
             Self::TierNotAutonomous(_) => "tier_not_autonomous",
+            Self::ProposalOnly(_) => "proposal_only",
+            Self::Gated(_) => "gated",
             Self::HandEdited { .. } => "hand_edited",
             Self::FileUnsafe(_) => "file_unsafe",
             Self::FileAbsent => "file_absent",
@@ -136,6 +146,13 @@ impl fmt::Display for Refusal {
             Self::OutOfBounds(why) => write!(f, "out of bounds: {why}"),
             Self::FixedByOwner => write!(f, "the mode is fixed: only the owner may change it"),
             Self::TierNotAutonomous(tier) => write!(f, "a tier {tier} parameter is owner-only"),
+            Self::ProposalOnly(uses) => write!(
+                f,
+                "the evidence used untrusted content ({}): a proposal for the owner, never an \
+                 autonomous change",
+                uses.join(", ")
+            ),
+            Self::Gated(why) => write!(f, "refused by a tuner gate: {why}"),
             Self::HandEdited {
                 file_value,
                 recorded,
@@ -315,8 +332,33 @@ pub async fn set_value(
     actor: &Actor,
     reason: &str,
 ) -> Result<Row, Refusal> {
+    set_value_evidenced(pool, ctx, name, value, actor, reason, &Evidence::default()).await
+}
+
+/// `set_value` for an autonomous caller that can say what evidence motivated the change: evidence
+/// that used an untrusted-content tool makes the change a proposal, never a write.
+pub async fn set_value_evidenced(
+    pool: &SqlitePool,
+    ctx: &Ctx,
+    name: &str,
+    value: &Value,
+    actor: &Actor,
+    reason: &str,
+    evidence: &Evidence,
+) -> Result<Row, Refusal> {
     let decl = declared(ctx, name)?;
-    apply(pool, ctx, &decl, value, actor, reason, Kind::Set, None).await
+    apply(
+        pool,
+        ctx,
+        &decl,
+        value,
+        actor,
+        reason,
+        Kind::Set,
+        None,
+        evidence,
+    )
+    .await
 }
 
 /// Write the value of an old version as a NEW version (kind `rollback`); history never rewinds.
@@ -345,6 +387,7 @@ pub async fn rollback(
         reason,
         Kind::Rollback,
         Some(to_version),
+        &Evidence::default(),
     )
     .await
 }
@@ -359,20 +402,40 @@ async fn apply(
     reason: &str,
     kind: Kind,
     rolled_back_to: Option<i64>,
+    evidence: &Evidence,
 ) -> Result<Row, Refusal> {
     let name = decl.name.as_str();
     let value = decl
         .check(value)
         .map_err(|violation| Refusal::OutOfBounds(violation.to_string()))?;
     if actor.autonomous() {
-        if decl.tier > 1 {
-            return Err(Refusal::TierNotAutonomous(decl.tier));
-        }
         let (mode, _) = param_store::effective_mode(pool, &ctx.project_id, &ctx.bundle, name)
             .await
             .map_err(db)?;
-        if mode == Mode::Fixed {
-            return Err(Refusal::FixedByOwner);
+        let change = tuner::Change {
+            target: tuner::Target::Param(decl.clone()),
+            evidence: evidence.clone(),
+            grants: Vec::new(),
+            mode,
+            current: latest_value_on(&mut *pool.acquire().await.map_err(db)?, ctx, name).await?,
+            proposed: Some(value.clone()),
+        };
+        match tuner::evaluate(&change, &tuner::Ceiling::default()) {
+            tuner::Verdict::Apply(_) => {}
+            tuner::Verdict::Proposal(tuner::ProposalReason::Tier3) => {
+                return Err(Refusal::TierNotAutonomous(decl.tier));
+            }
+            tuner::Verdict::Proposal(tuner::ProposalReason::Untrusted(uses)) => {
+                return Err(Refusal::ProposalOnly(uses));
+            }
+            tuner::Verdict::Suggestion { .. } => return Err(Refusal::FixedByOwner),
+            tuner::Verdict::CapabilityRequest(tools) => {
+                return Err(Refusal::Gated(format!(
+                    "a capability above the ceiling: {}",
+                    tools.join(", ")
+                )));
+            }
+            tuner::Verdict::Rejected(why) => return Err(Refusal::Gated(why)),
         }
     }
     let target = guarded_target(ctx, decl)?;
@@ -1036,6 +1099,43 @@ beta:
         assert!(f.history("beta.big").await.is_empty());
         f.set("beta.big", json!(60), &owner()).await.unwrap();
         assert_eq!(f.value("beta.big"), Some(json!(60)));
+    }
+
+    async fn set_with(f: &Fixture, tools: &[&str], actor: &Actor) -> Result<Row, Refusal> {
+        let evidence = Evidence::from_tools(tools);
+        set_value_evidenced(
+            &f.pool,
+            &f.ctx,
+            "alpha.size",
+            &json!(5),
+            actor,
+            "test",
+            &evidence,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn untrusted_evidence_makes_a_tuner_change_a_proposal_and_writes_nothing() {
+        let f = Fixture::new().await;
+        let refusal = set_with(&f, &["Read", "WebFetch"], &tuner())
+            .await
+            .unwrap_err();
+        assert_eq!(refusal, Refusal::ProposalOnly(vec!["WebFetch".to_string()]));
+        assert_eq!(refusal.code(), "proposal_only");
+        assert_eq!(f.text(), STATE);
+        assert!(f.history("alpha.size").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn untrusted_evidence_does_not_bind_the_owner_and_trusted_evidence_does_not_bind_the_tuner()
+     {
+        let f = Fixture::new().await;
+        set_with(&f, &["WebFetch"], &owner()).await.unwrap();
+        assert_eq!(f.value("alpha.size"), Some(json!(5)));
+        let g = Fixture::new().await;
+        set_with(&g, &["Read", "Grep"], &tuner()).await.unwrap();
+        assert_eq!(g.value("alpha.size"), Some(json!(5)));
     }
 
     #[tokio::test]

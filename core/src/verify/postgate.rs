@@ -1,4 +1,4 @@
-//! Durable state of the post-merge gate, per project (spec 2026-10-05 §6.1, §6.3).
+//! Durable state of the post-merge gate, per project.
 //!
 //! One row of `postgate_state` (migration 0180) holds the last sha the gate passed on, the last
 //! tip it was started for, the gate running right now, and the groups that are red with the sha
@@ -10,7 +10,7 @@
 //! `worktree::owner_from_dir_name` claims only `run-`, `job-` and `item-`, so nothing here needs
 //! an `Owner` variant or a `worktrees` row.
 //!
-//! Driven by `verify_postgate_worker` (F3-2).
+//! Driven by `verify_postgate_worker`.
 
 use std::path::{Path, PathBuf};
 
@@ -38,10 +38,10 @@ pub fn postgate_worktree(project_root: &Path) -> PathBuf {
         .join(format!("{POSTGATE_PREFIX}{project}"))
 }
 
-/// The feed kind of the owner-facing report of a confirmed red (spec 2026-10-05 §6.2 step 4).
+/// The feed kind of the owner-facing report of a confirmed red.
 pub const POSTGATE_RED_KIND: &str = "postgate_red";
 
-/// The feed kind of a post-merge gate that did not start a full gate (F3-12): a tip whose tree a
+/// The feed kind of a post-merge gate that did not start a full gate: a tip whose tree a
 /// daemon verification already passed, or a start held for the interval or a busy machine.
 pub const POSTGATE_HELD_KIND: &str = "postgate_held";
 
@@ -117,7 +117,7 @@ pub struct State {
     pub culprit_sha: Option<String>,
     pub candidates: Vec<String>,
     pub also_suspect: Vec<String>,
-    /// The culprit being reverted (F3-4), the vcs ticket of that revert, the commit the queue
+    /// The culprit being reverted, the vcs ticket of that revert, the commit the queue
     /// published for it, and the `fix/` branch built on that commit. All `None` unless
     /// `revert_on_red` started a revert.
     pub revert_merge_sha: Option<String>,
@@ -127,7 +127,7 @@ pub struct State {
     /// The correction run of `fix_branch`: `None` until one is claimed, `Some(0)` while a claim has
     /// no run yet, the run's id afterwards.
     pub fix_run_id: Option<i64>,
-    /// The newest tip proven by a daemon verification over a green-or-covered base (F3-12). It
+    /// The newest tip proven by a daemon verification over a green-or-covered base. It
     /// never replaces `last_green_sha`.
     pub covered_sha: Option<String>,
     /// Targets the last green covered; `None` = recorded before this column (whatever
@@ -370,8 +370,7 @@ pub async fn load(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Option<St
 }
 
 /// Records that a gate for `sha` started. Refused (`false`, nothing changed) while a gate is
-/// already running for the project, or while a red is still being handled: one gate per project
-/// (§6.3).
+/// already running for the project, or while a red is still being handled: one gate per project.
 pub async fn start(
     pool: &SqlitePool,
     project_id: &str,
@@ -450,7 +449,7 @@ impl Colour {
     }
 }
 
-/// `postgate_transitions.reason` values (spec §10).
+/// `postgate_transitions.reason` values.
 const REASON_GATE: &str = "gate";
 const REASON_FLAKE: &str = "flake";
 const REASON_COVERED: &str = "covered";
@@ -489,7 +488,7 @@ async fn read_before(conn: &mut sqlx::SqliteConnection, project_id: &str) -> sql
 }
 
 /// Appends the change to `postgate_transitions` when the colour moved, inside the caller's
-/// transaction (spec analytics-pipeline §5.4). `Ok(false)`, nothing written, when it did not.
+/// transaction. `Ok(false)`, nothing written, when it did not.
 ///
 /// Called only after the caller's compare-and-set UPDATE affected a row, so a refused or
 /// repeated call never reaches it and cannot duplicate a row.
@@ -528,14 +527,13 @@ pub async fn record_transition(
 
 /// The gate running for `sha` passed. A finish for a sha that is not the running one changes
 /// nothing and returns `false`, so a late finish cannot overwrite newer state. Writes the
-/// `→ green` transition in the same transaction when the project was red (spec
-/// analytics-pipeline §5.4).
+/// `→ green` transition in the same transaction when the project was red.
 ///
 /// The green covers exactly the targets the running command was composed from: `running_targets`
 /// (stored by `set_running_targets` at submit time) is copied into `green_targets`, so no later
 /// read of the rules can claim a target the gate did not run. NULL stays NULL.
 pub async fn finish_green(pool: &SqlitePool, project_id: &str, sha: &str) -> sqlx::Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let before = read_before(&mut tx, project_id).await?;
     let done = sqlx::query(
         "UPDATE postgate_state SET \
@@ -578,8 +576,7 @@ pub async fn finish_green(pool: &SqlitePool, project_id: &str, sha: &str) -> sql
 /// The gate running for `sha` failed in `groups`. `red_since_sha` keeps the first red sha until a
 /// green clears it. Opens the flake-check phase: `red_sha` is `sha` and `red_base_sha` the last
 /// green sha, so the range to bisect is fixed now. Same compare-and-set as `finish_green`. Writes
-/// the `→ red` transition in the same transaction when the project was green (spec
-/// analytics-pipeline §5.4).
+/// the `→ red` transition in the same transaction when the project was green.
 pub async fn finish_red(
     pool: &SqlitePool,
     project_id: &str,
@@ -587,7 +584,7 @@ pub async fn finish_red(
     groups: &[String],
 ) -> sqlx::Result<bool> {
     let encoded = serde_json::to_string(groups).unwrap_or_else(|_| "[]".to_owned());
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let before = read_before(&mut tx, project_id).await?;
     let done = sqlx::query(
         "UPDATE postgate_state SET \
@@ -697,14 +694,14 @@ pub async fn abandon_unmeasured(
 /// Marks `sha` green without running a gate (`verify_batch`'s `MarkCovered`: the full gate
 /// already passed on exactly that sha before it was published). Starts nothing and leaves a
 /// running gate untouched. Writes the `→ green` transition in the same transaction when the
-/// project was red (spec analytics-pipeline §5.4).
+/// project was red.
 pub async fn mark_covered(
     pool: &SqlitePool,
     project_id: &str,
     target: &str,
     sha: &str,
 ) -> sqlx::Result<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let before = read_before(&mut tx, project_id).await?;
     sqlx::query(
         "INSERT INTO postgate_state (project_id, target, last_green_sha) VALUES (?, ?, ?) \
@@ -741,7 +738,7 @@ pub async fn mark_covered(
 }
 
 /// Records that `sha`, a new tip of the target, is covered by a daemon verification of its exact
-/// tree that passed over `base` (F3-12, decisions 4 and 5), and tells the feed once. `base` must be
+/// tree that passed over `base`, and tells the feed once. `base` must be
 /// the last full green or the previous covered tip (a compare-and-set in SQL, so a stale proof
 /// covers nothing); a cover chains by induction. It never moves `last_green_sha`: a later red is
 /// bisected from the last COMPLETE green, so a wrong cover costs a longer bisection and never a
@@ -843,11 +840,11 @@ pub async fn seconds_since_last_start(
 }
 
 /// The recheck on `red_sha` passed: the red was not the target's, so `red_sha` counts as green and
-/// everything about the red is cleared. Nobody is told (§6.2 step 1). Refused (`false`) unless the
+/// everything about the red is cleared. Nobody is told. Refused (`false`) unless the
 /// project is in the flake-check phase for exactly that sha. Writes the `→ green` transition in
-/// the same transaction when the project was red (spec analytics-pipeline §5.4).
+/// the same transaction when the project was red.
 pub async fn flake_green(pool: &SqlitePool, project_id: &str, red_sha: &str) -> sqlx::Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let before = read_before(&mut tx, project_id).await?;
     let done = sqlx::query(
         "UPDATE postgate_state SET \
@@ -972,7 +969,7 @@ pub async fn record_probe(
     sha: &str,
     probe: Probe,
 ) -> sqlx::Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let stored: Option<String> = sqlx::query_scalar(
         "SELECT probes FROM postgate_state \
          WHERE project_id = ? AND red_phase = 'bisect' AND probe_sha = ?",
@@ -1045,7 +1042,7 @@ async fn report_inner(
     summary: &str,
     revert: bool,
 ) -> sqlx::Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let earlier: Option<Option<String>> = sqlx::query_scalar(
         "SELECT culprit_sha FROM postgate_state \
          WHERE project_id = ? AND red_phase IS NOT NULL AND red_sha = ?",
@@ -1119,7 +1116,7 @@ async fn report_inner(
 }
 
 /// Whether the recorded green covers every gate target the owner placed locally, so that a `push`
-/// automation may answer it (spec 2026-11-15, decision 6).
+/// automation may answer it.
 ///
 /// True only when `gate_targets` is declared and every local target is in the state's
 /// `green_targets`. Without `gate_targets` the owner never chose what "green" means, so no rule may
@@ -1819,7 +1816,7 @@ mod tests {
         assert_eq!(RedPhase::Bisect.as_str(), "bisect");
     }
 
-    /// F3-12: how many `postgate_held` lines the feed holds.
+    /// How many `postgate_held` lines the feed holds.
     async fn held_lines(pool: &SqlitePool) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM feed WHERE kind = 'postgate_held'")
             .fetch_one(pool)
@@ -2079,7 +2076,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Spec §11: a red on a green project is one transition; a red on a red project is none.
+    /// A red on a green project is one transition; a red on a red project is none.
     #[tokio::test]
     async fn finish_red_records_one_transition_only_when_the_project_was_green() {
         let pool = crate::testdb::fresh_pool().await;
@@ -2129,7 +2126,7 @@ mod tests {
         assert_eq!(transitions(&pool).await.len(), 1);
     }
 
-    /// Spec §11: exactly one row on a real change, none on a refused (no-op) call.
+    /// Exactly one row on a real change, none on a refused (no-op) call.
     #[tokio::test]
     async fn finish_red_writes_exactly_one_transition_and_none_on_a_no_op() {
         let pool = crate::testdb::fresh_pool().await;
@@ -2154,7 +2151,7 @@ mod tests {
         assert_eq!(transitions(&pool).await.len(), 1);
     }
 
-    /// Spec §11: the transition and the state UPDATE commit together or not at all. A trigger
+    /// The transition and the state UPDATE commit together or not at all. A trigger
     /// makes the transition INSERT fail; the state must be exactly as before the call.
     #[tokio::test]
     async fn the_transition_and_the_state_update_commit_together() {
@@ -2182,7 +2179,7 @@ mod tests {
         assert!(transitions(&pool).await.is_empty());
     }
 
-    /// Spec §11: each of the three green writes closes an open red with one `→ green` row.
+    /// Each of the three green writes closes an open red with one `→ green` row.
     #[tokio::test]
     async fn finish_green_flake_green_and_mark_covered_each_close_an_open_red() {
         // finish_green
@@ -2247,7 +2244,7 @@ mod tests {
         assert_eq!(transitions(&pool).await.len(), 2);
     }
 
-    /// Spec §12.2 (conservative): a cover is `→ green` only when there was a red.
+    /// Conservative: a cover is `→ green` only when there was a red.
     #[tokio::test]
     async fn mark_covered_writes_exactly_one_transition_and_none_on_a_no_op() {
         let pool = crate::testdb::fresh_pool().await;
@@ -2265,7 +2262,7 @@ mod tests {
         assert_eq!(colours, ["red", "green"]);
     }
 
-    /// Spec §5.4: `settle_covered` never moves the colour, so it never writes a transition.
+    /// `settle_covered` never moves the colour, so it never writes a transition.
     #[tokio::test]
     async fn settle_covered_never_records_a_transition() {
         let pool = crate::testdb::fresh_pool().await;

@@ -1,27 +1,20 @@
 /**
  * The one conversation the Voice page speaks into.
  *
- * **The owner's decision, 2026-09-21: a spoken conversation belongs to a single dedicated chat.** The
- * daemon refuses a turn that names no chat (`core/src/integrations/voice.rs`, `CaptureError::NoChat`), so the page
- * has to answer "which one?" before anybody can say a word, and the three possible answers were
- * weighed: the last chat somebody had open, a new conversation each session, or one that is always
- * the same. The last one won because opening the page is then the whole gesture — nothing to pick,
- * nothing to remember — and because a conversation is a billed row that is archived rather than
- * deleted, so a session that opens one and hears nothing must not leave anything behind. The price,
- * accepted knowingly, is one long conversation with no subject that grows for as long as it is used.
+ * **A spoken conversation belongs to a single dedicated chat.** The daemon refuses a turn that names
+ * no chat (`core/src/integrations/voice.rs`, `CaptureError::NoChat`), so the page must answer
+ * "which one?" before anybody speaks. One always-the-same chat means opening the page is the whole
+ * gesture, and a session that hears nothing must not leave a billed (archived, not deleted)
+ * conversation behind. The price is one long conversation with no subject.
  *
  * **Two ways home, because neither is reliable alone.** The id is remembered in this browser's
- * storage, which is instant and survives nothing: a private window, a cleared profile or a reinstall
- * all come back empty, and each would otherwise open a second conversation that looks exactly like
- * the first. So the conversation is also NAMED, and a lost id is found again by its name. That is the
- * whole reason it is named at all — `POST /assistant/chats` takes no title, and left alone the daemon
- * would eventually title it after whatever was said into it, which is a good title and an unfindable
- * one.
+ * storage, which survives nothing (private window, cleared profile, reinstall), and each loss would
+ * otherwise open a second identical conversation. So the conversation is also NAMED, and a lost id
+ * is found again by its name. `POST /assistant/chats` takes no title, and left alone the daemon
+ * would title it after what was said into it — unfindable.
  *
- * **Why the list is fetched rather than read from `useChats`.** That query is polled, so on a page
- * somebody opened a moment ago it has not answered yet — and a decision made against an empty list is
- * the decision to open a second conversation. One request, at the moment the question is actually
- * asked, cannot be early.
+ * **Why the list is fetched rather than read from `useChats`.** That query is polled and may not
+ * have answered yet; a decision made against an empty list opens a second conversation.
  */
 
 import { useCallback, useRef, useState } from "react";
@@ -42,11 +35,9 @@ export interface VoiceChat {
   /**
    * The conversation to speak into, opening one if this machine has never spoken before.
    *
-   * Called when the mode is switched ON rather than when the first sentence is ready. Both orders
-   * need the same `POST /assistant/chats` with no message in it, so neither is more honest about
-   * "a conversation is opened by saying something" — and with one conversation reused for ever, the
-   * worst this order can leave behind is a single empty conversation, once, which the next word
-   * fills.
+   * Called when the mode is switched ON rather than when the first sentence is ready. With one
+   * conversation reused for ever, the worst this order leaves behind is a single empty
+   * conversation, once, which the next word fills.
    */
   open: () => Promise<string | null>;
 }

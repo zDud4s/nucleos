@@ -1,4 +1,4 @@
-//! A tree landing that conflicts with the integration branch (ticket #245).
+//! A tree landing that conflicts with the integration branch.
 //!
 //! The queue escalates such a landing to a conflict resolver. When none picks it up within
 //! [`RESOLVER_GRACE`] the driver does not burn the whole land ladder on it: it counts ONE attempt,
@@ -7,9 +7,8 @@
 //! feature branch (the `Kind::Conflict` ladder of [`super::merge_recovery`]). The owner is asked
 //! only when no resolver can start or the ladder is spent.
 //!
-//! The wait for the resolver (`LAND_ESCALATED_SINCE`) belongs to one landing request: it is stamped
-//! together with that request's id, so a stamp left by an earlier landing is never read as the
-//! grace of the next one.
+//! The wait for the resolver (`LAND_ESCALATED_SINCE`) is stamped with its landing request's id, so
+//! a stamp left by an earlier landing is never read as the grace of the next one.
 
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -19,12 +18,13 @@ use super::driver::{Park, RESOLVER_GRACE, now, persist};
 use super::ladder::{self, Kind, Spent, Step};
 use super::landing::{LandSettlement, claim_land};
 use super::merge_recovery::resolve_suffix;
-use super::relaunch::{RESOLVE_PREFIX, budget_refusal, relaunch_node};
+use super::relaunch::{BUDGET_UNREADABLE, BudgetGate, RESOLVE_PREFIX, budget_gate, relaunch_node};
 use super::retry::{
     LAND_ATTEMPTS, LAND_ESCALATED_SINCE, land_question, land_record, set_land_record,
 };
 use super::store::TreeJob;
 use super::ticket_end::landed_target;
+use crate::execution::concurrency;
 use crate::state::AppState;
 
 /// The key of `Manifest.extra` naming the landing request the grace stamp belongs to.
@@ -37,6 +37,20 @@ const LAND_RESOLVING: &str = "land_resolving";
 
 fn land_id(job: &TreeJob) -> Option<i64> {
     job.manifest.extra.get("land_id").and_then(Value::as_i64)
+}
+
+/// Why a resolver has no slot to run in for this tree's project, or `None` when it has room. A
+/// resolution is a run: with no slot the queue's resolver cannot take the landing's conflict, so
+/// the grace must not count that wait against it.
+pub(super) async fn no_room_reason(pool: &SqlitePool, job: &TreeJob) -> Option<String> {
+    let project = job.project_id.as_deref()?;
+    // As `create_run` does before it counts: a dead owner's slot is not a full project.
+    concurrency::reconcile_orphaned_slots(pool).await.ok()?;
+    concurrency::room_for(pool, project)
+        .await
+        .ok()
+        .flatten()
+        .map(|full| full.reason())
 }
 
 /// Forgets the wait for a resolver (the stamp and the request it was for).
@@ -122,16 +136,21 @@ pub(super) async fn close_ticket(pool: &SqlitePool, job: &TreeJob) {
     let Some(target) = landed_target(pool, request).await else {
         return;
     };
+    close_ticket_on(pool, job, project, &target).await;
+}
+
+/// [`close_ticket`] for a job whose landing has no request left: the target is named.
+pub(super) async fn close_ticket_on(pool: &SqlitePool, job: &TreeJob, project: &str, target: &str) {
     if let Err(error) = crate::task_claims::machine::close_conflict(
         pool,
         project,
         &job.manifest.feature_branch,
-        &target,
+        target,
         Utc::now(),
     )
     .await
     {
-        tracing::warn!(job = %job.id, request, %error, "could not close the landing's conflict ticket");
+        tracing::warn!(job = %job.id, %error, "could not close the landing's conflict ticket");
     }
 }
 
@@ -148,14 +167,30 @@ pub(super) async fn on_overdue(
     let Some(request) = land_id(job) else {
         return Ok(());
     };
+    // One owner per conflict: while the resolver loop has a live run or attempts left on this
+    // request the driver neither starts a second resolve run nor spends a land attempt.
+    if super::land_resolver::resolver_owns(pool, request).await {
+        tracing::debug!(job = %job.id, request, "the conflict resolver still owns the landing's conflict; waiting");
+        return Ok(());
+    }
+    // A budget that could not be read claims nothing and spends no land attempt: the resolve run
+    // below could be neither paid for nor refused, so the next tick decides.
+    if budget_gate(pool, &job.root_node_id).await == BudgetGate::Unreadable {
+        tracing::debug!(job = %job.id, request, "the tree budget could not be read; the landing conflict waits");
+        return Ok(());
+    }
     open_ticket(pool, job, request).await;
     match claim_land(pool, job).await.map_err(|e| e.to_string())? {
         LandSettlement::NotLanded { .. } => {
             clear_grace(job);
-            let reason = format!(
-                "the landing conflicts and no conflict resolver picked it up within {} minutes: {queue_reason}",
-                RESOLVER_GRACE.as_secs() / 60
-            );
+            // Say what happened: resolver runs and how the last one ended, or that none started.
+            let reason = match super::land_resolver::history(pool, request).await {
+                Some(history) => format!("the landing conflicts and {history}: {queue_reason}"),
+                None => format!(
+                    "the landing conflicts and no resolver started within {} minutes: {queue_reason}",
+                    RESOLVER_GRACE.as_secs() / 60
+                ),
+            };
             let count = land_record(job)
                 .get("count")
                 .and_then(Value::as_i64)
@@ -203,8 +238,14 @@ async fn resolve_landing(
         },
     );
     let root = job.root_node_id.clone();
-    if !matches!(step, Step::Retry { .. }) || budget_refusal(pool, &root).await.is_some() {
+    if !matches!(step, Step::Retry { .. }) {
         return Ok(false);
+    }
+    match budget_gate(pool, &root).await {
+        BudgetGate::Open => {}
+        BudgetGate::Refused(_) => return Ok(false),
+        // Neither started nor refused: the caller must not ask the owner; a later tick retries.
+        BudgetGate::Unreadable => return Err(BUDGET_UNREADABLE.to_owned()),
     }
     let dead_run: Option<Option<String>> =
         sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
@@ -283,6 +324,59 @@ mod tests {
             .extra
             .insert(LAND_ESCALATED_ID.to_owned(), json!(id));
         store::update(&fx.state.pool, &stored).await.unwrap();
+    }
+
+    /// While the project has no slot, the resolver cannot be handed the landing, so
+    /// neither the grace nor the land ladder may count against it.
+    #[tokio::test]
+    async fn a_full_project_does_not_spend_the_escalated_grace() {
+        const JOB: &str = "lc-full";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
+        let id = escalated(&fx, JOB, &gate).await;
+        let project: String =
+            sqlx::query_scalar("SELECT project_id FROM vcs_requests WHERE id = ?")
+                .bind(id)
+                .fetch_one(&fx.state.pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE autopilot_state SET max_concurrent_slots = 1 WHERE project_id = ?")
+            .bind(&project)
+            .execute(&fx.state.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, created_at)
+             VALUES (9001, 'other work', 'running', ?)",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .execute(&fx.state.pool)
+        .await
+        .unwrap();
+        crate::execution::concurrency::claim(
+            &fx.state.pool,
+            &project,
+            crate::execution::worktree::Owner::Run(9001),
+        )
+        .await
+        .unwrap();
+        age_the_grace(&fx, JOB, id).await;
+
+        for _ in 0..2 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        let settled: Option<String> =
+            sqlx::query_scalar("SELECT settled_reason FROM vcs_requests WHERE id = ?")
+                .bind(id)
+                .fetch_one(&fx.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(settled, None, "the resolver may still claim the request");
+        assert_eq!(land_id(&fx.job(JOB).await), Some(id));
+        assert_eq!(land_attempts(&fx, JOB).await.unwrap_or(0), 0);
+        assert!(fx.open_questions(JOB, &root).await.is_empty());
     }
 
     #[tokio::test]
@@ -429,5 +523,256 @@ mod tests {
             "{:?}",
             tickets[0].1
         );
+    }
+
+    /// Gives the request the resolver loop's bookkeeping: the run it holds and the attempts spent.
+    async fn resolver_worked(fx: &Fixture, id: i64, run: Option<(i64, &str)>, attempts: i64) {
+        if let Some((run, status)) = run {
+            sqlx::query(
+                "INSERT OR IGNORE INTO runs (id, project_id, prompt, status, mode, created_at)
+                 VALUES (?, 'proj', 'resolve it', ?, 'worktree', ?)",
+            )
+            .bind(run)
+            .bind(status)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&fx.state.pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "UPDATE vcs_requests SET resolution_run_id = ?, resolution_attempts = ? WHERE id = ?",
+        )
+        .bind(run.map(|(run, _)| run))
+        .bind(attempts)
+        .bind(id)
+        .execute(&fx.state.pool)
+        .await
+        .unwrap();
+    }
+
+    /// One owner per conflict: while the resolver loop has attempts left (or a live run) the driver
+    /// neither launches its own resolve run nor spends a land attempt; once the loop is spent it acts.
+    #[tokio::test]
+    async fn the_driver_waits_while_the_resolver_loop_owns_the_conflict() {
+        const JOB: &str = "lc-one-owner";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
+        fx.save_launch(&root).await;
+        let id = escalated(&fx, JOB, &gate).await;
+        // One attempt spent, its run cancelled: the loop will release and mint another.
+        resolver_worked(&fx, id, Some((7001, "cancelled")), 1).await;
+        age_the_grace(&fx, JOB, id).await;
+
+        for _ in 0..3 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        assert_eq!(fx.launches(&root, RESOLVE_PREFIX).await, 0);
+        assert_eq!(land_attempts(&fx, JOB).await.unwrap_or(0), 0);
+        assert_eq!(
+            land_id(&fx.job(JOB).await),
+            Some(id),
+            "still the resolver's"
+        );
+
+        // The loop gave up: attempts exhausted.
+        resolver_worked(
+            &fx,
+            id,
+            Some((7001, "cancelled")),
+            crate::resolver::MAX_RESOLUTION_ATTEMPTS,
+        )
+        .await;
+        for _ in 0..2 {
+            fx.tick(JOB, &gate).await;
+        }
+        assert_eq!(fx.launches(&root, RESOLVE_PREFIX).await, 1);
+        assert_eq!(land_attempts(&fx, JOB).await, Some(1));
+    }
+
+    /// A live resolution run keeps the driver off the conflict whatever the counter says.
+    #[tokio::test]
+    async fn a_live_resolver_run_keeps_the_driver_waiting() {
+        const JOB: &str = "lc-live-run";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
+        fx.save_launch(&root).await;
+        let id = escalated(&fx, JOB, &gate).await;
+        resolver_worked(
+            &fx,
+            id,
+            Some((7002, "running")),
+            crate::resolver::MAX_RESOLUTION_ATTEMPTS,
+        )
+        .await;
+        age_the_grace(&fx, JOB, id).await;
+
+        for _ in 0..3 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        assert_eq!(fx.launches(&root, RESOLVE_PREFIX).await, 0);
+        assert_eq!(land_attempts(&fx, JOB).await.unwrap_or(0), 0);
+    }
+
+    /// The park names the resolver runs and how the last ended, not "nobody picked it up".
+    #[tokio::test]
+    async fn the_park_says_what_the_resolver_did() {
+        const JOB: &str = "lc-honest";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
+        let id = escalated(&fx, JOB, &gate).await;
+        resolver_worked(
+            &fx,
+            id,
+            Some((7003, "cancelled")),
+            crate::resolver::MAX_RESOLUTION_ATTEMPTS,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO feed (kind, summary, run_id, subject, created_at)
+             VALUES ('vcs_resolution_started', 'x', 7003, ?, ?)",
+        )
+        .bind(format!("vcs:{id}"))
+        .bind(Utc::now().to_rfc3339())
+        .execute(&fx.state.pool)
+        .await
+        .unwrap();
+        age_the_grace(&fx, JOB, id).await;
+
+        for _ in 0..3 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        let questions = fx.open_questions(JOB, &root).await;
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(
+            questions[0].contains("ran 1 time(s) (run 7003)"),
+            "{}",
+            questions[0]
+        );
+        assert!(questions[0].contains("cancelled"), "{}", questions[0]);
+        assert!(
+            !questions[0].contains("no resolver started"),
+            "{}",
+            questions[0]
+        );
+    }
+
+    /// With no resolver run on record the park says so.
+    #[tokio::test]
+    async fn the_park_says_no_resolver_started_only_when_true() {
+        const JOB: &str = "lc-none-started";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
+        let id = escalated(&fx, JOB, &gate).await;
+        age_the_grace(&fx, JOB, id).await;
+
+        for _ in 0..3 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        let questions = fx.open_questions(JOB, &root).await;
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(
+            questions[0].contains("no resolver started"),
+            "{}",
+            questions[0]
+        );
+    }
+
+    /// Queues a successful merge of `source` into master, as another tree landing would.
+    async fn land_another(fx: &Fixture, project: &str, source: &str) {
+        let repo = crate::execution::vcs::ResolvedRepo::synthetic(project, "C:/repo", project);
+        let op = crate::execution::vcs::Op::Merge {
+            source: source.into(),
+            target: "master".into(),
+        };
+        let id = crate::execution::vcs::submit(
+            &fx.state.pool,
+            &repo,
+            &op,
+            crate::execution::vcs::Origin::Shell,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE vcs_requests SET status = 'succeeded' WHERE id = ?")
+            .bind(id)
+            .execute(&fx.state.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn fail_the_landing_after_master_moved(fx: &Fixture, job: &str, gate: &FakeGate) {
+        landable_job(fx, job).await;
+        fail_a_landable_job_after_master_moved(fx, job, gate).await;
+    }
+
+    /// Same, for a job that `landable_job` already inserted (and the test may have edited).
+    async fn fail_a_landable_job_after_master_moved(fx: &Fixture, job: &str, gate: &FakeGate) {
+        fx.tick(job, gate).await;
+        let id = land_id(&fx.job(job).await).expect("queued");
+        let project: String =
+            sqlx::query_scalar("SELECT project_id FROM vcs_requests WHERE id = ?")
+                .bind(id)
+                .fetch_one(&fx.state.pool)
+                .await
+                .unwrap();
+        land_another(fx, &project, "feat/other").await;
+        end_the_landing(fx, job, "failed", "merge conflict in a.rs").await;
+        fx.tick(job, gate).await;
+    }
+
+    /// A conflict that came back because master moved is free, and logged in the manifest.
+    #[tokio::test]
+    async fn a_conflict_after_master_moved_spends_no_land_attempt() {
+        const JOB: &str = "lc-moved";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+
+        fail_the_landing_after_master_moved(&fx, JOB, &gate).await;
+
+        assert_eq!(land_attempts(&fx, JOB).await.unwrap_or(0), 0);
+        let stored = fx.job(JOB).await;
+        assert_eq!(
+            stored.manifest.extra[super::super::land_resolver::MASTER_MOVED_KEY].as_i64(),
+            Some(1)
+        );
+    }
+
+    /// Past the hard bound a moved master counts like any other failure.
+    #[tokio::test]
+    async fn master_moved_retries_are_bounded() {
+        const JOB: &str = "lc-moved-cap";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        landable_job(&fx, JOB).await;
+        let mut stored = fx.job(JOB).await;
+        stored.manifest.extra.insert(
+            super::super::land_resolver::MASTER_MOVED_KEY.to_owned(),
+            json!(super::super::land_resolver::MASTER_MOVED_FREE),
+        );
+        store::update(&fx.state.pool, &stored).await.unwrap();
+
+        fail_a_landable_job_after_master_moved(&fx, JOB, &gate).await;
+
+        assert_eq!(land_attempts(&fx, JOB).await, Some(1));
+    }
+
+    /// The same conflict with nothing landed since is a failure of the resolution: it counts.
+    #[tokio::test]
+    async fn a_conflict_against_the_same_master_still_counts() {
+        const JOB: &str = "lc-same-master";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        landable_job(&fx, JOB).await;
+        fx.tick(JOB, &gate).await;
+        end_the_landing(&fx, JOB, "failed", "merge conflict in a.rs").await;
+        fx.tick(JOB, &gate).await;
+        assert_eq!(land_attempts(&fx, JOB).await, Some(1));
     }
 }

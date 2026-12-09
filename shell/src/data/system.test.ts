@@ -158,7 +158,6 @@ describe("per-channel notification policy hooks", () => {
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
-  // characterisation: passes before this chunk
   it("useSetNotifyPolicy invalidates the prefix, so a per-channel query is refetched", async () => {
     let fetched = 0;
     await client.fetchQuery({

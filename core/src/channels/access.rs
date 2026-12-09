@@ -1,5 +1,5 @@
-//! Access policy, pairing, primary channel and management routes (flow C). The management routes
-//! of Anexo E (list, pairing, identities, home, primary) are all real.
+//! Access policy, pairing, primary channel and management routes (list, pairing, identities, home,
+//! primary).
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -26,7 +26,7 @@ pub use pairing::{
 use super::{contract, registry};
 use crate::state::AppState;
 
-/// Single source of the number of tries a pairing code allows (E.4 `attempts_left` =
+/// Single source of the number of tries a pairing code allows (`attempts_left` =
 /// `MAX_PAIR_ATTEMPTS - attempts`).
 pub const MAX_PAIR_ATTEMPTS: u32 = 5;
 /// A pairing code is valid for 10 minutes, checked at use; the row is kept 1 day (states and the
@@ -49,7 +49,7 @@ pub enum DropReason {
     ConversationNotAllowed,
 }
 
-/// A stored row of `channel_identities` (D.17). `identities` groups these by sender.
+/// A stored row of `channel_identities`. `identities` groups these by sender.
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub sender_ref: String,
@@ -62,7 +62,7 @@ pub struct Identity {
     pub created_at: DateTime<Utc>,
 }
 
-/// `set_primary`'s answer (E.3). The function lives in `identities.rs`.
+/// `set_primary`'s answer. The function lives in `identities.rs`.
 #[derive(Debug, serde::Serialize)]
 pub struct PrimarySet {
     pub primary: Option<&'static str>,
@@ -77,10 +77,11 @@ pub enum PrimaryError {
     Db(sqlx::Error),
 }
 
-/// Fail-closed (D1): the sender must be an owner (a row of `channel_identities` carries its
+/// Fail-closed: the sender must be an owner (a row of `channel_identities` carries its
 /// `sender_ref`) AND the conversation allowed: its ref is paired, or its `parent` is, or its ref is
 /// a project conversation of the channel yaml. An unknown sender also bumps the in-memory
-/// `Drops::unknown_sender` of the channel.
+/// `Drops::unknown_sender` of the channel; a known owner in a conversation not allowed bumps
+/// `Drops::conversation_not_allowed`.
 pub async fn admit(
     state: &AppState,
     channel: &'static str,
@@ -106,6 +107,10 @@ pub async fn admit(
     if mapped {
         return Ok(Verdict::Admit);
     }
+    state
+        .channels
+        .presence
+        .drop_conversation_not_allowed(channel);
     Ok(Verdict::Drop(DropReason::ConversationNotAllowed))
 }
 
@@ -151,7 +156,7 @@ pub async fn home_conversation(pool: &SqlitePool, channel: &str) -> sqlx::Result
     .await
 }
 
-/// `channels.primary` (section 7.2), stored in `channels_global`. A stored id that is no longer a
+/// `channels.primary`, stored in `channels_global`. A stored id that is no longer a
 /// compiled manifest reads as `None`.
 pub async fn primary(pool: &SqlitePool) -> sqlx::Result<Option<&'static str>> {
     let raw: Option<String> =
@@ -165,7 +170,7 @@ pub async fn primary(pool: &SqlitePool) -> sqlx::Result<Option<&'static str>> {
         .map(|manifest| manifest.id))
 }
 
-/// Routes of D.7 and E, literal paths (no `nest`) so `map::seam` can read them. All of them are
+/// The management routes, literal paths (no `nest`) so `map::seam` can read them. All of them are
 /// Control-only: `auth.rs` answers a channel key with a bare 403 before any handler here runs.
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -186,7 +191,7 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-/// `GET /channels` (E.2): one status per compiled manifest plus the primary and routing state.
+/// `GET /channels`: one status per compiled manifest plus the primary and routing state.
 async fn get_channels(State(state): State<AppState>) -> Response {
     match registry::list(&state).await {
         Ok(readout) => Json(readout).into_response(),
@@ -194,7 +199,7 @@ async fn get_channels(State(state): State<AppState>) -> Response {
     }
 }
 
-/// The body of every named refusal of Anexo E (E.1): `{"refusal": wire, "detail": english}`. It is
+/// The body of every named refusal: `{"refusal": wire, "detail": english}`. It is
 /// not `door::refusal`, which carries no `detail`.
 fn refuse(refusal: contract::ManagementRefusal, detail: &str) -> Response {
     (
@@ -204,15 +209,15 @@ fn refuse(refusal: contract::ManagementRefusal, detail: &str) -> Response {
         .into_response()
 }
 
-fn database_failure(error: &sqlx::Error, what: &str) -> Response {
+pub(super) fn database_failure(error: &sqlx::Error, what: &str) -> Response {
     tracing::warn!(%error, "channel management {what} failed");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
-/// E.1 common checks, in order: `400 malformed_channel`, then `404 unknown_channel`.
+/// Common checks, in order: `400 malformed_channel`, then `404 unknown_channel`.
 // The refusal is a ready-made HTTP response the caller returns as is; boxing it would only add noise.
 #[allow(clippy::result_large_err)]
-fn resolve_channel(channel: &str) -> Result<&'static registry::Manifest, Response> {
+pub(super) fn resolve_channel(channel: &str) -> Result<&'static registry::Manifest, Response> {
     if !contract::valid_channel_id(channel) {
         return Err(refuse(
             contract::ManagementRefusal::MalformedChannel,
@@ -227,7 +232,7 @@ fn resolve_channel(channel: &str) -> Result<&'static registry::Manifest, Respons
     })
 }
 
-/// E.1: a ref is 1 to 128 bytes, else `400 malformed_ref`.
+/// A ref is 1 to 128 bytes, else `400 malformed_ref`.
 // The refusal is a ready-made HTTP response the caller returns as is; boxing it would only add noise.
 #[allow(clippy::result_large_err)]
 fn check_ref(reference: &str, what: &str) -> Result<(), Response> {
@@ -241,12 +246,12 @@ fn check_ref(reference: &str, what: &str) -> Result<(), Response> {
 }
 
 /// A body that is not the JSON the route takes: the plain 400 of the extractors it replaces, with
-/// no refusal name (E.1: unnamed refusals carry the status only).
+/// no refusal name (unnamed refusals carry the status only).
 fn bad_body() -> Response {
     StatusCode::BAD_REQUEST.into_response()
 }
 
-/// `POST /channels/{channel}/pairing` (E.4): mints a code, 201; `409 channel_not_configured` while
+/// `POST /channels/{channel}/pairing`: mints a code, 201; `409 channel_not_configured` while
 /// a required secret is missing (the cache `launch_all` fills).
 async fn post_pairing(State(state): State<AppState>, Path(channel): Path<String>) -> Response {
     let manifest = match resolve_channel(&channel) {
@@ -265,7 +270,7 @@ async fn post_pairing(State(state): State<AppState>, Path(channel): Path<String>
     }
 }
 
-/// `GET /channels/{channel}/pairing` (E.4): the state of the most recent code.
+/// `GET /channels/{channel}/pairing`: the state of the most recent code.
 async fn get_pairing(State(state): State<AppState>, Path(channel): Path<String>) -> Response {
     let manifest = match resolve_channel(&channel) {
         Ok(manifest) => manifest,
@@ -277,7 +282,7 @@ async fn get_pairing(State(state): State<AppState>, Path(channel): Path<String>)
     }
 }
 
-/// `DELETE /channels/{channel}/pairing` (E.4): 204, also when there is no live code.
+/// `DELETE /channels/{channel}/pairing`: 204, also when there is no live code.
 async fn delete_pairing(State(state): State<AppState>, Path(channel): Path<String>) -> Response {
     let manifest = match resolve_channel(&channel) {
         Ok(manifest) => manifest,
@@ -289,7 +294,7 @@ async fn delete_pairing(State(state): State<AppState>, Path(channel): Path<Strin
     }
 }
 
-/// `GET /channels/{channel}/identities` (E.5).
+/// `GET /channels/{channel}/identities`.
 async fn get_identities(State(state): State<AppState>, Path(channel): Path<String>) -> Response {
     let manifest = match resolve_channel(&channel) {
         Ok(manifest) => manifest,
@@ -307,7 +312,7 @@ struct ForgetQuery {
     conversation: Option<String>,
 }
 
-/// `DELETE /channels/{channel}/identities/{sender_ref}[?conversation=<ref>]` (E.5).
+/// `DELETE /channels/{channel}/identities/{sender_ref}[?conversation=<ref>]`.
 async fn delete_identity(
     State(state): State<AppState>,
     Path((channel, sender_ref)): Path<(String, String)>,
@@ -346,7 +351,7 @@ async fn delete_identity(
     }
 }
 
-/// `PUT /channels/{channel}/identities/{sender_ref}/home {"conversation_ref": ...}` (E.5).
+/// `PUT /channels/{channel}/identities/{sender_ref}/home {"conversation_ref": ...}`.
 async fn put_home(
     State(state): State<AppState>,
     Path((channel, sender_ref)): Path<(String, String)>,
@@ -386,7 +391,7 @@ async fn put_home(
     }
 }
 
-/// `PUT /channels/primary {"channel": "<id>" | null}` (E.3). The `channel` key is required, so an
+/// `PUT /channels/primary {"channel": "<id>" | null}`. The `channel` key is required, so an
 /// empty object cannot clear the primary by accident.
 async fn put_primary(State(state): State<AppState>, body: Bytes) -> Response {
     let value = serde_json::from_slice::<serde_json::Value>(&body).ok();
@@ -537,6 +542,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_owner_in_an_unpaired_unmapped_conversation_is_dropped_and_counted() {
+        let st = state().await;
+        seed(&st.pool, "u1", "c1", "private", true).await;
+        let verdict = admit(
+            &st,
+            "telegram",
+            &conv("g9", ConversationKind::Group, None),
+            &who("u1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(verdict, Verdict::Drop(DropReason::ConversationNotAllowed));
+        let drops = st.channels.presence.drops("telegram");
+        assert_eq!(drops.conversation_not_allowed, 1);
+        assert_eq!(drops.unknown_sender, 0);
+    }
+
+    #[tokio::test]
     async fn a_project_mapped_thread_is_admitted() {
         let st = state().await;
         seed(&st.pool, "u1", "c1", "private", true).await;
@@ -631,7 +654,7 @@ mod tests {
         assert_eq!(left, vec!["recent".to_string(), "future".to_string()]);
     }
 
-    // ---- the management routes (RC) --------------------------------------------------------
+    // ---- the management routes -------------------------------------------------------------
 
     const CONTROL_KEY: &str = "test-token";
 
@@ -671,7 +694,7 @@ mod tests {
         )
     }
 
-    /// Calls as the control key and asserts a named refusal of Anexo E (status, wire name and a
+    /// Calls as the control key and asserts a named refusal (status, wire name and a
     /// non-empty English `detail`).
     async fn refused(
         st: &AppState,
@@ -837,7 +860,7 @@ mod tests {
             contract::ManagementRefusal::ChannelNotConfigured,
         )
         .await;
-        // A1: the stored primary did not change.
+        // The stored primary did not change.
         assert_eq!(primary(&st.pool).await.unwrap(), None);
     }
 
@@ -1126,7 +1149,7 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
-    /// Regression for P0-9: a channel key never reaches a management handler, not even its own
+    /// A channel key never reaches a management handler, not even its own
     /// channel's.
     #[tokio::test]
     async fn route_a_channel_key_is_403_on_management() {

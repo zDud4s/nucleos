@@ -69,7 +69,7 @@ PENDING_TTL_SECONDS = 30 * 60
 PENDING_RECHECK_SECONDS = 15
 SESSION_ID_SHAPE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
-# Task claims (spec 2026-10-22). An interactive session tells the daemon it is alive so that the
+# Task claims. An interactive session tells the daemon it is alive so that the
 # claims it holds stay alive, and hears back what happened to them. A run never does this: it is a
 # holder by its own id, which the daemon reads off its key.
 CLAIMS_DIR_ENV = "NUCLEOS_CLAIMS_DIR"
@@ -797,7 +797,7 @@ NODE_OPEN_TOOL = "mcp__nucleos__node_open"
 # would bind every child a session opens; a root opened with its own `session_id` is recorded anyway.
 LAUNCH_TOOLS = ("mcp__nucleos__create_run", "mcp__nucleos__tree_launch")
 TASK_TOOLS = tuple(f"mcp__nucleos__task_{name}" for name in ("list", "claim", "release", "done", "report", "decline"))
-# Tickets are pushed by assignment (spec 2026-11-21-tickets-despacho-design, section 3): the daemon
+# Tickets are pushed by assignment: the daemon
 # sends only this session's own tickets (held, offered with a live offer) plus the one `master-red`
 # line, each already under its header (`http/tasks_session.rs::header`). These are the same texts,
 # used for an entry that arrives without one, so the session is never shown a bare incident.
@@ -918,15 +918,18 @@ def report_outcome(payload: dict) -> None:
         body = json.dumps(
             {
                 "run_id": run_id,
+                "engine": "claude",
                 "tool_name": payload.get("tool_name", ""),
                 "tool_input": payload.get("tool_input", {}),
                 "tool_response": payload.get("tool_response", {}),
                 "event": payload.get("hook_event_name", ""),
                 "tool_use_id": payload.get("tool_use_id"),
+                "cwd": payload.get("cwd"),
+                "session_id": payload.get("session_id"),
             }
         ).encode()
         request = urllib.request.Request(
-            f"{daemon_url}/hooks/posttooluse",
+            f"{daemon_url}/hooks/node-gate-post",
             data=body,
             headers={
                 "Authorization": f"Bearer {token}",
@@ -1091,7 +1094,7 @@ def verify_hint(payload: dict, now=None) -> str:
         return ""
 
 
-# The conductor policy (spec 2026-10-30, 2.2-2.3). A top-level session launches agents and trees and
+# The conductor policy. A top-level session launches agents and trees and
 # does not work source by hand. Local and fail-open: it must not cost latency, must not depend on the
 # daemon, and a broken guard must not take a person's session down.
 #
@@ -2839,8 +2842,8 @@ def main() -> None:
     if payload is not None and claimed_land_override(payload):
         deny(
             "this variable is for the project's owner at their own terminal, not for an agent. "
-            "A branch that touches a claimed task waits for the task to close; task_list shows "
-            "who holds it."
+            "A branch that touches a claimed task waits for the task to close; task_list with "
+            "include=[\"tasks\"] shows who holds it."
         )
 
     run_id_raw = os.environ.get("NUCLEOS_RUN_ID")
@@ -2875,13 +2878,16 @@ def main() -> None:
     body = json.dumps(
         {
             "run_id": run_id,
+            "engine": "claude",
             "tool_name": payload.get("tool_name", ""),
             "tool_input": payload.get("tool_input", {}),
+            "cwd": payload.get("cwd"),
+            "session_id": payload.get("session_id"),
             **agent_fields(payload),
         }
     ).encode()
     request = urllib.request.Request(
-        f"{daemon_url}/hooks/pretooluse-decision",
+        f"{daemon_url}/hooks/node-gate",
         data=body,
         headers={
             "Authorization": f"Bearer {token}",

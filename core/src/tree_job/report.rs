@@ -40,6 +40,8 @@ pub struct Report {
     pub decisions: Vec<String>,
     pub files: Vec<String>,
     pub commands: Vec<String>,
+    /// The paths a leaf asks the daemon to delete (it may not delete them itself).
+    pub pending_deletions: Vec<String>,
     pub open_items: String,
     pub contract_request: String,
     pub blocked_reason: String,
@@ -108,6 +110,7 @@ pub fn parse_report(text: &str) -> Report {
         decisions: items(&body("decisions")),
         files: items(&body("files touched")),
         commands: items(&body("commands for the root")),
+        pending_deletions: items(&body("pending deletions")),
         open_items: prose("open items / next step"),
         contract_request: prose("contract request"),
         blocked_reason: prose("blocked reason"),
@@ -210,6 +213,7 @@ pub fn render_handoff(report: &Report) -> String {
         "# Node Handoff\n\nNode ID: {}\nRoot ID: {}\nStatus: {}\nRole: {}\nOutcome: {}\n\
          Contract used: {}\n\n## Summary\n{}\n\n## What was done\n{}\n\n## Decisions\n{}\n\n\
          ## Files touched\n{}\n\n## Commands for the root\n{}\n\n\
+         ## Pending deletions\n{}\n\n\
          ## Open items / next step\n{}\n\n## Contract request\n{}\n\n## Blocked reason\n{}\n",
         report.node_id,
         report.root_id,
@@ -222,6 +226,7 @@ pub fn render_handoff(report: &Report) -> String {
         bullets(&report.decisions),
         bullets(&report.files),
         bullets(&report.commands),
+        bullets(&report.pending_deletions),
         or_none(&report.open_items),
         or_none(&report.contract_request),
         or_none(&report.blocked_reason),
@@ -229,7 +234,7 @@ pub fn render_handoff(report: &Report) -> String {
 }
 
 /// Removes every closed `<!-- ... -->`, across lines. An unclosed `<!--` stays as text.
-fn strip_comments(text: &str) -> String {
+pub(super) fn strip_comments(text: &str) -> String {
     let mut kept = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("<!--") {
@@ -262,6 +267,24 @@ fn items(text: &str) -> Vec<String> {
         return Vec::new();
     }
     items
+}
+
+/// The findings a reviewer's report lists under `## Findings`, one per bullet or line, in order
+/// (R12). The section is optional and is not part of the handoff shape: a report without it, or
+/// with only `none`, has no findings. HTML comments count as absent.
+pub fn parse_findings(text: &str) -> Vec<String> {
+    let cleaned = strip_comments(text);
+    let mut body = String::new();
+    let mut inside = false;
+    for line in cleaned.lines() {
+        if let Some(name) = line.strip_prefix("## ") {
+            inside = name.trim().eq_ignore_ascii_case("findings");
+        } else if inside {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    items(&body)
 }
 
 /// Drops a leading `- ` or `* `. A bullet with no whitespace after it is ordinary text.
@@ -667,6 +690,9 @@ Status: failed
 ## Commands for the root
 - cargo test -p nucleos-core --lib tree_job::report
 
+## Pending deletions
+none
+
 ## Open items / next step
 Wire it into the close path.
 
@@ -689,6 +715,7 @@ none
             "## Decisions\nnone\n",
             "## Files touched\nnone\n",
             "## Commands for the root\nnone\n",
+            "## Pending deletions\nnone\n",
             "## Open items / next step\nnone\n",
             "## Contract request\nnone\n",
             "## Blocked reason\nnone\n",
@@ -703,6 +730,41 @@ none
             back.line_count = original.line_count;
             assert_eq!(back, original);
         }
+    }
+
+    /// A leaf may not delete files, so it lists them; the daemon's rewrite of the handoff must keep
+    /// that list (ticket #761), or nothing ever runs the deletions.
+    #[test]
+    fn pending_deletions_survive_parse_then_render() {
+        let text = format!(
+            "{FILLED}\n## Pending deletions\n- `core/src/old.rs`\n* core/src/old_dir/ (leftover)\n"
+        );
+        let parsed = parse_report(&text);
+        assert_eq!(
+            parsed.pending_deletions,
+            vec!["`core/src/old.rs`", "core/src/old_dir/ (leftover)"]
+        );
+
+        let rendered = render_handoff(&parsed);
+        assert!(
+            rendered.contains(
+                "## Pending deletions\n- `core/src/old.rs`\n- core/src/old_dir/ (leftover)\n\n\
+                 ## Open items / next step\n"
+            ),
+            "got {rendered:?}"
+        );
+        assert_eq!(
+            parse_report(&rendered).pending_deletions,
+            parsed.pending_deletions
+        );
+
+        // `none` is an empty list, and a report without the section has none either.
+        assert!(
+            parse_report("## Pending deletions\nnone\n")
+                .pending_deletions
+                .is_empty()
+        );
+        assert!(parse_report(FILLED).pending_deletions.is_empty());
     }
 
     #[test]
@@ -768,5 +830,35 @@ none
             "got {:?}",
             problems(&unknown)
         );
+    }
+
+    #[test]
+    fn findings_are_the_bullets_of_the_findings_section_in_order() {
+        let text = format!(
+            "{FILLED}\n## Findings\n- first thing\n* second thing\nthird, plain\n\n## Later\n- not one\n"
+        );
+
+        assert_eq!(
+            parse_findings(&text),
+            ["first thing", "second thing", "third, plain"]
+        );
+    }
+
+    #[test]
+    fn a_report_without_findings_none_or_only_a_comment_has_no_findings() {
+        assert!(parse_findings(FILLED).is_empty());
+        assert!(parse_findings("## Findings\nnone\n").is_empty());
+        assert!(parse_findings("## FINDINGS\n<!-- list them -->\n").is_empty());
+        assert!(parse_findings("").is_empty());
+    }
+
+    #[test]
+    fn the_findings_section_does_not_change_what_the_report_parses_to() {
+        let with = format!("{FILLED}\n## Findings\n- x\n");
+
+        let mut parsed = parse_report(&with);
+        parsed.line_count = parse_report(FILLED).line_count;
+
+        assert_eq!(parsed, parse_report(FILLED));
     }
 }

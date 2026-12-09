@@ -1,22 +1,21 @@
 //! The self-check a tree leaf may run before closing, each form wrapped by
 //! `python scripts/heavy.py`: the formatter, the invariant checker and (only with the setting on)
-//! a crate check. PURE form checks plus one comparison of the scripts with the main checkout's
-//! copies.
+//! a crate check (`cargo check -p <crate> --tests` or `cargo clippy -p <crate> --tests`). PURE
+//! form checks plus one comparison of the scripts with the main checkout's copies.
 
 use std::path::Path;
 
 use super::shell_shape::program_name;
 use super::write_guards::{heavy_wrapper_arguments, main_checkout_of, split_first_token};
 
-/// PURE: whether `command` is exactly one of the forms a leaf run may self-check with, each wrapped
-/// by `python scripts/heavy.py`: `cargo fmt -p <crate>`, `python scripts/check_invariants.py`, and
-/// (only with `self_check`) `cargo check -p <crate> --tests`. Anything with a shell metacharacter,
-/// a quote or another shape is `false`. Says nothing about whether the scripts are trustworthy:
-/// see `leaf_self_check_scripts_intact`.
+/// PURE: whether `command` is exactly one of the self-check forms, each wrapped by
+/// `python scripts/heavy.py`: `cargo fmt -p <crate>`, `python scripts/check_invariants.py`, and
+/// (only with `self_check`) `cargo check -p <crate> --tests` or `cargo clippy -p <crate> --tests`.
+/// Any metacharacter, quote or other shape is `false`. Script trust is
+/// `leaf_self_check_scripts_intact`'s job.
 pub fn leaf_self_check_form(command: &str, self_check: bool) -> bool {
-    // The harmless dressing a leaf puts around the call: a `timeout N` prefix, a `2>&1` fold, a
-    // `| tail -N` / `| head -N` cut and the `; echo rc=$?` / `; git status` tail. Each is parsed as
-    // a whole piece, never as a stray metacharacter, so the core below still sees none.
+    // Harmless dressing (`timeout N`, `2>&1`, `| tail -N`, `; echo rc=$?`) is parsed as whole
+    // pieces, so the core below still sees no metacharacter.
     let mut pieces = command.split(';');
     let main = pieces.next().unwrap_or("");
     let dressing_ok = pieces.all(|piece| {
@@ -83,6 +82,9 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
     if !is_python(&program) || !script_is(&script, "scripts/heavy.py") {
         return false;
     }
+    if leaf_agent_option(rest).is_none() {
+        return false;
+    }
     let Some(wrapped) = heavy_wrapper_arguments(rest) else {
         return false;
     };
@@ -96,15 +98,63 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
     };
     match words.as_slice() {
         ["cargo", "fmt", "-p", name] => crate_name_ok(name),
-        ["cargo", "check", "-p", name, "--tests"] => self_check && crate_name_ok(name),
+        ["cargo", "check" | "clippy", "-p", name, "--tests"] => self_check && crate_name_ok(name),
         [py, script] => is_python(py) && script_is(script, "scripts/check_invariants.py"),
         _ => false,
     }
 }
 
-/// Whether the scripts a self-check line would run are byte-identical to the main checkout's. The
-/// worktree's copy is a file the run could have rewritten, so it is trusted only when it equals the
-/// copy the run cannot touch. Any failure to resolve or read is `false`.
+/// PURE: the `<id>` of the single `--agent leaf-<id>` (or `--agent=leaf-<id>`) among the broker
+/// options before the wrapped argv; `None` when `--agent` is missing, repeated, or not `leaf-`
+/// followed by a non-empty id of ASCII alphanumerics, `-` or `_`. Option shapes beyond that are
+/// `heavy_wrapper_arguments`'s to judge.
+fn leaf_agent_option(mut rest: &str) -> Option<String> {
+    let mut agent = None;
+    let mut seen = 0;
+    while let Some((token, after)) = split_first_token(rest) {
+        if token == "--" {
+            break;
+        }
+        let split = token
+            .starts_with("--")
+            .then(|| token.split_once('='))
+            .flatten();
+        let (name, value, after) = if let Some((name, value)) = split {
+            (name.to_owned(), value.to_owned(), after)
+        } else if matches!(
+            token.as_str(),
+            "--prio" | "--agent" | "--kind" | "--wait-max"
+        ) {
+            let (value, after_value) = split_first_token(after)?;
+            (token.clone(), value, after_value)
+        } else {
+            // The first non-option token starts the wrapped argv.
+            break;
+        };
+        if name == "--agent" {
+            seen += 1;
+            agent = Some(value);
+        }
+        rest = after;
+    }
+    let id = agent
+        .filter(|_| seen == 1)?
+        .strip_prefix("leaf-")?
+        .to_owned();
+    let id_ok = !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    id_ok.then_some(id)
+}
+
+/// Whether the scripts a self-check would run are byte-identical to the main checkout's, or else
+/// the copy the tree inherited from the trunk (see `inherited_from_trunk`); the worktree's copy
+/// could have been rewritten by the run: the broker, every `heavy_*` module it
+/// imports, directly or through another, and the checker, route index gate and module map fixer
+/// when `command` names them (the fixer loads the checker, so naming it compares both). A
+/// `heavy_*.py` nothing imports is not run, so it is not compared: the main checkout may sit on a branch that
+/// changed one. Any failure to resolve or read is `false`.
 pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
     let Some(main) = main_checkout_of(cwd) else {
         return false;
@@ -114,24 +164,123 @@ pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
     };
     let (main_scripts, tree_scripts) = (Path::new(&main).join("scripts"), tree.join("scripts"));
     let mut names = vec!["heavy.py".to_owned()];
-    if command.contains("check_invariants") {
+    let fixes_map = command.contains("fix_module_map");
+    if fixes_map {
+        names.push("fix_module_map.py".to_owned());
+    }
+    if fixes_map || command.contains("check_invariants") {
         names.push("check_invariants.py".to_owned());
     }
-    if let Ok(entries) = std::fs::read_dir(&main_scripts) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("heavy_") && name.ends_with(".py") && !names.contains(&name) {
-                names.push(name);
+    if command.contains("route_index_gate") {
+        names.push("route_index_gate.py".to_owned());
+    }
+    // The list grows while it is walked, so an imported module's own imports are compared too.
+    let mut next = 0;
+    while let Some(name) = names.get(next) {
+        let (Ok(a), Ok(b)) = (
+            std::fs::read(main_scripts.join(name)),
+            std::fs::read(tree_scripts.join(name)),
+        ) else {
+            return false;
+        };
+        if a != b && !inherited_from_trunk(tree, Path::new(&main), name, &b) {
+            return false;
+        }
+        for import in heavy_imports(&String::from_utf8_lossy(&b)) {
+            if !names.contains(&import) {
+                names.push(import);
+            }
+        }
+        next += 1;
+    }
+    true
+}
+
+/// Whether the tree's copy of `scripts/<name>` (`tree_bytes`) is the one it inherited from the
+/// trunk: unmodified in its working tree relative to its own HEAD, and equal to the blob at the
+/// merge-base of the tree's HEAD and the main checkout's HEAD. That admits a tree cut before the
+/// trunk changed the script, and refuses a script the leaf edited or committed a change to. Any git
+/// failure is `false`.
+fn inherited_from_trunk(tree: &Path, main: &Path, name: &str, tree_bytes: &[u8]) -> bool {
+    let path = format!("scripts/{name}");
+    let Some(clean) = git_stdout(tree, &["status", "--porcelain", "--", &path]) else {
+        return false;
+    };
+    if !clean.stdout.is_empty() {
+        return false;
+    }
+    let (Some(tree_head), Some(main_head)) = (
+        git_stdout(tree, &["rev-parse", "HEAD"]),
+        git_stdout(main, &["rev-parse", "HEAD"]),
+    ) else {
+        return false;
+    };
+    let (tree_head, main_head) = (text_of(&tree_head), text_of(&main_head));
+    if tree_head.is_empty() || main_head.is_empty() {
+        return false;
+    }
+    let Some(base) = git_stdout(tree, &["merge-base", &tree_head, &main_head]) else {
+        return false;
+    };
+    let base = text_of(&base);
+    if base.is_empty() {
+        return false;
+    }
+    git_stdout(tree, &["show", &format!("{base}:{path}")])
+        .is_some_and(|blob| blob.stdout == tree_bytes)
+}
+
+/// The captured stdout of a successful git run.
+struct GitOut {
+    stdout: Vec<u8>,
+}
+
+fn text_of(out: &GitOut) -> String {
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Runs `git -C <dir> <args>` synchronously with the repository-redirecting environment cleared;
+/// `None` when it cannot start or exits non-zero.
+fn git_stdout(dir: &Path, args: &[&str]) -> Option<GitOut> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    output.status.success().then_some(GitOut {
+        stdout: output.stdout,
+    })
+}
+
+/// PURE: the files of the `heavy_*` modules a Python source imports, wherever the statement sits
+/// (the broker imports them inside functions).
+fn heavy_imports(source: &str) -> Vec<String> {
+    let module = |text: &str| {
+        let name: String = text
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        name.starts_with("heavy_").then(|| format!("{name}.py"))
+    };
+    let mut files = Vec::new();
+    for line in source.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        for statement in code.split([';', ':']).map(str::trim) {
+            if let Some(rest) = statement.strip_prefix("from ") {
+                files.extend(module(rest));
+            } else if let Some(rest) = statement.strip_prefix("import ") {
+                files.extend(rest.split(',').filter_map(module));
             }
         }
     }
-    names.iter().all(|name| {
-        match (
-            std::fs::read(main_scripts.join(name)),
-            std::fs::read(tree_scripts.join(name)),
-        ) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        }
-    })
+    files
 }
+
+#[cfg(test)]
+mod tests;

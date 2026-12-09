@@ -1,14 +1,14 @@
-//! Closing the loop of the context-fit card (spec 2026-11-12, section 6, items 1 and 2): what the
+//! Closing the loop of the context-fit card: what the
 //! cards of past nodes say about the *next* node's context.
 //!
 //! * **Learned pointers.** Per layer, a file read outside the given set in at least
-//!   [`MIN_NODES`] nodes is suggested as a pointer; a pointer never read in at least [`MIN_NODES`]
+//!   `learn_min_nodes` nodes is suggested as a pointer; a pointer never read in at least that many
 //!   nodes is suggested for removal. `owned_paths` is never touched: widening it stays the parent's
 //!   decision.
 //! * **Budget.** Per layer, the share of `split` nodes and of fits that peaked under 30% of their
 //!   ceiling suggests moving `leaf_budget` down or up. Never applied by this module.
 //!
-//! Shadow first (spec 6, criterion 10): the two `devtime_action_state` pairs
+//! Shadow first: the two `devtime_action_state` pairs
 //! (`context_fit`, `pointers`) and (`context_fit`, `budget`) default to `shadow`, where each
 //! suggestion is only logged in `devtime_shadow` and nothing reaches a node. `live` makes the
 //! pointers join a new node's list ([`with_learned`]) and the budget a `proposals` row of kind
@@ -21,7 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
-use super::store::layer_of;
+use super::Thresholds;
+use super::store::{layer_of, thresholds};
 use crate::work_nodes::{self, Node};
 
 /// `devtime_shadow.action` and `devtime_action_state.action` of this module.
@@ -33,25 +34,9 @@ pub const BUDGET_RULE: &str = "budget";
 /// `proposals.kind` of a live budget proposal.
 pub const BUDGET_KIND: &str = "context-fit-budget";
 
-/// Nodes that must agree before a pointer is suggested or retired (spec 6.1).
-pub const MIN_NODES: usize = 3;
-/// Cards a layer needs before its budget is judged.
-const BUDGET_MIN_NODES: usize = 10;
-/// Share of `split` cards that proposes a smaller budget.
-const SPLIT_SHARE: f64 = 0.3;
-/// Share of fits under [`SMALL_PEAK_PERCENT`] of the ceiling that proposes a larger budget.
-const SMALL_FIT_SHARE: f64 = 0.5;
-/// A fit whose peak stays under this percent of its ceiling used little of it (spec 6.2).
-const SMALL_PEAK_PERCENT: i64 = 30;
-/// The proposed budget as a percent of the current one, down and up.
-const STEP_DOWN_PERCENT: i64 = 75;
-const STEP_UP_PERCENT: i64 = 125;
-/// Cards older than this are not looked at.
-const WINDOW_DAYS: i64 = 30;
-/// At most this many cards per layer are read.
-const SAMPLE_LIMIT: i64 = 300;
-/// At most this many learned pointers are appended to one node.
-const MAX_LEARNED: usize = 5;
+// Every threshold of this module (nodes that must agree, shares, percents, window, limits) is a
+// field `learn_*` of the `context_fit` section of `devtime.yaml` (`Thresholds`); the defaults live
+// only in `DevtimeContextFitConfig::default`.
 
 // ---------------------------------------------------------------------------------------------
 // Pure half
@@ -98,7 +83,8 @@ fn distinct(paths: &[String]) -> BTreeSet<&str> {
 }
 
 /// The pointer changes the samples of one layer support. Pure; never mentions `owned_paths`.
-pub fn suggest_pointers(samples: &[Sample]) -> Vec<Suggestion> {
+pub fn suggest_pointers(samples: &[Sample], cfg: &Thresholds) -> Vec<Suggestion> {
+    let min_nodes = cfg.learn_min_nodes as usize;
     let mut outside: BTreeMap<&str, usize> = BTreeMap::new();
     let mut unread: BTreeMap<&str, usize> = BTreeMap::new();
     let mut ever_read: BTreeSet<&str> = BTreeSet::new();
@@ -113,7 +99,7 @@ pub fn suggest_pointers(samples: &[Sample]) -> Vec<Suggestion> {
     }
     let mut out: Vec<Suggestion> = outside
         .into_iter()
-        .filter(|(_, nodes)| *nodes >= MIN_NODES)
+        .filter(|(_, nodes)| *nodes >= min_nodes)
         .map(|(path, nodes)| Suggestion {
             change: Change::Add,
             path: path.to_owned(),
@@ -122,7 +108,7 @@ pub fn suggest_pointers(samples: &[Sample]) -> Vec<Suggestion> {
         .chain(
             unread
                 .into_iter()
-                .filter(|(path, nodes)| *nodes >= MIN_NODES && !ever_read.contains(path))
+                .filter(|(path, nodes)| *nodes >= min_nodes && !ever_read.contains(path))
                 .map(|(path, nodes)| Suggestion {
                     change: Change::Remove,
                     path: path.to_owned(),
@@ -147,7 +133,7 @@ pub struct Budget {
     pub nodes: usize,
     pub split: usize,
     pub over: usize,
-    /// Fits whose peak stayed under [`SMALL_PEAK_PERCENT`] of their ceiling.
+    /// Fits whose peak stayed under `learn_small_peak_percent` of their ceiling.
     pub small_fit: usize,
 }
 
@@ -157,8 +143,8 @@ fn rounded(tokens: i64) -> i64 {
 
 /// The budget the samples of one layer argue for, or `None` when they are too few or agree with
 /// the current one. Down with many `split`, up with many fits that used under 30% of the ceiling.
-pub fn propose_budget(samples: &[Sample]) -> Option<Budget> {
-    if samples.len() < BUDGET_MIN_NODES {
+pub fn propose_budget(samples: &[Sample], cfg: &Thresholds) -> Option<Budget> {
+    if samples.len() < cfg.learn_budget_min_nodes as usize {
         return None;
     }
     let mut ceilings: BTreeMap<i64, usize> = BTreeMap::new();
@@ -176,15 +162,17 @@ pub fn propose_budget(samples: &[Sample]) -> Option<Budget> {
         .iter()
         .filter(|s| s.verdicts.is_empty())
         .filter(|s| match (s.peak, s.ceiling) {
-            (Some(peak), Some(ceiling)) if ceiling > 0 => peak * 100 < ceiling * SMALL_PEAK_PERCENT,
+            (Some(peak), Some(ceiling)) if ceiling > 0 => {
+                peak * 100 < ceiling * i64::from(cfg.learn_small_peak_percent)
+            }
             _ => false,
         })
         .count();
     let n = samples.len() as f64;
-    let percent = if split as f64 / n >= SPLIT_SHARE {
-        STEP_DOWN_PERCENT
-    } else if small_fit as f64 / n >= SMALL_FIT_SHARE {
-        STEP_UP_PERCENT
+    let percent = if split as f64 / n >= cfg.learn_split_share {
+        i64::from(cfg.learn_step_down_percent)
+    } else if small_fit as f64 / n >= cfg.learn_small_fit_share {
+        i64::from(cfg.learn_step_up_percent)
     } else {
         return None;
     };
@@ -248,15 +236,16 @@ fn strings(value: &Value) -> Vec<String> {
 }
 
 /// The recent cards of `layer`, newest first.
-async fn samples_of(pool: &SqlitePool, layer: &str) -> Vec<Sample> {
-    let since = (chrono::Utc::now() - chrono::Duration::days(WINDOW_DAYS)).to_rfc3339();
+async fn samples_of(pool: &SqlitePool, layer: &str, cfg: &Thresholds) -> Vec<Sample> {
+    let since = (chrono::Utc::now() - chrono::Duration::days(i64::from(cfg.learn_window_days)))
+        .to_rfc3339();
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT verdicts, given, used FROM node_context_fit \
          WHERE layer = ? AND computed_at >= ? ORDER BY computed_at DESC LIMIT ?",
     )
     .bind(layer)
     .bind(&since)
-    .bind(SAMPLE_LIMIT)
+    .bind(i64::from(cfg.learn_sample_limit))
     .fetch_all(pool)
     .await
     .unwrap_or_default();
@@ -316,6 +305,7 @@ async fn file_budget_proposal(
     project_id: Option<&str>,
     layer: &str,
     budget: &Budget,
+    cfg: &Thresholds,
 ) -> Result<(), sqlx::Error> {
     let open: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM proposals WHERE kind = ? AND status = 'pending' \
@@ -330,9 +320,14 @@ async fn file_budget_proposal(
     }
     let payload = budget_payload(layer, budget);
     let reasoning = format!(
-        "Context fit: of the last {} {layer} nodes, {} were split and {} fit under {SMALL_PEAK_PERCENT}% of \
+        "Context fit: of the last {} {layer} nodes, {} were split and {} fit under {}% of \
          the ceiling; proposing leaf_budget {} -> {}.",
-        budget.nodes, budget.split, budget.small_fit, budget.current, budget.proposed
+        budget.nodes,
+        budget.split,
+        budget.small_fit,
+        cfg.learn_small_peak_percent,
+        budget.current,
+        budget.proposed
     );
     sqlx::query(
         "INSERT INTO proposals (kind, status, project_id, reasoning, tool_input, created_at) \
@@ -388,10 +383,11 @@ pub async fn run_for_layer(
     if pointers_mode == Mode::Off && budget_mode == Mode::Off {
         return Ok(());
     }
-    let samples = samples_of(pool, layer).await;
+    let cfg = thresholds();
+    let samples = samples_of(pool, layer, &cfg).await;
     // Live pointers are not recorded: they are read fresh by `with_learned` when a node opens.
     if pointers_mode == Mode::Shadow {
-        for suggestion in suggest_pointers(&samples) {
+        for suggestion in suggest_pointers(&samples, &cfg) {
             let key = format!("{layer}|{}|{}", suggestion.change.as_str(), suggestion.path);
             let params = json!({
                 "layer": layer,
@@ -405,11 +401,11 @@ pub async fn run_for_layer(
     if budget_mode == Mode::Off {
         return Ok(());
     }
-    let Some(budget) = propose_budget(&samples) else {
+    let Some(budget) = propose_budget(&samples, &cfg) else {
         return Ok(());
     };
     if budget_mode == Mode::Live {
-        file_budget_proposal(pool, project_id, layer, &budget).await?;
+        file_budget_proposal(pool, project_id, layer, &budget, &cfg).await?;
     } else {
         let key = format!("{layer}|{}->{}", budget.current, budget.proposed);
         let params = budget_payload(layer, &budget);
@@ -432,7 +428,8 @@ pub async fn with_learned(
         return given;
     }
     let mut pointers = given;
-    let learned = suggest_pointers(&samples_of(pool, &layer).await)
+    let cfg = thresholds();
+    let learned = suggest_pointers(&samples_of(pool, &layer, &cfg).await, &cfg)
         .into_iter()
         .filter(|s| s.change == Change::Add)
         .filter(|s| !pointers.contains(&s.path))
@@ -441,7 +438,7 @@ pub async fn with_learned(
                 .iter()
                 .any(|glob| work_nodes::path_contained(&s.path, glob))
         })
-        .take(MAX_LEARNED)
+        .take(cfg.learn_max_pointers as usize)
         .map(|s| s.path)
         .collect::<Vec<_>>();
     pointers.extend(learned);
@@ -479,7 +476,7 @@ mod tests {
             s(&["core/src/x.rs"], &[], &[]),
         ];
         assert_eq!(
-            suggest_pointers(&samples),
+            suggest_pointers(&samples, &Thresholds::default()),
             vec![Suggestion {
                 change: Change::Add,
                 path: "core/src/x.rs".into(),
@@ -494,7 +491,13 @@ mod tests {
             s(&["core/src/x.rs"], &[], &[]),
             s(&["core/src/x.rs"], &[], &[]),
         ];
-        assert!(suggest_pointers(&samples).is_empty());
+        assert!(suggest_pointers(&samples, &Thresholds::default()).is_empty());
+        // The number of nodes that must agree is the config's, not a literal.
+        let eager = Thresholds {
+            learn_min_nodes: 2,
+            ..Thresholds::default()
+        };
+        assert_eq!(suggest_pointers(&samples, &eager).len(), 1);
     }
 
     #[test]
@@ -504,7 +507,7 @@ mod tests {
             s(&[], &[], &["docs/a.md"]),
             s(&[], &[], &["docs/a.md"]),
         ];
-        let out = suggest_pointers(&samples);
+        let out = suggest_pointers(&samples, &Thresholds::default());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].change, Change::Remove);
         assert_eq!(out[0].path, "docs/a.md");
@@ -512,7 +515,7 @@ mod tests {
         let mut with_a_read = samples;
         with_a_read.push(s(&[], &["docs/a.md"], &[]));
         assert!(
-            suggest_pointers(&with_a_read).is_empty(),
+            suggest_pointers(&with_a_read, &Thresholds::default()).is_empty(),
             "one read keeps it"
         );
     }
@@ -521,19 +524,38 @@ mod tests {
     fn the_budget_goes_down_with_many_split_and_up_with_many_small_fits() {
         let mut split: Vec<Sample> = (0..4).map(|_| shaped(&["split"], 90_000)).collect();
         split.extend((0..6).map(|_| shaped(&[], 60_000)));
-        let down = propose_budget(&split).expect("4 of 10 split");
+        let cfg = Thresholds::default();
+        let down = propose_budget(&split, &cfg).expect("4 of 10 split");
         assert_eq!(
             (down.current, down.proposed, down.split),
             (100_000, 75_000, 4)
         );
 
         let small: Vec<Sample> = (0..10).map(|_| shaped(&[], 20_000)).collect();
-        let up = propose_budget(&small).expect("all small fits");
+        let up = propose_budget(&small, &cfg).expect("all small fits");
         assert_eq!((up.proposed, up.small_fit), (125_000, 10));
 
-        assert_eq!(propose_budget(&small[..9]), None, "too few cards");
+        assert_eq!(propose_budget(&small[..9], &cfg), None, "too few cards");
         let calm: Vec<Sample> = (0..10).map(|_| shaped(&[], 60_000)).collect();
-        assert_eq!(propose_budget(&calm), None);
+        assert_eq!(propose_budget(&calm, &cfg), None);
+    }
+
+    #[test]
+    fn the_budget_steps_and_minimum_come_from_the_config() {
+        let small: Vec<Sample> = (0..9).map(|_| shaped(&[], 20_000)).collect();
+        let cfg = Thresholds {
+            learn_budget_min_nodes: 9,
+            learn_step_up_percent: 150,
+            ..Thresholds::default()
+        };
+        let up = propose_budget(&small, &cfg).expect("9 cards are enough here");
+        assert_eq!(up.proposed, 150_000);
+        // A fit counts as small only under the configured percent of its ceiling.
+        let strict = Thresholds {
+            learn_small_peak_percent: 10,
+            ..cfg
+        };
+        assert_eq!(propose_budget(&small, &strict), None);
     }
 
     async fn insert_card(pool: &SqlitePool, node: &str, layer: &str, used: &Value, given: &Value) {

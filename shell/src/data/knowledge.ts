@@ -45,9 +45,9 @@ export type KnownKind = "prompt" | "memory" | "skill" | "subagent";
 /**
  * The nature of what is known — `knowledge::Layer`.
  *
- * The column `0143_knowledge.sql` added, and the one that makes this one store
- * rather than four: a fact about the project, a measurement of what happened,
- * how work is done here, and what one job knows while it runs.
+ * The column that makes this one store rather than four: a fact about the project,
+ * a measurement of what happened, how work is done here, and what one job knows
+ * while it runs.
  */
 export type KnownLayer = "semantic" | "episodic" | "procedural" | "working";
 
@@ -55,7 +55,7 @@ export type KnownLayer = "semantic" | "episodic" | "procedural" | "working";
  * Whose it is. Two columns rather than one, because a `job` is not
  * a project and a single nullable `project_id` could not say so.
  */
-export type KnownScope = "machine" | "project" | "team" | "agent" | "job" | "observation";
+export type KnownScope = "machine" | "project" | "team" | "agent" | "job" | "observation" | "area";
 
 /** The scope kinds a pending refinement can be approved into, with an id. */
 export const APPROVABLE_SCOPES = ["project", "team", "agent"] as const;
@@ -66,10 +66,10 @@ export type ApproveInput = number | { proposalId: number; scope?: string };
 /**
  * A row's status.
  *
- * Nine and not five: `0088`'s five said everything a person decides, and the
- * four `0143` adds say what the store does to itself — merged into a lesson,
- * closed with its job, stopped being confirmed, or live inside one job's run.
- * `active` still means exactly one thing, which is why `live` exists at all.
+ * Five say what a person decides; the other four say what the store does to
+ * itself — merged into a lesson, closed with its job, stopped being confirmed, or
+ * live inside one job's run. `active` still means exactly one thing, which is why
+ * `live` exists at all.
  */
 export type KnownStatus =
   | "proposed"

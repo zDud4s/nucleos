@@ -4,7 +4,7 @@ use std::fmt;
 
 use sqlx::SqlitePool;
 
-use super::model::{JOB_TERMINAL_STATE, Manifest};
+use super::model::{JOB_TERMINAL_STATE, Manifest, TERMINAL_STATES};
 
 /// One tree job. `state`, `goal` and `feature_branch` repeat fields of `manifest`; the caller keeps
 /// them in step, because this module stores what it is given.
@@ -58,7 +58,7 @@ impl From<serde_json::Error> for StoreError {
 }
 
 #[derive(sqlx::FromRow)]
-struct JobRow {
+pub(super) struct JobRow {
     id: String,
     root_node_id: String,
     project_id: Option<String>,
@@ -72,7 +72,7 @@ struct JobRow {
 }
 
 impl JobRow {
-    fn into_job(self) -> Result<TreeJob, StoreError> {
+    pub(super) fn into_job(self) -> Result<TreeJob, StoreError> {
         Ok(TreeJob {
             manifest: serde_json::from_str(&self.manifest)?,
             id: self.id,
@@ -120,18 +120,39 @@ pub async fn save(pool: &SqlitePool, job: &TreeJob) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Loads a job. The parsed copy is cached per job and revalidated on every call by the revision
+/// the database keeps (see [`super::manifest_cache`]), so a write by any path shows at the next load.
 pub async fn load(pool: &SqlitePool, id: &str) -> Result<Option<TreeJob>, StoreError> {
-    let row: Option<JobRow> = sqlx::query_as(select_jobs!("WHERE id = ?"))
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
-    row.map(JobRow::into_job).transpose()
+    super::manifest_cache::load(pool, id).await
+}
+
+#[derive(sqlx::FromRow)]
+struct JobRowWithRev {
+    #[sqlx(flatten)]
+    row: JobRow,
+    rev: Option<i64>,
+}
+
+/// The row and its revision from one statement, so both describe the same version of the row.
+pub(super) async fn read_row_with_rev(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<(JobRow, Option<i64>)>, StoreError> {
+    let found: Option<JobRowWithRev> = sqlx::query_as(
+        "SELECT id, root_node_id, project_id, feature_branch, goal, state, manifest, contract,          created_at, updated_at, (SELECT rev FROM tree_job_rev WHERE id = tree_jobs.id) AS rev          FROM tree_jobs WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.map(|found| (found.row, found.rev)))
 }
 
 /// Writes `state`, `manifest` and `updated_at` exactly as the job holds them. Updating a job that
 /// does not exist is an error, since otherwise the caller's state would be lost without a word.
 pub async fn update(pool: &SqlitePool, job: &TreeJob) -> Result<(), StoreError> {
     let manifest = serde_json::to_string(&job.manifest)?;
+    // What the row held, to tell whether this write frees room. Unreadable: the sweep covers it.
+    let before = load(pool, &job.id).await.ok().flatten();
     let updated =
         sqlx::query("UPDATE tree_jobs SET state = ?, manifest = ?, updated_at = ? WHERE id = ?")
             .bind(&job.state)
@@ -144,7 +165,29 @@ pub async fn update(pool: &SqlitePool, job: &TreeJob) -> Result<(), StoreError> 
         return Err(StoreError::NotFound(job.id.clone()));
     }
     JOB_CHANGED.notify_waiters();
+    let finished = |state: &str| state == JOB_TERMINAL_STATE;
+    if before.is_some_and(|before| {
+        (finished(&job.state) && !finished(&before.state))
+            || releases_room(&before.manifest, &job.manifest)
+    }) {
+        // A queued start can take the room at once instead of on the next periodic sweep.
+        crate::conductor::sweep::wake();
+    }
     Ok(())
+}
+
+/// PURE: whether going from `before` to `after` frees room a queued start may take: a branch
+/// reached a terminal or parked state, or fewer branches hold a leaf slot.
+fn releases_room(before: &Manifest, after: &Manifest) -> bool {
+    let ended = after.branches.iter().any(|(name, branch)| {
+        TERMINAL_STATES.contains(&branch.state.as_str())
+            && before
+                .branches
+                .get(name)
+                .is_some_and(|old| old.state != branch.state)
+    });
+    ended
+        || super::slots::slot_holding_branches(after) < super::slots::slot_holding_branches(before)
 }
 
 /// Woken, process-wide, each time a job's state is written. A waiter takes `notified()` before it
@@ -263,11 +306,11 @@ pub async fn clear_spent_launch(
     Ok(deleted == 1)
 }
 
-/// `node_run::launch`, but a call whose own `create_run_inner` failed gives its key back, so the
-/// same key can start the run later. `Create` can only come from the call that made the
-/// reservation (a replay returns before the create), so that is the one case a live daemon may
-/// clear; an `Unresolved` reservation may belong to a call still creating its run, and only boot
-/// clears that.
+/// `node_run::launch`, but a call whose own launch failed before any run existed gives its key
+/// back (see [`gives_the_key_back`]), so the same key can start the run later. Those errors can only
+/// come from the call that made the reservation (a replay returns before the create), so they are
+/// the cases a live daemon may clear at once; an `Unresolved` reservation may belong to a call
+/// still creating its run, and is cleared only once stale (or by boot).
 pub async fn launch_recovering(
     state: &crate::state::AppState,
     node_id: &str,
@@ -345,11 +388,9 @@ pub async fn launch_recovering_resuming(
         resume.clone(),
     )
     .await;
-    // An empty reservation this call did not make is spent when it is older than any creator could
-    // still be running (a create takes seconds; the bound is far above that, and the driver retries
-    // far below it). A run cancelled or a non-`Create` error after the reservation leaves such a row,
-    // and without this every retry answers `Unresolved` until the watchdog parks the node. Clear it
-    // and retry once; a fresher reservation may be a live creator's and stays.
+    // An empty reservation older than any creator could still be running is spent: clear it and
+    // retry once, or every retry answers `Unresolved` until the watchdog parks the node. A fresher
+    // one may be a live creator's and stays.
     if matches!(
         &outcome,
         Err(super::node_run::NodeRunError::Unresolved { .. })
@@ -363,12 +404,92 @@ pub async fn launch_recovering_resuming(
         )
         .await;
     }
-    if let Err(super::node_run::NodeRunError::Create(_)) = &outcome {
-        // Best effort: the create error is the answer, and a failed clear only leaves the old
-        // behaviour (the key stays spent until the next boot).
+    if let Err(error) = &outcome
+        && gives_the_key_back(error)
+    {
+        // Best effort: the error is the answer; a failed clear leaves the key spent until it is stale.
         let _ = clear_spent_launch(&state.pool, node_id, key).await;
     }
     outcome
+}
+
+/// PURE: whether a failed launch was refused by this very call after it reserved the key and
+/// before any run existed, so the key is its own to give back. `Create` (the run was refused),
+/// `Engine` and `Worktree` (the launch could not be routed) only arise between the reservation
+/// and the create. `Unresolved` is someone else's reservation, `NodeNotFound` comes before the
+/// reservation, and `Db`/`Store` may come after the run was created (its id not yet stored), so
+/// those keep the key until it is stale.
+fn gives_the_key_back(error: &super::node_run::NodeRunError) -> bool {
+    use super::node_run::NodeRunError;
+    matches!(
+        error,
+        NodeRunError::Create(_) | NodeRunError::Engine(_) | NodeRunError::Worktree(_)
+    )
+}
+
+/// One finding a reviewer node returned, stored as data (R12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeFinding {
+    pub node_id: String,
+    pub run_id: String,
+    pub idx: i64,
+    pub text: String,
+}
+
+/// Records a node's findings under its run, replacing any it recorded earlier for that run: the
+/// same report twice leaves the same rows, and a corrected report leaves only its own. An empty
+/// list clears them. Returns how many rows the node now has for the run.
+pub async fn record_findings(
+    pool: &SqlitePool,
+    job_id: &str,
+    node_id: &str,
+    run_id: &str,
+    findings: &[String],
+) -> Result<usize, StoreError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM tree_node_findings WHERE node_id = ? AND run_id = ?")
+        .bind(node_id)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+    for (idx, text) in findings.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO tree_node_findings (node_id, run_id, idx, job_id, text)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(node_id)
+        .bind(run_id)
+        .bind(idx as i64)
+        .bind(job_id)
+        .bind(text)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(findings.len())
+}
+
+/// Every finding recorded for a tree job, by node and then in report order.
+pub async fn findings_of_job(
+    pool: &SqlitePool,
+    job_id: &str,
+) -> Result<Vec<NodeFinding>, StoreError> {
+    let rows: Vec<(String, String, i64, String)> = sqlx::query_as(
+        "SELECT node_id, run_id, idx, text FROM tree_node_findings
+         WHERE job_id = ? ORDER BY node_id, run_id, idx",
+    )
+    .bind(job_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(node_id, run_id, idx, text)| NodeFinding {
+            node_id,
+            run_id,
+            idx,
+            text,
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -483,6 +604,51 @@ mod tests {
         assert_ne!(loaded.manifest, job.manifest);
     }
 
+    fn with_branch(state: &str) -> TreeJob {
+        let mut job = sample_job("job-room", "root-room", "open");
+        let mut branch = Branch::new("work", &[], "code", None);
+        branch.state = state.to_owned();
+        job.manifest.branches.insert("work".to_owned(), branch);
+        job
+    }
+
+    #[test]
+    fn a_write_releases_room_when_a_branch_ends_parks_or_stops_building() {
+        let releases = |before, after| {
+            releases_room(&with_branch(before).manifest, &with_branch(after).manifest)
+        };
+        for (before, after) in [
+            ("building", "merged"),
+            ("building", "parked"),
+            ("queued", "dropped"),
+            ("gating", "green"),
+        ] {
+            assert!(releases(before, after), "{before} {after}");
+        }
+        for (before, after) in [
+            ("queued", "open"),
+            ("building", "gating"),
+            ("merged", "merged"),
+            ("parked", "parked"),
+        ] {
+            assert!(!releases(before, after), "{before} {after}");
+        }
+    }
+
+    #[tokio::test]
+    async fn update_that_parks_a_branch_wakes_the_sweep() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut job = with_branch("building");
+        save(&pool, &job).await.unwrap();
+        job.manifest.branches.get_mut("work").unwrap().state = "parked".to_owned();
+
+        update(&pool, &job).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), crate::conductor::sweep::woken())
+            .await
+            .expect("the release woke the sweep");
+    }
+
     #[tokio::test]
     async fn update_wakes_a_waiter_that_took_notified_before_it() {
         let pool = crate::testdb::fresh_pool().await;
@@ -499,9 +665,8 @@ mod tests {
             .expect("a job write wakes the waiter");
     }
 
-    /// A job's terminal state is `finished`, not the branch list `TERMINAL_STATES`: `tree_state.py`
-    /// counts a tree as live while `state != "finished"`, and a parked tree is resumable, so a
-    /// parked job has to be listed for the daemon to pick it up again after a restart.
+    /// A job's terminal state is `finished`, not `TERMINAL_STATES`: a parked tree is resumable, so it
+    /// is listed for the daemon to pick up after a restart.
     #[tokio::test]
     async fn listing_returns_only_jobs_that_have_not_finished() {
         let pool = crate::testdb::fresh_pool().await;
@@ -699,7 +864,7 @@ mod tests {
 
     // ----- resume_all -----
 
-    /// Decision 5: only `finished` is terminal, so a parked job resumes at boot like an open one.
+    /// Only `finished` is terminal, so a parked job resumes at boot like an open one.
     #[tokio::test]
     async fn resume_all_lists_unfinished_jobs_oldest_first_and_never_a_finished_one() {
         let pool = crate::testdb::fresh_pool().await;
@@ -802,8 +967,8 @@ mod tests {
         );
     }
 
-    /// Decision 4: after a restart nothing can still be creating the run of an empty reservation,
-    /// so boot frees the key of every job that is not over, a parked one included.
+    /// After a restart nothing can still be creating the run of an empty reservation, so boot frees
+    /// the key of every job that is not over, a parked one included.
     #[tokio::test]
     async fn resume_all_clears_the_empty_launches_of_nodes_in_unfinished_jobs() {
         let pool = crate::testdb::fresh_pool().await;
@@ -967,8 +1132,7 @@ mod tests {
         );
     }
 
-    /// Without the clear this is the key that answers `Unresolved` for ever: the call that made the
-    /// reservation knows its own create failed, so it gives the key back.
+    /// The call that made the reservation knows its own create failed, so it gives the key back.
     #[tokio::test]
     async fn a_failing_create_gives_the_key_back_and_the_same_key_then_makes_one_run() {
         let state = state_with_node().await;
@@ -1014,10 +1178,8 @@ mod tests {
         );
     }
 
-    /// In flight is not spent. With no boot in between, an empty reservation may belong to another
-    /// call that is creating its run right now, and a live daemon cannot tell that call from a dead
-    /// one. Clearing here would let a second run start beside the first, so only the failing call
-    /// itself and boot, when nothing can still be creating a run, may clear.
+    /// In flight is not spent: an empty reservation may belong to a call creating its run right
+    /// now, and clearing it would start a second run, so only the failing call itself and boot may.
     #[tokio::test]
     async fn launch_recovering_does_not_clear_a_reservation_it_did_not_make() {
         let state = state_with_node().await;
@@ -1062,9 +1224,8 @@ mod tests {
         .unwrap();
     }
 
-    /// A relaunch key (`died-<run>`) whose reservation was left empty by an earlier attempt must not
-    /// fail every retry with `Unresolved` until the watchdog parks the node: once the reservation is
-    /// older than any creator could still be running, the retry clears it and starts the run.
+    /// A stale empty reservation of a relaunch key (`died-<run>`) is cleared by the retry, which
+    /// then starts the run, instead of failing with `Unresolved` until the watchdog parks the node.
     #[tokio::test]
     async fn a_stale_empty_reservation_of_a_died_key_is_cleared_and_makes_one_run() {
         let state = state_with_node().await;
@@ -1078,6 +1239,54 @@ mod tests {
         assert_eq!(node_run_id(pool, "node-1").await, Some(run_id.to_string()));
         assert_eq!(
             stored_result(pool, "node-1", "launch", "died-41").await,
+            Some(run_id.to_string())
+        );
+    }
+
+    /// Ticket #780: a launch refused after its own reservation and before any run (the run, the
+    /// engine or the worktree) gives the key back; one that may belong to another call, or may
+    /// already hold a created run, does not.
+    #[test]
+    fn only_a_failure_before_the_run_exists_gives_the_key_back() {
+        assert!(gives_the_key_back(&NodeRunError::Create(
+            CreateRunError::Busy
+        )));
+        assert!(gives_the_key_back(&NodeRunError::Engine("pin".to_owned())));
+        assert!(gives_the_key_back(&NodeRunError::Worktree(
+            "gone".to_owned()
+        )));
+        assert!(!gives_the_key_back(&NodeRunError::Unresolved {
+            node_id: "node-1".to_owned(),
+            key: "key-1".to_owned(),
+        }));
+        assert!(!gives_the_key_back(&NodeRunError::NodeNotFound(
+            "node-1".to_owned()
+        )));
+        assert!(!gives_the_key_back(&NodeRunError::Db(
+            sqlx::Error::RowNotFound
+        )));
+    }
+
+    /// Ticket #780: the `branch-<name>` key of a pending start, left reserved with no run long ago,
+    /// is cleared on the replay and starts exactly one run instead of answering `Unresolved`.
+    #[tokio::test]
+    async fn a_stale_empty_reservation_of_a_branch_key_is_recovered_on_replay() {
+        let state = state_with_node().await;
+        let pool = &state.pool;
+        reserve(pool, "node-1", "branch-leaf-self-check-agent").await;
+        age_reservation(pool, "node-1", "branch-leaf-self-check-agent", 600).await;
+
+        let run_id = recover(&state, "branch-leaf-self-check-agent")
+            .await
+            .unwrap();
+        let replay = recover(&state, "branch-leaf-self-check-agent")
+            .await
+            .unwrap();
+
+        assert_eq!(replay, run_id);
+        assert_eq!(run_rows(pool).await, 1);
+        assert_eq!(
+            stored_result(pool, "node-1", "launch", "branch-leaf-self-check-agent").await,
             Some(run_id.to_string())
         );
     }

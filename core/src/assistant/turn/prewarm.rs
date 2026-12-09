@@ -47,10 +47,8 @@ impl Drop for Warming {
     }
 }
 
-/// How long a chat [`warm_chat`] declined is left alone. `prewarm_open_chat` runs on every poll of
-/// an open transcript, and each declined attempt re-read the database and the settings file to come
-/// to the same answer. A chat whose state changes meanwhile (a session appears, a process is
-/// evicted) waits this out.
+/// How long a chat [`warm_chat`] declined is left alone: `prewarm_open_chat` runs on every poll of
+/// an open transcript, and a declined attempt re-reads the database and settings to the same answer.
 pub(super) const DECLINED_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Chats [`warm_chat`] recently declined, and when.
@@ -92,11 +90,9 @@ fn note_declined(chat_id: &str) {
 
 /// Chats whose kept process was warmed with no briefing and has served no turn yet.
 ///
-/// The briefing is chosen against the message (`brief::of` ranks by the query; nothing passes
-/// `MIN_RELEVANCE` against an empty one), so a process started before there is a message cannot be
-/// given it. The first turn such a process would serve therefore still asks for the briefing, and
-/// when there is one it lets the warmed process go and starts one that carries it: no latency is
-/// lost when nothing relevant is known, and nothing relevant is silently dropped when it is.
+/// The briefing is chosen against the message (`brief::of`), so a process started before one cannot
+/// carry it. The first turn it would serve still asks for the briefing and, when there is one, lets
+/// the warmed process go and starts one that carries it.
 static UNBRIEFED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -278,7 +274,7 @@ async fn warm_chat(state: &crate::state::AppState, chat_id: &str) {
     }
 
     let fingerprint = spawn_fingerprint(&answering, None, tool_policy);
-    let request = chat_run_request(
+    let mut request = chat_run_request(
         String::new(),
         Vec::new(),
         env,
@@ -293,6 +289,7 @@ async fn warm_chat(state: &crate::state::AppState, chat_id: &str) {
         cli,
         None,
     );
+    with_devtime_summary(pool, cli, &mut request).await;
     // Nobody is waiting for the session id: the process announces it with its first answer, and the
     // turn that speaks to it records it then.
     let (session_tx, _) = tokio::sync::mpsc::unbounded_channel::<String>();

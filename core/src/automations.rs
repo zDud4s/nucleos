@@ -9,6 +9,7 @@ pub mod ci_incident;
 pub mod ci_watch;
 pub mod dispatch;
 pub mod firings;
+pub mod preconditions;
 #[cfg(test)]
 pub(crate) mod testkit;
 
@@ -37,7 +38,7 @@ impl Default for Automations {
     }
 }
 
-/// The two rules the spec describes, shipped switched off so the owner only has to flip a switch.
+/// The two preset rules, shipped switched off so the owner only has to flip a switch.
 pub fn preset_rules() -> Vec<AutomationRule> {
     vec![
         AutomationRule {

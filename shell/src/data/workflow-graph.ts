@@ -7,11 +7,11 @@ import { keys } from "./keys";
  * A workflow's graph, with this project's overlay painted on it.
  *
  * The núcleo resolves the overlay, not the shell — `core/src/workflows/graph.rs`. A client that
- * applied it itself would be a second implementation of §6.2's rules, and the two would eventually
+ * applied it itself would be a second implementation of the overlay rules, and the two would eventually
  * disagree about which node this project changed, which is the one thing the seal exists to say.
  */
 
-/** Who executes a node. Four, decided by executor, per §6.4. */
+/** Who executes a node. Four, decided by executor. */
 export type NodeKind = "agent" | "command" | "decision" | "fan";
 
 /**
@@ -42,9 +42,9 @@ export interface GraphNode {
   type: NodeKind;
   role: Role;
   label: string;
-  /** Switched off in this project. Still in the graph, drawn dotted — §6.2. */
+  /** Switched off in this project. Still in the graph, drawn dotted. */
   disabled: boolean;
-  /** Whether this project changed anything here. The seal §6.2 makes mandatory. */
+  /** Whether this project changed anything here. The seal is mandatory. */
   overridden: boolean;
   fields: GraphField[];
 }
@@ -65,7 +65,7 @@ export interface WorkflowGraph {
   /**
    * Overrides naming a node the bundle does not have.
    *
-   * §12: `switched off here` ≠ `not in the bundle`. This is the second, and it is the only moment
+   * `switched off here` ≠ `not in the bundle`. This is the second, and it is the only moment
    * somebody learns their override stopped applying.
    */
   orphaned: string[];
@@ -94,10 +94,10 @@ export function useWorkflowGraph(projectId: string, name: string | null) {
 /**
  * Change what this project overrides on one node — or clear it back to inherited.
  *
- * **This is the half of §6.2 that means a project does not have to eject.** Which model runs a
+ * **This is the half of the overlay that means a project does not have to eject.** Which model runs a
  * node, which tool, and whether it runs here at all belong to the project without a copy of
- * anything being taken. Ejecting is for changing the bundle's own content, which is where §6.3's
- * guard lives — a different question with a different answer.
+ * anything being taken. Ejecting is for changing the bundle's own content, which is where the
+ * ejection guard lives — a different question with a different answer.
  *
  * A change with every field empty clears the row, so "go back to what the bundle says" is the same
  * request rather than a second one.

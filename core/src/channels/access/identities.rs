@@ -1,5 +1,4 @@
-//! Identities: list, forget, home conversation and the primary channel (Anexo D D.7, Anexo E
-//! E.3 and E.5).
+//! Identities: list, forget, home conversation and the primary channel.
 //!
 //! The `channel_identities` rows are the only source of "who may talk"; the channel yaml's
 //! `projects` mapping is the second, read-only one. Everything that deletes rows revokes what is no
@@ -86,7 +85,7 @@ pub async fn identity_counts(pool: &SqlitePool, channel: &str) -> sqlx::Result<(
     Ok((senders as u32, conversations as u32))
 }
 
-/// Anexo E, E.5: `identities` ordered by `sender_ref`, each with its `conversations` ordered by
+/// `identities` ordered by `sender_ref`, each with its `conversations` ordered by
 /// `created_at`; `covers_threads` is true for a `Group`; `projects` is the yaml's mapping, read-only.
 #[derive(Debug, serde::Serialize)]
 pub struct IdentitiesReadout {
@@ -195,8 +194,10 @@ type DoomedRow = (String, i64, Option<String>);
 /// One transaction: delete the rows (all of the sender's, or the one `conversation`); the home goes
 /// with its row (`home_cleared`); then revoke what is no longer allowed: pending or leased actions
 /// (`outbox::revoke_unallowed`) and unused button tokens (`tokens::purge_unallowed`) of
-/// conversations no longer covered by a remaining row, by the yaml `projects`, or (conservatively,
-/// there is no `parent` column on the outbox) by a deleted thread whose parent is still paired.
+/// conversations no longer covered by a remaining row, by the yaml `projects`, or (the outbox has
+/// no `parent` column) by a deleted thread whose parent is still paired. Category topics (the yaml
+/// `topics` and the `channel_topics` refs) stay allowed while their chat, the part before the
+/// first `:`, or the ref itself is still paired.
 /// Removing the last identity is allowed.
 pub async fn forget(
     state: &AppState,
@@ -250,11 +251,33 @@ pub async fn forget(
             .fetch_all(&mut *tx)
             .await
             .map_err(ForgetError::Db)?;
-    let projects: Vec<String> = state
+    let (projects, configured_topics): (Vec<String>, Vec<String>) = state
         .channels
         .config(channel)
-        .map(|config| config.projects.into_values().collect())
+        .map(|config| {
+            (
+                config.projects.into_values().collect(),
+                config.topics.into_values().collect(),
+            )
+        })
         .unwrap_or_default();
+    let created_topics: Vec<String> = sqlx::query_scalar(
+        "SELECT conversation_ref FROM channel_topics \
+         WHERE channel = ? AND conversation_ref IS NOT NULL",
+    )
+    .bind(channel)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(ForgetError::Db)?;
+    // A category topic lives as long as its chat is paired.
+    let paired_topics = configured_topics
+        .iter()
+        .chain(&created_topics)
+        .map(String::as_str)
+        .filter(|topic| {
+            let chat = topic.split_once(':').map_or(*topic, |(chat, _)| chat);
+            remaining.iter().any(|kept| kept == chat || kept == topic)
+        });
     // Deleted refs whose parent is still paired stay allowed.
     let still_covered = doomed.iter().filter_map(|(reference, _, parent)| {
         parent
@@ -266,6 +289,7 @@ pub async fn forget(
         .iter()
         .map(String::as_str)
         .chain(still_covered)
+        .chain(paired_topics)
         .collect();
     outbox::revoke_unallowed(&mut tx, channel, &allowed, now)
         .await
@@ -360,7 +384,7 @@ pub async fn set_home(
 }
 
 /// A channel that just gained a home becomes primary when nothing is primary yet, in the caller's
-/// transaction, with its cursors reset exactly as `set_primary` does (E.3). An existing primary is
+/// transaction, with its cursors reset exactly as `set_primary` does. An existing primary is
 /// never replaced. Returns whether it adopted. `channel` must be a compiled manifest id.
 pub(super) async fn adopt_primary_if_unset(
     conn: &mut sqlx::SqliteConnection,
@@ -379,7 +403,7 @@ pub(super) async fn adopt_primary_if_unset(
     Ok(adopted)
 }
 
-/// `PUT /channels/primary {channel}` (E.3). `None` clears it. Asking for the current primary is a
+/// `PUT /channels/primary {channel}`. `None` clears it. Asking for the current primary is a
 /// no-op (`reseeded: false`); an id that is not a compiled kind is `UnknownChannel`; a channel
 /// without a home is `NoHomeConversation`.
 pub async fn set_primary(
@@ -760,6 +784,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forget_keeps_category_topics_only_while_their_chat_is_paired() {
+        let st = state().await;
+        let pool = &st.pool;
+        seed(
+            pool,
+            "1",
+            None,
+            "g1",
+            "group",
+            None,
+            false,
+            "2026-10-12T09:00:00Z",
+        )
+        .await;
+        seed(
+            pool,
+            "2",
+            None,
+            "c2",
+            "private",
+            None,
+            false,
+            "2026-10-12T09:02:00Z",
+        )
+        .await;
+        let mut config = registry::ChannelConfig::default();
+        config
+            .topics
+            .insert("falhas".to_string(), "g1:3".to_string());
+        st.channels
+            .configs
+            .write()
+            .unwrap()
+            .insert("telegram", config);
+        sqlx::query(
+            "INSERT INTO channel_topics \
+             (channel, category, conversation_ref, name, state, created_at) \
+             VALUES ('telegram', 'trabalho', 'g1:4', 'x', 'active', '2026-10-12T09:00:00Z')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let manual = outbox_row(pool, "g1:3").await;
+        let created = outbox_row(pool, "g1:4").await;
+        token(pool, "t-manual", "g1:3").await;
+        token(pool, "t-created", "g1:4").await;
+
+        forget(&st, "telegram", "2", None).await.unwrap();
+        assert_eq!(outbox_state(pool, manual).await.0, "pending");
+        assert_eq!(outbox_state(pool, created).await.0, "pending");
+        assert_eq!(token_count(pool).await, 2);
+
+        forget(&st, "telegram", "1", None).await.unwrap();
+        let revoked = ("failed".to_string(), Some("revoked".to_string()));
+        assert_eq!(outbox_state(pool, manual).await, revoked);
+        assert_eq!(outbox_state(pool, created).await, revoked);
+        assert_eq!(token_count(pool).await, 0);
+    }
+
+    #[tokio::test]
     async fn forgetting_the_last_identity_is_allowed() {
         let st = state().await;
         let pool = &st.pool;
@@ -1100,7 +1184,7 @@ mod tests {
         .unwrap();
         assert_eq!(cursor, old, "the cursor sits at the newest line");
 
-        // Asking again is the no-op of E.3: no second reseed.
+        // Asking again is a no-op: no second reseed.
         let again = set_primary(&st, Some("telegram")).await.unwrap();
         assert_eq!((again.primary, again.reseeded), (Some("telegram"), false));
     }

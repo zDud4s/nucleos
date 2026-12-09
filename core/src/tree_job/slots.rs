@@ -1,0 +1,547 @@
+//! Whether a new branch may start: the branches that hold a slot, the per-tree and project-wide caps
+//! (`tree:` of `speed.yaml`), the disk the live branches still have to grow into and the overlap of
+//! its paths with other branches.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path as FsPath;
+
+use serde_json::Value;
+
+use crate::execution::admission::AdmissionBook;
+use crate::execution::concurrency::LIVE_RUN_STATUSES;
+use crate::tree_job::budget::{Admission, check_admission, layer_cost_gb};
+use crate::tree_job::engine::overlapping_branch;
+use crate::tree_job::http::DOCS_LAYER;
+use crate::tree_job::model::{Branch, Manifest, TERMINAL_STATES};
+use crate::tree_job::root::ROOT_BRANCH;
+use crate::tree_job::store;
+
+/// The states of a branch that hold a slot and grow on disk.
+/// `queued` and `parked` are not among them.
+pub(super) const LIVE_STATES: [&str; 7] = [
+    "open",
+    "building",
+    "gating",
+    "green",
+    "red",
+    "reviewing",
+    "fixing",
+];
+/// The live states whose build output can still grow. `green` and `reviewing` have already built and
+/// only wait on a reviewer, so they reserve no disk for growth.
+const GROWING_STATES: [&str; 5] = ["open", "building", "gating", "red", "fixing"];
+/// The states in which a leaf really consumes build/test capacity. `green`, `red`, `reviewing` and
+/// `open` wait on a reviewer or an owner and hold no CPU, so they take no global slot.
+const ACTIVE_STATES: [&str; 3] = ["building", "gating", "fixing"];
+/// How long an opened branch with no node bound yet holds a slot. The binding follows the open at
+/// once; the limit keeps a start that died between the two from holding the slot for ever.
+const RESERVATION_MINUTES: i64 = 10;
+/// `Branch::extra` key of the moment `open_branch` took a code branch's slot.
+pub(super) const SLOT_RESERVED_KEY: &str = "slot_reserved_at";
+/// Held, process-wide, over a project-cap check and the write that makes the winner count, so two
+/// trees cannot take the same free slot. The innermost lock: taken after the job lock (and after the
+/// pending-start replay lock), and nothing else is locked while it is held.
+pub(super) static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The defaults of `tree:` in `speed.yaml`, used when a project has no config.
+const DEFAULT_FLOOR_GB: f64 = 15.0;
+const DEFAULT_MAX_LIVE_BRANCHES: usize = 4;
+/// The heavy broker's target slots: the project-wide default for live leaves over all trees.
+const DEFAULT_MAX_LIVE_BRANCHES_GLOBAL: usize = 4;
+/// Live leaves allowed across the project's VIP trees (`tree.max_live_vip`).
+pub(crate) const DEFAULT_MAX_LIVE_VIP: usize = 4;
+/// The manifest key a VIP (priority) launch is stored under.
+pub(crate) const PRIORITY_KEY: &str = "priority";
+
+/// Whether the tree of `manifest` was launched with `priority: true`: it starts ahead of every other
+/// tree and counts against its own cap (`tree.max_live_vip`), not the shared ones.
+pub(crate) fn is_vip(manifest: &Manifest) -> bool {
+    manifest
+        .extra
+        .get(PRIORITY_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// `tree.max_live_vip` of a `speed.yaml` text, else [`DEFAULT_MAX_LIVE_VIP`]. A zero keeps the default.
+pub(crate) fn vip_cap_from_yaml(text: &str) -> usize {
+    serde_yaml::from_str::<serde_yaml::Value>(text)
+        .ok()
+        .as_ref()
+        .and_then(|doc| doc.get("tree"))
+        .and_then(|tree| tree.get("max_live_vip"))
+        .and_then(serde_yaml::Value::as_u64)
+        .and_then(|cap| usize::try_from(cap).ok())
+        .filter(|cap| *cap > 0)
+        .unwrap_or(DEFAULT_MAX_LIVE_VIP)
+}
+
+/// The project-wide cap on live leaves of VIP trees (`tree.max_live_vip`).
+pub(crate) fn vip_cap(project_root: &str) -> usize {
+    std::fs::read_to_string(FsPath::new(project_root).join(".nucleos/workflow/speed.yaml"))
+        .map(|text| vip_cap_from_yaml(&text))
+        .unwrap_or(DEFAULT_MAX_LIVE_VIP)
+}
+
+pub(super) fn live_code_branches(manifest: &Manifest) -> impl Iterator<Item = &Branch> {
+    manifest
+        .branches
+        .values()
+        .filter(|branch| branch.layer != DOCS_LAYER && LIVE_STATES.contains(&branch.state.as_str()))
+}
+
+/// Decides whether a new branch of `layer` may start. Growth first: every live code branch that can
+/// still grow (`GROWING_STATES`) will grow to its layer's cost, so what it has yet to take is subtracted from the free disk
+/// (an absent size counts as 0). Then the cap on live branches, then [`check_admission`]. The root
+/// branch only plans and delegates, so it is charged no growth, though it still takes a slot.
+pub fn branch_admission(
+    book: &AdmissionBook,
+    manifest: &Manifest,
+    layer: &str,
+    free_disk_gb: f64,
+    floor_gb: f64,
+    max_live_branches: usize,
+    live_sizes_gb: &BTreeMap<String, f64>,
+) -> Admission {
+    if layer == DOCS_LAYER {
+        return check_admission(book, manifest, layer, free_disk_gb, floor_gb);
+    }
+    let growth_gb: f64 = live_code_branches(manifest)
+        .filter(|branch| branch.name != ROOT_BRANCH)
+        .filter(|branch| GROWING_STATES.contains(&branch.state.as_str()))
+        .map(|branch| {
+            let size = live_sizes_gb.get(&branch.name).copied().unwrap_or(0.0);
+            (layer_cost_gb(manifest, &branch.layer) - size).max(0.0)
+        })
+        .sum();
+    // A branch whose gate waits out a load backoff runs nothing, for hours at most: it still grows
+    // on disk (counted above) but holds no slot, or a gate re-measuring under load starves every
+    // other start.
+    // An orchestrator that only waits on its children holds no slot either, or its own queued
+    // child would wait on it for ever. The root's children name no parent, so it waits as soon
+    // as the tree holds any unfinished branch or pending start besides it.
+    let waiting = waiting_parents(manifest);
+    let root_waits = manifest.branches.values().any(|branch| {
+        branch.name != ROOT_BRANCH && !TERMINAL_STATES.contains(&branch.state.as_str())
+    }) || pending_records(manifest).next().is_some();
+    let live = live_code_branches(manifest)
+        .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
+        .filter(|branch| !waiting.contains(branch.name.as_str()))
+        .filter(|branch| !(branch.name == ROOT_BRANCH && root_waits))
+        .count();
+    let mut reasons = Vec::new();
+    let capped = live >= max_live_branches;
+    if capped {
+        reasons.push(format!(
+            "max_live_branches: {live} branches are live, the limit is {max_live_branches}"
+        ));
+    }
+    let checked = check_admission(book, manifest, layer, free_disk_gb - growth_gb, floor_gb);
+    let disk_only = checked.disk_only && !capped;
+    let waitable = capped || checked.waitable; // a sibling that ends frees the cap
+    reasons.extend(checked.reasons);
+    if !reasons.is_empty() && growth_gb > 0.0 {
+        reasons.push(format!(
+            "{growth_gb:.1} GB is still to grow on the live branches and was counted against the disk"
+        ));
+    }
+    Admission {
+        admit: reasons.is_empty(),
+        cost_gb: checked.cost_gb,
+        reasons,
+        disk_only,
+        waitable,
+    }
+}
+
+/// The first branch, by name, outside the new branch's base chain that still holds paths
+/// overlapping `paths`. The chain is the base, its base, and so on, and is cut where a name repeats
+/// or names no branch. The `parent` and its ancestors are exempt the same way: a child works inside
+/// its parent's paths. It is filtered out before the search, since `overlapping_branch` answers
+/// only the first overlap by name and that one may belong to the chain.
+pub fn overlap_outside_base_chain(
+    manifest: &Manifest,
+    paths: &[String],
+    base: Option<&str>,
+    parent: Option<&str>,
+) -> Option<String> {
+    let mut chain = BTreeSet::new();
+    let mut exempt = BTreeSet::new();
+    if let Some(parent) = parent {
+        exempt.insert(parent);
+        for name in super::nesting::ancestors(manifest, parent) {
+            if let Some((key, _)) = manifest.branches.get_key_value(&name) {
+                exempt.insert(key.as_str());
+            }
+        }
+    }
+    let mut next = base;
+    while let Some(name) = next {
+        let Some(branch) = manifest.branches.get(name) else {
+            break;
+        };
+        if !chain.insert(name) {
+            break;
+        }
+        next = branch.base.as_deref();
+    }
+    let mut rest = manifest.clone();
+    rest.branches
+        .retain(|name, _| !chain.contains(name.as_str()) && !exempt.contains(name.as_str()));
+    overlapping_branch(&rest, paths)
+}
+
+/// `tree.floor_gb` and `tree.max_live_branches` of the project's `speed.yaml`, else the defaults.
+/// With `tree.max_live_branches_mode: auto` the configured cap is the floor of the auto value the
+/// daemon keeps (`capacity_auto::speed`); `floor_gb` keeps blocking in either mode.
+pub(super) fn tree_limits(project_root: &str) -> (f64, usize) {
+    let text =
+        std::fs::read_to_string(FsPath::new(project_root).join(".nucleos/workflow/speed.yaml"))
+            .unwrap_or_default();
+    let (floor, cap) = limits_from_yaml(&text);
+    let cap =
+        crate::execution::capacity_auto::speed::live_branches_in_mode(&text, project_root, cap);
+    (floor, cap)
+}
+
+/// [`tree_limits`] of a `speed.yaml` text as configured (mode `fixed`): a missing or unreadable
+/// value keeps its default.
+pub(crate) fn limits_from_yaml(text: &str) -> (f64, usize) {
+    let doc = serde_yaml::from_str::<serde_yaml::Value>(text).ok();
+    let tree = doc.as_ref().and_then(|doc| doc.get("tree"));
+    let floor = tree
+        .and_then(|tree| tree.get("floor_gb"))
+        .and_then(serde_yaml::Value::as_f64)
+        .unwrap_or(DEFAULT_FLOOR_GB);
+    let cap = tree
+        .and_then(|tree| tree.get("max_live_branches"))
+        .and_then(serde_yaml::Value::as_u64)
+        .and_then(|cap| usize::try_from(cap).ok())
+        .unwrap_or(DEFAULT_MAX_LIVE_BRANCHES);
+    (floor, cap)
+}
+
+/// `tree.max_live_branches_global` of a `speed.yaml` text, else the default.
+pub(super) fn global_cap_from_yaml(text: &str) -> usize {
+    serde_yaml::from_str::<serde_yaml::Value>(text)
+        .ok()
+        .as_ref()
+        .and_then(|doc| doc.get("tree"))
+        .and_then(|tree| tree.get("max_live_branches_global"))
+        .and_then(serde_yaml::Value::as_u64)
+        .and_then(|cap| usize::try_from(cap).ok())
+        .unwrap_or(DEFAULT_MAX_LIVE_BRANCHES_GLOBAL)
+}
+
+/// The project-wide cap on live leaves across all its trees (`tree.max_live_branches_global`).
+pub(crate) fn global_cap(project_root: &str) -> usize {
+    std::fs::read_to_string(FsPath::new(project_root).join(".nucleos/workflow/speed.yaml"))
+        .map(|text| global_cap_from_yaml(&text))
+        .unwrap_or(DEFAULT_MAX_LIVE_BRANCHES_GLOBAL)
+}
+
+/// The records of the starts waiting in `manifest`.
+fn pending_records(manifest: &Manifest) -> impl Iterator<Item = &Value> {
+    manifest
+        .extra
+        .get("pending_starts")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|pending| pending.values())
+}
+
+/// The parents of any non-terminal branch (queued children included) or of a pending start: they
+/// are orchestrators waiting on children, whatever their own state.
+fn waiting_parents(manifest: &Manifest) -> BTreeSet<&str> {
+    manifest
+        .branches
+        .values()
+        .filter(|branch| !TERMINAL_STATES.contains(&branch.state.as_str()))
+        .filter_map(|branch| branch.parent.as_deref())
+        .chain(pending_records(manifest).filter_map(|record| record["parent"].as_str()))
+        .collect()
+}
+
+/// Live leaves of `manifest` that hold a slot: the root only plans and delegates, so it is not a
+/// leaf, an orchestrator that only waits for its live children builds nothing (counting it would
+/// deadlock a nested tree), and a gate waiting out a load backoff runs nothing. A just-opened branch
+/// still waiting for its node is [`reserved`] and holds its slot. Whether a candidate really
+/// consumes anything is [`consumes_capacity`]. Both project caps count with this.
+pub(crate) fn slot_candidates(manifest: &Manifest) -> Vec<&Branch> {
+    let parents = waiting_parents(manifest);
+    live_code_branches(manifest)
+        .filter(|branch| ACTIVE_STATES.contains(&branch.state.as_str()) || reserved(branch))
+        .filter(|branch| branch.name != ROOT_BRANCH)
+        .filter(|branch| !parents.contains(branch.name.as_str()))
+        .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
+        .collect()
+}
+
+/// [`slot_candidates`] counted, with no look at the database. The per-tree and sync counts use this.
+pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
+    slot_candidates(manifest).len()
+}
+
+/// The [`slot_candidates`] of `manifest` that really [consume capacity](consumes_capacity). Every
+/// project-wide count (`max_live_branches_global`, `max_live_vip`, `max_live_leaves`) sums this.
+///
+/// The future is boxed and type-erased on purpose: it is awaited deep inside the background
+/// task's future, and its nested type there overflowed rustc's query depth limit (#748).
+pub(crate) fn consuming_leaves<'a>(
+    pool: &'a sqlx::SqlitePool,
+    manifest: &'a Manifest,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + 'a>> {
+    Box::pin(async move {
+        let mut live = 0;
+        for branch in slot_candidates(manifest) {
+            if consumes_capacity(pool, branch).await {
+                live += 1;
+            }
+        }
+        live
+    })
+}
+
+/// Whether a candidate leaf really consumes build/test capacity: its node has a live run, or a gate
+/// ticket of it is still in flight. A leaf in an active state with neither (its run ended and
+/// nothing relaunched it yet, e.g. after the run-rate cap refused a relaunch) takes no global slot,
+/// else a stuck tree would starve every other start. A leaf with no node yet is mid-open and
+/// counts, unless its slot reservation is older than [`RESERVATION_MINUTES`] (a start that died
+/// before binding its node); a storage error counts as nothing, as the cap is a throttle.
+async fn consumes_capacity(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
+    let Some(node_id) = branch.node_id.as_deref() else {
+        return !reservation_expired(branch);
+    };
+    node_has_live_run(pool, node_id).await || gate_in_flight(pool, branch).await
+}
+
+/// Whether `branch` carries a slot reservation older than [`RESERVATION_MINUTES`]. A branch with no
+/// readable reservation has not expired (the manifest predates the key).
+fn reservation_expired(branch: &Branch) -> bool {
+    branch
+        .extra
+        .get(SLOT_RESERVED_KEY)
+        .and_then(Value::as_str)
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .is_some_and(|at| {
+            chrono::Utc::now().signed_duration_since(at)
+                >= chrono::Duration::minutes(RESERVATION_MINUTES)
+        })
+}
+
+/// How long a `queued` run counts as live. Startup recovery leaves `queued` rows alone, so a run
+/// whose spawn died with the daemon would otherwise hold its leaf's slot for ever.
+const QUEUED_RUN_GRACE_MINUTES: i64 = 30;
+
+/// Whether the current run of work node `node_id` is live: `running`, `awaiting_approval`, or
+/// `queued` for less than [`QUEUED_RUN_GRACE_MINUTES`] (an unreadable creation time counts).
+async fn node_has_live_run(pool: &sqlx::SqlitePool, node_id: &str) -> bool {
+    let run_id: Option<String> =
+        sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ? AND run_id IS NOT NULL")
+            .bind(node_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some(run_id) = run_id.and_then(|text| text.parse::<i64>().ok()) else {
+        return false;
+    };
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT status, created_at FROM runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some((status, created_at)) = row else {
+        return false;
+    };
+    if status == "queued" {
+        return !created_at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| {
+                chrono::Utc::now().signed_duration_since(at)
+                    >= chrono::Duration::minutes(QUEUED_RUN_GRACE_MINUTES)
+            });
+    }
+    LIVE_RUN_STATUSES.contains(&status.as_str())
+}
+
+/// Whether any verify ticket the branch's gate holds exists, is not done yet and has a unit
+/// running: a ticket whose units are all still queued in the broker runs nothing, so it holds no
+/// slot (it may queue for hours and would fill the cap while nothing starts), and neither does one
+/// with nothing queued or running (its units vanished or were never planned), which no run would
+/// ever finish.
+async fn gate_in_flight(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
+    for key in super::gate::TICKET_KEYS {
+        let Some(id) = branch
+            .extra
+            .get(key)
+            .and_then(|held| held.get("ticket"))
+            .and_then(Value::as_i64)
+        else {
+            continue;
+        };
+        // Read-only: classifying would let a mere count inherit results.
+        if let Ok(Some((ticket, _))) = crate::verify::read_ticket_with(pool, None, id, false).await
+            && !ticket.done
+            && !ticket.progress.running.is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `branch` was just opened and still waits for its node: its slot is already taken.
+fn reserved(branch: &Branch) -> bool {
+    branch.state == "open"
+        && branch.node_id.is_none()
+        && branch
+            .extra
+            .get(SLOT_RESERVED_KEY)
+            .and_then(Value::as_str)
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| {
+                chrono::Utc::now().signed_duration_since(at)
+                    < chrono::Duration::minutes(RESERVATION_MINUTES)
+            })
+}
+
+/// A project root for comparison: forward slashes, no trailing slash, ASCII-lowercase on Windows.
+pub(crate) fn normalize_root(root: &str) -> String {
+    let text = root.replace('\\', "/");
+    let text = text.trim_end_matches('/');
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Slot-holding live branches over every unfinished tree of `project_root`. When the jobs cannot
+/// be listed the project counts as full (the cap itself), so a store fault never lets leaves past
+/// the limit.
+pub(crate) async fn project_live_branches(pool: &sqlx::SqlitePool, project_root: &str) -> usize {
+    project_live_scoped(pool, project_root, false).await
+}
+
+/// [`project_live_branches`] over the VIP trees only.
+pub(crate) async fn project_live_vip_branches(
+    pool: &sqlx::SqlitePool,
+    project_root: &str,
+) -> usize {
+    project_live_scoped(pool, project_root, true).await
+}
+
+async fn project_live_scoped(pool: &sqlx::SqlitePool, project_root: &str, only_vip: bool) -> usize {
+    // A manifest keeps its root with forward slashes (`Manifest::new`); a caller may hold a native
+    // Windows path.
+    let wanted = normalize_root(project_root);
+    let jobs = match store::list_non_terminal(pool).await {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            tracing::warn!(%error, "cannot count live branches; the project counts as full");
+            return if only_vip {
+                vip_cap(project_root)
+            } else {
+                global_cap(project_root)
+            };
+        }
+    };
+    let mut live = 0;
+    for job in jobs
+        .iter()
+        .filter(|job| normalize_root(&job.manifest.project_root) == wanted)
+        .filter(|job| !only_vip || is_vip(&job.manifest))
+    {
+        live += consuming_leaves(pool, &job.manifest).await;
+    }
+    live
+}
+
+/// Whether the project already runs `cap` or more leaves.
+pub(crate) fn global_cap_reached(project_live: usize, cap: usize) -> bool {
+    project_live >= cap
+}
+
+/// Whether `worktree` is the checkout of a branch of a live VIP tree. Fails open (`false`) on a
+/// storage error: a unit that is wrongly not VIP only waits its turn.
+pub(crate) async fn worktree_is_vip(pool: &sqlx::SqlitePool, worktree: &str) -> bool {
+    let wanted = normalize_root(worktree);
+    let Ok(jobs) = store::list_non_terminal(pool).await else {
+        return false;
+    };
+    jobs.iter().filter(|job| is_vip(&job.manifest)).any(|job| {
+        job.manifest.branches.values().any(|branch| {
+            branch
+                .worktree
+                .as_deref()
+                .is_some_and(|path| normalize_root(path) == wanted)
+        })
+    })
+}
+
+/// Adds the project-wide cap to an admission: at the cap a code branch is refused with a reason
+/// that starts with `max_live_branches_global`. It is a wait: a leaf of any tree that ends
+/// frees it, unless something else already refused it for good. A docs branch takes
+/// no slot and is untouched.
+// A caller that acts on the verdict holds `ADMISSION` from the count to the write.
+pub fn apply_global_cap(
+    admission: Admission,
+    layer: &str,
+    project_live: usize,
+    cap: usize,
+) -> Admission {
+    apply_cap(
+        admission,
+        layer,
+        project_live,
+        cap,
+        "max_live_branches_global",
+    )
+}
+
+/// The VIP counterpart of [`apply_global_cap`]: `vip_live` counts only VIP leaves and `cap` is
+/// `tree.max_live_vip`; the refusal starts with `max_live_vip`.
+pub fn apply_vip_cap(admission: Admission, layer: &str, vip_live: usize, cap: usize) -> Admission {
+    apply_cap(admission, layer, vip_live, cap, "max_live_vip")
+}
+
+/// Applies the project-wide cap that fits `manifest`: the shared one, or for a VIP tree the VIP one.
+pub(crate) async fn apply_project_cap(
+    pool: &sqlx::SqlitePool,
+    manifest: &Manifest,
+    admission: Admission,
+    layer: &str,
+) -> Admission {
+    let root = &manifest.project_root;
+    if is_vip(manifest) {
+        let live = project_live_vip_branches(pool, root).await;
+        apply_vip_cap(admission, layer, live, vip_cap(root))
+    } else {
+        let live = project_live_branches(pool, root).await;
+        apply_global_cap(admission, layer, live, global_cap(root))
+    }
+}
+
+fn apply_cap(
+    mut admission: Admission,
+    layer: &str,
+    project_live: usize,
+    cap: usize,
+    label: &str,
+) -> Admission {
+    if layer == DOCS_LAYER || !global_cap_reached(project_live, cap) {
+        return admission;
+    }
+    // A refusal that was already not waitable stays so.
+    admission.waitable = admission.admit || admission.waitable;
+    admission.admit = false;
+    admission.disk_only = false;
+    admission.reasons.insert(
+        0,
+        format!("{label}: {project_live} leaves are live in the project, the limit is {cap}"),
+    );
+    admission
+}

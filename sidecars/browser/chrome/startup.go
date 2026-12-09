@@ -31,10 +31,10 @@ var startupWindowWait = 15 * time.Second
 // # The race
 //
 // Over the DevTools pipe the browser answers its first command long before it has built its startup
-// window (a debugging port used to make Start wait for that, by accident). A tab created in the gap
-// shows up as a target and never loads. And even after the window exists, a tab created in the first
-// moments of its life can be lost without any error. So a tab is created only once the browser's own
-// first page has reported its state, and a tab that then reports nothing is closed and made again.
+// window. A tab created in the gap shows up as a target and never loads, and even after the window
+// exists a tab created in its first moments can be lost without any error. So a tab is created only
+// once the browser's own first page has reported its state, and a tab that then reports nothing is
+// closed and made again.
 type tabWatch struct {
 	// up closes when the browser's own startup page first reports its state (targetInfoChanged for a
 	// page). Merely being created is not enough: measured, a tab made right after that still loses the

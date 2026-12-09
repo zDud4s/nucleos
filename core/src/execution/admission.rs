@@ -7,16 +7,9 @@
 //! when the machine is full. Verify units take from the same pool (`try_take_verify`) and, when
 //! one is starved, hold new run grants back (`set_verify_demand`).
 //!
-//! Why it lives in memory. A grant describes a process that is alive right now; after a restart
-//! every such process is gone or unknown, so a persisted grant could only be wrong. `sweep` is the
-//! backstop for the rest: it frees grants of dead runs, grants older than their ttl, and waiters
-//! nobody has polled for a minute.
-//!
-//! Why it fails open. The book exists to protect the machine, never to stop work: a missing book,
-//! a disabled one, a wait past `max_wait` and a poisoned lock all let the command through. The
-//! worst outcome of a bug here is the load the machine had before the book existed.
-//!
-//! Time is `tokio::time::Instant`, so tests can pause and advance the clock.
+//! In memory only, since a grant describes a live process. It fails open: a missing or disabled
+//! book, a wait past `max_wait` and a poisoned lock all let the command through. Time is
+//! `tokio::time::Instant`, so tests can pause the clock.
 
 pub mod heavy;
 pub use heavy::weight_of_call;
@@ -397,7 +390,11 @@ impl AdmissionBook {
         }
         let now = Instant::now();
         let mut inner = self.lock();
-        if inner.used() + weight > self.capacity {
+        // Verify may not take the last `run_reserve` units: a run or branch start needs one to
+        // begin.
+        let ceiling = self.capacity - self.run_reserve();
+        let weight = weight.min(ceiling);
+        if inner.used() + weight > ceiling {
             return None;
         }
         let id = inner.next_verify_id;
@@ -424,6 +421,12 @@ impl AdmissionBook {
         inner.grants.remove(index);
         inner.pump(self.capacity, now);
         self.announce(&inner, true);
+    }
+
+    /// Units verify grants cannot take, kept for run and branch starts: one, or none when the book
+    /// has a single unit (verify would never run).
+    pub fn run_reserve(&self) -> u32 {
+        u32::from(self.capacity > 1)
     }
 
     /// The book's total capacity in units.
@@ -762,14 +765,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn verify_takes_ignore_run_waiters_and_demand_holds_runs_back() {
-        let book = book(2);
-        assert!(is_granted(&book.request(1, "a", 1)));
-        assert!(is_waiting(&book.request(2, "b", 2)));
-        // The run waiter at the head wants two units; a verify unit that fits is not behind it.
+        let book = book(4);
+        assert!(is_granted(&book.request(1, "a", 2)));
+        assert!(is_waiting(&book.request(2, "b", 3)));
+        // The run waiter at the head wants three units; a verify unit that fits is not behind it.
         let grant = book.try_take_verify(1).expect("one unit is free");
-        assert_eq!(book.free(), 0);
+        assert_eq!(book.free(), 1);
         let snapshot = book.snapshot();
-        assert_eq!(snapshot.used, 2);
+        assert_eq!(snapshot.used, 3);
         assert!(
             snapshot
                 .holders
@@ -779,7 +782,7 @@ mod tests {
         drop(grant);
         assert_eq!(
             book.free(),
-            1,
+            2,
             "dropping a verify grant gives its weight back"
         );
 
@@ -794,6 +797,40 @@ mod tests {
         assert_eq!(book.free(), 1);
         book.set_verify_demand(false);
         assert!(is_granted(&book.request(1, "a", 1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn verify_grants_cannot_take_the_unit_reserved_for_run_starts() {
+        let book = book(3);
+        assert_eq!(book.run_reserve(), 1);
+        let first = book.try_take_verify(1).expect("room");
+        let second = book.try_take_verify(1).expect("room up to the reserve");
+        assert!(
+            book.try_take_verify(1).is_none(),
+            "the last unit is kept for a start"
+        );
+        assert_eq!(book.free(), 1);
+        assert!(
+            is_granted(&book.request(1, "a", 1)),
+            "a run takes the reserve"
+        );
+        drop((first, second));
+        assert!(
+            book.try_take_verify(1).is_some(),
+            "verify resumes once units free up"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_oversized_verify_weight_takes_all_but_the_reserve() {
+        let book = book(4);
+        let grant = book.try_take_verify(99).expect("clamped below the reserve");
+        assert_eq!(book.free(), 1);
+        drop(grant);
+        // A one-unit book has no reserve, or verify would never run there.
+        let single = book_of(1);
+        assert_eq!(single.run_reserve(), 0);
+        assert!(single.try_take_verify(1).is_some());
     }
 
     #[tokio::test(start_paused = true)]

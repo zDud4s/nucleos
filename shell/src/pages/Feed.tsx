@@ -32,8 +32,7 @@ import {
   type FeedFilters,
   type FeedSeen,
 } from "../data/feed";
-import { buildSequences, type FeedSequence } from "../lib/sequences";
-import { feedGravityCounts } from "../ui/lanes";
+import { buildSequences, sequenceGravityCounts, type FeedSequence } from "../lib/sequences";
 import { clockText } from "../lib/when";
 import {
   QUIET_GAP,
@@ -78,7 +77,7 @@ import "./feed.css";
  * The feed: everything the núcleo did, drawn on the time it did it, with every line one gesture
  * away.
  *
- * Design §6.19 — *a feed entry **is** a notification*. There is no second channel and no toast:
+ * *A feed entry **is** a notification*. There is no second channel and no toast:
  * this page and the drawer beside it are where a line goes. So the page answers the question a
  * person opens it with — *is everything fine since I looked?* — before it offers the record.
  *
@@ -95,10 +94,10 @@ import "./feed.css";
  * front of you — marks through the newest line the page actually showed. A search is a question
  * about the past and moves nothing.
  *
- * The filters still live in the **route**, like the run index's, and a search still freezes the
+ * The filters live in the **route**, like the run index's, and a search freezes the
  * page: with any of `q` / `kind` / `since` / `until` / `limit` set the núcleo is answering about
  * the past, the poll stops, and the page says so. `project` narrows the live view
- * without freezing it, as it always did.
+ * without freezing it.
  */
 
 /** The seven filters, as the route spells them. */
@@ -399,7 +398,7 @@ export function Feed() {
 
   const now = useFeedNow(searching ? found.data : timeline.data);
   const lookedAt = lookedAtOf(snapshot);
-  const counts = feedGravityCounts(entries);
+  const counts = sequenceGravityCounts(sequences);
 
   const headline = searching
     ? searchHeadline(found.data, filters)
@@ -614,11 +613,9 @@ function searchHeadline(rows: FeedEntry[] | undefined, filters: FeedFilters): st
  * They open by themselves when the route already carries one, so a shared link never hides the
  * filter that shaped it.
  *
- * Every field commits together, on Enter or on "Apply", and nothing commits on change. This was
- * a split (typed fields on submit, chosen ones on change) and the split was the defect: a
- * `datetime-local` fires `onChange` as soon as any segment completes, so the page froze and
- * navigated half-way through typing a date, while the button beside it ignored those same
- * fields. One model: the form is read whole.
+ * Every field commits together, on Enter or on "Apply", and nothing commits on change:
+ * a `datetime-local` fires `onChange` as soon as any segment completes, so the page
+ * would navigate half-way through typing a date. The form is read whole.
  *
  * The form is `display: contents`, so the field sits in the toolbar's row and the panel opens
  * across the whole width under it — while every control is still one form, submitted together.
@@ -1361,14 +1358,12 @@ function shortKindLabel(kind: string): string {
  * about feed kinds specifically — so it stays with the slice that owns them
  * rather than moving into `ui/`.
  *
- * **A badge does not restate its row.** It survived the 2026-09-09 critique, which saw twelve
- * pills over twelve sentences saying the same thing, and the reason is that the restatement was
- * the FIXTURE's: its summaries had been written from these labels, while the núcleo writes ids,
- * paths and branches (`worktree.rs:1327`, `vcs.rs:2475`, `job.rs:4522`). With the fixture in the
- * núcleo's shapes the pill carries the one thing the sentence does not — the class, which is also
- * this page's filter facet (`FEED_KIND_NAMES` feeds the `kind` datalist) and the only carrier of
- * the tone that separates "went wrong" from "happened". `preview/fixtures.test.ts` holds the rule
- * as a property: no fixture row's summary may equal its badge's label.
+ * **A badge does not restate its row.** The núcleo writes ids, paths and branches
+ * in summaries, so the pill carries the one thing the sentence does not — the class,
+ * which is also this page's filter facet (`FEED_KIND_NAMES` feeds the `kind`
+ * datalist) and the only carrier of the tone that separates "went wrong" from
+ * "happened". `preview/fixtures.test.ts` holds the rule as a property: no fixture
+ * row's summary may equal its badge's label.
  */
 export function KindBadge({ kind, short }: { kind: string; short?: boolean }) {
   const reading = readFeedKind(kind);

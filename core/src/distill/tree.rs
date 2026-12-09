@@ -1,4 +1,4 @@
-//! Tree and land causes of the distiller (spec 2026-11-16-memoria-agentes-captura, F1): how a
+//! Tree and land causes of the distiller: how a
 //! finished tree, an answered tree decision, a recovered branch and a land of a branch nobody owns
 //! reach `distill_queue`, plus the pre-filter and the volume caps that keep the model calls few.
 
@@ -130,6 +130,74 @@ async fn tree_project(pool: &SqlitePool, tree_id: &str) -> sqlx::Result<Option<S
     Ok(project.flatten().filter(|project| !project.is_empty()))
 }
 
+/// Marker a coalesced row keeps in `error`: closed `done`, never read, never counted.
+pub(super) const COALESCED_NOTE: &str = "coalesced: superseded by row";
+
+/// One queue item per tree: when a `pending` row of the same project and tree exists, carry the
+/// newest cause and payload on it (it keeps its place in the queue) instead of inserting a second.
+/// `true` when such a row took the cause. A `running` row is past its gather, so it does not count.
+async fn coalesce_into_pending(
+    pool: &SqlitePool,
+    project: &str,
+    tree_id: &str,
+    cause: Cause,
+    node_id: Option<&str>,
+    decision_id: Option<&str>,
+) -> sqlx::Result<bool> {
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT MIN(id) FROM distill_queue
+          WHERE project_id = ? AND tree_id = ? AND status = ?",
+    )
+    .bind(project)
+    .bind(tree_id)
+    .bind(STATUS_PENDING)
+    .fetch_one(pool)
+    .await?;
+    let Some(id) = existing else {
+        return Ok(false);
+    };
+    // OR IGNORE: a unique-key clash with an older closed row leaves the pending row as it was.
+    sqlx::query(
+        "UPDATE OR IGNORE distill_queue SET cause = ?, node_id = ?, decision_id = ?
+          WHERE id = ? AND status = ?",
+    )
+    .bind(cause.as_str())
+    .bind(node_id)
+    .bind(decision_id)
+    .bind(id)
+    .bind(STATUS_PENDING)
+    .execute(pool)
+    .await?;
+    Ok(true)
+}
+
+/// Close the other `pending` rows of the claimed row's tree as coalesced. They are not processed
+/// and, closed with a note, count toward neither the tree cap nor the model-call cap. Returns how
+/// many were closed; rows without a tree close nothing.
+pub(super) async fn close_coalesced(
+    pool: &SqlitePool,
+    row: &super::QueueRow,
+    now: DateTime<Utc>,
+) -> sqlx::Result<u64> {
+    let Some(tree_id) = row.tree_id.as_deref() else {
+        return Ok(0);
+    };
+    let closed = sqlx::query(
+        "UPDATE distill_queue SET status = ?, finished_at = ?, error = ?
+          WHERE project_id = ? AND tree_id = ? AND id <> ? AND status = ?",
+    )
+    .bind(super::STATUS_DONE)
+    .bind(now.to_rfc3339())
+    .bind(format!("{COALESCED_NOTE} {}", row.id))
+    .bind(&row.project_id)
+    .bind(tree_id)
+    .bind(row.id)
+    .bind(STATUS_PENDING)
+    .execute(pool)
+    .await?;
+    Ok(closed.rows_affected())
+}
+
 /// Queue a finished tree once. `true` when a row was inserted.
 pub async fn enqueue_tree_end_in(pool: &SqlitePool, tree_id: &str) -> sqlx::Result<bool> {
     let Some(job) = store::load(pool, tree_id).await.map_err(store_error)? else {
@@ -152,6 +220,18 @@ pub async fn enqueue_tree_end_in(pool: &SqlitePool, tree_id: &str) -> sqlx::Resu
     .fetch_one(pool)
     .await?;
     let cause = classify_end(&job, bad_nodes);
+    let ended_before: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM distill_queue
+          WHERE tree_id = ? AND cause IN ('tree_landed', 'tree_failed') LIMIT 1",
+    )
+    .bind(tree_id)
+    .fetch_optional(pool)
+    .await?;
+    if ended_before.is_none()
+        && coalesce_into_pending(pool, project, tree_id, cause, None, None).await?
+    {
+        return Ok(false);
+    }
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO distill_queue
              (cause, project_id, tree_id, status, attempts, created_at)
@@ -197,6 +277,18 @@ pub async fn enqueue_tree_parked_in(pool: &SqlitePool, decision_id: &str) -> sql
     .fetch_optional(pool)
     .await?;
     if recent.is_some() {
+        return Ok(false);
+    }
+    if coalesce_into_pending(
+        pool,
+        &project,
+        &tree_id,
+        Cause::TreeParked,
+        node_id.as_deref(),
+        Some(decision_id),
+    )
+    .await?
+    {
         return Ok(false);
     }
     let inserted = sqlx::query(
@@ -252,6 +344,18 @@ pub async fn enqueue_branch_recovered_in(
         }
     }
     if !recovered {
+        return Ok(false);
+    }
+    if coalesce_into_pending(
+        pool,
+        &project,
+        tree_id,
+        Cause::BranchRecovered,
+        Some(node_id),
+        None,
+    )
+    .await?
+    {
         return Ok(false);
     }
     let inserted = sqlx::query(
@@ -498,6 +602,42 @@ mod tests {
         vec![("land_sha", json!("abc123"))]
     }
 
+    // ----- one pending row per tree -----
+
+    #[tokio::test]
+    async fn enqueueing_a_tree_twice_leaves_one_pending_row_with_the_newest_cause() {
+        let pool = crate::testdb::fresh_pool().await;
+        let tree = seed_tree(&pool, Some("alpha"), "finished", &landed_extra()).await;
+        seed_decision(&pool, "dec-1", &tree).await;
+
+        assert!(enqueue_tree_end_in(&pool, &tree).await.unwrap());
+        assert!(!enqueue_tree_end_in(&pool, &tree).await.unwrap());
+        // A second cause of the same tree rides the row already waiting.
+        assert!(!enqueue_tree_parked_in(&pool, "dec-1").await.unwrap());
+
+        let got = rows(&pool).await;
+        assert_eq!(got.len(), 1, "one queue item per tree: {got:?}");
+        assert_eq!(got[0].0, "tree_parked");
+        assert_eq!(got[0].1.as_deref(), Some(tree.as_str()));
+        assert_eq!(got[0].2.as_deref(), Some("node-api"));
+        assert_eq!(got[0].4.as_deref(), Some("dec-1"));
+    }
+
+    #[tokio::test]
+    async fn a_running_row_does_not_absorb_a_new_cause_of_its_tree() {
+        let pool = crate::testdb::fresh_pool().await;
+        let tree = seed_tree(&pool, Some("alpha"), "finished", &landed_extra()).await;
+        seed_decision(&pool, "dec-1", &tree).await;
+        assert!(enqueue_tree_end_in(&pool, &tree).await.unwrap());
+        sqlx::query("UPDATE distill_queue SET status = 'running'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(enqueue_tree_parked_in(&pool, "dec-1").await.unwrap());
+        assert_eq!(rows(&pool).await.len(), 2);
+    }
+
     // ----- 1, 2: vocabulary and key -----
 
     #[test]
@@ -515,7 +655,7 @@ mod tests {
             assert!(CAUSES.contains(&cause), "{wire} is not in CAUSES");
             assert!(TREE_CAUSES.contains(&cause), "{wire} is not in TREE_CAUSES");
         }
-        assert_eq!(CAUSES.len(), 13);
+        assert_eq!(CAUSES.len(), 14);
         assert_eq!(TREE_CAUSES.len(), 5);
     }
 
@@ -751,7 +891,8 @@ mod tests {
         );
 
         let aged = (Utc::now() - Duration::hours(25)).to_rfc3339();
-        sqlx::query("UPDATE distill_queue SET created_at = ?")
+        // The first row was processed meanwhile: a still-pending row would absorb the new cause.
+        sqlx::query("UPDATE distill_queue SET created_at = ?, status = 'done'")
             .bind(aged)
             .execute(&pool)
             .await
@@ -1039,6 +1180,29 @@ mod tests {
             0,
             "the sweep is idempotent"
         );
+    }
+
+    #[tokio::test]
+    async fn sweep_trees_query_uses_indexes_instead_of_scanning() {
+        let pool = crate::testdb::fresh_pool().await;
+        let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT t.id FROM tree_jobs t
+              WHERE t.state = 'finished' AND t.updated_at >= ?
+                AND t.project_id IS NOT NULL AND t.project_id <> ''
+                AND NOT EXISTS (SELECT 1 FROM distill_queue q
+                                 WHERE q.tree_id = t.id AND q.cause IN ('tree_landed', 'tree_failed'))
+              ORDER BY t.updated_at DESC LIMIT 50",
+        )
+        .bind("2026-01-01")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let text = rows.iter().map(|r| r.3.as_str()).collect::<Vec<_>>().join(
+            "
+",
+        );
+        assert!(text.contains("tree_jobs_by_state_updated"), "{text}");
+        assert!(text.contains("distill_queue_by_tree"), "{text}");
     }
 
     // ----- 17: the daily model-call cap -----

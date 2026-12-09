@@ -1,4 +1,4 @@
-//! A tree's spending budget (spec 5.2): whether its next node may open, and the one feed line that
+//! A tree's spending budget: whether its next node may open, and the one feed line that
 //! says it crossed the soft threshold.
 //!
 //! Nothing here changes a node or a run: a node in flight is never killed. The limit only stops the
@@ -124,7 +124,7 @@ async fn evaluate_next_node(
 }
 
 /// Whether the tree's budget permits opening its next node. A database error is `Retry`, not `No`:
-/// it still opens nothing, but it is no reason to park the tree (spec B9).
+/// it still opens nothing, but it is no reason to park the tree.
 pub async fn permits_next_node(pool: &SqlitePool, root_id: &str) -> Permit {
     match evaluate_next_node(pool, root_id, Utc::now()).await {
         Ok(permit) => permit,

@@ -15,19 +15,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod changed;
+mod clean_move;
 mod compute;
+mod discard;
 mod executor;
+#[cfg(any(test, feature = "testkit"))]
+mod fixture;
 mod ops;
 mod publish;
 mod repo;
 mod resolution;
 mod squash;
+mod stale_locks;
 mod step_renumber;
 mod steps;
 mod transport;
 mod worktrees;
 
 pub use self::changed::*;
+use self::clean_move::*;
 pub use self::compute::*;
 pub use self::executor::*;
 use self::ops::*;
@@ -40,10 +46,8 @@ pub use self::transport::*;
 pub use self::worktrees::*;
 
 // `pub` on the TEST module only, so nothing about this module's production surface widens.
-// `vcs.rs`'s end-to-end test needs a real repository with a branch to merge, and the alternative is a
-// fifth copy of `init_contained_repo` — four already exist in this crate. Sharing the four helpers
-// `vcs.rs` reaches for (`repo_with_a_branch_to_merge`, `space_free_tempdir`, `WorktreeRootEnv`,
-// `sha_of`) is the smaller cost, and it keeps one definition of what a test repository looks like.
+// `vcs.rs`'s end-to-end test needs a real repository with a branch to merge, and sharing these
+// helpers keeps one definition of what a test repository looks like.
 /// Fixtures the test module below uses and the binary's tests (`http.rs`) reach for too —
 /// lifted out of `mod tests` by the lib/bin split so the `testkit` feature can expose them.
 #[cfg(any(test, feature = "testkit"))]
@@ -53,6 +57,8 @@ pub mod testkit {
     use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    pub use super::fixture::{RepoSpec, committed_repo, spawn_count};
 
     pub fn git_ok(dir: &Path, args: &[&OsStr]) -> bool {
         Command::new("git")
@@ -67,8 +73,6 @@ pub mod testkit {
     /// Cargo cannot link under a path containing a space, and the daemon refuses such a worktree
     /// root for the same reason (`worktree.rs:107-111`) — so a tempdir under the checkout, not the
     /// system temp directory, which on Windows is routinely under `C:\Users\Some Name\`.
-    /// On Windows the base is `<dev home>\scratch\test-tmp` (so a leaked dir does not litter the
-    /// checkout), falling back to the current directory when that cannot be created.
     pub fn space_free_tempdir(prefix: &str) -> tempfile::TempDir {
         let base = space_free_tempdir_base();
         assert!(
@@ -81,7 +85,7 @@ pub mod testkit {
             .expect("create space-free tempdir")
     }
 
-    fn space_free_tempdir_base() -> PathBuf {
+    pub fn space_free_tempdir_base() -> PathBuf {
         let current = || std::env::current_dir().expect("resolve current directory");
         if !cfg!(windows) {
             return current();
@@ -99,43 +103,16 @@ pub mod testkit {
     /// `pub` for `runs.rs`, which needs a real repository to test the approval path against —
     /// the same reason `space_free_tempdir` above is.
     pub fn initialize_repo(repo: &Path) {
-        std::fs::create_dir_all(repo).expect("create repository directory");
-        assert!(git_ok(repo, &[OsStr::new("init")]));
-        assert!(git_ok(
+        // `autocrlf_false` is not optional here: tests assert a checked-out file's bytes, and
+        // `core.autocrlf` is `true` from the system config on a default Windows install, so a byte
+        // comparison would fail. The branch stays the machine's `init.defaultBranch`, as before.
+        committed_repo(
             repo,
-            &[
-                OsStr::new("config"),
-                OsStr::new("user.email"),
-                OsStr::new("test@x")
-            ]
-        ));
-        assert!(git_ok(
-            repo,
-            &[
-                OsStr::new("config"),
-                OsStr::new("user.name"),
-                OsStr::new("test")
-            ]
-        ));
-        // Not optional, and not present in the copies this was taken from. Task 5 asserts a
-        // checked-out file's bytes, and `core.autocrlf` is `true` from the system config on a
-        // default Windows install — so git materialises `from the branch\n` as `...\r\n` and a
-        // byte comparison fails on a correct implementation. The four existing `initialize_repo`
-        // copies get away without it only because none of them reads a file git rewrote.
-        assert!(git_ok(
-            repo,
-            &[
-                OsStr::new("config"),
-                OsStr::new("core.autocrlf"),
-                OsStr::new("false")
-            ]
-        ));
-        std::fs::write(repo.join("seed.txt"), "seed\n").expect("write seed file");
-        assert!(git_ok(repo, &[OsStr::new("add"), OsStr::new("-A")]));
-        assert!(git_ok(
-            repo,
-            &[OsStr::new("commit"), OsStr::new("-m"), OsStr::new("seed")]
-        ));
+            &RepoSpec {
+                branch: None,
+                autocrlf_false: true,
+            },
+        );
     }
 
     pub fn init_contained_repo(prefix: &str) -> (tempfile::TempDir, PathBuf) {
@@ -148,11 +125,15 @@ pub mod testkit {
     /// `master` with a `feat/x` that touched one file, and back on `master`. Every test in this task
     /// starts here.
     pub fn repo_with_a_branch_to_merge(prefix: &str) -> (tempfile::TempDir, PathBuf) {
-        let (container, repo) = init_contained_repo(prefix);
-        assert!(git_ok(
+        let container = space_free_tempdir(prefix);
+        let repo = container.path().join("repo");
+        committed_repo(
             &repo,
-            &[OsStr::new("branch"), OsStr::new("-M"), OsStr::new("master")]
-        ));
+            &RepoSpec {
+                branch: Some("master"),
+                autocrlf_false: true,
+            },
+        );
         assert!(git_ok(
             &repo,
             &[
@@ -282,11 +263,7 @@ pub mod tests {
             "what git said is the only diagnostic the row will carry"
         );
         // Pins the WIRING, not just `tail`'s own contract: the streams have to reach it in the
-        // order that keeps the diagnostic when a noisier command overruns the ceiling. Swapping the
-        // two arguments at the call site restores the original defect and leaves every other
-        // assertion in this module green — measured, not assumed.
-        // `rev-parse` prints the unresolved argument on stdout and `fatal:` on stderr, so comparing
-        // first occurrences is enough to tell the two orderings apart.
+        // order that keeps the diagnostic when a noisier command overruns the ceiling.
         let printed = result
             .output_tail
             .find("no-such-ref")
@@ -328,6 +305,28 @@ pub mod tests {
             !lock.exists(),
             "the timed-out git's index.lock was left behind"
         );
+    }
+
+    /// On Windows the gate (`scripts/gates.sh`) points TEMP/TMP/TMPDIR at `<dev home>\scratch\test-tmp`
+    /// (Defender-excluded), the same directory `space_free_tempdir` uses. Only checked when the run
+    /// came through the gate (it exports `NUCLEOS_TEST_TMP_SET=1`); a bare `cargo test` keeps %TEMP%.
+    #[cfg(windows)]
+    #[test]
+    fn windows_test_temp_dir_is_under_dev_home_scratch() {
+        if std::env::var_os("NUCLEOS_TEST_TMP_SET").is_none() {
+            return;
+        }
+        let expected = crate::tree_job::open::dev_home()
+            .join("scratch")
+            .join("test-tmp");
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .replace('/', "\\")
+                .to_lowercase()
+        };
+        assert_eq!(norm(&std::env::temp_dir()), norm(&expected));
+        assert_eq!(norm(&space_free_tempdir_base()), norm(&expected));
     }
 
     /// `NUCLEOS_WORKTREE_ROOT` makes every project share one parent, so two projects whose leaf
@@ -383,14 +382,7 @@ pub mod tests {
     }
 
     /// A git command still running when its deadline passes is killed and reported, never awaited.
-    ///
-    /// The command is a shell alias that sleeps, so git cannot finish first on any platform. It used
-    /// to be `rev-parse HEAD` under `Duration::ZERO`, which relied on git not being spawned, run and
-    /// reaped inside tokio's first 1ms timer tick: true on Windows, false on Linux, where git won and
-    /// the test failed (measured in WSL2 Ubuntu 24.04, 2026-09-12). Production is not exposed to it:
-    /// every caller refuses a spent budget before spawning (`remaining`, and the
-    /// `saturating_duration_since` check beside each direct `run_git` call), so `Duration::ZERO`
-    /// reaches this function only from here.
+    /// The command is a shell alias that sleeps, so git cannot finish first on any platform.
     #[tokio::test]
     async fn a_git_command_that_outlives_its_deadline_is_reported_rather_than_awaited() {
         let (_container, repo) = init_contained_repo("nucleos-gitexec-deadline-");
@@ -410,18 +402,9 @@ pub mod tests {
         assert!(error.contains("timed out"), "got: {error}");
     }
 
-    /// **The test above is about the transport; this one is about the budget, and only this one can
-    /// see the difference.** `run_git` takes a `Duration` and is told how long to wait; everything
-    /// production runs goes through `git` or `add_worktree`, which take a *deadline* and compute what
-    /// is left of it here. Replacing this function's body with `let budget = OPERATION_TIMEOUT;` —
-    /// handing every command a fresh full 300s — left the suite byte-identical at 1064 passed before
-    /// this test existed, and what it ships is precisely the failure `OPERATION_TIMEOUT` is written
-    /// to prevent: a stalled merge (a `post-merge` hook in a repository the daemon does not control,
-    /// an antivirus scan, an auto-`gc`) holding the repository's only slot for 300s *per command*
-    /// across the dozen this operation runs, which is the better part of an hour.
-    ///
-    /// Five seconds rather than a tight bound: the question is which quantity is being returned, not
-    /// scheduler jitter, and any ceiling below `OPERATION_TIMEOUT` tells the two apart.
+    /// `git` and `add_worktree` take a *deadline* and give each command only what is left of it,
+    /// never a fresh `OPERATION_TIMEOUT` (a stalled merge would hold the slot 300s per command).
+    /// Five seconds rather than a tight bound: any ceiling below `OPERATION_TIMEOUT` tells them apart.
     #[test]
     fn a_command_is_given_what_is_left_of_the_operation_s_budget_and_never_a_fresh_one() {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -438,10 +421,6 @@ pub mod tests {
     /// is refused *before* a child is spawned, because `Command::output()` spawns eagerly and a
     /// `merge` or an `update-ref` killed mid-flight is a worse thing to do to a repository than
     /// declining to start.
-    ///
-    /// `Instant::now()` as the deadline rather than `now() - 1s`: the clock is monotonic, so by the
-    /// time `remaining` reads it again the budget is exactly zero — and subtracting from an `Instant`
-    /// is what panics on a platform whose epoch is boot.
     #[test]
     fn a_spent_operation_budget_refuses_the_next_command_rather_than_starting_it() {
         let spent = std::time::Instant::now();
@@ -470,17 +449,9 @@ pub mod tests {
         }
     }
 
-    /// And the same property through a caller, because a call site that *bypasses* `remaining` is
-    /// invisible to both unit tests above — the function they exercise is still correct. Measured
-    /// with the one call site that can hide it: replacing `add_worktree`'s `remaining(deadline,
-    /// "worktree add")?` with `OPERATION_TIMEOUT` leaves the whole suite green except this test,
-    /// which then reports the same `ran out of time before` (the *next* command refuses) while a
-    /// worktree has already been added. So it is the second assertion, not the reason, that carries
-    /// this one.
-    ///
-    /// The repository is real and mergeable on purpose — what this pins is that an operation whose
-    /// budget is already gone stops before its FIRST command rather than starting work nobody is
-    /// waiting for any more.
+    /// The same property through a caller: a call site that bypasses `remaining` (such as
+    /// `add_worktree`) is invisible to the unit tests above. An operation whose budget is already
+    /// gone stops before its FIRST command; the repository is real and mergeable on purpose.
     #[tokio::test]
     async fn an_operation_whose_budget_is_gone_computes_nothing() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -507,7 +478,7 @@ pub mod tests {
     /// The case the ordering exists for, and the one a hand-measurement caught rather than a test:
     /// a diagnostic one line long behind an stdout large enough to force the truncation. `clean -fd`
     /// prints a line per file and a large merge a diffstat, so the size is reachable from argv this
-    /// chunk plans, in repositories the daemon does not control.
+    /// can plan, in repositories the daemon does not control.
     #[test]
     fn a_diagnostic_survives_an_stdout_large_enough_to_truncate_it() {
         let noisy = "Removing some/long/path/to/a/file.txt\n".repeat(1024);
@@ -644,8 +615,8 @@ pub mod tests {
 
         // Control: the same driver does run when the config is not neutralized.
         // On `master` there is no `.gitattributes` in the working copy, so a path checkout would
-        // apply no filter; switch to the branch that carries the attributes, then stage a change
-        // so the clean filter has to run.
+        // apply no filter; switch to the branch that carries the attributes, then stage a change so
+        // the clean filter has to run.
         run(&["checkout", "feat/x"]);
         std::fs::write(repo.join("feature.txt"), "changed\n").expect("write feature");
         // A machine with git-lfs installed carries `filter.lfs.process` in its system/global
@@ -735,13 +706,10 @@ pub mod tests {
             .await
     }
 
-    /// **The failure the whole verification exists for.** A resolver that keeps one side and throws
-    /// the other away produces a branch that compiles, passes every test, and is indistinguishable
-    /// from a good resolution by any measure the suite has. What it cannot fake is the shape: the
-    /// daemon left a merge half-finished, so a real resolution commits on top of it and carries two
-    /// parents for free. One parent means the merge was discarded and something else put in its
-    /// place, and that is refused **without reading the content**, because the content is exactly
-    /// what a flattened resolution gets right.
+    /// A resolver that keeps one side and throws the other away is indistinguishable from a good one
+    /// by content. What it cannot fake is the shape: the daemon left a merge half-finished, so a real
+    /// resolution commits on top of it and carries two parents for free. One parent means the merge
+    /// was discarded, and that is refused without reading the content.
     #[tokio::test]
     async fn a_resolution_that_flattened_the_merge_is_refused_without_reading_it() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -859,15 +827,8 @@ pub mod tests {
         }
     }
 
-    /// **A merge the project's gate refuses is not published.**
-    ///
-    /// The load-bearing assertion is the last one: `master` still stands where it stood. A version
-    /// of this that read only the `Outcome` would pass with the merge published and the row simply
-    /// lying about it — which is the failure mode of every "it was refused" claim that never looks
-    /// at the thing the refusal was supposed to prevent.
-    ///
-    /// And nothing is reverted anywhere, because nothing was ever published: the measurement happens
-    /// on the computed merge while the target has not moved.
+    /// A merge the project's gate refuses is not published: `master` still stands where it stood,
+    /// and nothing is reverted because the measurement ran on the computed merge before any publish.
     #[tokio::test]
     async fn a_merge_the_gate_refuses_is_not_published() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -973,13 +934,7 @@ gate_command: git --version
         assert!(sha.is_some(), "the merge commit that was measured");
     }
 
-    /// **The key is off by default, and that is what makes this free for every project that never
-    /// asked for it.**
-    ///
-    /// The gate configured here is one that always refuses. Without `gate_before_publish` it is
-    /// never run at all, and the merge lands exactly as it landed before this existed — which is a
-    /// stronger statement than "the default is false", because it is measured through the same door
-    /// the two tests above go through.
+    /// The key is off by default: a gate that would always refuse is never run, and the merge lands.
     #[tokio::test]
     async fn without_the_key_the_gate_does_not_even_run() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -997,10 +952,6 @@ gate_command: git --version
     }
 
     /// Asking for a measurement and naming nothing to measure with is refused, not ignored.
-    ///
-    /// Ignoring it is the tempting arm and the wrong one: the queue would go on publishing
-    /// unmeasured while the file says it does not, and a brake that reads as engaged and is not is
-    /// worse than no brake — it is the one nobody thinks to check.
     #[tokio::test]
     async fn asking_for_a_measurement_without_a_gate_command_is_refused() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -1022,8 +973,7 @@ gate_command: git --version
 
     /// Stored rules the queue cannot read are not "no rules": whether this repository wanted its merges
     /// measured is unknown, and publishing unmeasured is the failure the key exists to end. The merge is
-    /// refused, with the reason in the row, and `master` does not move. No rules file exists anywhere:
-    /// the document is stored in the settings snapshot, and the machine root holds nothing.
+    /// refused, with the reason in the row, and `master` does not move.
     #[tokio::test]
     async fn rules_that_cannot_be_read_refuse_the_merge_and_publish_nothing() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -1052,7 +1002,7 @@ gate_command: git --version
         assert_eq!(sha_of(&repo, "master"), before, "master moved");
     }
 
-    /// D2 end to end: an `autopilot.yaml` with `gate_before_publish: true` and a syntax error is refused by the
+    /// An `autopilot.yaml` with `gate_before_publish: true` and a syntax error is refused by the
     /// startup import. That must refuse the merge (as unreadable rules do), not skip the gate and publish.
     #[tokio::test]
     async fn a_rules_file_the_import_refused_refuses_the_merge_and_publishes_nothing() {
@@ -1146,7 +1096,7 @@ gate_command: git rev-parse --verify nao-existe
         .await
     }
 
-    // ---- Integration steps wired into the executor (plan 2026-11-09, P4) -----------------------
+    // ---- Integration steps wired into the executor -------------------------------------------
 
     /// `feat/x` into `master` through the real executor, with the knobs the step tests turn: a
     /// database (for the feed), the integration branch the request names and the approved token.
@@ -1508,11 +1458,11 @@ integration_steps:
         assert_eq!(rows, 0);
     }
 
-    // ---- F3-6: `gate_before_publish` combined with `gate_after_land` ----------------------------
+    // ---- `gate_before_publish` combined with `gate_after_land` ----------------------------------
     //
     // Every fixture pairs a RED `gate_command` with a GREEN map group (or the reverse), so the
-    // verdict itself says which gate ran: the red `gate_command` only fails when the full gate
-    // ran, and the map group only runs under `verify scope`.
+    // verdict itself says which gate ran: the red `gate_command` only fails when the full gate ran,
+    // and the map group only runs under `verify scope`.
 
     const RED_GATE: &str = "git rev-parse --verify nao-existe";
     const GREEN_GATE: &str = "git --version";
@@ -1776,7 +1726,7 @@ integration_steps:
         assert_eq!(state.last_green_sha.as_deref(), Some(published.as_str()));
     }
 
-    /// F3-9: a `scope` that is submitted but reaches no verdict in time (nothing drains the verify
+    /// a `scope` that is submitted but reaches no verdict in time (nothing drains the verify
     /// queue here, so its units stay `queued`) is not a reason to refuse the merge: the full gate
     /// runs instead, and what ran is the full gate, so it is covered.
     #[tokio::test]
@@ -1818,7 +1768,7 @@ integration_steps:
         assert_eq!(merge_gate_rows(&pool).await, 1, "the full gate ran");
     }
 
-    /// F3-10: when the scope reaches no verdict and the full gate measures the merge instead, the
+    /// when the scope reaches no verdict and the full gate measures the merge instead, the
     /// scope's units still `queued` are cancelled, so they never run beside the full gate.
     #[tokio::test]
     async fn a_scope_that_reaches_no_verdict_cancels_its_queued_units() {
@@ -1882,7 +1832,7 @@ integration_steps:
         }
     }
 
-    /// F3-10: a map the merge rewrote (it differs from the project root's copy) is not trusted, so
+    /// a map the merge rewrote (it differs from the project root's copy) is not trusted, so
     /// the merge takes the full gate and the verify queue is not asked.
     #[tokio::test]
     async fn a_merge_whose_map_differs_from_the_root_takes_the_full_gate() {
@@ -1926,7 +1876,7 @@ integration_steps:
         assert_eq!(merge_gate_rows(&pool).await, 1, "the full gate ran");
     }
 
-    /// F3-10: a script the map's groups run that the merge changed (it differs from the root's
+    /// a script the map's groups run that the merge changed (it differs from the root's
     /// copy) is not trusted either: the merge takes the full gate.
     #[tokio::test]
     async fn a_merge_that_changes_a_script_the_map_runs_takes_the_full_gate() {
@@ -1969,6 +1919,174 @@ integration_steps:
         assert_eq!(merge_gate_rows(&pool).await, 1, "the full gate ran");
     }
 
+    // ---- a clean merge onto a master that moved while the branch waited ------------------------
+
+    /// A map with two groups, `feature` (the branch's file) and `other` (what master changes).
+    fn commit_two_group_map(repo: &Path, command: &str) {
+        let group = |name: &str, path: &str| {
+            format!(
+                "    {name}:\n      paths: [{path}]\n      check: {command}\n      command: {command}\n"
+            )
+        };
+        std::fs::write(
+            repo.join(crate::tests_map::MAP_FILE),
+            format!(
+                "version: 1\ntests:\n  groups:\n{}{}",
+                group("feature", "feature.txt"),
+                group("other", "other.txt")
+            ),
+        )
+        .expect("write the map");
+        assert!(git_ok(repo, &[OsStr::new("add"), OsStr::new("-A")]));
+        assert!(git_ok(
+            repo,
+            &[
+                OsStr::new("commit"),
+                OsStr::new("-m"),
+                OsStr::new("add the map")
+            ]
+        ));
+    }
+
+    /// Master moves on with a commit of its own: the clean-move case.
+    fn master_moves(repo: &Path) {
+        std::fs::write(repo.join("other.txt"), "from master\n").expect("write");
+        assert!(git_ok(repo, &[OsStr::new("add"), OsStr::new("-A")]));
+        assert!(git_ok(
+            repo,
+            &[
+                OsStr::new("commit"),
+                OsStr::new("-m"),
+                OsStr::new("master moved")
+            ]
+        ));
+    }
+
+    /// Gates the clean merge of `feat/x` into the moved `master` with `moved` as the master delta.
+    /// `drained` is whether the verify queue has a worker. Returns the gate result and the groups the
+    /// scope ran, sorted.
+    async fn gate_a_clean_move(
+        gate_command: &str,
+        moved: &MasterDelta,
+        drained: bool,
+    ) -> (Result<MergeGate, Outcome>, Vec<String>, sqlx::SqlitePool) {
+        let (container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-clean-move-");
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        commit_two_group_map(&repo, GREEN_GATE);
+        master_moves(&repo);
+        write_autopilot_rules(&format!(
+            "{BOTH_SWITCHES}gate_command: {gate_command}
+"
+        ));
+        let pool = crate::testdb::fresh_pool().await;
+        roster(&pool, &repo).await;
+        let executor = if drained {
+            verify_executor(&pool, container.path())
+        } else {
+            crate::verify::exec::Executor::new(
+                pool.clone(),
+                crate::config::VerifyConfig::default(),
+                Some(container.path().to_path_buf()),
+            )
+        };
+        compute_merge(&repo, "feat/x", "master", deadline())
+            .await
+            .expect("compute the merge the gate measures");
+
+        let gate = gate_the_merge_into(
+            Some(&pool),
+            7,
+            "alpha",
+            &repo,
+            &integration_worktree(&repo),
+            Duration::from_secs(120),
+            Duration::from_millis(if drained { 60_000 } else { 300 }),
+            Some("master"),
+            Some(&executor),
+            true,
+            Some("master"),
+            moved,
+        )
+        .await;
+        let groups: Vec<String> = sqlx::query_scalar(
+            "SELECT group_name FROM verify_runs WHERE origin = ? AND group_name IS NOT NULL              ORDER BY group_name",
+        )
+        .bind(crate::verify::runs::ORIGIN_VERIFY)
+        .fetch_all(&pool)
+        .await
+        .expect("read the scope's units");
+        (gate, groups, pool)
+    }
+
+    fn files(paths: &[&str]) -> MasterDelta {
+        MasterDelta::Files(paths.iter().map(|path| (*path).to_owned()).collect())
+    }
+
+    /// The scope measures the branch's own diff AND the files master changed, so `other` runs although
+    /// the branch never touched it. The (red) `gate_command` never runs.
+    #[tokio::test]
+    async fn a_clean_move_gates_the_branch_plus_the_new_master_files() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, groups, _pool) = gate_a_clean_move(RED_GATE, &files(&["other.txt"]), true).await;
+
+        assert!(matches!(gate, Ok(MergeGate::Scope)), "{gate:?}");
+        assert_eq!(groups, ["feature", "other"]);
+    }
+
+    /// A master delta inside what the branch already touches adds no unit.
+    #[tokio::test]
+    async fn a_clean_move_touching_nothing_the_branch_does_runs_only_the_branch_units() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, groups, _pool) =
+            gate_a_clean_move(RED_GATE, &files(&["feature.txt"]), true).await;
+
+        assert!(matches!(gate, Ok(MergeGate::Scope)), "{gate:?}");
+        assert_eq!(groups, ["feature"]);
+    }
+
+    /// A path no group claims cannot be attributed, so every group runs.
+    #[tokio::test]
+    async fn an_unclaimed_path_in_the_delta_widens_to_every_group() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, groups, _pool) =
+            gate_a_clean_move(RED_GATE, &files(&["somewhere/else.md"]), true).await;
+
+        assert!(matches!(gate, Ok(MergeGate::Scope)), "{gate:?}");
+        assert_eq!(groups, ["feature", "other"]);
+    }
+
+    /// Over the cap the delta is `Wide`: no scope is asked, the full gate (red here) decides.
+    #[tokio::test]
+    async fn a_delta_over_the_cap_falls_back_to_the_full_gate() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let many: Vec<String> = (0..=clean_move::DELTA_CAP)
+            .map(|n| format!("gen/f{n}.txt"))
+            .collect();
+        let moved = MasterDelta::from_files(many);
+        assert_eq!(moved, MasterDelta::Wide);
+
+        let (gate, groups, pool) = gate_a_clean_move(RED_GATE, &moved, true).await;
+
+        assert!(matches!(gate, Err(Outcome::Failed { .. })), "{gate:?}");
+        assert!(groups.is_empty());
+        assert!(request_callers(&pool).await.is_empty(), "no verify request");
+        assert_eq!(merge_gate_rows(&pool).await, 1, "the full gate ran");
+    }
+
+    /// A scope over branch + delta that is accepted and never finishes is no refusal either: the
+    /// full gate measures the merge, exactly as without a moved master.
+    #[tokio::test]
+    async fn a_scope_that_reaches_no_verdict_still_falls_back_to_the_full_gate() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, _groups, pool) =
+            gate_a_clean_move(GREEN_GATE, &files(&["other.txt"]), false).await;
+
+        assert!(matches!(gate, Ok(MergeGate::FullCovering)), "{gate:?}");
+        assert_eq!(request_callers(&pool).await, vec!["merge:7".to_owned()]);
+        assert_eq!(merge_gate_rows(&pool).await, 1, "the full gate ran");
+    }
+
     /// A merge that is not into the land target (`integration_branch` names another branch) keeps
     /// today's full gate, asks the verify queue nothing and marks nothing covered.
     #[tokio::test]
@@ -1995,13 +2113,9 @@ integration_steps:
         );
     }
 
-    /// Spec §7, first row. A conflict is not a problem this module solves — and the point of
-    /// computing on the side is that the user's copy is not where it happens.
-    ///
-    /// **It is `Escalated` and no longer `Failed`.** The distinction is who is left holding it:
-    /// `failed` says the operation did not happen and that is the end, which leaves the conflict
-    /// with whoever asked — and for a landing that is the agent which had just finished its work,
-    /// the one actor this queue exists to spare from other sessions' integration.
+    /// A conflict is not a problem this module solves: the merge is computed on the side, so the
+    /// user's copy is not where it happens. It is `Escalated`, not `Failed`, so the conflict does not
+    /// stay with the agent that just finished its work.
     #[tokio::test]
     async fn a_conflicted_merge_escalates_without_touching_the_user_s_copy() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -2058,9 +2172,7 @@ integration_steps:
                 );
                 // The asker's instinct on reading "merging failed" is to go and fix it, and that is
                 // the one thing here that is not theirs: the merge ran in an integration worktree
-                // they do not have and was aborted, so there is no conflicted state anywhere to
-                // resolve — only the temptation to manufacture one. The reason has to say so, and
-                // has to say what IS theirs instead.
+                // they do not have and was aborted, so there is no conflicted state to resolve.
                 assert!(
                     reason.contains("not yours to fix"),
                     "the reason must name the owner: {reason}"
@@ -2073,10 +2185,8 @@ integration_steps:
                     reason.contains("a resolution starts as soon as the project has a free slot"),
                     "a refusal that does not say what happens next sends the asker looking: {reason}"
                 );
-                // The alternative this used to name was unactionable in BOTH directions — the
-                // reverse merge is the same conflict, and a session's `git merge` is computed here
-                // and aborted here just the same. Naming it cost a session two hours and three
-                // escalated rows. Pinned as an absence, because the sentence read as helpful.
+                // Merging the other direction is unactionable: it is the same conflict, and a
+                // session's `git merge` is computed here and aborted here just the same.
                 assert!(
                     !reason.contains("in your own worktree"),
                     "the reason must not prescribe a merge the queue computes the same way: {reason}"
@@ -2093,14 +2203,87 @@ integration_steps:
         );
     }
 
-    /// **A merge git refused to start is not a conflict**, and the two used to arrive the same way.
-    ///
-    /// Escalating is a promise that a resolution can be minted, so the promise was made for a
-    /// branch name that does not exist. Measured: request 91 on this repository, `merge feat into
-    /// feat/calendario`, printed `merge: feat - not something we can merge`, escalated, was given
-    /// resolution run 900436 within the minute, and that run failed three seconds later with
-    /// nothing staged. The row is now permanently asking a person to look at a conflict that never
-    /// existed.
+    /// A run's merge into the branch its own worktree stands on leaves the conflict STAGED there,
+    /// and ends `Blocked` so no resolver is started beside the asker.
+    #[tokio::test]
+    async fn a_conflicted_merge_into_a_runs_own_branch_is_staged_in_its_worktree() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (_container, repo) = init_contained_repo("nucleos-gitexec-ownconflict-");
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+
+        assert!(git_ok(
+            &repo,
+            &[OsStr::new("branch"), OsStr::new("-M"), OsStr::new("master")]
+        ));
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("checkout"),
+                OsStr::new("-b"),
+                OsStr::new("feat/x")
+            ]
+        ));
+        std::fs::write(repo.join("seed.txt"), "theirs\n").expect("write");
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("commit"),
+                OsStr::new("-am"),
+                OsStr::new("theirs")
+            ]
+        ));
+        assert!(git_ok(
+            &repo,
+            &[OsStr::new("checkout"), OsStr::new("master")]
+        ));
+        let own = roots.path().join("own");
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-b"),
+                OsStr::new("node/a"),
+                own.as_os_str()
+            ]
+        ));
+        std::fs::write(own.join("seed.txt"), "ours\n").expect("write");
+        assert!(git_ok(
+            &own,
+            &[OsStr::new("commit"), OsStr::new("-am"), OsStr::new("ours")]
+        ));
+
+        let escalated = compute_merge(&repo, "feat/x", "node/a", deadline())
+            .await
+            .expect_err("a conflict must not produce a merge commit");
+        let outcome =
+            stage_conflict_in_own_worktree(&repo, &own, "feat/x", "node/a", escalated, deadline())
+                .await;
+
+        assert!(
+            matches!(outcome, Outcome::Blocked { .. }),
+            "a staged conflict is the asker's to resolve: {outcome:?}"
+        );
+        let unmerged = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&own)
+            .args(["ls-files", "--unmerged"])
+            .output()
+            .expect("git");
+        assert!(
+            !unmerged.stdout.is_empty(),
+            "the conflict must be staged in the worktree"
+        );
+        assert!(
+            std::fs::read_to_string(own.join("seed.txt"))
+                .expect("read")
+                .contains("<<<<<<<")
+        );
+    }
+
+    /// A merge git refused to start is not a conflict: escalating promises a resolution can be
+    /// minted, and a branch name that does not exist has nothing staged to resolve. It is `Failed`.
     #[tokio::test]
     async fn a_merge_git_refused_to_start_is_a_failure_and_not_a_conflict() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -2140,11 +2323,6 @@ integration_steps:
 
     /// A repository whose two sides of one file disagree about line endings, which is what makes a
     /// three-line change conflict from the first line to the last.
-    ///
-    /// `nul` puts a NUL byte in every version of the file, which is the measured shape rather than a
-    /// contrived one: a NUL makes git classify the file as binary, no end-of-line filter ever runs
-    /// on it, and its blob keeps whatever endings it was written with while every sibling in the
-    /// checkout is normalised.
     fn repo_with_endings_that_disagree(prefix: &str, nul: bool) -> (tempfile::TempDir, PathBuf) {
         let (container, repo) = init_contained_repo(prefix);
         let byte = if nul { "\0" } else { "" };
@@ -2240,11 +2418,6 @@ integration_steps:
 
     /// The byte behind the endings, named — because it is the cause, it is invisible, and it is the
     /// half nobody guesses.
-    ///
-    /// This is the measured case rather than a constructed one: `shell/src/preview/daemon.ts` held a
-    /// NUL, so git classified it as binary, so `core.autocrlf` never touched it, so its blob stayed
-    /// CRLF while every sibling was LF, so a three-line change conflicted end to end. Two
-    /// resolution agents were defeated by it before the byte was found.
     #[tokio::test]
     async fn the_nul_byte_behind_the_endings_is_named_when_there_is_one() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -2486,7 +2659,7 @@ integration_steps:
         sha_of(repo, "master")
     }
 
-    /// F3-9: a revert whose merge added the test map would delete it, and that is a map change
+    /// a revert whose merge added the test map would delete it, and that is a map change
     /// like any other: it waits for the owner, and the target does not move.
     #[tokio::test]
     async fn a_revert_that_changes_the_test_map_waits_for_the_owner() {
@@ -2504,7 +2677,7 @@ integration_steps:
         assert_eq!(sha_of(&repo, "master"), landed, "master moved");
     }
 
-    /// F3-9: the same revert, with the owner's approval of exactly that content, publishes.
+    /// the same revert, with the owner's approval of exactly that content, publishes.
     #[tokio::test]
     async fn an_approved_revert_of_a_map_change_publishes() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -2528,7 +2701,7 @@ integration_steps:
         );
     }
 
-    /// D4: a revert is computed in the integration worktree and published by the same
+    /// a revert is computed in the integration worktree and published by the same
     /// compare-and-swap as a merge. The new commit sits on the old tip, and it puts the tree back
     /// to what the merge's first parent had.
     #[tokio::test]
@@ -2652,13 +2825,7 @@ integration_steps:
         );
     }
 
-    /// Spec §7 ("worktree de integração suja — reposta antes da operação seguinte") and §8, which
-    /// lists it as a required lifecycle test.
-    ///
-    /// This is the branch that runs on **every operation after the first** in a project's life, and
-    /// no other test in this chunk reaches it: each of the others starts from a fresh worktree root
-    /// and computes exactly once, so they all take the create path. Without this test the reset path
-    /// ships unexecuted.
+    /// A dirty integration worktree is reset before the next operation.
     #[tokio::test]
     async fn a_dirty_integration_worktree_is_reset_before_the_next_operation() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -2844,12 +3011,6 @@ integration_steps:
     /// directory. `git -C <dir>` walks UP until it finds a repository, so a directory that is not a
     /// worktree does not make `reset --hard` fail — it makes it succeed against whatever repository
     /// encloses it, reverting every uncommitted tracked change there and exiting 0.
-    ///
-    /// **The enclosure is built on purpose, never borrowed from the ambient checkout.**
-    /// `space_free_tempdir` puts these directories inside this very repository, so a regression that
-    /// removed the guard would otherwise revert the developer's own uncommitted work instead of
-    /// reporting a failure. A repository of our own, between the plain directory and the real one,
-    /// stops the walk-up at something we are allowed to lose.
     #[tokio::test]
     async fn a_directory_that_is_not_a_worktree_is_refused_before_git_is_pointed_at_it() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -2858,8 +3019,8 @@ integration_steps:
         // The sacrificial repository, left in the three states the commands behind the guard would
         // each destroy: mid-conflict (what `merge --abort` clears), one tracked file modified (what
         // `reset --hard` reverts) and one untracked file (what a `clean` given a wider scope would
-        // remove). `work.txt` is committed before the conflict exists, so neither the merge nor its
-        // abort has any business touching it — it moves only if `reset --hard` walked up.
+        // remove). `work.txt` is committed before the conflict exists, so it moves only if
+        // `reset --hard` walked up.
         let (_enclosure, enclosing) = init_contained_repo("nucleos-gitexec-enclosing-");
         std::fs::write(enclosing.join("work.txt"), "committed\n").expect("write");
         assert!(git_ok(&enclosing, &[OsStr::new("add"), OsStr::new("-A")]));
@@ -2917,9 +3078,8 @@ integration_steps:
             .expect_err("a directory that is not a worktree must be refused, not used");
 
         match outcome {
-            // The shape `vcs.rs`'s `Outcome::Unexecutable` doc already predicts for exactly this
-            // case: the row was executable and the environment was not, so an EMPTY tail — `failed`
-            // with `output_tail IS NOT NULL` — rather than the NULL that means the row itself could
+            // The row was executable and the environment was not, so an EMPTY tail (`failed` with
+            // `output_tail IS NOT NULL`) rather than the NULL that means the row itself could
             // not be executed.
             Outcome::Failed {
                 reason,
@@ -2961,21 +3121,6 @@ integration_steps:
     }
 
     /// The other half of that guard, and the half `is_file()` is the whole point of.
-    ///
-    /// The test above builds a directory with no `.git` at all, so it cannot tell an existence check
-    /// from `is_file()` — weakening the guard to mere existence leaves it green (measured: `git_exec`
-    /// 19 passed, `vcs` 40 passed). A `.git` DIRECTORY here is a different animal: not a broken
-    /// worktree but a standalone repository somebody put where the daemon wants to work, which under
-    /// `NUCLEOS_WORKTREE_ROOT` is a directory a human picked and so not far-fetched. It passes an
-    /// existence check, and the three commands behind the guard then land inside it — `reset --hard`
-    /// reverting their uncommitted work and `clean -fd` removing their untracked files, in a
-    /// repository nobody named.
-    ///
-    /// **No sacrificial enclosure here, unlike the test above, and the difference is the point.**
-    /// There the directory was not a repository at all, so every `git -C` walked UP and had to be
-    /// stopped at something we are allowed to lose. Here the directory IS a repository, so the walk
-    /// stops inside it by construction — the damage a weakened guard does is to this repository, and
-    /// that is exactly what the assertions below read.
     #[tokio::test]
     async fn a_standalone_repository_where_the_integration_worktree_goes_is_refused_rather_than_reset()
      {
@@ -3019,8 +3164,8 @@ integration_steps:
         );
     }
 
-    /// The target is a branch nobody has checked out — `release`, not `master`. That is the case this
-    /// row of §6.3 is for, and it is common: an agent merging into a branch no human is standing on.
+    /// The target is a branch nobody has checked out — `release`, not `master`. That is the common
+    /// case: an agent merging into a branch no human is standing on.
     #[tokio::test]
     async fn a_branch_nobody_has_open_is_moved_by_compare_and_swap() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -3035,11 +3180,6 @@ integration_steps:
         // Captured before the *compute*, not merely before the publish: `compute_merge` checks
         // `release` out in the integration worktree, and taking the reading here pins that it does
         // so without disturbing the branch the user is standing on either.
-        //
-        // Compared against itself afterwards. Comparing `master` to `HEAD` instead — the shape this
-        // assertion started as — cannot fail: in the main checkout `HEAD` is a symref to
-        // `refs/heads/master`, so the two resolve to the same object however far a publish strayed.
-        // It proved a symref is a symref.
         let master_before = sha_of(&repo, "master");
 
         let computed = compute_merge(&repo, "feat/x", "release", deadline())
@@ -3105,7 +3245,7 @@ integration_steps:
         );
     }
 
-    /// The ordinary case, and the one §6.1 is about: HEAD, the index and the files move together, so
+    /// The ordinary case: HEAD, the index and the files move together, so
     /// `git status` tells the truth immediately afterwards.
     #[tokio::test]
     async fn a_branch_somebody_has_open_is_fast_forwarded_in_place() {
@@ -3144,28 +3284,10 @@ integration_steps:
         );
     }
 
-    /// **The founding scenario of the whole pillar, end to end: somebody is standing on the target
-    /// branch in a worktree of their own, and the queue lands the merge underneath them — HEAD, the
-    /// index and the files together — without their working copy ever telling a lie about it.**
-    ///
-    /// Nothing else in this module covers it, and the gap is not obvious from the names. The test
-    /// above holds `master` in the MAIN checkout, so it never stands up a linked worktree at all;
-    /// the only two tests that do — `a_refusal_the_user_cannot_fix_by_committing_is_not_reported_as_blocked`
-    /// and `a_holder_worktree_whose_git_file_is_gone_is_refused_rather_than_blamed_on_the_user` —
-    /// hand the publish a deliberately BROKEN holder, because their subject is the guards that
-    /// refuse one. Every piece of the composition was tested; that the pieces fit was not.
-    ///
-    /// So this runs through `GitExecutor::execute` with a `ClaimedRequest`, the way the daemon does,
-    /// rather than calling `publish` directly. Entering below the executor would skip everything
-    /// that decides WHICH publish runs — `project_root`'s guard, `compute_merge`'s detached HEAD,
-    /// and `worktree_holding`'s answer — and the composition is the whole point.
-    ///
-    /// **`status --porcelain` is the assertion that carries this test**, and it is not a tidiness
-    /// check. Moving the ref out from under a holder — what the compare-and-swap route would do
-    /// here — leaves HEAD at the new commit while the index and the files stay at the old one, and
-    /// `git status` in that worktree then reports the merge BACKWARDS: every file the merge brought
-    /// in shows as a staged deletion, waiting for a human to "restore" it. Neither sha assertion can
-    /// see that state, because the ref really did move. Spec §6.1 exists to prevent exactly it.
+    /// End to end: somebody is standing on the target branch in a worktree of their own, and the queue
+    /// lands the merge underneath them, HEAD, index and files together. Runs through
+    /// `GitExecutor::execute` so the whole composition is covered. `status --porcelain` is the
+    /// assertion that carries it: moving only the ref would show every merged file as a staged deletion.
     #[tokio::test]
     async fn a_merge_into_a_branch_somebody_has_open_moves_their_whole_worktree() {
         use crate::execution::vcs::VcsExecutor;
@@ -3231,19 +3353,17 @@ integration_steps:
             sha,
             "the target branch ref moved"
         );
-        // Stated because the property is "the holder moved", and kept knowing what it can and cannot
-        // catch: the holder's `HEAD` is a SYMREF to `refs/heads/release`, so it follows the ref and
-        // cannot go red while the assertion above is green — the same trap the compare-and-swap test
-        // documents at `master`/`HEAD`. What it would catch is a publish that ever left the holder
-        // DETACHED rather than moving its branch. The two assertions below are the ones that see the
-        // difference between a ref that moved and a worktree that moved.
+        // The holder's `HEAD` is a SYMREF to `refs/heads/release`, so it follows the ref and cannot go
+        // red while the assertion above is green; it only catches a publish that left the holder
+        // DETACHED. The `status` assertion below is the one that separates a moved ref from a moved
+        // worktree.
         assert_eq!(
             sha_of(&holder, "HEAD"),
             sha,
             "and the holder's HEAD is at it"
         );
 
-        // **The one that separates "the ref moved" from "the user's worktree moved."**
+        // Separates "the ref moved" from "the user's worktree moved".
         let status = Command::new("git")
             .arg("-C")
             .arg(&holder)
@@ -3293,12 +3413,9 @@ integration_steps:
                     output_tail.contains("feature.txt"),
                     "git names the files itself; we pass them through: {output_tail}"
                 );
-                // Not enough on its own, and that was measured rather than assumed: the COMPUTE's
-                // own diffstat names `feature.txt` too — it is the file the merge adds — so the
+                // Not enough on its own: the COMPUTE's own diffstat names `feature.txt` too, so the
                 // assertion above stays green when the row is wired to `computed.output_tail`
-                // instead of the refusal's. What spec §6.3 promises a blocked row is the output
-                // that says which file stopped the publish, which is the fast-forward's, and only
-                // this comparison tells the two apart.
+                // instead of the refusal's.
                 assert_ne!(
                     output_tail, computed_tail,
                     "the row carries git's refusal, not the merge's own diffstat"
@@ -3316,15 +3433,6 @@ integration_steps:
         // Nothing was lost: a refused publish rolls nothing back, so the tree, the blobs and both
         // parents are still in this repository and a resubmission after committing or stashing costs
         // one merge and no network.
-        //
-        // **Not a cached commit waiting to be published, and reading it as one is the mistake this
-        // comment is this long to prevent.** A blocked row records no `result_sha` (`vcs.rs`'s
-        // `finish` writes `None`) and nothing looks one up, so resubmitting goes through
-        // `compute_merge` again and lands its own commit rather than this one — a merge commit
-        // embeds its committer timestamp, and the human had to commit or stash in between, so it is
-        // not even the same sha. This one is left unreferenced for `gc`. What the assertion pins is
-        // therefore the OBJECTS, not the commit: the user's bytes stayed put and their repository
-        // kept everything a recompute needs.
         assert!(git_ok(
             &repo,
             &[OsStr::new("cat-file"), OsStr::new("-e"), OsStr::new(&new)]
@@ -3350,7 +3458,6 @@ integration_steps:
             .expect("some worktree has master open — the user's checkout");
         // Compared by what the directory *is* rather than by its path string: a temp path can arrive
         // symlinked or 8.3-shortened, and `Path` equality is case-sensitive for non-prefix components.
-        // The integration worktree is detached at the merge commit, so this sha tells the two apart.
         assert_eq!(
             sha_of(&holder, "HEAD"),
             sha_of(&repo, "master"),
@@ -3360,14 +3467,6 @@ integration_steps:
 
     /// The re-read of the target ref before the fast-forward, and the one case where it does work
     /// git would not have done for us anyway.
-    ///
-    /// A target moved *forward* is the obvious test to write and proves nothing: the merge commit is
-    /// not a descendant of the new tip, so `merge --ff-only` refuses on its own and the operation
-    /// fails with or without the check — only the reason differs. A target moved *backwards* is the
-    /// case that needs it. `old~1` is still an ancestor of the merge commit, so the fast-forward is
-    /// perfectly possible: without the re-read the publish silently undoes the user's reset, moves
-    /// the branch and the files back, and reports success. Deleting the check turns this test from
-    /// `Failed` into exactly that — measured, not assumed.
     #[tokio::test]
     async fn a_target_rewound_while_the_merge_computed_is_not_fast_forwarded_back_over() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -3421,10 +3520,6 @@ integration_steps:
 
     /// The counterexample that keeps `Blocked` honest, and the reason the classification asks a second
     /// question instead of treating every refusal as the user's fault.
-    ///
-    /// `Blocked` is terminal and tells a human to commit, stash or move something. Here the worktree
-    /// holding the branch has had its directory deleted — git still lists it, the fast-forward still
-    /// fails, and none of those three would change that. It must come back `Failed`.
     #[tokio::test]
     async fn a_refusal_the_user_cannot_fix_by_committing_is_not_reported_as_blocked() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -3458,18 +3553,11 @@ integration_steps:
         );
     }
 
-    /// The mirror of the test above, and the worse half of it. There the holder's directory was gone
-    /// and git could not answer at all. Here the directory is still standing and only its `.git` has
-    /// gone — so every `git -C` pointed at it walks **up** and the *enclosing* repository answers in
-    /// its place, exit 0 and all. `status --porcelain` then reports a stranger's uncommitted files,
-    /// and the row comes back `Blocked`: terminal, and telling a human to commit work in a repository
-    /// nobody named. Measured before it was guarded — `worktree list` keeps emitting the holder's
-    /// `branch refs/heads/release` line (plus a `prunable` line this module does not read).
-    ///
-    /// **The enclosure is built on purpose, never borrowed from the ambient checkout**, for the
-    /// reason `a_directory_that_is_not_a_worktree_is_refused_before_git_is_pointed_at_it` states at
-    /// length: `space_free_tempdir` places these directories inside this very repository, so the
-    /// walk-up has to be stopped at a repository we are allowed to lose.
+    /// The mirror of the test above: the holder's directory is still standing and only its `.git` is
+    /// gone, so every `git -C` walks **up** and the *enclosing* repository answers in its place, exit
+    /// 0 and all. `status --porcelain` would then report a stranger's uncommitted files and the row
+    /// would come back `Blocked`, telling a human to commit work in a repository nobody named. The
+    /// enclosure is built on purpose, since `space_free_tempdir` sits inside this repository.
     #[tokio::test]
     async fn a_holder_worktree_whose_git_file_is_gone_is_refused_rather_than_blamed_on_the_user() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -3528,17 +3616,6 @@ integration_steps:
     }
 
     /// The third guard, on the directory the queue row supplies rather than one this module made.
-    ///
-    /// The two guards above protect directories git or this module produced; `project_root` is
-    /// handed over, and it is where `worktree add`, `worktree list` and `update-ref` all point. So
-    /// the walk-up costs more here than anywhere else: a root that exists and is not a repository
-    /// does not fail, it runs the ENTIRE operation — compute and publish both — against whatever
-    /// encloses it. Measured before the guard existed: `Succeeded`, with the enclosing repository's
-    /// `master` moved and the sha of a merge commit nobody asked for.
-    ///
-    /// So the enclosing repository here is not a bystander to be kept safe, it is the thing the
-    /// unguarded run would have merged into — it gets `master` and `feat/x` on purpose, so that the
-    /// operation is one that *would* have completely succeeded.
     #[tokio::test]
     async fn a_project_root_that_is_not_a_repository_is_refused_before_git_is_pointed_at_it() {
         use crate::execution::vcs::VcsExecutor;
@@ -3660,11 +3737,6 @@ integration_steps:
     }
 
     /// The `git -C` walk-up, for the third time in this file and in a new place.
-    ///
-    /// `rev-parse` inside a plain subdirectory SUCCEEDS and answers about the enclosing repository. A
-    /// project whose recorded root is wrong by one level would be handed a key naming a repository
-    /// nobody chose — and everything downstream, the merge included, would then operate on it while
-    /// reporting the name of the project that was asked for.
     #[tokio::test]
     async fn a_directory_inside_a_repository_is_not_given_that_repositorys_key() {
         let (_container, repo) = init_contained_repo("nucleos-gitexec-key-inside-");
@@ -3682,18 +3754,6 @@ integration_steps:
     /// A directory outside every repository is an error rather than a key — and this is the ONLY
     /// test that reaches the non-zero-exit branch, which is why it does not use
     /// `space_free_tempdir`.
-    ///
-    /// That helper creates its directory *under the checkout* (cargo cannot link beneath a path
-    /// containing a space), so a directory it makes is inside this very repository: `git -C` walks
-    /// up, succeeds, and answers about the enclosing checkout — the refusal then comes from the
-    /// top-level guard rather than from git. Written that way, this test passed for a reason its own
-    /// name denied, and deleting the non-zero-exit branch altogether left the suite green. The
-    /// system temp directory is outside every repository, and pointing git at one costs no linking.
-    ///
-    /// The assertion is on the message rather than on `is_err()` for the same reason: two guards
-    /// refuse here, and only the wording says which one did. If this ever fails with the *other*
-    /// message, the machine's temp directory has ended up inside a repository — the assertion will
-    /// say so in as many words, which is the whole point of asserting on it.
     #[tokio::test]
     async fn a_directory_outside_every_repository_has_no_key() {
         let container = tempfile::tempdir().expect("create a temp directory outside the checkout");
@@ -3742,11 +3802,6 @@ integration_steps:
     }
 
     /// The walk-up guard, and here it is worth more than it is for `repo_key`.
-    ///
-    /// A wrong key is refused downstream by a project that does not match; a wrong BRANCH is a
-    /// perfectly ordinary name that the queue would then merge into. Asked about a directory that is
-    /// not a worktree root — a subdirectory, or a resumed run's worktree that has since been removed
-    /// — `git -C` walks up and answers about the enclosing checkout with exit code 0.
     #[tokio::test]
     async fn a_directory_inside_a_worktree_is_not_given_that_worktrees_branch() {
         let (_container, repo) = init_contained_repo("nucleos-gitexec-branch-inside-");
@@ -3761,11 +3816,9 @@ integration_steps:
         );
     }
 
-    /// The other refusal, and — like `a_directory_outside_every_repository_has_no_key`, whose doc
-    /// comment argues this at length — it does NOT use `space_free_tempdir`, because that helper
-    /// builds under the checkout and so inside this very repository. Written that way the test would
-    /// pass through the top-level guard instead, and the non-zero-exit branch could be deleted whole
-    /// with the suite still green.
+    /// The other refusal. Like `a_directory_outside_every_repository_has_no_key` it does NOT use
+    /// `space_free_tempdir`, which sits inside this repository: the test would then pass through the
+    /// top-level guard instead, and the non-zero-exit branch could be deleted whole.
     #[tokio::test]
     async fn a_directory_outside_every_repository_has_no_branch() {
         let container = tempfile::tempdir().expect("create a temp directory outside the checkout");
@@ -3784,7 +3837,7 @@ integration_steps:
     /// read back by git itself; a directory outside every repository is refused rather than written
     /// to a global file. The non-repo half uses `tempfile::tempdir()` and not `space_free_tempdir`
     /// for the reason `a_directory_outside_every_repository_has_no_branch` gives: the latter can sit
-    /// inside this very checkout, and `--local` there would write into it.
+    /// inside this repository.
     #[tokio::test]
     async fn set_integration_config_writes_the_local_key_and_refuses_a_non_repo() {
         let (_container, repo) = init_contained_repo("nucleos-gitexec-integ-config-");
@@ -4079,8 +4132,6 @@ integration_steps:
     /// git answers with forward slashes, the caller holds a Windows path. Canonicalising BOTH sides is
     /// what makes the comparison mean "same directory" rather than "same string" — and without it the
     /// guard would reject every valid root, so the two tests above are what hold it.
-    ///
-    /// This test covers `canonical` itself, on the one property `repo_key`'s own tests cannot see.
     #[tokio::test]
     async fn two_spellings_of_one_directory_canonicalise_together() {
         let container = space_free_tempdir("nucleos-gitexec-canon-");
@@ -4126,12 +4177,6 @@ integration_steps:
     }
 
     /// A bare repository beside `repo`, registered as `origin`.
-    ///
-    /// A real remote on the filesystem rather than a fake: the point of these tests is that the argv
-    /// this module builds is one git accepts and that the refs move where they should, and a stub
-    /// would answer neither question. Bare because a push to a non-bare checkout's current branch is
-    /// refused by git itself, which would make every test below fail for a reason none of them is
-    /// about.
     fn remote_beside(container: &Path, repo: &Path) -> PathBuf {
         let remote = container.join("remote.git");
         assert!(
@@ -4155,16 +4200,6 @@ integration_steps:
     }
 
     /// The push end to end, through `execute` the way the daemon runs it.
-    ///
-    /// **The assertion is on the REMOTE's ref, not on the exit code**, and that is the difference
-    /// between testing that git was run and testing that the operation happened. A refspec built
-    /// wrong — the two halves swapped, `refs/heads/` missing, the sha resolved from the wrong side —
-    /// leaves git exiting 0 in several of those spellings while the remote's `master` sits where it
-    /// was or moves somewhere nobody asked for.
-    ///
-    /// The reported sha is checked against the LOCAL branch as well, because the row's `result_sha`
-    /// is what a human reads the queue backwards from: a push that reported the remote's previous
-    /// value, or an empty string, would be green on the ref assertion alone.
     #[tokio::test]
     async fn a_push_moves_the_remote_ref_to_the_sha_it_reports() {
         use crate::execution::vcs::VcsExecutor;
@@ -4200,7 +4235,7 @@ integration_steps:
             "and the remote's branch is at it"
         );
         // The branch NAMED is the one pushed, and nothing else went with it. `feat/x` exists locally
-        // and a refspec built from the wrong end — or a `--all` creeping in — would carry it too.
+        // and a refspec built from the wrong end, or a `--all`, would carry it too.
         assert!(
             !Command::new("git")
                 .arg("-C")
@@ -4402,7 +4437,7 @@ integration_steps:
     }
 
     /// Unreadable stored rules must not read as "no post-land gate": the push is refused and the remote
-    /// does not move (it used to fall through to an ungated push).
+    /// does not move.
     #[tokio::test]
     async fn a_push_with_unreadable_rules_is_refused_and_the_remote_does_not_move() {
         let (_container, repo, remote, pool) = gated_push_fixture(GATED_RULES).await;
@@ -4437,7 +4472,7 @@ integration_steps:
         assert!(remote_has(&remote, "master"));
     }
 
-    // ---- Red behaviour and the per-land gate with a `release_branch` (spec 2026-11-11, D7) ----------
+    // ---- Red behaviour and the per-land gate with a `release_branch` ----------
 
     const RELEASE_RULES: &str = "gate_command: x\ngate_after_land: true\nrelease_branch: master\n";
 
@@ -4516,6 +4551,83 @@ integration_steps:
             red,
             "the integration branch is left as it was"
         );
+    }
+
+    /// A red integration is reverted on the integration branch through the queue while `master`
+    /// stays where it was; the green that follows the revert is what promotes.
+    #[tokio::test]
+    async fn a_revert_in_integration_leaves_master_intact_and_the_later_green_promotes() {
+        use crate::execution::vcs::{Branch, Op, VcsExecutor};
+
+        let _lock = crate::execution::worktree::test_env_lock();
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        let (_container, repo, _remote, pool) = gated_push_fixture(RELEASE_RULES).await;
+        let before = sha_of(&repo, "refs/heads/master");
+        git_stdout(&repo, &["branch", "integ"]);
+        git_must(&repo, &["checkout", "integ"]);
+        git_must(&repo, &["merge", "--no-ff", "-m", "red land", "feat/x"]);
+        git_must(&repo, &["checkout", "master"]);
+        let red = sha_of(&repo, "refs/heads/integ");
+        assert_ne!(red, before);
+
+        assert!(
+            crate::verify::postgate::start(&pool, "alpha", "integ", &red, None)
+                .await
+                .expect("start the gate on the red tip")
+        );
+        assert!(
+            crate::verify::postgate::finish_red(&pool, "alpha", &red, &["core".to_owned()])
+                .await
+                .expect("the gate judged the tip red")
+        );
+
+        let executor = GitExecutor {
+            pool: Some(pool.clone()),
+            timeout: LOADED_MACHINE_BUDGET,
+            ..GitExecutor::default()
+        };
+        let request = |op: Op| crate::execution::vcs::ClaimedRequest {
+            id: 1,
+            op,
+            project_id: "alpha".to_owned(),
+            project_root: repo.to_string_lossy().into_owned(),
+            from_resolution: false,
+            run_id: None,
+            approved_map_blob: None,
+            integration_branch: None,
+        };
+        let reverted = match executor
+            .execute(&request(Op::Revert {
+                merge_sha: crate::execution::vcs::CommitSha::from(red.as_str()),
+                target: "integ".into(),
+            }))
+            .await
+        {
+            Outcome::Succeeded { sha, .. } => sha.expect("a revert names what it published"),
+            other => panic!("the revert of the red merge must publish, got {other:?}"),
+        };
+        assert_eq!(sha_of(&repo, "refs/heads/integ"), reverted);
+        assert_eq!(
+            sha_of(&repo, "refs/heads/master"),
+            before,
+            "the revert lives in the integration branch; master is intact"
+        );
+
+        crate::verify::postgate::mark_covered(&pool, "alpha", "integ", &reverted)
+            .await
+            .expect("the gate judged the revert green");
+        let promoted = executor
+            .execute(&request(Op::Promote {
+                from: Branch::new("integ").expect("a branch"),
+                to: Branch::new("master").expect("a branch"),
+            }))
+            .await;
+        assert!(
+            matches!(&promoted, Outcome::Succeeded { .. }),
+            "the later green promotes, got {promoted:?}"
+        );
+        assert_eq!(sha_of(&repo, "refs/heads/master"), reverted);
     }
 
     /// The claim gate guards the paths of a claimed task on the integration branch exactly as it did
@@ -4785,11 +4897,6 @@ integration_steps:
     }
 
     /// A rebase nobody has open is computed in isolation and published by compare-and-swap.
-    ///
-    /// The assertion is on the SHAPE of the result, not just that the ref moved: the rebased tip's
-    /// first parent must be `master`, which is what says the commits were replayed rather than
-    /// merged. A `compute_merge` accidentally wired here would move the ref too, and leave a tip with
-    /// two parents.
     #[tokio::test]
     async fn a_rebase_of_a_branch_nobody_holds_is_published_by_compare_and_swap() {
         use crate::execution::vcs::VcsExecutor;
@@ -4938,12 +5045,7 @@ integration_steps:
         );
     }
 
-    /// **A branch somebody has open is refused before anything is computed.**
-    ///
-    /// Both halves matter. `Blocked` rather than `Failed` says nothing will change on its own to
-    /// make this publishable. And the branch not having moved is what says the refusal came BEFORE
-    /// the work — an executor that computed first and discovered the holder afterwards would leave
-    /// the same status behind, having spent the operation's budget and left unreferenced objects.
+    /// A branch somebody has open is refused before anything is computed.
     #[tokio::test]
     async fn a_rebase_of_a_branch_somebody_holds_is_blocked_before_anything_is_computed() {
         use crate::execution::vcs::VcsExecutor;
@@ -5331,11 +5433,6 @@ integration_steps:
     }
 
     /// A fetch moves the tracking ref and reports NO object id.
-    ///
-    /// **Both halves are the test.** That `refs/remotes/origin/master` catches up is what says the
-    /// operation happened; that `sha` is `None` is what says the type change was not cosmetic — an
-    /// executor returning `Some(String::new())` would satisfy every other assertion here and put an
-    /// empty string in a column a reader cannot tell from a capture that failed.
     #[tokio::test]
     async fn a_fetch_moves_the_tracking_ref_and_names_no_object_id() {
         use crate::execution::vcs::VcsExecutor;
@@ -5411,9 +5508,6 @@ integration_steps:
     }
 
     /// Deleting a branch records the sha it pointed at, which is the row's whole value as an undo.
-    ///
-    /// A test that only checked the branch was gone would pass against an executor that deleted
-    /// first and reported nothing — and afterwards nothing on the machine can answer what was lost.
     #[tokio::test]
     async fn deleting_a_branch_records_the_sha_that_restores_it() {
         use crate::execution::vcs::VcsExecutor;
@@ -5468,12 +5562,7 @@ integration_steps:
         );
     }
 
-    /// **The refusal this operation is built on belongs to git, and this is what proves the queue
-    /// asks for it.**
-    ///
-    /// `feat/x` here is NOT merged, so `--delete` refuses and `-D` would not. The branch surviving
-    /// is the assertion: an executor that reached for `-D` — the obvious "fix" for a failing delete
-    /// — passes every other check in this file and silently discards work nobody can get back.
+    /// The refusal belongs to git (`--delete`, never `-D`); this proves the queue asks for it.
     #[tokio::test]
     async fn deleting_an_unmerged_branch_is_refused_by_git_rather_than_forced() {
         use crate::execution::vcs::VcsExecutor;
@@ -5629,11 +5718,6 @@ integration_steps:
     }
 
     /// A branch that is not there fails before anything reaches the network, naming the ref.
-    ///
-    /// The message is the assertion: git's own answer to a push of a missing branch is `src refspec
-    /// … does not match any`, which says nothing about which of the two halves of the refspec was
-    /// wrong. Resolving the sha first turns that into a sentence naming the branch — and it is what
-    /// keeps a typo from costing a network round trip while holding the repository's only slot.
     #[tokio::test]
     async fn pushing_a_branch_that_does_not_exist_fails_before_the_network() {
         use crate::execution::vcs::VcsExecutor;
@@ -5667,12 +5751,6 @@ integration_steps:
     }
 
     /// The tag end to end, through `execute` the way the daemon runs it.
-    ///
-    /// **The assertion is that `refs/tags/v1.0` resolves to the sha the row reports**, which is what
-    /// separates a tag that was written from a git command that merely exited 0. It is also what
-    /// catches the argv built the other way round: `git tag <sha> <name>` is a perfectly valid
-    /// command — it creates a tag NAMED after the object id, pointing at whatever `<name>` resolves
-    /// to — so a swap exits 0 and leaves `v1.0` absent.
     #[tokio::test]
     async fn a_tag_lands_on_the_branch_tip_it_names() {
         use crate::execution::vcs::VcsExecutor;
@@ -5710,12 +5788,7 @@ integration_steps:
         );
     }
 
-    /// **A name already taken is git's refusal to report, not ours to overrule.**
-    ///
-    /// The second half is the assertion that matters: the existing tag must still point where it
-    /// did. A `-f` creeping into the argv would make this operation succeed and move somebody's
-    /// release tag onto a different commit — the tag-shaped force push, and the one failure here
-    /// that nobody downstream can detect from their own clone.
+    /// A name already taken is git's refusal to report, not ours to overrule.
     #[tokio::test]
     async fn a_tag_that_already_exists_is_refused_rather_than_moved() {
         use crate::execution::vcs::VcsExecutor;
@@ -5762,10 +5835,6 @@ integration_steps:
     }
 
     /// `at` is a BRANCH, and the executor is where that stops being a claim about the type's name.
-    ///
-    /// A raw object id passes `Branch`'s argv rules — it is one word with no leading dash — so
-    /// nothing before this point can refuse it. `refs/heads/<at>` is what does, and the message names
-    /// the ref rather than leaving a caller to wonder why a perfectly good sha was rejected.
     #[tokio::test]
     async fn tagging_something_that_is_not_a_branch_is_refused_by_the_ref_it_resolves() {
         use crate::execution::vcs::VcsExecutor;
@@ -5809,15 +5878,7 @@ integration_steps:
         );
     }
 
-    /// **A remote that moved refuses the push, and the row is `Failed` rather than `Blocked`.**
-    ///
-    /// Both halves matter and neither implies the other. That git refuses a non-fast-forward is git's
-    /// business; that this module records the refusal as retryable is the decision — `Blocked` is
-    /// terminal and means a human must intervene, and what actually fixes this is bringing the remote
-    /// in and resubmitting, possibly by an operation already queued behind this one.
-    ///
-    /// The divergence is built by pushing from a second clone, which is exactly how it happens in
-    /// life: somebody else got there first.
+    /// A remote that moved refuses the push, and the row is `Failed` rather than `Blocked`.
     #[tokio::test]
     async fn a_remote_that_moved_refuses_the_push_and_the_row_stays_retryable() {
         use crate::execution::vcs::VcsExecutor;
@@ -5910,10 +5971,6 @@ integration_steps:
     /// Builds and publishes a resolution the way the daemon does — a branch off the target with the
     /// conflict merged into it and resolved to `resolved`, then merged into the target with `--no-ff`
     /// — and answers with the published merge commit.
-    ///
-    /// Plain git rather than the queue, because what these tests are about is what the COMMITS say.
-    /// Going through `create_resolution_run` would need a runner, an `AppState` and an agent, to
-    /// arrive at the same three commits.
     fn publish_a_resolution(repo: &Path, resolved: Option<&str>) -> String {
         assert!(git_ok(
             repo,
@@ -5953,7 +6010,7 @@ integration_steps:
         sha_of(repo, "master")
     }
 
-    /// **The third proof, and the spec says the mechanism is not ready without it.** A resolution
+    /// A resolution
     /// that keeps one side and drops the other passes every structural check there is: two parents,
     /// no markers, a green tree. It is a correct-looking merge with half the work gone, and the only
     /// thing that catches it is counting what went missing.
@@ -6049,7 +6106,7 @@ integration_steps:
         );
     }
 
-    // ---- `Op::Promote` through the executor (spec 2026-11-11, D3) ------------------------------
+    // ---- `Op::Promote` through the executor ------------------------------
 
     const PROMOTE_RULES: &str = "gate_command: x\ngate_after_land: true\nrelease_branch: master\n";
 
@@ -6231,6 +6288,30 @@ integration_steps:
     }
 
     #[tokio::test]
+    async fn promote_never_moves_master_backwards_to_an_older_green_sha() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        let (_container, repo, pool) = promote_fixture().await;
+        // The green sha is the old tip both branches share; master has since moved ahead of it.
+        let green = sha_of(&repo, "refs/heads/integ");
+        crate::verify::postgate::mark_covered(&pool, "alpha", "integ", &green)
+            .await
+            .expect("integ is green");
+        commit_on(&repo, "master", &[("ahead.txt", "ahead\n")], "master ahead");
+        let master = sha_of(&repo, "refs/heads/master");
+        assert_ne!(master, green);
+
+        let outcome = execute_promote(&repo, &pool, "integ", "master").await;
+
+        assert!(
+            matches!(outcome, Outcome::Failed { .. }),
+            "master is never reset to an older sha, got {outcome:?}"
+        );
+        assert_eq!(sha_of(&repo, "refs/heads/master"), master, "master moved");
+    }
+
+    #[tokio::test]
     async fn promote_to_a_branch_other_than_the_release_branch_fails() {
         let _lock = crate::execution::worktree::test_env_lock();
         let roots = space_free_tempdir("nucleos-gitexec-wt-");
@@ -6328,7 +6409,7 @@ integration_steps:
         );
     }
 
-    // ---- `Op::PushSha`: an automation's fast-forward push (plan 2026-11-15 A, T4) ---------------
+    // ---- `Op::PushSha`: an automation's fast-forward push ------------------------------------
 
     /// `repo` (master + feat/x) with a bare `origin` beside it that already holds `master`.
     fn repo_with_an_origin(prefix: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -6639,7 +6720,7 @@ integration_steps:
         );
     }
 
-    // ---- The `renumber-sequence` builtin through the executor (plan 2026-11-09, P6) -----------
+    // ---- The `renumber-sequence` builtin through the executor --------------------------------
 
     /// Writes `files` (path, contents) and commits them on `branch`, then goes back to `master`.
     fn commit_on(repo: &Path, branch: &str, files: &[(&str, &str)], message: &str) {

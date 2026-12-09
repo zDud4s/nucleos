@@ -4,7 +4,7 @@
 
 //!
 //! **Where the pieces meet.** `open_branch` and `bind_branch` are the two moves of a branch before
-//! its node works (spec R8). Both hold the job's lock (`http::job_lock`) from the read of the
+//! its node works. Both hold the job's lock (`http::job_lock`) from the read of the
 //! manifest to its write, as every writer of a manifest does. `save_launch` keeps what each
 //! `launch` was asked to start, so that `relaunch_resumed` (boot) and `answer_and_relaunch` (an
 //! answered decision) have a prompt to start the agent from again.
@@ -21,7 +21,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
-use axum::routing::post;
+use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -32,6 +32,11 @@ use super::model::{Branch, JOB_TERMINAL_STATE};
 use super::store::{self, StoreError, TreeJob};
 use crate::state::AppState;
 
+pub use super::machine_dirs::dev_home;
+
+mod tree_config;
+pub(super) use tree_config::project_tree_config;
+
 /// Where a project's tree worktrees live, relative to its root.
 pub const WORKTREES_DIR: &str = ".claude/worktrees";
 const DOCS_LAYER: &str = "docs";
@@ -41,9 +46,8 @@ const BYTES_PER_GB: f64 = 1_073_741_824.0;
 
 /// Longest leaf directory name `worktree_path` and `target_dir` produce, in characters.
 ///
-/// A tree branch is named after its work, and a long name stacks up in a checkout path that
-/// Windows then trips over (`MAX_PATH`, and `os error 206` once such a path rides on a command
-/// line). 60 leaves room for the project prefix and the files inside the tree.
+/// A long name stacks up in a checkout path that Windows trips over (`MAX_PATH`, and `os error 206`
+/// on a command line). 60 leaves room for the project prefix and the files inside the tree.
 pub const MAX_DIR_LEAF: usize = 60;
 
 /// `<tree>-<branch>`, capped at `MAX_DIR_LEAF` characters. A name that fits is returned as it
@@ -83,28 +87,7 @@ pub fn git_branch_name(tree_id: &str, branch: &str) -> String {
     format!("tree/{tree_id}/{branch}")
 }
 
-/// Where this machine's dev-only state lives: `NUCLEOS_DEV_HOME`, else `<system drive>\nucleos-dev`
-/// on Windows, else `$XDG_DATA_HOME/nucleos-dev` or `~/.local/share/nucleos-dev`. It only names the
-/// directory: nothing here creates it, the cargo target dirs under it are made by cargo.
-pub fn dev_home() -> PathBuf {
-    if let Some(home) = std::env::var_os("NUCLEOS_DEV_HOME").filter(|home| !home.is_empty()) {
-        return PathBuf::from(home);
-    }
-    if cfg!(windows) {
-        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
-        return PathBuf::from(format!("{drive}\\")).join("nucleos-dev");
-    }
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|base| !base.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
-        })
-        .unwrap_or_else(|| PathBuf::from(".local/share"));
-    base.join("nucleos-dev")
-}
-
-/// `check_id` of `tree_state.py`, tightened for git: letters, digits, `.`, `_` and `-`, starting
+/// A valid id, tightened for git: letters, digits, `.`, `_` and `-`, starting
 /// with a letter or digit, and no `..`, trailing `.` or `.lock`, which a git ref refuses.
 fn valid_name(value: &str) -> bool {
     value
@@ -355,9 +338,16 @@ pub(super) fn unlink(link: &Path) -> std::io::Result<()> {
 }
 
 /// A junction on Windows (it needs no privilege), a symlink elsewhere. An existing path at `link`
-/// is an error: a tracked directory of the worktree must not be shadowed.
+/// is an error (a tracked directory of the worktree must not be shadowed), unless it is already a
+/// link to `source`.
 pub(super) fn make_link(source: &Path, link: &Path) -> Result<(), String> {
-    if link.symlink_metadata().is_ok() {
+    if let Ok(metadata) = link.symlink_metadata() {
+        if metadata.file_type().is_symlink()
+            && let (Ok(target), Ok(wanted)) = (link.canonicalize(), source.canonicalize())
+            && target == wanted
+        {
+            return Ok(());
+        }
         return Err(format!("{} already exists in the worktree", link.display()));
     }
     if let Some(parent) = link.parent() {
@@ -391,8 +381,7 @@ pub(super) fn make_link(source: &Path, link: &Path) -> Result<(), String> {
 
 /// The text a junction points at: backslashes, and an upper-case drive letter. A project root
 /// registered from VS Code reads `c:\...`, and a junction to `c:\...\shell\node_modules` made
-/// vitest load itself twice (once per drive spelling), failing every shell test file with "failed
-/// to find the current suite" (sandbox fase 1, leaf 1f, 2026-11-12).
+/// vitest load itself twice (once per drive spelling).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn junction_target(source: &Path) -> String {
     let mut text = source.to_string_lossy().replace('/', "\\");
@@ -413,6 +402,21 @@ pub(super) fn safe_relative(link: &str) -> bool {
             .all(|part| matches!(part, std::path::Component::Normal(_)))
 }
 
+/// Unlinks every link inside the worktree at `path`, whatever the config says now: it may have
+/// changed or stopped parsing since the open. False when the worktree must not be removed.
+pub(super) fn no_links_left(path: &Path) -> bool {
+    match crate::execution::worktree::unlink_links(path) {
+        Ok(_) => true,
+        Err(error) => {
+            let kept = path.symlink_metadata().is_ok();
+            if kept {
+                tracing::warn!(worktree = %path.display(), %error, "worktree kept: a link may still be there");
+            }
+            !kept
+        }
+    }
+}
+
 /// Undoes a half-made open: links first (without following them), then the worktree, its branch
 /// and a feature branch this very call made. Every step is best effort.
 async fn roll_back(
@@ -428,7 +432,8 @@ async fn roll_back(
             tracing::warn!(link = %link.display(), %error, "open rollback: link not removed");
         }
     }
-    if worktree_added {
+    // `git worktree remove --force` would follow a junction that is still there.
+    if worktree_added && no_links_left(worktree) {
         let worktree = path_text(worktree);
         for args in [
             vec!["worktree", "remove", "--force", worktree.as_str()],
@@ -447,9 +452,9 @@ async fn roll_back(
 }
 
 /// Removes the worktree and the git branch of an opened branch that no node was ever bound to (a
-/// start refused after its open), so that a new start of the same name opens afresh. The project's
-/// links go first, without following them; when one of them is still there the worktree stays on
-/// disk, since `git worktree remove --force` would follow a junction into the project. Best effort:
+/// start refused after its open), so that a new start of the same name opens afresh. Every link in
+/// it goes first, without following it; when one cannot be removed the worktree stays on disk,
+/// since `git worktree remove --force` would follow a junction into the project. Best effort:
 /// every failure is logged, and a worktree left behind makes the next open answer
 /// `WorktreeExists`.
 pub(super) async fn discard_unbound_worktree(
@@ -459,21 +464,8 @@ pub(super) async fn discard_unbound_worktree(
 ) {
     let path = PathBuf::from(worktree);
     if path.symlink_metadata().is_ok() {
-        let (_, links) = project_tree_config(project_root).await;
-        for name in links.iter().filter(|name| safe_relative(name)) {
-            let link = path.join(name);
-            if link.symlink_metadata().is_ok()
-                && let Err(error) = unlink(&link)
-            {
-                tracing::warn!(link = %link.display(), %error, "unbound worktree: link not removed");
-            }
-            if link.symlink_metadata().is_ok() {
-                tracing::warn!(
-                    worktree,
-                    "unbound worktree kept: one of its links is still there"
-                );
-                return;
-            }
+        if !no_links_left(&path) {
+            return;
         }
         let text = path_text(&path);
         if let Err(error) = git(project_root, &["worktree", "remove", "--force", &text]).await {
@@ -607,6 +599,13 @@ pub async fn open_branch(
         config.max_live_branches,
         &sizes,
     );
+    // Held to the end: the write below is what makes this branch count for the next tree.
+    let _admission = super::slots::ADMISSION.lock().await;
+    let admission =
+        super::http::apply_project_cap(pool, &job.manifest, admission, &branch.layer).await;
+    let admission =
+        super::budget::global_leaf_gate(pool, &job.manifest, branch_name, &branch.layer, admission)
+            .await;
     if !admission.admit {
         return Err(OpenError::NotAdmitted(admission.reasons));
     }
@@ -740,6 +739,10 @@ pub async fn open_branch(
     code.worktree = Some(path_text(&worktree));
     code.git_branch = Some(git_branch.clone());
     code.target_dir = Some(target);
+    code.extra.insert(
+        super::slots::SLOT_RESERVED_KEY.to_owned(),
+        json!(chrono::Utc::now().to_rfc3339()),
+    );
     let opened = opened_from(code, false, skipped_links);
     if let Err(error) = write_job(pool, &mut job).await {
         roll_back(
@@ -864,8 +867,7 @@ pub async fn bind_branch(
     })
 }
 
-// The stored launches and the relaunches built on them live in `relaunch`; they are re-exported here
-// because this is where callers have always imported them from.
+// The stored launches and the relaunches built on them live in `relaunch`; re-exported here.
 pub use super::relaunch::{
     Answered, Relaunched, StoredLaunch, answer_and_relaunch, answer_and_relaunch_widening,
     latest_launch, relaunch_resumed, save_launch, stored_launch,
@@ -882,6 +884,55 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/trees/{id}/branches/{name}/open", post(post_open))
         .route("/trees/{id}/branches/{name}/bind", post(post_bind))
+        .route("/trees/{id}/branches/{name}/diff", get(get_branch_diff))
+}
+
+/// `git diff <feature>...<branch>` of a tree branch, as plain text: what the branch adds on top of
+/// its feature branch. 404 for an unknown tree or branch.
+async fn get_branch_diff(
+    State(state): State<AppState>,
+    UrlPath((id, name)): UrlPath<(String, String)>,
+) -> Result<([(axum::http::HeaderName, &'static str); 1], String), Refusal> {
+    check_name(&id, "tree id").map_err(refusal)?;
+    check_name(&name, "branch name").map_err(refusal)?;
+    let job = store::load(&state.pool, &id)
+        .await
+        .map_err(|error| refusal(error.into()))?
+        .ok_or_else(|| refusal(OpenError::JobNotFound(id.clone())))?;
+    let branch = job
+        .manifest
+        .branches
+        .get(&name)
+        .ok_or_else(|| refusal(OpenError::BranchNotFound(name.clone())))?;
+    let feature = job
+        .feature_branch
+        .clone()
+        .unwrap_or_else(|| job.manifest.feature_branch.clone());
+    let git_branch = branch
+        .git_branch
+        .clone()
+        .unwrap_or_else(|| git_branch_name(&id, &name));
+    // Refs go to git as positionals: one that reads as an option never gets there.
+    if feature.starts_with('-') || git_branch.starts_with('-') {
+        return Err(refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "branch ref reads as a git option".to_owned(),
+        ));
+    }
+    let range = format!("{feature}...{git_branch}");
+    let mut diff = git(&job.manifest.project_root, &["diff", &range, "--"])
+        .await
+        .map_err(|error| refusal(OpenError::Git(error)))?;
+    if !diff.is_empty() {
+        diff.push('\n');
+    }
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        diff,
+    ))
 }
 
 fn refusal(error: OpenError) -> Refusal {
@@ -907,51 +958,14 @@ fn refusal(error: OpenError) -> Refusal {
     refuse(status, error.to_string())
 }
 
-/// `tree:` of the project's `speed.yaml`: the integration branch and the links. The integration
-/// branch defaults to the branch the main checkout is on, then to `master`. The `tree:` block of the
-/// project's own `project.yaml` lives in the state dir, outside the root, and is not read here.
-pub(super) async fn project_tree_config(root: &str) -> (String, Vec<String>) {
-    let doc = std::fs::read_to_string(Path::new(root).join(".nucleos/workflow/speed.yaml"))
-        .ok()
-        .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok());
-    let tree = doc.as_ref().and_then(|doc| doc.get("tree"));
-    let links = tree
-        .and_then(|tree| tree.get("links"))
-        .and_then(serde_yaml::Value::as_sequence)
-        .map(|links| {
-            links
-                .iter()
-                .filter_map(|link| link.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let configured = tree
-        .and_then(|tree| tree.get("base_branch"))
-        .and_then(serde_yaml::Value::as_str)
-        .map(str::to_owned);
-    let base = match configured {
-        Some(base) => base,
-        None => git(root, &["symbolic-ref", "--short", "HEAD"])
-            .await
-            .ok()
-            .filter(|branch| !branch.is_empty())
-            .unwrap_or_else(|| "master".to_owned()),
-    };
-    (base, links)
-}
-
 /// The free disk, in GB, on the volume holding `project_root`: the one figure every tree admission
 /// (the open, the branch route, the driver's retry) measures the machine with.
 ///
-/// **A test build does not measure the machine.** A code layer is charged its seed cost (8 GB)
-/// against this figure, so a fixture that opens a code branch passed only while the volume had that
-/// much room — and the room is exactly what a daemon running trees eats: every tree worktree's warm
-/// target is ~8 GB, and on 2026-11-04 the daemon's own admissions read 12.7 GB free at 15:16 and
-/// 7.7 GB at 16:52 while the gates it ran in tree worktrees failed the same ten `tree_job` tests
-/// every time, and a hand-made worktree on a quieter disk passed them all. So a test build answers
-/// `testing::TEST_FREE_DISK_GB`, a figure no fixture's seed cost reaches and no refusal test's
-/// cost (`1e12` and up) fits under; a test that means to read the real volume opts in with
-/// `testing::RealDisk`.
+/// **A test build does not measure the machine.** A code layer is charged its seed cost against
+/// this figure, and the room is what a daemon running trees eats, so a fixture opening a code
+/// branch would depend on the volume's load. A test build answers `testing::TEST_FREE_DISK_GB`, a
+/// figure no fixture's seed cost reaches and no refusal test's cost (`1e12` and up) fits under; a
+/// test that means to read the real volume opts in with `testing::RealDisk`.
 pub(super) fn free_disk_gb(project_root: &Path) -> std::io::Result<f64> {
     #[cfg(test)]
     {
@@ -962,7 +976,7 @@ pub(super) fn free_disk_gb(project_root: &Path) -> std::io::Result<f64> {
     crate::health::available_space(project_root).map(|bytes| bytes as f64 / BYTES_PER_GB)
 }
 
-/// The `OpenConfig` the open route builds for a project: `speed.yaml`'s integration branch and
+/// The `OpenConfig` the open route builds for a project: the configured integration branch and
 /// links, the tree limits and the free disk. Shared with the root start.
 pub(super) async fn open_config(root: &str) -> OpenConfig {
     let (floor_gb, max_live_branches) = tree_limits(root);
@@ -1124,7 +1138,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
+    use crate::execution::git_exec::testkit::{RepoSpec, committed_repo, space_free_tempdir};
     use crate::state::AppState;
     use crate::tree_job::commands::{self, CommandRun, Invocation, RunOutcome};
 
@@ -1144,8 +1158,7 @@ mod tests {
     use crate::tree_job::root_orphan::has_work_changes;
     use crate::tree_job::store::{self, StoreError, TreeJob};
 
-    /// A test build's tree admissions never measure the machine: the volume a daemon running trees
-    /// shares with the tests was 7.7 GB free on 2026-11-04, under the seed cost of one code branch.
+    /// A test build's tree admissions never measure the machine.
     #[test]
     fn a_test_build_reads_the_fixed_free_disk_and_not_the_volume() {
         let gb = free_disk_gb(&std::env::temp_dir()).expect("the fixed figure always answers");
@@ -1188,7 +1201,7 @@ mod tests {
     /// High enough not to collide with an id the fake agent's runs get.
     const DEAD_RUN: i64 = 4711;
     const LIVE_RUN: i64 = 4712;
-    /// `create.rs`: worktree mode with no project and no cwd fails before any run row exists.
+    /// Worktree mode with no project and no cwd fails before any run row exists (`create.rs`).
     const REFUSED_WITHOUT_A_PROJECT: &str = "worktree";
     const CORRUPT_KIND: &str = "work_tree_corrupt";
     const RELAUNCH_SKIPPED_KIND: &str = "work_tree_relaunch_skipped";
@@ -1234,9 +1247,13 @@ mod tests {
         fn new() -> Checkout {
             let container = space_free_tempdir("tree-open-");
             let repo = container.path().join("repo");
-            initialize_repo(&repo);
-            // `initialize_repo` takes the machine's `init.defaultBranch`.
-            git(&repo, &["branch", "-M", INTEGRATION]);
+            committed_repo(
+                &repo,
+                &RepoSpec {
+                    branch: Some(INTEGRATION),
+                    autocrlf_false: true,
+                },
+            );
             let dev_home = container.path().join("dev-home");
             std::fs::create_dir_all(&dev_home).unwrap();
             Checkout {
@@ -1900,7 +1917,7 @@ mod tests {
         );
     }
 
-    /// `tree/...` from `master` would have the branch's work land directly on the integration
+    /// A `tree/...` from `master` would have the branch's work land directly on the integration
     /// branch.
     #[tokio::test]
     async fn open_refuses_a_feature_branch_that_is_the_integration_branch_and_creates_nothing() {
@@ -2125,6 +2142,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_trees_opening_at_once_cannot_both_pass_a_cap_of_one() {
+        let pool = crate::testdb::fresh_pool().await;
+        let checkout = Checkout::new();
+        let workflow = checkout.repo.join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "tree:\n  max_live_branches_global: 1\n",
+        )
+        .unwrap();
+        let trees = ["cap-race-a", "cap-race-b"];
+        for tree in trees {
+            let feature = format!("feat/{tree}");
+            let job = job_of(
+                tree,
+                &checkout.root(),
+                &feature,
+                vec![code(BRANCH, "queued")],
+            );
+            store::save(&pool, &job).await.unwrap();
+        }
+        let config = checkout.config();
+
+        let (first, second) = tokio::join!(
+            open_branch(&pool, trees[0], BRANCH, &config),
+            open_branch(&pool, trees[1], BRANCH, &config),
+        );
+
+        let results = [first, second];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(
+            results
+                .iter()
+                .any(|result| matches!(result, Err(OpenError::NotAdmitted(_)))),
+            "{results:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn open_at_the_cap_is_not_admitted() {
         let pool = crate::testdb::fresh_pool().await;
         let checkout = Checkout::new();
@@ -2148,7 +2204,15 @@ mod tests {
         checkout.assert_nothing_made();
         assert_still_queued(&pool, BRANCH).await;
 
-        // The cap alone was what refused it.
+        // The cap alone was what refused it: widen the per-tree cap and both project-wide limits
+        // (live branches and live leaves), as five live leaves would otherwise meet them.
+        let workflow = checkout.repo.join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "tree:\n  max_live_branches_global: 5\n  max_live_leaves: 12\n",
+        )
+        .unwrap();
         let wider = OpenConfig {
             max_live_branches: 5,
             ..checkout.config()
@@ -2618,6 +2682,32 @@ mod tests {
 
         assert_error(&unknown_job, StatusCode::NOT_FOUND);
         assert_error(&unknown_branch, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn get_branch_diff_of_unknown_job_or_branch_is_404() {
+        let state = live_agent_state().await;
+        let app = app(&state);
+        let checkout = Checkout::with_floor("0");
+        seed_for_route(&state.pool, &checkout, vec![code(BRANCH, "queued")]).await;
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                let request = Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header("Authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+
+        let unknown_job = get(format!("/trees/no-such-job/branches/{BRANCH}/diff")).await;
+        let unknown_branch = get(format!("/trees/{TREE}/branches/no-such-branch/diff")).await;
+
+        assert_eq!(unknown_job, StatusCode::NOT_FOUND);
+        assert_eq!(unknown_branch, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -3114,6 +3204,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_spared_branch_node_whose_run_already_completed_is_not_relaunched_at_boot() {
+        let state = live_agent_state().await;
+        let pool = &state.pool;
+        let branch = with_node(code(BRANCH, "building"), NODE);
+        seed_elsewhere(pool, vec![branch]).await;
+        seed_run(pool, DEAD_RUN, "completed").await;
+        seed_linked_node(pool, NODE, Some(DEAD_RUN)).await;
+        save_shadow_launch(pool, NODE, KEY).await;
+        let resumed = store::resume_all(pool).await.unwrap();
+
+        let relaunched = relaunch_resumed(&state, &resumed).await;
+
+        assert!(relaunched.started.is_empty(), "{relaunched:?}");
+        assert_eq!(node_run_id(pool, NODE).await, Some(DEAD_RUN.to_string()));
+    }
+
+    #[tokio::test]
     async fn a_spared_branch_node_whose_run_died_relaunches_from_its_latest_launch() {
         let state = live_agent_state().await;
         let pool = &state.pool;
@@ -3481,6 +3588,8 @@ mod tests {
         json!({
             "id": TREE,
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": FEATURE,
             "project_root": NOWHERE,
         })

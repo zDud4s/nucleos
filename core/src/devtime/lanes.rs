@@ -990,7 +990,7 @@ mod tests {
         );
     }
 
-    /// Spec §4.2: `wait_background` outranks `idle`, so a background wait longer than the idle
+    /// `wait_background` outranks `idle`, so a background wait longer than the idle
     /// threshold is one `wait_background` span, never split.
     #[test]
     fn a_background_wait_longer_than_the_idle_threshold_is_not_split() {
@@ -1024,7 +1024,7 @@ mod tests {
         );
     }
 
-    /// Spec §4.2: `wait_machine` exists only when the heavy log adapter does; the lane builder has
+    /// `wait_machine` exists only when the heavy log adapter does; the lane builder has
     /// no such input, so no scenario it is given ever yields one.
     #[test]
     fn the_lane_builder_never_emits_wait_machine() {

@@ -192,6 +192,19 @@ pub fn refusal(owned: &[String], path: &str) -> String {
     )
 }
 
+/// What the refusal adds for a path an owner approval could open: the approval alone is not
+/// enough outside the node's paths.
+fn approval_note(path: &str) -> String {
+    match crate::governance::classifier::approvable_relative_path(path) {
+        Some(path) => format!(
+            " Condition failed: path outside the node's declared paths. An owner approval does \
+             not widen them: the node needs `{path}` in its owned paths and the owner must also \
+             approve exactly that path through /projects/{{id}}/tasks/{{task}}/approve-paths."
+        ),
+        None => String::new(),
+    }
+}
+
 /// The node limits of a project, read from the project's stored root: the same lookup as
 /// `/nodes` uses. The defaults when there is no project, no root, or the root cannot be read.
 pub async fn project_limits(pool: &SqlitePool, project_id: Option<&str>) -> NodeLimits {
@@ -236,7 +249,11 @@ pub async fn for_run(
     let owned: Vec<String> = serde_json::from_str(&owned_json?).ok()?;
     match check(&owned, shared, root, file) {
         ScopeVerdict::Allowed => None,
-        ScopeVerdict::Outside { path } => Some(refusal(&owned, &path)),
+        ScopeVerdict::Outside { path } => Some(format!(
+            "{}{}",
+            refusal(&owned, &path),
+            approval_note(&path)
+        )),
     }
 }
 

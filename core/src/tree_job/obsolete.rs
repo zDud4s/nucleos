@@ -200,6 +200,10 @@ fn verdict(
     if job.state == JOB_TERMINAL_STATE {
         return Some(tree_end_reason(job));
     }
+    // A paused landing's question: the root is closed meanwhile, and `land_owner` closes it itself.
+    if id.starts_with(super::land_owner::ID_PREFIX) {
+        return None;
+    }
     if id.starts_with(PENDING_PREFIX) {
         return (!pending_record_matches(job, id))
             .then(|| "the pending start no longer exists".to_owned());
@@ -479,7 +483,7 @@ mod tests {
         assert_eq!(status(&pool, "d-drop").await, "obsolete");
     }
 
-    /// Incident 2026-11-24: the root's own branch is merged/dropped, the root waits on its
+    /// The root's own branch is merged/dropped, the root waits on its
     /// `root_park` decision, and the sweep must not close it (that made `ask_root` mint again).
     #[tokio::test]
     async fn root_park_decision_survives_sweep_when_root_waits_on_it() {
@@ -498,7 +502,7 @@ mod tests {
         }
     }
 
-    /// Guard against an over-broad fix: a non-root node's park decision still goes obsolete once
+    /// A non-root node's park decision still goes obsolete once
     /// its branch is gone, even while the root waits on another decision.
     #[tokio::test]
     async fn verdict_closes_branch_park_decision_when_branch_gone_but_not_root_wait() {

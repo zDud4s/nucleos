@@ -1,29 +1,19 @@
 //! Deferred notification delivery: the one module that knows a feed row IS a notification.
 //!
-//! The channel hub (`channels::routing`, in the núcleo) announces new `feed` rows to the primary
-//! channel, which is why `triage.rs` has always filtered on the writing side rather than the
-//! reading side. That single fact decides this module's whole shape: DEFERRING a notification
-//! cannot mean holding a message somewhere downstream, because the router reads the feed by cursor
-//! and has no queue of its own to hold it in — it means **not writing the feed row yet**. So this
-//! is not a second notification channel sitting beside the feed. It is the feed's waiting room.
+//! The channel hub (`channels::routing`) announces new `feed` rows by cursor and has no queue of
+//! its own, so DEFERRING a notification means **not writing the feed row yet**: this module is the
+//! feed's waiting room, not a second channel.
 //!
-//! The owner's selection (`notify_policy`, merged with a channel's `channel_notify_policy`
-//! overrides) is resolved by `channels::routing` too, not here and not in any sidecar: a channel
-//! adapter only delivers what the outbox hands it. The two are different questions:
-//! `channels::routing` answers WHETHER a kind is wanted at all, per channel; this module answers
-//! WHEN a wanted one is written, for every channel at once. A row can be held here and dropped
-//! there without either knowing about the other, so do not look for the selection in this module,
-//! where it deliberately is not.
+//! `channels::routing` answers WHETHER a kind is wanted at all, per channel (`notify_policy` merged
+//! with `channel_notify_policy` overrides; never in a sidecar); this module answers WHEN a wanted
+//! one is written, for every channel at once. The selection deliberately stays out of this module.
 //!
-//! `feed.rs` stays purely observational and knows nothing about any of this; `calendar.rs` is asked
-//! whether the person is busy and knows nothing about notifications. This module is the only place
-//! the two meet.
+//! `feed.rs` is purely observational and `calendar.rs` knows nothing about notifications; this
+//! module is the only place the two meet.
 //!
-//! **What is NOT deferred, and why.** Proposals are not: a pending proposal is autonomous work
-//! blocked on a human, and holding it back stops the agent rather than protecting the quiet. Kill
-//! switch and budget alerts are not: those are governance, and governance is immediate by
-//! definition. The choice is made per call site rather than by a list of kinds here, so that
-//! "does this wait?" is answered where the notification is written and is visible when reading it.
+//! NOT deferred: proposals (a pending proposal is agent work blocked on a human) and kill-switch
+//! and budget alerts (governance is immediate). The choice is made per call site, not by a list of
+//! kinds here, so "does this wait?" is visible where the notification is written.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -33,9 +23,7 @@ use serde::Serialize;
 
 use crate::state::AppState;
 
-/// How often the waiting room is checked. The cost of the interval is how late a held notification
-/// can be once the calendar opens, which is a far cheaper error than the one this whole mechanism
-/// exists to prevent.
+/// How often the waiting room is checked; the interval bounds how late a held notification can be.
 const FLUSH_INTERVAL_SECONDS: u64 = 30;
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -56,8 +44,7 @@ pub async fn deliver_or_defer(
     summary: &str,
 ) -> sqlx::Result<bool> {
     // `busy_at` fails OPEN: an unreadable calendar answers "free", and the notification goes out.
-    // See calendar.rs — this is the one place in the tree where failing open is the correct
-    // direction, because the failure being guarded against is silence.
+    // See calendar.rs: failing open is correct here because the failure guarded against is silence.
     if !crate::integrations::calendar::busy_at(pool, Utc::now()).await {
         crate::feed::append(pool, None, kind, summary, None, None).await?;
         return Ok(true);
@@ -79,8 +66,8 @@ pub async fn deliver_or_defer(
 
 /// Delivers everything waiting, oldest first, if the calendar has opened.
 ///
-/// Returns how many went out. Called on the tick and once at startup, because a daemon that was off
-/// when the meeting ended must not leave the queue sitting there until the next meeting.
+/// Returns how many went out. Called on the tick and once at startup, in case the daemon was off
+/// when the meeting ended.
 pub async fn flush_due(pool: &sqlx::SqlitePool) -> sqlx::Result<usize> {
     if crate::integrations::calendar::busy_at(pool, Utc::now()).await {
         return Ok(0);
@@ -145,8 +132,7 @@ pub async fn run_flush_loop(state: AppState) {
 
 /// `GET /notifications/pending` — what is being held, and what was held and later delivered.
 ///
-/// Delivered rows are kept and shown on purpose. The fear this feature earns is "did the calendar
-/// swallow something?", and a queue that only lists what has not arrived yet cannot answer it.
+/// Delivered rows are kept and shown on purpose, to answer "did the calendar swallow something?".
 pub async fn list_pending(State(state): State<AppState>) -> impl IntoResponse {
     let rows: Result<Vec<PendingNotification>, _> = sqlx::query_as(
         "SELECT id, kind, summary, queued_at, delivered_at FROM pending_notifications
@@ -242,6 +228,63 @@ mod tests {
         );
     }
 
+    /// The retry half of "one row that fails": the row left behind is not abandoned, the next tick
+    /// delivers it once whatever refused it is gone. The cursor is the row's state, not memory.
+    #[tokio::test]
+    async fn a_failed_delivery_goes_out_on_the_next_flush() {
+        let pool = test_pool().await;
+        book_around_now(&pool).await;
+        deliver_or_defer(&pool, "email_urgent", "poison")
+            .await
+            .expect("the hold to succeed");
+        sqlx::query(
+            "CREATE TRIGGER refuse_poison BEFORE INSERT ON feed
+             WHEN NEW.summary = 'poison' BEGIN SELECT RAISE(ABORT, 'poison'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM calendar_events")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(flush_due(&pool).await.expect("the first flush"), 0);
+        assert_eq!(undelivered_count(&pool).await, 1);
+
+        sqlx::query("DROP TRIGGER refuse_poison")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(flush_due(&pool).await.expect("the retry"), 1);
+        assert_eq!(feed_count(&pool).await, 1);
+        assert_eq!(undelivered_count(&pool).await, 0);
+    }
+
+    /// D13 seen from the caller: a calendar that cannot be read answers "free", so the notification
+    /// is written now instead of being held behind a busy check that will never succeed.
+    #[tokio::test]
+    async fn an_unreadable_calendar_still_delivers_the_notification() {
+        let pool = test_pool().await;
+        sqlx::query("DROP TABLE calendar_exceptions")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE calendar_events")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let delivered = deliver_or_defer(&pool, "email_urgent", "the roof is on fire")
+            .await
+            .expect("the write to succeed");
+
+        assert!(delivered, "a read error must notify, never hold");
+        assert_eq!(feed_count(&pool).await, 1);
+        assert_eq!(undelivered_count(&pool).await, 0);
+    }
+
     #[tokio::test]
     async fn a_free_calendar_writes_the_feed_row_immediately() {
         let pool = test_pool().await;
@@ -325,8 +368,7 @@ mod tests {
         assert_eq!(feed_count(&pool).await, 1);
     }
 
-    /// A delivered row stays, because the question this table has to be able to answer is "did the
-    /// calendar hold anything back, and did it arrive".
+    /// A delivered row stays, to answer "did the calendar hold anything back, and did it arrive".
     #[tokio::test]
     async fn a_delivered_notification_is_kept_rather_than_deleted() {
         let pool = test_pool().await;

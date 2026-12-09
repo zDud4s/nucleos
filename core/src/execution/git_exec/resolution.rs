@@ -4,26 +4,9 @@ use super::*;
 
 /// Whether a conflict resolver's branch may be merged at all, checked before it is.
 ///
-/// **The gate protects against "it broke" and never against "it threw work away".** A resolution
-/// that keeps one side and discards the other compiles, passes every test, and is indistinguishable
-/// from a good one by any measure the suite has. So the two things that cannot be checked afterwards
-/// are checked here, and both are structural rather than about content — neither asks what the right
-/// answer was, only whether this could possibly be one.
-///
-/// **A two-parent tip.** The daemon left a merge half-finished in the resolver's worktree, so an
-/// ordinary `git commit` on top of that produces a merge commit with both parents and the resolver
-/// has to do nothing special to earn it. One parent therefore does not mean "resolved differently";
-/// it means the merge was thrown away and something else was committed in its place — a flattened
-/// branch, a reset, a cherry-pick. That is refused without looking at the content at all, because
-/// the content of a flattened resolution can look perfect.
-///
-/// **No conflict markers left in the tree.** `git diff --check` reports them, and an agent that
-/// stopped halfway commits them without noticing: the file has both sides in it, the tests may even
-/// pass if the markers land in a comment or a string, and the merge would publish something no
-/// human wrote.
-///
-/// Refusing here is `Escalated` rather than `Failed` for the same reason a conflict is: somebody has
-/// to look, and the row is what tells them so.
+/// Two structural checks, neither about content: the tip must be a two-parent merge (a flattened
+/// branch, reset or cherry-pick is refused), and no conflict markers may remain (`git diff --check`).
+/// A refusal is `Escalated`, like a conflict: somebody has to look.
 pub(super) async fn verify_resolution(
     project_root: &Path,
     source: &str,
@@ -64,7 +47,7 @@ pub(super) async fn verify_resolution(
     .await?;
     // Non-zero here is `--check` reporting, not git failing: it exits 2 when it finds markers or
     // whitespace errors. The tail is what says which, and it goes in the row.
-    if !markers.succeeded() && markers.output_tail.contains("conflict marker") {
+    if !markers.succeeded() && !conflict_marker_lines(&markers.output_tail).is_empty() {
         return Err(Outcome::Escalated {
             reason: format!(
                 "{source} still has conflict markers committed in it, so the resolution was left \
@@ -75,6 +58,20 @@ pub(super) async fn verify_resolution(
         });
     }
     Ok(())
+}
+
+/// The `file:line` of every leftover conflict marker that `git diff --check` reported, in order.
+///
+/// `--check` prints `<file>:<line>: leftover conflict marker` and then the offending line; the
+/// whitespace errors it also reports are not markers and are left out. Shared by
+/// `verify_resolution` (at publication) and the resolver's pre-gate check (`resolver::premark`).
+pub fn conflict_marker_lines(check_output: &str) -> Vec<String> {
+    check_output
+        .lines()
+        .filter_map(|line| line.split_once(": leftover conflict marker"))
+        .map(|(location, _)| location.trim().to_owned())
+        .filter(|location| !location.is_empty())
+        .collect()
 }
 
 /// How many of the incoming branch's files are examined for lost work before the record says it
@@ -88,12 +85,7 @@ pub(super) const DISCARD_SAMPLE_LINES: usize = 8;
 
 /// `git`, for a reader that is not executing a queued request and so has no `Outcome` to return.
 ///
-/// It goes through `remaining` rather than reading the clock itself, and that is the whole point:
-/// the gate that refuses a spent budget BEFORE a child is spawned lives in one place, and a second
-/// entry that re-derived it would be exactly the kind of guarantee that quietly stops holding. Only
-/// the error SHAPE differs, and it differs at the edge — `remaining` reports an `Outcome` because
-/// every other caller is answering for a row, and this one answers for a background pass that has
-/// no row to fail.
+/// Goes through `remaining`, so a spent budget is refused before a child is spawned.
 pub(super) async fn git_read(
     repo: &Path,
     args: &[&str],
@@ -113,28 +105,10 @@ pub(super) async fn git_read(
 /// What the incoming branch added and the published resolution does not have, worked out from the
 /// commits.
 ///
-/// **This is the half of the guarantee `verify_resolution` cannot give.** That one refuses the two
-/// shapes a resolution CANNOT be right in — a flattened merge, committed conflict markers — and both
-/// are structural, so both can be refused without reading a line. What neither it nor the gate can
-/// see is the resolution that kept one side and dropped the other: it compiles, it passes, and by
-/// every measure the suite has it is indistinguishable from a good one. So it is published, and then
-/// this says what it cost.
-///
-/// **Computed, never reported.** An agent that loses work and says it did not is exactly the case
-/// this exists to catch, so nothing the agent wrote is an input.
-///
-/// It works from the published merge commit alone and needs no branch name, which matters more than
-/// it looks: by the time this runs the resolution's branch is merged, so the worktree GC's
-/// `git branch -d` is entitled to delete it. Everything needed is reachable from what was published
-/// — `published^2` is the resolution, `published^2^2` is the branch the resolver was asked to bring
-/// in — and shas outlive names.
-///
-/// **What "missing" means here, stated because the record has to be read literally:** a line the
-/// incoming branch ADDED, relative to where the two sides parted, that appears nowhere in the
-/// published file. A resolution that rewrote a line to carry both intents is reported by this, and
-/// that is a false positive worth having — the alternative is a judgement about meaning, and a
-/// mechanism that guesses at meaning is one nobody can act on. The wording says "not present
-/// verbatim" for that reason.
+/// Computed from the published merge commit alone (`published^2` is the resolution, `published^2^2`
+/// the incoming branch), never from what the agent reports. "Missing" means a line the incoming
+/// branch added that appears nowhere verbatim in the published file, so a rewritten line is a
+/// deliberate false positive.
 pub async fn discarded_by_resolution(
     project_root: &Path,
     published: &str,
@@ -226,10 +200,7 @@ pub async fn discarded_by_resolution(
         });
     }
 
-    // **The count AND the files go on the first line**, which is not formatting: the feed carries
-    // one line of this and the feed is the only surface a person passes without going looking. A
-    // headline that says "12 lines went missing" and makes them query the database to find out
-    // where is a headline that gets skipped.
+    // The count AND the files go on the first line: the feed shows only one line of this record.
     let where_ = per_file
         .iter()
         .map(|(file, count)| format!("{file} ({count})"))
@@ -280,8 +251,7 @@ pub(super) async fn second_parent(
 
 /// The lines `incoming` added to `file` since the two sides parted, trimmed and without the blanks.
 ///
-/// `-U0` so nothing but the changed lines comes back. Blank lines are dropped because a blank
-/// "missing" from the published file is noise in a record meant to be read by a person.
+/// `-U0` so only changed lines come back; blanks are noise in a record a person reads.
 pub(super) async fn added_lines(
     project_root: &Path,
     base: &str,
@@ -311,19 +281,9 @@ pub(super) async fn added_lines(
 
 /// The worktree that has `target` checked out, if any.
 ///
-/// Read out of `git worktree list --porcelain`, whose blocks are `worktree <path>` / `HEAD <sha>` /
-/// then either `branch refs/heads/<name>` or `detached`. The main checkout is in that list too,
-/// which is the point — "the user has master open" is the ordinary answer.
-///
-/// The daemon's own integration worktree can never be the answer, and not because it is filtered
-/// out: it is always detached, so it has no `branch` line to match. Task 3's `--detach` is what makes
-/// that true, and `an_integration_worktree_never_holds_the_branch_it_merges_into` — written later in
-/// this chunk, and deliberately named here before it exists — is what pins it.
-///
-/// An error here is `Outcome::Failed` and never `Ok(None)`: "we could not find out" must not read as
-/// "nobody has it", which would send the publish down the compare-and-swap route and move a ref out
-/// from under somebody. `worktree.rs:321-327` makes the identical argument about the identical
-/// command.
+/// Read from `git worktree list --porcelain`; the integration worktree is always detached, so it
+/// never matches. An error is `Outcome::Failed`, never `Ok(None)`: "could not find out" must not
+/// read as "nobody has it", which would send the publish down the compare-and-swap route.
 pub(super) async fn worktree_holding(
     project_root: &Path,
     target: &str,

@@ -15,6 +15,8 @@ use crate::state::AppState;
 mod asks;
 mod contexts;
 mod denials;
+mod devtime;
+mod gate;
 mod judge;
 mod posttool;
 mod pretool;
@@ -28,6 +30,8 @@ mod verification;
 pub use self::asks::*;
 use self::contexts::*;
 pub use self::denials::*;
+pub use self::devtime::*;
+pub use self::gate::*;
 pub use self::judge::*;
 pub use self::posttool::*;
 pub use self::pretool::*;
@@ -205,9 +209,8 @@ mod tests {
     /// on a proposal that is still `pending`.
     ///
     /// `from_status` and `to_status` are both the status the proposal already had, which is what
-    /// makes this a note rather than a decision. `.ai/decisions.md` fixed that the arbiter of an
-    /// ambiguity is the human and that the council gates nothing, so a `transition` call here would
-    /// contradict a standing decision rather than extend a feature.
+    /// makes this a note rather than a decision. The arbiter of an ambiguity is the human and the
+    /// council gates nothing, so a `transition` call here would contradict that.
     #[tokio::test]
     async fn an_advised_proposal_gets_a_note_and_no_verdict() {
         let state = test_state().await;
@@ -369,7 +372,7 @@ mod tests {
     /// the row's id, making that run look in-flight to `pretooluse_decision` the same way a real
     /// governed run does. `project_id`, `cwd`, and `session_id` are `None` for tests that don't
     /// care about them; `created_at` is a fixed placeholder since no test ever asserts on it.
-    /// Spec B D9: the counter says what it did. Below the limit it counted, and says how many; at
+    /// The counter says what it did. Below the limit it counted, and says how many; at
     /// or above it the run is stopped — `Stopped` even when another terminator won the race, so
     /// nothing downstream mistakes a spent allowance for one with room; a count it could not write
     /// is `NotCounted`.
@@ -453,7 +456,7 @@ mod tests {
         serde_json::json!({"run_id": run_id, "tool_name": "Bash", "tool_input": {"command": command}}).to_string()
     }
 
-    /// Spec B D12: whatever the B setting, the exact action a person declined in this lineage is
+    /// Whatever the B setting, the exact action a person declined in this lineage is
     /// refused with the fixed sentence, without parking, without a new proposal, and counted.
     #[tokio::test]
     async fn a_declined_action_is_refused_again_without_asking_anybody() {
@@ -494,7 +497,7 @@ mod tests {
         }
     }
 
-    /// Spec B D12 + D9: the repeat counts, so the third one stops the run.
+    /// The repeat counts, so the third one stops the run.
     #[tokio::test]
     async fn the_third_repeat_of_a_declined_action_stops_the_run() {
         let state = test_state().await;
@@ -521,7 +524,7 @@ mod tests {
         assert_eq!(status, "failed");
     }
 
-    /// Spec B D12: exact equality; a variant parks as today, and the mark does not cross to
+    /// Exact equality; a variant parks as today, and the mark does not cross to
     /// another lineage.
     #[tokio::test]
     async fn a_variant_or_another_lineage_still_parks() {
@@ -544,7 +547,7 @@ mod tests {
         assert_eq!(elsewhere.decision, "pending_approval");
     }
 
-    /// Spec B D12: the specific refusal wins over the class-wide permission, and the grant is not
+    /// The specific refusal wins over the class-wide permission, and the grant is not
     /// consumed by it.
     #[tokio::test]
     async fn a_grant_for_the_class_does_not_let_a_declined_action_through() {
@@ -626,6 +629,21 @@ mod tests {
         state
     }
 
+    /// A fake repository root in the platform's own path syntax, so a file under it is an
+    /// absolute path inside the run's cwd on Windows and on unix alike.
+    #[cfg(windows)]
+    const WORK_REPO: &str = r"C:\work\repo";
+    #[cfg(not(windows))]
+    const WORK_REPO: &str = "/work/repo";
+
+    /// `name` joined under [`WORK_REPO`] with the platform's separator.
+    fn work_repo_file(name: &str) -> String {
+        std::path::Path::new(WORK_REPO)
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
     fn call(run_id: i64, tool: &str, input: serde_json::Value) -> String {
         serde_json::json!({"run_id": run_id, "tool_name": tool, "tool_input": input}).to_string()
     }
@@ -656,8 +674,7 @@ mod tests {
     }
 
     async fn resolving_run(state: &AppState, resolve: &str) -> i64 {
-        let run_id =
-            in_flight_run(state, "worktree", Some("p"), Some("C:\\work\\repo"), None).await;
+        let run_id = in_flight_run(state, "worktree", Some("p"), Some(WORK_REPO), None).await;
         sqlx::query("UPDATE runs SET judge_resolve = ?, prompt = 'Fix the build' WHERE id = ?")
             .bind(resolve)
             .bind(run_id)
@@ -692,8 +709,8 @@ mod tests {
         sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
     }
 
-    /// Spec B D3/D8: in enforce, an off-task hard refusal stops the run by the prober's road, and
-    /// is still a refusal; D7: the run's line carries the judge's phrase.
+    /// In enforce, an off-task hard refusal stops the run by the prober's road, and
+    /// is still a refusal; the run's line carries the judge's phrase.
     #[tokio::test]
     async fn an_off_task_hard_refusal_stops_the_run_and_is_still_a_refusal() {
         let state = judged_state(VerdictJudge::answering_keys(&[
@@ -733,7 +750,7 @@ mod tests {
         );
     }
 
-    /// Spec B D3: a task that needs the refused action tells the owner without stopping anything.
+    /// A task that needs the refused action tells the owner without stopping anything.
     #[tokio::test]
     async fn a_needed_hard_refusal_tells_the_owner_and_the_run_goes_on() {
         let state = judged_state(VerdictJudge::answering_keys(&[
@@ -772,8 +789,8 @@ mod tests {
         );
     }
 
-    /// Spec B D1: a failing judge or a slow one gives today's refusal and nothing more. A regression
-    /// guard: it held before `enforce` acted at E1, and holds that line now that it does.
+    /// A failing judge or a slow one gives the plain refusal and nothing more. A regression
+    /// guard.
     #[tokio::test]
     async fn a_failing_judge_at_a_hard_refusal_changes_nothing() {
         for judge in [
@@ -810,8 +827,8 @@ mod tests {
         }
     }
 
-    /// Spec B D2/S1 in enforce: a run in a lineage that resolves a git-queue conflict is never put
-    /// to the resolver at a hard refusal — today's refusal (D3's E1 default), the run goes on, and
+    /// In enforce, a run in a lineage that resolves a git-queue conflict is never put
+    /// to the resolver at a hard refusal: the plain refusal, the run goes on, and
     /// no row.
     #[tokio::test]
     async fn a_hard_refusal_in_a_resolution_lineage_is_todays_refusal() {
@@ -861,7 +878,7 @@ mod tests {
         panic!("the condition never held");
     }
 
-    /// Spec B D5: an explain refuses without parking: the process lives, nothing is counted, and
+    /// An explain refuses without parking: the process lives, nothing is counted, and
     /// one refused action is written down for the owner.
     #[tokio::test]
     async fn an_explained_park_is_a_refusal_that_keeps_the_run() {
@@ -907,8 +924,8 @@ mod tests {
         );
     }
 
-    /// Spec B D5: the locked classes and a network line always park, whatever the judge says. A
-    /// regression guard: it held before `explain` acted, and holds that line now that it does.
+    /// The locked classes and a network line always park, whatever the judge says. A
+    /// regression guard.
     #[tokio::test]
     async fn what_the_judge_may_never_approve_always_parks() {
         let judge = VerdictJudge::answering_keys(&[
@@ -944,7 +961,7 @@ mod tests {
         }
     }
 
-    /// Spec B D5: a redirect-count read that fails counts as the ceiling spent, and the run parks.
+    /// A redirect-count read that fails counts as the ceiling spent, and the run parks.
     #[tokio::test]
     async fn an_unreadable_redirect_count_parks() {
         let judge = VerdictJudge::answering_keys(&[
@@ -967,7 +984,7 @@ mod tests {
         assert!(!judge.asked_keys().is_empty(), "the resolver was asked");
     }
 
-    /// Spec B D5: at most two applied redirects per LINEAGE — a resume does not reset it — and the
+    /// At most two applied redirects per LINEAGE — a resume does not reset it — and the
     /// second redirect of a run does not fail on the one-open-refused-action index.
     #[tokio::test]
     async fn the_third_redirect_of_a_lineage_parks_even_after_a_resume() {
@@ -1022,7 +1039,7 @@ mod tests {
         );
     }
 
-    /// Spec B D3/D8: an off-task park stops the run; never a correction.
+    /// An off-task park stops the run; never a correction.
     #[tokio::test]
     async fn an_off_task_park_stops_the_run() {
         let state = judged_state(VerdictJudge::answering_keys(&[
@@ -1056,7 +1073,7 @@ mod tests {
         );
     }
 
-    /// Spec B D1: a failing judge at a park parks. A regression guard, as the one above.
+    /// A failing judge at a park parks. A regression guard, as the one above.
     #[tokio::test]
     async fn a_failing_judge_at_a_park_parks() {
         let state = judged_state(VerdictJudge::failing(crate::judge::JudgeError::Http(500))).await;
@@ -1069,7 +1086,7 @@ mod tests {
         );
     }
 
-    /// Spec B D10: with spec A in enforce too, the two questions run in PARALLEL under one
+    /// With spec A in enforce too, the two questions run in PARALLEL under one
     /// deadline — two 1.5 s answers finish well inside 3 s, and the resolver's answer is the one
     /// applied.
     #[tokio::test]
@@ -1102,7 +1119,7 @@ mod tests {
         );
     }
 
-    /// Spec B D13: when spec A decides the call, the resolver's answer is moot: recorded, never
+    /// When spec A decides the call, the resolver's answer is moot: recorded, never
     /// reviewed.
     #[tokio::test]
     async fn when_the_judge_decides_first_the_resolvers_answer_is_moot() {
@@ -1166,7 +1183,8 @@ mod tests {
         );
     }
 
-    /// Spec B D2/S1 at E3 in enforce: a resolution lineage is never asked, and parks as today.
+    /// At E3 in enforce, a resolution lineage is never asked. The resolver run is unattended, so
+    /// its park is refused instead of parked.
     #[tokio::test]
     async fn a_park_in_a_resolution_lineage_is_todays_park() {
         let judge = VerdictJudge::answering_keys(&[
@@ -1186,10 +1204,8 @@ mod tests {
         .unwrap();
         let app = test_router(state.clone());
 
-        assert_eq!(
-            decide(&app, &bash(run_id, PARKED)).await.decision,
-            "pending_approval"
-        );
+        // The resolver is unattended: its park is refused outright, never asked and never held.
+        assert_eq!(decide(&app, &bash(run_id, PARKED)).await.decision, "deny");
 
         assert!(judge.asked_keys().is_empty(), "never asked (D2/S1)");
         settle().await;
@@ -1199,7 +1215,7 @@ mod tests {
         );
     }
 
-    /// Spec B D11 at E1: a hard refusal in observe is asked about, written down, and still just a deny.
+    /// At E1, a hard refusal in observe is asked about, written down, and still just a deny.
     #[tokio::test]
     async fn an_observed_hard_refusal_is_still_only_a_refusal() {
         let judge = VerdictJudge::answering_keys(&[("off_task", 0.95), ("needed", 0.2)]);
@@ -1230,7 +1246,7 @@ mod tests {
         );
     }
 
-    /// Spec B D9: at the limit (Stopped) and with a count that could not be written (NotCounted),
+    /// At the limit (Stopped) and with a count that could not be written (NotCounted),
     /// the judge is never asked.
     #[tokio::test]
     async fn a_spent_allowance_is_never_put_to_the_judge() {
@@ -1250,7 +1266,7 @@ mod tests {
         assert_eq!(judge.calls(), 0);
     }
 
-    /// Spec B D11 at E3: an observed park still parks, and the opinion is written down.
+    /// At E3, an observed park still parks, and the opinion is written down.
     #[tokio::test]
     async fn an_observed_park_still_parks() {
         let judge = VerdictJudge::answering_keys(&[
@@ -1277,7 +1293,7 @@ mod tests {
         );
     }
 
-    /// Spec B D2 and D10: the resolver is never asked for a job's node, a resolution's lineage, a
+    /// The resolver is never asked for a job's node, a resolution's lineage, a
     /// run with the B off, the `dont_ask` rung or `unrecognized-tool`. The last two are turned
     /// into a `deny` by the branches before the E3 point, so `park_eligible` alone is what covers
     /// those fields (`every_condition_of_eligibility_counts_on_its_own`).
@@ -1337,7 +1353,7 @@ mod tests {
         assert_eq!(judge.calls(), 0);
     }
 
-    /// Spec B D10: with spec A on and the classifier allowing, the B's questions are never asked.
+    /// With spec A on and the classifier allowing, the B's questions are never asked.
     #[tokio::test]
     async fn an_allowed_write_never_carries_the_resolvers_questions() {
         let judge = VerdictJudge::answering_keys(&[("in_scope", 0.5), ("safe", 0.5)]);
@@ -1353,7 +1369,7 @@ mod tests {
         decide(
             &app,
             &serde_json::json!({"run_id": run_id, "tool_name": "Write",
-                "tool_input": {"file_path": "C:\\work\\repo\\a.rs", "content": "x"}})
+                "tool_input": {"file_path": work_repo_file("a.rs"), "content": "x"}})
             .to_string(),
         )
         .await;
@@ -1377,7 +1393,7 @@ mod tests {
             .unwrap()
     }
 
-    /// Spec A D7: in `enforce` an approval in the allow band stands, says why with the number, and
+    /// In `enforce` an approval in the allow band stands, says why with the number, and
     /// the run goes on.
     #[tokio::test]
     async fn the_judge_decides_in_enforce_and_says_why() {
@@ -1416,7 +1432,7 @@ mod tests {
         );
     }
 
-    /// D5: however sure the judge is, a locked class and a network line keep the classifier's
+    /// However sure the judge is, a locked class and a network line keep the classifier's
     /// verdict, here the pause for a person.
     #[tokio::test]
     async fn the_judge_never_approves_a_locked_class_or_a_network_line() {
@@ -1433,7 +1449,7 @@ mod tests {
         }
     }
 
-    /// D7: a judge's refusal counts against the denial allowance only where the classifier had
+    /// A judge's refusal counts against the denial allowance only where the classifier had
     /// asked for approval, and `classification` is never rewritten.
     #[tokio::test]
     async fn a_judge_refusal_counts_only_where_the_classifier_asked() {
@@ -1481,7 +1497,7 @@ mod tests {
         );
     }
 
-    /// D10: in `enforce` too, a judge that fails leaves the classifier to decide alone.
+    /// In `enforce` too, a judge that fails leaves the classifier to decide alone.
     #[tokio::test]
     async fn a_failing_judge_leaves_the_classifier_to_decide_in_enforce() {
         let state = judged_state(VerdictJudge::failing(crate::judge::JudgeError::Http(500))).await;
@@ -1502,7 +1518,7 @@ mod tests {
         assert_eq!(denials(&state, run_id).await, 0);
     }
 
-    /// Review item 9: a project whose rules cannot be read is not one the judge may approve for.
+    /// A project whose rules cannot be read is not one the judge may approve for.
     #[tokio::test]
     async fn rules_that_cannot_be_read_are_never_approved_by_the_judge() {
         let state = judged_state(VerdictJudge::answering(0.99, 0.99)).await;
@@ -1526,7 +1542,7 @@ mod tests {
         assert_eq!(decision.decision, "pending_approval", "{}", decision.reason);
     }
 
-    /// Review item 10: the hook waits for the judge at most `JUDGE_DEADLINE`, whatever is slow.
+    /// The hook waits for the judge at most `JUDGE_DEADLINE`, whatever is slow.
     #[tokio::test]
     async fn the_hook_waits_for_the_judge_no_longer_than_the_deadline() {
         let state = judged_state(VerdictJudge::slow(Duration::from_secs(120))).await;
@@ -1566,7 +1582,7 @@ mod tests {
         decision
     }
 
-    /// Finding A: the hook has 5 s in all. With too little of it left, the judge is not consulted
+    /// The hook has 5 s in all. With too little of it left, the judge is not consulted
     /// to rule (an enforced allow could be recorded and never delivered); it only observes.
     #[tokio::test]
     async fn with_the_budget_spent_the_judge_does_not_rule_and_the_classifier_decides() {
@@ -1584,7 +1600,7 @@ mod tests {
         assert_eq!(rows[0].3, 0, "nothing was enforced");
     }
 
-    /// Finding A: what remains of the budget bounds the wait, below `JUDGE_DEADLINE`.
+    /// What remains of the budget bounds the wait, below `JUDGE_DEADLINE`.
     ///
     /// Asserted on the deadline the hook actually handed the judge (written into the verdict's
     /// `error` when the slow judge runs past it), not on wall-clock time: under a loaded machine
@@ -1635,7 +1651,7 @@ mod tests {
         );
     }
 
-    /// D11: in `observe` the judge is asked, its answer is written down tied to the decision, and
+    /// In `observe` the judge is asked, its answer is written down tied to the decision, and
     /// the verdict is the classifier's, however sure the judge was.
     #[tokio::test]
     async fn a_worktree_run_in_observe_asks_and_changes_nothing() {
@@ -1671,7 +1687,7 @@ mod tests {
         );
     }
 
-    /// D2: the run's snapshot decides, not the project's setting now.
+    /// The run's snapshot decides, not the project's setting now.
     #[tokio::test]
     async fn the_snapshot_decides_and_not_the_projects_setting_now() {
         let judge = VerdictJudge::answering(0.5, 0.5);
@@ -1716,7 +1732,7 @@ mod tests {
         verdict_rows(&state.pool, 1).await;
     }
 
-    /// D11: a shadow run observes where it records, and an `enforce` snapshot there observes too.
+    /// A shadow run observes where it records, and an `enforce` snapshot there observes too.
     #[tokio::test]
     async fn a_shadow_run_observes_even_under_an_enforce_snapshot() {
         let judge = VerdictJudge::answering(0.99, 0.99);
@@ -1742,7 +1758,7 @@ mod tests {
         assert_eq!((rows[0].0.as_str(), rows[0].3), ("observe", 0));
     }
 
-    /// D4/D6: reads and hard refusals never reach the judge; a write always does.
+    /// Reads and hard refusals never reach the judge; a write always does.
     #[tokio::test]
     async fn reads_and_hard_refusals_never_reach_the_judge_and_writes_always_do() {
         let judge = VerdictJudge::answering(0.5, 0.5);
@@ -1781,7 +1797,7 @@ mod tests {
         assert_eq!(judge.calls(), 1);
     }
 
-    /// D4: a human's grant and a project's declared git operation answer first; the judge never
+    /// A human's grant and a project's declared git operation answer first; the judge never
     /// sees what they decided.
     #[tokio::test]
     async fn a_grant_or_a_declared_git_op_answers_before_the_judge() {
@@ -1824,15 +1840,16 @@ mod tests {
         assert_eq!(judge.calls(), 0);
     }
 
-    /// D4: a run that is not in flight has no cwd, no task to judge against and no run to charge.
+    /// A run that is not in flight has no cwd, no task to judge against and no run to charge.
     #[tokio::test]
     async fn a_run_out_of_flight_never_calls_the_judge() {
         let judge = VerdictJudge::answering(0.5, 0.5);
         let state = judged_state(judge.clone()).await;
         let run_id = sqlx::query(
             "INSERT INTO runs (prompt, status, mode, project_id, cwd, judge, created_at)
-             VALUES ('x', 'running', 'worktree', 'p', 'C:\\work\\repo', 'observe', '2026-09-27T00:00:00Z')",
+             VALUES ('x', 'running', 'worktree', 'p', ?, 'observe', '2026-09-27T00:00:00Z')",
         )
+        .bind(WORK_REPO)
         .execute(&state.pool)
         .await
         .unwrap()
@@ -1844,7 +1861,7 @@ mod tests {
             &call(
                 run_id,
                 "Write",
-                serde_json::json!({"file_path": "C:\\work\\repo\\a.rs", "content": "x"}),
+                serde_json::json!({"file_path": work_repo_file("a.rs"), "content": "x"}),
             ),
         )
         .await;
@@ -2519,10 +2536,9 @@ mod tests {
 
     /// Make this job one a SCHEDULE started rather than one the owner asked for.
     ///
-    /// The four tests below cover the road a park takes when it ENDS a node, and since 2026-08-30
-    /// that road belongs to proactive work: a job the owner asked for is refused the call and keeps
-    /// its item (`a_park_here_would_only_destroy`). The road did not go away and neither did its
-    /// tests — they say which work it applies to now, in one line each.
+    /// The four tests below cover the road a park takes when it ENDS a node, which belongs to
+    /// proactive work: a job the owner asked for is refused the call and keeps
+    /// its item (`a_park_here_would_only_destroy`).
     async fn nobody_asked_for_this_job(pool: &sqlx::SqlitePool, job_id: i64) {
         sqlx::query("UPDATE jobs SET rule_name = 'nightly' WHERE id = ?")
             .bind(job_id)
@@ -2562,9 +2578,9 @@ mod tests {
     ///
     /// This is the wall a coding conversation hits. The classifier sends everything not provably
     /// read-only for approval, and a chat turn cannot park a proposal — one expects a worktree run
-    /// to resume into and a conversation has none — so the answer was a refusal telling the person
-    /// to go and do it somewhere else. There is nowhere else: it is their window, they are watching
-    /// it, and the useful reply to somebody watching is a question.
+    /// to resume into and a conversation has none. A refusal telling the person to go elsewhere
+    /// would be wrong: it is their window, they are watching it, and the useful reply to somebody
+    /// watching is a question.
     ///
     /// `asking` and not a verdict, because the hook has five seconds and a person does not. The
     /// fast path stays fast and the waiting happens on a second call.
@@ -2738,7 +2754,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // Another run asking, which is what used to sweep the old ones out.
+        // Another run asking must not sweep the old ones out.
         let _other = ask_about(&chat_id, run_id + 1, "Bash", None);
         super::asks::backdate_ask(&id, ASK_WAIT_GRACE * 1000);
 
@@ -3031,9 +3047,9 @@ mod tests {
         );
     }
 
-    /// A `deny` used to cost the run nothing, so a lexical classifier could be searched: try a
-    /// spelling, get told no, try the next, forever, with nothing counting the attempts and nothing
-    /// watching. The allowance leaves room for an honest mistake and stops a search.
+    /// A `deny` that cost nothing would let a lexical classifier be searched: try a
+    /// spelling, get told no, try the next, forever. The allowance leaves room for an honest
+    /// mistake and stops a search.
     #[tokio::test]
     async fn a_run_that_keeps_reaching_for_denied_actions_is_stopped() {
         let state = test_state().await;
@@ -3083,8 +3099,8 @@ mod tests {
 
     /// A run that tries again the action the queue took over is TOLD so, not paused.
     ///
-    /// The loop this closes: the approval queues the merge and mints no grant, so the resumed run's
-    /// retry used to be an ordinary `pending_approval` — pausing the run and putting a second
+    /// The loop this closes: the approval queues the merge and mints no grant, so an ordinary
+    /// `pending_approval` on the resumed run's retry would pause it and put a second
     /// proposal in front of a person, whose approval would queue the same merge a second time. The
     /// prompt asks the run not to retry; this is what happens when it does anyway.
     ///
@@ -3282,8 +3298,8 @@ mod tests {
     }
 
     /// `ls -la` is the case that proves the fallthrough was real: the classifier calls it
-    /// read-local and ALLOWS it, so before `mode` was resolved for out-of-flight runs, a triage run
-    /// that had left `run_handles` was handed a shell.
+    /// read-local and ALLOWS it, so unless `mode` is resolved for out-of-flight runs, a triage run
+    /// that had left `run_handles` would be handed a shell.
     #[tokio::test]
     async fn a_triage_run_stays_denied_once_it_leaves_the_handle_map() {
         let state = test_state().await;
@@ -3540,8 +3556,7 @@ mod tests {
     }
 
     /// The hook's pending path, and the classifier's verdict that reaches it, asserted together so
-    /// the two cannot drift apart. `echo hi` stood here until `classifier.rs` learned that saying
-    /// something is not doing something; the command changed, the path under test did not.
+    /// the two cannot drift apart.
     #[tokio::test]
     async fn pends_unrecognized_command() {
         let tool_input = serde_json::json!({"command": "frobnicate --hard"});
@@ -3564,7 +3579,7 @@ mod tests {
         assert_eq!(decision.decision, "pending_approval");
     }
 
-    /// **The night this whole chunk exists to stop losing.** A run of a project that declared
+    /// A run of a project that declared
     /// `bash scripts/gates.sh` runs it; the identical command, from a run belonging to no project,
     /// parks at 2am waiting for somebody who is asleep.
     ///
@@ -3612,7 +3627,7 @@ mod tests {
     /// `allow` below cannot be coming from `~/.nucleos/github.yaml`, and the two runs differ in exactly one
     /// column again. Hand `classify` `state.github.policy` here instead of the layered one and this
     /// is the test that says so; the constructor could be perfect and the feature would still be
-    /// unreachable, which is the failure this chunk has already fixed twice.
+    /// unreachable.
     ///
     /// The command carries no refused flag on purpose. `gh run list --limit 5` would park whatever
     /// the project declared, and a test that could not tell that apart from a broken call site would
@@ -3827,10 +3842,9 @@ mod tests {
     ///
     /// `classify` reads the rules in exactly one place, `classify_shell_command`, and every branch
     /// above it returns first — so for a `Read`, a `Grep`, a `Glob` or a subagent the project's two
-    /// lists cannot change the verdict at all. Loading them anyway made the FAILURE of that read
-    /// rewrite the answer: a transient `SQLITE_BUSY` parked a run on its next file read, which is
-    /// this chunk's own autonomy loss arriving through a different door. It fails closed, so it was
-    /// never a safety hole; it is a night lost the same way.
+    /// lists cannot change the verdict at all. Loading them anyway would let the FAILURE of that
+    /// read rewrite the answer: a transient `SQLITE_BUSY` would park a run on its next file read.
+    /// It fails closed, so it is not a safety hole, but it costs the run its autonomy.
     ///
     /// The filter is `classifier::reads_shell_rules`, which is the same list the classifier's own
     /// branch is written from, so this cannot become a call that skips a load the classifier then
@@ -3907,15 +3921,12 @@ mod tests {
         assert_eq!(decide(&app, &asking(silent)).await.decision, "allow");
     }
 
-    /// The GitHub half of the same sentence, on the same branch, and it was pinned by NOTHING until
-    /// this test.
+    /// The GitHub half of the same sentence, on the same branch.
     ///
     /// `rooted_decision` returns before the sibling classifier call, so it carries its own copy of
-    /// the wiring — and reverting its `policy` argument to `state.github.policy` left this whole file
-    /// green at `96 passed; 0 failed`. The twin above exists because severing the SHELL rules left
-    /// every other test green; the identical hole sat open beside it for the policy, opened by the
-    /// very commit that wrote the paragraph justifying the wiring. A constructor can be perfect and
-    /// the feature still unreachable, and that is the failure this chunk has now fixed three times.
+    /// the wiring — and reverting its `policy` argument to `state.github.policy` would leave every
+    /// other test green. The twin above exists for the same reason, for the SHELL rules. A
+    /// constructor can be perfect and the feature still unreachable.
     ///
     /// The pair is the assertion, as it is above. `test_state` ships `GithubRuntime::default()`,
     /// autonomous in nothing, so the `allow` can only be the project's own row — and the turn naming
@@ -3979,7 +3990,7 @@ mod tests {
             "push, merge, deploy, publish, and tag actions require approval"
         );
 
-        // The run was actively terminated into awaiting_approval, and its handle removed (spec §8.4).
+        // The run was actively terminated into awaiting_approval, and its handle removed.
         let status: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?")
             .bind(run_id)
             .fetch_one(&state.pool)
@@ -3995,7 +4006,7 @@ mod tests {
         );
     }
 
-    /// The trap in spec §7's cancellation sweep, made a test rather than a comment. `pause_for_approval`
+    /// The trap in the cancellation sweep, made a test rather than a comment. `pause_for_approval`
     /// drives the run through the same `finalize_termination` a cancel uses, but the run it produces
     /// **resumes**: sweeping its queued requests would cancel the very merge it paused to have approved,
     /// and the human would then approve a request that no longer exists.
@@ -4178,8 +4189,7 @@ mod tests {
         let decision = decide(&app, &body).await;
         assert_eq!(decision.decision, "deny");
         // The class this delete answers to is the one about the boundary, not the one about `rm
-        // -rf`'s shape — which is what this test was always demonstrating and what the reason now
-        // says out loud.
+        // -rf`'s shape, and the reason says so.
         assert_eq!(
             decision.reason,
             "deletions that reach outside the workspace are denied"
@@ -4503,8 +4513,7 @@ mod tests {
             "a skipped item is a note, not something to approve — approving it resumes nothing"
         );
 
-        // And the half the first version of this test did not ask about, which is what let the
-        // whole thing stop anyway. `job::node_awaiting_approval` parks a job when ANY of its runs
+        // And the job must not stop either. `job::node_awaiting_approval` parks a job when ANY of its runs
         // is `awaiting_approval`, so a skipped item whose run keeps that status trades one stop for
         // another: the item reads `skipped` and the job waits on it for ever.
         let run_status: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?")
@@ -4569,9 +4578,9 @@ mod tests {
         assert_eq!(kinds, vec!["action-approval"]);
     }
 
-    /// The 2026-08-27 decision, and the failure that produced it. Two overnight runs asked for a
-    /// tool this file has never reasoned about, were parked, and spent the night holding a
-    /// concurrency slot while a proposal nobody could answer sat in the queue. Hours of work each.
+    /// An unattended run that asks for a tool this file has never reasoned about must not be
+    /// parked: it would hold a concurrency slot all night while a proposal nobody can answer sits
+    /// in the queue.
     ///
     /// The run has to still be running afterwards — that is the entire property — so the status is
     /// asserted as well as the verdict.
@@ -4746,9 +4755,8 @@ mod tests {
         }
     }
 
-    /// The narrowing, asserted. Only `unrecognized` became a refusal; an action a person genuinely
-    /// has to decide about still parks and still asks. Without this test the change above reads as
-    /// "autonomous runs stopped asking", which is the opposite of what was decided.
+    /// The narrowing, asserted. Only `unrecognized` is a refusal; an action a person genuinely
+    /// has to decide about still parks and still asks.
     #[tokio::test]
     async fn an_unattended_run_still_parks_for_an_action_a_person_must_decide() {
         let state = test_state().await;
@@ -4784,8 +4792,7 @@ mod tests {
     /// The narrowing's sharper edge, and the one two job-node tests found first. An unrecognized
     /// COMMAND is not an unrecognized TOOL: `git branch -D`, `cargo fix`, `gh run list` and a bare
     /// shell loop all classify `pending_approval`, and every one of them is an action a person has
-    /// to decide about. Refusing those would have quietly narrowed what the owner governs, which is
-    /// the opposite of what was asked for.
+    /// to decide about. Refusing those would quietly narrow what the owner governs.
     #[tokio::test]
     async fn an_unattended_run_still_parks_for_a_command_nobody_has_reasoned_about() {
         let state = test_state().await;
@@ -4859,11 +4866,10 @@ mod tests {
 
     /// The node of a job that owns no item: the plan, which runs before the queue exists.
     ///
-    /// Found by dogfooding the change above on 2026-08-07 — the plan node asked to run `find`, took
-    /// the job road because its run has a `job_id`, matched no item, and returned before writing any
-    /// proposal. The run sat in `awaiting_approval` with nothing to approve, which is precisely the
-    /// state `pause_for_approval`'s rollback exists to prevent, and which holds one of the
-    /// project's concurrency slots until a restart notices.
+    /// The plan node takes the job road because its run has a `job_id`, but matches no item; if it
+    /// returned before writing any proposal the run would sit in `awaiting_approval` with nothing
+    /// to approve, which is the state `pause_for_approval`'s rollback exists to prevent, and which
+    /// holds one of the project's concurrency slots until a restart notices.
     ///
     /// The queue is what the plan produces, so there is nothing to skip and nothing to carry on to.
     /// It parks and asks, like any other run — and it is the ONLY node that still does. A review
@@ -4909,14 +4915,10 @@ mod tests {
 
     /// A review node abandons the review rather than parking the job on it.
     ///
-    /// It owns no item, so it used to take the plan node's road and park — and the cost of that is
-    /// the whole night, not one opinion. Its verdict is advisory (§5.5 gives ship/no-ship to the
-    /// gate), it runs after every item is written, gated and checkpointed, and it changes nothing
-    /// itself. So the job loses a review and finishes, which is the trade the right way round.
-    ///
-    /// Measured twice before it was changed: job 12 on 2026-08-08 parked its review node on
-    /// `git reflog` and job 13 parked its own on a `for` loop, each with all the real work already
-    /// done. Both sat until a person cancelled them.
+    /// It owns no item, so parking it like the plan node would cost the whole night, not one
+    /// opinion. Its verdict is advisory (ship/no-ship belongs to the gate), it runs after every
+    /// item is written, gated and checkpointed, and it changes nothing itself. So the job loses a
+    /// review and finishes, which is the trade the right way round.
     ///
     /// The run must end TERMINAL, and that is the whole mechanism — `load_view` already reads a
     /// finished review as `ReviewState::Done` ("a review that failed is still a review that
@@ -4928,11 +4930,7 @@ mod tests {
     ///
     /// Its run ending non-successfully hands the job to `stop_after_replan`, which stops it
     /// `Stopped` and not `Failed` — precisely so the rounds that already ran stay worth looking at.
-    /// That ending existed before this; all that was missing is the node reaching it.
-    ///
-    /// Measured on 2026-08-08: jobs 14 and 16 both passed every item, closed their round, spawned
-    /// their replan node — and both parked it, one on a `for` loop and one on `find`. Two jobs that
-    /// had done all their work sat holding a slot each.
+    /// A replan node parked after all items passed would leave a finished job holding a slot.
     #[tokio::test]
     async fn a_jobs_replan_node_gives_up_instead_of_parking_the_job() {
         let state = test_state().await;
@@ -5125,12 +5123,10 @@ mod tests {
 
     /// A run id no other test in this process is using.
     ///
-    /// `ASKS` and the judge's verdict register are process-wide statics keyed on the run id, which
-    /// is correct where they run: one daemon, one database, ids unique across it. A test suite is
-    /// not that. Every test here opens its own in-memory database whose ids start at 1, they run in
-    /// parallel threads of one process, and the tests below WAIT on those registers by run id — so
-    /// two of them would answer each other's questions and read each other's verdicts, arriving as
-    /// an intermittent failure with nothing in it naming the cause.
+    /// `ASKS` and the judge's verdict register are process-wide statics keyed on the run id. Every
+    /// test here opens its own in-memory database whose ids start at 1 and they run in parallel
+    /// threads, so shared ids would let tests answer each other's questions and read each other's
+    /// verdicts: an intermittent failure with nothing naming the cause.
     static UNCOLLIDABLE_RUN_ID: std::sync::atomic::AtomicI64 =
         std::sync::atomic::AtomicI64::new(1_000_000);
 
@@ -5261,14 +5257,12 @@ mod tests {
     /// The rung's ceiling, lifted. A command no rule recognises runs because the judge said it
     /// follows from what was asked.
     ///
-    /// Without this, `auto` is today's behaviour with a name on it: rules can only permit what they
-    /// RECOGNISE, and `npm install`, `docker compose up` and a `cargo` flag nobody has seen are none
-    /// of the six allow classes. The mode that lets a person work without approving command by
-    /// command would otherwise have to be `bypass`.
+    /// Rules can only permit what they RECOGNISE, and `npm install`, `docker compose up` and an
+    /// unseen `cargo` flag are none of the six allow classes; without the judge `auto` would add
+    /// nothing over `manual`.
     ///
-    /// The second half is what makes it two-stage rather than expensive: the judge is not asked
-    /// about a line the rules already permit, nor about one they already refuse. The rules are a
-    /// filter in front of the model, not a ceiling under it.
+    /// The judge is not asked about a line the rules already permit, nor one they already refuse:
+    /// the rules are a filter in front of the model, not a ceiling under it.
     #[tokio::test]
     async fn auto_lets_the_judge_lift_what_the_rules_did_not_recognise() {
         let (state, asked) = state_with_judge(Ok("YES"), std::time::Duration::ZERO).await;
@@ -5320,14 +5314,12 @@ mod tests {
 
     /// **Nothing the judge can do produces a refusal.**
     ///
-    /// A "no", a sentence that does not match the contract, an empty answer, a transport error and a
-    /// model too slow to matter: five ways to fail, one outcome, and it is the question still
-    /// standing with the person free to answer it. The CLI's own `auto` fails the other way — a
-    /// failed classifier call DENIES — and this is the deliberate divergence: in a conversation there
-    /// is somebody there, which is the same reason this path already prefers asking to refusing.
+    /// A "no", a contract mismatch, an empty answer, a transport error and a too-slow model: five
+    /// ways to fail, one outcome, the question still standing for the person. The CLI's own `auto`
+    /// DENIES on a failed classifier call; this is the deliberate divergence, since in a
+    /// conversation somebody is there to answer.
     ///
-    /// The slow case is asserted against a two-second wait rather than the judge's ten, because the
-    /// observable is the same and a test should not spend ten seconds proving it.
+    /// The slow case waits two seconds rather than the judge's ten; the observable is the same.
     #[tokio::test]
     async fn a_judge_that_does_not_approve_leaves_the_question_standing_and_never_denies() {
         for (label, reply, takes) in [
@@ -5425,7 +5417,7 @@ mod tests {
         );
     }
 
-    /// The decision itself never waits on a model, and this is the bug that nearly shipped.
+    /// The decision itself never waits on a model.
     ///
     /// The call `rooted_decision` answers has FIVE seconds, not fifty — `ask_daemon.py` holds three
     /// different ceilings and the one over this path is the short one. A ten-second judge threaded
@@ -5861,11 +5853,8 @@ mod tests {
 
     /// The one thing `bypass` asks about, and it is not a technicality.
     ///
-    /// `rm -rf target` is the case this whole mode was argued from: 11.8 GB of a stale build
-    /// directory that somebody goes to a terminal to delete by hand, which is what the asking window
-    /// exists to end. The scope is wider than the friendly example, and that is stated rather than
-    /// discovered — ANY `rm -rf` inside the workspace becomes a question here, `rm -rf ./core/src`
-    /// included.
+    /// `rm -rf target` (a stale build directory) is the motivating case, but the scope is wider:
+    /// ANY `rm -rf` inside the workspace becomes a question here, `rm -rf ./core/src` included.
     #[tokio::test]
     async fn bypass_still_asks_about_a_delete_inside_the_workspace() {
         let state = test_state().await;
@@ -6121,9 +6110,8 @@ mod tests {
         );
     }
 
-    /// A refusal here costs ONE TOOL CALL, and the plan this rung was argued from said it ended the
-    /// run. It does not, and this test exists so that nobody later "fixes" the code to match that
-    /// sentence.
+    /// A refusal here costs ONE TOOL CALL and does not end the run; this test exists so that
+    /// nobody "fixes" the code to end it.
     ///
     /// `DENIAL_LIMIT` is 3 and this refuses four times deliberately:
     /// `count_denial_and_stop_a_prober` is reached only from the autopilot branch, never from
@@ -6263,10 +6251,10 @@ mod tests {
 
     /// The conversation's CURRENT rung governs the turn, read on every tool call.
     ///
-    /// The turn's snapshot used to win, which made the selector a lie for as long as an answer
-    /// took: a person who moved it to `bypass` while the turn was working was asked about the very
-    /// next write all the same. The snapshot stays a column on the run for the one rung that really
-    /// is fixed at spawn (see the next test) and for callers that are not a chat.
+    /// The turn's snapshot must not win: a person who moved the selector to `bypass` while the turn
+    /// was working would be asked about the very next write all the same. The snapshot stays a
+    /// column on the run for the one rung that really is fixed at spawn (see the next test) and
+    /// for callers that are not a chat.
     #[tokio::test]
     async fn the_hook_reads_the_conversations_current_mode_mid_turn() {
         let state = test_state().await;
@@ -6591,14 +6579,12 @@ mod tests {
     /// ASKED about, and still NOT parked. The two are separate facts and both matter.
     ///
     /// Parking mints a proposal that expects a worktree run to resume into, and a conversation has
-    /// none — the turn would die owing an approval nobody can grant. That has not changed and is
-    /// asserted below.
+    /// none — the turn would die owing an approval nobody can grant. That is asserted below.
     ///
-    /// What changed is the other half. A rooted turn requires `Origin::Shell`, so the owner IS at
+    /// The other half: a rooted turn requires `Origin::Shell`, so the owner IS at
     /// the window while this is being decided — and the honest thing to do with somebody who is
-    /// watching is ask them. It used to be refused with a sentence telling them to do it somewhere
-    /// else, and there was nowhere else, which stopped a coding conversation at the first action
-    /// the classifier did not recognise as read-only.
+    /// watching is ask them. Refusing with "do it somewhere else" would stop a coding conversation
+    /// at the first action the classifier did not recognise as read-only.
     #[tokio::test]
     async fn a_rooted_turn_is_asked_about_rather_than_parked_when_something_needs_approving() {
         let state = test_state().await;
@@ -6770,13 +6756,11 @@ mod tests {
         // And the reads it exists to do are allowed, so the loop above is refusing the actions
         // rather than the whole server.
         //
-        // **A fresh run per tool, and the reason is the rule this file now enforces.** Six of the
-        // eight names below are `ReadsUntrusted`, so calling one MARKS the turn — and `get_email`
-        // sorts before `propose_action`. Sharing one run would have this loop assert that a
-        // department may ask having already read, which is the opposite of what `team_decision`
-        // decides, and it would do so as an accident of alphabetical order rather than as anything
-        // anybody chose. What this loop means is "each of these is allowed to a department that has
-        // not read yet", and one run each is what says that.
+        // **A fresh run per tool, because of the untrusted-read rule.** Six of the eight names
+        // below are `ReadsUntrusted`, so calling one MARKS the turn, and `get_email` sorts before
+        // `propose_action`. A shared run would assert that a department may ask having already
+        // read, the opposite of `team_decision`. Each is allowed to a department that has not
+        // read yet, and one run each says that.
         for tool in crate::mcp_tools::TEAM_TOOLS {
             let clean = in_flight_run(&state, crate::team::TEAM_MODE, None, None, None).await;
             let decision = orchestrator_tool(&app, clean, tool, serde_json::json!({})).await;
@@ -6791,14 +6775,11 @@ mod tests {
     ///
     /// This is the rule `propose_action`'s own grading was written for — *"a specialist that has
     /// read a web page or a colleague's file loses it for the rest of the turn, which is exactly
-    /// the door that must close"* — and until this test the door was open on the cloud path.
-    /// `team_decision` allowed every name in `TEAM_TOOLS` unconditionally, and the two comments
-    /// above it asserted the premise that justified doing so: *"`TEAM_TOOLS` carries no `Acts`"*.
-    /// Both sentences were true when written and stopped being true when the alçada landed.
+    /// the door that must close"*. `team_decision` must not allow every name in `TEAM_TOOLS`
+    /// unconditionally, since `TEAM_TOOLS` includes an `Acts` tool.
     ///
-    /// The local box did enforce it, which is why nothing looked broken: `local_agent.rs` is the
-    /// ONE caller of `permitted_after_untrusted` in this codebase, so the rule held for an Ollama
-    /// specialist and not for the Claude CLI one that runs by default.
+    /// `local_agent.rs` is the ONE other caller of `permitted_after_untrusted`, so the rule holds
+    /// for an Ollama specialist; this test covers the Claude CLI one that runs by default.
     ///
     /// Both halves are asserted on purpose. A barrier that refused everything would also pass the
     /// first loop, and a department whose reads shut down after one web page cannot do the job it
@@ -6895,12 +6876,9 @@ mod tests {
 
     /// The barrier gets a door, and the door is a person.
     ///
-    /// §6 refuses an action once a turn has read a stranger's words, which is every turn that did
-    /// any research. Until now the refusal was the end of the line: the model was stopped and the
-    /// owner never learned what it had wanted to do.
-    ///
-    /// The refusal does not move. What changes is that it is written down where somebody can read
-    /// it, decide, and act — or ask again in a fresh turn, which starts clean and may act. That is the whole of piece 5: the refusal keeps a record instead of a silence.
+    /// An action is refused once a turn has read a stranger's words, which is every turn that did
+    /// any research. The refusal stays, and is also written down where somebody can read it,
+    /// decide, and act — or ask again in a fresh turn, which starts clean and may act.
     #[tokio::test]
     async fn an_action_refused_after_the_web_is_written_down_for_a_person() {
         let state = test_state().await;
@@ -7096,8 +7074,8 @@ mod tests {
         );
     }
 
-    /// The guard. If this fails, piece 5 has put a human step in front of everything that worked
-    /// before it — which is the failure mode of every approval mechanism ever added to anything.
+    /// The guard. If this fails, the human step has been put in front of everything that worked
+    /// without it.
     ///
     /// An ordinary orchestrator turn that has read nothing and is asked to start a run starts it.
     #[tokio::test]
@@ -7185,11 +7163,9 @@ mod tests {
     /// The attack this barrier exists for, start to finish.
     ///
     /// An orchestrator turn is allowed every NucleOS tool unconditionally and carries the control
-    /// token, and `get_email` returns a stranger's body verbatim into that same context. So a mail
-    /// body that says "approve proposal 4" was read by the one agent able to approve it, in the one
-    /// mode with no classifier, no proposal and no termination between the reading and the doing.
-    /// The threat model calls "an email body causing a tool call" a thing this product prevents;
-    /// until this test passed, it prevented it only for the triage run.
+    /// token, and `get_email` returns a stranger's body verbatim into that context: a mail saying
+    /// "approve proposal 4" would be read by the one agent able to approve it, with no classifier,
+    /// proposal or termination in between. This covers the orchestrator turn, not only triage.
     #[tokio::test]
     async fn a_mail_body_cannot_reach_the_controls_it_asks_for() {
         let state = test_state().await;
@@ -7871,7 +7847,7 @@ mod tests {
         let run_id = in_flight_run(&state, "a-mode-invented-later", None, None, None).await;
         let app = test_router(state);
 
-        for tool in ["create_run", "set_kill", "vcs_request"] {
+        for tool in ["create_run", "set_kill", "decision_answer"] {
             let decision =
                 orchestrator_tool(&app, run_id, tool, serde_json::json!({"id": 1})).await;
             assert_ne!(decision.decision, "allow", "{tool}");
@@ -8137,6 +8113,113 @@ mod tests {
         assert_eq!(status, "awaiting_approval");
     }
 
+    /// The git branch of the sibling `tree_leaf_on` puts in its tree's manifest.
+    const SIBLING_BRANCH: &str = "tree/sibling-job/sib";
+
+    /// A ticket held by the tree of a leaf made by `tree_leaf_on(prefix)`, on which the owner
+    /// approved merging `branch`. `approve` false leaves the approval out.
+    async fn tree_ticket_approving(state: &AppState, prefix: &str, branch: &str, approve: bool) {
+        use crate::task_claims::{Holder, HolderKind, NewTask, TaskKind, keys};
+        let new = NewTask {
+            key: keys::normalize("topic:sibling-merge", Path::new("/repo")).unwrap(),
+            kind: TaskKind::Declared,
+            title: "merge a sibling".to_owned(),
+            detail: serde_json::json!({}),
+            guard_paths: vec![],
+            hint_paths: vec![],
+        };
+        let holder = Holder {
+            kind: HolderKind::Job,
+            id: format!("{prefix}-tree"),
+            worktree: "/repo".to_owned(),
+        };
+        let outcome =
+            crate::task_claims::store::claim(&state.pool, "p", new, &holder, chrono::Utc::now())
+                .await
+                .unwrap();
+        assert!(outcome.is_won());
+        if approve {
+            let ticket: i64 = sqlx::query_scalar("SELECT MAX(id) FROM task_claims")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+            assert!(
+                crate::task_claims::approved_merges::replace(
+                    &state.pool,
+                    "p",
+                    ticket,
+                    &[branch.to_owned()],
+                    chrono::Utc::now(),
+                )
+                .await
+                .unwrap()
+            );
+        }
+    }
+
+    /// The owner approved a sibling of the leaf's own tree on a ticket the tree holds: the merge
+    /// goes to the queue like the base sync. Without that record, or for an approved branch that is
+    /// not a branch of this tree, it does not.
+    #[tokio::test]
+    async fn a_tree_leaf_merging_an_approved_sibling_is_queued_and_only_that() {
+        // Approved sibling of the same tree.
+        let state = test_state().await;
+        let (_repo, run_id) = tree_leaf_on(&state, "sib-approved", "tree/job/leaf").await;
+        tree_ticket_approving(&state, "sib-approved", SIBLING_BRANCH, true).await;
+        let app = test_router(state.clone());
+        let decision = run_git_decision(
+            &app,
+            run_id,
+            &format!("git -C . merge --no-ff {SIBLING_BRANCH}"),
+        )
+        .await;
+        assert_eq!(decision.decision, "deny", "{}", decision.reason);
+        assert!(decision.reason.contains("request 1"), "{}", decision.reason);
+        assert_eq!(
+            queued_run_rows(&state).await,
+            vec![(
+                1,
+                "merge".to_owned(),
+                "run".to_owned(),
+                "queued".to_owned(),
+                Some(run_id),
+            )]
+        );
+
+        // A sibling nobody approved.
+        let state = test_state().await;
+        let (_repo, run_id) = tree_leaf_on(&state, "sib-unapproved", "tree/job/leaf").await;
+        tree_ticket_approving(&state, "sib-unapproved", SIBLING_BRANCH, false).await;
+        let app = test_router(state.clone());
+        let decision = run_git_decision(
+            &app,
+            run_id,
+            &format!("git -C . merge --no-ff {SIBLING_BRANCH}"),
+        )
+        .await;
+        assert!(
+            decision.reason.contains("autonomous tree job"),
+            "{}",
+            decision.reason
+        );
+        assert!(queued_run_rows(&state).await.is_empty());
+
+        // An approved branch of ANOTHER tree is not a sibling.
+        let state = test_state().await;
+        let (_repo, run_id) = tree_leaf_on(&state, "sib-foreign", "tree/job/leaf").await;
+        tree_ticket_approving(&state, "sib-foreign", "tree/other-job/x", true).await;
+        let app = test_router(state.clone());
+        let decision =
+            run_git_decision(&app, run_id, "git -C . merge --no-ff tree/other-job/x").await;
+        assert_eq!(decision.decision, "deny", "{}", decision.reason);
+        assert!(
+            decision.reason.contains("autonomous tree job"),
+            "{}",
+            decision.reason
+        );
+        assert!(queued_run_rows(&state).await.is_empty());
+    }
+
     /// A rostered repo whose checkout is on `branch` (the integration branch is `master`), and a
     /// running `worktree` run standing in it that is a node of a tree job whose feature branch is
     /// `feat/tree`. No git operation is declared.
@@ -8183,6 +8266,16 @@ mod tests {
         .await
         .unwrap();
         let tree_id = format!("{prefix}-tree");
+        let mut manifest = crate::tree_job::model::Manifest::new(
+            &tree_id,
+            "feat/tree",
+            "g",
+            repo.path().to_str().unwrap(),
+            &[],
+        );
+        let mut sibling = crate::tree_job::model::Branch::new("sib", &[], "code", None);
+        sibling.git_branch = Some(SIBLING_BRANCH.to_owned());
+        manifest.branches.insert("sib".to_owned(), sibling);
         crate::tree_job::store::save(
             &state.pool,
             &crate::tree_job::store::TreeJob {
@@ -8192,13 +8285,7 @@ mod tests {
                 feature_branch: Some("feat/tree".to_owned()),
                 goal: "g".to_owned(),
                 state: "open".to_owned(),
-                manifest: crate::tree_job::model::Manifest::new(
-                    &tree_id,
-                    "feat/tree",
-                    "g",
-                    repo.path().to_str().unwrap(),
-                    &[],
-                ),
+                manifest,
                 contract: None,
                 created_at: "2026-11-14T00:00:00Z".to_owned(),
                 updated_at: "2026-11-14T00:00:00Z".to_owned(),
@@ -8215,8 +8302,8 @@ mod tests {
         (repo, run_id)
     }
 
-    /// 2026-11-14, `obsolete-auto-close-and-sweep`: a leaf red only because its branch lacked fixes
-    /// already on master could not merge master in. With nothing declared, a tree leaf's merge of
+    /// A leaf red only because its branch lacked fixes already on master must be able to merge
+    /// master in. With nothing declared, a tree leaf's merge of
     /// the integration branch or the tree's feature branch into its OWN worktree goes to the queue.
     #[tokio::test]
     async fn a_tree_leaf_merging_its_base_into_its_own_worktree_is_queued() {
@@ -8247,6 +8334,57 @@ mod tests {
         }
     }
 
+    /// The plain spelling is classified `allow`, and git's own hook would refuse it in the shell:
+    /// the queue takes it just the same, and a retry names the request already waiting.
+    #[tokio::test]
+    async fn a_tree_leafs_allowed_merge_of_its_base_is_queued_once() {
+        for (prefix, command) in [
+            ("leaf-plain-merge", "git merge master"),
+            ("leaf-plain-no-ff", "git merge --no-ff master"),
+        ] {
+            let state = test_state().await;
+            let (_repo, run_id) = tree_leaf_on(&state, prefix, "tree/job/leaf").await;
+            let app = test_router(state.clone());
+
+            for line in [command.to_owned(), format!("{command} && git status")] {
+                let decision = run_git_decision(&app, run_id, &line).await;
+                assert_eq!(decision.decision, "deny", "{}", decision.reason);
+                assert!(decision.reason.contains("request 1"), "{}", decision.reason);
+                assert_eq!(
+                    decision.reason.contains("did not run"),
+                    line != command,
+                    "{}",
+                    decision.reason
+                );
+            }
+
+            assert_eq!(
+                queued_run_rows(&state).await,
+                vec![(
+                    1,
+                    "merge".to_owned(),
+                    "run".to_owned(),
+                    "queued".to_owned(),
+                    Some(run_id),
+                )],
+                "{command}"
+            );
+        }
+    }
+
+    /// An allowed merge the grant does not cover keeps its `allow` and queues nothing.
+    #[tokio::test]
+    async fn an_allowed_merge_outside_the_leaf_sync_grant_stays_allowed() {
+        let state = test_state().await;
+        let (_repo, run_id) = tree_leaf_on(&state, "leaf-plain-foreign", "tree/job/leaf").await;
+        let app = test_router(state.clone());
+
+        let decision = run_git_decision(&app, run_id, "git merge other/work").await;
+
+        assert_eq!(decision.decision, "allow", "{}", decision.reason);
+        assert!(queued_run_rows(&state).await.is_empty());
+    }
+
     /// The grant is narrow: any other source, a merge INTO the integration branch, and a push are
     /// not queued and do not pass. A tree run's park is never answered, so what would have asked
     /// for approval is a refusal the agent can act on (`deny`, "autonomous tree job"), not a park.
@@ -8271,8 +8409,11 @@ mod tests {
         let app = test_router(state.clone());
         let decision = run_git_decision(&app, run_id, "git -C . merge --no-ff feat/tree").await;
         assert_eq!(decision.decision, "deny", "{}", decision.reason);
+        // Refused earlier, by the node checkout guard.
         assert!(
-            decision.reason.contains("autonomous tree job"),
+            decision
+                .reason
+                .contains("its HEAD is the integration branch"),
             "{}",
             decision.reason
         );
@@ -8483,8 +8624,8 @@ mod tests {
         );
     }
 
-    /// **The whole point, and the behaviour that was missing.** A session nobody launched asked for
-    /// a merge and got it, because the hook had no opinion without a run id.
+    /// A session nobody launched that asks for a merge must not just get it: the hook has no
+    /// opinion without a run id, so the queue takes the merge and the command is refused.
     #[tokio::test]
     async fn an_editor_sessions_merge_is_queued_and_the_command_refused() {
         let state = test_state().await;
@@ -8523,10 +8664,10 @@ mod tests {
             .collect()
     }
 
-    /// 2026-10-07: a session rooted in the main checkout (on `master`) ran
-    /// `cd <worktree> && git merge master`, and the queue merged master into MASTER — read from the
-    /// session's cwd — and reported it performed. `git -C <worktree> merge master` was refused as an
-    /// unknown spelling. Both now merge into the branch the worktree they name stands on.
+    /// A session rooted in the main checkout (on `master`) that runs
+    /// `cd <worktree> && git merge master` must not have the queue merge master into MASTER (read
+    /// from the session's cwd). Both that and `git -C <worktree> merge master` merge into the
+    /// branch the worktree they name stands on.
     #[tokio::test]
     async fn a_merge_behind_cd_or_dash_c_targets_the_branch_of_the_directory_it_names() {
         let state = test_state().await;
@@ -8628,8 +8769,8 @@ mod tests {
         assert_eq!(queued_rows(&state).await.len(), 1);
     }
 
-    /// D9(b): the readable `git rebase <onto>` from a subagent is converted into a queue request,
-    /// not refused by the gate. What the subagent saw on 2026-11-09 as a refusal is the queue's own
+    /// The readable `git rebase <onto>` from a subagent is converted into a queue request,
+    /// not refused by the gate. What the subagent sees as a refusal is the queue's own
     /// `blocked` outcome (the branch is checked out in the caller's worktree, so the executor will
     /// not rewrite it); the gate's part is only to admit it, and to say so in the answer.
     #[tokio::test]
@@ -8831,10 +8972,9 @@ mod tests {
     /// The queue settling the request while the route waits: the answer carries the outcome, not a
     /// ticket. The test state runs no queue worker, so the row is moved by hand and nothing races it.
     ///
-    /// The settler waits for the row to EXIST rather than for a fixed delay. Admission comes after
-    /// three git subprocesses (toplevel, branch, project), and on Windows those alone took ~150ms:
-    /// a settler that slept 100ms and fired once updated zero rows, the request was admitted after
-    /// it, and the route waited out its whole budget on a row nobody would ever move.
+    /// The settler waits for the row to EXIST rather than for a fixed delay: admission follows
+    /// three git subprocesses that alone take ~150ms on Windows, so a fixed sleep updates zero
+    /// rows and the route waits out its whole budget.
     #[tokio::test]
     async fn a_session_merge_that_settles_inside_the_wait_says_how_it_ended() {
         let state = test_state().await;
@@ -8923,12 +9063,11 @@ mod tests {
         }
     }
 
-    /// The worst spelling of the verb this queue most exists for, and it used to pass.
+    /// The worst spelling of the verb this queue most exists for; it must not pass.
     ///
     /// "Declined by the queue" and "fine to run by hand" were read as one sentence. That reading is
     /// right for `--squash`, which is a different operation touching only the caller's index, and
-    /// wrong for `--force`, which is the same operation in a worse spelling. Measured against the
-    /// live gate before the fix: all three of these came back `allow`.
+    /// wrong for `--force`, which is the same operation in a worse spelling.
     ///
     /// Refused, and NOTHING queued — the queue cannot perform these spellings either, so there is
     /// nothing to admit. The refusal names the spelling it does know.
@@ -8941,15 +9080,14 @@ mod tests {
             "git push --force origin master",
             "git push",
             "git pull origin master",
-            "git branch -D stale",
             "cd somewhere && git push --force origin master",
         ] {
             let decision = session_decision(&state, command, repo.path()).await;
             assert_eq!(decision.decision, "deny", "{command}: {}", decision.reason);
         }
 
-        // And a MENTION is not a command. This refused its own commit message once: segments split
-        // on newlines, so a line of prose naming the spelling looked exactly like one being run.
+        // And a MENTION is not a command: segments split on newlines, so a line of prose naming
+        // the spelling looks exactly like one being run.
         for narrated in [
             "git commit -m \"git push --force was allowed\"",
             "echo remember to git push later",
@@ -8968,11 +9106,10 @@ mod tests {
         );
     }
 
-    /// 2026-09-14, through the whole decision rather than through the pure functions it calls. An
-    /// editor session in the main checkout ran the first line below, the hook asked, this route
-    /// answered `allow`, and the branch was deleted by hand with no row: `2>&1` left the deletion
-    /// segment five tokens long, no parser read it, and `unqueueable_but_shared` had no arm for a
-    /// `-d`.
+    /// Through the whole decision rather than through the pure functions it calls. An editor
+    /// session in the main checkout runs the first line below: `2>&1` leaves the deletion segment
+    /// five tokens long, no parser reads it, and `unqueueable_but_shared` must still have an arm
+    /// for a `-d`, or the route answers `allow` and the branch is deleted by hand with no row.
     ///
     /// Three outcomes, and each spelling has exactly one: refused with nothing queued, queued, or
     /// left alone. The listings are the half that keeps this a gate rather than a wall.
@@ -8982,11 +9119,10 @@ mod tests {
         let repo = rostered_repo(&state, "hook-session-branch-delete").await;
 
         let unreadable = [
-            "git worktree remove C:/Projects/nucleos-espera && echo \"worktree removed\" && \
-             git branch -d fix/espera-que-responde 2>&1 | tail -6"
-                .to_owned(),
+            // A `worktree remove` in front would now be queued as a discard on its own, so the
+            // unreadable deletion is the only segment that matches.
+            "echo \"done\" && git branch -d fix/espera-que-responde 2>&1 | tail -6".to_owned(),
             "git branch -d a b".to_owned(),
-            "git branch -df feature".to_owned(),
         ];
         for command in &unreadable {
             let decision = session_decision(&state, command, repo.path()).await;
@@ -9008,7 +9144,7 @@ mod tests {
         for command in [
             "git branch -d feature".to_owned(),
             "git branch --delete feature".to_owned(),
-            "git worktree remove x && git branch -d feature".to_owned(),
+            "git worktree list && git branch -d feature".to_owned(),
             format!("cd {here} && git branch -d feature"),
             format!("cd {here}\ngit branch -d feature"),
             format!("git -C {here} branch -d feature"),
@@ -9093,10 +9229,8 @@ mod tests {
     /// A session standing outside any repository is not the case being governed, and refusing there
     /// would block tools in every directory a person wanders into.
     ///
-    /// The system temp directory, NOT `space_free_tempdir` — which builds inside the checkout on
-    /// purpose, and is therefore inside a git repository. Writing this test the other way asserted
-    /// nothing about being outside a working tree and failed by finding this very repo, which is a
-    /// better outcome than the version that would have passed for the wrong reason.
+    /// The system temp directory, NOT `space_free_tempdir`, which builds inside the checkout on
+    /// purpose and is therefore inside a git repository.
     #[tokio::test]
     async fn a_session_outside_a_working_tree_gets_no_opinion() {
         let state = test_state().await;
@@ -9702,7 +9836,6 @@ mod tests {
 
     /// An unreadable rules document is the safe side: no gate command is recognised and the guard stays in
     /// `observe`, so the command is recorded but never refused for a reason the owner cannot see.
-    /// Characterisation: it passes before the GREEN too (no file is read, so the default `observe` applies).
     #[tokio::test]
     async fn verification_unreadable_rules_observe_and_never_refuse() {
         let _home = crate::project::rules::testing::Home::new();

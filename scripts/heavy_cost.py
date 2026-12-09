@@ -451,6 +451,43 @@ def light_entry(light: dict, cls: str) -> dict | None:
     return None
 
 
+LIGHT_TOOL_MAX_DEFAULT = 2
+
+# Static light entries for go/npx verification classes, used only when light.json has no
+# qualifying entry for the class. Measured 2026-12-07 (broker log): go ran median 1 s / p90 10 s
+# but waited p90 976 s; npx vitest/tsc ran median 60 s / p90 146 s but waited p90 2161 s. The
+# learned thresholds refuse them (go test p90 2.5 GB / 190 s, vitest 4.3 GB / 7.5 cores), so
+# mem/cores here are the measured peaks rounded up: `light_fits` then only admits one while the
+# machine really has that room. `go build` is left out: it is build work that writes to disk.
+# (tool, sub) -> (mem_mb, run_s, cores)
+_TOOL_LIGHT: dict[tuple[str, str], tuple[float, float, float]] = {
+    ("go", "test"): (2560.0, 10.0, 1.0),
+    ("go", "vet"): (1024.0, 10.0, 1.0),
+    ("npx", "vitest"): (4608.0, 146.0, 8.0),
+    ("npm", "exec:vitest"): (4608.0, 146.0, 8.0),
+    ("npx", "tsc"): (1536.0, 146.0, 1.5),
+    ("npm", "exec:tsc"): (1536.0, 146.0, 1.5),
+}
+
+
+def light_tool_max() -> int:
+    """Static-fallback (go/npx) light runs allowed at once (NUCLEOS_HEAVY_LIGHT_TOOL_MAX). They
+    have their own cap so a few long vitest runs never take the places python/fmt steps use."""
+    try:
+        return max(0, int(os.environ.get("NUCLEOS_HEAVY_LIGHT_TOOL_MAX", "").strip()))
+    except ValueError:
+        return LIGHT_TOOL_MAX_DEFAULT
+
+
+def tool_light_entry(cls: str) -> dict | None:
+    """The static light entry of a go/npx class, or None (cargo and everything else)."""
+    parts = str(cls).split("|")
+    v = _TOOL_LIGHT.get((parts[0], parts[1] if len(parts) > 1 else "-"))
+    if v is None:
+        return None
+    return {"n": 0, "mem_mb": v[0], "run_s": v[1], "cores": v[2], "light": True}
+
+
 def light_fits(entry: dict, p: dict, margin: float | None = None) -> tuple[bool, dict]:
     """Room for one light run now: its memory plus a margin is available, and the CPUs
     already busy leave it its cores with one to spare."""
@@ -500,6 +537,16 @@ def _env_pos(name: str, default: float) -> float:
         return v if v > 0 else default
     except ValueError:
         return default
+
+
+def settle_s() -> float:
+    """The settle window in seconds: NUCLEOS_HEAVY_SETTLE_S, default 8. Unlike _env_pos, 0 is a
+    value (it turns the window off); a negative or unparsable one falls back to the default."""
+    try:
+        v = float(os.environ.get("NUCLEOS_HEAVY_SETTLE_S", ""))
+        return v if v >= 0 else 8.0
+    except ValueError:
+        return 8.0
 
 
 # ----------------------------------------------------------------------------- disk pressure
@@ -617,6 +664,73 @@ def disk_threshold() -> float:
     return v if v >= 0 else 90.0
 
 
+DEFAULT_SUSTAINED_PCT = 80.0
+DEFAULT_SUSTAINED_N = 4
+DEFAULT_SUSTAINED_S = 60.0
+HIST_NAME = "disk_hist.json"
+
+
+def disk_sustained(disk, now=None) -> float | None:
+    """The lowest busy % of the recent samples when the disk has been busy above the SUSTAINED
+    threshold in at least N consecutive recent samples, else None. `disk["hist"]` is a list of
+    [ts, busy_pct] (or bare busy numbers: always recent), oldest first, kept by disk_probe.
+    Tunables: NUCLEOS_HEAVY_DISK_SUSTAINED_PCT (default 80; 0 = off),
+    NUCLEOS_HEAVY_DISK_SUSTAINED_N (default 4 samples), NUCLEOS_HEAVY_DISK_SUSTAINED_S (default
+    60: samples older than this are ignored). Heavy admission only; never raises."""
+    try:
+        if not isinstance(disk, dict):
+            return None
+        try:
+            thr = float(os.environ.get("NUCLEOS_HEAVY_DISK_SUSTAINED_PCT", ""))
+            if thr < 0:
+                thr = DEFAULT_SUSTAINED_PCT
+        except ValueError:
+            thr = DEFAULT_SUSTAINED_PCT
+        if thr <= 0:
+            return None
+        n = int(_env_pos("NUCLEOS_HEAVY_DISK_SUSTAINED_N", float(DEFAULT_SUSTAINED_N)))
+        win = _env_pos("NUCLEOS_HEAVY_DISK_SUSTAINED_S", DEFAULT_SUSTAINED_S)
+        t = time.time() if now is None else now
+        vals: list[float] = []
+        for e in disk.get("hist") or []:
+            if isinstance(e, (list, tuple)) and len(e) == 2:
+                ts, b = e
+                if not _num(ts) or t - ts > win:
+                    continue
+            else:
+                b = e
+            if _num(b):
+                vals.append(float(b))
+        tail = vals[-max(1, n):]
+        if len(tail) >= max(1, n) and min(tail) >= thr:
+            return min(tail)
+        return None
+    except Exception:
+        return None
+
+
+def _record_hist(cache_dir, s: dict, now: float) -> None:
+    """Append sample `s` to disk_hist.json in `cache_dir` (last 20 samples within 5 minutes) and
+    set s["hist"]. Best effort (concurrent writers may drop a sample)."""
+    try:
+        path = Path(cache_dir) / HIST_NAME
+        try:
+            h = json.loads(path.read_text(encoding="utf-8"))
+            h = [e for e in h if isinstance(e, list) and len(e) == 2 and _num(e[0])
+                 and _num(e[1]) and 0 <= now - e[0] <= 300] if isinstance(h, list) else []
+        except Exception:
+            h = []
+        if _num(s.get("busy_pct")):
+            h.append([now, s["busy_pct"]])
+        h = h[-20:]
+        s["hist"] = h
+        tmp = path.with_name(f"{HIST_NAME}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(h), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 def disk_saturated(disk) -> float | None:
     """The disk's busy percentage when `disk` (a disk_probe record) says it is saturated, else
     None. Saturated means busy_pct >= disk_threshold() (NUCLEOS_HEAVY_DISK_BUSY_PCT, default 90,
@@ -626,10 +740,13 @@ def disk_saturated(disk) -> float | None:
     try:
         if not isinstance(disk, dict):
             return None
+        sus = disk_sustained(disk)
         thr = disk_threshold()
         busy = disk.get("busy_pct")
         if thr <= 0 or not _num(busy) or busy < thr:
-            return None
+            return sus
+        if sus is not None:
+            return max(sus, busy)
         qthr = _env_pos("NUCLEOS_HEAVY_DISK_QUEUE", 0.0)
         if qthr > 0:
             q = disk.get("queue")
@@ -673,6 +790,7 @@ def disk_probe(cache_dir=None, paths=(), now=None) -> dict | None:
                 pass
         s = _win_disk_sample(list(paths), _env_pos("NUCLEOS_HEAVY_DISK_WINDOW_S", 1.0))
         if s is not None and cache is not None:
+            _record_hist(cache_dir, s, time.time())
             try:
                 tmp = cache.with_name(f"disk.json.{os.getpid()}.tmp")
                 tmp.write_text(json.dumps(s), encoding="utf-8")
@@ -685,7 +803,10 @@ def disk_probe(cache_dir=None, paths=(), now=None) -> dict | None:
 
 
 DEFAULT_DYNAMIC_MAX_JOBS = 12
-DEFAULT_MIN_AVAIL_MB = 10240.0
+DEFAULT_MIN_AVAIL_MB = 6144.0
+# Floor of the pressure guard (suspend below it, kill at half): never above the admission floor,
+# or the guard would suspend a job the broker just admitted and refuse admission while it is frozen.
+DEFAULT_GUARD_FLOOR_MB = 4096.0
 # RAM budgeted per job when a batch grant discounts the probe (cargo test peaks near 7 GB).
 JOB_BUDGET_MB = 8192
 # RAM per job when sizing the ceiling: smaller than JOB_BUDGET_MB because the live free-RAM
@@ -693,16 +814,88 @@ JOB_BUDGET_MB = 8192
 # Recalibrated 2026-11-15 for a 64 GB / 32-thread / NVMe machine (was 8 GB per job, cap 8).
 CEILING_JOB_BUDGET_MB = 6144
 MIN_DYNAMIC_MAX_JOBS = 4
-# From this many held jobs on, the settle window is never waived (a burst has not ramped up).
+# Kept for importers: the settle window is now never waived (see settle_needed).
 SETTLE_ALWAYS_HELD = 8
 
 
-def dynamic_max_jobs(p=None) -> int:
-    """Ceiling on held jobs in dynamic admission. NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS (an int >= 1)
-    is used verbatim. Otherwise the default 12, limited by RAM when the probe `p` carries a usable
+def heavy_state_dir() -> Path:
+    """The heavy broker's state dir: NUCLEOS_HEAVY_DIR, else ~/.nucleos/heavy."""
+    override = os.environ.get("NUCLEOS_HEAVY_DIR")
+    if override:
+        return Path(override)
+    return Path.home() / ".nucleos" / "heavy"
+
+
+CONFIG_NAME = "config.json"
+_CONFIG_CACHE: dict = {}  # path -> (mtime_ns, size, parsed dict)
+
+
+def read_config(directory=None) -> dict:
+    """The broker-side config `directory/config.json` (default: the state dir), a JSON object.
+    Re-read when its mtime/size changes (a stat per call otherwise). Missing, unreadable,
+    corrupt or not an object: {} (never raises)."""
+    try:
+        path = Path(directory) / CONFIG_NAME if directory else heavy_state_dir() / CONFIG_NAME
+        key = str(path)
+        try:
+            st = os.stat(path)
+        except OSError:
+            _CONFIG_CACHE.pop(key, None)
+            return {}
+        sig = (st.st_mtime_ns, st.st_size)
+        hit = _CONFIG_CACHE.get(key)
+        if hit and hit[0] == sig:
+            return hit[1]
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        _CONFIG_CACHE[key] = (sig, data)
+        return data
+    except Exception:
+        return {}
+
+
+def write_config(updates: dict, directory=None) -> dict:
+    """Merge `updates` into config.json (a None value removes the key); atomic. Returns the
+    new config. A corrupt existing file is replaced."""
+    d = Path(directory) if directory else heavy_state_dir()
+    cfg = dict(read_config(d))
+    for k, v in updates.items():
+        if v is None:
+            cfg.pop(k, None)
+        else:
+            cfg[k] = v
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / CONFIG_NAME
+    tmp = path.with_name(f"{CONFIG_NAME}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+    _CONFIG_CACHE.pop(str(path), None)
+    return cfg
+
+
+def config_max_jobs(directory=None) -> int | None:
+    """`max_jobs` from config.json when it is an int >= 1 (bools and garbage ignored), else None."""
+    v = read_config(directory).get("max_jobs")
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
+        return v
+    return None
+
+
+def fixed_max_jobs(p=None) -> int:
+    """The configured ceiling on held jobs. Precedence: (1) `max_jobs` in the broker's
+    config.json (state dir; an int >= 1; re-read on change, so it reaches already-running
+    requesters); (2) NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS (an int >= 1) verbatim; (3) the default 12,
+    limited by RAM when the probe `p` carries a usable
     total: one job budgets CEILING_JOB_BUDGET_MB (6 GB), floor 4, so a 64 GB machine gets 11
-    and one up to 24 GB stays at 4. Garbage or a value below 1 takes the default path: a zero ceiling would
-    deadlock the queue."""
+    and one up to 24 GB stays at 4. Garbage or a value below 1 falls through to the next level:
+    a zero ceiling would deadlock the queue."""
+    cv = config_max_jobs()
+    if cv is not None:
+        return cv
     try:
         v = int(os.environ.get("NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS", ""))
         if v >= 1:
@@ -710,16 +903,40 @@ def dynamic_max_jobs(p=None) -> int:
     except ValueError:
         pass
     total = p.get("total_mb") if isinstance(p, dict) else None
+    lg = p.get("logical") if isinstance(p, dict) else None
+    if _num(lg) and lg > 0:
+        # Derived from the machine, no fixed 12: half the logical CPUs, bounded by RAM.
+        cap = int(lg) // 2
+        if _num(total) and total > 0:
+            cap = min(cap, max(MIN_DYNAMIC_MAX_JOBS, round(total / CEILING_JOB_BUDGET_MB)))
+        else:
+            # RAM unknown: the old default stays the upper bound (only logical is known).
+            cap = min(cap, DEFAULT_DYNAMIC_MAX_JOBS)
+        return max(1, cap)
     if _num(total) and total > 0:
         return min(DEFAULT_DYNAMIC_MAX_JOBS,
                    max(MIN_DYNAMIC_MAX_JOBS, round(total / CEILING_JOB_BUDGET_MB)))
     return DEFAULT_DYNAMIC_MAX_JOBS
 
 
+def dynamic_max_jobs(p=None) -> int:
+    """Ceiling on held jobs in dynamic admission: `fixed_max_jobs`, or in mode `auto` (config
+    `max_jobs_mode` / NUCLEOS_HEAVY_MAX_JOBS_MODE) the live value from a fresh headroom.json,
+    never below the fixed value and never below MIN_DYNAMIC_MAX_JOBS (4). Any failure answers
+    the fixed value."""
+    fx = fixed_max_jobs(p)
+    try:
+        if auto_mode("max_jobs") == "auto":
+            return max(MIN_DYNAMIC_MAX_JOBS, auto_effective("max_jobs", fx)[0])
+    except Exception:
+        pass
+    return fx
+
+
 def min_avail_mb(p) -> float:
     """Free-RAM floor for dynamic admission. NUCLEOS_HEAVY_MIN_AVAIL_MB, when a positive number,
-    is used verbatim (owner override). Otherwise min(10 GB, a quarter of the machine's RAM);
-    10 GB when the probe does not carry a usable total."""
+    is used verbatim (owner override). Otherwise min(6 GB, a quarter of the machine's RAM);
+    6 GB when the probe does not carry a usable total."""
     try:
         v = float(os.environ.get("NUCLEOS_HEAVY_MIN_AVAIL_MB", ""))
         if v > 0:
@@ -730,6 +947,18 @@ def min_avail_mb(p) -> float:
     if _num(total) and total > 0:
         return min(DEFAULT_MIN_AVAIL_MB, float(total) / 4)
     return DEFAULT_MIN_AVAIL_MB
+
+
+def guard_floor_mb(p) -> float:
+    """Free-RAM floor of the pressure guard. NUCLEOS_HEAVY_GUARD_FLOOR_MB, when a positive number,
+    is used verbatim; otherwise min(4 GB, the admission floor). Never above the admission floor."""
+    try:
+        v = float(os.environ.get("NUCLEOS_HEAVY_GUARD_FLOOR_MB", ""))
+        if v > 0:
+            return v
+    except ValueError:
+        pass
+    return min(DEFAULT_GUARD_FLOOR_MB, min_avail_mb(p))
 
 
 def admission_mode() -> str:
@@ -854,9 +1083,145 @@ def dynamic_probe() -> dict | None:
         return None
 
 
+# Measured over 909 nextest suites (log.jsonl, 2026-11-28..12-06): throughput rises 6.8 -> 8.3 -> 10.9
+# suites/h from 1 to 3 concurrent, then is flat at 4 (11.0/h) while p90 grows 1.6x and the test phase 2x.
+# Peak RAM is ~13.5 GB per suite; admission's RAM floor (min_avail_mb) guards memory, not this cap.
+# NUCLEOS_HEAVY_SUITE_CAP overrides it for a one-off burst.
+DEFAULT_SUITE_CAP = 3
+
+
+def is_suite_class(cls) -> bool:
+    """A full test suite: an unfiltered `cargo nextest` / `cargo test` spanning several crates
+    (`-p a -p b`, `--workspace`, or no scope at all). Its test phase is process/git/disk bound,
+    so it costs the machine far more than the CPU probe shows. Never raises."""
+    try:
+        tool, sub, scope, f, _c = str(cls).split("|")[:5]
+        return (tool == "cargo" and sub in ("nextest", "test") and f == "a"
+                and (scope in ("ws", "-") or "+" in scope))
+    except Exception:
+        return False
+
+
+def logical_of(p=None) -> int:
+    """Logical CPUs of the probe `p`, else os.cpu_count(), else 1."""
+    try:
+        lg = p.get("logical") if isinstance(p, dict) else None
+        if _num(lg) and lg > 0:
+            return int(lg)
+    except Exception:
+        pass
+    return os.cpu_count() or 1
+
+
+def suite_cap_source(p=None) -> tuple[int, str]:
+    """(fixed cap, source) with source "env" or "default". In auto mode the fixed cap is the
+    floor."""
+    try:
+        v = int(os.environ.get("NUCLEOS_HEAVY_SUITE_CAP", ""))
+        if v >= 0:
+            return v, "env"
+    except ValueError:
+        pass
+    return DEFAULT_SUITE_CAP, "default"
+
+
+def suite_cap_fixed() -> int:
+    """The configured suite cap (NUCLEOS_HEAVY_SUITE_CAP, default DEFAULT_SUITE_CAP; 0 = off)."""
+    return suite_cap_source()[0]
+
+
+def cpu_share(logical, suites_held) -> int:
+    """Test threads for one full suite: the machine split by the suites held, floor 2."""
+    return max(2, int(logical) // max(1, int(suites_held or 0)))
+
+
+def derived_target_slots(logical) -> int:
+    """Default broker target slots: max(4, 2 * max(2, logical // 8))."""
+    return max(4, 2 * max(2, int(logical) // 8))
+
+
+def suite_cap(p=None) -> int:
+    """Max concurrent full suites held: the fixed cap, or in mode `auto` (config `suite_cap_mode`
+    / NUCLEOS_HEAVY_SUITE_CAP_MODE) the live value from a fresh headroom.json, never below the
+    fixed cap. 0 (off) stays off. Any failure answers the fixed cap."""
+    fx = suite_cap_fixed()
+    if fx <= 0:
+        return fx
+    try:
+        return auto_effective("suite_cap", fx)[0]
+    except Exception:
+        return fx
+
+
+# Value flags of `cargo nextest` that take the next argument; without them a full suite run with
+# `--profile ci` or `-j 8` reads as filtered (the value looks like a test filter).
+_SUITE_VALUE_FLAGS = {"--profile", "-j", "--jobs", "--test-threads", "--retries", "--partition",
+                      "--archive-file", "--cargo-profile", "--build-jobs", "--run-ignored",
+                      "--message-format", "--user-config-file", "--config-file", "--target",
+                      "--features", "-F", "--manifest-path", "--target-dir", "--cargo-quiet",
+                      "--max-fail", "--final-status-level", "--status-level", "--no-fail-fast"}
+
+
+def is_suite_argv(argv) -> bool:
+    """Whether a cargo nextest/test argv is a full suite: no test filter (a stray positional) and
+    a workspace or several crates (`-p a -p b`). Value flags such as `--profile ci` are not
+    filters. Never raises; False when unsure."""
+    try:
+        a = [str(x) for x in argv]
+        i = next(k for k, x in enumerate(a) if x == "cargo" or x.endswith(("cargo", "cargo.exe")))
+        rest = a[i + 1:]
+        if rest and rest[0].startswith("+"):
+            rest = rest[1:]
+        if len(rest) < 2 or rest[0] not in ("nextest", "test"):
+            return False
+        if rest[0] == "nextest" and rest[1] == "run":
+            rest = rest[1:]
+        crates, ws, k = 0, False, 1
+        while k < len(rest):
+            x = rest[k]
+            if x == "--":
+                break
+            if x in ("-p", "--package"):
+                crates += 1
+                k += 2
+                continue
+            if x.startswith("--package=") or (x.startswith("-p") and len(x) > 2):
+                crates += 1
+            elif x == "--workspace" or x == "--all":
+                ws = True
+            elif x in _SUITE_VALUE_FLAGS:
+                k += 2
+                continue
+            elif not x.startswith("-"):
+                return False  # a test filter
+            k += 1
+        return ws or crates >= 2 or crates == 0
+    except Exception:
+        return False
+
+
+def held_suites(held_recs) -> int:
+    """How many held records (rec dicts or (Path, rec) tuples) are full suites, whatever their
+    weight: the weight drops to 1 after the compile, the test phase is what this counts. A record
+    counts when its class says suite or its argv does (a nextest-only value flag such as
+    `--profile ci` once made the classifier call a full suite filtered, so it went uncounted)."""
+    n = 0
+    for item in held_recs or []:
+        rec = item[1] if isinstance(item, tuple) else item
+        if isinstance(rec, dict) and (is_suite_class(rec.get("cls"))
+                                      or (rec.get("filtered") is not True
+                                          and is_suite_argv(rec.get("argv") or []))):
+            n += 1
+    return n
+
+
 def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
                 static_fit: bool, disk: dict | None = None,
-                held_pred_cores: float = 0.0) -> tuple[bool, dict]:
+                held_pred_cores: float = 0.0, head_cls: str | None = None,
+                suites_held: int = 0, reserved_mb: float = 0.0,
+                head_pred_mem_mb: float | None = None,
+                head_pred_cores: float | None = None,
+                suspended: bool = False, vip: bool = False) -> tuple[bool, dict]:
     """Dynamic admission decision for the head of the queue. Returns (ok, adm); `adm` is the
     record kept with the admission (it is meaningful on a denial too, the caller ignores it).
 
@@ -865,10 +1230,17 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     before the probe check, so a disk hold beats the static fallback. Unreadable probe: the static weight-sum decision stands
     ("static_fallback"). Otherwise the held COUNT must be under `ceiling` (the caller passes
     dynamic_max_jobs()) and the probe must show room: free RAM, idle cores (skipped when busy_cores is unknown) and, only when that room is
-    close to the floors (or from SETTLE_ALWAYS_HELD held jobs on, whatever the room), a settle
-    window since the last admission (see settle_needed). `adm` also carries `busy_cores`,
-    `held_pred` and `why`: the list of failing conditions ("ram", "idle", "settle", "ceiling",
-    "disk"), all evaluated, empty when admitted, alone or on the static fallback."""
+    close to the floors, a settle window since the last admission, always (see settle_needed).
+    What admitted jobs will still consume is reserved: RAM must satisfy
+    `avail - reserved_mb - head_pred_mem_mb >= floor` (`reserved_mb` is held_reserved_mb) and the
+    idle cores, net of `held_pred_cores` (the pending cores, see held_pred_cores), must reach
+    MIN_IDLE_CORES. `adm` also carries `busy_cores`, `held_pred`,
+    `held_pending`, `reserved_mb`, `idle_eff` and `why`: the list of failing conditions ("ram",
+    "idle", "settle", "ceiling", "disk"), all evaluated, empty when admitted, alone or on the
+    static fallback. While any held job is suspended by the pressure guard (`suspended`, the
+    caller reads it off the held records) nothing is admitted, a bypass included: rule and
+    reason "suspended". A `vip` head (prio -1) gets one reserved slot above `ceiling` and skips
+    the disk and suite-cap rules; RAM, idle cores and settle still apply."""
     avail = None
     idle = None
     usable = isinstance(p, dict)
@@ -882,8 +1254,8 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
         lg = p.get("logical")
         if usable and _num(b) and _num(lg):
             # Held jobs still compiling have not ramped up: the probe shows their room as idle.
-            # Subtract the not-yet-used share of their predicted cores (prediction minus what the
-            # machine already shows busy), so idle = logical - max(busy, held prediction).
+            # Subtract their pending predicted cores on top of what the machine shows busy:
+            # idle = logical - busy - held_pending.
             idle = effective_idle(lg, b, float(held_pred_cores or 0.0))
 
     why: list[str] = []
@@ -897,37 +1269,324 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
             "held_n": n_held,
             "busy_cores": pb,
             "held_pred": round(float(held_pred_cores or 0.0), 1),
+            "held_pending": round(float(held_pred_cores or 0.0), 1),
+            "reserved_mb": round(float(reserved_mb or 0.0)),
+            "idle_eff": round(idle, 1) if idle is not None else None,
             "why": list(why),
         }
 
     if n_held <= 0:
         return True, adm("alone")
-    busy = disk_saturated(disk)
+    if suspended:
+        why.append("suspended")
+        return False, adm("suspended")
+    busy = None if vip else disk_saturated(disk)
     if busy is not None:
         why.append("disk")
         return False, {**adm("disk"), "disk_busy_pct": busy}
+    # Per-class cap, checked before the probe (it is a count, so it also holds on the static
+    # fallback): a full suite's test phase is not CPU-bound and the idle probe cannot see it.
+    # It never exceeds the held-jobs ceiling, so NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS still bounds it.
+    try:
+        scap = min(suite_cap(p), int(ceiling))
+        if not vip and scap > 0 and is_suite_class(head_cls) and suites_held >= scap:
+            why.append("suite_cap")
+            return False, {**adm("suite_cap"), "suites_held": suites_held, "suite_cap": scap}
+    except Exception:
+        why.clear()
     if not usable:
         return bool(static_fit), adm("static_fallback")
     # Evaluate every condition (no early return) so a denial lists all of its reasons.
-    if avail < min_avail_mb(p):
+    head_mem = float(head_pred_mem_mb) if _num(head_pred_mem_mb) else 0.0
+    if avail - float(reserved_mb or 0.0) - head_mem < min_avail_mb(p):
         why.append("ram")
-    if idle is not None and idle < _env_pos("NUCLEOS_HEAVY_MIN_IDLE_CORES", 1.0):
+    need_idle = _env_pos("NUCLEOS_HEAVY_MIN_IDLE_CORES", 1.0)
+    # head_pred_cores is kept for compatibility; the head needs only MIN_IDLE idle cores now that
+    # the pressure guard backs admission.
+    if idle is not None and idle < need_idle:
         why.append("idle")
-    if ((settle_needed(avail, idle, p) or n_held >= SETTLE_ALWAYS_HELD)
-            and since_admit_s < _env_pos("NUCLEOS_HEAVY_SETTLE_S", 20.0)):
+    if since_admit_s < settle_window(avail, idle, p, n_held):
         why.append("settle")
-    if n_held >= ceiling:
+    if n_held >= int(ceiling) + (1 if vip else 0):
         why.append("ceiling")
     return not why, adm("room")
 
 
-def held_pred_cores(held_recs, now: float | None = None) -> float:
-    """Predicted cores of the held multi-weight jobs that have not ramped up yet. Items are rec
-    dicts or (Path, rec) tuples. Each rec with weight > 1 and a numeric `pred_cores` counts
-    FACTOR * pred_cores, fading linearly to 0 over RAMP_S seconds since `admitted_at` (for a
-    tuple without it, the lock file's mtime). Weight-1 jobs count 0. Never raises."""
+# ------------------------------------------------------------------------------------------------
+# Auto capacity limits (spec 2026-11-28-limites-auto-capacidade-design, broker side).
+# A number in mode `auto` floats between its fixed value (the floor) and a hardware ceiling H,
+# following the live slack f. Any failure answers the fixed value. The pure functions below are
+# shared BY CONTRACT with the Rust daemon through core/tests/vectors/capacity_auto.json (read by
+# both test suites):
+#   auto_rnd(x)            floor(x + 0.5) (half rounds up, no banker's rounding)
+#   auto_h_suite_cap       max(1, min(logical // 4, total_mb // 8192))
+#   auto_h_max_jobs        max(1, min(logical, rnd(total_mb / 6144)))   (H of TARGET_SLOTS too)
+#   auto_slack             f = min(free RAM, idle cores, 1 - disk busy); 0 if disk queue is high
+#   auto_target            max(fixed, min(H, rnd(H * ema)))
+#   auto_step              EMA(tau); rise one step per interval only if f stayed above rise_f the
+#                          whole interval; fall one step per tick with f below fall_f; hold in
+#                          between (hysteresis); value in [fixed, max(fixed, H)]; bad f => fixed.
+# ------------------------------------------------------------------------------------------------
+AUTO_HEADROOM_NAME = "headroom.json"
+AUTO_STATE_NAME = "auto.json"
+AUTO_STALE_S = 30.0  # a snapshot older than this is unreadable: every number is fixed
+AUTO_TAU_S = 90.0  # EMA time constant (window ~60-120 s)
+AUTO_RISE_INTERVAL_S = 30.0
+AUTO_RISE_F = 0.5
+AUTO_FALL_F = 0.3
+AUTO_NUMBERS = ("suite_cap", "max_jobs", "target_slots")
+AUTO_QUEUE_LIMIT = 4.0
+AUTO_WRITE_REF_MB = 500.0
+
+
+def auto_rnd(x: float) -> int:
+    return int(math.floor(x + 0.5))
+
+
+def _aok(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _a01(x: float) -> float:
+    return 0.0 if x < 0 else 1.0 if x > 1 else float(x)
+
+
+def auto_h_suite_cap(logical, total_mb) -> int:
     try:
-        factor = _env_pos("NUCLEOS_HEAVY_PRED_CORES_FACTOR", 0.3)
+        return max(1, min(int(logical) // 4, int(total_mb) // 8192))
+    except Exception:
+        return 1
+
+
+def auto_h_max_jobs(logical, total_mb) -> int:
+    try:
+        return max(1, min(int(logical), auto_rnd(float(total_mb) / 6144.0)))
+    except Exception:
+        return 1
+
+
+def auto_slack(p, disk=None, queue_limit: float = AUTO_QUEUE_LIMIT) -> float | None:
+    """The live slack f in [0, 1], or None when RAM or cores are unreadable. Free RAM is
+    avail/(total/2), idle cores (logical - busy)/logical, disk 1 - busy_pct/100 (skipped without
+    a disk signal). A disk queue above `queue_limit` forces 0."""
+    try:
+        total, avail = p.get("total_mb"), p.get("avail_mb")
+        lg, busy = p.get("logical"), p.get("busy_cores")
+        if not (_aok(total) and total > 0 and _aok(avail) and _aok(lg) and lg > 0 and _aok(busy)):
+            return None
+        parts = [_a01(avail / (total / 2.0)), _a01((lg - busy) / lg)]
+        if isinstance(disk, dict):
+            b, q = disk.get("busy_pct"), disk.get("queue")
+            if _aok(q) and queue_limit > 0 and q > queue_limit:
+                return 0.0
+            if _aok(b):
+                parts.append(_a01(1.0 - b / 100.0))
+        return min(parts)
+    except Exception:
+        return None
+
+
+def auto_suite_slack(f, disk=None, write_ref_mb: float = AUTO_WRITE_REF_MB):
+    """f for suite_cap: also bounded by write pressure, 1 - write_mb/ref (MB/s written)."""
+    if f is None or not isinstance(disk, dict):
+        return f
+    w = disk.get("write_mb")
+    if _aok(w) and write_ref_mb > 0:
+        return min(f, _a01(1.0 - w / write_ref_mb))
+    return f
+
+
+def auto_target(fixed: int, h: int, ema: float) -> int:
+    return max(int(fixed), min(int(h), auto_rnd(h * ema)))
+
+
+def auto_new_state(fixed: int) -> dict:
+    return {"value": int(fixed), "ema": None, "t": None, "calm_since": None,
+            "last_change": None, "reason": "start"}
+
+
+def auto_step(state, p: dict, t: float, f) -> dict:
+    """Advance one tick; returns a NEW state {value, ema, t, calm_since, last_change, reason}.
+    `p`: fixed, H, optional tau_s, rise_interval_s, rise_f, fall_f."""
+    fixed = int(p["fixed"])
+    top = max(fixed, int(p["H"]))
+    tau = float(p.get("tau_s", AUTO_TAU_S))
+    ivl = float(p.get("rise_interval_s", AUTO_RISE_INTERVAL_S))
+    rise_f = float(p.get("rise_f", AUTO_RISE_F))
+    fall_f = float(p.get("fall_f", AUTO_FALL_F))
+    if not _aok(f) or not _aok(t):
+        return {**auto_new_state(fixed), "reason": "fallback: unreadable"}
+    st = state if isinstance(state, dict) else auto_new_state(fixed)
+    f = _a01(f)
+    try:
+        value = min(top, max(fixed, int(st.get("value", fixed))))
+    except (TypeError, ValueError):
+        value = fixed
+    last_t, ema = st.get("t"), st.get("ema")
+    if not (_aok(ema) and _aok(last_t)) or t < last_t:
+        ema = f
+    else:
+        ema = ema + (1.0 - math.exp(-(t - last_t) / tau)) * (f - ema)
+    calm = st.get("calm_since")
+    reason, last_change = st.get("reason", "hold"), st.get("last_change")
+    if f < fall_f:
+        calm = None
+        if value > fixed:
+            value, reason, last_change = value - 1, f"down: f={f:.2f}<{fall_f}", t
+        else:
+            reason = "hold: at floor"
+    elif f > rise_f:
+        if not _aok(calm):
+            calm = t
+        goal = auto_target(fixed, top, ema)
+        if t - calm >= ivl and value < goal:
+            value, calm, reason, last_change = value + 1, t, f"up: f>{rise_f} for {ivl:.0f}s", t
+        elif value >= goal:
+            reason = "hold: at target"
+    else:
+        calm = None
+        reason = "hold: band"
+    return {"value": value, "ema": ema, "t": t, "calm_since": calm,
+            "last_change": last_change, "reason": reason}
+
+
+def _a_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _a_read(path: Path):
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def auto_mode(name: str, cfg: dict | None = None) -> str:
+    """`fixed` or `auto` for suite_cap / max_jobs / target_slots / cap_max: config.json
+    `<name>_mode` wins, then env NUCLEOS_HEAVY_<NAME>_MODE, else `fixed`. Anything else: fixed."""
+    if cfg is None:
+        cfg = read_config()
+    v = cfg.get(f"{name}_mode")
+    if v not in ("fixed", "auto"):
+        v = os.environ.get(f"NUCLEOS_HEAVY_{name.upper()}_MODE", "").strip().lower()
+    return v if v in ("fixed", "auto") else "fixed"
+
+
+def auto_read_headroom(directory=None, now: float | None = None) -> dict | None:
+    """The snapshot when present, parseable and fresh (ts within AUTO_STALE_S), else None."""
+    try:
+        d = _a_read((Path(directory) if directory else heavy_state_dir()) / AUTO_HEADROOM_NAME)
+        t = time.time() if now is None else now
+        if d and _aok(d.get("ts")) and -1.0 <= t - d["ts"] <= AUTO_STALE_S:
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def auto_effective(name: str, fixed: int, directory=None, now: float | None = None) -> tuple[int, dict]:
+    """(value, info) of one auto number: `fixed` unless its mode is auto AND a fresh readable
+    snapshot carries `ceiling_<name>`; never below `fixed`. info: mode, fixed, H, f,
+    last_change, reason (for `heavy.py status`)."""
+    m = auto_mode(name)
+    info = {"mode": m, "fixed": fixed, "H": None, "f": None, "last_change": None,
+            "reason": "fixed mode" if m == "fixed" else "fallback: no fresh snapshot"}
+    if m != "auto":
+        return fixed, info
+    try:
+        snap = auto_read_headroom(directory, now)
+        c = snap.get(f"ceiling_{name}") if snap else None
+        if not (_aok(c) and c >= 1):
+            return fixed, info
+        meta = (snap.get("auto") or {}).get(name) or {}
+        info.update(H=meta.get("H"), f=meta.get("f"), last_change=meta.get("last_change"),
+                    reason=meta.get("reason") or "snapshot")
+        return max(int(fixed), int(c)), info
+    except Exception:
+        return fixed, info
+
+
+def auto_fixed_values(p=None) -> dict:
+    """The fixed (floor) value of every auto number."""
+    try:
+        slots = max(1, int(os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS") or 4))
+    except ValueError:
+        slots = 4
+    return {"suite_cap": max(1, suite_cap_fixed()), "max_jobs": max(MIN_DYNAMIC_MAX_JOBS,
+            fixed_max_jobs(p)), "target_slots": slots}
+
+
+def auto_tick(directory, p, disk, fixed: dict | None = None, now: float | None = None):
+    """One broker sample: advance the three controllers (state in auto.json), write headroom.json
+    atomically and return it. None, nothing written, when the probe is unreadable: the old
+    snapshot goes stale and every number is fixed. Never raises."""
+    try:
+        d = Path(directory) if directory else heavy_state_dir()
+        t = time.time() if now is None else now
+        try:
+            qlim = float(os.environ.get("NUCLEOS_HEAVY_AUTO_DISK_QUEUE", AUTO_QUEUE_LIMIT))
+        except ValueError:
+            qlim = AUTO_QUEUE_LIMIT
+        f = auto_slack(p, disk, qlim)
+        if f is None:
+            return None
+        fixed = fixed or auto_fixed_values(p)
+        lg, total = p["logical"], p["total_mb"]
+        hs = {"suite_cap": auto_h_suite_cap(lg, total), "max_jobs": auto_h_max_jobs(lg, total)}
+        hs["target_slots"] = hs["max_jobs"]
+        fs = {"suite_cap": auto_suite_slack(f, disk), "max_jobs": f, "target_slots": f}
+        old = (_a_read(d / AUTO_STATE_NAME) or {}).get("numbers") or {}
+        new, meta = {}, {}
+        for n in AUTO_NUMBERS:
+            fx = max(1, int(fixed.get(n) or 1))
+            st = auto_step(old.get(n), {"fixed": fx, "H": hs[n]}, t, fs[n])
+            new[n] = st
+            meta[n] = {"H": hs[n], "f": round(fs[n], 3), "fixed": fx,
+                       "last_change": st["last_change"], "reason": st["reason"]}
+        _a_atomic(d / AUTO_STATE_NAME, {"v": 1, "numbers": new})
+        dk = disk if isinstance(disk, dict) else {}
+        snap = {
+            "v": 1, "ts": t,
+            "ram_avail_gb": round(float(p["avail_mb"]) / 1024.0, 2),
+            "ram_total_gb": round(float(total) / 1024.0, 2),
+            "logical": lg,
+            "idle_cores": round(max(0.0, float(lg) - float(p["busy_cores"])), 1),
+            "disk_busy_pct": dk.get("busy_pct"), "disk_queue": dk.get("queue"),
+            "write_mb": dk.get("write_mb"),
+            "f": round(f, 3), "auto": meta,
+            **{f"ceiling_{n}": new[n]["value"] for n in AUTO_NUMBERS},
+        }
+        _a_atomic(d / AUTO_HEADROOM_NAME, snap)
+        return snap
+    except Exception:
+        return None
+
+
+def any_suspended(held_recs) -> bool:
+    """Whether some held record (rec dicts or (Path, rec) tuples) carries a `suspended` epoch:
+    the pressure guard froze that job. Never raises."""
+    try:
+        for item in held_recs or []:
+            rec = item[1] if isinstance(item, tuple) else item
+            if isinstance(rec, dict) and rec.get("suspended"):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def held_pred_cores(held_recs, now: float | None = None) -> float:
+    """Pending cores of the held jobs: what they are predicted to use and have not shown yet.
+    Items are rec dicts or (Path, rec) tuples. Every rec with a numeric `pred_cores` counts
+    FACTOR * pred_cores (FACTOR defaults to 0.5, whatever the weight), fading linearly to 0
+    over RAMP_S seconds since `admitted_at` (for a tuple without it, the lock file's mtime).
+    The probe's busy cores are added to this, not max()-ed with it. Never raises."""
+    try:
+        factor = _env_pos("NUCLEOS_HEAVY_PRED_CORES_FACTOR", 0.5)
         ramp = _env_pos("NUCLEOS_HEAVY_RAMP_S", 120.0)
         t = time.time() if now is None else now
         total = 0.0
@@ -938,12 +1597,8 @@ def held_pred_cores(held_recs, now: float | None = None) -> float:
                 path, rec = item[0], item[1]
             if not isinstance(rec, dict):
                 continue
-            try:
-                weight = int(rec.get("weight") or 1)
-            except (TypeError, ValueError):
-                weight = 1
             pred = rec.get("pred_cores")
-            if weight <= 1 or not _num(pred):
+            if not _num(pred):
                 continue
             at = rec.get("admitted_at")
             if _num(at):
@@ -961,26 +1616,100 @@ def held_pred_cores(held_recs, now: float | None = None) -> float:
         return 0.0
 
 
+def held_reserved_mb(held_recs, now: float | None = None) -> float:
+    """RAM the held jobs are still to take: sum over them of max(0, pred_mem_mb -
+    peak_mb_so_far), but ONLY while the record's weight is > 1 (the compile phase) and it was
+    admitted less than RESERVE_S ago (NUCLEOS_HEAVY_RESERVE_S, default 60; 0 disables the
+    reservation). Past that, or at weight 1, it reserves 0. The admission time is `admitted_at`,
+    else the lock file's mtime (tuples). `peak_mb_so_far` is what each running wrapper writes into
+    its held record; a missing one counts as 0 observed. Items are rec dicts or (Path, rec)
+    tuples. Never raises."""
+    try:
+        try:
+            reserve_s = float(os.environ.get("NUCLEOS_HEAVY_RESERVE_S", ""))
+            if reserve_s < 0:
+                reserve_s = 60.0
+        except ValueError:
+            reserve_s = 60.0
+        if reserve_s <= 0:
+            return 0.0
+        t = time.time() if now is None else now
+        total = 0.0
+        for item in held_recs or []:
+            path = None
+            rec = item
+            if isinstance(item, tuple):
+                path, rec = item[0], item[1]
+            if not isinstance(rec, dict) or not _num(rec.get("pred_mem_mb")):
+                continue
+            if int(rec.get("weight") or 1) <= 1:
+                continue
+            at = rec.get("admitted_at")
+            if _num(at):
+                age = t - float(at)
+            elif path is not None:
+                try:
+                    age = t - os.stat(path).st_mtime
+                except (OSError, TypeError, ValueError):
+                    age = 0.0
+            else:
+                age = 0.0
+            if age >= reserve_s:
+                continue
+            seen = rec.get("peak_mb_so_far")
+            seen = float(seen) if _num(seen) else 0.0
+            total += max(0.0, float(rec["pred_mem_mb"]) - seen)
+        return total
+    except Exception:
+        return 0.0
+
+
 def effective_idle(logical, busy, held_pred) -> float | None:
-    """Idle cores net of the not-yet-used predicted share of held jobs:
-    logical - max(busy, held_pred). None when busy or logical is not numeric. Not clamped."""
+    """Idle cores net of the held jobs' pending predicted cores:
+    logical - busy - held_pred. None when busy or logical is not numeric. Not clamped."""
     if not _num(busy) or not _num(logical):
         return None
-    return float(logical) - max(float(busy), float(held_pred or 0.0))
+    return float(logical) - float(busy) - float(held_pred or 0.0)
+
+
+SETTLE_FULL_S = 8.0
+SETTLE_FLOOR_S = 3.0
+SETTLE_FULL_HEADROOM = 0.5   # headroom from which the window sits on its floor
+SETTLE_RAM_SPAN_JOBS = 4     # job budgets above the floor that count as full RAM headroom
+
+
+def settle_window(avail_mb, idle_cores, p=None, n_held: int = 0) -> float:
+    """The settle window in seconds. NUCLEOS_HEAVY_SETTLE_S, when a number >= 0, is used verbatim
+    (0 = off). Otherwise 8 s with no headroom, shrinking linearly to a 3 s floor at 0.5 headroom,
+    where headroom is the narrower of the idle-core share of the machine and the free RAM above
+    the floor over SETTLE_RAM_SPAN_JOBS job budgets. An unknown figure is no headroom. `n_held`
+    is accepted for callers that pass it. Never raises."""
+    try:
+        v = float(os.environ.get("NUCLEOS_HEAVY_SETTLE_S", ""))
+        if v >= 0:
+            return v
+    except ValueError:
+        pass
+    try:
+        heads = []
+        if _num(idle_cores):
+            heads.append(max(0.0, float(idle_cores)) / max(1, logical_of(p)))
+        if _num(avail_mb):
+            span = SETTLE_RAM_SPAN_JOBS * CEILING_JOB_BUDGET_MB
+            heads.append(max(0.0, float(avail_mb) - min_avail_mb(p)) / span)
+        h = min(heads) if heads else 0.0
+        frac = min(1.0, max(0.0, h) / SETTLE_FULL_HEADROOM)
+        return SETTLE_FULL_S - (SETTLE_FULL_S - SETTLE_FLOOR_S) * frac
+    except Exception:
+        return SETTLE_FULL_S
 
 
 def settle_needed(avail_mb: float, idle_cores: float | None, p: dict | None) -> bool:
-    """Whether the settle window applies. It exists because a job admitted a moment ago has not
-    ramped up yet, so the probe still shows the room it is about to take; that only matters
-    when the room is close to the floors. With plenty free -- at least NUCLEOS_HEAVY_SETTLE_FREE_PCT
-    (default 25) percent of both the machine's RAM and its logical cores -- the window is
-    waived; an unknown total, core count or idle count keeps it."""
-    p = p if isinstance(p, dict) else {}
-    total, logical = p.get("total_mb"), p.get("logical")
-    if idle_cores is None or not _num(total) or not _num(logical) or total <= 0 or logical <= 0:
-        return True
-    frac = _env_pos("NUCLEOS_HEAVY_SETTLE_FREE_PCT", 25.0) / 100.0
-    return avail_mb < frac * float(total) or idle_cores < frac * float(logical)
+    """Whether the settle window applies: whenever it is above 0 (see settle_window). A job
+    admitted a moment ago has not ramped up, so the probe still shows the room it is about to
+    take, however much is free (2026-11-29: 8 jobs admitted in 22 s emptied a 64 GB machine);
+    NUCLEOS_HEAVY_SETTLE_S=0 turns it off."""
+    return settle_window(avail_mb, idle_cores, p) > 0
 
 
 def budget(p: dict) -> tuple[float, float, float]:

@@ -43,6 +43,31 @@ impl DaemonClient {
         }
     }
 
+    /// Queues a discard and returns the daemon's answer to the SAME POST: for a discard the route
+    /// waits itself and replies `{id, status, ref, oid, ahead, recover, failure_reason}`, which the
+    /// ticket route does not carry (no `ref`), so this does not poll `vcs_ticket`.
+    pub async fn vcs_discard(
+        &self,
+        project_id: &str,
+        branch: Option<&str>,
+        worktree: Option<&str>,
+    ) -> Result<Value, String> {
+        let body = vcs_submit_body(project_id, "discard", branch, worktree)?;
+        let response = self
+            .request(reqwest::Method::POST, "/vcs/requests")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "the daemon refused the request: {}",
+                response.status()
+            ));
+        }
+        response.json().await.map_err(|e| e.to_string())
+    }
+
     /// Reads something from GitHub, through the daemon that holds the credential.
     ///
     /// The flat parameters become a typed `ReadOp` HERE, before anything is sent, so a bad
@@ -112,6 +137,7 @@ impl DaemonClient {
 
     /// Ask the daemon to verify a worktree. The answer is a ticket: finished when the daemon's wait
     /// ceiling allowed, otherwise with progress to be read back through `verify_status`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn verify(
         &self,
         kind: &str,
@@ -120,6 +146,7 @@ impl DaemonClient {
         files: Option<&[String]>,
         base: Option<&str>,
         task_id: Option<&str>,
+        force: bool,
     ) -> Result<Value, String> {
         self.verify_request(
             "/verify",
@@ -130,6 +157,7 @@ impl DaemonClient {
                 "files": files,
                 "base": base,
                 "task_id": task_id,
+                "force": force,
                 "wait": true,
             }),
         )

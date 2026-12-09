@@ -1,4 +1,4 @@
-//! Routing state per channel (Anexo D D.12, table 0225): the seed, the reseed, the turn watermark
+//! Routing state per channel: the seed, the reseed, the turn watermark
 //! and the "has a destination" evaluation. The cursors live in `channel_routing_state`.
 
 use chrono::{DateTime, Utc};
@@ -8,8 +8,8 @@ use crate::channels::{access, registry};
 use crate::governance::budget::{self, BudgetDecision};
 use crate::state::AppState;
 
-/// Whether the budget refuses new runs right now. The no-limit shortcut reads no `runs`
-/// (Anexo B, B.6.3); otherwise only `budget_permits_new_run`, never the HTTP snapshot.
+/// Whether the budget refuses new runs right now. The no-limit shortcut reads no `runs`;
+/// otherwise only `budget_permits_new_run`, never the HTTP snapshot.
 pub(super) async fn budget_paused(pool: &SqlitePool, now: DateTime<Utc>) -> bool {
     match budget::load_budget_config(pool).await {
         Ok(config) if config.limit_usd.is_none() && config.hourly_limit_usd.is_none() => false,
@@ -24,7 +24,7 @@ pub(super) async fn budget_paused(pool: &SqlitePool, now: DateTime<Utc>) -> bool
     }
 }
 
-/// First start or new channel: cursors = current max, last states = current (section 7.4),
+/// First start or new channel: cursors = current max, last states = current,
 /// `turn_watermark` = `max(runs.id)`. `INSERT OR IGNORE`: an existing row is left alone.
 ///
 /// A connection alone cannot evaluate the budget (its spend is a pool read), so this seeds
@@ -81,7 +81,7 @@ async fn seed_all_inner(state: &AppState) -> sqlx::Result<()> {
     tx.commit().await
 }
 
-/// A channel that becomes primary after a time out of it (Anexo E, E.3): UPSERT of the cursors
+/// A channel that becomes primary after a time out of it: UPSERT of the cursors
 /// and last states to the current values, so a week of history is not announced at once.
 /// `turn_watermark` is NOT reset: the turn cycle runs per channel whether or not it is primary.
 /// Like `seed`, the budget state is false here; `reseed_at` takes the evaluated value.
@@ -110,6 +110,7 @@ pub async fn reseed_at(
          ON CONFLICT(channel) DO UPDATE SET \
             feed_cursor = excluded.feed_cursor, \
             proposal_cursor = excluded.proposal_cursor, \
+            refused_digest_cursor = NULL, \
             last_kill = excluded.last_kill, \
             last_budget_paused = excluded.last_budget_paused",
     )
@@ -150,7 +151,7 @@ pub async fn advance_turn_watermark(
 }
 
 /// Whether notifications have a destination now: the evaluation `GET /channels` shows as
-/// `routing.state` (Anexo E, E.2). Without a primary it answers from one query.
+/// `routing.state`. Without a primary it answers from one query.
 pub async fn routing_state(state: &AppState) -> sqlx::Result<registry::RoutingState> {
     if access::primary(&state.pool).await?.is_none() {
         return Ok(registry::RoutingState::NoPrimary);

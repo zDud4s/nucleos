@@ -14,6 +14,9 @@
 No LLM, JSON on stdout, exit 0 on success and 2 on a refusal ({"verb": ..., "error": ...}), like
 wave_engine.py. It never calls the MCP: when a node must be opened, updated or closed it returns
 `{"mcp": [{"tool": ..., "args": {...}}]}` for the controller to make, in order.
+
+DEPRECATED: tree.py is retired once R1-R5 (the daemon-owned `tree_launch` path) are in production
+(spec 2026-10-29 D8, accepted). Until then it stays supported.
 """
 
 from __future__ import annotations
@@ -68,7 +71,7 @@ class Verbs(dict):
 
 
 def build_parser(verbs: Verbs) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=ts.RETIREMENT_NOTE)
     sub = parser.add_subparsers(dest="verb", required=True)
     for name, (configure, run) in sorted(verbs.items()):
         p = sub.add_parser(name)
@@ -371,13 +374,14 @@ def status_map() -> str:
     return "; ".join(f"{' and '.join(outcomes)} -> {status}" for status, outcomes in groups.items())
 
 
-def report_block(sections, kind: str, max_lines: int, handoff: str) -> list[str]:
-    """The packet's `## Report format`: `### all` plus `### file` (a node that writes) or `### message`."""
+def report_block(sections, kind: str, max_lines: int, handoff: str, node_id: str, tree_id: str) -> list[str]:
+    """The packet's `## Report format`: `### all`, `### file` (a node that writes) or `### message`, then `### template`."""
     where = "message" if kind == "review" else "file"
-    subs = subsections(sections, "Report format", ("all", where))
-    values = {"{max_lines}": str(max_lines), "{role}": kind, "{status_map}": status_map(), "{handoff}": handoff}
+    subs = subsections(sections, "Report format", ("all", where, "template"))
+    values = {"{max_lines}": str(max_lines), "{role}": kind, "{status_map}": status_map(), "{handoff}": handoff,
+              "<your node id>": node_id, "<the root id>": tree_id}
     out = []
-    for line in subs["all"] + subs[where]:
+    for line in subs["all"] + subs[where] + ["", "Model report (fill every field):", *subs["template"]]:
         for key, value in values.items():
             line = line.replace(key, value)
         out.append(line)
@@ -496,7 +500,7 @@ def run_prompt(args) -> dict:
         elif title == "Pointers":
             body = [*(args.pointers or ["none"]), ""]
         lines += [f"## {title}", *body]
-    report = report_block(sections, kind, cfg["report_max_lines"], handoff)
+    report = report_block(sections, kind, cfg["report_max_lines"], handoff, node_id, tree_id)
     lines += [
         "", "## Tree", f"Tree: {tree_id}", f"Branch: {args.branch}", f"Role: {kind}",
         f"Worktree: {branch['worktree'] or 'not opened yet'}",

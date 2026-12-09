@@ -276,14 +276,14 @@ pub(super) fn workflow_package_args(
 }
 
 fn print_token() {
-    match secrets::load_secret(TOKEN_KEY) {
+    match token_store::load_daemon_token() {
         Ok(Some(t)) => println!("{t}"),
         Ok(None) => {
             eprintln!("no daemon token stored yet — start the daemon once to generate one");
             std::process::exit(1);
         }
         Err(e) => {
-            eprintln!("failed to read token from the system credential store: {e}");
+            eprintln!("failed to read the daemon token: {e}");
             std::process::exit(1);
         }
     }
@@ -336,7 +336,7 @@ pub(super) fn claimed_override_decision(
 // somebody else schedules it.
 
 async fn land() {
-    let token = match secrets::load_secret(TOKEN_KEY) {
+    let token = match token_store::load_daemon_token() {
         Ok(Some(token)) => token,
         _ => {
             eprintln!("no daemon token stored yet — start the daemon once to generate one");
@@ -426,7 +426,7 @@ async fn restart() -> bool {
         eprintln!("not restarted: {reason}\n\n{}", restart_cli::USAGE);
         std::process::exit(restart_cli::EXIT_USAGE);
     });
-    let token = match secrets::load_secret(TOKEN_KEY) {
+    let token = match token_store::load_daemon_token() {
         Ok(Some(token)) => token,
         _ => {
             eprintln!("not restarted: no daemon token stored yet — start the daemon once");
@@ -490,7 +490,7 @@ async fn verify() -> bool {
             verify_cli::Invocation::Ticket(id, limit) => (limit, Some(id)),
             verify_cli::Invocation::NotVerify => unreachable!("handled by the guard above"),
         };
-        let token = match secrets::load_secret(TOKEN_KEY) {
+        let token = match token_store::load_daemon_token() {
             Ok(Some(token)) => token,
             _ => {
                 eprintln!(
@@ -556,7 +556,7 @@ async fn pressure_report() {
             std::process::exit(1);
         }
     };
-    let token = match secrets::load_secret(TOKEN_KEY) {
+    let token = match token_store::load_daemon_token() {
         Ok(Some(token)) => token,
         _ => {
             eprintln!("no daemon token stored yet — start the daemon once to generate one");
@@ -733,16 +733,17 @@ async fn mcp_tools() {
     };
     // Only the worktree box may fall back to the stored daemon token (an IDE session has no
     // NUCLEOS_DAEMON_TOKEN); every other box fails as it always did.
-    let client =
-        match mcp_tools::client_for_box(&served, daemon_client::DaemonClient::from_env(), || {
-            secrets::load_secret(TOKEN_KEY).map_err(|e| e.to_string())
-        }) {
-            Ok(client) => client,
-            Err(e) => {
-                eprintln!("mcp-tools failed: {e}");
-                std::process::exit(1);
-            }
-        };
+    let client = match mcp_tools::client_for_box(
+        &served,
+        daemon_client::DaemonClient::from_env(),
+        token_store::load_daemon_token,
+    ) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("mcp-tools failed: {e}");
+            std::process::exit(1);
+        }
+    };
     if let Err(e) = mcp_tools::run_stdio(served, only, client).await {
         eprintln!("mcp-tools failed: {e}");
         std::process::exit(1);
@@ -770,7 +771,7 @@ async fn workflow_sync() {
     if let Some(project) = project {
         body["project_id"] = serde_json::Value::String(project);
     }
-    let token = match secrets::load_secret(TOKEN_KEY) {
+    let token = match token_store::load_daemon_token() {
         Ok(Some(token)) => token,
         _ => {
             eprintln!("no daemon token stored yet — start the daemon once to generate one");
@@ -799,6 +800,51 @@ async fn workflow_sync() {
         }
         Err(error) => {
             eprintln!("the daemon is not reachable: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Whether the command line asks for `--codex-mcp-install`.
+pub(super) fn codex_mcp_install_flag(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| arg == "--codex-mcp-install")
+}
+
+/// Registers the `nucleos` MCP server in `<codex_home>/config.toml`. A Codex home that does not
+/// exist is a clean no-op (`Ok(None)`): Codex is not installed, so nothing is created for it.
+/// The token is never written: the entry lists the variable NAME `NUCLEOS_DAEMON_TOKEN` only.
+pub(super) fn codex_mcp_install_at(
+    codex_home: &std::path::Path,
+    command: &str,
+) -> Result<Option<chats::codex_mcp_install::Change>, String> {
+    if !codex_home.is_dir() {
+        return Ok(None);
+    }
+    chats::codex_mcp_install::ensure_nucleos_mcp(
+        &codex_home.join("config.toml"),
+        command,
+        &["--mcp-tools".to_string()],
+        &["NUCLEOS_DAEMON_TOKEN".to_string()],
+    )
+    .map(Some)
+}
+
+// `nucleos-core --codex-mcp-install`: owner-run, one-shot, opt-in (never done by default). Adds
+// `[mcp_servers.nucleos]` to the Codex config dir's `config.toml`, no daemon needed.
+fn codex_mcp_install() {
+    let Some(dir) = engines::adapters::engine_facts::codex_config_dir() else {
+        eprintln!("this machine has no home directory, so it has no Codex config");
+        std::process::exit(1);
+    };
+    let command = match std::env::current_exe() {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => "nucleos-core".to_string(),
+    };
+    match codex_mcp_install_at(&dir, &command) {
+        Ok(None) => println!("no Codex home at {}; nothing to do", dir.display()),
+        Ok(Some(change)) => println!("{}: {change:?}", dir.join("config.toml").display()),
+        Err(error) => {
+            eprintln!("{error}");
             std::process::exit(1);
         }
     }
@@ -994,6 +1040,15 @@ pub(super) async fn run_subcommand() -> bool {
     if agents_sync_flag(&std::env::args().collect::<Vec<_>>()) {
         agents_sync();
         return true;
+    }
+    if codex_mcp_install_flag(&std::env::args().collect::<Vec<_>>()) {
+        codex_mcp_install();
+        return true;
+    }
+    // `--install-sandbox`, `--uninstall-sandbox`, `--sandbox-gc`: elevated owner commands; they exit with
+    // their own code (3 while a daemon answers) and never fall through to the daemon.
+    if let Some(code) = sandbox_cli::dispatch(&std::env::args().collect::<Vec<_>>()).await {
+        std::process::exit(code);
     }
     false
 }

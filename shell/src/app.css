@@ -1762,7 +1762,7 @@
   width: 0.4rem;
   height: 0.4rem;
   padding: 0;
-  background: var(--tone-pending-fg);
+  background: var(--accent);
 }
 
 /* The alert dot goes to the same corner the count goes to, and for the same
@@ -2074,21 +2074,20 @@
   padding: 0;
   overflow: hidden;
   text-indent: -100vw;
-  background: var(--tone-pending-fg);
+  background: var(--accent);
 }
 
 /**
- * How many the calendar is holding. The pending tone, because that is the one
- * tone that means "this is waiting for a person" — the same colour the nav
- * badge uses, so two counts in one footer agree with each other.
+ * How many the calendar is holding. The accent, solid — the same colour the
+ * nav badge uses, so two counts in one sidebar agree with each other.
  */
 .app-notify-count {
   flex: none;
   min-width: 1.25rem;
   padding: 0 var(--space-1);
   border-radius: var(--radius-pill);
-  background: var(--tone-pending-bg);
-  color: var(--tone-pending-fg);
+  background: var(--accent);
+  color: var(--accent-ink);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   letter-spacing: 0;

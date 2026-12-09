@@ -1,0 +1,209 @@
+/* The docs site wears the shell's design system. Values live in the shell's token files and are
+   only referenced here; `tokens.test.mjs` fails on a copied colour. Dark is the token base and
+   light the `:root[data-theme="light"]` override, selected by /docs/theme.js. */
+@import "../../../shell/src/fonts.css";
+@import "../../../shell/src/tokens.css";
+
+:root,
+:root[data-theme="light"] {
+  --sl-font: var(--font-body);
+  --sl-font-mono: var(--font-mono);
+  --sl-content-width: var(--width-column);
+
+  --sl-text-body: var(--text-md);
+  --sl-text-body-sm: var(--text-sm);
+  --sl-text-code: var(--text-sm);
+  --sl-text-code-sm: var(--text-xs);
+  --sl-text-h1: var(--text-2xl);
+  --sl-text-h2: var(--text-xl);
+  --sl-text-h3: var(--text-lg);
+  --sl-text-h4: var(--text-md);
+  --sl-text-h5: var(--text-base);
+
+  --sl-color-white: var(--text);
+  --sl-color-gray-1: var(--text);
+  --sl-color-gray-2: var(--text-muted);
+  --sl-color-gray-3: var(--text-faint);
+  --sl-color-gray-4: var(--border-field);
+  --sl-color-gray-5: var(--border-strong);
+  --sl-color-gray-6: var(--surface-raised);
+  --sl-color-gray-7: var(--surface);
+  --sl-color-black: var(--bg);
+
+  --sl-color-bg: var(--bg);
+  --sl-color-bg-nav: var(--bg);
+  --sl-color-bg-sidebar: var(--surface-rail);
+  --sl-color-bg-inline-code: var(--surface-raised);
+  --sl-color-hairline: var(--border);
+  --sl-color-hairline-light: var(--border);
+  --sl-color-hairline-shade: var(--border-row);
+  --sl-color-backdrop-overlay: var(--scrim);
+  --sl-shadow-sm: var(--shadow-sm);
+  --sl-shadow-md: var(--shadow-md);
+  --sl-shadow-lg: var(--shadow-lg);
+
+  --sl-color-text: var(--text);
+  --sl-color-text-invert: var(--solid-ink);
+
+  /* The accent slots stay neutral: cyan is reserved (DESIGN.md section 2) and is applied below,
+     rule by rule, to links, the wordmark and the current location only. */
+  --sl-color-accent-low: var(--surface-raised);
+  --sl-color-accent: var(--solid);
+  --sl-color-accent-high: var(--text);
+  --sl-color-text-accent: var(--text);
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  font-family: var(--font-display);
+}
+
+:focus-visible {
+  outline-color: var(--focus-ring);
+}
+
+/* Reading column: prose holds the measure, tables and code keep the full width. */
+.sl-markdown-content {
+  line-height: var(--leading-relaxed);
+}
+
+.sl-markdown-content > :is(p, ul, ol, dl, aside, blockquote, .sl-heading-wrapper) {
+  max-width: var(--measure-prose);
+}
+
+/* The page title already sits above; the file's own first H1 repeats it. */
+.sl-markdown-content > h1:first-child,
+.sl-markdown-content > .sl-heading-wrapper.level-h1:first-child {
+  display: none;
+}
+
+.sl-markdown-content :is(h1, h2, h3, h4) {
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-snug);
+  letter-spacing: normal;
+  color: var(--text);
+}
+
+.sl-markdown-content :is(h2, h3, h4):not(:where(.not-content *)) {
+  margin-top: var(--space-7);
+}
+
+.sl-markdown-content :is(h3, h4):not(:where(.not-content *)) {
+  margin-top: var(--space-6);
+}
+
+.sl-markdown-content h2:not(:where(.not-content *)) {
+  padding-bottom: var(--space-2);
+  border-bottom: var(--hairline) solid var(--border-row);
+}
+
+html:root .sl-markdown-content > :first-child,
+html:root .sl-markdown-content > .sl-heading-wrapper:first-child > :is(h2, h3, h4),
+html:root .sl-markdown-content > .sl-heading-wrapper.level-h1:first-child + *,
+html:root .sl-markdown-content > .sl-heading-wrapper.level-h1:first-child + * > :is(h2, h3, h4) {
+  margin-top: 0;
+}
+
+.sl-markdown-content li + li {
+  margin-top: var(--space-1);
+}
+
+.sl-markdown-content a:not(:where(.not-content *)) {
+  text-decoration-thickness: var(--hairline);
+  text-underline-offset: var(--space-1);
+}
+
+/* Tables fill the column and wrap their cells instead of scrolling sideways. */
+.sl-markdown-content table {
+  display: table;
+  width: 100%;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  border-collapse: collapse;
+}
+
+.sl-markdown-content :is(th, td) {
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-bottom: var(--hairline) solid var(--border-row);
+  vertical-align: top;
+  text-align: start;
+}
+
+.sl-markdown-content th {
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text-faint);
+  border-bottom-color: var(--border);
+}
+
+.sl-markdown-content td code {
+  overflow-wrap: anywhere;
+}
+
+.sl-markdown-content td:first-child code {
+  overflow-wrap: break-word;
+}
+
+/* Asides: one hairline box in the status tone, no thick edge stripe. */
+.starlight-aside {
+  --aside-fg: var(--tone-info-fg);
+  --aside-bg: var(--tone-info-bg);
+  --aside-border: var(--tone-info-border);
+  color: var(--text);
+  background: var(--aside-bg);
+  border: var(--hairline) solid var(--aside-border);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+}
+
+.starlight-aside--tip {
+  --aside-fg: var(--tone-active-fg);
+  --aside-bg: var(--tone-active-bg);
+  --aside-border: var(--tone-active-border);
+}
+
+.starlight-aside--caution {
+  --aside-fg: var(--tone-pending-fg);
+  --aside-bg: var(--tone-pending-bg);
+  --aside-border: var(--tone-pending-border);
+}
+
+.starlight-aside--danger {
+  --aside-fg: var(--tone-danger-fg);
+  --aside-bg: var(--tone-danger-bg);
+  --aside-border: var(--tone-danger-border);
+}
+
+.starlight-aside .starlight-aside__title {
+  color: var(--aside-fg);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+
+.starlight-aside__content {
+  font-size: var(--text-base);
+  line-height: var(--leading-normal);
+}
+
+/* Narrow screens: the table keeps the column width and breaks long paths instead of overflowing. */
+@media (max-width: 50rem) {
+  .sl-markdown-content table {
+    table-layout: fixed;
+  }
+
+  .sl-markdown-content :is(th, td) {
+    padding-inline: var(--space-2);
+    overflow-wrap: anywhere;
+  }
+
+  .sl-markdown-content td:first-child code {
+    overflow-wrap: anywhere;
+  }
+}

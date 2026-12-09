@@ -2,18 +2,21 @@
 //! OWN worktree branch.
 //!
 //! A leaf whose gate is red only because its branch lacks fixes already on the base has exactly one
-//! cure: merge the base in. Without this the merge parked like any other (2026-11-14,
-//! `obsolete-auto-close-and-sweep`: "Merging master is refused by the autonomous-run hook"), and a
-//! person had to merge by hand through the queue.
+//! cure: merge the base in. Without this grant nothing queues that merge (it parks, or git's own
+//! hook refuses it) and a person would have to merge by hand through the queue.
 //!
 //! This is an implicit grant, narrower than a declared `merge` and independent of it, and it still
 //! goes THROUGH the queue: the caller submits the merge as a declared one, so the run is refused the
-//! command and told the ticket. Every one of these must hold, or the merge keeps asking:
+//! command and told the ticket. Every one of these must hold, or the merge keeps its verdict:
 //!
 //! - the run is a node of a tree job (`work_nodes.tree_job_id`);
 //! - the merge's checkout is the run's own worktree;
-//! - the source is the tree's feature branch or the project's integration branch;
-//! - the target is neither of those two, so a leaf can never merge into a shared branch.
+//! - the source is the tree's feature branch or the project's integration branch, or (#691) a
+//!   sibling branch of the SAME tree job (a manifest branch's `git_branch`) that the owner approved
+//!   on a live ticket bound to the run or its tree (`task_approved_merges`, written only by the
+//!   owner's `approve-merges` route; any lookup error leaves the verdict);
+//! - the target is neither the feature nor the integration branch, so a leaf can never merge into a
+//!   shared branch.
 //!
 //! A merge into any other branch, a push, a deploy and a tag are not this and keep requiring approval.
 
@@ -21,6 +24,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use sqlx::SqlitePool;
+
+use super::approved_ticket;
+use crate::task_claims::approved_merges;
 
 /// Whether the merge `source` -> `target`, run in `merge_root`, is a tree leaf's own sync.
 pub(super) async fn is_leaf_sync_merge(
@@ -69,5 +75,44 @@ pub(super) async fn is_leaf_sync_merge(
     let integration = integration.as_ref().map(|branch| branch.as_str());
 
     let shared = |name: &str| feature.as_deref() == Some(name) || integration == Some(name);
-    shared(source) && !shared(target)
+    if shared(target) {
+        return false;
+    }
+    if shared(source) {
+        return true;
+    }
+
+    // A sibling's branch: only the same tree's, only to the branch the owner approved, and only
+    // while a ticket bound to the run or its tree carries that approval.
+    let is_sibling = source != target
+        && job
+            .manifest
+            .branches
+            .values()
+            .any(|branch| branch.git_branch.as_deref() == Some(source));
+    if !is_sibling {
+        return false;
+    }
+    match approved_sibling(pool, run_id, project_id, source).await {
+        Ok(approved) => approved,
+        Err(error) => {
+            tracing::warn!(run_id, %error, "sibling-merge approval lookup failed: not queued");
+            false
+        }
+    }
+}
+
+/// Whether the owner approved merging `source` on a live ticket bound to the run or its tree.
+async fn approved_sibling(
+    pool: &SqlitePool,
+    run_id: i64,
+    project_id: &str,
+    source: &str,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let listed = approved_merges::tickets_approving(pool, project_id, source).await?;
+    Ok(
+        approved_ticket::bound_ticket(pool, run_id, project_id, &listed)
+            .await?
+            .is_some(),
+    )
 }

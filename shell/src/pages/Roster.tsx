@@ -7,7 +7,7 @@ import { apiFetch, isApiRefusal } from "../data/client";
 import { keys } from "../data/keys";
 import { registerPrefetcher } from "../lib/prefetch";
 import { useLiveJobs, useLiveRuns } from "../data/fleet";
-import { folderOf, gateOf, headline, inAttentionOrder, whereWaiting } from "../data/roster";
+import { folderOf, gateOf, headline, inAttentionOrder } from "../data/roster";
 import { useProjects, type ProjectSummary } from "../data/system";
 import { UI_LOCALE } from "../lib/locale";
 import { CentralProjects } from "./CentralProjects";
@@ -27,35 +27,23 @@ import { plural } from "../lib/plural";
 /**
  * Every project the núcleo knows, sorted by what it asks of somebody.
  *
- * **Three groups, one grid.** The order has always been the page's answer — what needs somebody
- * first — and the groups say where the trouble ends:
+ * **Three groups, one grid**, ordered by what needs somebody first:
  *
- * - **Needs you** — a project that is meant to be doing something and cannot, or is waiting on a
- *   decision. On a raised panel, in the tone of the fact that put it there.
- * - **Working** — nothing asked of anybody, but work is in flight. The same panel, so the live
- *   count reads against the ones that need somebody.
- * - **Quiet** — everything else, with no panel, muted text and the mode dot as its only tone,
- *   because a quiet project is looked up by name rather than read about. Switched-off projects live
- *   here whatever their folder says: `rankOf` already stopped shouting about them, and a dormant
- *   project in *Needs you* would teach people that the group can be ignored.
+ * - **Needs you** — meant to be doing something and cannot, or waiting on a decision. On a raised
+ *   panel, in the tone of the fact that put it there.
+ * - **Working** — nothing asked of anybody, but work is in flight. The same panel.
+ * - **Quiet** — everything else: no panel, muted text, the mode dot as its only tone. Switched-off
+ *   projects live here whatever their folder says; a dormant project in *Needs you* would teach
+ *   people that the group can be ignored.
  *
- * Every group is rows on the SAME columns, so one project is compared with another by running an
- * eye down a column rather than by reading a card. It is a list of links and not a `table`: a row
- * is one link to the project, and a link cannot sit inside a table row's cells without the row
- * itself being the target. The column labels sit on the first group's title line.
+ * Every group is rows on the SAME columns, so projects are compared down a column. It is a list of
+ * links and not a `table`: a row is one link, and a link cannot sit inside a table row's cells
+ * without the row itself being the target. The column labels sit on the first group's title line.
+ * A group with nothing in it is not drawn. Every row opens the project on State.
  *
- * A group with nothing in it is not drawn — an empty *Needs you* heading is a sentence about
- * nothing, and the headline already says when nothing is wrong by not naming anything.
- *
- * Every row opens the project in its workspace, on State: it is the mode that answers the question
- * somebody arrives with.
- *
- * **And removing a project is not on this page any more.** It used to be a `remove` on every row,
- * on the argument that the roster is where somebody compares projects and realises they are done
- * with one. A row that is one link has no room for a second control, and the stronger argument was
- * always the one `DeleteFolder` makes: the way out of a project belongs inside it, reached by
- * somebody who has already opened the one they mean. It lives in the project header's *More
- * actions* menu now (`LeavingDialog`), and the acknowledgement still lands here, because this is where the project is missing from.
+ * Removing a project is not on this page: it lives in the project header's *More actions* menu
+ * (`LeavingDialog`), and the acknowledgement lands here, because this is where the project is
+ * missing from.
  */
 registerPrefetcher("/projects", (qc) =>
   qc.prefetchQuery({
@@ -83,7 +71,7 @@ export function Roster() {
       ? left
       : null;
 
-  // #3/#4: the palette's "New project" and the key it prints.
+  // The palette's "New project" and the key it prints.
   const navigate = useNavigate();
   const addProject = () => void navigate({ to: "/projects/new" });
   usePaletteGroup({
@@ -160,8 +148,7 @@ export function Roster() {
 /**
  * The headline's prefix while the roster is stale — "as of 14:02:11: ".
  *
- * The same clock `StaleNote` prints, so the two agree to the second. A roster that has never been
- * read successfully has no data to be stale about, so the zero case is only a guard.
+ * The same clock `StaleNote` prints, so the two agree to the second. The zero case is only a guard.
  */
 function asOf(dataUpdatedAt: number): string {
   if (dataUpdatedAt <= 0) return "last known: ";
@@ -183,16 +170,12 @@ function RosterError({ error, onRetry }: { error: unknown; onRetry: () => void }
 /**
  * The groups under a name filter.
  *
- * Twenty-five projects are looked up by name more often than they are read, and a grid cannot be
- * searched by eye. The filter narrows every group at once (a group left empty is not drawn, as
- * ever), `/` focuses it from anywhere that is not already a text field, Escape clears it, and Enter
- * opens the one project left. Its text is held here, above `Groups`, so the groups stay a pure
- * function of their rows.
+ * The filter narrows every group at once, `/` focuses it from anywhere that is not already a text
+ * field, Escape clears it, and Enter opens the one project left. Its text is held here, above
+ * `Groups`, so the groups stay a pure function of their rows.
  *
- * **The toolbar is a short strip, not a full-width bar.** The box has nothing to say that needs the
- * page's width, and the result count beside it is a figure, so it is set as one: bare mono text,
- * like every other count in the app. `ListFilter` is shared and its sheet is unlayered, hence the
- * important variants — they are the only way a utility can outrank it.
+ * The toolbar is a short strip, with the result count as bare mono text. `ListFilter` is shared
+ * and its sheet is unlayered, hence the important variants: the only way a utility can outrank it.
  */
 function Filtered({ rows, stale }: { rows: ProjectSummary[]; stale: boolean }) {
   const navigate = useNavigate();
@@ -239,12 +222,12 @@ function Filtered({ rows, stale }: { rows: ProjectSummary[]; stale: boolean }) {
 /**
  * The answer to a removal, on the page the project is now missing from.
  *
- * `Quiet` and announced: it is one line, it is the reply to something the reader just did, and it
- * carries the one gesture that undoes it. Focus lands on it, because the button that was pressed
- * went away with the page it was on, and a focus that falls to the body loses somebody's place.
+ * `Quiet` and announced: the reply to something the reader just did, carrying the gesture that
+ * undoes it. Focus lands on it, because the button that was pressed went away with its page and a
+ * focus that falls to the body loses somebody's place.
  *
- * "add it back" is a plain link to `/projects/new`. That page does not read a folder from the URL
- * yet, so the path is said here in words rather than handed over.
+ * "add it back" is a plain link to `/projects/new`, which does not read a folder from the URL, so
+ * the path is said here in words.
  */
 function LeftTheRoster({ removed }: { removed: Removed }) {
   const line = useRef<HTMLDivElement>(null);
@@ -285,10 +268,8 @@ function LeftTheRoster({ removed }: { removed: Removed }) {
  * The columns every row and every group title share, from 52rem of container up.
  *
  * mode · project · to review · gate · in flight · last run · open. One literal so the title line
- * and the rows cannot drift apart, and a literal (not built from parts) so Tailwind can see it.
- * A container query and not the app's 60rem viewport fold: the sidebar takes a share of the
- * window, so the viewport's number is not the list's, and the seven columns need about 52rem of
- * their own to leave the name a readable measure.
+ * and the rows cannot drift apart, and a literal so Tailwind can see it. A container query and not
+ * the 60rem viewport fold: the sidebar takes a share of the window.
  */
 const WIDE_COLUMNS = "@min-[52rem]:grid-cols-[4.75rem_minmax(0,1fr)_7.5rem_5rem_6.5rem_8.25rem_3.5rem]";
 
@@ -398,7 +379,7 @@ function Groups({ rows, stale }: { rows: ProjectSummary[]; stale: boolean }) {
  * so the page keeps its height when the rows land.
  */
 function RosterSkeleton() {
-  // M1: nothing drawn for a read under 150ms, and a drawn skeleton stays at least 300ms.
+  // Nothing drawn for a read under 150ms, and a drawn skeleton stays at least 300ms.
   const show = useDelayedLoading(true);
   const bar = (width: string, height = "0.75rem") => (
     <span className="ui-skeleton-bar" style={{ width, height }} />
@@ -481,12 +462,10 @@ const COLUMN_HEADS = ["To review", "Gate", "In flight", "Last run"];
  * A labelled region: its title with the count beside it, then its rows.
  *
  * `SectionTitle` rather than `Section`: `Section` takes its heading as a string, and the count has
- * to sit inside the heading to sit beside it. The region keeps the plain label as its name, so a
- * screen reader hears "Needs you", and the count is read as part of the heading under it.
+ * to sit inside the heading. The region keeps the plain label as its name.
  *
- * The first group's title line doubles as the column heads. They are `aria-hidden`: each cell
- * carries its own words for a screen reader (see `Row`), and a header row over links would be read
- * as a list of labels that belong to nothing.
+ * The first group's title line doubles as the column heads, `aria-hidden`: each cell carries its
+ * own words for a screen reader (see `Row`).
  */
 function Group({
   label,
@@ -584,10 +563,9 @@ function Gap() {
  * What a project says about its folder, under its name: the path when it is fine, and the fact in
  * words when it is not.
  *
- * The tone follows who is asking. For a project that is meant to be running, a folder that is gone
- * is a fault (red) and one nobody named is unfinished (amber — grey on a badge, but here it only
- * ever appears for a project that is meant to be running). For a switched-off project neither is a
- * fault, it is what switched off looks like, so both are said in the grey of switched off.
+ * The tone follows who is asking. For a project meant to be running, a folder that is gone is a
+ * fault (red) and one nobody named is unfinished (amber). For a switched-off project neither is a
+ * fault, so both are said in the grey of switched off.
  */
 function FolderLine({ project }: { project: ProjectSummary }) {
   const folder = folderOf(project);
@@ -616,19 +594,14 @@ function FolderLine({ project }: { project: ProjectSummary }) {
 /**
  * One project: a single link to its State, laid on the shared columns.
  *
- * The whole row is the link, and nothing inside it is interactive, so there is no nested control to
- * break. Hover is one rung up the neutral ladder, never a tint — the tones belong to the facts, and
- * a row that went amber on hover would be saying something about the project that is not true. The
- * focus ring is the document's own.
- *
- * The verb at the end says "Open" and nothing else: the row goes to the project's State, so a verb
- * like "Review" or "See the gate" would promise a destination the link does not reach. The facts
- * say what is wrong; the verb only says what the click does.
+ * The whole row is the link, and nothing inside it is interactive. Hover is one rung up the neutral
+ * ladder, never a tint: the tones belong to the facts. The verb says "Open" and nothing else, since
+ * the row goes to the project's State and "Review" would promise a destination the link does not
+ * reach.
  */
 function Row({ project, tier, flight, i }: { project: ProjectSummary; tier: Tier; flight: string | null; i: number }) {
   const gate = gateOf(project);
   const lastGate = project.last_gate_at ?? null;
-  const split = whereWaiting(project);
   const quiet = tier === "quiet";
   const hasFacts = project.open_review_items > 0 || gate !== "none" || flight !== null || lastGate !== null;
 
@@ -670,7 +643,6 @@ function Row({ project, tier, flight, i }: { project: ProjectSummary; tier: Tier
             <span className="min-w-0">
               <span className="font-mono tabular-nums text-tone-pending-fg">{project.open_review_items}</span>
               <span className={CELL_WORD}> to review</span>
-              {split !== null && <span className="block text-xs text-text-faint">{split}</span>}
             </span>
           ) : (
             <Gap />

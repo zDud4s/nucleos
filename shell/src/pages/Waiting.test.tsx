@@ -9,7 +9,9 @@ vi.mock("../data/client", async (original) => ({
   ...daemon,
 }));
 
+import { Fragment } from "react";
 import { Waiting } from "./Waiting";
+import { WAITING_CAP, useWaitingQueues } from "./waiting/compact";
 import { conflictedFiles, gitNextStep } from "./waiting/GitQueue";
 import { ApiRefusal } from "../data/client";
 import { keys } from "../data/keys";
@@ -47,6 +49,30 @@ beforeEach(() => {
  */
 function renderWaiting() {
   return renderWithRouter(<Waiting />, { initialPath: "/waiting" });
+}
+
+/**
+ * Every queue in full, as `/waiting/$queue` draws each one: the queue's own section fed its rows.
+ *
+ * `/waiting` itself only summarises (see `Waiting - the queues are summaries`), so the cases about
+ * cards, decisions and the ordering freeze mount the sections the queue page mounts, all at once,
+ * rather than one queue page per case. The queue page's own chrome (back link, filters, unknown
+ * queue) is `WaitingQueue.test.tsx`'s.
+ */
+function EverySection({ project }: { project?: string }) {
+  const { queues } = useWaitingQueues(project);
+  return (
+    <div className="waiting-sections">
+      {queues.map((entry) => (
+        <Fragment key={entry.key}>{entry.render()}</Fragment>
+      ))}
+    </div>
+  );
+}
+
+function renderSections(initialPath = "/waiting/all") {
+  const project = new URL(initialPath, "http://test").searchParams.get("project") ?? undefined;
+  return renderWithRouter(<EverySection project={project} />, { initialPath });
 }
 
 /* ------------------------------------------------------------- fixtures -- */
@@ -216,6 +242,8 @@ function waitingFetch(state: WaitingWorld): (path: string, init?: RequestInit) =
         return state.teamActions;
       case "/proposals/recruits":
         return state.recruits;
+      case "/areas":
+        return [{ slug: "coding", display_name: "Coding", permanent: 0, trial: 0, agents: 1, study_in_flight: false, last_study_at: null }];
       case "/team-actions":
         return state.openActions;
       case "/contacts/merges":
@@ -224,6 +252,10 @@ function waitingFetch(state: WaitingWorld): (path: string, init?: RequestInit) =
         return state.exclusions;
       case "/vcs/requests":
         return state.vcs;
+      case "/decisions?status=open":
+      case "/decisions?status=closed":
+      case "/decisions?status=answered":
+        return [];
       case "/waiting/git":
         return state.vcsWaiting ?? state.vcs.filter((row) => VCS_WANTS_A_PERSON.includes(row.status));
       default:
@@ -307,7 +339,7 @@ describe("Waiting - each section reads the route that serves it", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     // One card per section, each carrying the id its own route sent.
     expect(await screen.findByText("wheel #91")).toBeDefined();
@@ -364,7 +396,7 @@ describe("Waiting - git requests", () => {
   it("a blocked git request wears one word and the row says what to do", async () => {
     daemon.apiFetch.mockImplementation(waitingFetch(waitingWorld({ vcs: [vcsRow({ status: "blocked" })] })));
 
-    await renderWaiting();
+    await renderSections();
 
     const list = await screen.findByRole("list", { name: "Git requests to put away" });
     const row = within(list).getByText("push #61").closest("li");
@@ -388,7 +420,7 @@ describe("Waiting - git requests", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     const list = await screen.findByRole("list", { name: "Git requests to put away" });
     expect(await within(list).findByText("push #62")).toBeDefined();
@@ -400,7 +432,7 @@ describe("Waiting - git requests", () => {
     const world = waitingWorld({ vcsWaiting: [vcsRow({ id: 62, status: "escalated" })] });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     fireEvent.click(await screen.findByRole("button", { name: "Put push #62 away" }));
 
@@ -420,7 +452,7 @@ describe("Waiting - git requests", () => {
     const world = waitingWorld({ vcsWaiting: [vcsRow({ id: 63, status: "awaiting_owner" })] });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     fireEvent.click(await screen.findByRole("button", { name: button }));
     await waitFor(() => {
@@ -445,7 +477,7 @@ describe("Waiting - git requests", () => {
     const world = waitingWorld({ vcsWaiting: [vcsRow({ id: 63, status: "awaiting_owner" })] });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     expect(await screen.findByText(/changes the test map/)).toBeDefined();
     expect(screen.queryByRole("button", { name: /away/ })).toBeNull();
@@ -462,7 +494,7 @@ describe("Waiting - git requests", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     const waiting = await screen.findByRole("list", { name: "Git requests waiting on you" });
     expect(within(waiting).getByText("push #63")).toBeDefined();
@@ -501,12 +533,14 @@ describe("Waiting - git requests", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     await screen.findByText("merge #573");
     const card = cardOf("merge #573");
     expect(within(card).getByText("master")).toBeDefined();
     expect(within(card).getByText("feat/agent-loadout-preview")).toBeDefined();
+    // The conflicted files sit behind the row's own Details, which names how many there are.
+    fireEvent.click(within(card).getByRole("button", { name: "Details · 1 conflicted" }));
     const files = within(card).getByRole("list", { name: "Conflicts in merge #573" });
     expect(within(files).getByText("shell/src/preview/daemon.ts")).toBeDefined();
     expect(within(card).getByRole("link", { name: "run #900623" })).toBeDefined();
@@ -526,7 +560,7 @@ describe("Waiting - git requests", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    const { queryClient } = await renderWaiting();
+    const { queryClient } = await renderSections();
     await screen.findByText("push #63");
 
     fireEvent.click(within(cardOf("push #63")).getByRole("button", { name: "Approve" }));
@@ -570,6 +604,7 @@ describe("Waiting - a section with nothing in it", () => {
       "Recruitment",
       "Contact merges",
       "Keep jobs apart?",
+      "Decisions",
       "Git queue",
     ];
     const line = await waitFor(() => {
@@ -622,11 +657,11 @@ describe("Waiting - a section with nothing in it", () => {
   });
 
   /**
-   * The control on the case above. A section is a panel again the moment it has
+   * The control on the case above. A section is a summary again the moment it has
    * something in it, which is what makes the one line a statement about the data
    * rather than about the page.
    */
-  it("is a panel again as soon as one row arrives", async () => {
+  it("is a summary again as soon as one row arrives", async () => {
     daemon.apiFetch.mockImplementation(
       waitingFetch(waitingWorld({ approvals: [proposal({ id: 11 })] })),
     );
@@ -634,7 +669,7 @@ describe("Waiting - a section with nothing in it", () => {
     await renderWaiting();
 
     const list = await screen.findByRole("list", { name: "Action approvals" });
-    expect(list.closest(".ui-panel")).not.toBeNull();
+    expect(list.closest(".waiting-compact")).not.toBeNull();
     expect(screen.queryByRole("region", { name: "Action approvals" })).toBeNull();
     // And it leaves the line: it is not both filled and absent.
     await waitFor(() => {
@@ -661,7 +696,7 @@ describe("Waiting - batch action approvals", () => {
       waitingFetch(waitingWorld({ approvals: [proposal({ id: 1 }), proposal({ id: 2 })] })),
     );
 
-    await renderWaiting();
+    await renderSections();
 
     expect(await screen.findByRole("checkbox", { name: "Select approval #1" })).toBeDefined();
     expect(screen.getByRole("checkbox", { name: "Select approval #2" })).toBeDefined();
@@ -672,7 +707,7 @@ describe("Waiting - batch action approvals", () => {
       waitingFetch(waitingWorld({ approvals: [1, 2, 3, 4].map((id) => proposal({ id })) })),
     );
 
-    await renderWaiting();
+    await renderSections();
     await screen.findByRole("checkbox", { name: "Select approval #1" });
     // Select all is a box in the bar, in the column of the row boxes.
     const selectAll = within(bulkBar()).getByRole("checkbox", { name: "Select all" }) as HTMLInputElement;
@@ -698,7 +733,7 @@ describe("Waiting - batch action approvals", () => {
       waitingFetch(waitingWorld({ approvals: [1, 2, 3].map((id) => proposal({ id })) })),
     );
 
-    await renderWaiting();
+    await renderSections();
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select approval #2" }));
     const selectAll = within(bulkBar()).getByRole("checkbox", { name: "Select all" }) as HTMLInputElement;
     expect(selectAll.checked).toBe(false);
@@ -718,7 +753,7 @@ describe("Waiting - batch action approvals", () => {
       waitingFetch(waitingWorld({ approvals: [proposal({ id: 1 })] })),
     );
 
-    await renderWaiting();
+    await renderSections();
     await screen.findByRole("checkbox", { name: "Select approval #1" });
 
     expect(document.querySelector(".waiting-bulk")).toBeNull();
@@ -730,7 +765,7 @@ describe("Waiting - batch action approvals", () => {
       waitingFetch(waitingWorld({ approvals: [1, 2, 3].map((id) => proposal({ id })) })),
     );
 
-    await renderWaiting();
+    await renderSections();
     await screen.findByRole("checkbox", { name: "Select approval #1" });
     // Two disabled buttons under "0 of 3 selected" were chrome for something that cannot be done
     // yet, so the bar's decisions appear with the first tick and go with the last.
@@ -752,7 +787,7 @@ describe("Waiting - batch action approvals", () => {
       waitingFetch(waitingWorld({ approvals: [proposal({ id: 1 }), proposal({ id: 2 })] })),
     );
 
-    await renderWaiting();
+    await renderSections();
     await screen.findByRole("checkbox", { name: "Select approval #1" });
     const selectAll = within(bulkBar()).getByRole("checkbox", { name: "Select all" }) as HTMLInputElement;
     expect(selectAll.disabled).toBe(false);
@@ -768,7 +803,7 @@ describe("Waiting - batch action approvals", () => {
       waitingFetch(waitingWorld({ approvals: [proposal({ id: 1 })] })),
     );
 
-    await renderWaiting();
+    await renderSections();
     const box = await screen.findByRole("checkbox", { name: "Select approval #1" });
     // The label is what a click lands on; its size is `.waiting-select-hit` in `waiting.css`
     // (jsdom lays nothing out), so the contract held here is that the box is inside it.
@@ -784,7 +819,7 @@ describe("Waiting - batch action approvals", () => {
       waitingFetch(waitingWorld({ approvals: [proposal({ id: 1 }), proposal({ id: 2 })] })),
     );
 
-    await renderWaiting();
+    await renderSections();
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select approval #2" }));
 
     // The ticked boxes on the cards already say which; the line is a count and stays one line.
@@ -797,7 +832,7 @@ describe("Waiting - batch action approvals", () => {
     const world = waitingWorld({ approvals: [proposal({ id: 2 }), proposal({ id: 1 })] });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select approval #2" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "Select approval #1" }));
     const approveAll = within(bulkBar()).getByRole("button", { name: "Approve" });
@@ -825,7 +860,7 @@ describe("Waiting - batch action approvals", () => {
       return await base(path, init);
     });
 
-    await renderWaiting();
+    await renderSections();
     await selectApprovals(1, 2);
     const approveAll = within(bulkBar()).getByRole("button", { name: "Approve" });
     fireEvent.click(approveAll);
@@ -857,7 +892,7 @@ describe("Waiting - batch action approvals", () => {
       return await base(path, init);
     });
 
-    await renderWaiting();
+    await renderSections();
     await selectApprovals(1, 2);
     const approveAll = within(bulkBar()).getByRole("button", { name: "Approve" });
     fireEvent.click(approveAll);
@@ -878,7 +913,7 @@ describe("Waiting - batch action approvals", () => {
       waitingFetch(waitingWorld({ approvals: [proposal({ id: 1 }), proposal({ id: 2 })] })),
     );
 
-    await renderWaiting();
+    await renderSections();
     await selectApprovals(1, 2);
     fireEvent.click(within(bulkBar()).getByRole("button", { name: "Approve" }));
 
@@ -892,7 +927,7 @@ describe("Waiting - batch action approvals", () => {
     const world = waitingWorld({ approvals: [proposal({ id: 1 }), proposal({ id: 2 })] });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    const { queryClient } = await renderWaiting();
+    const { queryClient } = await renderSections();
     await selectApprovals(1, 2);
     fireEvent.click(within(bulkBar()).getByRole("button", { name: "Approve" }));
 
@@ -916,7 +951,7 @@ describe("Waiting - the ordering freeze", () => {
     const world = waitingWorld({ approvals: [proposal({ id: 1 }), proposal({ id: 2 })] });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
     await screen.findByText("approval #1");
 
     const first = cardOf("approval #1");
@@ -946,7 +981,7 @@ describe("Waiting - the ordering freeze", () => {
     const world = waitingWorld({ approvals: [proposal({ id: 1 }), proposal({ id: 2 })] });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    const { queryClient } = await renderWaiting();
+    const { queryClient } = await renderSections();
     await screen.findByText("approval #1");
     expect(orderIn("Action approvals", /^approval #\d+$/)).toEqual(["approval #1", "approval #2"]);
 
@@ -979,7 +1014,7 @@ describe("Waiting - the ordering freeze", () => {
     const world = waitingWorld({ approvals: [proposal({ id: 1 }), proposal({ id: 2 })] });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    const { queryClient } = await renderWaiting();
+    const { queryClient } = await renderSections();
     await screen.findByText("approval #1");
 
     world.approvals = [proposal({ id: 2 }), proposal({ id: 1 }), proposal({ id: 3 })];
@@ -1004,6 +1039,7 @@ describe("Waiting - the sections that are not there", () => {
   it("the queue calls a team a team", async () => {
     daemon.apiFetch.mockImplementation(waitingFetch(waitingWorld()));
 
+    // The absence line is `/waiting`'s own: the full sections a queue page mounts carry none.
     await renderWaiting();
 
     // The absence is one line; what the two team sections are for rides on their names as tips.
@@ -1036,7 +1072,7 @@ describe("Waiting - the sections that are not there", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     const list = await screen.findByRole("list", { name: "Team actions" });
     expect(within(list).getByText("ana@example.com")).toBeDefined();
@@ -1055,7 +1091,7 @@ describe("Waiting - the sections that are not there", () => {
     world.approveAnswer = { queued: "the department's action will be carried out shortly" };
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     const list = await screen.findByRole("list", { name: "Team actions" });
     fireEvent.click(within(list).getByRole("button", { name: "Approve" }));
@@ -1086,7 +1122,7 @@ describe("Waiting - the sections that are not there", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     const list = await screen.findByRole("list", { name: "Team actions" });
     const row210 = within(list).getByText("team action #210").closest("li");
@@ -1117,7 +1153,7 @@ describe("Waiting - the sections that are not there", () => {
     world.approveAnswer = { agent_id: "ag-9" };
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     const list = await screen.findByRole("list", { name: "Recruitment" });
     // The proposed engine ("claude-cli") is not one the catalogue accepts, so it rides as an
@@ -1134,6 +1170,65 @@ describe("Waiting - the sections that are not there", () => {
       expect(daemon.apiFetch).toHaveBeenCalledWith("/proposals/301/approve", {
         method: "POST",
         body: JSON.stringify({ hire: { ...proposed, engine: "codex" } }),
+      });
+    });
+  });
+
+  it("shows the proposed area of a recruit, tagged New when approving creates it", async () => {
+    const world = waitingWorld({
+      recruits: [
+        proposal({
+          id: 302,
+          tool_name: null,
+          tool_input: JSON.stringify({ ...agentRequest(), area: "billing", area_is_new: true }),
+        }),
+        proposal({
+          id: 303,
+          tool_name: null,
+          tool_input: JSON.stringify({ ...agentRequest(), area: "coding", area_is_new: false }),
+        }),
+      ],
+    });
+    daemon.apiFetch.mockImplementation(waitingFetch(world));
+
+    await renderSections();
+
+    const list = await screen.findByRole("list", { name: "Recruitment" });
+    const areas = await within(list).findAllByTestId("recruit-area");
+    expect(areas).toHaveLength(2);
+    expect(within(areas[0]).getByText(/billing/)).toBeDefined();
+    expect(within(areas[0]).getByText("New")).toBeDefined();
+    expect(within(areas[1]).getByText(/coding/)).toBeDefined();
+    expect(within(areas[1]).queryByText("New")).toBeNull();
+  });
+
+  it("hires into another existing area only when the owner picks one", async () => {
+    const proposed = { ...agentRequest(), area: "billing", area_is_new: true };
+    const world = waitingWorld({
+      recruits: [proposal({ id: 304, tool_name: null, tool_input: JSON.stringify(proposed) })],
+    });
+    world.approveAnswer = { agent_id: "ag-10" };
+    daemon.apiFetch.mockImplementation(waitingFetch(world));
+
+    await renderSections();
+
+    const list = await screen.findByRole("list", { name: "Recruitment" });
+    const select = within(list).getByLabelText("Area") as HTMLSelectElement;
+    expect(select.value).toBe("billing");
+    await waitFor(() => expect(within(list).getByRole("option", { name: "coding" })).toBeDefined());
+    fireEvent.change(select, { target: { value: "coding" } });
+    expect(within(list).queryByText("New")).toBeNull();
+
+    fireEvent.click(within(list).getByRole("button", { name: "Hire" }));
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    fireEvent.click(
+      within(list).getByRole("button", { name: "Hire and add them to the roster" }),
+    );
+
+    await waitFor(() => {
+      expect(daemon.apiFetch).toHaveBeenCalledWith("/proposals/304/approve", {
+        method: "POST",
+        body: JSON.stringify({ hire: agentRequest(), area: "coding" }),
       });
     });
   });
@@ -1156,74 +1251,115 @@ describe("Waiting - the sections that are not there", () => {
     const headings = await waitFor(() => {
       const found = screen.getAllByRole("heading", { level: 2 });
       // Every section reads before the assertion is trusted — a page still
-      // loading would pass this on however many panels happened to be mounted.
+      // loading would pass this on however many summaries happened to be mounted.
       expect(found.length).toBe(7);
       return found.map((heading) => heading.textContent);
     });
+    // A summary's heading is its count and its title.
     expect(headings).toEqual([
-      "Browser access requests",
-      "Action approvals",
-      "Team actions",
-      "Recruitment",
-      "Contact merges",
-      "Keep jobs apart?",
-      "Git queue",
+      "1 Browser access requests",
+      "1 Action approvals",
+      "1 Team actions",
+      "1 Recruitment",
+      "1 Contact merges",
+      "1 Keep jobs apart?",
+      "1 Git queue",
     ]);
-    // Nothing is empty, so there is no absence line.
-    expect(screen.queryByText(/^Nothing waiting in:/)).toBeNull();
+    // Only Decisions is empty here, so it is the only name on the absence line.
+    const quiet = screen.getByText(/^Nothing waiting in:/).textContent ?? "";
+    expect(quiet).toContain("Decisions");
+    for (const name of headings) expect(quiet).not.toContain((name ?? "").replace(/^1 /, ""));
   });
 });
 
-/* --------------------------------------------------------------- the route -- */
+/* ------------------------------------------------------ the summaries -- */
 
-describe("Waiting - the header is an index", () => {
-  it("names each queue with something in it, with its count, and links to its section", async () => {
+/**
+ * `/waiting` is a map of the queues, not the place to act: each filled queue is a summary with its
+ * count, at most `WAITING_CAP` one-line items, and a way to the queue in full at `/waiting/$queue`.
+ */
+describe("Waiting - the queues are summaries", () => {
+  it("shows the count of a queue but only its first few items", async () => {
     const world = waitingWorld({
-      approvals: [1, 2, 3, 4].map((id) => proposal({ id })),
-      teamActions: [proposal({ id: 210, kind: "team-action" }), proposal({ id: 211, kind: "team-action" })],
-      recruits: [proposal({ id: 301, tool_input: JSON.stringify(agentRequest()) })],
-      merges: [merge({ proposal_id: 21 }), merge({ proposal_id: 22 })],
-      vcs: [vcsRow({ id: 63, status: "awaiting_owner" })],
+      approvals: [1, 2, 3, 4, 5].map((id) =>
+        proposal({ id, tool_name: `Tool${id}`, created_at: `2026-08-17T0${id}:00:00Z` }),
+      ),
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
     await renderWaiting();
 
-    const index = await screen.findByRole("navigation", { name: "Queues with something waiting" });
-    const links = within(index).getAllByRole("link");
-    expect(links.map((link) => link.textContent)).toEqual([
-      "4 action approvals",
-      "2 team actions",
-      "1 recruitment",
-      "2 contact merges",
-      "1 in the git queue",
-    ]);
-    // Each link points at a section that is really there, and the section holds that queue.
-    const targets = links.map((link) => (link.getAttribute("href") ?? "").replace(/^#/, ""));
-    expect(targets).toEqual([
-      "waiting-approvals",
-      "waiting-team-actions",
-      "waiting-recruits",
-      "waiting-merges",
-      "waiting-git",
-    ]);
-    for (const [at, title] of ["Action approvals", "Team actions", "Recruitment", "Contact merges", "Git queue"].entries()) {
-      const section = document.getElementById(targets[at]);
-      expect(section, targets[at]).not.toBeNull();
-      expect(within(section as HTMLElement).getByRole("heading", { level: 2, name: title })).toBeDefined();
-    }
-    // The queues with nothing in them are the sentence below, not links.
-    expect(screen.getByText(/^Nothing waiting in:/).textContent).toContain("Browser access requests");
-    expect(within(index).queryByText(/browser access/)).toBeNull();
+    const list = await screen.findByRole("list", { name: "Action approvals" });
+    const items = within(list).getAllByRole("listitem");
+    expect(items).toHaveLength(WAITING_CAP);
+    // The oldest first: the ones that have waited longest are the ones shown.
+    expect(items.map((item) => item.querySelector(".waiting-compact-label")?.textContent)).toEqual(
+      ["Tool1", "Tool2", "Tool3", "Tool4", "Tool5"].slice(0, WAITING_CAP),
+    );
+    const section = list.closest(".waiting-compact") as HTMLElement;
+    expect(within(section).getByRole("heading", { level: 2 }).textContent).toBe("5 Action approvals");
+    // A summary carries no card and no decision.
+    expect(within(section).queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.queryByText("approval #1")).toBeNull();
   });
 
-  it("is not drawn when nothing is waiting", async () => {
+  it("each item is one line with a way to open it", async () => {
+    daemon.apiFetch.mockImplementation(
+      waitingFetch(waitingWorld({ vcs: [vcsRow({ id: 63, status: "awaiting_owner" })] })),
+    );
+
+    await renderWaiting();
+
+    const list = await screen.findByRole("list", { name: "Git queue" });
+    const [item] = within(list).getAllByRole("listitem");
+    expect(item.querySelector(".waiting-compact-label")?.textContent).toBe("push #63");
+    expect(item.querySelector(".waiting-compact-value")?.textContent).toBe("awaiting_owner");
+    expect(within(item).getByRole("link", { name: "Open push #63" }).getAttribute("href")).toMatch(
+      /^\/waiting\/git/,
+    );
+  });
+
+  it("the title and View all lead to the queue in full", async () => {
+    daemon.apiFetch.mockImplementation(
+      waitingFetch(waitingWorld({ approvals: [1, 2, 3, 4].map((id) => proposal({ id })) })),
+    );
+
+    const { router } = await renderWaiting();
+
+    const list = await screen.findByRole("list", { name: "Action approvals" });
+    const section = list.closest(".waiting-compact") as HTMLElement;
+    expect(section.id).toBe("waiting-approvals");
+    const title = within(within(section).getByRole("heading", { level: 2 })).getByRole("link");
+    expect(title.getAttribute("href")).toBe("/waiting/approvals");
+    const all = within(section).getByRole("link", { name: "View all" });
+    expect(all.getAttribute("href")).toBe("/waiting/approvals");
+
+    fireEvent.click(all);
+    await waitFor(() => expect(router.state.location.pathname).toBe("/waiting/approvals"));
+  });
+
+  it("keeps the project when it leads to a queue", async () => {
+    daemon.apiFetch.mockImplementation(
+      waitingFetch(waitingWorld({ approvals: [proposal({ id: 11, project_id: "nucleos" })] })),
+    );
+
+    await renderWithRouter(<Waiting />, { initialPath: "/waiting?project=nucleos" });
+
+    const list = await screen.findByRole("list", { name: "Action approvals" });
+    const section = list.closest(".waiting-compact") as HTMLElement;
+    expect(within(section).getByRole("link", { name: "View all" }).getAttribute("href")).toBe(
+      "/waiting/approvals?project=nucleos",
+    );
+  });
+
+  it("draws no summary when nothing is waiting", async () => {
     daemon.apiFetch.mockImplementation(waitingFetch(waitingWorld()));
 
     await renderWaiting();
 
     await screen.findByText(/^Nothing waiting in:/);
-    expect(screen.queryByRole("navigation", { name: "Queues with something waiting" })).toBeNull();
+    expect(document.querySelector(".waiting-compact")).toBeNull();
+    expect(screen.queryAllByRole("link", { name: "View all" })).toHaveLength(0);
   });
 });
 
@@ -1264,8 +1400,13 @@ describe("Waiting - a project in the location", () => {
 
     await renderWithRouter(<Waiting />, { initialPath: "/waiting?project=nucleos" });
 
-    expect(await screen.findByText("approval #11")).toBeDefined();
-    expect(screen.queryByText("approval #12")).toBeNull();
+    // The summary counts only this project's rows.
+    const list = await screen.findByRole("list", { name: "Action approvals" });
+    const section = list.closest(".waiting-compact") as HTMLElement;
+    await waitFor(() =>
+      expect(within(section).getByRole("heading", { level: 2 }).textContent).toBe("1 Action approvals"),
+    );
+    expect(within(list).getAllByRole("listitem")).toHaveLength(1);
 
     // The admission, and the way back out of it.
     //
@@ -1279,6 +1420,21 @@ describe("Waiting - a project in the location", () => {
       "/waiting",
     );
   });
+
+  it("the cards in full are narrowed the same way", async () => {
+    const world = waitingWorld({
+      approvals: [
+        proposal({ id: 11, project_id: "nucleos", tool_name: "Bash" }),
+        proposal({ id: 12, project_id: "other", tool_name: "Bash" }),
+      ],
+    });
+    daemon.apiFetch.mockImplementation(waitingFetch(world));
+
+    await renderSections("/waiting/approvals?project=nucleos");
+
+    expect(await screen.findByText("approval #11")).toBeDefined();
+    expect(screen.queryByText("approval #12")).toBeNull();
+  });
 });
 
 describe("Waiting - declining only the action", () => {
@@ -1290,7 +1446,7 @@ describe("Waiting - declining only the action", () => {
         ? { resume_run_id: 8 }
         : base(path, init),
     );
-    await renderWaiting();
+    await renderSections();
 
     const decline = await screen.findByRole("button", { name: "Decline, run continues" });
     fireEvent.click(decline);
@@ -1327,7 +1483,7 @@ describe("Waiting - wheel requests, two seats", () => {
       approveAnswer: { session: session({ id: 5, mode: "human", seat: "shell" }), seat_nonce: "n1" },
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
-    await renderWaiting();
+    await renderSections();
 
     const approve = await screen.findByRole("button", { name: "Approve wheel #91" });
     expect(screen.getByRole("button", { name: "Open real window for wheel #91" })).toBeDefined();
@@ -1355,7 +1511,7 @@ describe("Waiting - wheel requests, two seats", () => {
       sessions: [session({ id: 5, proposal_id: 91, shell_eligible: false })],
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
-    await renderWaiting();
+    await renderSections();
 
     expect(await screen.findByRole("button", { name: "Open real window for wheel #91" })).toBeDefined();
     expect(screen.queryByRole("button", { name: "Approve wheel #91" })).toBeNull();
@@ -1388,7 +1544,7 @@ describe("Waiting - clamped reasoning has a way out", () => {
         ),
       );
 
-      await renderWaiting();
+      await renderSections();
 
       const toggles = await screen.findAllByRole("button", { name: "Show all" });
       expect(toggles).toHaveLength(4);
@@ -1411,7 +1567,7 @@ describe("Waiting - clamped reasoning has a way out", () => {
       waitingFetch(waitingWorld({ approvals: [proposal({ id: 1, reasoning: "a short reason" })] })),
     );
 
-    await renderWaiting();
+    await renderSections();
 
     await screen.findByText("a short reason");
     expect(screen.queryByRole("button", { name: "Show all" })).toBeNull();
@@ -1424,7 +1580,7 @@ describe("Waiting - one verb pair", () => {
       waitingFetch(waitingWorld({ approvals: [proposal({ id: 7, run_id: 3 })] })),
     );
 
-    await renderWaiting();
+    await renderSections();
 
     expect(await screen.findByRole("button", { name: "Approve" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Decline, run continues" })).toBeDefined();
@@ -1450,7 +1606,7 @@ describe("Waiting - one verb pair", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     const engine = await screen.findByLabelText("Engine");
     const caution = document.getElementById(engine.getAttribute("aria-describedby") ?? "");
@@ -1472,7 +1628,7 @@ describe("Waiting - one verb pair", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    const { queryClient } = await renderWaiting();
+    const { queryClient } = await renderSections();
     const name = await screen.findByLabelText("Name");
     fireEvent.change(name, { target: { value: "Typed by hand" } });
     expect(screen.queryByText(/The director changed this proposal/)).toBeNull();
@@ -1502,7 +1658,7 @@ describe("Waiting - one verb pair", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     expect(screen.queryByRole("button", { name: "Not now" })).toBeNull();
     fireEvent.click(await screen.findByRole("button", { name: "Decline" }));
@@ -1523,7 +1679,7 @@ describe("Waiting - one verb pair", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     expect(await screen.findByRole("button", { name: "Decline merge #21" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Decline request #31" })).toBeDefined();
@@ -1539,7 +1695,7 @@ describe("Waiting - one verb pair", () => {
       return await base(path, init);
     });
 
-    await renderWaiting();
+    await renderSections();
 
     const said = await screen.findByText(/The background service is not responding/);
     expect(said.textContent).not.toContain("núcleo");
@@ -1555,10 +1711,26 @@ describe("Waiting - reading states and small guards", () => {
       return await base(path, init);
     });
 
-    await renderWaiting();
+    await renderSections();
 
     expect(await screen.findByText(/Nothing is known about the suggested merges/)).toBeDefined();
     expect(screen.getAllByRole("button", { name: "Retry" }).length).toBeGreaterThan(0);
+  });
+
+  it("a queue that could not be read is a summary that says so, not a quiet name", async () => {
+    const base = waitingFetch(waitingWorld());
+    daemon.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/contacts/merges") throw new Error("network down");
+      return await base(path, init);
+    });
+
+    await renderWaiting();
+
+    const list = await screen.findByRole("list", { name: "Contact merges" }, { timeout: 5_000 });
+    const section = list.closest(".waiting-compact") as HTMLElement;
+    expect(within(section).getByText("Not read")).toBeDefined();
+    await screen.findByText(/^Nothing waiting in:/);
+    expect(screen.getByText(/^Nothing waiting in:/).textContent).not.toContain("Contact merges");
   });
 
   it("the count of decisions wears the awaiting tone", async () => {
@@ -1583,7 +1755,7 @@ describe("Waiting - reading states and small guards", () => {
       ),
     );
 
-    await renderWaiting();
+    await renderSections();
 
     const approve = await screen.findByRole("button", { name: "Approve request #31" });
     expect((approve as HTMLButtonElement).disabled).toBe(true);
@@ -1596,7 +1768,7 @@ describe("Waiting - the facts a card needs", () => {
       waitingFetch(waitingWorld({ approvals: [proposal({ id: 1, run_id: 9, project_id: "alpha" })] })),
     );
 
-    await renderWaiting();
+    await renderSections();
 
     const card = (await screen.findByText("approval #1")).closest("li");
     if (card === null) throw new Error("no approval card");
@@ -1611,7 +1783,7 @@ describe("Waiting - the facts a card needs", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     const engine = await screen.findByLabelText("Engine");
     const policy = screen.getByRole("group", { name: "Capabilities" });
@@ -1638,7 +1810,7 @@ describe("Waiting - focus after a decision", () => {
       }
       return await base(path, init);
     });
-    await renderWaiting();
+    await renderSections();
     await screen.findByText("approval #1");
     const card = cardOf("approval #1");
     const approve = within(card).getByRole("button", { name: "Approve" });
@@ -1693,7 +1865,7 @@ describe("Waiting - an approval says what the run was doing", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     expect(await screen.findByText("unrecognized shell commands require approval")).toBeDefined();
     expect(screen.getByText("C:/w/run-70")).toBeDefined();
@@ -1711,7 +1883,7 @@ describe("Waiting - an approval says what the run was doing", () => {
     });
     daemon.apiFetch.mockImplementation(waitingFetch(world));
 
-    await renderWaiting();
+    await renderSections();
 
     const notice = await screen.findByText(/The run is cancelled, not waiting on this/);
     const callout = notice.closest(".ui-callout");
@@ -1744,7 +1916,7 @@ describe("Waiting - a department's request says who asked and what for", () => {
       ),
     );
 
-    await renderWaiting();
+    await renderSections();
 
     const link = await screen.findByRole("link", { name: "Finance" });
     expect(link.getAttribute("href")).toContain("/team-runs/tr-1");
@@ -1763,7 +1935,7 @@ describe("Waiting - a department's request says who asked and what for", () => {
       ),
     );
 
-    await renderWaiting();
+    await renderSections();
 
     const link = await screen.findByRole("link", { name: "Finance" });
     expect(link.parentElement?.textContent).toContain("asked by Ana");
@@ -1788,7 +1960,7 @@ describe("Waiting - an exclusion request says what each job is doing", () => {
       ),
     );
 
-    await renderWaiting();
+    await renderSections();
 
     const jobs = await screen.findByLabelText("Jobs in request #31");
     expect(jobs.textContent).toContain("job 4");

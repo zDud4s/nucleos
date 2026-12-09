@@ -109,13 +109,17 @@ pub async fn extract(
     let kind = kind.unwrap_or(SpecKind::Unknown);
     let count = criteria.len();
     store::replace_criteria(pool, &spec.id, &spec.content_sha, &criteria).await?;
+    // Another spelling of the spec's own path resolves to it: never a self-edge.
+    dependencies.retain(|dependency| dependency != &spec.path);
     let dependencies: Vec<String> = dependencies
         .iter()
         .map(|dependency| super::model::spec_id(spec.project_id.as_deref(), dependency))
         .collect();
     store::replace_extracted_deps(pool, &spec.id, &dependencies).await?;
+    // The model's questions wait hidden in `triage`; the triage job answers, merges or promotes them.
     for question in questions {
-        store::add_question(pool, &spec.id, &question).await?;
+        super::triage::add_question_to_triage(pool, &spec.id, &question, chrono::Utc::now())
+            .await?;
     }
     store::set_extraction_result(pool, &spec.id, kind, SpecStatus::Extracted, None).await?;
     Ok(ExtractOutcome::Stored {

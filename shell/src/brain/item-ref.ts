@@ -7,7 +7,7 @@
 export type ItemRef = { kind: "note"; id: number } | { kind: "knowledge"; id: number }
   | { kind: "capture"; id: number };
 
-export type BrainView = "list" | "graph";
+export type BrainView = "list" | "graph" | "areas";
 
 const ITEM = /^(note|knowledge|capture):([1-9][0-9]*)$/;
 
@@ -44,5 +44,5 @@ export function itemOfNode(nodeId: string): ItemRef | null {
 }
 
 export function parseView(raw: unknown): BrainView {
-  return raw === "graph" ? "graph" : "list";
+  return raw === "graph" || raw === "areas" ? raw : "list";
 }

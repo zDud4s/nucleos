@@ -214,10 +214,10 @@ enum TaskPresence {
 
 /// PURE: what `ensure_registered` does about the task it found.
 ///
-/// A new registration used to overwrite the task with the login one, which would silently undo
-/// [`Mode::AtBoot`] on the next start. A boot task cannot be recreated here, because that needs
-/// the password NucleOS never keeps, so one that points at a moved executable only has its command
-/// changed and keeps its trigger and its credentials. A failed query changes nothing.
+/// Overwriting with the login task would silently undo [`Mode::AtBoot`]. A boot task cannot be
+/// recreated here (it needs the password NucleOS never keeps), so one pointing at a moved
+/// executable only has its command changed and keeps its trigger and credentials. A failed query
+/// changes nothing.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn registration_plan(task: TaskPresence) -> Registration {
     match task {
@@ -325,10 +325,9 @@ fn linger_verb(mode: Mode) -> &'static str {
 
 /// PURE: escapes a value for an XML text node.
 ///
-/// The task XML was built by interpolation, and `&` is legal in a Windows path — a repository under
-/// `C:\Dev & Ops\` produced malformed XML, `schtasks /Create` rejected it, and autostart degraded to
-/// a single warning line nobody reads. `<` is not reachable through a path today, which is exactly
-/// the sort of reasoning that stops being true when the next caller passes something else.
+/// The task XML is built by interpolation, and `&` is legal in a Windows path (`C:\Dev & Ops\`
+/// would produce malformed XML that `schtasks /Create` rejects). `<` is not reachable through a
+/// path today, but that stops being true when the next caller passes something else.
 #[cfg(any(windows, target_os = "macos", test))]
 fn xml_escape(value: &str) -> String {
     value
@@ -385,11 +384,10 @@ fn query_task_xml() -> TaskLookup {
 /// Whether the registered task, if any, is one that actually launches THIS executable, and its
 /// trigger.
 ///
-/// The name alone was the whole check, and the name is not a fact about the task: anything already
-/// called "NucleOS Daemon" satisfied it forever, whatever it ran. The benign version of that is an
-/// upgrade or a move leaving a task pointing at a path that no longer exists — silently, since
-/// nothing looked. The unpleasant version is a same-user process pre-creating that name and owning
-/// a logon-persistence slot this daemon would then refuse to correct.
+/// The name is not a fact about the task: anything called "NucleOS Daemon" would satisfy a name
+/// check, whatever it ran. Benign case: a move leaves a task pointing at a missing path. Bad case:
+/// a same-user process pre-creates that name and owns a logon-persistence slot this daemon would
+/// refuse to correct.
 #[cfg(windows)]
 fn task_state(exe_path: &Path) -> TaskPresence {
     match query_task_xml() {
@@ -534,8 +532,7 @@ fn register(exe_path: &Path) -> std::io::Result<()> {
 }
 
 /// PURE: the error for a failed `schtasks /Create`: the cause schtasks gave and, for a denial,
-/// what to do about it. The old text ("schtasks /create failed") hid the reason, so an unelevated
-/// "Acesso negado" looked like a random failure.
+/// what to do about it, so an unelevated "Acesso negado" does not look like a random failure.
 #[cfg(any(windows, test))]
 fn register_failure_message(code: Option<i32>, stderr: &str) -> String {
     let lower = stderr.to_lowercase();
@@ -570,10 +567,9 @@ fn user_id_from(domain: Option<&str>, name: Option<&str>) -> Option<String> {
 /// or `<repo_root>/core/target/{debug,release}/`, and there the repo root is the answer. Every
 /// other layout uses the exe's own directory: installed ones (`%LOCALAPPDATA%\NucleOS\`,
 /// `/usr/bin`, `NucleOS.app/Contents/MacOS`), and also the shared `.cargo-target-*` directories
-/// and `.nucleos-run`, which are not inside a repo. The daemon reads nothing repo-relative except
-/// the one-time copy of a legacy `.ai/`, so the exe's directory is a sound default — and better
-/// than omitting `<WorkingDirectory>`, which Task Scheduler does NOT default to the exe's own
-/// directory on its own.
+/// and `.nucleos-run`, which are not inside a repo. The daemon reads nothing repo-relative, so
+/// the exe's directory is a sound default — and better than omitting `<WorkingDirectory>`, which
+/// Task Scheduler does NOT default to the exe's own directory on its own.
 fn working_directory_for(exe_path: &Path) -> PathBuf {
     let name_is = |p: &Path, names: &[&str]| {
         p.file_name()
@@ -739,9 +735,48 @@ fn write_entry(path: &Path, content: &str) -> std::io::Result<()> {
     crate::storage::write_atomic(path, content.as_bytes())
 }
 
-/// PURE: the macOS LaunchAgent. `exe` and `workdir` come from [`one_line`].
+/// The directories launchd's default PATH holds; kept last so the system tools stay reachable.
 #[cfg(any(target_os = "macos", test))]
-fn launch_agent_plist(exe: &str, workdir: &str) -> String {
+const SYSTEM_PATH: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// PURE: the PATH a daemon started by launchd (or from Finder) should run with on macOS.
+///
+/// launchd hands a LaunchAgent only `/usr/bin:/bin:/usr/sbin:/sbin`, so `claude` in
+/// `~/.local/bin` and `codex`/`node`/`python3` from Homebrew look missing. The user directories
+/// come first, then `extra` (e.g. a login shell's or the inherited PATH), then the system
+/// directories. Empty and relative entries are dropped and the first occurrence of each wins.
+#[cfg(any(target_os = "macos", test))]
+fn daemon_path(home: Option<&str>, extra: &[&str]) -> String {
+    let home_bin = home
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("{}/.local/bin", h.trim_end_matches('/')));
+    let preferred = home_bin
+        .into_iter()
+        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(String::from));
+    let rest = extra
+        .iter()
+        .flat_map(|p| p.split(':'))
+        .map(str::to_owned)
+        .chain(SYSTEM_PATH.map(String::from));
+    let mut entries: Vec<String> = Vec::new();
+    for entry in preferred.chain(rest) {
+        if entry.starts_with('/') && !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+    entries.join(":")
+}
+
+/// PURE: the macOS LaunchAgent. `exe`, `workdir` and `path` come from [`one_line`] (`path` via
+/// [`daemon_path`]).
+///
+/// `KeepAlive` with `SuccessfulExit = false` makes launchd restart a daemon that crashed or exited
+/// non-zero, while a clean exit (a deliberate stop or relaunch, `relaunch::exit_code_for_stop`)
+/// stays down. launchd has no restart cap like the systemd unit's `StartLimitBurst`, so
+/// `ThrottleInterval` spaces restarts a minute apart, as `RestartSec=60` does there: a daemon that
+/// leaves because another one already answers on the port exits non-zero before touching data.
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent_plist(exe: &str, workdir: &str, path: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -750,13 +785,17 @@ fn launch_agent_plist(exe: &str, workdir: &str) -> String {
   <key>Label</key><string>{LAUNCH_AGENT_LABEL}</string>
   <key>ProgramArguments</key><array><string>{}</string></array>
   <key>WorkingDirectory</key><string>{}</string>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{}</string></dict>
   <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
   <key>AbandonProcessGroup</key><true/>
 </dict>
 </plist>
 "#,
         xml_escape(exe),
-        xml_escape(workdir)
+        xml_escape(workdir),
+        xml_escape(path)
     )
 }
 
@@ -835,7 +874,7 @@ fn desktop_quote(value: &str) -> String {
 /// Deliberately never `launchctl bootstrap`: the agent has `RunAtLoad`, so loading it now would
 /// start a second primary daemon beside this one, and that daemon marks this one's live runs
 /// `interrupted` (`runs::reconcile_orphaned_runs`) before it fails to bind the port. `schtasks
-/// /Create` does not start the Windows task either (portability spec, D5).
+/// /Create` does not start the Windows task either.
 #[cfg(target_os = "macos")]
 fn launch_agent_path() -> std::io::Result<PathBuf> {
     let base = directories::BaseDirs::new()
@@ -851,7 +890,11 @@ fn launch_agent_path() -> std::io::Result<PathBuf> {
 fn launch_agent_for(exe_path: &Path) -> std::io::Result<String> {
     let exe = one_line(exe_path)?;
     let workdir = one_line(&working_directory_for(exe_path))?;
-    Ok(launch_agent_plist(&exe, &workdir))
+    // Deterministic on purpose: `is_registered` compares the file byte for byte, so a PATH taken
+    // from the environment would make a terminal-started and a launchd-started daemon rewrite it.
+    let home = directories::BaseDirs::new().and_then(|b| one_line(b.home_dir()).ok());
+    let path = daemon_path(home.as_deref(), &[]);
+    Ok(launch_agent_plist(&exe, &workdir, &path))
 }
 
 #[cfg(target_os = "macos")]
@@ -945,7 +988,7 @@ fn is_registered(exe_path: &Path) -> bool {
 }
 
 /// `enable` and never `enable --now`, for the reason `launch_agent_path` gives: starting the unit
-/// now would run a second primary daemon beside this one (portability spec, D5).
+/// now would run a second primary daemon beside this one.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn register(exe_path: &Path) -> std::io::Result<()> {
     let systemd = has_user_systemd();
@@ -1082,9 +1125,9 @@ mod tests {
     /// The daemon is a long-lived process: the task must never be killed by the default 72h limit.
     /// `<Hidden>true</Hidden>` hides the task in the Task Scheduler UI; the console window is
     /// suppressed separately, by the supervisor freeing its own console (the exe is the action, so
-    /// the supervisor is the root of the process tree). `RestartOnFailure` is gone: measured, it
-    /// restarts nothing here (the Task Scheduler ignored a non-zero exit code), and `--supervise` does the restarting now, so a block
-    /// that could one day start working would run two restart loops on top of each other.
+    /// the supervisor is the root of the process tree). No `RestartOnFailure`: measured, Task
+    /// Scheduler ignores a non-zero exit code so it restarts nothing, and `--supervise` does the
+    /// restarting; a block that started working would run two restart loops.
     #[test]
     fn task_xml_has_no_time_limit_is_hidden_and_leaves_restarting_to_the_supervisor() {
         let xml = task_xml(Path::new(
@@ -1295,7 +1338,7 @@ mod tests {
         assert!(!xml_matches_task(&forged, exe));
     }
 
-    /// Must pass today and after the fix: the XML this build generates counts as registered, also
+    /// The XML this build generates counts as registered, also
     /// with an apostrophe in the path (`task_xml` writes `&apos;`, as `schtasks /Query` echoes it).
     #[test]
     fn the_generated_task_xml_counts_as_registered_even_with_escapes() {
@@ -1314,9 +1357,8 @@ mod tests {
         );
     }
 
-    /// `&` is legal in a Windows path, and the XML was built by interpolation — a repository under
-    /// `C:\Dev & Ops\` produced a document `schtasks /Create` rejects, after which autostart
-    /// degraded to one warning line and never worked again.
+    /// `&` is legal in a Windows path, and the XML is built by interpolation: `C:\Dev & Ops\`
+    /// would yield a document `schtasks /Create` rejects.
     #[test]
     fn a_path_with_xml_syntax_in_it_still_produces_a_valid_document() {
         let xml = task_xml(Path::new(
@@ -1401,8 +1443,8 @@ mod tests {
         );
     }
 
-    // `is_registered`/`register` touch the real Windows Task Scheduler — no fake backend, same
-    // reasoning as the Credential Manager test in Chunk 4 Task 1. #[ignore]d for the same reason.
+    // `is_registered`/`register` touch the real Windows Task Scheduler; there is no fake backend,
+    // so these are #[ignore]d like the Credential Manager test.
     #[test]
     #[cfg(windows)]
     #[ignore = "touches the real Windows Task Scheduler; run with --include-ignored on a desktop session"]
@@ -1431,7 +1473,7 @@ mod tests {
 
     #[test]
     fn a_launch_agent_runs_this_exe_at_login_from_its_working_directory() {
-        let plist = launch_agent_plist("/opt/n/nucleos-core", "/opt/n");
+        let plist = launch_agent_plist("/opt/n/nucleos-core", "/opt/n", "/u/.local/bin:/usr/bin");
         assert!(
             plist.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"),
             "{plist}"
@@ -1440,7 +1482,10 @@ mod tests {
             "<key>Label</key><string>dev.nucleos.core</string>",
             "<array><string>/opt/n/nucleos-core</string></array>",
             "<key>WorkingDirectory</key><string>/opt/n</string>",
+            "<key>EnvironmentVariables</key><dict><key>PATH</key><string>/u/.local/bin:/usr/bin</string></dict>",
             "<key>RunAtLoad</key><true/>",
+            "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>",
+            "<key>ThrottleInterval</key><integer>60</integer>",
             "<key>AbandonProcessGroup</key><true/>",
         ] {
             assert!(plist.contains(line), "missing {line:?} in {plist}");
@@ -1449,10 +1494,42 @@ mod tests {
 
     #[test]
     fn a_launch_agent_escapes_xml_in_the_path() {
-        let plist = launch_agent_plist("/opt/R&D <x>/nucleos-core", "/opt/R&D <x>");
+        let plist = launch_agent_plist(
+            "/opt/R&D <x>/nucleos-core",
+            "/opt/R&D <x>",
+            "/Users/R&D <x>/.local/bin:/usr/bin",
+        );
         assert!(plist.contains("<string>/opt/R&amp;D &lt;x&gt;/nucleos-core</string>"));
         assert!(plist.contains("<string>/opt/R&amp;D &lt;x&gt;</string>"));
+        assert!(plist.contains("<string>/Users/R&amp;D &lt;x&gt;/.local/bin:/usr/bin</string>"));
         assert!(!plist.contains("R&D"), "{plist}");
+    }
+
+    #[test]
+    fn a_daemon_path_puts_user_dirs_first_and_keeps_the_system_dirs() {
+        assert_eq!(
+            daemon_path(Some("/Users/me/"), &[]),
+            "/Users/me/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+        assert_eq!(
+            daemon_path(None, &[]),
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+    }
+
+    #[test]
+    fn a_daemon_path_dedupes_and_drops_empty_and_relative_entries() {
+        let path = daemon_path(
+            Some("/Users/me"),
+            &[
+                "/usr/bin:/opt/x/bin::.:bin",
+                "/opt/homebrew/bin:/opt/x/bin:/opt/y",
+            ],
+        );
+        assert_eq!(
+            path,
+            "/Users/me/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/opt/x/bin:/opt/y:/bin:/usr/sbin:/sbin"
+        );
     }
 
     /// systemd splits `ExecStart=` on whitespace unless a word is quoted, and expands `%` specifiers
@@ -1529,7 +1606,7 @@ mod tests {
         assert!(one_line(Path::new("/opt/n\r/nucleos-core")).is_err());
     }
 
-    /// Two Linux backends must never both be installed (review of P1-6): a daemon that once found
+    /// Two Linux backends must never both be installed: a daemon that once found
     /// no user bus writes an XDG entry, and if the systemd unit from an earlier start is still
     /// enabled both launch at login, so the second daemon marks the first's runs interrupted.
     #[test]
@@ -1645,9 +1722,8 @@ mod tests {
         }
     }
 
-    /// Registering again at every start used to overwrite the task with the login one. A boot task
-    /// that points at a moved executable only has its command changed; it is never recreated, which
-    /// would need the password nobody keeps.
+    /// A boot task that points at a moved executable only has its command changed; it is never
+    /// recreated, which would need the password nobody keeps.
     #[test]
     fn reregistering_keeps_at_boot_mode() {
         let moved_boot_task = TaskPresence::Present(TaskState {
