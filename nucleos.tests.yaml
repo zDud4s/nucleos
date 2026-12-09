@@ -122,6 +122,7 @@ tests:
         - scripts/heavy_failfirst.py
         # Its test, heavy_tests/test_heavy_watch.py, is picked up by the same unittest discovery.
         - scripts/heavy_watch.py
+        - scripts/heavy_warm_evict.py
         - scripts/tree_view.py
         - scripts/broker_view.py
         - scripts/heavy_tests/
