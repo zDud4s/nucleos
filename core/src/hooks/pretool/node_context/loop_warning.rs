@@ -9,9 +9,9 @@
 //!   no read) is not mirrored: it needs the whole lane, not a counter.
 //!
 //! The warning never denies and never changes the decision. It is shadow first: the switch is the
-//! `devtime_action_state` row `(inject, CTX)`: no row or `shadow` records what would have been
-//! said in `shadow_decisions` (reason `context_warning`) and adds nothing; `live` adds the
-//! advisory; `off` does neither. Everything here fails open.
+//! `devtime_action_state` row `(inject, CTX)`, a pair of `cfg.actions.pairs`: no row or `shadow`
+//! records what would have been said in `devtime_shadow` and adds nothing; `live` records it too
+//! and adds the advisory; `off` does neither. Everything here fails open.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -23,8 +23,8 @@ use crate::state::AppState;
 /// The `devtime_action_state` pair that switches the warning.
 const ACTION: &str = "inject";
 const RULE: &str = "CTX";
-/// The `reason` a would-have-warned row is stored under.
-const CONTEXT_WARNING_REASON: &str = "context_warning";
+/// The `devtime_shadow.template_id` of a warning row.
+const TEMPLATE_ID: &str = "inject.ctx.v1";
 const READ_REPEATS: u32 = 3;
 const COMMAND_REPEATS: u32 = 3;
 const TARGET_CHARS: usize = 120;
@@ -159,7 +159,7 @@ async fn mode(state: &AppState) -> Option<String> {
 }
 
 /// The advisory for this call, when the run behind a tree node has just looped and the warning is
-/// live. In shadow it writes the `shadow_decisions` row and returns `None`.
+/// live. It always writes the `devtime_shadow` row; in shadow it returns `None`.
 pub(super) async fn loop_advisory(
     state: &AppState,
     run_id: i64,
@@ -172,43 +172,55 @@ pub(super) async fn loop_advisory(
         .ok()??;
     facts.node.as_ref()?;
     let found = observe_call(state, run_id, tool, input)?;
-    match mode(state).await?.as_str() {
-        "live" => Some(found.advisory()),
-        _ => {
-            record_would_have_said(state, run_id, &found).await;
-            None
-        }
-    }
+    let mode = mode(state).await?;
+    record_warning(state, run_id, facts.project_id.as_deref(), &mode, &found).await;
+    // Only a promoted pair says anything to the run.
+    (mode == "live").then(|| found.advisory())
 }
 
-/// Fail-open: a write error is logged and changes nothing about the answer.
-async fn record_would_have_said(state: &AppState, run_id: i64, found: &Loop) {
-    let classification = crate::governance::classifier::Classification {
-        decision: crate::governance::classifier::Decision {
-            decision: "allow".to_owned(),
-            reason: CONTEXT_WARNING_REASON.to_owned(),
-        },
-        action_class: "context-warning",
-        reason: CONTEXT_WARNING_REASON.to_owned(),
-        culprit: None,
-        segments: Vec::new(),
+/// Logs the warning in `devtime_shadow` as the pair `(inject, CTX)`, in the mode it ran under, so
+/// it is promoted by the same machinery as every other action. Nothing is observed for it, so the
+/// row is written `resolved` and the outcome sweeper leaves it alone. `params` holds the rule, a
+/// hash of the target and the count: never the command or path itself. Fail-open: a write error
+/// is logged and changes nothing about the answer.
+async fn record_warning(
+    state: &AppState,
+    run_id: i64,
+    project_id: Option<&str>,
+    mode: &str,
+    found: &Loop,
+) {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(found.target.as_bytes());
+    let target_hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let now = chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    let row = crate::devtime::store::ShadowRow {
+        action: ACTION.to_owned(),
+        rule_id: RULE.to_owned(),
+        project_id: project_id.unwrap_or_default().to_owned(),
+        session_id: Some(format!("run-{run_id}")),
+        subject_key: format!("{}|{target_hash}", found.rule),
+        mode: if mode == "live" { "live" } else { "shadow" }.to_owned(),
+        decision: "fire".to_owned(),
+        template_id: TEMPLATE_ID.to_owned(),
+        params: serde_json::json!({
+            "rule": found.rule,
+            "count": found.count,
+            "target_hash": target_hash,
+        })
+        .to_string(),
+        rule_version: 1,
+        action_version: crate::devtime::actions::ACTION_VERSION,
+        rules_version: "1".to_owned(),
+        decided_at: now.clone(),
+        window_end_at: now.clone(),
+        outcome_state: "resolved".to_owned(),
+        resolved_at: Some(now),
+        ..Default::default()
     };
-    let input = serde_json::json!({
-        "rule": found.rule,
-        "target": found.target,
-        "count": found.count,
-        "would_say": found.advisory(),
-    });
-    if let Err(error) = crate::governance::shadow::record_decision(
-        &state.pool,
-        run_id,
-        "context_warning",
-        &input,
-        &classification,
-        state.github.policy.digest(),
-    )
-    .await
-    {
+    if let Err(error) = crate::devtime::store::insert_decision(&state.pool, &row).await {
         tracing::warn!(run_id, %error, "pretooluse-decision: failed to record the context warning");
     }
 }

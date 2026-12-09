@@ -27,7 +27,9 @@ use crate::execution::worktree;
 use crate::sidecar::Liveness;
 use crate::state::AppState;
 
+mod automations_row;
 mod settings_row;
+use automations_row::automations_probe;
 use settings_row::{router_probe, settings_probe};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -39,7 +41,6 @@ const SUBSYSTEM_TIMEOUT: Duration = Duration::from_millis(500);
 const SUBSYSTEM_TIMEOUT: Duration = Duration::from_secs(60);
 const AGGREGATE_TIMEOUT: Duration = Duration::from_secs(1);
 const LOW_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const DAEMON_TOKEN_KEY: &str = "daemon-token";
 /// How long an exec verdict is trusted before a refresh is kicked off behind the readout.
 const EXEC_CACHE_TTL: Duration = Duration::from_secs(60);
 /// A generous ceiling for the background exec. Nobody waits on it, so it can afford to be patient
@@ -107,10 +108,10 @@ pub const BREACH_INTENT_KIND: &str = "health_breach_intent";
 /// rules, and wiring this recorder into a trigger is an owner-approved follow-up. When enabled by
 /// the caller, one line is written to that project's feed, under [`BREACH_INTENT_KIND`].
 ///
-/// Written to the feed, never to the workflow ledger `local/ledgers/intents.jsonl` (legacy
-/// `.ai/local/ledgers/`): that ledger is the AI dev workflow's, in the project's own workflow
-/// state dir, and the product must not write into it — the same line `project/state.rs` draws for
-/// the rules file.
+/// Written to the feed, never to a ledger file in the project's checkout, such as the workflow
+/// ledger `local/ledgers/intents.jsonl` (the retired `.ai/local/ledgers/`): that ledger is the AI
+/// dev workflow's, in the project's own workflow state dir, and the product must not write into
+/// it — the same line `project/state.rs` draws for the rules file.
 #[cfg_attr(not(test), allow(dead_code))]
 pub async fn record_breach_intent(
     pool: &SqlitePool,
@@ -265,6 +266,7 @@ async fn collect_readout(state: AppState) -> HealthReadout {
         hook,
         router,
         settings,
+        automations,
         devtime,
         distiller,
         embeddings,
@@ -311,6 +313,7 @@ async fn collect_readout(state: AppState) -> HealthReadout {
         ),
         run_subsystem("llm_router", router_probe()),
         run_subsystem("settings", settings_probe()),
+        run_subsystem("automations", automations_probe()),
         run_subsystem("devtime_ingest", devtime_probe(state.pool.clone())),
         run_subsystem("distiller", distiller_probe(state.pool.clone())),
         run_subsystem("embeddings", embeddings_probe()),
@@ -333,6 +336,7 @@ async fn collect_readout(state: AppState) -> HealthReadout {
         hook,
         router,
         settings,
+        automations,
         devtime,
         distiller,
         embeddings,
@@ -879,11 +883,18 @@ async fn github_probe(asked_for: bool, binary: String) -> SubsystemReadout {
 }
 
 async fn credential_manager_probe() -> SubsystemReadout {
-    run_probe("credential_manager", async {
-        // The verdict is cached, never the secret itself.
+    // Read before the probe: a lookup that times out keeps running on its blocking thread and
+    // fills the slot later, so "no verdict yet" must be taken from before this attempt.
+    let had_verdict = DAEMON_TOKEN_LOOKUP
+        .lock()
+        .map(|slot| slot.is_some())
+        .unwrap_or(true);
+    let readout = run_probe("credential_manager", async {
+        // The verdict is cached, never the secret itself. The store is `token_store`'s choice:
+        // the credential store (scoped per data dir) or the opt-in token file.
         tokio::task::spawn_blocking(|| {
             cached_lookup(&DAEMON_TOKEN_LOOKUP, LOOKUP_CACHE_TTL, || {
-                crate::secrets::load_secret(DAEMON_TOKEN_KEY)
+                crate::token_store::load_daemon_token()
                     .map(|_| HealthState::Ok)
                     .map_err(classify_error)
             })
@@ -891,7 +902,24 @@ async fn credential_manager_probe() -> SubsystemReadout {
         .await
         .map_err(classify_error)?
     })
-    .await
+    .await;
+    first_read_tolerance(readout, had_verdict)
+}
+
+/// PURE: a timeout on the very FIRST credential read is `degraded`, not `down`.
+///
+/// The first Keychain read of a process can take longer than the probe budget (macOS reported
+/// `down: timeout` once, `ok` on the next poll); the read finishes in the background and fills the
+/// cache, so only a timeout with a verdict already seen is worth calling down.
+fn first_read_tolerance(readout: SubsystemReadout, had_verdict: bool) -> SubsystemReadout {
+    if !had_verdict
+        && readout.status == HealthState::Down
+        && readout.reason == Some(FailureCategory::Timeout)
+    {
+        SubsystemReadout::degraded(readout.name, FailureCategory::Timeout)
+    } else {
+        readout
+    }
 }
 
 async fn disk_probe() -> SubsystemReadout {
@@ -1014,15 +1042,31 @@ pub fn resolve_program(program: &std::ffi::OsStr) -> Option<PathBuf> {
 
 fn binary_candidate(path: &Path) -> Option<PathBuf> {
     let mut candidates = vec![path.to_path_buf()];
-    if path.extension().is_none() {
+    // `.exe` is a Windows spelling only: off Windows a `claude.exe` on PATH is not a program.
+    if cfg!(windows) && path.extension().is_none() {
         candidates.push(path.with_extension("exe"));
     }
     candidates.into_iter().find(|candidate| {
         candidate.is_file()
+            && is_executable(candidate)
             && !candidate
                 .extension()
                 .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("cmd"))
     })
+}
+
+/// Whether a file can be run: any execute bit on unix (a plain data file named `claude` on PATH
+/// is not a CLI); always on Windows, where the extension decides.
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> bool {
+    true
 }
 
 type ExecVerdict = Result<HealthState, FailureCategory>;
@@ -2268,5 +2312,49 @@ url: http://127.0.0.1:{port}
         );
         let row = distiller_row(tally);
         assert_eq!(row.counts.unwrap().get("capture_open"), Some(&2));
+    }
+
+    /// macOS: the first Keychain read outlived the probe budget once. With no verdict seen yet a
+    /// timeout is `degraded`; once a verdict exists it is `down` again, and other failures never
+    /// change.
+    #[test]
+    fn only_the_first_credential_read_timing_out_is_tolerated() {
+        let timed_out = || SubsystemReadout::down("credential_manager", FailureCategory::Timeout);
+        let first = first_read_tolerance(timed_out(), false);
+        assert_eq!(first.status, HealthState::Degraded);
+        assert_eq!(first.reason, Some(FailureCategory::Timeout));
+        assert_eq!(first_read_tolerance(timed_out(), true), timed_out());
+        let denied =
+            SubsystemReadout::down("credential_manager", FailureCategory::PermissionDenied);
+        assert_eq!(first_read_tolerance(denied.clone(), false), denied);
+        let ok = SubsystemReadout::ok("credential_manager");
+        assert_eq!(first_read_tolerance(ok.clone(), false), ok);
+    }
+
+    /// Off Windows a `.exe` sibling is never a candidate; on Windows it still is.
+    #[test]
+    fn a_dot_exe_is_tried_only_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tool.exe"), b"").unwrap();
+        let found = binary_candidate(&dir.path().join("tool"));
+        if cfg!(windows) {
+            assert_eq!(found, Some(dir.path().join("tool.exe")));
+        } else {
+            assert_eq!(found, None);
+        }
+    }
+
+    /// unix: a file on PATH without an execute bit is not a program.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_without_an_execute_bit_is_not_a_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool");
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(binary_candidate(&path), None);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(binary_candidate(&path), Some(path.clone()));
     }
 }

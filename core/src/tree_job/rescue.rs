@@ -13,7 +13,7 @@ use std::path::Path;
 use sqlx::SqlitePool;
 
 use super::ladder::{Kind, Spent, Step, next_step};
-use super::relaunch::{RESCUE_PREFIX, budget_refusal, relaunch_node};
+use super::relaunch::{BUDGET_UNREADABLE, BudgetGate, RESCUE_PREFIX, budget_gate, relaunch_node};
 use crate::state::AppState;
 use crate::work_nodes;
 
@@ -86,7 +86,8 @@ async fn spent(pool: &SqlitePool, node_id: &str, key: &str) -> Result<i64, Strin
 
 /// Starts the node's one rescue run after `dead_run` with `suffix` on its prompt. `Ok(true)` when
 /// it was started; `Ok(false)` when the allowance is spent or the tree's budget refuses a paid run,
-/// and the caller parks.
+/// and the caller parks. A budget that could not be read is `Err(BUDGET_UNREADABLE)`: nothing
+/// started, nothing to park on.
 pub(super) async fn attempt(
     state: &AppState,
     node_id: &str,
@@ -105,8 +106,11 @@ pub(super) async fn attempt(
     if rung != Step::Diagnose {
         return Ok(false);
     }
-    if budget_refusal(&state.pool, node_id).await.is_some() {
-        return Ok(false);
+    match budget_gate(&state.pool, node_id).await {
+        BudgetGate::Open => {}
+        BudgetGate::Refused(_) => return Ok(false),
+        // Neither started nor spent: the caller must not park, and a later tick asks again.
+        BudgetGate::Unreadable => return Err(BUDGET_UNREADABLE.to_owned()),
     }
     relaunch_node(state, node_id, dead_run, &key, Some(suffix)).await?;
     Ok(true)
