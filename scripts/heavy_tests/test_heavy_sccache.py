@@ -78,5 +78,42 @@ class Stats(unittest.TestCase):
             self.assertIsNone(heavy.sccache_counters(env))
 
 
+class StartServer(unittest.TestCase):
+    """The spawn is always mocked: no test starts a real server."""
+
+    def start(self, exe="sccache", switch="1", **run_kw):
+        env = {"SCCACHE_SERVER_PORT": "4226"}
+        with mock.patch.dict("os.environ", {"NUCLEOS_HEAVY_SCCACHE_START": switch}), \
+                mock.patch.object(heavy, "_sccache_exe", return_value=exe), \
+                mock.patch.object(heavy.subprocess, "run", **run_kw) as run:
+            heavy.ensure_sccache_server(env)
+        return env, run
+
+    def test_starts_with_the_pinned_env_and_no_pipes(self):
+        env, run = self.start()
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["sccache", "--start-server"])
+        kw = run.call_args.kwargs
+        self.assertIs(kw["env"], env)
+        for stream in ("stdin", "stdout", "stderr"):
+            self.assertEqual(kw[stream], heavy.subprocess.DEVNULL)
+        self.assertLessEqual(kw["timeout"], 10)
+
+    @unittest.skipUnless(heavy.os.name == "nt", "Job objects are Windows only")
+    def test_breaks_away_and_falls_back_when_refused(self):
+        _, run = self.start(side_effect=[PermissionError("no breakaway"), mock.DEFAULT])
+        first, second = (c.kwargs["creationflags"] for c in run.call_args_list)
+        self.assertTrue(first & 0x01000000)
+        self.assertFalse(second & 0x01000000)
+
+    def test_failures_never_raise(self):
+        self.start(side_effect=OSError("boom"))
+        self.start(side_effect=heavy.subprocess.TimeoutExpired("sccache", 10))
+
+    def test_no_sccache_or_switched_off_spawns_nothing(self):
+        self.start(exe=None)[1].assert_not_called()
+        self.start(switch="0")[1].assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
