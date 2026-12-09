@@ -18,7 +18,7 @@ impl DaemonClient {
         json_or_refusal(response, "opening a work node").await
     }
 
-    /// Patches a node: `{status?, decision?, context_peak?}`.
+    /// Patches a node: `{status?, decision?, context_peak?, log?: {kind, text}}`.
     pub async fn node_update(&self, id: &str, body: &Value) -> Result<Value, String> {
         let response = self
             .request(
@@ -32,7 +32,8 @@ impl DaemonClient {
         json_or_refusal(response, &format!("updating work node {id}")).await
     }
 
-    /// Closes a node: `{status, summary, handoff_path}`.
+    /// Closes a node: `{status, summary, handoff_path, purpose, what_it_did, what_changes_for_you}`.
+    /// The last three are required for a node of a tree job, each at most 300 characters.
     pub async fn node_close(&self, id: &str, body: &Value) -> Result<Value, String> {
         let response = self
             .request(

@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use super::open::git;
+use super::open::{git, make_link, project_tree_config, safe_relative};
 
 /// Makes sure `worktree` is a directory, re-creating it when it is not. Returns an error text when
 /// it could not be made, so the launch fails with a cause instead of a spawn error.
@@ -53,11 +53,26 @@ pub(super) async fn ensure(
     added.map_err(|error| {
         format!("the worktree {worktree} is missing and could not be remade: {error}")
     })?;
+    link_project_dirs(project_root, Path::new(worktree)).await;
     tracing::warn!(
         worktree,
         "re-created a node worktree that was gone at launch"
     );
     Ok(())
+}
+
+/// Gives a remade worktree the project's links, as its first open did. Best effort: a link that
+/// cannot be made is logged, and the node's gate then reports what is missing.
+async fn link_project_dirs(project_root: &str, worktree: &Path) {
+    let (_, links) = project_tree_config(project_root).await;
+    for name in links.iter().filter(|name| safe_relative(name)) {
+        let source = Path::new(project_root).join(name);
+        if source.exists()
+            && let Err(error) = make_link(&source, &worktree.join(name))
+        {
+            tracing::warn!(link = %name, %error, "remade worktree: link not made");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +133,28 @@ mod tests {
         ensure(&root, &text, Some("tree/b"), "main").await.unwrap();
 
         assert!(wt.is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_remade_worktree_gets_the_projects_links_and_linking_again_is_accepted() {
+        let repo = repo();
+        let root = repo.path().to_string_lossy().into_owned();
+        let workflow = repo.path().join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(workflow.join("speed.yaml"), "tree:\n  links: [deps]\n").unwrap();
+        let source = repo.path().join("deps");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("kept.txt"), "x").unwrap();
+        let wt = repo.path().join(".claude").join("worktrees").join("tree-c");
+        let text = wt.to_string_lossy().replace('\\', "/");
+
+        ensure(&root, &text, Some("tree/c"), "main").await.unwrap();
+
+        assert!(wt.join("deps/kept.txt").exists());
+        make_link(&source, &wt.join("deps")).expect("the same link again");
+        assert!(crate::tree_job::open::no_links_left(&wt));
+        assert!(wt.join("deps").symlink_metadata().is_err());
+        assert!(source.join("kept.txt").exists());
     }
 
     #[tokio::test]

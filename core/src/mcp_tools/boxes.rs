@@ -380,23 +380,46 @@ pub fn worktree_for_call(served: &McpBox, asked: Option<&str>) -> Result<Option<
 /// The branch prefix the tree driver gives every branch of a tree job (`tree/<job>/<name>`).
 const TREE_BRANCH_PREFIX: &str = "refs/heads/tree/";
 
+/// A worktree's git directory: `.git` itself, or where a linked worktree's `.git` file points.
+fn git_dir(worktree: &str) -> Option<std::path::PathBuf> {
+    let root = std::path::Path::new(worktree);
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let pointer = std::fs::read_to_string(&dot_git).ok()?;
+    let target = pointer.trim().strip_prefix("gitdir:")?.trim();
+    let target = std::path::Path::new(target);
+    Some(if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        root.join(target)
+    })
+}
+
+/// The git common directory of a worktree, read from `.git` and `commondir` without running git:
+/// what a main checkout and all its linked worktrees share. `None` when it cannot be resolved.
+fn git_common_dir(worktree: &str) -> Option<std::path::PathBuf> {
+    let gitdir = git_dir(worktree)?;
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(target) => gitdir.join(target.trim()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => gitdir,
+        Err(_) => return None,
+    };
+    std::fs::canonicalize(common).ok()
+}
+
+fn same_repository(a: &str, b: &str) -> bool {
+    match (git_common_dir(a), git_common_dir(b)) {
+        (Some(a), Some(b)) => fence_key(&a.to_string_lossy()) == fence_key(&b.to_string_lossy()),
+        _ => false,
+    }
+}
+
 /// The branch checked out in a worktree, read from `.git` and its HEAD without running git.
 /// `None` when it cannot be read or HEAD is detached.
 fn checked_out_branch(worktree: &str) -> Option<String> {
-    let root = std::path::Path::new(worktree);
-    let dot_git = root.join(".git");
-    let gitdir = if dot_git.is_dir() {
-        dot_git
-    } else {
-        let pointer = std::fs::read_to_string(&dot_git).ok()?;
-        let target = pointer.trim().strip_prefix("gitdir:")?.trim();
-        let target = std::path::Path::new(target);
-        if target.is_absolute() {
-            target.to_path_buf()
-        } else {
-            root.join(target)
-        }
-    };
+    let gitdir = git_dir(worktree)?;
     let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
     head.trim()
         .strip_prefix("ref:")
@@ -443,10 +466,11 @@ pub fn tree_run_decision_refusal(served: &McpBox) -> Option<String> {
     })
 }
 
-/// What a `verify_status` answer becomes in this box. The worktree box reads only tickets of its
-/// own worktree: a ticket of another worktree, or one that names none, is refused with the same
-/// words as a ticket that does not exist, so the refusal does not reveal that it does. The other
-/// boxes hand the answer through untouched.
+/// What a `verify_status` answer becomes in this box. The worktree box reads tickets of its own
+/// worktree, and the tree gate tickets (`tree_gate`, said by the daemon) of its own repository,
+/// which are measured in the branch's worktree. Any other ticket, or one that names no worktree, is
+/// refused with the same words as a ticket that does not exist, so the refusal does not reveal that
+/// it does. The other boxes hand the answer through untouched.
 pub fn ticket_for_box(
     served: &McpBox,
     ticket: i64,
@@ -455,9 +479,15 @@ pub fn ticket_for_box(
     let McpBox::Worktree(own) = served else {
         return Ok(answer);
     };
-    match answer["worktree"].as_str() {
-        Some(theirs) if !theirs.is_empty() && fence_key(theirs) == fence_key(own) => Ok(answer),
-        _ => Err(format!("no ticket {ticket}")),
+    let readable = answer["worktree"].as_str().is_some_and(|theirs| {
+        !theirs.is_empty()
+            && (fence_key(theirs) == fence_key(own)
+                || (answer["tree_gate"] == true && same_repository(own, theirs)))
+    });
+    if readable {
+        Ok(answer)
+    } else {
+        Err(format!("no ticket {ticket}"))
     }
 }
 
@@ -583,6 +613,68 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    /// A main checkout with one linked worktree, laid out as git lays them out.
+    fn repository() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main = dir.path().join("main");
+        let admin = main.join(".git").join("worktrees").join("branch");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let branch = dir.path().join("branch");
+        std::fs::create_dir_all(&branch).unwrap();
+        std::fs::write(
+            branch.join(".git"),
+            format!("gitdir: {}\n", admin.to_string_lossy()),
+        )
+        .unwrap();
+        let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let (main, branch) = (path(&main), path(&branch));
+        (dir, main, branch)
+    }
+
+    fn answer(worktree: &str, tree_gate: bool) -> serde_json::Value {
+        let mut answer = serde_json::json!({ "ticket": 9, "worktree": worktree });
+        if tree_gate {
+            answer["tree_gate"] = serde_json::Value::Bool(true);
+        }
+        answer
+    }
+
+    /// The tree gate is measured in the branch's worktree, and the session that asks about it sits
+    /// in the main checkout (ticket #541).
+    #[test]
+    fn the_worktree_box_reads_the_tree_gate_ticket_of_its_own_repository() {
+        let (_dir, main, branch) = repository();
+        for (own, theirs) in [(&main, &branch), (&branch, &main)] {
+            let gate = answer(theirs, true);
+            assert_eq!(
+                ticket_for_box(&McpBox::Worktree(own.clone()), 9, gate.clone()),
+                Ok(gate)
+            );
+        }
+    }
+
+    #[test]
+    fn the_worktree_box_refuses_other_tickets_of_other_worktrees() {
+        let (_dir, main, branch) = repository();
+        let (_other_dir, _other_main, other_branch) = repository();
+        let served = McpBox::Worktree(main);
+        for refused in [
+            // Not a gate, though of the same repository.
+            answer(&branch, false),
+            // A gate of another repository.
+            answer(&other_branch, true),
+            // A gate whose worktree cannot be placed in any repository.
+            answer("/no/such/dir", true),
+            answer("", true),
+        ] {
+            assert_eq!(
+                ticket_for_box(&served, 9, refused),
+                Err("no ticket 9".to_owned())
+            );
+        }
     }
 
     /// A tree branch's leaf never verifies: only the controller gates. The worktree box of a node

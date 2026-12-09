@@ -41,6 +41,8 @@ export const keys = {
    * also throw away the capacity reading it is showing.
    */
   concurrency: ["concurrency"] as const,
+  /** Each number's `fixed | auto` mode and effective value — `GET /concurrency/capacity`. */
+  concurrencyCapacity: ["concurrency", "capacity"] as const,
 
   /** How much of each assistant's usage window is gone — `GET /quota`. */
   quota: ["quota"] as const,
@@ -740,6 +742,14 @@ export const keys = {
     handled: ["owner-decisions", "handled"] as const,
     /** Prefix of both, for invalidating them together. */
     all: ["owner-decisions"] as const,
+  },
+
+  /** The trees screen and the briefing -- `GET /journal/trees`, `GET /journal/briefing`. */
+  trees: {
+    all: ["trees"] as const,
+    briefing: ["trees", "briefing"] as const,
+    snapshot: (id: number) => ["trees", "briefing", id] as const,
+    diff: (id: string, branch: string) => ["trees", "diff", id, branch] as const,
   },
 
   /** Settings documents kept in the núcleo's database — `GET /settings…`. */

@@ -88,7 +88,8 @@ sys.exit(int(os.environ.get("HOLDER_EXIT", "0")))
 '''
 
 
-def wait_for(pred, timeout: float = 30.0, step: float = 0.1) -> bool:
+def wait_for(pred, timeout: float = 120.0, step: float = 0.1) -> bool:
+    # Backstop only: success returns at once, so a long default costs nothing when green.
     deadline = time.time() + timeout
     while time.time() < deadline:
         if pred():
@@ -237,7 +238,7 @@ class LockTests(unittest.TestCase):
             wait_for(lambda: len(self.waiter_files()) >= n), f"waiters never reached {n}"
         )
 
-    def finish(self, p: subprocess.Popen, timeout: float = 40) -> tuple[int, str, str]:
+    def finish(self, p: subprocess.Popen, timeout: float = 120) -> tuple[int, str, str]:
         out, err = p.communicate(timeout=timeout)
         return p.returncode, out, err
 

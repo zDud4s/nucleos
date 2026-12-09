@@ -102,6 +102,31 @@ export interface ConversedResult {
 }
 
 /**
+ * A supervisor answer as stored on its turn (`voice/turn.rs`'s `TwoFieldAnswer`).
+ *
+ * `speech` is the two or three sentences that are said aloud. `detail` is the
+ * long form: shown on screen, and synthesized ONLY on an explicit request
+ * ("read me that"), through {@link detailSpeechPath}. Nothing else reads it.
+ */
+export interface TwoFieldAnswer {
+  speech: string;
+  detail: string;
+}
+
+/** `POST /voice/turns/synthetic` answers this: a turn for text the core said itself. */
+export interface SyntheticTurnCreated {
+  turn_id: number;
+}
+
+/**
+ * The route for one unit of a turn's `detail`, as audio. Only for an explicit
+ * "read me that"; the ordinary `/speech/` route never carries `detail`.
+ */
+export function detailSpeechPath(turnId: number, index: number): string {
+  return `/voice/turns/${turnId}/detail/${index}`;
+}
+
+/**
  * What one request for a unit of spoken answer came back as.
  *
  * Three outcomes and not two, because the caller does three different things

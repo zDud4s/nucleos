@@ -1054,8 +1054,9 @@ struct ApprovePathsBody {
     paths: Vec<String>,
 }
 
-/// The owner approves the exact skill/agent files a ticket may write (#483). Replaces the list; an
-/// empty one revokes. Run keys are refused by `auth` and again here.
+/// The owner approves the exact files a ticket may write (#483), among those
+/// `approvable_relative_path` allows. Replaces the list; an empty one revokes. Run keys are
+/// refused by `auth` and again here.
 async fn post_project_approve_paths(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,
@@ -1075,8 +1076,8 @@ async fn post_project_approve_paths(
     for path in &body.paths {
         let approved = classifier::approvable_relative_path(path).ok_or_else(|| {
             bad_request(&format!(
-                "{path}: only worktree-relative files under .claude/skills/ or .claude/agents/ \
-                 can be approved"
+                "{path}: only worktree-relative files under .claude/skills/, .claude/agents/ or \
+                 .claude/hooks/, nucleos.tests.yaml and core/hooks/ask_daemon.py can be approved"
             ))
         })?;
         paths.push(approved);

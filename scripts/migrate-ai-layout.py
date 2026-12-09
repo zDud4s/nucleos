@@ -1,20 +1,39 @@
 #!/usr/bin/env python3
 """Move a repo's retired `.ai/` agent material into `<state_dir>` and archive the rest.
 
-Spec 2026-11-09-migracao-ai-para-state-dir-design, D1, D4 and section 4:
+Spec 2026-11-09-migracao-ai-para-state-dir-design, D1, D4 and section 4 (which overrides D4 for
+`memory.md` and `decisions.md`):
 
 * `specs|plans|notes|spikes|handoffs/**` move to `<state_dir>/<same rel>`; an identical copy
   already there is archived as a duplicate, a different one is a collision.
 * `memory-archive.md` and `memory-retractions.jsonl` at the `.ai` root follow the same rule
   against `<state_dir>/<name>`, except that a different copy is archived with its diff printed.
-* `memory.md` and `decisions.md` are always archived, never merged; a unified diff against the
-  `<state_dir>` copy is printed so the owner can carry entries over by hand.
+* `memory.md` and `decisions.md` are evaluated first: the entries still valid and absent from
+  the `<state_dir>` copy are appended to it, then the `.ai` file is archived whole.
 * Everything else is archived under `<archive>/<same rel>`.
 * A symlink or junction is refused, never followed. An existing archive destination is a
   collision. Any collision or refusal: everything is reported and nothing changes.
 
-Dry-run is the default. `--apply` never deletes a file and never overwrites anything; it only
-removes the directories under `.ai` that the moves left empty. The owner runs it by hand with
+An entry is "still valid" only when NONE of these holds (the first that holds is its reason):
+
+1. It is not in the file's format (memory: `- YYYY-MM-DD [topic] fact`; decision: a
+   `- Date: YYYY-MM-DD` block with a `- Decision:` field).
+2. It is already in `<state_dir>` (memory: same topic and fact; decision: same `- Decision:`
+   text), whitespace aside, or appeared earlier in the `.ai` file.
+3. Memory only: its exact line is in a `memory-retractions.jsonl` (`.ai` or `<state_dir>`).
+4. Memory only: it is in a `memory-archive*.md` (`.ai` or `<state_dir>`), so it was superseded.
+5. It declares itself dead: a decision with a `- Superseded:` field, or a memory line or
+   `- Decision:` text saying superseded, retracted, obsolete, obsoleto/a or substituído/a por.
+6. It mentions the retired `.ai` layout anywhere.
+7. Memory only: its topic is outside the closed list of the `<state_dir>` memory.md, if it has one.
+
+The rule errs towards archiving: nothing is lost, and every entry is listed with its reason so the
+owner can carry one over by hand. It cannot see a decision that was superseded only in the
+daemon's database.
+
+Dry-run is the default and prints the same list `--apply` acts on. `--apply` never deletes a file
+and never rewrites an existing entry (entries are only appended); it removes the directories under
+`.ai` that the moves left empty and saves the list in the archive. The owner runs it by hand with
 the daemon stopped (the daemon scans specs and reads memory).
 
 Run:  python scripts/migrate-ai-layout.py [--repo PATH] [--state-dir PATH] [--archive PATH] [--apply]
@@ -24,6 +43,7 @@ import argparse
 import difflib
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -35,7 +55,27 @@ DEFAULT_DEV_HOME = "C:\\nucleos-dev"
 
 MOVED_DIRS = ("specs", "plans", "notes", "spikes", "handoffs")
 ROOT_LOGS = ("memory-archive.md", "memory-retractions.jsonl")
-DIFF_ONLY = ("memory.md", "decisions.md")
+CONTEXT_FILES = ("memory.md", "decisions.md")
+REPORT_NAME = "carry-over-report"
+
+# The headers the daemon seeds (`core/src/central/context/view.rs`), for a missing state file.
+SEEDS = {
+    "memory.md": "# Project Memory\n\nOperational facts for future tasks. Format: "
+    "`- YYYY-MM-DD [topic] fact`, one line, dated, single topic tag.\n\n## Entries\n",
+    "decisions.md": "# Architecture Decisions\n\nTemplate:\n- Date:\n- Decision:\n- Why:\n"
+    "- Consequence:\n- Revisit conditions:\n",
+}
+
+MEMORY_LINE = re.compile(r"^- (\d{4}-\d{2}-\d{2}) \[([^\[\]]+)\]\s*(\S.*)$")
+DECISION_START = re.compile(r"^- Date:\s*\S")
+DECISION_DATE = re.compile(r"^- Date:\s*\d{4}-\d{2}-\d{2}")
+DECISION_FIELD = re.compile(r"^- (Date|Decision|Why|Consequence|Revisit conditions|Superseded):")
+DEAD_WORDS = re.compile(
+    r"\b(superseded|retracted|obsolete|obsolet[oa]|substitu[ií]d[oa] por)\b", re.IGNORECASE
+)
+# `.ai` as a path of its own; `claude.ai` and `.aiff` do not match.
+RETIRED_LAYOUT = re.compile(r"(?<![\w-])\.ai(?![\w-])", re.IGNORECASE)
+VOCABULARY = re.compile(r"Canonical[^\n]*\n\s*```\n(.*?)```", re.DOTALL)
 
 
 class Action:
@@ -128,12 +168,6 @@ def _classify(src, rel, state_dir, archive):
             return to_archive("differs from the <state_dir> copy", _diff(state_dst, src))
         return Action("refuse", src, state_dst, "collision: different <state_dir> copy exists")
 
-    if rel in DIFF_ONLY:
-        state_copy = _join(state_dir, rel)
-        if os.path.isfile(state_copy):
-            return to_archive(None, _diff(state_copy, src))
-        return to_archive(f"no <state_dir> copy of {rel}")
-
     return to_archive()
 
 
@@ -160,6 +194,249 @@ def build_plan(repo, state_dir, archive):
                 continue
             plan.append(_classify(full, rel, state_dir, archive))
     return plan
+
+
+# --- memory.md and decisions.md ----------------------------------------------
+
+
+def _squash(text):
+    return " ".join(text.split())
+
+
+def _read_utf8(path):
+    """The text of `path` with its newlines untouched, or None when there is no such file."""
+    if not os.path.isfile(path):
+        return None
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        return fh.read()
+
+
+def _memory_entries(text):
+    """The entry lines of a memory.md: after `## Entries`, else from the first `- ` line."""
+    lines = [line.rstrip() for line in text.lstrip("\ufeff").splitlines()]
+    marker = next((i for i, line in enumerate(lines) if line.strip() == "## Entries"), None)
+    if marker is not None:
+        start = marker + 1
+    else:
+        start = next((i for i, line in enumerate(lines) if line.startswith("- ")), len(lines))
+    return [line for line in lines[start:] if line.strip() and not line.startswith("#")]
+
+
+def _decision_blocks(text):
+    """`(blocks, stray)`: each `- Date:` block, and the lines of `## ` sections that have none.
+
+    A block ends at the next `- Date:` line or `## ` heading; the text above the first one is the
+    header.
+    """
+    blocks, stray = [], []
+    current, in_section = None, False
+    for line in text.lstrip("\ufeff").splitlines():
+        line = line.rstrip()
+        if DECISION_START.match(line):
+            current, in_section = [line], False
+            blocks.append(current)
+        elif line.startswith("## "):
+            current, in_section = None, True
+        elif current is not None:
+            current.append(line)
+        elif in_section and line:
+            stray.append(line)
+    return ["\n".join(block).rstrip() for block in blocks], stray
+
+
+def _decision_text(block):
+    """The value of a block's `- Decision:` field, wrapped lines joined; '' without one."""
+    value, inside = [], False
+    for line in block.splitlines():
+        field = DECISION_FIELD.match(line)
+        if field:
+            inside = field.group(1) == "Decision"
+            if inside:
+                value.append(line[field.end() :])
+        elif inside:
+            value.append(line)
+    return _squash(" ".join(value))
+
+
+def _memory_key(line):
+    match = MEMORY_LINE.match(line)
+    return (match.group(2).strip(), _squash(match.group(3))) if match else None
+
+
+def _retired_lines(ai, state_dir):
+    """`(retracted, superseded)`: squashed memory lines mapped to why, from both directories."""
+    retracted, superseded = {}, set()
+    for base in (ai, state_dir):
+        if not os.path.isdir(base):
+            continue
+        for name in sorted(os.listdir(base)):
+            path = os.path.join(base, name)
+            if not os.path.isfile(path) or _is_link(path):
+                continue
+            if name.startswith("memory-archive") and name.endswith(".md"):
+                superseded.update(
+                    _squash(line) for line in _read_text_lines(path) if line.startswith("- ")
+                )
+            elif name == "memory-retractions.jsonl":
+                for raw in _read_text_lines(path):
+                    try:
+                        record = json.loads(raw)
+                        retracted[_squash(record["line"])] = str(record.get("reason", ""))
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue  # comment, blank or malformed record
+    return retracted, superseded
+
+
+def _judge_memory(ai_text, state_text, ai, state_dir):
+    """`[(entry, reason)]` for every `.ai` memory line; reason None means carry it."""
+    retracted, superseded = _retired_lines(ai, state_dir)
+    known = {_memory_key(line.rstrip()) for line in state_text.splitlines()}
+    vocabulary = VOCABULARY.search(state_text.replace("\r\n", "\n"))
+    topics = set(vocabulary.group(1).split()) if vocabulary else None
+    seen, verdicts = set(), []
+    for line in _memory_entries(ai_text):
+        key = _memory_key(line)
+        flat = _squash(line)
+        if key is None:
+            reason = "not in the `- YYYY-MM-DD [topic] fact` format"
+        elif key in known:
+            reason = "already in <state_dir>"
+        elif key in seen:
+            reason = "repeated in the .ai file"
+        elif flat in retracted:
+            reason = f"retracted: {retracted[flat]}"
+        elif flat in superseded:
+            reason = "superseded: listed in a memory-archive"
+        elif DEAD_WORDS.search(line):
+            reason = "says it is superseded, retracted or obsolete"
+        elif RETIRED_LAYOUT.search(line):
+            reason = "describes the retired .ai layout"
+        elif topics is not None and key[0] not in topics:
+            reason = f"topic [{key[0]}] is outside the closed list"
+        else:
+            reason = None
+        if key is not None:
+            seen.add(key)
+        verdicts.append((line, reason))
+    return verdicts
+
+
+def _judge_decisions(ai_text, state_text):
+    """`[(block, reason)]` for every `.ai` decision; reason None means carry it."""
+    known = {_decision_text(block) for block in _decision_blocks(state_text)[0]}
+    blocks, stray = _decision_blocks(ai_text)
+    seen, verdicts = set(), []
+    for block in blocks:
+        decision = _decision_text(block)
+        if not DECISION_DATE.match(block) or not decision:
+            reason = "not a dated block with a `- Decision:` field"
+        elif decision in known:
+            reason = "already in <state_dir>"
+        elif decision in seen:
+            reason = "repeated in the .ai file"
+        elif any(line.startswith("- Superseded:") for line in block.splitlines()):
+            reason = "has a `- Superseded:` field"
+        elif DEAD_WORDS.search(decision):
+            reason = "says it is superseded, retracted or obsolete"
+        elif RETIRED_LAYOUT.search(block):
+            reason = "describes the retired .ai layout"
+        else:
+            reason = None
+        seen.add(decision)
+        verdicts.append((block, reason))
+    if stray:
+        verdicts.append((stray[0], f"{len(stray)} line(s) in sections with no `- Date:` block"))
+    return verdicts
+
+
+def evaluate(ai, state_dir):
+    """What each of `.ai`'s context files would give `<state_dir>`. Reads only.
+
+    Returns `(results, refusals)`, `results` being `[(name, verdicts)]`.
+    """
+    results, refusals = [], []
+    for name in CONTEXT_FILES:
+        src = os.path.join(ai, name)
+        dst = os.path.join(state_dir, name)
+        if not os.path.isfile(src) or _is_link(src):
+            continue  # absent, or already refused by the plan
+        if os.path.lexists(dst) and (_is_link(dst) or not os.path.isfile(dst)):
+            refusals.append(Action("refuse", src, dst, "<state_dir> copy is not a regular file"))
+            continue
+        try:
+            ai_text = _read_utf8(src)
+            state_text = _read_utf8(dst) or ""
+            if name == "memory.md":
+                verdicts = _judge_memory(ai_text, state_text, ai, state_dir)
+            else:
+                verdicts = _judge_decisions(ai_text, state_text)
+        except UnicodeDecodeError:
+            refusals.append(Action("refuse", src, dst, "not valid UTF-8"))
+            continue
+        results.append((name, verdicts))
+    return results, refusals
+
+
+def report_lines(results):
+    """The owner's short list: one line per entry, carried or not and why."""
+    lines = []
+    for name, verdicts in results:
+        carried = sum(1 for _entry, reason in verdicts if reason is None)
+        lines.append(f"{name}: {carried} carried over, {len(verdicts) - carried} not carried")
+        for entry, reason in verdicts:
+            if name == "decisions.md" and entry.startswith("- Date:"):
+                date = entry.splitlines()[0][len("- Date:") :].strip()
+                entry = f"{date} {_decision_text(entry)}"
+            short = entry if len(entry) <= 110 else entry[:107] + "..."
+            if reason is None:
+                lines.append(f"  carry: {short}")
+            else:
+                lines.append(f"  not carried [{reason}]: {short}")
+    return lines
+
+
+def append_entries(state_dir, results):
+    """Append the carried entries to the `<state_dir>` files; existing bytes stay as they are."""
+    for name, verdicts in results:
+        carried = [entry for entry, reason in verdicts if reason is None]
+        if not carried:
+            continue
+        path = os.path.join(state_dir, name)
+        old = _read_utf8(path)
+        if old is None:
+            old = SEEDS[name]
+        newline = "\r\n" if "\r\n" in old else "\n"
+        if not old.endswith("\n"):
+            old += newline
+        if name == "decisions.md":
+            added = "".join(newline + block.replace("\n", newline) + newline for block in carried)
+        else:
+            if old.rstrip().endswith("## Entries"):
+                old += newline
+            added = "".join(line + newline for line in carried)
+        os.makedirs(state_dir, exist_ok=True)
+        temp = f"{path}.{os.getpid()}.tmp"
+        with open(temp, "x", encoding="utf-8", newline="") as fh:
+            fh.write(old + added)
+        os.replace(temp, path)
+
+
+def save_report(archive, lines):
+    """Keep the list beside the archived files, under a name that is still free."""
+    os.makedirs(archive, exist_ok=True)
+    number = 0
+    while True:
+        suffix = f".{number}" if number else ""
+        path = os.path.join(archive, f"{REPORT_NAME}{suffix}.txt")
+        try:
+            with open(path, "x", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+            return path
+        except FileExistsError:
+            number += 1
+
+
+# --- applying ----------------------------------------------------------------
 
 
 class PartialApply(Exception):
@@ -222,6 +499,9 @@ def _default_archive():
 
 
 def main(argv):
+    # Entries are free text; a console that cannot encode a character must not stop the run.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     default_repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     parser.add_argument("--repo", default=default_repo)
@@ -258,12 +538,17 @@ def main(argv):
             return 1
 
     plan = build_plan(repo, state_dir, archive)
+    results, refusals = evaluate(ai, state_dir)
+    shown = plan + refusals
     counts = {"move": 0, "archive": 0, "refuse": 0}
-    for action in plan:
+    for action in shown:
         counts[action.verb] += 1
         print(action.line())
         for line in action.diff:
             print(line)
+    report = report_lines(results)
+    for line in report:
+        print(line)
     print(f"{counts['move']} move, {counts['archive']} archive, {counts['refuse']} refuse")
 
     if counts["refuse"]:
@@ -272,6 +557,15 @@ def main(argv):
     if not args.apply:
         print(DRY_RUN_LAST)
         return 0
+
+    # Entries and their list go first: after a partial move, a re-run finds them already there.
+    try:
+        if results:
+            print(f"carry-over list saved to {save_report(archive, report)}")
+            append_entries(state_dir, results)
+    except OSError as exc:
+        print(f"apply stopped before any move: {exc}")
+        return 1
 
     try:
         left = apply(plan, ai)

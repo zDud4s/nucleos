@@ -47,7 +47,7 @@ pub(super) async fn verify_resolution(
     .await?;
     // Non-zero here is `--check` reporting, not git failing: it exits 2 when it finds markers or
     // whitespace errors. The tail is what says which, and it goes in the row.
-    if !markers.succeeded() && markers.output_tail.contains("conflict marker") {
+    if !markers.succeeded() && !conflict_marker_lines(&markers.output_tail).is_empty() {
         return Err(Outcome::Escalated {
             reason: format!(
                 "{source} still has conflict markers committed in it, so the resolution was left \
@@ -58,6 +58,20 @@ pub(super) async fn verify_resolution(
         });
     }
     Ok(())
+}
+
+/// The `file:line` of every leftover conflict marker that `git diff --check` reported, in order.
+///
+/// `--check` prints `<file>:<line>: leftover conflict marker` and then the offending line; the
+/// whitespace errors it also reports are not markers and are left out. Shared by
+/// `verify_resolution` (at publication) and the resolver's pre-gate check (`resolver::premark`).
+pub fn conflict_marker_lines(check_output: &str) -> Vec<String> {
+    check_output
+        .lines()
+        .filter_map(|line| line.split_once(": leftover conflict marker"))
+        .map(|(location, _)| location.trim().to_owned())
+        .filter(|location| !location.is_empty())
+        .collect()
 }
 
 /// How many of the incoming branch's files are examined for lost work before the record says it

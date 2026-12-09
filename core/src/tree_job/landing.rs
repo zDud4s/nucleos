@@ -350,7 +350,21 @@ pub async fn gate_branch(
         .get_mut(branch)
         .ok_or_else(|| LandingError::UnknownBranch(branch.to_owned()))?;
     let result = apply_gate_verdict(held, &verdict)?;
+    let gate_index = held.gates.len().saturating_sub(1);
+    let gate_entry = held.gates.last().cloned();
+    let gate_node = held.node_id.clone();
     persist(&executor.pool, job).await?;
+    if let Some(entry) = gate_entry {
+        super::journal_facts::gate(
+            &executor.pool,
+            &job.id,
+            branch,
+            gate_node.as_deref(),
+            gate_index,
+            &entry,
+        )
+        .await;
+    }
     Ok(result)
 }
 
@@ -793,6 +807,8 @@ pub async fn settle_merge(
             let recovered_node = held.node_id.clone();
             let recovered_worktree = held.worktree.clone();
             persist(pool, job).await?;
+            super::journal_facts::merge(pool, &job.id, branch, recovered_node.as_deref(), &sha)
+                .await;
             // A branch that failed a verification and then passed one is a lesson; fail open.
             if let (Some(node_id), Some(worktree)) = (recovered_node, recovered_worktree)
                 && let Err(error) =
@@ -874,6 +890,8 @@ pub async fn land_job(
         Ok(id) => {
             job.manifest.extra.insert("land_id".to_owned(), json!(id));
             job.manifest.extra.remove("land_refusal");
+            // An earlier request's failure is not this one's.
+            job.manifest.extra.remove("land_failure");
             persist(pool, job).await?;
             Ok(id)
         }

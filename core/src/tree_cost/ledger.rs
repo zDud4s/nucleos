@@ -26,6 +26,30 @@ pub struct TreeCost {
     pub cache_creation_tokens: i64,
 }
 
+/// `(runs, measured_usd, unmeasured_runs)` of the tree job `job_id`, or `None` when it has no run.
+/// The root id is read first and bound as a plain parameter: with `root_id = (SELECT ...)` in the
+/// `WHERE`, SQLite may not push the filter into the view's aggregate over a UNION, and then
+/// aggregates every run of every tree on each call.
+pub async fn root_run_totals(
+    pool: &SqlitePool,
+    job_id: &str,
+) -> sqlx::Result<Option<(i64, Option<f64>, i64)>> {
+    let root: Option<String> =
+        sqlx::query_scalar("SELECT root_node_id FROM tree_jobs WHERE id = ?1")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(root) = root else {
+        return Ok(None);
+    };
+    sqlx::query_as(
+        "SELECT runs, measured_usd, unmeasured_runs FROM tree_run_costs WHERE root_id = ?1",
+    )
+    .bind(root)
+    .fetch_optional(pool)
+    .await
+}
+
 /// The cost of the tree rooted at `root_id`. `now` closes the duration of a run still open. A root
 /// with no run has no row in the view, and costs nothing.
 pub async fn tree_cost(

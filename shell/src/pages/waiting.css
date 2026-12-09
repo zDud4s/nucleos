@@ -12,7 +12,9 @@
  * define — they arrive with a primitive imported from `../ui`, which is where
  * their recipe and their argument both live.
  *
- * The page is one column of sections and not a grid. A decision queue is read top to
+ * `/waiting` is a grid of short summaries (`.waiting-compact-grid`), each capped at a few
+ * lines so every queue, git included, fits on one screen. A queue in full (`/waiting/$queue`)
+ * is one column of sections and not a grid. A decision queue is read top to
  * bottom in the order the design put the sections in, and a two-column layout
  * would put half the decisions where a person scanning downwards never looks. The two
  * columns are *inside* an item: the decision on the left, what it is decided with on the right
@@ -50,61 +52,133 @@
 }
 
 /**
- * The map under the header: what kind of thing is waiting, as a line of jump links.
- *
- * The header closes with a rule and a gap, and this belongs to the header, so it is pulled up
- * under the rule and gives back the page's usual gap below. Muted, with the count a step up: the
- * numbers are what the line is read for, and the words only say what they count.
- * Links without the accent, as the other in-page navigation is: a row of cyan under the one amber
- * count would be a second thing asking for attention, and this only points.
+ * `/waiting`: every queue as a short summary, in a grid, so every queue (the git queue too) is on
+ * the first screen. A grid is right here and wrong for the cards on the queue page: nothing is
+ * decided in a summary, it only says what is waiting and where to decide it.
  */
-.waiting-index {
-  margin: calc(-1 * var(--space-3)) 0 var(--space-4);
+.waiting-compact-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(22rem, 1fr));
+  gap: var(--space-4);
+  margin-bottom: var(--space-4);
 }
 
-.waiting-index-list {
+.waiting-compact-grid:empty {
+  display: none;
+}
+
+.waiting-compact {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.waiting-compact-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
   margin: 0;
-  padding: 0;
-  list-style: none;
-  font-size: var(--text-sm);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
 }
 
-/* The separator is decoration, so it is given an empty alternative where `content` accepts one;
-   the first declaration is for engines that do not. */
-.waiting-index-list > li + li::before {
-  content: "·";
-  content: "·" / "";
-  padding-inline: var(--space-2);
-  color: var(--text-faint);
-}
-
-.waiting-index-link {
+.waiting-compact-title {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-1);
-  /* The line is small type, and a link in it is not allowed to be a small target. */
+  gap: var(--space-2);
   min-height: var(--hit-min);
   border-radius: var(--radius-sm);
-  color: var(--text-muted);
+  color: var(--text);
   text-decoration: none;
 }
 
-.waiting-index-link:hover {
-  color: var(--text);
+.waiting-compact-title:hover {
   text-decoration: underline;
 }
 
-.waiting-index-link:focus-visible {
+.waiting-compact-count {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.waiting-compact-note {
+  font-size: var(--text-xs);
+  font-weight: normal;
+  color: var(--text-faint);
+}
+
+.waiting-compact-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* One line per item: the label gives way first, the action never. */
+.waiting-compact-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  font-size: var(--text-sm);
+}
+
+.waiting-compact-label {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.waiting-compact-value {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.waiting-compact-row > .ui-reading-time {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+}
+
+.waiting-compact-open,
+.waiting-compact-all {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--hit-min);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+}
+
+.waiting-compact-all {
+  align-self: flex-start;
+  color: var(--text-muted);
+}
+
+.waiting-compact-title:focus-visible,
+.waiting-compact-open:focus-visible,
+.waiting-compact-all:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
-.waiting-index-count {
-  color: var(--text);
-  font-weight: var(--weight-medium);
-  font-variant-numeric: tabular-nums;
+/* `/waiting/$queue`: the filters, between the queue's header and its cards. */
+.waiting-filters {
+  margin: 0 0 var(--space-4);
 }
 
 /**
@@ -381,14 +455,6 @@
   margin: 0;
   font-size: var(--text-sm);
   color: var(--text);
-  overflow-wrap: anywhere;
-}
-
-.waiting-git-conflicts ul {
-  margin: var(--space-1) 0 0;
-  padding-left: var(--space-2);
-  list-style: none;
-  font-size: var(--text-xs);
   overflow-wrap: anywhere;
 }
 
@@ -946,34 +1012,6 @@
 
 /* ============================================================ B2: instrument == */
 
-/* The map under the header: short pills of one width, a hairline each, no sentence. */
-.waiting-index {
-  margin: 0 0 var(--space-5);
-}
-
-.waiting-index-list {
-  gap: var(--space-2);
-}
-
-.waiting-index-list > li + li::before {
-  content: none;
-}
-
-.waiting-index-link {
-  justify-content: center;
-  min-width: 10.5rem;
-  padding: 0 var(--space-3);
-  border: var(--hairline) solid var(--border);
-  border-radius: var(--radius-pill);
-  font-size: var(--text-xs);
-  white-space: nowrap;
-}
-
-.waiting-index-link:hover {
-  border-color: var(--border-strong);
-  text-decoration: none;
-}
-
 /* Air between the sections, and calmer rows. */
 .waiting-sections {
   gap: var(--space-6);
@@ -1105,4 +1143,143 @@
 
 .waiting-item-context .waiting-provenance-head {
   white-space: nowrap;
+}
+
+/* ============================================================ bounded height == */
+
+/* Nothing on this page grows without limit: past its cap a list or a well scrolls inside itself. */
+.waiting-queue .ui-rows {
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.waiting-git-group > .ui-section > .ui-rows {
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.waiting-queue .ui-rows > * {
+  flex-shrink: 0;
+}
+
+.waiting-input,
+.waiting-payload-raw,
+.waiting-provenance-list,
+.waiting-paths,
+.waiting-addresses,
+.waiting-segments,
+.waiting-culprit-segment,
+.waiting-reasoning-block {
+  max-height: 16rem;
+  overflow-y: auto;
+}
+
+/* ---------------------------------------------------------------- decisions -- */
+
+.waiting-decisions-filters {
+  display: flex;
+  gap: var(--space-3);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.waiting-decisions-filters > * {
+  flex-shrink: 0;
+}
+
+.waiting-decisions-group {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding-block: var(--space-1);
+  border-bottom: var(--hairline) solid var(--border);
+}
+
+.waiting-decisions-toggle {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.waiting-decision {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.waiting-decision-notice {
+  opacity: 0.6;
+}
+
+.waiting-decision-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.waiting-decision-question,
+.waiting-decision-text {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  color: var(--text);
+  text-align: left;
+}
+
+.waiting-decision-question {
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+.waiting-decision-age {
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.waiting-decision-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: var(--space-1);
+}
+
+.waiting-decision-actions .ui-button {
+  font-size: var(--text-xs);
+}
+
+.waiting-decision-full {
+  max-height: 12rem;
+  margin: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.waiting-decision-answer {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+.waiting-decision-answer textarea {
+  flex: 1;
+  min-width: 0;
+  max-height: 12rem;
+  font-size: var(--text-sm);
+}
+
+.waiting-decisions-failed {
+  max-height: 8rem;
+  overflow-y: auto;
 }

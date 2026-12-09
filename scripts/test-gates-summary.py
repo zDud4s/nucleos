@@ -68,19 +68,28 @@ def drive(steps: str, workdir: Path, keep_going: bool = True) -> tuple[int, str]
     scratch = workdir / "tmp"
     scratch.mkdir()
     script = 'source "$1"\n' + steps + "\nprint_summary\n"
-    done = subprocess.run(
-        [BASH, "-c", script, "test-gates-summary", GATES.as_posix()],
-        cwd=workdir,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=dict(os.environ, NUCLEOS_DEV_HOME=(workdir / "dev").as_posix(), TMPDIR=scratch.as_posix(),
-                 NUCLEOS_GATE_KEEP_GOING="1" if keep_going else "0"),
-        # Only a hung bash should hit this. Each drive forks bash, tee, tail and awk per step, and
-        # Git-for-Windows fork emulation under a loaded gate machine stretched 120s into a
-        # TimeoutExpired on steps that finish in a second when idle; there is no event to wait on
-        # for a subprocess, so the bound is wide rather than tight.
-        timeout=int(os.environ.get("GATES_SUMMARY_TIMEOUT", "600")),
-    )
+    try:
+        done = subprocess.run(
+            [BASH, "-c", script, "test-gates-summary", GATES.as_posix()],
+            cwd=workdir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=dict(os.environ, NUCLEOS_DEV_HOME=(workdir / "dev").as_posix(), TMPDIR=scratch.as_posix(),
+                     NUCLEOS_GATE_KEEP_GOING="1" if keep_going else "0"),
+            # Only a hung bash should hit this. Each drive forks bash, tee, tail and awk per step,
+            # and Git-for-Windows fork emulation is slow on a loaded gate machine; there is no event
+            # to wait on for a subprocess, so the bound is wide rather than tight. A fake step must
+            # not fork per line of its output: that cost grows with the load.
+            timeout=int(os.environ.get("GATES_SUMMARY_TIMEOUT", "600")),
+        )
+    except subprocess.TimeoutExpired as expired:
+        # The verdict line comes last: the gate's summary keeps only a red step's last lines.
+        partial = (expired.output or b"").decode("utf-8", errors="replace")[-600:]
+        labels = ", ".join(re.findall(r'run "([^"]+)"', steps))
+        raise AssertionError(
+            f"partial output of the hung drive:\n{partial}\n"
+            f"drive timed out after {expired.timeout}s, running: {labels}"
+        ) from None
     left = list(scratch.iterdir())
     assert not left, f"captures left behind in TMPDIR: {left}"
     return done.returncode, done.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
@@ -146,10 +155,12 @@ def test_a_red_steps_own_lines_follow_its_name() -> None:
 
 def test_three_red_steps_fit_well_inside_the_daemons_tail() -> None:
     # Long lines on purpose: 300 bytes each, so the width cut and the per-step budget both bind.
-    steps = "\n".join(
+    # The padding is built once, by the builtin: a `$(...)` per line is 900 forks.
+    padding = "printf -v xs 'x%.0s' {1..280}\nprintf -v ys 'y%.0s' {1..280}\n"
+    steps = padding + "\n".join(
         f"""step_{name}() {{
-  for ((i = 1; i <= 300; i++)); do printf '{name} line %04d %s\\n' "$i" "$(printf 'x%.0s' {{1..280}})"; done
-  printf '{name} final %s\\n' "$(printf 'y%.0s' {{1..280}})"
+  for ((i = 1; i <= 300; i++)); do printf '{name} line %04d %s\\n' "$i" "$xs"; done
+  printf '{name} final %s\\n' "$ys"
   return 1
 }}
 run "fake: {name}" . step_{name}"""
@@ -174,6 +185,32 @@ run "fake: {name}" . step_{name}"""
     for name in ("fmt", "clippy", "test"):
         assert f"  fake: {name}\n" in tail, f"fake: {name} is not in the last {TAIL} bytes"
         assert f"      {name} final y" in tail, f"fake: {name}'s last line is not in the last {TAIL} bytes"
+
+
+def test_failing_test_names_survive_a_long_tail() -> None:
+    # Ticket #667: `node --test` prints the failing names far above the kept tail.
+    steps = r"""
+nodetest() {
+  echo "✖ parses refs (1.2ms)"
+  echo "not ok 2 - TAP style failure"
+  for ((i = 1; i <= 300; i++)); do echo "ok filler $i"; done
+  echo "✖ failing tests:"
+  echo "✖ parses refs (1.2ms)"
+  echo "fail 2"
+  return 1
+}
+run "site: test" . nodetest
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        status, output = drive(steps, Path(tmp))
+    assert status == 1, (status, output[-2000:])
+    evidence = summary_blocks(output)["site: test"]
+    assert evidence[0] == "✖ parses refs", evidence
+    assert evidence[1] == "not ok TAP style failure", evidence
+    assert evidence.count("✖ parses refs") == 1 and "✖ failing tests:" in evidence[2:], evidence
+    assert "✖ parses refs (1.2ms)" in evidence[2:], evidence  # the tail itself is untouched
+    assert evidence[-1] == "fail 2" and len(evidence) <= 12, evidence
+    assert sum(len(line) + 7 for line in evidence) <= 800, evidence
 
 
 def test_a_green_run_says_so_and_exits_zero() -> None:
@@ -335,13 +372,82 @@ def test_any_other_red_is_not_retried() -> None:
     assert (status, calls) == (0, 1), (status, calls, output[-2000:])
 
 
+SPAWN = ("        START [   0.000s] nucleos-daemon::bin/nucleos-core a::b\n"
+         "     EXECFAIL [   0.001s] nucleos-daemon::bin/nucleos-core a::b\n"
+         "  error: error spawning child process\n"
+         "    caused by: The system cannot find the file specified. (os error 2)\n")
+
+
+def nextest_report(body: str = SPAWN, summary: str = "Summary [  9.0s] 15228 tests run: 14089 passed, "
+                   "30 exec failed, 1109 not run") -> str:
+    return "Starting 15228 tests\n" + body + "\n------------\n" + summary + "\nerror: test run failed\n"
+
+
+def drive_step(label: str, runs: list[tuple[int, str]]) -> tuple[int, str, int]:
+    steps = f"""suite() {{
+  echo x >> calls
+  n="$(grep -c x calls)"
+  cat "out$n"
+  return "$(cat "status$n")"
+}}
+run "{label}" . suite
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        for n, (code, text) in enumerate(runs, 1):
+            (Path(tmp) / f"out{n}").write_bytes(text.encode("utf-8"))
+            (Path(tmp) / f"status{n}").write_bytes(str(code).encode())
+        status, output = drive(steps, Path(tmp))
+        calls = len((Path(tmp) / "calls").read_text().split())
+    return status, output, calls
+
+
+def test_vanished_test_executables_alone_are_retried_once_with_a_diagnosis() -> None:
+    green = (0, "suite passed\n")
+    for label in ("core: test", "core: invariants"):
+        status, output, calls = drive_step(label, [(100, nextest_report()), green])
+        assert (status, calls) == (0, 2), (label, status, calls, output[-2000:])
+        assert "\ndiagnosis: target dir: " in output and "\nretry " + label + ": " in output, output[-2000:]
+        assert "this verdict is from a retry" in output, output[-1000:]
+    red = (100, nextest_report())
+    status, output, calls = drive_step("core: test", [red, red])
+    assert (status, calls) == (1, 2), (status, calls, output[-2000:])
+    status, output, calls = drive_step("core: test", [red, (75, "queue timeout\n")])
+    assert (status, calls) == (75, 2), (status, calls, output[-2000:])
+
+
+def test_any_other_nextest_red_is_not_retried() -> None:
+    fail = "        FAIL [   0.1s] nucleos-daemon::bin/nucleos-core a::c\n"
+    cases = {
+        "a failed test beside the spawn errors": nextest_report(SPAWN + fail, "Summary [ 9s] 5 tests run: 3 passed, 1 failed, 1 exec failed"),
+        "a failed test hidden from the summary": nextest_report(SPAWN + fail),
+        "a timeout": nextest_report(SPAWN + "     TIMEOUT [  60s] x::y\n"),
+        "another os error": nextest_report(SPAWN.replace("(os error 2)", "(os error 5)")),
+        "an os error 5 beside an os error 2": nextest_report(SPAWN + "caused by: Access is denied. (os error 5)\n"),
+        "no spawn error": nextest_report("     FAIL [ 1s] x::y\n"),
+        "no summary": "Starting 3 tests\n" + SPAWN,
+        "a summary with no exec failures": nextest_report(summary="Summary [ 1s] 3 tests run: 3 passed"),
+        "a compile error": nextest_report(SPAWN + "error[E0432]: unresolved import\n"),
+        "a different step": nextest_report(),
+    }
+    for name, text in cases.items():
+        label = "core: clippy" if name == "a different step" else "core: test"
+        status, output, calls = drive_step(label, [(100, text), (0, "must not run\n")])
+        assert calls == 1, (name, status, calls, output[-2000:])
+        assert status != 0 and "\nretry " not in output, (name, output[-2000:])
+    status, output, calls = drive_step("core: test", [(0, nextest_report()), (1, "must not run\n")])
+    assert (status, calls) == (0, 1), (status, calls, output[-2000:])
+
+
 test_start_timeouts_alone_are_retried_once_and_the_retry_decides()
 test_any_other_red_is_not_retried()
+test_vanished_test_executables_alone_are_retried_once_with_a_diagnosis()
+test_any_other_nextest_red_is_not_retried()
 test_a_broker_queue_timeout_exits_75_unless_a_step_really_failed()
 test_a_red_step_keeps_its_full_log()
 test_old_logs_are_pruned_to_forty()
 test_a_red_steps_own_lines_follow_its_name()
 test_the_gate_stops_at_its_first_red_step()
 test_three_red_steps_fit_well_inside_the_daemons_tail()
+test_failing_test_names_survive_a_long_tail()
 test_a_green_run_says_so_and_exits_zero()
 print("gates summary: ok")

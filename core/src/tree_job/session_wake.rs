@@ -175,21 +175,25 @@ pub async fn enqueue(
         }
     };
     let at = stamp(now);
-    let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO session_wakes
-            (tree_id, event, event_key, session_id, project_id, message, state, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(tree_id)
-    .bind(event.as_str())
-    .bind(event_key)
-    .bind(session_id)
-    .bind(project_id)
-    .bind(text)
-    .bind(state)
-    .bind(&at)
-    .bind(&at)
-    .execute(pool)
+    // Safe to retry: one statement, and `OR IGNORE` keeps one row per `(tree, event key)`.
+    let inserted = crate::storage::retry_write(|| {
+        sqlx::query(
+            "INSERT OR IGNORE INTO session_wakes
+                (tree_id, event, event_key, session_id, project_id, message, state, created_at,
+                 updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(tree_id)
+        .bind(event.as_str())
+        .bind(event_key)
+        .bind(session_id)
+        .bind(project_id)
+        .bind(text)
+        .bind(state)
+        .bind(&at)
+        .bind(&at)
+        .execute(pool)
+    })
     .await?;
     if inserted.rows_affected() == 0 {
         return Ok(Enqueued::Duplicate);
@@ -282,7 +286,7 @@ fn clip(text: &str, max: usize) -> String {
 pub async fn scan(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<usize> {
     let mut written = 0;
     let finished: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM tree_jobs WHERE state = ? ORDER BY updated_at DESC LIMIT 50",
+        "SELECT id FROM tree_jobs WHERE state = ? ORDER BY updated_at DESC, id DESC LIMIT 50",
     )
     .bind(JOB_TERMINAL_STATE)
     .fetch_all(pool)
@@ -317,7 +321,7 @@ pub async fn scan(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<usize> 
         "SELECT d.id, d.tree_id, d.node_id, d.question, d.at FROM decisions d
            JOIN tree_jobs t ON t.id = d.tree_id
           WHERE d.status = ? AND t.state != ?
-          ORDER BY d.at DESC LIMIT 50",
+          ORDER BY d.at DESC, d.id DESC LIMIT 50",
     )
     .bind(STATUS_OPEN)
     .bind(JOB_TERMINAL_STATE)
@@ -426,19 +430,24 @@ async fn settle_row(
     count_attempt: bool,
     next_at: &str,
 ) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE session_wakes
-            SET state = ?, last_error = COALESCE(?, last_error), attempts = attempts + ?,
-                next_at = ?, updated_at = ?
-          WHERE id = ?",
-    )
-    .bind(state)
-    .bind(error)
-    .bind(i64::from(count_attempt))
-    .bind(next_at)
-    .bind(stamp(Utc::now()))
-    .bind(id)
-    .execute(pool)
+    // A lost outcome leaves the row `pending`, and a delivered message is then sent again. Safe to
+    // retry: one statement, and a busy one was not applied, so the attempt is counted once.
+    use crate::storage::{SETTLE_ATTEMPTS, SETTLE_PAUSE, is_busy, retry_busy};
+    retry_busy(SETTLE_ATTEMPTS, SETTLE_PAUSE, is_busy, || {
+        sqlx::query(
+            "UPDATE session_wakes
+                SET state = ?, last_error = COALESCE(?, last_error), attempts = attempts + ?,
+                    next_at = ?, updated_at = ?
+              WHERE id = ?",
+        )
+        .bind(state)
+        .bind(error)
+        .bind(i64::from(count_attempt))
+        .bind(next_at)
+        .bind(stamp(Utc::now()))
+        .bind(id)
+        .execute(pool)
+    })
     .await?;
     Ok(())
 }
@@ -658,7 +667,9 @@ mod tests {
 
         scan(&pool, at()).await.unwrap();
 
-        let keys: Vec<String> = rows(&pool).await.into_iter().map(|r| r.1).collect();
+        // scan order between trees with equal `updated_at` is unspecified
+        let mut keys: Vec<String> = rows(&pool).await.into_iter().map(|r| r.1).collect();
+        keys.sort();
         assert_eq!(keys, ["abandoned", "held"]);
     }
 

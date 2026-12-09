@@ -195,14 +195,9 @@ async fn tree_json(
             })
         });
 
-    let cost: Option<(i64, Option<f64>, i64)> = sqlx::query_as(
-        "SELECT runs, measured_usd, unmeasured_runs FROM tree_run_costs \
-         WHERE root_id = (SELECT root_node_id FROM tree_jobs WHERE id = ?1)",
-    )
-    .bind(&job.id)
-    .fetch_optional(pool)
-    .await?;
-    let (runs, usd, unmeasured) = cost.unwrap_or((0, None, 0));
+    let (runs, usd, unmeasured) = crate::tree_cost::ledger::root_run_totals(pool, &job.id)
+        .await?
+        .unwrap_or((0, None, 0));
 
     let mut branches = Vec::new();
     for (name, branch) in job.branches() {

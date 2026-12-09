@@ -43,6 +43,9 @@ struct Fake {
     submitted: Mutex<Vec<i64>>,
     /// What `inherited` answers for a red: the base's incident, when the base has the same red.
     inherited: Mutex<Option<String>>,
+    afresh: Mutex<Option<String>>,
+    /// The `force` of each submission, in order.
+    forced: Mutex<Vec<bool>>,
 }
 
 impl Fake {
@@ -71,7 +74,15 @@ impl GateIo for Fake {
     async fn inherited(&self, _ticket: &Ticket) -> Option<String> {
         self.inherited.lock().unwrap().clone()
     }
-    async fn submit(&self) -> Result<i64, String> {
+    async fn afresh_head(&self) -> Result<Option<String>, String> {
+        Ok(self.afresh.lock().unwrap().clone())
+    }
+    async fn remember_afresh(&self, head: Option<String>) -> Result<(), String> {
+        *self.afresh.lock().unwrap() = head;
+        Ok(())
+    }
+    async fn submit(&self, force: bool) -> Result<i64, String> {
+        self.forced.lock().unwrap().push(force);
         let id = 100 + self.submits() as i64;
         self.submitted.lock().unwrap().push(id);
         self.set(ticket(id, false, None));
@@ -394,8 +405,14 @@ async fn a_ticket_seen_ending_without_measuring_is_forgotten() {
         async fn inherited(&self, ticket: &Ticket) -> Option<String> {
             self.0.inherited(ticket).await
         }
-        async fn submit(&self) -> Result<i64, String> {
-            self.0.submit().await
+        async fn submit(&self, force: bool) -> Result<i64, String> {
+            self.0.submit(force).await
+        }
+        async fn afresh_head(&self) -> Result<Option<String>, String> {
+            self.0.afresh_head().await
+        }
+        async fn remember_afresh(&self, head: Option<String>) -> Result<(), String> {
+            self.0.remember_afresh(head).await
         }
     }
     let fake = EndsAtOnce(Fake::default());
@@ -428,6 +445,63 @@ async fn a_regate_of_the_same_red_head_measures_again() {
         "a fresh unit is only waited on: {again:?}"
     );
     assert_eq!(fake.submits(), 2, "a fresh ticket was requested");
+    assert_eq!(
+        *fake.forced.lock().unwrap(),
+        [false, true],
+        "an unforced re-gate would be answered by the red already ended at this fingerprint"
+    );
+}
+
+/// Gates `h1`, ends its ticket with `ended`, reads it, gates `next`, and answers the `force` of
+/// every submission.
+async fn forced_after(ended: Ticket, next: &str) -> Vec<bool> {
+    let fake = Fake::default();
+    assert!(gate_at_head(&fake, "h1", WAIT).await.is_err());
+    fake.set(ended);
+    let _ = gate_at_head(&fake, "h1", WAIT).await;
+    *fake.stored.lock().unwrap() = None;
+    let _ = gate_at_head(&fake, next, WAIT).await;
+    fake.forced.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn only_a_regate_of_the_red_head_is_forced() {
+    let red = ticket(100, true, Some("failed"));
+    assert_eq!(forced_after(red, "h2").await, [false, false]);
+    let green = ticket(100, true, Some("passed"));
+    assert_eq!(forced_after(green, "h1").await, [false, false]);
+}
+
+#[tokio::test]
+async fn a_regate_after_a_time_ceiling_hit_is_forced() {
+    let mut cut = ticket(100, true, Some("errored"));
+    let mut unit = failed_unit("core", None, None);
+    unit.status = "errored".to_owned();
+    unit.output_tail = Some("out\n[timed out after 1800s]".to_owned());
+    cut.units = vec![unit];
+    // The call that finds it ended submits the replacement at once.
+    assert_eq!(forced_after(cut, "h1").await, [false, true, true]);
+    // An end the queue would not replay changes nothing.
+    let errored = ticket(100, true, Some("errored"));
+    assert_eq!(forced_after(errored, "h1").await, [false, false, false]);
+}
+
+#[tokio::test]
+async fn the_red_mark_survives_an_unmeasured_forced_run_and_a_green_clears_it() {
+    let fake = Fake::default();
+    assert!(gate_at_head(&fake, "h1", WAIT).await.is_err());
+    fake.set(ticket(100, true, Some("failed")));
+    assert!(gate_at_head(&fake, "h1", WAIT).await.is_ok());
+    assert!(gate_at_head(&fake, "h1", WAIT).await.is_err());
+    fake.set(ticket(101, true, Some("errored")));
+    assert!(gate_at_head(&fake, "h1", WAIT).await.is_err());
+    assert_eq!(*fake.forced.lock().unwrap(), [false, true, true]);
+    fake.set(ticket(102, true, Some("passed")));
+    assert_eq!(
+        gate_at_head(&fake, "h1", WAIT).await,
+        Ok(GateVerdict::Green)
+    );
+    assert_eq!(*fake.afresh.lock().unwrap(), None);
 }
 
 #[tokio::test]

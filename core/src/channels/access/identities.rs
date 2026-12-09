@@ -195,7 +195,9 @@ type DoomedRow = (String, i64, Option<String>);
 /// with its row (`home_cleared`); then revoke what is no longer allowed: pending or leased actions
 /// (`outbox::revoke_unallowed`) and unused button tokens (`tokens::purge_unallowed`) of
 /// conversations no longer covered by a remaining row, by the yaml `projects`, or (the outbox has
-/// no `parent` column) by a deleted thread whose parent is still paired.
+/// no `parent` column) by a deleted thread whose parent is still paired. Category topics (the yaml
+/// `topics` and the `channel_topics` refs) stay allowed while their chat, the part before the
+/// first `:`, or the ref itself is still paired.
 /// Removing the last identity is allowed.
 pub async fn forget(
     state: &AppState,
@@ -249,11 +251,33 @@ pub async fn forget(
             .fetch_all(&mut *tx)
             .await
             .map_err(ForgetError::Db)?;
-    let projects: Vec<String> = state
+    let (projects, configured_topics): (Vec<String>, Vec<String>) = state
         .channels
         .config(channel)
-        .map(|config| config.projects.into_values().collect())
+        .map(|config| {
+            (
+                config.projects.into_values().collect(),
+                config.topics.into_values().collect(),
+            )
+        })
         .unwrap_or_default();
+    let created_topics: Vec<String> = sqlx::query_scalar(
+        "SELECT conversation_ref FROM channel_topics \
+         WHERE channel = ? AND conversation_ref IS NOT NULL",
+    )
+    .bind(channel)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(ForgetError::Db)?;
+    // A category topic lives as long as its chat is paired.
+    let paired_topics = configured_topics
+        .iter()
+        .chain(&created_topics)
+        .map(String::as_str)
+        .filter(|topic| {
+            let chat = topic.split_once(':').map_or(*topic, |(chat, _)| chat);
+            remaining.iter().any(|kept| kept == chat || kept == topic)
+        });
     // Deleted refs whose parent is still paired stay allowed.
     let still_covered = doomed.iter().filter_map(|(reference, _, parent)| {
         parent
@@ -265,6 +289,7 @@ pub async fn forget(
         .iter()
         .map(String::as_str)
         .chain(still_covered)
+        .chain(paired_topics)
         .collect();
     outbox::revoke_unallowed(&mut tx, channel, &allowed, now)
         .await
@@ -755,6 +780,66 @@ mod tests {
         // With the parent gone as well nothing covers the thread any more.
         forget(&st, "telegram", "1", None).await.unwrap();
         assert_eq!(outbox_state(pool, thread).await.0, "failed");
+        assert_eq!(token_count(pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn forget_keeps_category_topics_only_while_their_chat_is_paired() {
+        let st = state().await;
+        let pool = &st.pool;
+        seed(
+            pool,
+            "1",
+            None,
+            "g1",
+            "group",
+            None,
+            false,
+            "2026-10-12T09:00:00Z",
+        )
+        .await;
+        seed(
+            pool,
+            "2",
+            None,
+            "c2",
+            "private",
+            None,
+            false,
+            "2026-10-12T09:02:00Z",
+        )
+        .await;
+        let mut config = registry::ChannelConfig::default();
+        config
+            .topics
+            .insert("falhas".to_string(), "g1:3".to_string());
+        st.channels
+            .configs
+            .write()
+            .unwrap()
+            .insert("telegram", config);
+        sqlx::query(
+            "INSERT INTO channel_topics \
+             (channel, category, conversation_ref, name, state, created_at) \
+             VALUES ('telegram', 'trabalho', 'g1:4', 'x', 'active', '2026-10-12T09:00:00Z')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let manual = outbox_row(pool, "g1:3").await;
+        let created = outbox_row(pool, "g1:4").await;
+        token(pool, "t-manual", "g1:3").await;
+        token(pool, "t-created", "g1:4").await;
+
+        forget(&st, "telegram", "2", None).await.unwrap();
+        assert_eq!(outbox_state(pool, manual).await.0, "pending");
+        assert_eq!(outbox_state(pool, created).await.0, "pending");
+        assert_eq!(token_count(pool).await, 2);
+
+        forget(&st, "telegram", "1", None).await.unwrap();
+        let revoked = ("failed".to_string(), Some("revoked".to_string()));
+        assert_eq!(outbox_state(pool, manual).await, revoked);
+        assert_eq!(outbox_state(pool, created).await, revoked);
         assert_eq!(token_count(pool).await, 0);
     }
 

@@ -19,6 +19,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/decisions/accept-proposals",
+        purpose: "Post accept proposals.",
+        body: Body::None,
+        handler: "post_accept_proposals",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/decisions/triage/rules/run",
         purpose: "Post triage rules run.",
         body: Body::None,
@@ -387,6 +394,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Devtime session opt in.",
         body: Body::Shapeless("DevtimeOptInRequest"),
         handler: "devtime_session_opt_in",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/hooks/devtime-summary",
+        purpose: "The short summary alone, asked by cwd, and its per-project switch.",
+        body: Body::Shapeless("DevtimeSummaryRequest"),
+        handler: "devtime_summary",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/hooks/devtime-summary/enabled",
+        purpose: "Devtime summary toggle.",
+        body: Body::Shapeless("DevtimeSummaryToggleRequest"),
+        handler: "devtime_summary_toggle",
     },
     RouteEntry {
         method: "POST",

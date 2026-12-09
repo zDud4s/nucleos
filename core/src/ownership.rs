@@ -40,9 +40,9 @@
 //! An installed workflow declares the files it owns in a project, and those rows arrive here from
 //! [`crate::workflows`] rather than from the `static` below. There are three states where the
 //! first version of this module had two — `writable` ≠ `read-only by policy` ≠ `read-only because
-//! it is code` — and this is the middle one. `.ai/models.yaml` in this repository is nobody's
-//! mistake and nobody's source file: it belongs to the `.ai/` harness, and the harness is the thing
-//! that should be edited to change it.
+//! it is code` — and this is the middle one. `.nucleos/workflow/workflow.md` in this repository is
+//! nobody's mistake and nobody's source file: it belongs to the workflow bundle, and the bundle is
+//! the thing that should be edited to change it.
 //!
 //! **It arrives as ROWS and not as a third [`Owner`] variant**, which is what "the boundary is
 //! data" has to mean if it is to mean anything. What separates the two kinds of row is the
@@ -229,7 +229,7 @@ pub fn normalise(rel: &str) -> Option<String> {
 
 /// Who owns `rel` in this project.
 ///
-/// A workflow's row may name a DIRECTORY — `owns: [.ai/workflow/]` provides every file under it
+/// A workflow's row may name a DIRECTORY — `owns: [.claude/skills/]` provides every file under it
 /// (`workflows/materialize.rs`) — so a project row also answers for the paths beneath it. Only a
 /// project row: the núcleo's own rows are single files in the state directory, and a path under
 /// one of them is not a question with an answer.
@@ -318,8 +318,8 @@ mod tests {
             "README.md",
             "package.json",
             ".gitignore",
-            // The neighbours a glob would have swept in. These are the `.ai/` workflow harness's,
-            // and the núcleo has never opened one of them.
+            // The neighbours a glob would have swept in. These are the retired `.ai/` layout's,
+            // and the table claims none of them.
             ".ai/project.yaml",
             ".ai/models.yaml",
             ".ai/pricing.yaml",

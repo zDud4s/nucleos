@@ -40,6 +40,9 @@ Routing and the "One controller per node" rules live in `dispatch.md`; read it o
 6. **Write through.** Call `node_update` at the moment of each decision or state change
    (split chosen, child opened, child closed, a path reassigned, `context_peak` when known).
    The tree must be rebuildable from the daemon alone.
+   Log a failed approach, a choice not in the plan and a workaround with `node_update`
+   `log: {kind: tried|failed|decided|note, text}` (text at most 300 characters, no ids or paths as
+   the main content; `decided` means you decided alone). No volume obligation.
 7. **Read summaries only.** A child returns a summary of at most 1500 characters. Do not read
    its handoff file unless it closed `blocked` or `failed`.
 8. **Handle `handoff`.** A child that closes `handoff` ran out of budget, not out of ideas.
@@ -54,6 +57,10 @@ Routing and the "One controller per node" rules live in `dispatch.md`; read it o
     `<state_dir>/nodes/<root_id>/<node_id>.md`), shaped by `packets/handoff.md`: the one handoff format. For the root's
     verification, list the test and build commands for your branch under `## Commands for the
     root`, the one validation field the `node_close` parser accepts; do not run them.
+    Always fill `purpose`, `what_it_did` and `what_changes_for_you` (plain language, at most 300
+    characters each, no ids or paths as the main content), for every status. On `failed`, `blocked`
+    or `handoff`, `what_it_did` says what was tried and where it stopped. A refusal names the
+    missing fields: repeat the call with them.
 
 ## Boundaries
 

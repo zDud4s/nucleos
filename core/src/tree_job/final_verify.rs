@@ -24,7 +24,7 @@ use super::driver::{Park, persist};
 use super::ladder::{Kind, Spent, Step, next_step};
 use super::landing::LandSettlement;
 use super::open::run_is_live;
-use super::relaunch::{FINAL_FIX_PREFIX, budget_refusal, refusal_question, relaunch_node};
+use super::relaunch::{BudgetGate, FINAL_FIX_PREFIX, budget_gate, refusal_question, relaunch_node};
 use super::rescue::{self, tail};
 use super::retry::{LAND_ATTEMPTS, land_question, set_land_record};
 use super::store::TreeJob;
@@ -190,9 +190,14 @@ pub(super) async fn step(
                 .and_then(Value::as_str)
                 .unwrap_or("the final verify failed without output")
                 .to_owned();
-            if let Some(reason) = budget_refusal(pool, &root).await {
-                park(pool, job, refusal_question(&root, &reason), &failing, parks).await?;
-                return Ok(true);
+            match budget_gate(pool, &root).await {
+                BudgetGate::Open => {}
+                BudgetGate::Refused(reason) => {
+                    park(pool, job, refusal_question(&root, &reason), &failing, parks).await?;
+                    return Ok(true);
+                }
+                // An unknown budget starts no fix and asks nothing: the landing waits this tick.
+                BudgetGate::Unreadable => return Ok(true),
             }
             let dead_run = work_nodes::get(pool, &root)
                 .await

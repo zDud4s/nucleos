@@ -18,6 +18,8 @@ export const POLL = {
   fast: 3000,
   /** Queues that only move when something lands in them. */
   queue: 5000,
+  /** The trees screen and the briefing: a tree moves in minutes, so a quarter-minute is a glance. */
+  trees: 15000,
   /** The calendar. A month does not change every three seconds. */
   slow: 30000,
   /** Voice captures, which arrive from outside the window. */
