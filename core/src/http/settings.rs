@@ -19,6 +19,8 @@ use crate::settings::commands::command_fields;
 use crate::settings::{self as store, DocType, Kind, Scope, SettingsError, Snapshot};
 use crate::state::AppState;
 
+mod automation_guard;
+
 type Refused = (StatusCode, Json<Value>);
 
 pub(super) fn routes() -> Router<AppState> {
@@ -235,6 +237,7 @@ async fn index(
 
 /// `GET /settings/{scope}/{name}`: the stored body, or the default at version 0. An unreadable row is a 422 and
 /// not the defaults, so the client cannot edit what is not stored; it carries the version that replaces the row.
+/// `automations` also carries `inert`, the enabled rules that cannot fire under the current settings.
 async fn read_document(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -256,9 +259,11 @@ async fn read_document(
         Some(entry) => (entry.body(), entry.version),
         None => ((doc.default_json)().unwrap_or(Value::Null), 0),
     };
-    Ok(Json(
-        json!({ "body": body, "version": version, "schema": doc.schema() }),
-    ))
+    let mut answer = json!({ "body": body, "version": version, "schema": doc.schema() });
+    if let Some(inert) = automation_guard::inert(&snapshot, &scope, doc.name) {
+        answer["inert"] = inert;
+    }
+    Ok(Json(answer))
 }
 
 /// `GET /settings/{scope}/{name}/history`: every version, newest first, without the bodies.
@@ -286,7 +291,8 @@ async fn read_history(
 }
 
 /// `PUT /settings/{scope}/{name}`, refused in this order: 423, 403, 422, 409. The store checks the body
-/// before the version and writes the `config_written` line inside its own transaction.
+/// before the version and writes the `config_written` line inside its own transaction. A write that
+/// would leave an enabled automation unable to fire is a 422 too (`automation_guard`).
 async fn write_document(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -305,6 +311,14 @@ async fn write_document(
             .map_or(Value::Null, |entry| entry.body());
         refuse_command_change(doc.name, &current, &request.body)?;
     }
+    let _guard = automation_guard::lock(&scope, doc.name).await;
+    automation_guard::check_write(
+        &store::global().snapshot(),
+        &scope,
+        doc,
+        &request.body,
+        request.version,
+    )?;
     let version = store::put(
         &state.pool,
         &scope,
@@ -386,6 +400,8 @@ async fn rollback_document(
             .map_or(Value::Null, |entry| entry.body());
         refuse_command_change(doc.name, &current, &target)?;
     }
+    let _guard = automation_guard::lock(&scope, doc.name).await;
+    automation_guard::check_rollback(&state.pool, &scope, doc, to_version, request.version).await?;
     let version = store::rollback(
         &state.pool,
         &scope,
