@@ -661,14 +661,7 @@ tests:
             .filter(|p| !p.is_empty())
             .map(str::to_string)
             .collect();
-        let unclaimed: Vec<&String> = tracked
-            .iter()
-            .filter(|path| {
-                !map.sweeps(path)
-                    && !map.tests.groups.values().any(|group| group.claims(path))
-                    && !map.untested(path)
-            })
-            .collect();
+        let unclaimed = map.unclaimed(tracked.iter().map(String::as_str));
         assert!(
             unclaimed.is_empty(),
             "add these to a group or to no_test in {}: {unclaimed:?}",
