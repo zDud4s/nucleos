@@ -68,6 +68,7 @@ class FakeDaemon:
                 self.end_headers()
                 self.wfile.write(payload)
 
+            do_GET = _answer
             do_POST = _answer
             do_DELETE = _answer
 
@@ -94,6 +95,15 @@ def dead_url() -> str:
 def grant(wave_id, requested, granted, reason=None) -> dict:
     return {"wave_id": wave_id, "requested": requested, "granted": granted,
             "lease_seconds": 120, "reason": reason}
+
+
+def capacity_answer(value, fixed: int = 4) -> dict:
+    """A GET /concurrency/capacity body (`core/src/execution/capacity_auto.rs`) with one wave entry."""
+    wave = {"key": "wave_workers", "mode": "auto", "fixed": fixed, "h": 0}
+    if value is not None:
+        wave["value"] = value
+    return {"heavy_dir": "x", "at": "now", "snapshot": None, "fallback": False, "probed": True,
+            "numbers": [{"key": "heavy", "mode": "fixed", "fixed": 2, "value": 2}, wave]}
 
 
 def test_limits() -> None:
@@ -140,6 +150,10 @@ def test_limits() -> None:
              wl.requested_workers(3, 1, limits()))
     check("the_request_never_exceeds_units_decision_max_workers_or_the_daemon_cap",
           asked == (2, 4, 1, 1), repr(asked))
+    # The daemon cap is a parameter: the live `wave_workers` value replaces the fallback 4.
+    capped = (wl.requested_workers(9, 9, limits(9, 9), 6), wl.requested_workers(9, 9, limits(9, 9), 2),
+              wl.requested_workers(3, 9, limits(9, 9), 6))
+    check("the_daemon_cap_parameter_bounds_the_request", capped == (6, 2, 3), repr(capped))
 
 
 def test_request_wave() -> None:
@@ -188,10 +202,33 @@ def test_request_wave() -> None:
         daemon.requests.clear()
         daemon.answers[("POST", "/concurrency/waves")] = (200, grant(12, 2, 2))
         wl.request_wave("C:/work", 3, 4, limits(max_workers=2), "control")
-        method, path, headers, body = daemon.requests[0]
+        posts = [r for r in daemon.requests if r[0] == "POST"]
+        method, path, headers, body = posts[0] if posts else (None, None, {}, None)
         check("the_grant_request_carries_cwd_workers_and_the_bearer_token",
               (method, path, body) == ("POST", "/concurrency/waves", {"cwd": "C:/work", "workers": 2})
-              and headers.get("Authorization") == "Bearer control", repr(daemon.requests[0]))
+              and headers.get("Authorization") == "Bearer control", repr(daemon.requests))
+
+        # The live cap (`autopilot_global.max_wave_workers`) is read before the POST and bounds it.
+        capacity = ("GET", "/concurrency/capacity")
+        asked = {}
+        for name, answer in (("six", (200, capacity_answer(6))), ("two", (200, capacity_answer(2))),
+                             ("fixed_only", (200, capacity_answer(None, fixed=5))),
+                             ("absent", (404, None)), ("garbage", (200, "not a capacity")),
+                             ("no_entry", (200, {"numbers": [{"key": "heavy", "value": 9}]})),
+                             ("zero", (200, capacity_answer(0)))):
+            daemon.requests.clear()
+            daemon.answers[capacity] = answer
+            daemon.answers[("POST", "/concurrency/waves")] = (200, grant(15, 9, 1))
+            wl.request_wave("C:/x", 9, 9, limits(9, 9), "control")
+            order = [(r[0], r[1]) for r in daemon.requests]
+            posts = [r[3] for r in daemon.requests if r[0] == "POST"]
+            asked[name] = (posts[0]["workers"] if posts else None,
+                           order[:1] == [capacity] and order[-1:] == [("POST", "/concurrency/waves")])
+        del daemon.answers[capacity]
+        check("the_live_daemon_cap_bounds_the_request_and_is_read_before_the_post",
+              asked == {"six": (6, True), "two": (2, True), "fixed_only": (5, True),
+                        "absent": (4, True), "garbage": (4, True), "no_entry": (4, True),
+                        "zero": (4, True)}, repr(asked))
 
         # Mutation M8: delete the whole `if wave_id is None or granted < 1:` block.
         daemon.answers[("POST", "/concurrency/waves")] = (200, grant(None, 3, 0, "the machine is full"))
@@ -222,6 +259,8 @@ def test_request_wave() -> None:
     opened = wl.request_wave("C:/x", 3, 4, limits(), "control")
     check("an_unreachable_daemon_means_one_worker_and_no_capacity_authority",
           opened.workers == 1 and opened.degraded == ["no_capacity_authority"], repr(opened))
+    caps = (safely(wl.daemon_max_workers, "control"), safely(wl.daemon_max_workers, None))
+    check("an_unreachable_daemon_or_no_token_reads_the_fallback_cap", caps == (4, 4), repr(caps))
 
 
 def test_renew_and_release() -> None:
