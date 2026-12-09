@@ -27,7 +27,9 @@ use crate::execution::worktree;
 use crate::sidecar::Liveness;
 use crate::state::AppState;
 
+mod automations_row;
 mod settings_row;
+use automations_row::automations_probe;
 use settings_row::{router_probe, settings_probe};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -264,6 +266,7 @@ async fn collect_readout(state: AppState) -> HealthReadout {
         hook,
         router,
         settings,
+        automations,
         devtime,
         distiller,
         embeddings,
@@ -310,6 +313,7 @@ async fn collect_readout(state: AppState) -> HealthReadout {
         ),
         run_subsystem("llm_router", router_probe()),
         run_subsystem("settings", settings_probe()),
+        run_subsystem("automations", automations_probe()),
         run_subsystem("devtime_ingest", devtime_probe(state.pool.clone())),
         run_subsystem("distiller", distiller_probe(state.pool.clone())),
         run_subsystem("embeddings", embeddings_probe()),
@@ -332,6 +336,7 @@ async fn collect_readout(state: AppState) -> HealthReadout {
         hook,
         router,
         settings,
+        automations,
         devtime,
         distiller,
         embeddings,
