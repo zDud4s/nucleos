@@ -184,12 +184,13 @@ fn render_budget(b: &BudgetSnapshot) -> String {
 
 pub fn render(text: &Text) -> String {
     match text {
+        // Every line names a form `commands::route` recognises; a test there holds them together.
         Text::Help => "Commands:\n/help - this list\n/cancel - stop the running turn\n\
-/kill - engage the kill switch\n/unkill - disengage it\n/budget - show the budget\n\
+/kill on - engage the kill switch\n/kill off - disengage it\n/budget - show the budget\n\
 /proposals - list open proposals\napprove N - approve proposal N\nreject N - reject proposal N\n\
-/projects [filter] - list projects\n/inbox - queued mail\n/note <text> - save a note\n\
-/cap <N> <text> - answer capture request N\n\
-/decide <id> <text> - answer a pending decision"
+/proj [filter] - list projects\n/mail - triage the mail now\n/inbox - queued mail\n\
+/note <text> - save a note\n/cap <N> <text> - answer capture request N\n\
+/decide <id> <text> - answer a pending decision\n/pair <code> - pair this conversation"
             .to_string(),
         Text::Working { turn } => format!("Working on it (turn {turn})."),
         Text::StillWorking => {
@@ -264,7 +265,8 @@ pub fn render(text: &Text) -> String {
         Text::Unsupported { label } => format!(
             "I can't read {label} here. I can only read text, voice notes, photos and documents."
         ),
-        Text::MediaUnavailable { name } => format!("The attachment {name} is no longer available."),
+        // A media part the channel cannot send (§6.5): the file stays in NucleOS, it is not gone.
+        Text::MediaUnavailable { name } => format!("File available in NucleOS: {name}"),
         Text::Paired => "Paired. This conversation is now linked to your NucleOS.".to_string(),
         Text::PairInvalid => "That pairing code is invalid or expired.".to_string(),
         Text::ProjectPrefix { project } => format!("[{project}] "),
@@ -301,6 +303,27 @@ decision:\n{list}\nAnswer with /decide <id> <text>."
 /// The exact phrase the owner sends the bot, `"/pair 482913"`; `access::MintedCode::command`.
 pub fn pair_command(code: &str) -> String {
     format!("/pair {code}")
+}
+
+/// The `refusal` of a `Text::NotSent` a command answers with, kept here so every sentence the
+/// owner reads sits in this file. Each is the middle of "Not sent: <refusal>.".
+pub mod refusal {
+    use std::fmt::Display;
+
+    pub const EMPTY_ANSWER: &str = "the answer is empty";
+    pub const DECISION_NOT_RECORDED: &str = "the decision could not be recorded";
+
+    pub fn mail_triage_failed(status: impl Display) -> String {
+        format!("mail triage failed ({status})")
+    }
+
+    pub fn decision_not_taken(id: &str, error: impl Display) -> String {
+        format!("decision {id} could not take the answer ({error})")
+    }
+
+    pub fn capture_not_taken(job: i64, error: impl Display) -> String {
+        format!("capture request #{job} could not take the answer ({error})")
+    }
 }
 
 /// One proposal as the list shows it: id, kind, tool, then the reasoning and project when present.
@@ -770,6 +793,40 @@ mod tests {
         let s = render(&Text::Help);
         assert!(s.contains("approve N") && s.contains("reject N"), "{s}");
         assert!(!s.contains("aprovar") && !s.contains("rejeitar"), "{s}");
+    }
+
+    #[test]
+    fn unsendable_media_says_the_file_is_in_nucleos() {
+        let name = "cat.png".to_string();
+        assert_eq!(
+            render(&Text::MediaUnavailable { name }),
+            "File available in NucleOS: cat.png"
+        );
+    }
+
+    #[test]
+    fn command_refusals_render_as_one_english_sentence() {
+        let said = |refusal: String| render(&Text::NotSent { refusal });
+        assert_eq!(
+            said(refusal::mail_triage_failed(502)),
+            "Not sent: mail triage failed (502)."
+        );
+        assert_eq!(
+            said(refusal::decision_not_taken("d-1", "closed")),
+            "Not sent: decision d-1 could not take the answer (closed)."
+        );
+        assert_eq!(
+            said(refusal::capture_not_taken(7, "gone")),
+            "Not sent: capture request #7 could not take the answer (gone)."
+        );
+        assert_eq!(
+            said(refusal::EMPTY_ANSWER.into()),
+            "Not sent: the answer is empty."
+        );
+        assert_eq!(
+            said(refusal::DECISION_NOT_RECORDED.into()),
+            "Not sent: the decision could not be recorded."
+        );
     }
 
     #[test]

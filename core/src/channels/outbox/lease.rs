@@ -531,6 +531,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiting_returns_when_a_retry_falls_due_without_a_wake() {
+        let state = crate::channels::testkit::state().await;
+        let id = push(&state, "c1").await;
+        // A retry put back one second in the future; nobody calls `wake`.
+        sqlx::query("UPDATE channel_outbox SET due_at = ? WHERE id = ?")
+            .bind(stamp(at(1)))
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let started = Instant::now();
+        let got = lease(&state, "fake", StdDuration::from_secs(30), at(0))
+            .await
+            .unwrap();
+        assert_eq!(ids(&got), vec![id]);
+        let waited = started.elapsed();
+        assert!(waited < StdDuration::from_secs(10), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn waiting_returns_when_a_lease_expires_without_a_wake() {
+        let state = crate::channels::testkit::state().await;
+        let id = push(&state, "c1").await;
+        assert_eq!(ids(&poll(&state, at(0)).await), vec![id]);
+        // The lease runs out one second from now; nobody calls `wake`.
+        sqlx::query("UPDATE channel_outbox SET lease_until = ? WHERE id = ?")
+            .bind(stamp(at(1)))
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let started = Instant::now();
+        let got = lease(&state, "fake", StdDuration::from_secs(30), at(0))
+            .await
+            .unwrap();
+        assert_eq!(ids(&got), vec![id]);
+        assert_eq!(row(&state.pool, id).await.1, 2);
+        let waited = started.elapsed();
+        assert!(waited < StdDuration::from_secs(10), "{waited:?}");
+    }
+
+    #[tokio::test]
     async fn waiting_returns_empty_after_wait() {
         let state = crate::channels::testkit::state().await;
         let started = Instant::now();

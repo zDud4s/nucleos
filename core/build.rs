@@ -1,7 +1,10 @@
 //! Embeds every file under `assets/agents/` so the daemon can install the agent packages.
 //! Directory-driven: a new package or file needs no code change, only a rebuild.
+//! The output is written to a temp file, synced and renamed into place, so a torn or NUL-filled
+//! write never sits at the final path where cargo would keep reusing it (ticket #773).
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -43,6 +46,21 @@ fn main() {
         .unwrap();
     }
     code.push_str("];\n");
-    let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("agents_embedded.rs");
-    std::fs::write(out, code).unwrap();
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let out = out_dir.join("agents_embedded.rs");
+    // Watch the output itself: if anything else rewrites or corrupts it, cargo reruns this script
+    // instead of reusing the damaged file.
+    println!("cargo:rerun-if-changed={}", out.display());
+    // Identical bytes already in place: leave the file and its mtime alone, so the watch above
+    // settles instead of rerunning the script on every build.
+    if std::fs::read(&out).is_ok_and(|existing| existing == code.as_bytes()) {
+        return;
+    }
+    let tmp = out_dir.join("agents_embedded.rs.tmp");
+    let mut file = std::fs::File::create(&tmp).unwrap();
+    file.write_all(code.as_bytes()).unwrap();
+    file.flush().unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::rename(&tmp, &out).unwrap();
 }

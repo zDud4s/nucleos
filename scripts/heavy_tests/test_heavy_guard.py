@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).parent
 PY = "C:/fake/python.exe"
@@ -43,6 +44,11 @@ def powershell(command, agent_id=None):
 class HeavyGuardTests(unittest.TestCase):
     def setUp(self):
         self.hg = load()
+        # The owner override must not leak in from the runner's environment.
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("NUCLEOS_HEAVY_WAIT_MAX", None)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.main = Path(self._tmp.name) / "main"
@@ -87,16 +93,15 @@ class HeavyGuardTests(unittest.TestCase):
         # `timeout` is read-only to hooks: never rewritten.
         self.assertEqual(ui.get("timeout"), None)
 
-        # --wait-max = timeout/1000 - 30; absent timeout -> 120000 -> 90; floor 30.
-        self.assertIn("--wait-max 90", new)
-        ui = self.rewritten(self.decide(
-            bash("go test -run TestX ./...", agent_id="a1", timeout=300000)))
-        self.assertIn("--wait-max 270", ui["command"])
-        self.assertEqual(ui["timeout"], 300000)
-        ui = self.rewritten(self.decide(
-            bash("go test -run TestX ./...", agent_id="a1", timeout=40000)))
-        self.assertIn("--wait-max 30", ui["command"])
-        self.assertEqual(ui["timeout"], 40000)
+        # No --wait-max from the tool timeout: a subagent rewrite runs in the background.
+        self.assertNotIn("--wait-max", new)
+        self.assertIs(ui["run_in_background"], True)
+        for timeout in (300000, 40000):
+            ui = self.rewritten(self.decide(
+                bash("go test -run TestX ./...", agent_id="a1", timeout=timeout)))
+            self.assertNotIn("--wait-max", ui["command"])
+            self.assertIs(ui["run_in_background"], True)
+            self.assertEqual(ui["timeout"], timeout)
 
         # Other filtered runners get the same treatment.
         for filtered in ("npm test -- -t the_name", "go test -run TestX ./..."):
@@ -112,8 +117,24 @@ class HeavyGuardTests(unittest.TestCase):
         new = ui["command"]
         self.assertTrue(
             new.startswith(f"GOFLAGS=-v FOO=1 {self.broker} --prio 2 --agent a1"), new)
-        self.assertIn("--wait-max 90", new)
+        self.assertNotIn("--wait-max", new)
+        self.assertIs(ui["run_in_background"], True)
         self.assertTrue(new.endswith("-- go test -run TestX ./..."), new)
+
+    def test_owner_wait_max_env_not_injected(self):
+        # The broker reads NUCLEOS_HEAVY_WAIT_MAX itself; the hook adds no flag.
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_WAIT_MAX": "540"}):
+            ui = self.rewritten(self.decide(bash("go test -run TestX ./...", agent_id="a1")))
+        self.assertNotIn("--wait-max", ui["command"])
+        self.assertIs(ui["run_in_background"], True)
+
+    def test_main_session_rewrite_not_backgrounded(self):
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_WAIT_MAX": "540"}):
+            ui = self.rewritten(self.decide(bash("go test -run TestX ./...")))
+        self.assertNotIn("run_in_background", ui)
+        self.assertNotIn("--wait-max", ui["command"])
+        ui = self.rewritten(self.decide(powershell("cargo check")))
+        self.assertNotIn("run_in_background", ui)
 
     def test_a_time_prefix_is_seen_through_and_kept(self):
         # 2026-10-08: `time npm test ...` ran unbrokered, because classify saw `time` as the
@@ -185,7 +206,8 @@ class HeavyGuardTests(unittest.TestCase):
         self.assertTrue(new.startswith("cd C:\\x; "), new)
         self.assertIn(
             f'{PY} "{self.main_posix}/scripts/heavy.py" --prio 2 --agent a1', new)
-        self.assertIn("--wait-max 90", new)
+        self.assertNotIn("--wait-max", new)
+        self.assertIs(ui["run_in_background"], True)
         self.assertTrue(new.endswith("-- go test -run TestX ./..."), new)
         self.assertNotIn("timeout", ui)
         # Denials apply to PowerShell too.

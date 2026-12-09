@@ -230,7 +230,7 @@ pub fn all_children_dropped(manifest: &Manifest, parent: &str) -> bool {
 pub fn start_ref(manifest: &Manifest, branch: &Branch, feature: &str) -> Result<String, String> {
     match branch.parent.as_deref() {
         None => Ok(feature.to_owned()),
-        Some(parent) => live_parent_ref(manifest, parent),
+        Some(parent) => live_parent_ref(manifest, parent, &branch.name),
     }
 }
 
@@ -243,15 +243,22 @@ pub fn merge_target(manifest: &Manifest, branch: &str) -> Result<String, String>
         .and_then(|held| held.parent.as_deref())
     {
         None => Ok(manifest.feature_branch.clone()),
-        Some(parent) => live_parent_ref(manifest, parent),
+        Some(parent) => live_parent_ref(manifest, parent, branch),
     }
 }
 
-fn live_parent_ref(manifest: &Manifest, parent: &str) -> Result<String, String> {
+/// The parent's git branch for `child`. A parent parked waiting for this very child still takes it:
+/// the child is what ends the wait, so it starts from and merges into the parent's branch. So does
+/// one parked waiting for a dead child (`engine::parent_takes_child`); the route has pointed the
+/// wait at the replacement by now, so the manifest alone decides here.
+fn live_parent_ref(manifest: &Manifest, parent: &str, child: &str) -> Result<String, String> {
     let Some(found) = manifest.branches.get(parent) else {
         return Err(format!("parent branch {parent} is not in this tree"));
     };
-    if matches!(found.state.as_str(), "dropped" | "parked") {
+    if found.state == "dropped"
+        || (found.state == "parked"
+            && !super::engine::parent_takes_child(manifest, parent, child, true))
+    {
         return Err(format!(
             "parent branch {parent} is {}: its children merge nowhere",
             found.state
