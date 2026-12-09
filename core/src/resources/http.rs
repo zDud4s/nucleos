@@ -385,8 +385,10 @@ mod tests {
         let (status, _) = post(&state, site_body(&climbing, "scratch", None)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        // The root itself is not a site inside it.
-        let (status, _) = post(&state, site_body(root.path(), "scratch", None)).await;
+        // The root itself is not a site inside it. The dev home is used rather than the tempdir
+        // root, because the temp dir may itself live under the dev home and so be a site inside it.
+        let dev_home = crate::tree_job::open::dev_home();
+        let (status, _) = post(&state, site_body(&dev_home, "scratch", None)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (_, list) = get(&state, "/resources/sites").await;
