@@ -127,8 +127,8 @@ fn same_root(a: &str, b: &str) -> bool {
     !a.is_empty() && norm(a) == norm(b)
 }
 
-/// The live leaves of one tree for the project-wide leaf limit. It is the same count as the one of
-/// `max_live_branches_global`.
+/// The leaves of one tree that may hold a slot, read from the manifest alone. The project-wide
+/// limits count only those of them that really consume capacity (`slots::consuming_leaves`).
 pub fn live_leaves_in(manifest: &Manifest) -> usize {
     super::slots::slot_holding_branches(manifest)
 }
@@ -147,8 +147,10 @@ pub fn live_leaves_elsewhere<'a>(
         .sum()
 }
 
-/// Live leaves across the project's other trees, read from the store. An unreadable store counts
-/// as the whole limit taken, so a fault never lets leaves past it.
+/// Live leaves across the project's other trees, read from the store, counting only the leaves
+/// that really consume capacity (`slots::consuming_leaves`, the count of `max_live_branches_global`):
+/// a leaf whose run ended holds no slot. An unreadable store counts as the whole limit taken, so a
+/// fault never lets leaves past it.
 async fn stored_live_leaves(
     pool: &sqlx::SqlitePool,
     project_root: &str,
@@ -166,13 +168,17 @@ async fn stored_live_leaves(
             };
         }
     };
-    live_leaves_elsewhere(
-        jobs.iter()
-            .map(|job| &job.manifest)
-            .filter(|manifest| !only_vip || super::slots::is_vip(manifest)),
-        project_root,
-        skip_tree,
-    )
+    let mut live = 0;
+    for manifest in jobs
+        .iter()
+        .map(|job| &job.manifest)
+        .filter(|manifest| same_root(&manifest.project_root, project_root))
+        .filter(|manifest| skip_tree != Some(manifest.tree_id.as_str()))
+        .filter(|manifest| !only_vip || super::slots::is_vip(manifest))
+    {
+        live += super::slots::consuming_leaves(pool, manifest).await;
+    }
+    live
 }
 
 /// Whether the project already holds its limit of live leaves across all trees. The launchers of
@@ -260,7 +266,8 @@ pub async fn global_leaf_gate(
     let vip = super::slots::is_vip(manifest);
     let others =
         stored_live_leaves(pool, &manifest.project_root, Some(&manifest.tree_id), vip).await;
-    let live = others.saturating_add(live_leaves_in(manifest));
+    let mine = super::slots::consuming_leaves(pool, manifest).await;
+    let live = others.saturating_add(mine);
     if vip {
         let limit = super::slots::vip_cap(&manifest.project_root);
         return vip_leaf_limit_verdict(admission, branch_name, layer, live, limit);
@@ -756,6 +763,105 @@ mod tests {
         assert!(global_leaves_full(&pool, &root).await);
         assert!(!global_leaves_full(&pool, "C:/Projects/another").await);
         assert!(!global_leaves_full(&pool, "").await);
+    }
+
+    /// Stores tree `id` of `root` whose one `building` leaf is behind a node whose current run has
+    /// `status`; answers the manifest.
+    async fn tree_with_one_leaf_run(
+        pool: &sqlx::SqlitePool,
+        id: &str,
+        root: &str,
+        status: &str,
+    ) -> Manifest {
+        const AT: &str = "2026-11-29T10:00:00+00:00";
+        let root_node = format!("{id}-root");
+        let node = format!("{id}-leaf");
+        for (node_id, kind) in [(&root_node, "root"), (&node, "leaf")] {
+            sqlx::query(
+                "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, tree_job_id,
+                                         created_at, updated_at)
+                 VALUES (?, ?, 0, ?, 'title', 'goal', 'running', ?, ?, ?)",
+            )
+            .bind(node_id)
+            .bind(&root_node)
+            .bind(kind)
+            .bind(id)
+            .bind(AT)
+            .bind(AT)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let run = sqlx::query("INSERT INTO runs (prompt, status, created_at) VALUES ('p', ?, ?)")
+            .bind(status)
+            .bind(AT)
+            .execute(pool)
+            .await
+            .unwrap()
+            .last_insert_rowid();
+        sqlx::query("UPDATE work_nodes SET run_id = ? WHERE id = ?")
+            .bind(run.to_string())
+            .bind(&node)
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut manifest = Manifest::new(id, "feat/tree", "Ship it", root, &[]);
+        let mut leaf = crate::tree_job::model::Branch::new("leaf", &[], LAYER, None);
+        leaf.state = "building".to_owned();
+        leaf.node_id = Some(node);
+        manifest.branches.insert("leaf".to_owned(), leaf);
+        let job = crate::tree_job::store::TreeJob {
+            id: id.to_owned(),
+            root_node_id: root_node,
+            project_id: None,
+            feature_branch: Some("feat/tree".to_owned()),
+            goal: "Ship it".to_owned(),
+            state: "open".to_owned(),
+            manifest: manifest.clone(),
+            contract: None,
+            created_at: AT.to_owned(),
+            updated_at: AT.to_owned(),
+        };
+        crate::tree_job::store::save(pool, &job).await.unwrap();
+        manifest
+    }
+
+    #[tokio::test]
+    async fn an_active_leaf_whose_run_ended_does_not_count_toward_max_live_leaves() {
+        let pool = crate::testdb::fresh_pool().await;
+        let root = format!("C:/Projects/dead-leaf-{}", std::process::id());
+        // Default limit 4: four trees whose leaf's run failed, so its branch stays `building`.
+        let mut asking = None;
+        for index in 0..4 {
+            let id = format!("dead-{index}");
+            asking = Some(tree_with_one_leaf_run(&pool, &id, &root, "failed").await);
+        }
+        let asking = asking.unwrap();
+
+        assert!(!global_leaves_full(&pool, &root).await);
+        let verdict = global_leaf_gate(&pool, &asking, "next", LAYER, admitted()).await;
+        assert!(
+            verdict.admit,
+            "dead leaves hold no slot: {:?}",
+            verdict.reasons
+        );
+    }
+
+    #[tokio::test]
+    async fn an_active_leaf_with_a_running_run_counts_toward_max_live_leaves() {
+        let pool = crate::testdb::fresh_pool().await;
+        let root = format!("C:/Projects/live-leaf-{}", std::process::id());
+        let mut asking = None;
+        for index in 0..4 {
+            let id = format!("live-{index}");
+            asking = Some(tree_with_one_leaf_run(&pool, &id, &root, "running").await);
+        }
+        let asking = asking.unwrap();
+
+        assert!(global_leaves_full(&pool, &root).await);
+        let verdict = global_leaf_gate(&pool, &asking, "next", LAYER, admitted()).await;
+        assert!(!verdict.admit);
+        assert!(verdict.reasons[0].starts_with(LEAF_LIMIT_REASON));
     }
 
     #[test]
