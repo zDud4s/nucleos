@@ -1,8 +1,9 @@
-//! The self-check's script trust, against real repositories with a real worktree.
+//! The self-check's script trust, against real repositories with a real worktree, and the
+//! clippy form of the crate check.
 
 use std::path::{Path, PathBuf};
 
-use super::leaf_self_check_scripts_intact;
+use super::{leaf_self_check_form, leaf_self_check_scripts_intact};
 use crate::execution::git_exec::testkit::{init_contained_repo, space_free_tempdir};
 
 const FMT: &str = "python scripts/heavy.py -- cargo fmt -p core";
@@ -88,6 +89,28 @@ fn a_leaf_that_changes_an_imported_module_fails_the_self_check() {
     assert!(leaf_self_check_scripts_intact(&tree, FMT));
     commit_script(&tree, "heavy_lib.py", "rewritten\n");
     assert!(!leaf_self_check_scripts_intact(&tree, FMT));
+}
+
+#[test]
+fn the_leaf_cargo_clippy_needs_the_flag() {
+    for command in [
+        "python scripts/heavy.py --agent leaf-x cargo clippy -p nucleos-core --tests",
+        "python scripts/heavy.py --agent leaf-x -- cargo clippy -p nucleos-core --tests",
+    ] {
+        assert!(!leaf_self_check_form(command, false), "{command}");
+        assert!(leaf_self_check_form(command, true), "{command}");
+    }
+    for refused in [
+        "python scripts/heavy.py --agent leaf-x cargo clippy -p nucleos-core",
+        "python scripts/heavy.py --agent leaf-x cargo clippy -p nucleos-core --tests -- -D warnings",
+        "python scripts/heavy.py --agent leaf-x cargo clippy --workspace --tests",
+        "python scripts/heavy.py --agent leaf-x cargo clippy -p -x --tests",
+        "python scripts/heavy.py --agent leaf-x cargo clippy -p nucleos-core --tests --fix",
+        "cargo clippy -p nucleos-core --tests",
+        "python scripts/heavy.py -- cargo clippy -p nucleos-core --tests",
+    ] {
+        assert!(!leaf_self_check_form(refused, true), "{refused}");
+    }
 }
 
 #[test]

@@ -1701,4 +1701,19 @@ mod tests {
                 .all(|r| r.status == crate::health::HealthState::Disabled)
         );
     }
+
+    #[tokio::test]
+    async fn an_incompatible_hello_shows_as_a_down_health_row() {
+        let st = state().await;
+        st.channels.presence.set_secrets_present("fake", vec![]);
+        record_hello(&st, "fake", &hello("fake", "2.0.0"), at(0))
+            .await
+            .unwrap_err();
+        let readout = list(&st).await.unwrap();
+        let fake = readout.channels.iter().find(|c| c.id == "fake").unwrap();
+        assert_eq!(fake.state, ChannelState::Incompatible);
+        let rows = health_rows(&st).await;
+        let row = rows.iter().find(|r| r.name == "fake_sidecar").unwrap();
+        assert_eq!(row.status, crate::health::HealthState::Down);
+    }
 }

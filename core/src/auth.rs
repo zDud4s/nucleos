@@ -570,6 +570,7 @@ const REMOTE_DENIED_SEGMENTS: &[&str] = &[
     "nodes",
     "pricing",
     "remote",
+    "resources",
     "routes",
     "sidecars",
     "system",
@@ -648,6 +649,10 @@ const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
     ),
     ("nodes", "node registration of agent runtimes"),
     ("pricing", "price tables the host's cost accounting reads"),
+    (
+        "resources",
+        "the disk-site ledger agent tools register their dirs in; machine paths, no shell page yet",
+    ),
     ("routes", "the route index searched by agent sessions"),
     ("tasks", "the claim board agent sessions coordinate through"),
     ("team-files", "files agents of a team exchange"),

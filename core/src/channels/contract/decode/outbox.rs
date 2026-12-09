@@ -559,6 +559,15 @@ mod tests {
     }
 
     #[test]
+    fn edit_with_reply_to_platform_ref() {
+        action_fails(
+            r#"{"id":58,"type":"edit","conversation":"4242","target":57,"target_platform_refs":["993"],"reply_to_platform_ref":"980","parts":[{"type":"text","text":"x"}]}"#,
+            ErrorCode::Forbidden,
+            Some("/reply_to_platform_ref"),
+        );
+    }
+
+    #[test]
     fn answer_empty_action_ref() {
         action_fails(
             r#"{"id":59,"type":"answer_action","conversation":"4242","action_ref":"","text":"ok"}"#,
