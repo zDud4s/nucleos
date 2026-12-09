@@ -1,8 +1,6 @@
-//! Whether a red verification unit is flakiness (spec 2026-10-05 §6.2 step 1,
-//! metric 5). Pure apart from `history`. The evidence key is
-//! `(group_name, sha, fingerprint)` and all three are required: a `verify own`
-//! runs on a dirty worktree whose `sha` is HEAD, so a row without a fingerprint
-//! proves nothing. Called by nothing until F3-3.
+//! Whether a red verification unit is flakiness. Pure apart from `history`. The evidence key is
+//! `(group_name, sha, fingerprint)` and all three are required: a `verify own` runs on a dirty
+//! worktree whose `sha` is HEAD, so a row without a fingerprint proves nothing.
 
 use std::collections::BTreeMap;
 

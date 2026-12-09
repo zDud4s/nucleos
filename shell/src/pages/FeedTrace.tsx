@@ -443,7 +443,7 @@ function SequenceRow({
   const progress = sequenceProgressAt(sequence, time, now);
   const barWidth = Math.max(end - sequence.start, 0);
 
-  const name = [sequence.name, series ? `${sequence.lines.length} lines` : null, sequence.owner, sequence.says, sequence.attempts === null ? null : `attempt ${sequence.attempts}`, sequence.open ? "still open" : null]
+  const name = [sequence.name, series ? `${sequence.lines.length} lines` : null, sequence.owner, sequence.says, sequence.attempts === null ? null : `attempt ${sequence.attempts}`, sequence.repeat === null ? null : `${sequence.repeat} times`, sequence.open ? "still open" : null]
     .filter((part): part is string => part !== null)
     .join(", ");
 
@@ -460,6 +460,11 @@ function SequenceRow({
           {sequence.name}
         </span>
         {sequence.attempts !== null && <span className="feed-trace-retry">×{sequence.attempts}</span>}
+        {sequence.attempts === null && sequence.repeat !== null && (
+          <span className="feed-trace-retry" title={`${sequence.repeat} lines`}>
+            ×{sequence.repeat}
+          </span>
+        )}
         {sequence.owner !== null && <span className="feed-trace-owner">{sequence.owner}</span>}
       </button>
       <span className="sr-only">{status}</span>

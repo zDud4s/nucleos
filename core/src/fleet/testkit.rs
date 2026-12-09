@@ -82,6 +82,7 @@ pub(crate) fn fused(
             done_omitted: 0,
             project: None,
             run_id: None,
+            engine_session_id: None,
             capabilities: Capabilities {
                 stop: false,
                 open_run: false,

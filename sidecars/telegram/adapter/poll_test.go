@@ -375,3 +375,41 @@ func TestPollLoopTransientAttachErrorDoesNotAdvance(t *testing.T) {
 		t.Fatalf("offset written after a failed attach (%v)", err)
 	}
 }
+
+// A reply to the bot's capture request is not answered by the sidecar: it goes to the core as an
+// ordinary event whose reply_to names the request message, and the core matches, gates and refuses.
+func TestCaptureReplyIsAnOrdinaryEventWithReplyTo(t *testing.T) {
+	reply := func(updateID int64, text string) telegram.Update {
+		u := privateText(updateID, 20, text)
+		u.Message.ReplyToMessage = &telegram.Message{
+			MessageID: 19,
+			Chat:      telegram.Chat{ID: 4242, Type: "private"},
+			From:      &telegram.User{ID: 999, IsBot: true},
+			Text:      "What was decided?\n#cap42",
+		}
+		return u
+	}
+	text := reply(80, "the answer")
+	voice := reply(81, "")
+	voice.Message.Voice = &telegram.Voice{FileID: "v1"}
+
+	var log []string
+	sink := &fakePoster{log: &log}
+	for _, u := range []telegram.Update{text, voice} {
+		adv, err := handleUpdate(context.Background(), fakeAttacher{log: &log}, sink, u)
+		if err != nil || !adv {
+			t.Fatalf("update %d: advance=%v err=%v", u.UpdateID, adv, err)
+		}
+	}
+	if want := []string{"post:upd-80", "attach:upd-81", "post:upd-81"}; !reflect.DeepEqual(log, want) {
+		t.Fatalf("calls = %v, want %v", log, want)
+	}
+	for _, ev := range sink.events {
+		if ev.Message == nil || ev.Message.ReplyTo == nil || *ev.Message.ReplyTo != "19" {
+			t.Fatalf("event %s lacks reply_to 19: %+v", *ev.EventID, ev.Message)
+		}
+	}
+	if got := sink.events[0].Message.Parts; len(got) != 1 || got[0].Text == nil || *got[0].Text != "the answer" {
+		t.Fatalf("text parts = %+v", got)
+	}
+}

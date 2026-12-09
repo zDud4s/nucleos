@@ -1,6 +1,5 @@
-//! Reads what a finished tree (or a merge request) left behind and turns it into [`TreeBlocks`]
-//! (spec 2026-11-16-memoria-agentes-captura, F3 P1): node handoffs, answered decisions, failed
-//! verifications, the last message of each node's run and, when the repository answers, the diff
+//! Reads what a finished tree (or a merge request) left behind and turns it into [`TreeBlocks`]: node
+//! handoffs, answered decisions, failed verifications, the last message of each node's run and, when the repository answers, the diff
 //! stat and the commit subjects.
 
 use std::path::Path;
@@ -257,6 +256,7 @@ mod tests {
             decisions: decisions.iter().map(|d| (*d).to_owned()).collect(),
             files: Vec::new(),
             commands: Vec::new(),
+            pending_deletions: Vec::new(),
             open_items: open.to_owned(),
             contract_request: String::new(),
             blocked_reason: blocked.to_owned(),

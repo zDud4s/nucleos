@@ -103,4 +103,8 @@ fn the_telegram_binary_and_v2_manifest_stay() {
         fs::read_to_string(root.join("channels").join("registry.rs")).expect("registry.rs");
     assert!(registry.contains("pub const TELEGRAM: Manifest"));
     assert!(registry.contains("health_name: \"telegram_sidecar\""));
+    assert!(
+        registry.contains("key: \"telegram-token\""),
+        "the telegram-token secret key must stay"
+    );
 }

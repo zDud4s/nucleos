@@ -29,10 +29,9 @@ func humanOn(t *testing.T, fake *cdptest.Browser, conn *cdp.Conn) *Human {
 	return human
 }
 
-// Spec §5.3a. The chain is what a login actually looks like: out to the identity provider and BACK,
-// with the destination named twice. `grant` reads the last step to tell the destination from the
-// IdP, so collapsing this to a set here — which looks like tidying — would file the two backwards on
-// the screen where a person revokes one of them.
+// The chain is what a login looks like: out to the identity provider and BACK, with the destination
+// named twice. `grant` reads the last step to tell the destination from the IdP, so collapsing this
+// to a set would file the two backwards.
 func TestTheChainKeepsTheOrderAndTheReturn(t *testing.T) {
 	fake, conn := dial(t)
 	human := humanOn(t, fake, conn)
@@ -65,9 +64,8 @@ func TestTheChainKeepsTheOrderAndTheReturn(t *testing.T) {
 	}
 }
 
-// A popup counts. An SSO login is very often one, spec §5.4 blocks popups in AGENT mode precisely
-// because of what they can do, and a chain recorded from the first tab only would miss the identity
-// provider — which is the single host §5.3a exists to capture.
+// A popup counts. An SSO login is very often one, and a chain recorded from the first tab only
+// would miss the identity provider.
 func TestAPopupIsPartOfTheChain(t *testing.T) {
 	fake, conn := dial(t)
 	human := humanOn(t, fake, conn)
@@ -142,9 +140,8 @@ func TestThePersonsWindowAnswersNothingToTheAgent(t *testing.T) {
 	}
 }
 
-// A headful window is unfenced by design (spec §6.4) — so this pins that it never PRETENDS to be
-// fenced. Nothing here arms interception, and the absence has to be deliberate and visible: a future
-// change that adds Fetch.enable to this path would break the login the handover exists to allow.
+// A headful window is unfenced by design, so this pins that it never PRETENDS to be fenced: a
+// future Fetch.enable on this path would break the login the handover exists to allow.
 func TestTheHumanBrowserArmsNoFence(t *testing.T) {
 	fake, conn := dial(t)
 	humanOn(t, fake, conn)

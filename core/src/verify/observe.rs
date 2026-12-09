@@ -1,9 +1,8 @@
 //! What an unattended worktree run did by itself that the `verify` tool exists for.
 //!
-//! F2b step 1 (spec 2026-10-05 §9, metric 7): one `verification_observations` row per
-//! verification command a run executed on its own, and `deviation`, those rows over the `verify`
-//! units of the same project in a window. Observe only — recording is best effort and never
-//! decides anything.
+//! One `verification_observations` row per verification command a run executed on its own, and
+//! `deviation`, those rows over the `verify` units of the same project in a window. Observe only — recording is
+//! best effort and never decides anything.
 
 use sqlx::SqlitePool;
 

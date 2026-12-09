@@ -10,26 +10,16 @@ import { POLL } from "./poll";
  * The Files pillar — one managed root, seven routes, all verified against
  * `core/src/http.rs` and `core/src/files.rs`.
  *
- * **Every mutation here answers a status this shell's other pillars have
- * already had to name once, never twice.** `POST /files/folder` is 201 with
- * an empty body — the same empty-body class as `data/runs.ts`'s
+ * `POST /files/folder` is 201 with an empty body — the same empty-body class as `data/runs.ts`'s
  * `useCancelRun`, so it goes through {@link apiText}, never `apiFetch`.
- * `POST /files/move` and `DELETE /files` are both 204, so `apiFetch<void>` is
- * safe on them unchanged.
+ * `POST /files/move` and `DELETE /files` are both 204, so `apiFetch<void>` is safe on them.
  *
- * **All four mutating routes are Admin/control scope** (`auth.rs:130-135`);
- * the three readers are not. This module does not gate on that itself — the
- * daemon does, and a refusal a person cannot act on is exactly what
- * {@link isApiRefusal} and the page's own copy exist to explain.
+ * **All four mutating routes are Admin/control scope** (`auth.rs:130-135`); the three readers are
+ * not. This module does not gate on that itself — the daemon does, and {@link isApiRefusal} and
+ * the page's own copy explain a refusal.
  *
- * **The folder listing polls** (`POLL.queue`), unlike Projects' `ls`, which
- * reads once on click. The two look alike and are not: a project's tree
- * changes because a person or a job changed it while looking at *that*
- * project, but this root is shared — mail filing and team workspaces write
- * into it too, from outside this window entirely (`memory.md`, 2026-08-16).
- * A listing that never refetches would miss a file that landed here from
- * somewhere else. Search stays on-demand: a query is something a person
- * asked once, not a fact that changes on its own.
+ * **The folder listing polls** (`POLL.queue`), unlike Projects' `ls`: this root is shared — mail
+ * filing and team workspaces write into it from outside this window. Search stays on-demand.
  */
 
 /* ----------------------------------------------------------------- shapes -- */
@@ -73,17 +63,12 @@ export interface Found {
 }
 
 /**
- * What a save answers — `POST /files/folder`... no: `POST /files/upload`,
- * `http.rs:1451-1489`.
+ * What a save answers — `POST /files/upload`, `http.rs:1451-1489`.
  *
  * `filename` is the name the upload was ACTUALLY stored under: sanitised and
  * de-collided against whatever is already in the folder
- * (`relatorio.docx` → `relatorio (2).docx`). The name a person typed or
- * dropped is cosmetic the moment this answer arrives; this is the one that is
- * real. Same shape as `data/mail.ts`'s `SavedFile` — same daemon type,
- * `files.rs`, reached through a different route — declared again here rather
- * than imported, because the two pages own their own request shapes and nothing
- * requires them to share a module.
+ * (`relatorio.docx` → `relatorio (2).docx`). Same shape as `data/mail.ts`'s
+ * `SavedFile`, declared again here because the two pages own their own request shapes.
  */
 export interface SavedFile {
   filename: string;
@@ -138,9 +123,8 @@ export interface UploadRequest {
 /**
  * The daemon's own upload ceiling — `http.rs`'s 104,857,600 bytes (100 MiB).
  *
- * Read here so the page can say so *before* sending a file too large to fit,
- * rather than only after a 413 comes back. The daemon's own check is still the
- * one that is enforced; this is a courtesy, not a second source of truth.
+ * Read here so the page can say so *before* sending, not only after a 413. The
+ * daemon's own check is the one enforced.
  */
 export const MAX_UPLOAD_BYTES = 104_857_600;
 
@@ -196,12 +180,9 @@ export function useFileSearch(path: string, q: string, enabled = true) {
  * Make a folder.
  *
  * **`apiText`, not `apiFetch`.** `201 Created` with an EMPTY body — `apiFetch`
- * exempts only 204/205 and would throw trying to parse nothing as JSON. This
- * extends the empty-body class already on record (`memory.md`, 2026-08-18)
- * past 200/202/204 to 201; the idiom is `data/runs.ts`'s `useCancelRun`.
- * Creating a folder that already exists still succeeds (`create_dir_all`) —
- * this is not an upsert failing quietly, it is the operation being what it
- * says: make sure this folder is there.
+ * exempts only 204/205 and would throw parsing nothing as JSON (idiom:
+ * `data/runs.ts`'s `useCancelRun`). Creating a folder that already exists
+ * still succeeds (`create_dir_all`).
  */
 export function useCreateFolder() {
   const queryClient = useQueryClient();
@@ -263,10 +244,9 @@ export function useMove() {
  * What a delete moved aside — `files.rs`'s `Trashed`, and also one row of
  * `GET /files/trash`.
  *
- * A delete no longer destroys anything: the daemon moves the entry into its
- * own trash beside the files root, and answers with this so the page can offer
- * the undo straight away. `id` is the only handle a restore takes; `path` is
- * where it came from and where a restore puts it back.
+ * A delete moves the entry into the daemon's own trash beside the files root and
+ * answers with this so the page can offer undo. `id` is the only handle a restore
+ * takes; `path` is where a restore puts it back.
  */
 export interface Trashed {
   id: string;
@@ -329,16 +309,12 @@ export function useRestore() {
 /**
  * Fetch one file's bytes and hand them to the browser as a download.
  *
- * A plain function, not a hook — `data/mail.ts`'s `useDownloadAttachment` is a
- * mutation because it needs `isPending`/`isError` wired to one row's button;
- * this is invoked from more places (a row's action, the context menu, a
- * keyboard shortcut) and the caller owns whatever pending/error state it
- * needs, the same way `voice.ts`'s `postCapture` is a function callers await
- * rather than a hook.
+ * A plain function, not a hook: it is invoked from several places (row action,
+ * context menu, shortcut) and the caller owns pending/error state.
  *
- * `apiBlob`, never `apiFetch` or `apiText`: the body is
- * `application/octet-stream`, always, and both of those would either fail to
- * parse it or silently mangle any byte that is not valid UTF-8.
+ * `apiBlob`, never `apiFetch` or `apiText`: the body is always
+ * `application/octet-stream`, and those would fail to parse it or mangle bytes
+ * that are not valid UTF-8.
  */
 /**
  * One file's bytes, for a caller that wants to draw them rather than save them.
@@ -563,9 +539,7 @@ export function fileName(path: string): string {
  * shape the drop itself had.
  *
  * The pure core of the OS-drop wiring, kept apart from the `invoke`/`listen`
- * plumbing around it so the one rule that matters — a dropped tree keeps its
- * shape, a lone file has no folder of its own — is checkable without a Tauri
- * mock in sight. `droppedFolder` is the payload's own `folder` field, `""` for
+ * plumbing so it is checkable without a Tauri mock. `droppedFolder` is the payload's own `folder` field, `""` for
  * a file dropped on its own.
  */
 export function dropTargetFolder(currentPath: string, droppedFolder: string): string {
@@ -581,9 +555,8 @@ export type SortDirection = "asc" | "desc";
  * One stable order for a folder's rows.
  *
  * Directories sort before files regardless of column or direction — the daemon's
- * own default order does the same (`files.rs`'s `folder_status`), and a table
- * that lost it the moment somebody clicked "Size" would make a deep tree
- * unwalkable the instant it was sorted by anything but name. Within each group,
+ * own default order does the same (`files.rs`'s `folder_status`), so a deep tree
+ * stays walkable under any sort. Within each group,
  * the chosen column decides; a `null` `modified` sorts last in either
  * direction, because "unknown" is not a time before or after any other time.
  */

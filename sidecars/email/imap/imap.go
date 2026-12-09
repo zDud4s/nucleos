@@ -2,7 +2,7 @@
 
 // Package imap is the read-only mailbox reader.
 //
-// THE INVARIANT (spec §3.1): this package never modifies the mailbox. No STORE, no MOVE, no COPY,
+// THE INVARIANT: this package never modifies the mailbox. No STORE, no MOVE, no COPY,
 // no EXPUNGE, and no flag is ever set — the mailbox is opened with EXAMINE (read-only select) and
 // bodies are read with BODY.PEEK, which is what stops a fetch from marking mail as read. The user
 // calibrating this pillar must find their inbox exactly as they left it.

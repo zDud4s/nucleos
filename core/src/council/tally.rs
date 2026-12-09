@@ -2,7 +2,7 @@
 //! is worth paying for, and how many calls a council may make at most.
 //!
 //! Pure on purpose. Nothing here touches the database, a clock or a runner, so every rule the
-//! spec (2026-10-02, §2) states as a number is pinned by a test that runs in microseconds, and the
+//! design states as a number is pinned by a test that runs in microseconds, and the
 //! orchestration that calls it cannot quietly bend one.
 
 // The call-ceiling test spells its sums term by term — `3 + 3 + 0 + 2` reads as "N answers, R
@@ -439,7 +439,7 @@ mod tests {
         assert_eq!(order, vec![0, 1, 2]);
     }
 
-    /// Spec §2: four seats in perfect accord measure 1. Each seat pair is ranked by the two voters
+    /// Four seats in perfect accord measure 1. Each seat pair is ranked by the two voters
     /// that are neither of them — one voter pair, six seat pairs, six comparisons.
     #[test]
     fn agreement_four_seats_in_perfect_accord_is_one() {
@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(got.ballots, 4, "a partial ballot still counts as a ballot");
     }
 
-    /// Spec §2: with three seats every pair is ranked by exactly one voter, so no two voters ever
+    /// With three seats every pair is ranked by exactly one voter, so no two voters ever
     /// compare the same pair and there is nothing to measure.
     #[test]
     fn agreement_three_seats_is_insufficient() {

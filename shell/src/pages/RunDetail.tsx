@@ -33,7 +33,10 @@ import {
   RunPipeline,
   partOfText,
   Section,
+  Skeleton,
+  StateView,
   Tip,
+  useDelayedLoading,
   usePaletteGroup,
 } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
@@ -65,14 +68,12 @@ export function RunDetail() {
 /**
  * The way back to the index, above the title.
  *
- * "Back to the index" was the last line of the page, under the stored output — so the
- * way out was reachable only by scrolling past everything somebody had come to read,
- * and it was drawn three times over the page's three states. One crumb, at the top,
- * where a person looks when they realise they are in the wrong run.
+ * One crumb, at the top, where a person looks when they realise they are in the
+ * wrong run.
  */
 function Crumb() {
   return (
-    <p className="mb-2 text-xs">
+    <p className="runs-crumb">
       <Link to="/runs">Runs</Link>
     </p>
   );
@@ -95,7 +96,8 @@ function KnownRun({ id }: { id: number }) {
   const cancel = useCancelRun();
   const release = useReleaseWorktree(id);
   const detail = run.data;
-  // #3/#4: the way out of a run, by key. Cancelling is deliberately not offered here: it is the
+  const showSkeleton = useDelayedLoading(detail === undefined && !run.isError);
+  // The way out of a run, by key. Cancelling is deliberately not offered here: it is the
   // hold-to-confirm button in the header, and a palette row or a bare key must not stop a run.
   const navigate = useNavigate();
   const toRuns = () => void navigate({ to: "/runs" });
@@ -117,9 +119,9 @@ function KnownRun({ id }: { id: number }) {
         <PageHeader title={`Run ${id}`} />
         {run.isError ? (
           <DetailError error={run.error} onRetry={() => void run.refetch()} />
-        ) : (
-          <Quiet says={`reading run ${id}…`} />
-        )}
+        ) : showSkeleton ? (
+          <Skeleton label={`Loading run ${id}`} variant="cards" count={3} />
+        ) : null}
       </>
     );
   }
@@ -187,24 +189,28 @@ function KnownRun({ id }: { id: number }) {
           opens the page to see, and it was previously assembled by reading a badge here, a
           second badge beside it and an exit code four blocks down. */}
       <PartOfLine partOf={detail.part_of} />
-      <RunPipeline
-        run={detail}
-        alive={alive}
-        onOpenRun={(runId) =>
-          void navigate({ to: "/runs/$runId", params: { runId: String(runId) } })
-        }
-      />
+      <section className="runs-overview" aria-label="Overview">
+        <RunPipeline
+          run={detail}
+          alive={alive}
+          onOpenRun={(runId) =>
+            void navigate({ to: "/runs/$runId", params: { runId: String(runId) } })
+          }
+        />
+        <div className="runs-overview-readings">
+          <Outcome run={detail} />
+          <Instruments run={detail} />
+        </div>
+      </section>
 
-      <Outcome run={detail} />
-
-      <Instruments run={detail} />
-
+      <div className="runs-blocks">
       {blocks}
 
       {/* Absent, not disabled. `steerable` was decided when the run was created
           and cannot change, so nothing a person could do here would make this
           run listen — a greyed-out box would be an invitation to try. */}
       {detail.steerable && <SteeringBox id={id} running={detail.status === "running"} />}
+      </div>
     </>
   );
 }
@@ -223,30 +229,26 @@ function PartOfLine({ partOf }: { partOf: Run["part_of"] }) {
 /**
  * The run's exit code, said once, and where it went next.
  *
- * The exit code used to be written in the facts, again in the stop explanation, and a third
- * time (the gate's own) beside the suite output, each with its own wording; and the two links
- * that matter most for a run that is over, the run that continued it and the conversation it
- * belongs to, sat at the foot of the facts in muted small text. This strip is the one place for
- * both. The gate's exit code stays in the test gate panel because it is a different number,
- * the suite's and not the run's. Absent is not zero: a run killed before it reported has no
- * exit code, which is not the same as exiting 0.
+ * This strip is the one place for the run's exit code and for the two links that
+ * matter most once a run is over: the run that continued it and the conversation it
+ * belongs to. The gate's exit code stays in the test gate panel because it is a
+ * different number, the suite's and not the run's. Absent is not zero: a run killed
+ * before it reported has no exit code, which is not the same as exiting 0.
  */
 function Outcome({ run }: { run: Run }) {
   return (
     <section className="runs-outcome" aria-label="Outcome">
-      <span className="runs-outcome-exit">
+      <span className="runs-outcome-exit" title="How the run process ended">
         {run.exit_code === null ? "No exit code recorded" : `Exit code ${run.exit_code}`}
       </span>
       {run.successor_run_id !== null && (
-        <span className="runs-outcome-link">
-          This run handed its context on.{" "}
-          <Link to={`/runs/${run.successor_run_id}`}>Run {run.successor_run_id} continued it</Link>.
+        <span className="runs-outcome-link" title="This run handed its context on">
+          <Link to={`/runs/${run.successor_run_id}`}>Run {run.successor_run_id} continued it</Link>
         </span>
       )}
       {run.chat_id != null && (
-        <span className="runs-outcome-link">
-          This run is one turn of a conversation.{" "}
-          <Link to={`/chats/${run.chat_id}`}>See the conversation</Link>.
+        <span className="runs-outcome-link" title="This run is one turn of a conversation">
+          <Link to={`/chats/${run.chat_id}`}>See the conversation</Link>
         </span>
       )}
     </section>
@@ -258,23 +260,16 @@ function Outcome({ run }: { run: Run }) {
 /**
  * The two readings that are figures, on one line under the pipeline.
  *
- * It carried the run's state and its gate's as badges too, until `RunPipeline` above it started
- * drawing both as stages. Two readings of one state on one screen is worse than either alone:
- * they are a poll apart, and the moment they disagree a person has to work out which of them is
- * the app being slow. The states are the picture's; the figures are this row's.
+ * No state badges here: `RunPipeline` above draws the run's and the gate's state as
+ * stages, and two readings of one state are a poll apart, so they would disagree.
+ * The states are the picture's; the figures are this row's.
  *
- * They were spread over a headline that said them as prose and a panel that said them
- * again as a definition list — "still going; $0.0310 spent; gate passed" above, a badge
- * and a bar below. Prose is the wrong shape for a figure that changes every three
- * seconds: it cannot be compared with the same figure on the run before it, and it puts
- * a number in the middle of a sentence where the eye has to parse to find it.
- *
- * So the figures are drawn as themselves, in one row, in the order the questions are
- * asked: what has it cost, and how full is it.
+ * Figures are drawn as themselves, not as prose, so they can be compared with the
+ * run before: what has it cost, and how full is it.
  */
 function Instruments({ run }: { run: Run }) {
   return (
-    <div className="mb-4">
+    <div className="runs-instruments">
       <div className="runs-gate-line">
         <CostLine
           costUsd={run.cost_usd}
@@ -296,25 +291,36 @@ function Instruments({ run }: { run: Run }) {
 /* ---------------------------------------------------------------- facts -- */
 
 function FactsPanel({ run }: { run: Run }) {
+  const route = routeInfo(run);
   return (
-    <Panel title="This run">
-      {/* Status, cost and context fill were here and are now the strip under the header:
-          they are the readings somebody arrives asking for, and they were four scrolls
-          into a definition list. What is left is what a definition list is for — the
-          fixed facts of a run, read once. */}
-      <dl className="runs-facts">
+    <Panel title="Details">
+      {/* Status, cost and context fill are the overview above. What is left is a definition
+          list read once: what the run is, how it was routed, what went into its prompt. */}
+      <dl className="runs-kv">
         <Fact label="Project">{run.project_id ?? "no project"}</Fact>
         <Fact label="Session">{run.session_id ?? "none recorded"}</Fact>
         <Fact label="Turns">{run.num_turns === null ? "none recorded" : String(run.num_turns)}</Fact>
-        <Fact label="Steerable">{run.steerable ? "yes: it accepts more turns" : "no"}</Fact>
+        <Fact label="Steerable">{run.steerable ? "yes" : "no"}</Fact>
+        <RouteRows route={route} />
+        <Fact
+          label="Prompt"
+          hint={
+            run.authored_prompt_estimate === null ? undefined : (
+              <Tip
+                name="About this estimate"
+                tip={
+                  run.cli_own_estimate === null
+                    ? "This run reported no token usage, so there is nothing to subtract our share from."
+                    : "Tool schemas, standing instructions, helpers and the prompt, against everything else the CLI sent: undivided, because nothing here can tell its parts apart."
+                }
+              />
+            )
+          }
+        >
+          <PromptBudget authored={run.authored_prompt_estimate} cliOwn={run.cli_own_estimate} />
+        </Fact>
       </dl>
-
-      <RouteBlock run={run} />
-
-      {/* What went into the prompt stays here and not in the strip above: it is read once, as a
-          fact of how the run was built, not watched like the cost and the context fill. */}
-      <PromptBudget authored={run.authored_prompt_estimate} cliOwn={run.cli_own_estimate} />
-
+      <RouteNotes route={route} />
     </Panel>
   );
 }
@@ -340,7 +346,16 @@ function failedAttempts(raw: string | null | undefined): string | null {
  * In `shadow` the advice is only a comparison, so it says whether it matched;
  * in `apply` the advice is what ran, and no comparison is drawn.
  */
-function RouteBlock({ run }: { run: Run }) {
+interface RouteInfo {
+  ran: string | null;
+  advised: string | null;
+  mode: "shadow" | "apply" | null;
+  failed: string | null;
+  unadvised: boolean;
+  matched: boolean;
+}
+
+function routeInfo(run: Run): RouteInfo {
   const ran = routeTriple([run.runner, run.model, run.effort]);
   const advised = routeTriple([run.advised_runner, run.advised_model, run.advised_effort]);
   const mode = run.route_mode === "shadow" || run.route_mode === "apply" ? run.route_mode : null;
@@ -348,33 +363,49 @@ function RouteBlock({ run }: { run: Run }) {
   // A mode with no decision is the router having given nothing usable: down, slow, refused, or an
   // answer outside what was asked. The run launched as it would have without it.
   const unadvised = mode !== null && !run.route_decision_id && advised === null;
-  if (ran === null && advised === null && failed === null && !unadvised) return null;
-
   const matched =
     mode === "shadow" &&
     advised !== null &&
     run.advised_runner === run.runner &&
     run.advised_model === run.model &&
     run.advised_effort === run.effort;
+  return { ran, advised, mode, failed, unadvised, matched };
+}
 
+/**
+ * What ran, and what the local router would have had it run, as rows of the details list.
+ * Nothing when the run carries none of it: a run from before the router has no trail.
+ * In `shadow` the advice is only a comparison, so it says whether it matched.
+ */
+function RouteRows({ route }: { route: RouteInfo }) {
+  const { ran, advised, mode, matched } = route;
   return (
-    <div className="runs-route">
-      {ran !== null && (
-        <p className="runs-route-row">
-          <span className="runs-route-label">Ran with</span> {ran}
-        </p>
-      )}
+    <>
+      {ran !== null && <Fact label="Ran with">{ran}</Fact>}
       {mode !== null && advised !== null && (
-        <p className="runs-route-row">
-          <span className="runs-route-label">Router advised</span> {advised}{" "}
-          <Badge tone={mode === "apply" ? "active" : "shadow"}>{mode}</Badge>
+        <Fact label="Router advised">
+          {advised} <Badge tone={mode === "apply" ? "active" : "shadow"}>{mode}</Badge>
           {mode === "shadow" && (
-            <span className="runs-route-match">{matched ? "matched what ran" : "differs from what ran"}</span>
+            <span
+              className="runs-route-match"
+              title={matched ? "Matches what ran" : "Differs from what ran"}
+            >
+              {matched ? "matches" : "differs"}
+            </span>
           )}
-        </p>
+        </Fact>
       )}
-      {unadvised && <p className="runs-successor">No usable advice; ran as configured.</p>}
-      {failed !== null && <p className="runs-successor">{`Already failed on this item: ${failed}`}</p>}
+    </>
+  );
+}
+
+function RouteNotes({ route }: { route: RouteInfo }) {
+  const { unadvised, failed } = route;
+  if (!unadvised && failed === null) return null;
+  return (
+    <div className="runs-kv-notes">
+      {unadvised && <p title="No usable advice; ran as configured">No advice</p>}
+      {failed !== null && <p title="Already failed on this item">{`Failed before: ${failed}`}</p>}
     </div>
   );
 }
@@ -383,14 +414,10 @@ function RouteBlock({ run }: { run: Run }) {
  * Where this run's prompt came from: the part we wrote, and everything else.
  *
  * **Two numbers, and there will never be a third.** The daemon knows exactly
- * what it put on the command line — the tool schemas its MCP server announced,
- * the standing instructions it appended, the helper definitions, the prompt —
- * and it knows the total the CLI reported. It does not know, and cannot find
- * out, how the remainder divides. The CLI's own system prompt, its built-in
- * tool definitions and whatever it loaded from a CLAUDE.md are all inside the
- * residual, and the daemon never sends the last of those, so no honest number
- * for it exists on this side. A third line here naming one of them would be a
- * guess wearing a measurement's clothes.
+ * what it put on the command line and the total the CLI reported, but not how
+ * the remainder divides (the CLI's own system prompt, built-in tool definitions,
+ * anything it loaded from a CLAUDE.md). A third line naming one of them would be
+ * a guess wearing a measurement's clothes.
  *
  * Both are labelled *estimate* and neither is labelled *tokens*, because both
  * are four characters to the token — right about the order of magnitude and
@@ -403,14 +430,16 @@ function RouteBlock({ run }: { run: Run }) {
  * read as *the CLI added nothing*, the exact opposite of the truth.
  */
 function PromptBudget({ authored, cliOwn }: { authored: number | null; cliOwn: number | null }) {
-  // Grouped for readability, and grouped by a NAMED locale rather than the
-  // host's. A bare `toLocaleString()` follows whatever ICU locale the machine
-  // happens to have, which rendered this `10 500` — narrow no-break space —
-  // under the test runner's own. The shell is English throughout, so the
-  // separator is a fact about this page and not about the machine showing it.
+  // Grouped by a NAMED locale rather than the host's: a bare `toLocaleString()`
+  // follows the machine's ICU locale (e.g. `10 500` with a narrow no-break space).
+  // The shell is English throughout.
   const grouped = (value: number) => value.toLocaleString("en-US");
   if (authored === null) {
-    return <p className="runs-successor">This run did not record what went into its prompt.</p>;
+    return (
+      <p className="runs-kv-quiet" title="This run did not record what went into its prompt">
+        Prompt not recorded
+      </p>
+    );
   }
   return (
     <>
@@ -424,22 +453,26 @@ function PromptBudget({ authored, cliOwn }: { authored: number | null; cliOwn: n
           {cliOwn === null ? "the rest is unknown" : `≈ ${grouped(cliOwn)} estimate: the CLI's own`}
         </span>
       </p>
-      <Tip
-        name="About this estimate"
-        tip={
-          cliOwn === null
-            ? "This run reported no token usage, so there is nothing to subtract our share from."
-            : "Tool schemas, standing instructions, helpers and the prompt, against everything else the CLI sent: undivided, because nothing here can tell its parts apart."
-        }
-      />
     </>
   );
 }
 
-function Fact({ label, children }: { label: string; children: ReactNode }) {
+function Fact({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  /** The info mark for this row, drawn right after the label (DESIGN.md, info icon placement). */
+  hint?: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <div className="runs-fact">
-      <dt>{label}</dt>
+      <dt>
+        {label}
+        {hint}
+      </dt>
       <dd>{children}</dd>
     </div>
   );
@@ -450,11 +483,9 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 /**
  * The two answers to "how did this end" in one panel, the suite's and the tool gate's.
  *
- * They were two panels in a row, and a failed run was read across both (and the exit code a
- * third time in the strip above). The sub-headings keep the distinction the two names exist
- * for: "Test gate" is a deterministic suite, "Why it stopped" is the daemon's own account.
- * The second is silent while it loads or when it cannot be read, so the panel then holds the
- * first alone.
+ * The sub-headings keep the distinction the two names exist for: "Test gate" is a
+ * deterministic suite, "Why it stopped" is the daemon's own account. The second is
+ * silent while it loads or when it cannot be read, so the panel then holds the first alone.
  */
 function EndBlock({ run, id, alive }: { run: Run; id: number; alive: boolean }) {
   return (
@@ -475,9 +506,7 @@ function EndBlock({ run, id, alive }: { run: Run; id: number; alive: boolean }) 
  *
  * A NULL `gate_status` is **no gate configured**, and it is rendered through
  * the same table every other state on this page goes through, so it cannot
- * quietly become a red pill. The distinction matters most for the person who
- * never wrote a gate: a UI that shows their absent test suite as a failure is
- * telling them their code is broken on the evidence of nothing at all.
+ * quietly become a red pill: an absent test suite is not a failure.
  */
 function GateSection({ run }: { run: Run }) {
   const measured = run.gate_status !== null && run.gate_status.trim() !== "";
@@ -495,8 +524,8 @@ function GateSection({ run }: { run: Run }) {
         </p>
       )}
       {!measured && (
-        <p className="runs-gate-note">
-          Nothing measured: no gate configured.
+        <p className="runs-gate-note" title="Nothing measured: no gate configured">
+          No gate
         </p>
       )}
       {run.gate_output !== null && run.gate_output !== "" && (
@@ -516,9 +545,7 @@ function GateSection({ run }: { run: Run }) {
  * "Test gate" above is the DETERMINISTIC gate: a test suite that ran and returned an
  * exit code, a verdict about the code. This is the TOOL gate: the classifier
  * deciding, call by call, whether the run was allowed to do a thing — and its
- * `kind: "gate"` means the run stopped waiting for a person to say yes. Two
- * mechanisms, one word, and a reader who conflates them draws exactly the wrong
- * conclusion about why their night ended.
+ * `kind: "gate"` means the run stopped waiting for a person to say yes.
  *
  * Nothing is rendered from `leading_up` for a kind that does not carry it: the
  * daemon sends `null` there rather than omitting the key, so an empty list and
@@ -540,19 +567,21 @@ function StopSection({ id, alive }: { id: number; alive: boolean }) {
           or the run simply asked for nothing, and only one of those is worth a
           person's time. */}
       {!data.decisions_recorded && (
-        <p className="runs-gate-note">
-          Watched by its starter: no tool gate decisions recorded.
+        <p className="runs-gate-note" title="Watched by its starter: no tool gate decisions recorded">
+          No gate decisions
         </p>
       )}
 
       {data.timeout !== null && (
         <p className="runs-gate-note">
-          {`Ran ${minutes(data.timeout.elapsed_seconds)} against a ${minutes(
+          {`Ran ${minutes(data.timeout.elapsed_seconds)}, silence ceiling ${minutes(
             data.timeout.silence_ceiling_seconds,
-          )} silence ceiling and a ${minutes(data.timeout.wall_ceiling_seconds)} wall clock. `}
-          {data.timeout.verdict === "silence"
-            ? "It went quiet."
-            : "Which limit fired is unknown."}
+          )}, wall clock ${minutes(data.timeout.wall_ceiling_seconds)}`}
+          {data.timeout.verdict === "silence" ? (
+            <span> · went quiet</span>
+          ) : (
+            <span title="Which limit fired is unknown"> · limit unknown</span>
+          )}
         </p>
       )}
 
@@ -564,7 +593,7 @@ function StopSection({ id, alive }: { id: number; alive: boolean }) {
 
       {data.leading_up !== null && data.leading_up.length > 0 && (
         <>
-          <p className="runs-gate-note">What it did just before, most recent first:</p>
+          <p className="runs-gate-note" title="Most recent first">Just before</p>
           {data.leading_up.map((decision, index) => (
             <StopDecisionLine key={`${decision.created_at}-${index}`} decision={decision} />
           ))}
@@ -581,22 +610,22 @@ function BriefingBlock({ id }: { id: number }) {
   // explains a run that is already visible and must not become a second error.
   if (isError || !data || typeof data.traced !== "boolean") return null;
 
-  let explanation: string | null = null;
+  let explanation: { label: string; why: string } | null = null;
   if (data.reason === "no_trace_context") {
-    explanation =
-      "This kind of run is briefed without a trace.";
+    explanation = { label: "No trace", why: "This kind of run is briefed without a trace." };
   } else if (data.reason === "past_retention") {
-    explanation =
-      "The briefing trace is past its retention window and was deleted.";
+    explanation = {
+      label: "Trace expired",
+      why: "The briefing trace is past its retention window and was deleted.",
+    };
   } else if (data.reason === "nothing_offered") {
-    explanation =
-      "Nothing was on offer: no approved knowledge in scope.";
+    explanation = { label: "Nothing offered", why: "Nothing was on offer: no approved knowledge in scope." };
   }
 
   return (
     <Panel title="What it was told">
       {explanation !== null ? (
-        <p className="runs-briefing-meta">{explanation}</p>
+        <p className="runs-briefing-meta" title={explanation.why}>{explanation.label}</p>
       ) : data.traced ? (
         <>
           <BriefingList title="Shown to the run" items={data.items.filter((item) => item.shown)} />
@@ -776,9 +805,8 @@ function RunTail({ id, alive, recorded }: { id: number; alive: boolean; recorded
         </ErrorNote>
       )}
       {chunk === RECORDED && (
-        <p className="runs-tail-note">
-          recorded: no live tail; see the stored output below
-          {recorded === null ? " (none kept)" : ""}.
+        <p className="runs-tail-note" title="No live tail: see the stored output below">
+          {recorded === null ? "Recorded, none kept" : "Recorded"}
         </p>
       )}
       {text !== "" &&
@@ -827,8 +855,8 @@ function RunTail({ id, alive, recorded }: { id: number; alive: boolean; recorded
 /**
  * The tail as events, parsed once per line instead of once per poll.
  *
- * `readRunStream(text)` re-read the whole of a buffer that can hold two megabytes on every
- * chunk. The tail only grows at its end, so the finished lines (everything up to the last
+ * Re-reading the whole buffer (up to two megabytes) on every chunk is avoided: the
+ * tail only grows at its end, so the finished lines (everything up to the last
  * newline) are parsed once and kept, each poll parses only the lines added since, and the
  * unfinished last line is read on its own every time. A raw run that straddles two reads is
  * joined back into one event, which is what a single parse of the whole text would have made.
@@ -916,8 +944,8 @@ const RunEventRow = memo(function RunEventRow({ event }: { event: RunEvent }) {
           <p className="runs-event-text">{event.text}</p>
         )}
         {event.kind === "result" && event.more > 0 && (
-          <span className="runs-event-more">
-            … {event.more} more {pluralWord(event.more, "line")}. Raw shows them
+          <span className="runs-event-more" title="Raw output shows them">
+            … {event.more} more {pluralWord(event.more, "line")}
           </span>
         )}
       </div>
@@ -972,10 +1000,11 @@ function StdStreams({ run }: { run: Run }) {
           <pre className="runs-pre">{run.stderr ?? "nothing recorded"}</pre>
         </>
       ) : (
-        <p className="runs-tail-note">
-          {run.stdout === null && run.stderr === null
-            ? "nothing was recorded for this run"
-            : "hidden: usually long"}
+        <p
+          className="runs-tail-note"
+          title={run.stdout === null && run.stderr === null ? undefined : "Usually long"}
+        >
+          {run.stdout === null && run.stderr === null ? "Nothing recorded" : "Hidden"}
         </p>
       )}
     </Panel>
@@ -1004,8 +1033,8 @@ function SteeringBox({ id, running }: { id: number; running: boolean }) {
     return (
       <Panel title="Speak to this run">
         <div className="runs-steer">
-          <p className="runs-tail-note">
-            No longer running: it cannot take another turn.
+          <p className="runs-tail-note" title="It cannot take another turn">
+            Not running
           </p>
           <div className="runs-steer-actions">
             <ConfirmButton
@@ -1110,9 +1139,12 @@ function DetailError({ error, onRetry }: { error: unknown; onRetry?: () => void 
     );
   }
   return (
-    <ErrorNote onRetry={onRetry}>
-      Could not reach the {DAEMON_NAME}: nothing is known about this run.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about this run"
+      action={onRetry !== undefined ? <Button onClick={onRetry}>Retry</Button> : undefined}
+    />
   );
 }
 
@@ -1133,12 +1165,9 @@ function daemonProse(refusal: ApiRefusal): Record<string, string> {
 /**
  * One derived sentence about where this run got to.
  *
- * **No figures.** It used to read "still going; $0.0310 spent; gate passed", and all
- * three of those are readings that belong in the strip below it, drawn as themselves:
- * a spend written into a sentence cannot be compared with the spend on the run before,
- * and a semicolon list of three states is a table somebody typed out. Terminal states use the
- * badge below names the state; only a live run needs the prose "still going". What is left
- * is the one thing that is genuinely prose — what this run was for, and where it ran.
+ * **No figures**: spend and gate state belong in the strip below, drawn as
+ * themselves. The badge below names the state; only a live run needs the prose
+ * "still going". What is left is what this run was for, and where it ran.
  */
 function headline(run: Run): string {
   // The badge below already names the state. A terminal headline says where it ran; only a live

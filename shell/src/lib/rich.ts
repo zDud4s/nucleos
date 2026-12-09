@@ -6,17 +6,10 @@
  * emits HTML or accepts it — the parser returns data, the component decides what an element is, and
  * a transcript containing `<script>` is a string containing `<script>` at every step.
  *
- * The set is closed, and it grew once, on evidence. It was fenced code, inline code, bold,
- * headings and bullets, on the argument that a chat answer leans on those five and that each shape
- * added is another way to mangle text that was fine as it was. Then a real answer was photographed
- * in the app: a numbered list came out as plain sentences, a nested bullet came out at its parent's
- * level, a table came out as five rows of pipes, and a link came out as its own square brackets
- * followed by a URL that wrapped mid-word. The argument was right about the risk and wrong about
- * the set — those are not exotic shapes, they are what an agent writes when it explains anything.
- *
- * So the set is now: fenced code, tables, headings, bullets (ordered and not, nested), quotes,
- * rules, and inline code, bold, italic and links. Everything outside it stays the characters it
- * was, and every opener without a closer stays the character it is.
+ * The set is closed, since each shape added is another way to mangle text that was fine as it
+ * was: fenced code, tables, headings, bullets (ordered and not, nested), quotes, rules, and inline
+ * code, bold, italic and links. Everything outside it stays the characters it was, and every
+ * opener without a closer stays the character it is.
  *
  * Kept beside `turns.ts` for the same reason that one is: shape, not fetching, and testable without
  * mounting anything.
@@ -210,8 +203,7 @@ const RULE = /^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/;
  * list ends.
  *
  * Blank lines are kept as their own `blank`: they are the paragraph breaks somebody typed, and a
- * renderer that dropped them runs two thoughts together. That was always the intent here, and for a
- * while the renderer dropped them anyway — an empty paragraph has no height.
+ * renderer that dropped them runs two thoughts together (an empty paragraph has no height).
  */
 export function lines(text: string): Line[] {
   const out: Line[] = [];
@@ -351,9 +343,8 @@ function linkAt(text: string, at: number): { span: Span; end: number } | null {
  * nothing, and an underscore in the middle of a name.
  *
  * Flat, deliberately: a span carries text and never other spans, so bold with a code chip inside it
- * comes out bold with visible backticks rather than nested. Nesting is the one shape left out,
- * because every version of it costs a parser that recurses into text it does not control, and the
- * answers this draws do not lean on it.
+ * comes out bold with visible backticks. Nesting would need a parser that recurses into text it
+ * does not control.
  */
 export function spans(text: string): Span[] {
   const out: Span[] = [];

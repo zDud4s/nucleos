@@ -2,18 +2,22 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+mod central;
 mod council;
 mod devtime;
 mod machine;
 mod models;
 mod pillars;
+mod run_cost;
 mod voice;
 
+pub use self::central::*;
 pub use self::council::*;
 pub use self::devtime::*;
 pub use self::machine::*;
 pub use self::models::*;
 pub use self::pillars::*;
+pub use self::run_cost::*;
 #[cfg(test)]
 use self::voice::DEFAULT_HOTKEYS;
 pub use self::voice::*;
@@ -167,7 +171,7 @@ fn default_true() -> bool {
 pub struct GraphConfig {
     #[serde(default = "default_max_items")]
     max_items: usize,
-    // Off unless a rule asks (owner decision, 2026-10-02): one core suite per intermediate item paid
+    // Off unless a rule asks (owner decision): one core suite per intermediate item paid
     // for states nobody ships. The last item's gate runs regardless, over the merged job branch.
     #[serde(default)]
     pub gate_after_each_item: bool,
@@ -237,7 +241,7 @@ pub struct RepoTrigger {
     pub prompt: String,
 }
 
-/// Spec A D7: the judge's thresholds for this project. Both absent means the measured defaults.
+/// The judge's thresholds for this project. Both absent means the measured defaults.
 #[derive(Debug, Clone, Default, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct JudgeConfig {
@@ -252,8 +256,8 @@ pub const DEFAULT_STEP_TIMEOUT_SECS: u64 = 600;
 /// Names a `builtin:<name>` step may carry. The daemon knows nothing else.
 pub const KNOWN_BUILTIN_STEPS: &[&str] = &["renumber-sequence"];
 
-/// One step the VCS queue runs on the merged tree, after the merge and before the gate (spec
-/// 2026-11-09 passos de integracao §3). Steps run in the order they are declared.
+/// One step the VCS queue runs on the merged tree, after the merge and before the gate.
+/// Steps run in the order they are declared.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct IntegrationStep {
@@ -285,7 +289,7 @@ fn step_enabled() -> bool {
     true
 }
 
-/// Spec B D4: the resolver's thresholds for this project. All absent means 0.85 everywhere.
+/// The resolver's thresholds for this project. All absent means 0.85 everywhere.
 #[derive(Debug, Clone, Default, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct JudgeResolveConfig {
@@ -420,15 +424,15 @@ pub struct AutopilotRules {
     /// `active_integration_steps()` and `merge_gate_required()`.
     #[serde(default)]
     pub integration_steps: Vec<IntegrationStep>,
-    /// Whether the daemon runs the full gate on the target after a merge lands (spec
-    /// 2026-10-05 §6.1). Off by default — a project that says nothing behaves exactly as before
+    /// Whether the daemon runs the full gate on the target after a merge lands.
+    /// Off by default — a project that says nothing behaves exactly as before
     /// this key existed. Read by the post-merge worker (`verify_postgate_worker`) and by
     /// `git_exec::gate_the_merge`, which decides what the gate before publish measures once this is
     /// on. Turning it on is the owner's decision (F3-8).
     #[serde(default)]
     pub gate_after_land: bool,
     /// Whether the daemon reverts a merge the post-merge gate bisected to a confirmed culprit
-    /// (spec 2026-10-05 §6.2, D4). Off by default — a project that says nothing behaves exactly as
+    /// Off by default — a project that says nothing behaves exactly as
     /// before this key existed. The post-merge worker reads it only when `gate_after_land` is on as
     /// well, since without that gate there is no culprit. Turning it on is the owner's decision
     /// (F3-8); nothing in the daemon sets it.
@@ -472,12 +476,12 @@ pub struct AutopilotRules {
     /// autonomous node may move the worktree under a person who is working in it.
     #[serde(default)]
     pub attention_brake: Option<bool>,
-    /// Spec A D7: `judge: { allow_at, deny_at }`. Read through `judge_thresholds()` only, for the
+    /// `judge: { allow_at, deny_at }`. Read through `judge_thresholds()` only, for the
     /// reason `gate_retries()` gives: a caller reading the raw numbers would honour a loosening
     /// the daemon promises never to honour.
     #[serde(default)]
     pub judge: JudgeConfig,
-    /// Spec B D4: read through `resolve_thresholds()` only, for the reason `judge_thresholds()`
+    /// Read through `resolve_thresholds()` only, for the reason `judge_thresholds()`
     /// gives: a caller reading the raw numbers would honour a loosening the daemon never honours.
     #[serde(default)]
     pub judge_resolve: JudgeResolveConfig,
@@ -567,11 +571,18 @@ impl AutopilotRules {
     }
 
     /// `bash scripts/gate-diff.sh --only a,b scripts/gates.sh` when `gate_targets` is set, else
-    /// `None`. `--only` takes a comma-separated list.
+    /// `None`. `--only` takes a comma-separated list. On Windows the first word is Git for
+    /// Windows' bash, quoted (`crate::git_bash`), because a bare `bash` there is WSL's.
     pub fn composed_gate_command(&self) -> Option<String> {
+        self.composed_gate_command_with(&crate::git_bash::command_word())
+    }
+
+    /// `composed_gate_command` with an explicit first word (`bash`, or an already quoted path),
+    /// so the formatting is testable without the machine's layout.
+    pub fn composed_gate_command_with(&self, bash: &str) -> Option<String> {
         self.gate_targets.as_ref()?;
         Some(format!(
-            "bash scripts/gate-diff.sh --only {} scripts/gates.sh",
+            "{bash} scripts/gate-diff.sh --only {} scripts/gates.sh",
             self.local_targets().join(",")
         ))
     }
@@ -624,7 +635,7 @@ impl AutopilotRules {
         self.attention_brake.unwrap_or(true)
     }
 
-    /// The thresholds the judge decides with, after D7's tightening, with a `warn` for every value
+    /// The thresholds the judge decides with, after tightening, with a `warn` for every value
     /// pulled back. Warned on every read and not once: it is read per consultation, and a loosened
     /// safety threshold is the one line in this file that should keep being loud.
     pub fn judge_thresholds(&self) -> crate::judge::Thresholds {
@@ -901,6 +912,47 @@ fn repo_relative_fault(path: &str) -> Option<&'static str> {
         return Some("must not climb out of the repo with `..`");
     }
     None
+}
+
+/// Setting key: how many per-chat sandbox repos may exist at once.
+pub const SANDBOX_POOL_SIZE_KEY: &str = "sandbox.pool_size";
+/// Setting key: days a chat repo may sit unused before it is closed.
+pub const SANDBOX_CHAT_IDLE_DAYS_KEY: &str = "sandbox.chat_idle_days";
+const DEFAULT_SANDBOX_POOL_SIZE: usize = 16;
+const DEFAULT_SANDBOX_CHAT_IDLE_DAYS: u64 = 1;
+
+/// The sandbox's pool limits, read from the settings rows named above. A value that is missing,
+/// not a number or zero keeps the default: a typo must not make every chat repo expire at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxLimits {
+    pub pool_size: usize,
+    pub chat_idle_days: u64,
+}
+
+impl Default for SandboxLimits {
+    fn default() -> Self {
+        Self {
+            pool_size: DEFAULT_SANDBOX_POOL_SIZE,
+            chat_idle_days: DEFAULT_SANDBOX_CHAT_IDLE_DAYS,
+        }
+    }
+}
+
+impl SandboxLimits {
+    /// Builds the limits from the raw values of the two settings.
+    pub fn from_values(pool_size: Option<&str>, chat_idle_days: Option<&str>) -> Self {
+        let default = Self::default();
+        let number = |raw: Option<&str>| raw.and_then(|v| v.trim().parse::<u64>().ok());
+        Self {
+            pool_size: number(pool_size)
+                .filter(|n| *n > 0)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(default.pool_size),
+            chat_idle_days: number(chat_idle_days)
+                .filter(|n| *n > 0)
+                .unwrap_or(default.chat_idle_days),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1698,18 +1750,48 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
         let rules = rules_from("gate_targets: {shell: ci, hooks: local, core: local}\n").unwrap();
         assert_eq!(rules.local_targets(), vec!["core", "hooks"]);
         assert_eq!(
-            rules.composed_gate_command().as_deref(),
+            rules.composed_gate_command_with("bash").as_deref(),
             Some("bash scripts/gate-diff.sh --only core,hooks scripts/gates.sh")
         );
+    }
+
+    #[test]
+    fn composed_gate_command_takes_a_quoted_git_bash_on_windows() {
+        let rules = rules_from("gate_targets: {core: local}\n").unwrap();
+        let bash = crate::git_bash::program_word("C:/Program Files/Git/bin/bash.exe");
+        let command = rules.composed_gate_command_with(&bash).unwrap();
+        assert_eq!(
+            command,
+            "\"C:/Program Files/Git/bin/bash.exe\" scripts/gate-diff.sh --only core scripts/gates.sh"
+        );
+        let argv = crate::gate::split_command(&command).unwrap();
+        assert_eq!(argv[0], "C:/Program Files/Git/bin/bash.exe");
+        assert_eq!(argv[1], "scripts/gate-diff.sh");
+    }
+
+    #[test]
+    fn composed_gate_command_uses_this_os_bash() {
+        let rules = rules_from("gate_targets: {core: local}\n").unwrap();
+        let tail = " scripts/gate-diff.sh --only core scripts/gates.sh";
+        let command = rules.composed_gate_command().unwrap();
+        if cfg!(windows) {
+            assert!(command.starts_with('"'), "{command}");
+            assert!(command.ends_with(&format!("bash.exe\"{tail}")), "{command}");
+        } else {
+            assert_eq!(command, format!("bash{tail}"));
+        }
     }
 
     #[test]
     fn postgate_command_prefers_the_composed_one() {
         let rules =
             rules_from("gate_command: \"git --version\"\ngate_targets: {core: local}\n").unwrap();
-        assert_eq!(
-            rules.postgate_command().as_deref(),
-            Some("bash scripts/gate-diff.sh --only core scripts/gates.sh")
+        assert_eq!(rules.postgate_command(), rules.composed_gate_command());
+        assert!(
+            rules
+                .postgate_command()
+                .unwrap()
+                .ends_with(" scripts/gate-diff.sh --only core scripts/gates.sh")
         );
     }
 
@@ -1961,9 +2043,8 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
 
     /// The overnight case is the one this field exists for. A job fired at 03:00 with nobody
     /// watching is precisely the job that can eat the whole house allowance before morning, and
-    /// until now it was the only kind that could not be given a ceiling of its own: `POST /jobs`
-    /// has taken `budget_usd` since the column did, and the scheduler hard-coded `None` because
-    /// there was nowhere in a rule to write one.
+    /// it needs a ceiling of its own: `POST /jobs` takes `budget_usd`, and a rule is the only way a
+    /// scheduled job can carry one.
     ///
     /// A PUBLIC field, unlike `max_items` and `gate_retries`. Those two are private behind an
     /// accessor because the accessor applies a CEILING; a budget has no ceiling to apply, because
@@ -2146,7 +2227,7 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
         );
     }
 
-    /// A window starting after 21:00 UTC would cross midnight and emit two digests (§6.3).
+    /// A window starting after 21:00 UTC would cross midnight and emit two digests.
     #[test]
     fn a_digest_hour_that_would_cross_midnight_is_corrected() {
         assert_eq!(
@@ -2160,7 +2241,7 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
         assert_eq!(email_config_from("digest_hour_utc: 0\n").digest_hour_utc, 0);
     }
 
-    /// Above 30 days the row itself is gone, so a larger value would keep nothing extra (§7.2).
+    /// Above 30 days the row itself is gone, so a larger value would keep nothing extra.
     #[test]
     fn retention_is_capped_at_the_row_pruning_horizon() {
         assert_eq!(
@@ -2412,7 +2493,7 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
     /// guessed. The difference is money: rounding `rounds: 4` down to 3 still buys a third round
     /// nobody asked for, and rounding it up is not a shape this file knows how to run at all.
     ///
-    /// Three is the ceiling since the owner chose 1-3 rounds with an early stop (spec 2026-10-02),
+    /// Three is the ceiling since the owner chose 1-3 rounds with an early stop,
     /// so `rounds: 3` moves from the refused list to the accepted one and `rounds: 4` takes its
     /// place as the first value past the edge.
     ///
@@ -2859,7 +2940,7 @@ resolve_effort: \"  \"
         assert!(load_models_config(&path).is_err());
     }
 
-    /// Spec A D7: a project's judge thresholds are read, pulled to the measured limits, and a
+    /// A project's judge thresholds are read, pulled to the measured limits, and a
     /// misspelt key is a startup error like every other key in this file.
     #[test]
     fn a_projects_judge_thresholds_only_tighten() {
@@ -2887,7 +2968,7 @@ resolve_effort: \"  \"
         assert!(parse_schedule_rules("judge:\n  allow: 0.9\n").is_err());
     }
 
-    /// Spec B D4: a project's resolver thresholds are read, pulled toward caution, and a misspelt
+    /// A project's resolver thresholds are read, pulled toward caution, and a misspelt
     /// key is a startup error like every other key in this file.
     #[test]
     fn a_projects_resolver_thresholds_only_move_toward_caution() {
@@ -4157,7 +4238,7 @@ cycle_seconds: 30
         }
     }
 
-    /// Embeddings are always local (spec 5.4, D6): the key names an Ollama model, and a file that
+    /// Embeddings are always local: the key names an Ollama model, and a file that
     /// predates it must keep working, so absence is the small default rather than an error.
     #[test]
     fn embedding_model_defaults_to_a_small_ollama_model_and_can_be_overridden() {
@@ -4203,7 +4284,7 @@ gpt-5.5: { input: 1.25, output: 10.0, cache_read: 0.125, cache_write: null, sour
 
     #[test]
     fn model_prices_drop_only_a_bad_entry() {
-        // Owner, 2026-10-18 (open decision 3): one bad price must not take model routing down with it.
+        // Owner decision: one bad price must not take model routing down with it.
         for bad in ["-1.0", ".nan", ".inf"] {
             let text = format!(
                 "claude_model: opus\ncodex_model: gpt\nmodel_prices:\n  m: {{ input: {bad}, output: 1.0 }}\n  \

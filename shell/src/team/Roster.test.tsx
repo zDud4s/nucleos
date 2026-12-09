@@ -185,9 +185,8 @@ async function renderRoster(
 
 describe("Roster", () => {
   /**
-   * The structure is the subject. These two are what the first version of the tab could not do:
-   * an idle department drew three boxes and "nothing in flight", and said nothing about how it is
-   * put together or what it runs under.
+   * The structure is the subject: how the department is put together and what it runs under,
+   * even when nothing is in flight.
    */
   it("draws the team itself, with the limits it runs under", async () => {
     await renderRoster(team(), [listRow()]);

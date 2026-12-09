@@ -34,6 +34,17 @@ pub async fn resume(
     session_id: &str,
     cwd: Option<&str>,
 ) -> Result<Resumed, ResumeError> {
+    resume_with(state, session_id, cwd, RESUME_PROMPT).await
+}
+
+/// [`resume`] with a prompt of the caller's: a tree event that wakes the session that launched the
+/// tree (`tree_job::session_wake`) says what happened instead of the generic continue.
+pub async fn resume_with(
+    state: &AppState,
+    session_id: &str,
+    cwd: Option<&str>,
+    prompt: &str,
+) -> Result<Resumed, ResumeError> {
     let known: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT chat_id, cwd FROM chats WHERE ide_session_id = ?
          UNION
@@ -82,7 +93,7 @@ pub async fn resume(
         return Err(ResumeError::NotWired);
     };
     let sent = turns
-        .send_or_queue(state, &chat_id, RESUME_PROMPT, &[], Origin::Shell)
+        .send_or_queue(state, &chat_id, prompt, &[], Origin::Shell)
         .await
         .map_err(|error| {
             if error == NOT_WIRED {

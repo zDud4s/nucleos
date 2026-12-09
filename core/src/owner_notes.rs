@@ -1,11 +1,11 @@
 //! The owner's own notes: storage for a second brain that belongs to the person.
 //!
-//! **Owner only.** Like `notes.rs` (`job_notes`, see its module doc at lines 19-22), this is not a
-//! channel an agent can write to, and it goes further: nothing in the agent's memory reads this
-//! module. `brief`, `knowledge` and `mcp_tools` never touch these tables, so a note reaches no
-//! prompt unless a person deliberately teaches it (a separate, proposal-gated step). The one
-//! exception is `distill.rs`, which reads project-linked notes as dossier context only
-//! (`<state_dir>/specs/2026-10-05-destilador-design.md` D4).
+//! **Owner only.** Like `notes.rs` (`job_notes`), this is not a channel an agent can write to, and
+//! nothing in the agent's memory reads this module. `brief`, `knowledge` and `mcp_tools` never
+//! touch these tables, so a note reaches no prompt unless a person deliberately teaches it (a
+//! separate, proposal-gated step). The exceptions are the sanctioned readers guarded by the
+//! source-scan test at the bottom of this file (`distill.rs` reads project-linked notes as
+//! dossier context only).
 //!
 //! This module owns the `owner_notes*` SQL. The vocabularies below are checked here, before the
 //! write, because the migration carries no CHECK constraints (the house rule of 0143).
@@ -651,11 +651,9 @@ fn sql_table(kind: &str) -> Option<&'static str> {
 /// The text of every ACTIVE note linked to a project, or to the given job, oldest first and each
 /// note once even when it is linked to both.
 ///
-/// This exists solely for the distiller's dossier, under D4 of
-/// `<state_dir>/specs/2026-10-05-destilador-design.md` - the one sanctioned exception to the rule
-/// that agents never read owner notes. The text is context for the dossier and must never be
-/// injected into a prompt run or quoted into knowledge; the only direct note -> knowledge door
-/// stays `teach`.
+/// This exists solely for the distiller's dossier, a sanctioned exception to the rule that agents
+/// never read owner notes. The text is context for the dossier and must never be injected into a
+/// prompt run or quoted into knowledge; the only direct note -> knowledge door stays `teach`.
 pub async fn active_note_texts_for_project(
     pool: &SqlitePool,
     project_id: &str,
@@ -676,8 +674,8 @@ pub async fn active_note_texts_for_project(
     .await
 }
 
-/// Vectors of the ACTIVE notes embedded by `model`, by id. Ids and vectors only: the theme clustering
-/// (spec 2026-10-22 section 6.2) needs no note text, so none is returned (section 10).
+/// Vectors of the ACTIVE notes embedded by `model`, by id. Ids and vectors only: the theme
+/// clustering needs no note text, so none is returned.
 pub async fn vectors_for_clustering(
     pool: &SqlitePool,
     model: &str,
@@ -696,8 +694,7 @@ pub async fn vectors_for_clustering(
         .collect())
 }
 
-/// Text of the ACTIVE notes among `ids`, by id. For the two sanctioned readers of spec 2026-10-22
-/// section 10 only: the theme synthesis (`themes.rs`) and the generalisation pass (`generalise.rs`),
+/// Text of the ACTIVE notes among `ids`, by id. For the two sanctioned readers only: the theme synthesis (`themes.rs`) and the generalisation pass (`generalise.rs`),
 /// as owner context that is never quoted and never injected into an agent's prompt.
 pub async fn texts_for_ids(pool: &SqlitePool, ids: &[i64]) -> sqlx::Result<Vec<(i64, String)>> {
     if ids.is_empty() {
@@ -1282,9 +1279,8 @@ mod tests {
     }
 
     /// `distill.rs` may name the notes module in exactly one place: the call that reads a project's
-    /// notes for the dossier (spec `2026-10-07-fronteira-prompts-design.md` section 5.2). Production
-    /// code only - the file is cut at its `#[cfg(test)] mod tests`, since its tests must create notes -
-    /// and `//` comment lines are skipped.
+    /// notes for the dossier. Production code only - the file is cut at its `#[cfg(test)] mod
+    /// tests`, since its tests must create notes - and `//` comment lines are skipped.
     fn distill_mentions_are_sanctioned(source: &str) -> bool {
         let needle = ["owner", "note"].join("_");
         one_call_is_sanctioned(source, &format!("{needle}s::active_note_texts_for_project"))
@@ -1308,8 +1304,8 @@ mod tests {
 
     /// `themes.rs` may name the notes module in exactly two places: the call that reads the vectors of
     /// the active notes for the theme grouping, and the call that reads the text of the member notes
-    /// for the synthesis of an accepted theme. Both are owner-only readers (spec 2026-10-22
-    /// section 10): grouping needs vectors, never text; the synthesis text never leaves the Brain.
+    /// for the synthesis of an accepted theme. Both are owner-only readers: grouping needs vectors,
+    /// never text; the synthesis text never leaves the Brain.
     fn themes_mentions_are_sanctioned(source: &str) -> bool {
         let needle = ["owner", "note"].join("_");
         calls_are_sanctioned(
@@ -1322,7 +1318,7 @@ mod tests {
     }
 
     /// `distill/generalise.rs` may name the notes module in exactly two places: the nearest-notes lookup
-    /// (ids and cosines) and the text of those notes as owner context (spec 2026-10-22 section 10).
+    /// (ids and cosines) and the text of those notes as owner context.
     fn generalise_mentions_are_sanctioned(source: &str) -> bool {
         let needle = ["owner", "note"].join("_");
         calls_are_sanctioned(
@@ -1766,7 +1762,7 @@ use crate::{needle}s;"
     }
 
     /// The guard below scans production code only: a test module may read the notes table to
-    /// assert behaviour (D4 is about production reach, not about what a test inspects).
+    /// assert behaviour (the rule is about production reach, not about what a test inspects).
     #[test]
     fn no_core_module_but_eight_mentions_owner_notes() {
         // Same guard as `redact.rs`: refuse to scan another checkout's sources.
@@ -1781,14 +1777,12 @@ use crate::{needle}s;"
             running_in.display(),
         );
         // `distill.rs` is the one sanctioned exception, and only for its single call to
-        // `active_note_texts_for_project`: D4 of
-        // `<state_dir>/specs/2026-10-05-destilador-design.md` lets the distiller's dossier read
-        // the notes linked to a project, as context only.
+        // `active_note_texts_for_project`: the distiller's dossier may read the notes linked to a
+        // project, as context only.
         // `capture.rs` is the other: one call, `create_linked_to_job_in`. A channel capture answer is
         // the owner writing a note; `capture.rs` only forwards it and never reads notes back.
-        // `channels/commands.rs` is the third: one call, `create(`, for `/note`. That command is the
-        // owner writing a note from a channel; `commands.rs` only forwards it and never reads notes
-        // back (plan A2 C2b).
+        // `channels/commands.rs` is the third: one call, `create(`, for `/note`, likewise only
+        // forwarding.
         // `lib.rs` only declares the module (`pub mod owner_notes;`) since the core lib/bin split.
         let allowed = ["owner_notes.rs", "http.rs", "main.rs", "lib.rs"];
         let needle = ["owner", "note"].join("_");

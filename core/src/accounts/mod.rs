@@ -168,7 +168,7 @@ pub struct AccountPick {
 }
 
 impl AccountPick {
-    /// Today's launch: no account, no env, no reservation.
+    /// No account, no env, no reservation.
     pub fn default_launch() -> Self {
         Self::default()
     }

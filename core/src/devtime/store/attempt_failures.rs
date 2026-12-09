@@ -1,4 +1,4 @@
-//! Metric 7's read (spec 2026-10-17-analytics-devtime §3 and §5.1): the window's tool attempts
+//! Metric 7's read: the window's tool attempts
 //! grouped by tool, program, outcome and failure class, for `analytics/devtime/tool_failures.rs`
 //! to assemble. Read-only.
 //!
@@ -50,7 +50,7 @@ pub(crate) const ATTEMPT_FAILURE_PROJECT_SQL: &str =
 /// The current window's tool attempts (`since <= started_at < until`), grouped by tool, program,
 /// outcome and failure class, for one project or all of them. The window is the current one only:
 /// there is no previous-window counterpart. `cmd_program` is raw, exactly as the parser stored it;
-/// redacting it is the assembler's job (spec §8).
+/// redacting it is the assembler's job.
 pub async fn attempt_failure_rows(
     pool: &SqlitePool,
     project_id: Option<&str>,
@@ -325,7 +325,7 @@ mod tests {
             .collect()
     }
 
-    /// Spec §9 (performance): both forms take their rows from migration 0255's covering index,
+    /// Performance: both forms take their rows from migration 0255's covering index,
     /// and no table is scanned.
     #[tokio::test]
     async fn the_attempt_reads_take_rows_from_the_day_index() {

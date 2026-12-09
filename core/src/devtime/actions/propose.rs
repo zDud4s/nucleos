@@ -1,5 +1,6 @@
-//! `propose` decision for cross-session findings F1 (repeated command) and F2 (repeated
-//! correction). The function is pure: state and config in, one [`Decision`] out.
+//! `propose` decision for cross-session findings such as F1 (repeated command) and F2 (repeated
+//! correction). The function is pure: state and config in, one [`Decision`] out. This file also
+//! holds [`proposal_kind`], the one mapping from a rule to its `proposals.kind`.
 
 use crate::config::DevtimeActionsConfig;
 use crate::devtime::actions::Decision;
@@ -79,11 +80,14 @@ pub fn decide_propose(
     }
 }
 
-/// The `proposals.kind` a rule's proposal is filed under: F1 a script, F2 a gotcha.
+/// The `proposals.kind` a rule's proposal is filed under, chosen by the remedy: F1 a script; F2, B2
+/// (hook block) and B3 (wrong shell) a gotcha note; E2 and B6 (permissions) a permission-rule review.
+/// `None` when the rule has no proposal kind.
 pub fn proposal_kind(rule_id: &str) -> Option<&'static str> {
     match rule_id {
         "F1" => Some("devtime-script"),
-        "F2" => Some("devtime-gotcha"),
+        "F2" | "B2" | "B3" => Some("devtime-gotcha"),
+        "E2" | "B6" => Some("devtime-permission"),
         _ => None,
     }
 }
@@ -230,11 +234,16 @@ mod tests {
     }
 
     #[test]
-    fn proposal_kind_maps_f1_f2_and_nothing_else() {
+    fn proposal_kind_maps_the_propose_rules_and_nothing_else() {
         assert_eq!(proposal_kind("F1"), Some("devtime-script"));
         assert_eq!(proposal_kind("F2"), Some("devtime-gotcha"));
+        assert_eq!(proposal_kind("E2"), Some("devtime-permission"));
+        assert_eq!(proposal_kind("B6"), Some("devtime-permission"));
+        assert_eq!(proposal_kind("B2"), Some("devtime-gotcha"));
+        assert_eq!(proposal_kind("B3"), Some("devtime-gotcha"));
         assert_eq!(proposal_kind("D3"), None);
-        assert_eq!(proposal_kind("E2"), None);
+        assert_eq!(proposal_kind("D4"), None);
+        assert_eq!(proposal_kind("B1"), None);
     }
 
     #[test]

@@ -78,7 +78,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: shell/package-lock.json
+          cache-dependency-path: |
+            shell/package-lock.json
+            site/package-lock.json
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
@@ -102,6 +104,16 @@ jobs:
       - name: Install shell dependencies
         working-directory: shell
         run: npm ci
+
+      # The shell build only stages an existing site/dist (fail-open), so build the docs site first
+      # or the release ships without /docs/.
+      - name: Install site dependencies
+        working-directory: site
+        run: npm ci
+
+      - name: Build the docs site
+        working-directory: site
+        run: npm run build
 
       - name: Guard the release config
         shell: bash

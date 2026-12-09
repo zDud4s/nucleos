@@ -8,13 +8,12 @@
  * **One copy because the graph has a trap in it that is invisible from the outside.** A
  * `ScriptProcessorNode` only fires `onaudioprocess` once the graph reaches `destination`, and
  * wiring the microphone straight there plays it out loud through the speakers while it records —
- * so a zero-gain node sits between them. Neither half of that is guessable, neither is visible in
- * jsdom (which has no `AudioContext` and no `getUserMedia`), and a second copy that dropped either
- * would record silence or howl. It was written twice already before this file existed.
+ * so a zero-gain node sits between them. Neither half is visible in jsdom (no `AudioContext`, no
+ * `getUserMedia`), and a copy that dropped either would record silence or howl.
  *
- * The hands-free conversation in `data/conversation.ts` deliberately does NOT use this. It reads
- * frames as they arrive — a gate decides mid-recording when somebody stopped talking — where both
- * callers here only want the whole thing at the end. Same three nodes, genuinely different job.
+ * The hands-free conversation in `data/conversation.ts` deliberately does NOT use this: it reads
+ * frames as they arrive (a gate decides mid-recording when somebody stopped talking), where both
+ * callers here want the whole recording at the end.
  */
 
 import {

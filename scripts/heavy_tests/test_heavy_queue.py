@@ -166,7 +166,9 @@ class QueueTests(unittest.TestCase):
         return sorted(h.iterdir()) if h.exists() else []
 
     def assert_started(self, tag: str) -> None:
-        self.assertTrue(wait_for(lambda: self.started(tag)), f"{tag} never started")
+        # Spawning a helper plus its broker subprocess takes 16-20 s even idle; under parallel
+        # gates it overran the 30 s default and failed test_admission_by_weight_capacity.
+        self.assertTrue(wait_for(lambda: self.started(tag), timeout=90.0), f"{tag} never started")
 
     def assert_stays_queued(self, tag: str, secs: float = 1.2) -> None:
         time.sleep(secs)
@@ -275,6 +277,7 @@ class QueueTests(unittest.TestCase):
         rc, out, err = self.finish(p)
         self.assertEqual(rc, 75, err)
         self.assertIn("in queue for", err)
+        self.assertIn("QUEUE TIMEOUT (exit 75", err, "a distinct retryable infra marker, not a red finding")
         self.assertIn("nothing was compiled", err)
         self.assertIn("try again", err)
         self.assertIn("600000", err, "the message must say how to re-run with a longer Bash timeout")

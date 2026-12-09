@@ -4,13 +4,8 @@
 //! other obvious shape and worse: spawning demands `'static`, so every caller would have to clone
 //! whatever the futures borrow — for `council.rs` that meant a whole `Driver` per seat.
 //!
-//! **It exists as a module because it existed twice.** `council.rs::futures_join_all` and
-//! `assistants.rs::join_all_concurrently` were the same twenty lines under two names, and the
-//! second one's own doc said so while adding itself anyway: the packet that wrote it was not
-//! allowed to edit `council.rs`, so the only move available to it was the duplication it was
-//! documenting. Neither copy could be the shared one without an import pointing the wrong way —
-//! an assistant factory has no business depending on the council — so the function moved out from
-//! under both.
+//! It lives in the base crate because both `council.rs` and `assistants.rs` need it, and neither
+//! may depend on the other.
 //!
 //! Owns how a set of futures is driven and nothing else: it does not spawn, does not time out, and
 //! does not decide what happens to a result. A caller that needs a deadline wraps its own futures

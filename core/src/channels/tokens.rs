@@ -1,4 +1,4 @@
-//! Button action tokens (flow F, Anexo D.13). Issued beside the message that shows a button,
+//! Button action tokens. Issued beside the message that shows a button,
 //! redeemed once, in the conversation they were issued to, while the proposal is still pending.
 //! This module never approves or rejects a proposal: `ingest` does that after `Fresh`.
 
@@ -134,8 +134,9 @@ pub async fn redeem(
 }
 
 /// Inside `access::forget`'s transaction: deletes the UNUSED tokens of `channel` whose
-/// conversation is no longer allowed. Allowed (conservative rule, Q13 = A): equal to a remaining
-/// identity's `conversation_ref`, or listed in `project_conversations`. Returns the rows deleted.
+/// conversation is no longer allowed. Allowed (conservative rule): equal to a remaining
+/// identity's `conversation_ref`, or listed in `project_conversations` (where the caller also puts
+/// covered threads and the category topics of paired chats). Returns the rows deleted.
 pub async fn purge_unallowed(
     conn: &mut SqliteConnection,
     channel: &str,

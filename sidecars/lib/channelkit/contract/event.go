@@ -29,7 +29,7 @@ func (k *ConversationKind) UnmarshalJSON(b []byte) error {
 	return fmt.Errorf("unknown conversation kind %q", s)
 }
 
-// PartType discriminates an inbound message part (T3).
+// PartType discriminates an inbound message part.
 type PartType string
 
 const (
@@ -74,7 +74,7 @@ type Sender struct {
 	Name *string `json:"name,omitempty"`
 }
 
-// InPart is one part of an inbound message. It is a raw struct (T12): every
+// InPart is one part of an inbound message. It is a raw struct: every
 // field any type may carry is optional here and Validate enforces the per-type
 // rules.
 type InPart struct {
@@ -96,7 +96,7 @@ type Message struct {
 }
 
 // Event is an inbound event (an input shape: decode it strictly). At is kept as
-// the string that arrived (T5). The origin never travels in the body.
+// the string that arrived. The origin never travels in the body.
 type Event struct {
 	EventID      *string        `json:"event_id" kit:"required"`
 	At           *string        `json:"at,omitempty"`

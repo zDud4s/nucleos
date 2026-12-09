@@ -22,11 +22,9 @@ const HOUR = 3_600_000;
 /**
  * Timestamps relative to the real clock, and not a frozen one.
  *
- * The notch reads `Date.now()` once per render and phrases every reset against it, so a fixture
- * with a fixed date would say "reset 8 months ago" and assert nothing about the phrasing. Offsets
- * keep the phrase stable — and the halves are deliberate: `relativeText` floors, so 3.5h reads as
- * "3h" however many milliseconds the test itself takes, where 3h exactly would fall to "2h" the
- * moment it took one.
+ * The notch reads `Date.now()` once per render, so a fixed date would say "reset 8 months ago".
+ * The halves are deliberate: `relativeText` floors, so 3.5h reads as "3h" however long the test
+ * takes, where 3h exactly would fall to "2h" after one millisecond.
  */
 function inHours(hours: number): string {
   return new Date(Date.now() + hours * HOUR).toISOString();
@@ -79,11 +77,8 @@ describe("QuotaNotch", () => {
   });
 
   /**
-   * On the rail the provider is a mark, never a word: at that size the word cost more room than the
-   * drawing it labelled. The bubble has the room, and titles itself with the name — the first thing
-   * a reader of it wants, and what the owner's reference for this design puts at its head.
-   *
-   * What says it on the rail: the ring's sentence for assistive tech, which the test above reads,
+   * On the rail the provider is a mark, never a word; the bubble titles itself with the name. On
+   * the rail the name comes from the ring's sentence for assistive tech (read by the test above)
    * and the slot's hover text, which this one checks.
    */
   it("names the provider by its mark on the rail, and in words in the bubble", async () => {
@@ -120,9 +115,8 @@ describe("QuotaNotch", () => {
   });
 
   /**
-   * A provider this file has no glyph for still draws, with its initial. The daemon's list is
-   * whatever the sidecar could read and it will grow; a provider that vanished from the notch
-   * because nobody drew its logo yet would be a quota nobody is watching.
+   * A provider this file has no glyph for still draws, with its initial: one that vanished because
+   * nobody drew its logo would be a quota nobody is watching.
    */
   it("falls back to an initial for a provider it has no mark for", async () => {
     answer({ providers: [claude({ provider: "mistral" })] });
@@ -154,9 +148,8 @@ describe("QuotaNotch", () => {
   });
 
   /**
-   * A provider with no readable source keeps its rings, dashed. Built from whatever windows arrived,
-   * the notch would silently lose them instead — and a missing ring reads as a provider that is not
-   * there, not as one that could not be read.
+   * A provider with no readable source keeps its rings, dashed: a missing ring reads as a provider
+   * that is not there, not as one that could not be read.
    */
   it("keeps an unreadable provider's rings, dashed", async () => {
     answer({
@@ -169,18 +162,15 @@ describe("QuotaNotch", () => {
   });
 
   /**
-   * What the unfold is FOR. The rings carry how much is gone; the panel carries the two facts a
-   * ring cannot — the figure itself, and when the window reopens — plus how the figure was come by,
-   * which is what says whether an hour-old reading is normal or alarming.
+   * What the unfold is FOR: the figure itself, when the window reopens, and how the figure was come
+   * by (which says whether an hour-old reading is normal or alarming).
    */
   it("unfolds to the figures, their resets and the fidelity", async () => {
     const { container, findAllByText, findByText } = await folded();
     fireEvent.pointerEnter(container.querySelector(".quota-notch")!);
 
     await findByText("46%");
-    // Twice, and that is the notch working rather than a duplicate: 56% is the fullest window, so
-    // the figure the rings carry at rest says it too. `findAllByText` rather than a scoped query
-    // because both of them being there is the assertion.
+    // Twice on purpose: 56% is the fullest window, so the rest figure says it too.
     expect(await findAllByText("56%")).toHaveLength(2);
     await findByText("resets in 3d");
     await findByText("resets in 3h");
@@ -190,10 +180,8 @@ describe("QuotaNotch", () => {
   /**
    * The panel draws each window's fill flat, and takes its colour from the one map.
    *
-   * The arc and the bar are two drawings of the same track, so the day they disagree — a ring gone
-   * amber beside a bar still drawn in the informational tone — is the day the notch is lying about
-   * one of them. `readState` is what makes that structural; this is what stops somebody hardcoding
-   * a colour into the bar "just for the panel".
+   * The arc and the bar are two drawings of the same track and may not disagree. `readState` makes
+   * that structural; this stops somebody hardcoding a colour into the bar.
    */
   it("draws each window as a bar, in the tone its own state maps to", async () => {
     answer({
@@ -239,15 +227,9 @@ describe("QuotaNotch", () => {
   /**
    * What the notch says without being asked: one figure per provider, and which window it is about.
    *
-   * A reversal, recorded here because it undoes what this file used to assert — the folded notch
-   * was arcs alone and every number waited for the pointer. An arc says roughly how much; the
-   * number is what somebody acts on, and charging a hover for it made the notch's whole subject the
-   * one thing it would not print.
-   *
-   * The FULLEST window, and never a fixed one: the constraint that binds first is what a glance
-   * needs, and a 7d window at 96% is the news even when the 5h one has just rolled over. The name
-   * beside it is not decoration either — a bare percentage over a provider with two windows is a
-   * figure nobody can attribute.
+   * The FULLEST window, never a fixed one: the constraint that binds first is what a glance needs
+   * (a 7d window at 96% is the news even when the 5h one just rolled over). The name beside it is
+   * not decoration: a bare percentage over two windows cannot be attributed.
    */
   it("carries the fullest window under each ring, named, before anybody hovers", async () => {
     answer({ providers: [claude()] });
@@ -291,10 +273,9 @@ describe("QuotaNotch", () => {
   /**
    * A window that has already rolled over is not the figure a glance gets.
    *
-   * The reading is real — 97% of a window that reset an hour ago — and printing it under a ring at
-   * rest would state it as what is gone right now, which is the one thing this app forbids itself.
-   * The panel may print it, because "reset 1h ago" is on the line beside it; the rest figure has no
-   * such line, so it says nothing and the arcs carry the reading alone.
+   * 97% of a window that reset an hour ago, printed under a ring at rest, would state it as current.
+   * The panel may print it because "reset 1h ago" is beside it; the rest figure has no such line,
+   * so it says nothing and the arcs carry the reading alone.
    */
   it("prints no rest figure for a window that has since reset", async () => {
     answer({
@@ -333,10 +314,9 @@ describe("QuotaNotch", () => {
   });
 
   /**
-   * A reset that has already happened is not a countdown, and the verb is what says so. The tense
-   * comes from the sign rather than from the window's `stale` flag on purpose: the flag is about
-   * the reading, this sentence is about the clock, and a reading can be fresh about a window that
-   * rolled over a minute ago.
+   * A reset that has already happened is not a countdown, and the verb says so. The tense comes
+   * from the sign, not the window's `stale` flag: the flag is about the reading, the sentence is
+   * about the clock, and a fresh reading can be of a window that rolled over a minute ago.
    */
   it("says a reset in the past in the past tense, and an absent one as absent", async () => {
     answer({
@@ -375,10 +355,8 @@ describe("QuotaNotch", () => {
   /**
    * Old figures are real and old, and the notch says which of the two it is showing.
    *
-   * In BOTH states, which is the half this used to miss. Unfolded it says so in words; folded it
-   * is nothing but rings, and a ring drawn from an hour-old answer looked exactly like one drawn a
-   * second ago. `data-stored` is what the quieted readings hang off (`app.css`), and the state it has
-   * to be right in is the one nobody is hovering.
+   * In BOTH states: unfolded it says so in words; folded it is nothing but rings, so `data-stored`
+   * (what the quieted readings hang off, `app.css`) must be right in the state nobody is hovering.
    */
   it("says the figures are last known when the sidecar could not be reached", async () => {
     answer({ providers: [claude()], source: "stored", unreachable: "quota sidecar unreachable: refused" });
@@ -392,8 +370,7 @@ describe("QuotaNotch", () => {
   });
 
   /**
-   * Floating over every other window, the notch at rest is the rings and nothing else — the D7
-   * readings stay visible without interaction, and the numbers wait for the pointer.
+   * Floating over every other window, the notch at rest is the rings and a figure, nothing else.
    */
   it("floats folded to its rings, and unfolds when the pointer reaches it", async () => {
     answer({ providers: [claude()] });
@@ -406,9 +383,8 @@ describe("QuotaNotch", () => {
     // The way back is rendered but tucked away — see the keyboard test below. Nothing of it is on
     // screen: `.sr-only` is out of flow, so the window is still fitted to the rings alone.
     //
-    // Not `querySelector(...)?.closest(...)`: optional chaining makes the whole assertion vacuous
-    // when there is no button at all, which is exactly the failure it is here to catch. It passed
-    // that way against a notch rendered with no `onMove`.
+    // Not `querySelector(...)?.closest(...)`: optional chaining makes the assertion vacuous when
+    // there is no button at all, which is the failure it is here to catch.
     expect(container.querySelector("button")!.closest(".sr-only")).not.toBeNull();
 
     fireEvent.pointerEnter(container.querySelector(".quota-notch")!);
@@ -422,7 +398,7 @@ describe("QuotaNotch", () => {
   /**
    * Focus is the other way the floating notch unfolds, and the only one a pointer is not needed
    * for. Drawn only once unfolded, the control could never be reached: the wrapper hears focus from
-   * a child, and this button was the only child that could take it. The same element stays in the
+   * a child, and this button is the only child that can take it. The same element stays in the
    * tree across the unfold, so the focus that opened the notch is still on it afterwards.
    */
   it("keeps the way back reachable by focus while it is folded", async () => {
@@ -443,13 +419,9 @@ describe("QuotaNotch", () => {
   });
 
   /**
-   * The contained host folds too, and that is a change: it used to be drawn open always, on the
-   * argument that a page has room to spare. A column down the right-hand edge makes that argument
-   * false — open always, it is a wall over whatever page is in front.
-   *
-   * Its move control used to be the exception, drawn in both states. It no longer is — the owner
-   * asked for the pin off the folded notch — so folded it is tucked away exactly as the floating
-   * host's is: not drawn, still a tab stop, and the same element once the notch opens.
+   * The contained host folds too: open always, a column down the right edge is a wall over the
+   * page. Its move control is tucked away folded exactly as the floating host's is: not drawn,
+   * still a tab stop, and the same element once the notch opens.
    */
   it("folds inside the app as well, and offers to float only once unfolded", async () => {
     const onMove = vi.fn();
@@ -473,9 +445,8 @@ describe("QuotaNotch", () => {
   /**
    * A pointer that leaves and comes straight back is not answered with a fold and a re-open.
    *
-   * That flicker was the bumpy hover: the floating window grows round the panel as it opens, and a
-   * pointer near an edge reads as leaving for a moment while it does. Folding on the instant turned
-   * every such moment into a fold, a shrink, an enter and a grow — the panel nobody could read.
+   * The floating window grows round the panel as it opens, and a pointer near an edge reads as
+   * leaving for a moment; folding on the instant would turn that into a fold, shrink, enter, grow.
    */
   it("waits before it folds, and a pointer back in time keeps it open", async () => {
     answer({ providers: [claude()] });
@@ -527,10 +498,8 @@ describe("QuotaNotch", () => {
   /**
    * An em dash is not a figure, and must not be set like one.
    *
-   * The percentage column is the one thing in the panel drawn at full size and full ink, because
-   * it is what the unfold exists to show. A window nobody could read has no percentage, and the
-   * dash standing in for it inherited all of that weight — a bold absence, which reads as a value
-   * somebody measured.
+   * The percentage column is drawn at full size and ink; a dash standing in for an unread window
+   * must not inherit that weight, or a bold absence reads as a measured value.
    */
   it("sets an unread window apart from one with a figure", async () => {
     answer({
@@ -554,12 +523,11 @@ describe("QuotaNotch", () => {
   });
 
   /**
-   * `QuotaProvider.severity` is documented as shown and never acted on, and it was shown nowhere:
-   * the field arrived from the daemon and no surface drew it. The hover text is where it belongs,
-   * beside the fidelity — both are facts about the reading rather than about one window of it.
+   * `QuotaProvider.severity` is shown in the hover text, beside the fidelity: both are facts about
+   * the reading rather than about one window.
    *
-   * A provider that sent none draws no separator. A dangling middle dot reads as a word that
-   * failed to arrive, which is a worse lie than saying nothing.
+   * A provider that sent none draws no separator: a dangling middle dot reads as a word that
+   * failed to arrive.
    */
   it("carries the vendor's own word for the severity, and nothing when it sent none", async () => {
     answer({ providers: [claude({ severity: "warning" })] });
@@ -581,10 +549,9 @@ describe("QuotaNotch", () => {
   /**
    * The way to the other host is a control, and a control is not a reading.
    *
-   * Stacked in the same narrow column, at the same size, with the same air round it, the pin sat
-   * under two rings looking like a provider nobody had drawn a quota for. `.quota-notch-control`
-   * is the hairline that says which of the two categories it belongs to, and both hosts wear it
-   * once unfolded — folded the control is `.sr-only` in both, and must measure nothing.
+   * Stacked like a ring, the pin would look like a provider with no quota drawn.
+   * `.quota-notch-control` is the hairline that marks it as a control; both hosts wear it once
+   * unfolded, and folded the control is `.sr-only` in both and must measure nothing.
    */
   /**
    * The rail is the handle. Pressed and carried up or down, it moves the notch along the edge by

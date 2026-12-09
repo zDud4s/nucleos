@@ -39,7 +39,7 @@ var ErrNotHTML = errors.New("response is not HTML or plain text")
 // Page is one successful read.
 type Page struct {
 	// FinalURL is where the content actually came from, after every redirect. The trust decision in
-	// the núcleo is made over THIS, never over what was requested — see the redirect trap, spec §10.1.
+	// the núcleo is made over THIS, never over what was requested — see the redirect trap.
 	FinalURL string
 	// RequestedURL is what the caller asked for. Kept so the núcleo can see that they differ.
 	RequestedURL string

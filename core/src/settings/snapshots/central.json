@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "`~/.nucleos/central.yaml`: this machine's choices about the central and its projects.",
+  "properties": {
+    "clone_parent_dir": {
+      "default": "",
+      "description": "The folder a project taken for the first time is cloned into, as `<folder>/<project>`. Empty\nmeans `NucleOS/Projects` under the home folder. Must be an absolute path.",
+      "type": "string"
+    }
+  },
+  "title": "CentralConfig",
+  "type": "object"
+}

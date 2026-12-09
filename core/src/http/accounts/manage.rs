@@ -48,8 +48,8 @@ pub(super) async fn rename_account(
     answer(&state, &id).await
 }
 
-/// Takes the account out of the pool. A chat pinned to it is handled by R2 (warn and propose),
-/// never moved here.
+/// Takes the account out of the pool. A chat pinned to it is not moved here (the
+/// owner is warned and a proposal is raised).
 pub(super) async fn pause_account(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -186,7 +186,7 @@ pub(super) struct RemoveQuery {
 }
 
 /// Removes an account. Chats pinned to it go back to Auto, and so does a default that named it
-/// (B5); the owner is told through the feed. An account with live sessions needs `force=true`
+/// ; the owner is told through the feed. An account with live sessions needs `force=true`
 /// (the shell asks for confirmation). The `default:*` accounts cannot be removed.
 pub(super) async fn remove_account(
     State(state): State<AppState>,

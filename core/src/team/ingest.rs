@@ -318,6 +318,10 @@ pub(super) async fn finish(
         .bind(&run.id)
         .execute(&state.pool)
         .await?;
+        // Never fails the finish: a missed distillation row costs a lesson, not a run.
+        if let Err(e) = crate::distill::team::enqueue_team_end(&state.pool, &run.id).await {
+            tracing::warn!(team_run = %run.id, error = %e, "could not queue the team run for distillation");
+        }
     }
 
     let _ = crate::feed::append(
@@ -330,4 +334,52 @@ pub(super) async fn finish(
     )
     .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+
+    async fn queued(state: &AppState) -> Vec<(String, Option<String>)> {
+        sqlx::query_as("SELECT cause, team_run_id FROM distill_queue")
+            .fetch_all(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn finish_queues_the_team_run_cause_only_when_it_records_the_outcome() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::team::test_support::state_with(root.path().to_path_buf()).await;
+        crate::distill::team::tests::seed_run(
+            &state.pool,
+            "tr-1",
+            "working",
+            &[(1, "coder-1", Some("coding"))],
+        )
+        .await;
+        let run: TeamRun = sqlx::query_as(
+            "SELECT id, team_id, request, workspace, state, director_node, director_run_id, round,
+                    next_ordinal, dry_rounds, plan_retries, replanned, outcome, why, created_at,
+                    updated_at, finished_at, trigger_id, parent_id, root_id, depth
+             FROM team_runs WHERE id = 'tr-1'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+
+        finish(&state, &run, "failed", "boom").await.unwrap();
+        assert_eq!(
+            queued(&state).await,
+            [("team_run_ended".to_owned(), Some("tr-1".to_owned()))]
+        );
+
+        // With the row gone, a finish that ends nothing (rows_affected 0) must not queue it again.
+        sqlx::query("DELETE FROM distill_queue")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        finish(&state, &run, "done", "again").await.unwrap();
+        assert!(queued(&state).await.is_empty());
+    }
 }

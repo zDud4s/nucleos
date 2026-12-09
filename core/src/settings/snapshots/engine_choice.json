@@ -1,0 +1,93 @@
+{
+  "$defs": {
+    "EngineSpec": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "properties": {
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "runner": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "runner"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "One engine choice as written in settings or a launch override: a `\"<runner>\"` or `\"<runner>/<model>\"`\nstring, or a `{runner, model?, effort?}` object."
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Engine choices by role, and the project's `engine_choice` settings document.",
+  "properties": {
+    "all": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EngineSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The choice for every role that has none of its own."
+    },
+    "leaf": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EngineSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "A leaf node."
+    },
+    "orchestrator": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EngineSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "An orchestrating node."
+    },
+    "phases": {
+      "additionalProperties": {
+        "$ref": "#/$defs/EngineSpec"
+      },
+      "description": "The choice per phase name (plan, execute, review, rescue, maintenance, bootstrap, red, green,\nrefactor).",
+      "type": "object"
+    },
+    "root": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EngineSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The root node of a tree."
+    }
+  },
+  "title": "RoleMap",
+  "type": "object"
+}

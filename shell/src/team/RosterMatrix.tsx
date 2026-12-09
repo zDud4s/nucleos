@@ -5,18 +5,11 @@ import { Quiet } from "../ui";
 /**
  * Who works where — every specialist against every department.
  *
- * The fact this draws was already in the app and was visible nowhere.
  * `team_members` is `(team_id, agent_id)` with no uniqueness across teams
- * (`core/src/team.rs:434`), so one specialist can serve several departments at
- * once; the old list showed a department's roster only once you had opened that
- * department, which meant the shape of the whole organisation was something you
- * had to hold in your head.
+ * (`core/src/team.rs:434`), so one specialist can serve several departments at once.
  *
- * **A matrix and not a graph.** Nine specialists against six departments is
- * fifty-four cells and reads at a glance; the same relation as a node graph is a
- * hairball that has to be untangled before it says anything. The graph belongs
- * inside a single task, where there is real flow — an order, a dependency, a
- * handoff — rather than a membership.
+ * **A matrix and not a graph.** A membership across the house reads at a glance as a grid; as a
+ * node graph it is a hairball. The graph belongs inside a single task, where there is real flow.
  *
  * **It costs one call.** `GET /teams` already returns every department with its
  * roster and its grants attached (`list_teams`, `core/src/team.rs:445-462`), so

@@ -75,10 +75,9 @@ async function pastTheDwell(): Promise<void> {
 
 describe("leaving the roster, from inside the project", () => {
   /**
-   * **The way out moved inside the project.** It sits in State's *Leaving* section, above the
-   * folder deletion and quieter than it, and the reassurance about the folder arrives before the
-   * button does — `remove` on a page full of paths reads as *delete that* until something says
-   * otherwise.
+   * The way out sits in State's *Leaving* section, above the folder deletion and quieter than it,
+   * and the reassurance about the folder arrives before the button: `remove` on a page full of
+   * paths reads as *delete that* until something says otherwise.
    */
   it("removes the project, goes to the roster, and says there what left", async () => {
     const { state, rendered } = await openState("spent", [fine("spent"), fine("kept")]);

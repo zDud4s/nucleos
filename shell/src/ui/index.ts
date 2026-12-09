@@ -48,6 +48,7 @@ export {
 } from "./Palette";
 export { Panel, type PanelProps, type PanelVariant } from "./Panel";
 export { ProviderMark, type ProviderMarkProps } from "./ProviderMark";
+export { PlayerCard, type PlayerCardProps, type PlayerStat } from "./PlayerCard";
 export { QueryState, type QueryLike, type QueryStateProps } from "./QueryState";
 export { Quiet, QuietTips, type QuietProps } from "./Quiet";
 export { Ring, type RingProps, type RingTrack } from "./Ring";
@@ -106,6 +107,7 @@ export { StepLine, type StepLineProps, type StepPoint, type StepSeries } from ".
 export { Teach, type TeachProps } from "./Teach";
 export { Tip, type TipProps, type TipState } from "./Tip";
 export { Term, type TermProps } from "./Term";
+export { LearnMore, type LearnMoreProps } from "./LearnMore";
 export { Well, type WellProps } from "./Well";
 export { Who, type WhoProps } from "./Who";
 export { readState, type StateDomain, type StateReading } from "./state-map";
@@ -155,6 +157,7 @@ export { Checkbox, Radio, type CheckboxProps, type RadioProps } from "./Checkbox
 export { Callout, type CalloutProps } from "./Callout";
 export { ClampedText, type ClampedTextProps } from "./ClampedText";
 export { Drawer, type DrawerProps } from "./Drawer";
+export { SheetButton, type SheetButtonProps } from "./SheetButton";
 /**
  * A table and its two cells in one module — the exception to one primitive per file `Rows.tsx`
  * records: `num` and `muted` mean nothing on a cell outside a `.ui-table`.

@@ -79,8 +79,7 @@ func TestTheCeilingsDefaultToTheOnesTheSpecShips(t *testing.T) {
 }
 
 // TestACeilingOfZeroIsRefused. profile.Limits reads zero as "no ceiling", so a config that let a
-// zero through would turn a typo into an unbounded disk — the one failure spec §8 says this project
-// does not commit anywhere else.
+// zero through would turn a typo into an unbounded disk.
 func TestACeilingOfZeroIsRefused(t *testing.T) {
 	for _, name := range []string{"BROWSER_CACHE_MB", "BROWSER_MAX_PROFILES", "BROWSER_DISK_BUDGET_MB"} {
 		t.Run(name, func(t *testing.T) {

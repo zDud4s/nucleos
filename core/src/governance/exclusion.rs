@@ -1,26 +1,21 @@
 //! Two jobs somebody asked not to run at the same time.
 //!
-//! It lives apart from `concurrency.rs` for the reason `collision.rs` already gave. That one answers
-//! *how much work fits*, and the answer is an invariant held by a primary key; this answers *what
-//! somebody asked for*, and the answer is a rule with an author, an approval and a revocation. A
-//! slot is arithmetic. This is a decision, and decisions have a history.
+//! Separate from `concurrency.rs`: a slot is arithmetic held by a primary key, while an exclusion is
+//! a decision with an author, an approval and a revocation.
 //!
 //! **Asking writes no rule.** Drawing an exclusion mints a proposal and nothing else; the row in
-//! `fleet_exclusions` appears when that proposal is approved. This is the difference between this
-//! design and october.dev's canvas, where an edge grants access the moment it is drawn — an edge
-//! that acts on being drawn is a way to make a governance decision without passing through the place
-//! where governance decisions are made.
+//! `fleet_exclusions` appears only when that proposal is approved, so no edge takes effect without
+//! passing through governance.
 //!
-//! The pair is ordered on the way in and never at read time. See the migration for why: the order is
-//! also the tie-break, so both jobs parked on each other is a state this feature cannot reach.
+//! The pair is ordered on the way in and never at read time. The order is also the tie-break, so
+//! both jobs parked on each other is a state this feature cannot reach.
 
 use sqlx::SqlitePool;
 
 /// The two jobs, ordered, or `None` when they are the same job.
 ///
-/// `None` and not "the pair (7, 7)": a job excluded from itself is a job that holds its own slot and
-/// therefore blocks forever, and the unique index would happily store it. The refusal belongs here,
-/// at the one door every write goes through, rather than in each caller.
+/// `None` for the same job: a job excluded from itself would block forever, and the unique index
+/// would store it. The refusal lives here, at the one door every write goes through.
 pub fn pair(a: i64, b: i64) -> Option<(i64, i64)> {
     if a == b {
         return None;
@@ -52,19 +47,16 @@ impl From<sqlx::Error> for ProposeError {
 
 /// The key a request carries so a second request for the same pair can be recognised.
 ///
-/// A field of its own rather than a match against `job_low` and `job_high` in the stored JSON,
-/// because that match would depend on the order `serde_json` writes an object's keys in — a detail
-/// no test in this repository pins and any future crate feature could change. `calendar.rs` searches
-/// `tool_input` with a LIKE in the same way; this only gives the LIKE something stable to find.
+/// A field of its own, because matching `job_low`/`job_high` in the stored JSON would depend on
+/// `serde_json`'s key order. It gives the LIKE on `tool_input` something stable to find.
 fn pair_key(low: i64, high: i64) -> String {
     format!("{low}:{high}")
 }
 
 /// Asks that two jobs not run at the same time. Writes a proposal, and no rule.
 ///
-/// The project is read from the jobs rather than supplied, which removes the one call that could
-/// file an exclusion under a project neither job belongs to. Both jobs have to be in the same
-/// project because the thing being serialised is a project's slots.
+/// The project is read from the jobs, never supplied; both jobs must be in the same project because
+/// what is serialised is a project's slots.
 pub async fn propose(
     pool: &SqlitePool,
     job_a: i64,
@@ -106,14 +98,10 @@ pub async fn propose(
 
     let now = chrono::Utc::now().to_rfc3339();
     let mut transaction = pool.begin().await?;
-    // **The "already asked" check is part of the INSERT, not a read before it.** Without it,
-    // drawing the same edge twice mints two proposals, and approving both would meet the unique
-    // index as a 500 — the second approval failing for a reason the person could not act on. As a
-    // separate read it held for two requests one after the other and not for two at once: both read
-    // "nothing pending" before either wrote. One statement takes SQLite's write lock before it
-    // evaluates its own `NOT EXISTS`, so the second request sees the first's row. No unique index
-    // does this job because `proposals` is shared by every kind and the pair lives inside
-    // `tool_input`.
+    // The "already asked" check is part of the INSERT, not a prior read: a separate read lets two
+    // concurrent requests both see "nothing pending" and mint two proposals. One statement takes
+    // SQLite's write lock before evaluating `NOT EXISTS`. No unique index can do this because
+    // `proposals` is shared by every kind and the pair lives inside `tool_input`.
     let proposal_id: Option<i64> = sqlx::query_scalar(
         "INSERT INTO proposals
          (kind, status, run_id, session_id, project_id, tool_name, reasoning, tool_input, created_at, decided_at)
@@ -171,20 +159,17 @@ pub async fn live_rule_for(pool: &SqlitePool, low: i64, high: i64) -> sqlx::Resu
 
 /// The partner keeping this job waiting, if there is one.
 ///
-/// **The two sides wait on different things, and that is the whole of the deadlock argument.**
+/// **The two sides wait on different things; that is the whole deadlock argument.**
 ///
-/// - The HIGH side waits while the low one holds a slot, which is for as long as it is live.
+/// - The HIGH side waits while the low one holds a slot, i.e. for as long as it is live.
 /// - The LOW side waits only while the high one has a node in flight (`running` or
-///   `awaiting_approval`, `node_in_flight`'s two statuses) — never for its slot.
+///   `awaiting_approval`), never for its slot.
 ///
-/// The low side has to look at all: without it the rule held in one start order only, and a high
-/// job that started first had the low one start a node right beside its running one. But it must
-/// not wait on the slot. A live job holds its slot for its whole life, parked or not, so two
-/// slot-waits would park both forever. A node in flight ends by itself, and the high side cannot
-/// start another while the low side is live, so of any two excluded jobs at least one is always
-/// free to run. A tie-break decided at read time — who asked first, who has less left to do — could
-/// park both if the two reads disagreed, and two jobs a person asked to SERIALISE deadlocking on
-/// each other is the one outcome this feature must not be able to produce.
+/// The low side must look at the high one's nodes, or the rule would hold in one start order only.
+/// It must not wait on the slot: a live job holds its slot for its whole life, so two slot-waits
+/// would park both forever. A node in flight ends by itself and the high side cannot start another
+/// while the low side is live, so at least one of any two excluded jobs is always free to run. A
+/// tie-break decided at read time could park both if two reads disagreed.
 pub async fn blocking_partner(pool: &SqlitePool, job_id: i64) -> sqlx::Result<Option<i64>> {
     sqlx::query_scalar(
         "SELECT fleet_exclusions.job_low
@@ -223,10 +208,8 @@ pub struct Exclusion {
 
 /// The rules in force, newest first.
 ///
-/// Two whole statements rather than one with a filter appended: sqlx 0.9 only trusts
-/// `&'static str`, and the alternative is `AssertSqlSafe` over a string built at runtime — a
-/// heavier tool than one WHERE clause deserves. The columns are written twice; the test below
-/// reads both back, so a column added to one and not the other fails rather than drifts.
+/// Two whole statements because sqlx only trusts `&'static str`. The columns are written twice; the
+/// test below reads both back, so a column added to only one fails.
 pub async fn live(pool: &SqlitePool, project_id: Option<&str>) -> sqlx::Result<Vec<Exclusion>> {
     match project_id {
         Some(project_id) => {
@@ -255,18 +238,11 @@ pub async fn live(pool: &SqlitePool, project_id: Option<&str>) -> sqlx::Result<V
 
 /// The requests still waiting on a person, oldest first.
 ///
-/// Its own door and not a slice of `/proposals`, for the reason `get_contact_merges` already gives:
-/// `list_pending` serves `action-approval` alone, and its comment argues at length that a queue
-/// where approving resumes a paused run must not be mixed with decisions that resume nothing. This
-/// is one of those. It also puts the question where the context is — whether two jobs should be
-/// serialised is decided while looking at the fleet, not at a queue of stopped runs.
-///
-/// Oldest first, like the approval queue and unlike the skipped-item record: this is a queue, worked
-/// front to back, and the request that has been waiting longest is the one holding somebody up.
+/// Separate from `/proposals`: `list_pending` serves `action-approval` alone, whose approvals resume
+/// a paused run, and this decision resumes nothing. Oldest first, as a queue worked front to back.
 pub async fn pending_requests(pool: &SqlitePool) -> sqlx::Result<Vec<crate::proposals::Proposal>> {
     sqlx::query_as::<_, crate::proposals::Proposal>(sqlx::AssertSqlSafe(format!(
-        // "Jobs 18 and 19" is not something a person can decide on, so each job's task rides
-        // along: the opening of its prompt, or the rule that started it.
+        // Each job's task rides along (prompt opening or rule name) so a person can decide.
         "SELECT p.id, p.kind, p.status, p.run_id, p.session_id, p.project_id, p.tool_name,
                 p.reasoning, p.tool_input, p.read_from, p.created_at, p.decided_at,
                 NULL AS job_id, NULL AS run_stage, NULL AS item_ordinal, NULL AS item_description,
@@ -298,9 +274,8 @@ pub async fn count_pending_requests(pool: &SqlitePool) -> sqlx::Result<usize> {
 
 /// Lifts a rule, keeping it readable.
 ///
-/// Revoked and not deleted: the decision stays legible after it stops applying — somebody will ask
-/// why two jobs were serialised last Tuesday — and the partial unique index means the same pair can
-/// be asked about again afterwards.
+/// Revoked, not deleted: the decision stays legible, and the partial unique index lets the same
+/// pair be asked about again.
 pub async fn revoke(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
     let now = chrono::Utc::now().to_rfc3339();
     let lifted = sqlx::query(
@@ -336,16 +311,13 @@ pub enum Approved {
     Written(i64),
     /// One of the two jobs had already ended, so the request was closed with a note instead.
     ///
-    /// Not an error and not a refusal: the person answered a question that had stopped mattering
-    /// while it waited, and the alternative is a rule about two jobs that will never run again
-    /// sitting in the table until somebody prunes it.
+    /// Not an error: a rule about two jobs that will never run again would only sit in the table.
     Stale,
 }
 
 /// Approving writes the rule.
 ///
-/// The pair comes out of the proposal's own `tool_input` and never out of the request that
-/// approved it, so what is written is what was shown to the person who agreed.
+/// The pair comes from the proposal's own `tool_input`, so what is written is what the approver saw.
 pub async fn approve(pool: &SqlitePool, proposal_id: i64) -> Result<Approved, DecisionError> {
     let proposal = crate::proposals::get(pool, proposal_id)
         .await?
@@ -361,9 +333,7 @@ pub async fn approve(pool: &SqlitePool, proposal_id: i64) -> Result<Approved, De
 
     let now = chrono::Utc::now().to_rfc3339();
 
-    // A request outlives what it was about. A job that has ended never holds a slot again, so a rule
-    // naming one could not park anything — and leaving the request in the queue would ask somebody
-    // to keep deciding it forever.
+    // An ended job never holds a slot again, so a rule naming one could park nothing; dismiss instead.
     if !is_live(pool, low).await? || !is_live(pool, high).await? {
         if !crate::proposals::transition(
             pool,
@@ -378,9 +348,8 @@ pub async fn approve(pool: &SqlitePool, proposal_id: i64) -> Result<Approved, De
         return Ok(Approved::Stale);
     }
 
-    // Already in force is the answer the person wanted, not a collision to report. `propose` refuses
-    // a second pending request for a pair, so reaching this means the rule arrived by some path
-    // this one did not see; approving on top of it changes nothing and says so truthfully.
+    // Already in force is not a collision: `propose` refuses a second pending request, so the rule
+    // arrived by another path; approving changes nothing and says so.
     if let Some(existing) = live_rule_for(pool, low, high).await? {
         if !crate::proposals::transition(
             pool,
@@ -411,9 +380,7 @@ pub async fn approve(pool: &SqlitePool, proposal_id: i64) -> Result<Approved, De
     .fetch_one(&mut *transaction)
     .await?;
 
-    // One transaction, and it is load-bearing: the rule and the decision that authorised it have to
-    // land together, or a dropped connection leaves a rule parking a job with a request still
-    // reading `pending` beside it.
+    // One transaction: the rule and its authorising decision must land together.
     if !crate::proposals::transition_in_transaction(
         &mut transaction,
         proposal_id,
@@ -431,9 +398,7 @@ pub async fn approve(pool: &SqlitePool, proposal_id: i64) -> Result<Approved, De
 
 /// Refusing writes nothing at all.
 ///
-/// There is nothing to undo: the request never changed how anything is scheduled, which is the point
-/// of it being a request. Unlike `reject_proposal`, no run is discarded either — an exclusion pauses
-/// no run and holds no worktree.
+/// Unlike `reject_proposal`, no run is discarded: an exclusion pauses no run and holds no worktree.
 pub async fn reject(pool: &SqlitePool, proposal_id: i64) -> Result<(), DecisionError> {
     let proposal = crate::proposals::get(pool, proposal_id)
         .await?
@@ -441,8 +406,7 @@ pub async fn reject(pool: &SqlitePool, proposal_id: i64) -> Result<(), DecisionE
     if proposal.kind != "fleet-exclusion" || proposal.status != "pending" {
         return Err(DecisionError::NotPending);
     }
-    // Compare-and-set, so a refusal that lost the race to an approval is reported rather than
-    // answered 204 — the same reason `reject_proposal` checks the return of its own transition.
+    // Compare-and-set, so a refusal that lost the race to an approval is reported.
     if !crate::proposals::transition(pool, proposal_id, "rejected", "rejected by user").await? {
         return Err(DecisionError::NotPending);
     }
@@ -457,8 +421,7 @@ fn requested_pair(proposal: &crate::proposals::Proposal) -> Option<(i64, i64, Op
         .and_then(|raw| serde_json::from_str(raw).ok())?;
     let low = input.get("job_low")?.as_i64()?;
     let high = input.get("job_high")?.as_i64()?;
-    // Normalised again on the way out, not trusted. The row's index depends on the order, and this
-    // is the last place before it is written.
+    // Normalised again, not trusted: the row's index depends on the order.
     let (low, high) = pair(low, high)?;
     let paths = input
         .get("paths")
@@ -500,11 +463,7 @@ mod tests {
         .last_insert_rowid()
     }
 
-    /// Drawn either way round, it is one rule.
-    ///
-    /// The relation is symmetric and the storage is not, so this is the only place the two are
-    /// reconciled. Were it not, the same request drawn backwards would be a second row the unique
-    /// index cannot see, and revoking one would leave the other holding the job.
+    /// Drawn either way round, it is one rule: the relation is symmetric, the storage is not.
     #[test]
     fn the_pair_is_the_same_pair_drawn_either_way() {
         assert_eq!(pair(41, 42), Some((41, 42)));
@@ -512,11 +471,7 @@ mod tests {
         assert_eq!(pair(41, 42), pair(42, 41));
     }
 
-    /// A job does not exclude itself, and the refusal is here rather than in the callers.
-    ///
-    /// The row would be accepted by the table: `job_low = job_high = 7` breaks no constraint. What
-    /// it would do is park job 7 for as long as job 7 holds a slot, which is a job that can never
-    /// run again and no error message anywhere to say why.
+    /// A job does not exclude itself; the table would accept `job_low = job_high` and park it forever.
     #[test]
     fn a_job_is_not_excluded_from_itself() {
         assert_eq!(pair(7, 7), None);
@@ -538,11 +493,7 @@ mod tests {
         assert!(rx.borrow().wrapping_sub(before) >= 1);
     }
 
-    /// Asking writes a request and NOT a rule.
-    ///
-    /// This is decision 1 of the design, and it is the whole difference from october.dev's canvas,
-    /// where drawing an edge grants what it describes. Here the edge is a question; the table below
-    /// stays empty until somebody answers it.
+    /// Asking writes a request and NOT a rule; the table stays empty until somebody answers.
     #[tokio::test]
     async fn asking_mints_a_proposal_and_writes_no_rule() {
         let pool = test_pool().await;
@@ -569,11 +520,7 @@ mod tests {
         assert_eq!(rules, 0, "asking must write no rule");
     }
 
-    /// The same edge drawn twice is one question, not two.
-    ///
-    /// Two pending requests for one pair would both be approvable, and the second approval would
-    /// meet `one_live_exclusion_per_pair` as a database error — a refusal with nothing in it the
-    /// person could act on.
+    /// The same edge drawn twice is one question; two would hit `one_live_exclusion_per_pair` on approval.
     #[tokio::test]
     async fn a_pair_already_asked_about_is_refused() {
         let pool = test_pool().await;
@@ -590,10 +537,7 @@ mod tests {
         );
     }
 
-    /// The same edge drawn twice AT ONCE — a double click, two screens — is still one request.
-    ///
-    /// A read and then a write let both requests pass the read before either wrote, and approving
-    /// the two then met the unique index as a 500 on the second. The check is part of the write.
+    /// The same edge drawn twice AT ONCE is still one request: the check is part of the write.
     #[tokio::test]
     async fn the_same_pair_asked_for_twice_at_once_is_one_request() {
         let pool = crate::testdb::fresh_shared_pool().await;
@@ -745,12 +689,7 @@ mod tests {
         ));
     }
 
-    /// A request outlives the jobs it was about, and answering it then writes no rule.
-    ///
-    /// A finished job never holds a slot again, so the rule could park nothing — it would sit in the
-    /// table naming two jobs that will never run, until somebody went looking for why it was there.
-    /// The request is closed with a note instead, which is also what takes it out of the queue: left
-    /// pending it would be a question nobody can usefully answer, asked forever.
+    /// A request outlives the jobs it was about; approving it then writes no rule and closes it with a note.
     #[tokio::test]
     async fn approving_a_request_whose_job_has_ended_closes_it_with_a_note() {
         let pool = test_pool().await;
@@ -786,9 +725,7 @@ mod tests {
 
     /// The listing carries every column the canvas draws, and a revoked rule leaves it.
     ///
-    /// Both spellings of the query are read back here, filtered and unfiltered, because the column
-    /// list is written out twice: one of them gaining a column the other lacks is the way this
-    /// drifts, and it would show up as a field that is null on some screens and not others.
+    /// Both query spellings are read back, since the column list is written out twice.
     #[tokio::test]
     async fn the_listing_shows_live_rules_and_forgets_revoked_ones() {
         let pool = test_pool().await;
@@ -816,19 +753,16 @@ mod tests {
 
         assert!(revoke(&pool, exclusion_id).await.unwrap());
         assert!(live(&pool, None).await.unwrap().is_empty());
-        // Lifting a rule that is already lifted is reported, not silently accepted: the screen that
-        // asked would otherwise redraw the edge as gone twice and never say which click did it.
+        // Lifting an already-lifted rule is reported, not silently accepted.
         assert!(!revoke(&pool, exclusion_id).await.unwrap());
 
-        // And the pair can be asked about again, which is what the partial index is for.
+        // The pair can be asked about again, which is what the partial index is for.
         propose(&pool, low, high, &[]).await.unwrap();
     }
 
     /// The queue holds a request until it is decided, and only ever holds this kind.
     ///
-    /// The kind filter is the load-bearing half. These proposals share a table with the ones a
-    /// paused run is waiting on, and a screen that offered "approve" over the wrong one would be
-    /// resuming a run from a canvas.
+    /// The kind filter matters: these proposals share a table with the ones a paused run waits on.
     #[tokio::test]
     async fn the_queue_holds_undecided_requests_and_nothing_else() {
         let pool = test_pool().await;

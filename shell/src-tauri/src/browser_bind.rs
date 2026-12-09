@@ -2,7 +2,7 @@
 //!
 //! Binding an owner browser tab to a conversation or a tree, so the agent can act in that tab.
 //!
-//! # Contract with the daemon (the sibling `core-lease` branch must match it)
+//! # Contract with the daemon
 //!
 //! Both calls go to the daemon at `http://127.0.0.1:8791` with `Authorization: Bearer <token>`:
 //!
@@ -19,7 +19,7 @@
 //! as `daemon_<status>: <body>`. The route and field names live in the constants and in
 //! [`BindBody`] below and nowhere else.
 //!
-//! # Scope rule (spec §2)
+//! # Scope rule
 //!
 //! A tab of scope X can only be bound to X; a tab with no project can be bound to any project.
 //! Only owner tabs are bindable. [`check_bind_scope`] is the pure rule, the commands apply it.
@@ -31,7 +31,7 @@
 //! the call does not work on a child webview, only those two change. The COM call itself lives in
 //! [`call_cdp`].
 //!
-//! # Phase-0 spike checklist (manual, WebView2, Windows; the owner runs these once)
+//! # Spike checklist (manual, WebView2, Windows; the owner runs these once)
 //!
 //! - (a) Open the owner environment with CDP on an existing data folder: the logins of a tab opened
 //!   before this version are still there.
@@ -120,6 +120,7 @@ pub(crate) fn check_bind_scope(
 }
 
 /// `targetInfo.targetId` of a `Target.getTargetInfo` reply.
+#[cfg(any(windows, test))]
 fn parse_target_id(reply: &str) -> Result<String, String> {
     let value: serde_json::Value =
         serde_json::from_str(reply).map_err(|_| "target_info_invalid".to_string())?;
@@ -188,23 +189,24 @@ async fn call_cdp(
 }
 
 /// The CDP `Target.targetId` of the tab's page, via `Target.getTargetInfo`.
-/// Isolated on purpose (spec phase 0 b): the one function that changes if the spike fails.
+/// Isolated on purpose: the one function that changes if the spike fails.
 #[cfg(windows)]
 async fn get_target_id(app: &AppHandle, tab_id: &str) -> Result<String, String> {
     let reply = call_cdp(app, tab_id, "Target.getTargetInfo", "{}".to_string()).await?;
     parse_target_id(&reply)
 }
 
-/// `Fetch.enable` params that pause only `Document` requests at the request stage (spec phase 0 d,
-/// §4). CDP patterns cannot tell frames apart, so the receiver of `Fetch.requestPaused` must keep
+/// `Fetch.enable` params that pause only `Document` requests at the request stage (spike d). CDP
+/// patterns cannot tell frames apart, so the receiver of `Fetch.requestPaused` must keep
 /// only main-frame events (`frameId` equal to the page's); sub-resources never match.
+#[cfg(any(windows, test))]
 pub(crate) fn main_frame_fetch_params() -> serde_json::Value {
     serde_json::json!({
         "patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]
     })
 }
 
-/// Spike (phase 0 d): turns on the `Document` interception of the tab. Nothing consumes
+/// Spike (d): turns on the `Document` interception of the tab. Nothing consumes
 /// `Fetch.requestPaused` here, so it is for the manual check only; the real contention is the
 /// sidecar's job once the spike passes.
 #[cfg(windows)]
@@ -220,7 +222,7 @@ pub(crate) async fn spike_fetch_enable(app: &AppHandle, tab_id: &str) -> Result<
     .map(|_| ())
 }
 
-/// Spike (phase 0 d): turns the interception of [`spike_fetch_enable`] off again.
+/// Spike (d): turns the interception of [`spike_fetch_enable`] off again.
 #[cfg(windows)]
 #[allow(dead_code)]
 pub(crate) async fn spike_fetch_disable(app: &AppHandle, tab_id: &str) -> Result<(), String> {
@@ -317,6 +319,24 @@ pub async fn browser_tab_unbind(app: AppHandle, tab_id: String) -> Result<(), St
         serde_json::json!({ "tabId": tab_id }),
     );
     Ok(())
+}
+
+/// Best-effort removal of the binding of `tab_id` when the tab is closed or its WebView2 process
+/// fails. Fire and forget: a daemon that is down or has no binding
+/// (404) forgets it anyway after 30 s without polling. The UI is told either way.
+pub(crate) fn clear_binding_in_background(app: &AppHandle, tab_id: &str) {
+    if check_tab_id(tab_id).is_err() {
+        return;
+    }
+    let (app, tab_id) = (app.clone(), tab_id.to_string());
+    tauri::async_runtime::spawn(async move {
+        let _ = call_daemon(reqwest::Method::DELETE, &tab_id, None).await;
+        let _ = app.emit_to(
+            crate::browser::MAIN_LABEL,
+            TAB_UNBOUND_EVENT,
+            serde_json::json!({ "tabId": tab_id }),
+        );
+    });
 }
 
 /// The owner CDP endpoint of a project (`null` = no project), or `null` if that environment is not

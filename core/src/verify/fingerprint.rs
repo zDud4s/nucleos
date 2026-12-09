@@ -1,12 +1,12 @@
-//! The fingerprint of a verification unit: what makes a green result reusable (plan §5.2).
+//! The fingerprint of a verification unit: what makes a green result reusable.
 //!
 //! A unit's fingerprint folds together the map's version, the group's own entry, the values of the
 //! environment variables the group declares, and the content of the files it reads. Two runs with
 //! the same fingerprint would execute the same command over the same bytes, so the first's green
 //! stands for the second.
 //!
-//! The toolchain is deliberately outside scheme `fp1`: a compiler upgrade does not invalidate the
-//! cache in v1. Variables written as `NAME=val` in the command travel with the group's entry,
+//! The toolchain id (`rustc -vV` and `cargo -V`, first lines) is folded into the content hash since
+//! scheme `fp2`: a compiler upgrade invalidates the cache. Variables written as `NAME=val` in the command travel with the group's entry,
 //! which is hashed whole.
 
 use std::ffi::{OsStr, OsString};
@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::tests_map::{self, Group};
 
 /// The fingerprint scheme; bumping it orphans every cached green, which is the point of a bump.
-pub const SCHEME: &str = "fp1";
+pub const SCHEME: &str = "fp2";
 
 /// Listing a large tree is the slow part of a fingerprint, so it gets more room than the usual
 /// git operation.
@@ -51,7 +51,7 @@ pub fn env_values(
     values
 }
 
-/// Folds the parts into `fp1:<hex>`. Every part is `\0`-terminated so two different splits of the
+/// Folds the parts into `fp2:<hex>`. Every part is `\0`-terminated so two different splits of the
 /// same bytes cannot collide, and an unset variable (`\x01unset`) differs from an empty one.
 pub fn combine(
     map_version: u32,
@@ -168,6 +168,53 @@ pub async fn content_hash(
     reads: Option<&[String]>,
     include_ignored: bool,
 ) -> Result<String, String> {
+    let toolchain = toolchain_id().await;
+    content_hash_with(worktree, reads, include_ignored, &toolchain).await
+}
+
+/// The compiler and cargo this process would build with, resolved once: the first line of
+/// `rustc -vV` and `cargo -V`. A part that cannot be resolved folds the literal `unknown`, so a
+/// failure is part of the hash and never an omission.
+async fn toolchain_id() -> String {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(id) = ID.get() {
+        return id.clone();
+    }
+    let resolved = tokio::task::spawn_blocking(|| {
+        let first_line = |program: &str, args: &[&str]| -> String {
+            std::process::Command::new(program)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| {
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .next()
+                        .map(|line| line.trim().to_string())
+                })
+                .filter(|line| !line.is_empty())
+                .unwrap_or_else(|| "unknown".to_string())
+        };
+        format!(
+            "{}\n{}",
+            first_line("rustc", &["-vV"]),
+            first_line("cargo", &["-V"])
+        )
+    })
+    .await
+    .unwrap_or_else(|_| "unknown".to_string());
+    ID.get_or_init(|| resolved).clone()
+}
+
+/// `content_hash` with the toolchain id given, so a test never spawns a compiler. The id is folded
+/// over the files' hash: another toolchain over the same bytes is another content.
+pub async fn content_hash_with(
+    worktree: &Path,
+    reads: Option<&[String]>,
+    include_ignored: bool,
+    toolchain: &str,
+) -> Result<String, String> {
     let pathspecs: Vec<String> = reads
         .map(|reads| reads.iter().map(|read| pathspec(read)).collect())
         .unwrap_or_default();
@@ -196,9 +243,36 @@ pub async fn content_hash(
     files.sort();
     files.dedup();
     let root = worktree.to_path_buf();
-    tokio::task::spawn_blocking(move || hash_files(&root, &files))
-        .await
-        .map_err(|error| format!("hashing the files panicked: {error}"))?
+    let (files_hash, pins) = tokio::task::spawn_blocking(move || {
+        let files_hash = hash_files(&root, &files)?;
+        Ok::<_, String>((files_hash, toolchain_pins(&root)))
+    })
+    .await
+    .map_err(|error| format!("hashing the files panicked: {error}"))??;
+    let mut hasher = Sha256::new();
+    hasher.update(format!("toolchain\0{toolchain}\0pins\0{pins}\0files\0{files_hash}").as_bytes());
+    Ok(hex(hasher))
+}
+
+/// Hex sha256 over the worktree's own toolchain pins, `rust-toolchain.toml` and `rust-toolchain`:
+/// the process-wide toolchain id is resolved in the daemon's cwd, so a worktree that pins another
+/// channel would otherwise share a fingerprint with one that does not. A missing file is a stable
+/// empty marker, an unreadable one another, so neither is an omission.
+fn toolchain_pins(worktree: &Path) -> String {
+    let mut hasher = Sha256::new();
+    for name in ["rust-toolchain.toml", "rust-toolchain"] {
+        hasher.update(name.as_bytes());
+        match std::fs::read(worktree.join(name)) {
+            Ok(bytes) => {
+                hasher.update(b"\0f");
+                hasher.update(&bytes);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => hasher.update(b"\0-"),
+            Err(_) => hasher.update(b"\0?"),
+        }
+        hasher.update(b"\0");
+    }
+    hex(hasher)
 }
 
 /// The group's fingerprint from an already computed content hash; the environment comes from the
@@ -397,12 +471,117 @@ mod tests {
     #[test]
     fn the_fingerprint_carries_the_scheme_prefix() {
         let combined = combine(1, "e", &[], "c");
-        let hex = combined.strip_prefix("fp1:").expect("fp1 prefix");
+        let hex = combined.strip_prefix("fp2:").expect("fp2 prefix");
         assert_eq!(hex.len(), 64);
         assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
-        assert!(group_fingerprint_from(1, &group(), "c").starts_with("fp1:"));
-        assert!(gate_fingerprint_from("make", "c").starts_with("fp1:"));
-        assert_eq!(SCHEME, "fp1");
+        assert!(group_fingerprint_from(1, &group(), "c").starts_with("fp2:"));
+        assert!(gate_fingerprint_from("make", "c").starts_with("fp2:"));
+        assert_eq!(SCHEME, "fp2");
+    }
+
+    /// The real `core` group out of the repository's own map: the test is about what that entry
+    /// reads, so it must not be a copy that could drift.
+    fn real_core_group() -> Group {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the repository root");
+        match tests_map::load(root) {
+            tests_map::MapState::Valid(map) => map
+                .tests
+                .groups
+                .get("core")
+                .expect("a `core` group")
+                .clone(),
+            other => panic!("{}: {other:?}", tests_map::MAP_FILE),
+        }
+    }
+
+    #[tokio::test]
+    async fn core_reads_ignore_docs_and_shell_but_not_core() {
+        let dir = repo();
+        write(dir.path(), "shell/src/app.ts", "export {};\n");
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-q", "-m", "shell"]);
+        let g = real_core_group();
+        let before = group_fingerprint(dir.path(), 1, &g).await.unwrap();
+        write(dir.path(), "docs/b.md", "# b, edited\n");
+        write(dir.path(), "docs/new.md", "untracked docs\n");
+        write(dir.path(), "shell/src/app.ts", "export const x = 1;\n");
+        write(dir.path(), "shell/src/new.ts", "untracked shell\n");
+        let after_outside = group_fingerprint(dir.path(), 1, &g).await.unwrap();
+        assert_eq!(
+            before, after_outside,
+            "docs/ or shell/ moved the core fingerprint"
+        );
+        write(dir.path(), "core/a.rs", "fn a() { changed(); }\n");
+        let after_core = group_fingerprint(dir.path(), 1, &g).await.unwrap();
+        assert_ne!(before, after_core);
+    }
+
+    #[tokio::test]
+    async fn the_toolchain_id_moves_the_fingerprint() {
+        let dir = repo();
+        let reads = reads(&["core/"]);
+        let one = content_hash_with(
+            dir.path(),
+            reads.as_deref(),
+            false,
+            "rustc 1.90.0\ncargo 1.90.0",
+        )
+        .await
+        .unwrap();
+        let same = content_hash_with(
+            dir.path(),
+            reads.as_deref(),
+            false,
+            "rustc 1.90.0\ncargo 1.90.0",
+        )
+        .await
+        .unwrap();
+        let other = content_hash_with(
+            dir.path(),
+            reads.as_deref(),
+            false,
+            "rustc 1.91.0\ncargo 1.91.0",
+        )
+        .await
+        .unwrap();
+        assert_eq!(one, same);
+        assert_ne!(one, other);
+        // A toolchain that could not be resolved is still a part of the hash, not an omission.
+        let unknown = content_hash_with(dir.path(), reads.as_deref(), false, "unknown")
+            .await
+            .unwrap();
+        assert_ne!(one, unknown);
+    }
+
+    #[tokio::test]
+    async fn a_worktree_toolchain_pin_moves_the_content_hash() {
+        let one = repo();
+        let two = repo();
+        let reads = reads(&["core/"]);
+        let hash = |dir: &tempfile::TempDir| {
+            let path = dir.path().to_path_buf();
+            let reads = reads.clone();
+            async move {
+                content_hash_with(&path, reads.as_deref(), false, "rustc 1.90.0\ncargo 1.90.0")
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(hash(&one).await, hash(&two).await);
+        // The pin is untracked and outside `reads`: only the pin fold can tell the two apart.
+        write(
+            one.path(),
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = \"1.90.0\"\n",
+        );
+        write(
+            two.path(),
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = \"1.91.0\"\n",
+        );
+        assert_ne!(hash(&one).await, hash(&two).await);
     }
 
     #[tokio::test]

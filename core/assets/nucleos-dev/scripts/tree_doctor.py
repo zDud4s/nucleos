@@ -113,7 +113,10 @@ def run_checks(root, *, load_project, dir_exists, import_module, run_command, to
         _check_health(http_get, token, daemon_url),
         _check_registry(registry, project),
     ]
-    return {"verb": "doctor", "ok": all(c["ok"] for c in checks), "checks": checks}
+    import tree_state
+
+    return {"verb": "doctor", "ok": all(c["ok"] for c in checks), "checks": checks,
+            "deprecation": tree_state.RETIREMENT_NOTE}
 
 
 # --- real defaults -------------------------------------------------------------------------------

@@ -138,7 +138,7 @@ type OwnerTabs interface {
 	// AuthorizeOwnerSites adds sites (eTLD+1) to the lease's authorized set.
 	AuthorizeOwnerSites(ctx context.Context, id SessionID, sites []string) error
 	// MarkOwnerHuman refuses every verb that starts after it with ErrPersonIsDriving, without
-	// detaching: the daemon marks the tab human first, then detaches (spec §3 "Pausa").
+	// detaching: the daemon marks the tab human first, then detaches.
 	MarkOwnerHuman(ctx context.Context, id SessionID) error
 }
 

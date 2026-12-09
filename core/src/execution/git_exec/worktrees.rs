@@ -22,18 +22,65 @@ pub(super) fn escalated(reason: String, result: &CommandResult) -> Outcome {
     }
 }
 
+/// A conflicted merge INTO a branch a run's own worktree has checked out is staged in that worktree.
+///
+/// `compute_merge` conflicts in the integration worktree and aborts, so the asker would be left with
+/// nothing to resolve (and a resolver would be started beside it). When `worktree` is a linked
+/// worktree standing on `target` — never the project's main checkout — the same merge is repeated
+/// there and left STAGED, and the row ends `Blocked` rather than `Escalated`: the asker resolves and
+/// commits, and no resolution agent is started for it. Anything else, or a merge that cannot be
+/// staged there (a dirty tree, a refusal), returns `outcome` untouched.
+pub(super) async fn stage_conflict_in_own_worktree(
+    project_root: &Path,
+    worktree: &Path,
+    source: &str,
+    target: &str,
+    outcome: Outcome,
+    deadline: std::time::Instant,
+) -> Outcome {
+    let Outcome::Escalated {
+        exit_code,
+        output_tail,
+        ..
+    } = &outcome
+    else {
+        return outcome;
+    };
+    let (Ok(own), Ok(main)) = (
+        toplevel(worktree, deadline).await,
+        toplevel(project_root, deadline).await,
+    ) else {
+        return outcome;
+    };
+    if own == main || current_branch(&own, deadline).await.ok().as_deref() != Some(target) {
+        return outcome;
+    }
+    match crate::execution::worktree::catch_up(&own, source).await {
+        Ok(crate::execution::worktree::CatchUp::Conflicted) => Outcome::Blocked {
+            reason: format!(
+                "merging {source} into {target} conflicts, and the merge has been left STAGED in                  your worktree: the conflict markers are in the files and MERGE_HEAD is set.                  Resolve the conflicted files and commit; do not run `git merge`, `git merge                  --abort` or `git rebase`."
+            ),
+            output_tail: format!(
+                "{output_tail}
+(exit code {})",
+                exit_code.map_or_else(|| "unknown".to_owned(), |code| code.to_string())
+            ),
+        },
+        // Merged cleanly here after all, or could not be staged: the queue's own verdict stands.
+        _ => outcome,
+    }
+}
+
 /// Ensures the integration worktree exists and is clean, and returns its path.
 ///
-/// Resetting is safe here in a way it never is in a user's copy, and that asymmetry is the whole
-/// design: this directory is the daemon's property, always detached, and nobody edits anything in it.
-/// Spec §7 says a dirty integration worktree is reset before the next operation, and this is where.
+/// Resetting is safe here because the directory is the daemon's own: always detached, never edited.
 pub(super) async fn prepare_integration_worktree(
     project_root: &Path,
     deadline: std::time::Instant,
 ) -> Result<std::path::PathBuf, Outcome> {
     let integration = integration_worktree(project_root);
-    // Before the hash suffix the directory was `integration-<leaf>`. Retire this repository's tree
-    // there, if any, so an upgraded machine does not keep an orphaned registered checkout.
+    // Retire this repository's tree at the unsuffixed `integration-<leaf>` location, if any, so an
+    // upgraded machine does not keep an orphaned registered checkout.
     if let Some(parent) = integration.parent() {
         let legacy = parent.join(format!(
             "{INTEGRATION_PREFIX}{}",
@@ -50,9 +97,7 @@ pub(super) async fn prepare_integration_worktree(
 
 /// Ensures the post-merge gate's worktree exists, is clean, and is checked out detached at `sha`.
 ///
-/// The directory is the daemon's property exactly like the integration tree, so it takes the same
-/// guard and the same reset; the checkout then moves it to the tip the gate is about to measure.
-/// It never goes through the vcs queue: no branch ref is touched.
+/// Same guard and reset as the integration tree; never goes through the vcs queue (no ref is touched).
 pub async fn prepare_postgate_worktree(
     project_root: &Path,
     sha: &str,
@@ -117,14 +162,12 @@ pub(super) fn outcome_reason(outcome: Outcome) -> String {
 
 /// Creates the correction branch `branch` (`fix/...`) for a published revert: its tip is a revert
 /// of `revert_sha`, so its first commit puts the reverted work back on top of the target and the
-/// run that follows starts from the culprit's own tree (spec 2026-10-05 §6.2, D4).
+/// run that follows starts from the culprit's own tree.
 ///
-/// The branch is only ever CREATED, and never through the queue: `update-ref` is given the zero id
-/// as the old value, which makes git refuse when the ref exists, so a name that is taken is never
-/// moved. A second call adopts the branch it made itself, recognised by its tip's first parent being
-/// `revert_sha`, and returns that tip; any other branch under the name is an error and is left
-/// exactly as it was. The work is done in the daemon's `postgate-` worktree, which is idle while no
-/// gate runs; the integration worktree belongs to the queue.
+/// Only ever created, never through the queue, and never moved: `update-ref` gets the zero id as the
+/// old value, so a taken name is refused. A second call adopts a branch it made itself (tip's first
+/// parent is `revert_sha`); any other branch under that name is an error and is left untouched. The
+/// work runs in the daemon's `postgate-` worktree, not the queue's integration worktree.
 pub async fn prepare_fix_branch(
     project_root: &Path,
     revert_sha: &str,
@@ -205,23 +248,10 @@ pub(super) async fn reset_or_create_worktree(
         return create_integration_worktree(project_root, &integration, what, deadline).await;
     }
 
-    // **This check runs before any git command is pointed at that directory, and it is load-bearing.**
-    // `git -C <dir>` walks UP until it finds a repository. So a directory that exists but is not a
-    // worktree does not make `reset --hard` fail — it makes it *succeed* against whatever ancestor
-    // repository encloses it — reverting every uncommitted tracked change in that repository, by way
-    // of a command that reports success. That is precisely the runtime destruction this function is
-    // written to avoid. The two commands below are not equally dangerous, and saying so exactly
-    // matters: `reset --hard` is repository-wide, while the `clean -fd` is *cwd-relative* and would
-    // remove only this directory's own contents. The reset is the half that destroys work. None of
-    // this is hypothetical in the tests either: `space_free_tempdir` places the worktree root inside
-    // this very checkout, which is why the test for this guard builds a sacrificial repository
-    // between the two rather than letting the walk-up reach the real one.
-    //
-    // A linked worktree always has a `.git` FILE naming its admin directory, and `is_file` rather
-    // than mere existence is deliberate: a `.git` *directory* at that path is a standalone
-    // repository somebody put there, which would pass an existence check and then be reset and
-    // cleaned. Every other state that reaches here is not a worktree either — an interrupted
-    // `worktree add`, a hand-deleted `.git`, a directory somebody created by mistake.
+    // Load-bearing: this runs before any git command is pointed at the directory. `git -C <dir>` walks
+    // UP to an enclosing repository, so on a non-worktree `reset --hard` would succeed against that
+    // ancestor and revert its uncommitted changes. `is_file` is deliberate: a `.git` directory is a
+    // standalone repository, and a linked worktree always has a `.git` file.
     if !tokio::fs::metadata(integration.join(".git"))
         .await
         .is_ok_and(|entry| entry.is_file())
@@ -236,16 +266,17 @@ pub(super) async fn reset_or_create_worktree(
         });
     }
 
+    // A lock a killed git left (`HEAD.lock`, `index.lock`, a ref lock) makes `reset --hard` fail for
+    // ever; sweep the old ones before the first command is pointed at the tree.
+    super::stale_locks::clear_stale_worktree_locks(project_root, &integration).await;
+
     // It already existed, so it may be mid-merge, dirty, or both. `merge --abort` fails loudly when
     // there is no merge to abort, which is the ordinary case — its exit code is deliberately unread.
     let _ = git(&integration, &["merge", "--abort"], deadline).await;
     let reset = git(&integration, &["reset", "--hard"], deadline).await?;
     if !reset.succeeded() {
-        // A `.git` that is present but no longer resolves — the project was re-cloned, so the admin
-        // directory it names is gone. Reported rather than repaired, for the reason `worktree.rs`
-        // guards its own deletes with `is_dangerous_removal_path`: a runtime `remove_dir_all` that
-        // is wrong once is far worse than a merge that fails with an actionable message, and that
-        // guard is not free to reproduce.
+        // A `.git` that no longer resolves (the project was re-cloned). Reported rather than repaired:
+        // a runtime `remove_dir_all` that guesses wrong is worse than an actionable failure.
         return Err(failed(
             format!(
                 "{} is a worktree but is not usable; remove that directory and resubmit",
@@ -256,29 +287,15 @@ pub(super) async fn reset_or_create_worktree(
     }
     // `-fd`, not `-fdx`: ignored files are build output that costs nothing to keep and minutes to
     // rebuild, and nothing git ignores can affect a merge.
-    //
-    // Discarded like the abort above, but not for the same reason and not for free: a failing
-    // `clean` is abnormal rather than ordinary — a file held open by an indexer or an editor is the
-    // usual Windows cause — and what it then leaves behind resurfaces as the next command's "could
-    // not check out <target> to merge into", which does not look related to it. Accepted anyway,
-    // because the checkout is the step that actually knows whether the litter is in the way, and
-    // refusing here would fail operations it would have completed.
     let _ = git(&integration, &["clean", "-fd"], deadline).await;
     Ok(integration)
 }
 
 /// Creates it, retrying once behind a `worktree prune`.
 ///
-/// The retry is not defensive padding — it is the only way out of one specific state. A directory
-/// deleted by hand while git still holds a row for it makes `worktree add` refuse that path forever,
-/// and `prune` is what drops rows whose directory is missing (`worktree.rs:368-373`): exactly that
-/// row, and by construction only rows already describing something that is gone.
-///
-/// Pruning is deliberately **not** done up front on every operation. It rewrites the worktree
-/// registry for the whole project, including the rows `worktree.rs` owns for run and job worktrees,
-/// and doing that on every merge would quietly make this module a co-owner of a lifecycle it has no
-/// business in. Reaching for it only after `worktree add` has actually failed keeps the blast radius
-/// to the case that needs it.
+/// The retry is the only way out of a directory deleted by hand while git still holds a row for it.
+/// Pruning is not done up front: it rewrites the registry for the whole project, including the rows
+/// `worktree.rs` owns.
 pub(super) async fn create_integration_worktree(
     project_root: &Path,
     integration: &Path,

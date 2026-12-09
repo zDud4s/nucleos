@@ -22,7 +22,8 @@ const SENTENCES: Record<string, string> = {
 /**
  * Make a channel the primary one, or clear the choice.
  *
- * The "primary" marker itself is drawn by the channel list, not here. Clearing is behind a `ConfirmButton` because it leaves the notifications
+ * The "primary" marker itself is drawn by the channel list, not here. Clearing is behind a
+ * `ConfirmButton` because it leaves the notifications
  * without a destination. Choosing is a plain button: it is reversible with one
  * more press. An `offline` channel may still be chosen: the outbox keeps the
  * notifications and delivers them once the adapter is back, so refusing here

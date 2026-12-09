@@ -68,13 +68,10 @@ export interface HourSlot {
 /**
  * The hour-tall bands of one day, as fractions of that day's own span.
  *
- * The cells between {@link hourMarks}'s lines, and the thing a person actually
- * clicks to start drafting at nine in the morning. Same DST honesty as the
- * marks, and the same consequence: a spring-forward day has 23 bands and no
- * 02:00, and an autumn day has 25 with **two** bands labelled 02 — which is
- * not a duplicate to be filtered out, it is the hour genuinely happening
- * twice. Both create an event at 02:00; which of the two the daemon resolves
- * to is `resolve`'s business in `recurrence.rs`, not this grid's.
+ * The cells between {@link hourMarks}'s lines; clicking one starts a draft. Same DST rule as the
+ * marks: a spring-forward day has 23 bands and no 02:00, and an autumn day has 25 with **two**
+ * bands labelled 02 — not a duplicate to filter out. Both create an event at 02:00; which one the
+ * daemon resolves to is `resolve`'s business in `recurrence.rs`.
  */
 export function hourSlots(start: Date, end: Date): HourSlot[] {
   const hours = hoursInSpan(start, end);
@@ -204,15 +201,10 @@ export function weekOf(anchor: Date): Date[] {
 /**
  * The seven column headings, Monday first, in the reader's own language.
  *
- * Built from real dates in a week whose Monday is known — 1 January 2024 —
- * rather than from a hard-coded list, so the labels come out of `Intl` in
- * whatever locale the window is running under and match the days the grid
- * actually draws. A literal `["Mon", …]` would be seven English strings in an
- * app that formats every other date through `toLocaleDateString`.
+ * Built from real dates in a week whose Monday is known (1 January 2024) so the labels come out of
+ * `Intl` in the window's locale; a literal `["Mon", …]` would be English-only.
  *
- * `short` and `long` together because they are two different jobs: the short
- * form is what fits the column, and the long form is what a screen reader
- * should say instead of "Wed".
+ * `short` fits the column; `long` is what a screen reader should say instead of "Wed".
  */
 export function weekdayLabels(locale: string = UI_LOCALE): { short: string; long: string }[] {
   const MONDAY = new Date(2024, 0, 1);
@@ -228,12 +220,9 @@ export function weekdayLabels(locale: string = UI_LOCALE): { short: string; long
 /**
  * The local wall clock of an occurrence, as `"HH:MM"`.
  *
- * Sliced out of `occurrence_local` rather than read off a `Date`, for the same
- * reason {@link inputFromStamp} truncates: the stamp is already local text
- * with no offset in it, and putting it through a `Date` would apply this
- * machine's zone to a string that never had one. A month chip that said 08:00
- * for an event the daemon calls 09:00 is exactly the drift the whole
- * `occurrence_local` design exists to prevent.
+ * Sliced out of `occurrence_local` rather than read off a `Date`, for the same reason
+ * {@link inputFromStamp} truncates: the stamp is local text with no offset, and a `Date` would
+ * apply this machine's zone to it and show a different time than the daemon's.
  */
 export function clockOfStamp(stamp: string): string {
   return stamp.slice(11, 16);
@@ -249,16 +238,12 @@ export function clockOfInstant(at: Date): string {
  * A local stamp as the instant this machine would call it, or `null` if it is
  * not one.
  *
- * The deliberate inverse of everything else here, and the only place a local
- * stamp is allowed near a `Date`: it exists to be COMPARED against
- * `starts_at`, never to be displayed. `placementOf` uses the comparison to
- * tell an occurrence sitting where it was written from one that has been
- * moved, which the wire format does not say outright.
+ * The only place a local stamp is allowed near a `Date`: it exists to be COMPARED against
+ * `starts_at`, never displayed. `placementOf` uses it to tell an occurrence sitting where it was
+ * written from a moved one, which the wire format does not say outright.
  *
- * On the one hour a year that does not exist, `Date` normalises 01:30 forward
- * to 02:30 and the comparison reports a move that never happened. That is
- * survivable by construction: the fallback for "moved" is to place the
- * occurrence by its instant, which is right either way.
+ * In the nonexistent spring-forward hour `Date` normalises 01:30 to 02:30 and reports a move that
+ * never happened; harmless, since the "moved" fallback places by instant, which is right either way.
  */
 export function localDateOfStamp(stamp: string): Date | null {
   const parsed = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(stamp);
@@ -297,10 +282,8 @@ export function nowFraction(now: Date, day: Date): number | null {
 /**
  * How far down a day's column the working hours begin, as a fraction of the drawn day.
  *
- * Pure, and here rather than in the component, for the reason `nowFraction` is here: the
- * arithmetic is a table test and the component is a scroll offset. `null` when there is no
- * config yet or the stamp will not parse — absent is not midnight, and a caller that got a 0
- * for "we do not know" would scroll to exactly the place this exists to avoid.
+ * `null` when there is no config yet or the stamp will not parse — absent is not midnight, and a
+ * 0 for "we do not know" would scroll to exactly the place this exists to avoid.
  */
 export function workingStartFraction(day: Date, config: CalendarConfigView | undefined): number | null {
   const stamp = config?.working_hours_start;
@@ -333,13 +316,11 @@ export function localStamp(day: Date, hour: number, minute = 0): string {
 /**
  * What `<input type="datetime-local">` produced, in the spelling the daemon parses.
  *
- * The two formats differ by exactly the seconds field: the control yields `2026-08-03T09:00` and
- * `calendar::LOCAL_FORMAT` is `%Y-%m-%dT%H:%M:%S`, which does not treat them as optional. A browser
- * that includes seconds (some do, once the step attribute allows them) is passed through unchanged.
+ * The control yields `2026-08-03T09:00` and `calendar::LOCAL_FORMAT` is `%Y-%m-%dT%H:%M:%S`,
+ * which does not treat seconds as optional. A value that already has seconds passes through.
  *
- * `null` for anything else, including the empty string a cleared control gives — the daemon answers
- * 400 for an unparseable stamp, and asking it to say so is a round trip to learn what the shape of
- * the string already said.
+ * `null` for anything else, including the empty string of a cleared control, so the daemon is not
+ * asked to 400 on a shape already known to be wrong.
  */
 export function stampFromInput(value: string): string | null {
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) return `${value}:00`;
@@ -360,12 +341,10 @@ export function inputFromStamp(stamp: string): string {
 /**
  * How long one occurrence runs, in whole minutes.
  *
- * Needed because moving an occurrence writes a whole exception row, and the daemon rejects one with
- * a non-positive duration — a moved occurrence with no length is not a shorter event but an
- * unreadable one. Derived from the occurrence in hand so that "move" means move and nothing else.
+ * Needed because moving an occurrence writes a whole exception row, and the daemon rejects a
+ * non-positive duration. Derived from the occurrence in hand so "move" changes nothing else.
  *
- * Rounded rather than floored: a 30-minute block whose ends arrive a millisecond apart from the
- * clock should stay 30 minutes, not become 29.
+ * Rounded rather than floored: a 30-minute block off by a millisecond should stay 30, not 29.
  */
 export function occurrenceMinutes(startsAt: string, endsAt: string): number {
   const minutes = Math.round(

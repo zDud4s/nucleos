@@ -16,6 +16,7 @@ export function PrefRow({
   tipName,
   note,
   stacked = false,
+  controlClassName,
   children,
 }: {
   label: string;
@@ -26,6 +27,8 @@ export function PrefRow({
   note?: ReactNode;
   /** The label takes the first line and the control the full width of a second, for a wide control. */
   stacked?: boolean;
+  /** A modifier on the control column (its width), for a control that is not the shared 16rem field. */
+  controlClassName?: string;
   children: ReactNode;
 }) {
   return (
@@ -35,7 +38,7 @@ export function PrefRow({
           {htmlFor === undefined ? <span>{label}</span> : <label htmlFor={htmlFor}>{label}</label>}
           {tip === undefined ? null : <Tip tip={tip} name={tipName ?? `About ${label.toLowerCase()}`} />}
         </span>
-        <div className="sy-prefrow-control">{children}</div>
+        <div className={controlClassName === undefined ? "sy-prefrow-control" : `sy-prefrow-control ${controlClassName}`}>{children}</div>
       </div>
       {note}
     </Row>

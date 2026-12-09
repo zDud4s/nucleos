@@ -152,7 +152,7 @@ describe("PipelineSection", () => {
     await mount(withPipeline(busyReport()), new Set(["/analytics/pipeline"]));
     expect(await screen.findByText("Could not read the pipeline: the background service may be stopped.")).toBeTruthy();
     expect(screen.getAllByText("Could not read the pipeline: the background service may be stopped.")).toHaveLength(1);
-    // The chosen section stays up; the Summary's readout is unmounted (spec 3.3), not taken down.
+    // The chosen section stays up; the Summary's readout is unmounted, not taken down.
     expect(await screen.findByRole("region", { name: "Pipeline" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Spend per day" })).toBeNull();
   });

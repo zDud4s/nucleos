@@ -1,6 +1,5 @@
 //! Configuration kept in the database: one row per document and scope, a history row per write, and an
-//! in-memory snapshot the rest of the daemon reads synchronously. Design:
-//! `<state_dir>/specs/2026-10-11-configuracao-na-base-de-dados-design.md`.
+//! in-memory snapshot the rest of the daemon reads synchronously.
 
 use std::fmt;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
@@ -132,6 +131,8 @@ pub fn get_named<T: Clone + 'static>(scope: &Scope, name: &str) -> Option<T> {
 pub async fn init(pool: &SqlitePool) -> Result<Settings, SettingsError> {
     let settings = global();
     settings.load(pool).await?;
+    // One warn line per automation that is switched on but can never fire.
+    crate::automations::preconditions::warn_all(&settings.snapshot());
     Ok(settings)
 }
 

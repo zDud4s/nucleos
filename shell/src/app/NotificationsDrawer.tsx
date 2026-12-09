@@ -17,18 +17,13 @@ import { useReportOverlay } from "../ui/overlay";
  * The notifications drawer: what the calendar is holding, and the last lines of
  * the feed.
  *
- * **It is a place to go and look, not a toast** (design §3.2). Nothing here
- * appears by itself, nothing covers the page you are reading, and nothing
- * disappears after four seconds carrying the only copy of a fact. That is the
- * whole design decision: a feed entry *is* a notification (§6.19), so the
- * notification surface has to be a record you can open, not an interruption you
- * have to catch.
+ * **It is a place to go and look, not a toast.** Nothing here appears by itself, covers the page,
+ * or disappears carrying the only copy of a fact: a feed entry *is* a notification, so the surface
+ * is a record you can open, not an interruption you have to catch.
  *
- * Held and delivered are kept apart, on `delivered_at` and nothing else. The
- * núcleo keeps delivered rows on purpose — the fear this feature earns is *did
- * the calendar swallow something?*, and a queue that listed only what has not
- * arrived yet cannot answer it. Merging the two lists on screen would throw
- * that away just as thoroughly as dropping the rows would.
+ * Held and delivered are kept apart, on `delivered_at` and nothing else. The núcleo keeps delivered
+ * rows on purpose, to answer *did the calendar swallow something?*; merging the two lists on screen
+ * would throw that away.
  */
 export function NotificationsDrawer() {
   const [open, setOpen] = useState(false);
@@ -36,15 +31,11 @@ export function NotificationsDrawer() {
   const trigger = useRef<HTMLButtonElement>(null);
 
   /**
-   * The held count is on the trigger, so this one polls whether the drawer is
-   * open or not — a badge that only appeared once you opened the panel would
-   * summon nobody. `POLL.queue` is the cadence for exactly this: it moves when
-   * a notification is written or when the calendar opens, and both are events.
+   * The held count is on the trigger, so this one polls whether the drawer is open or not (a badge
+   * that only appeared once opened would summon nobody). `POLL.queue` is the cadence for it.
    *
-   * The feed window behind it is the opposite case, and is `enabled` only while
-   * the drawer is open: this component is mounted on every page in the app, and
-   * a hook that fetched while shut would poll the feed for the whole session on
-   * behalf of a panel nobody has looked at.
+   * The feed window behind it is `enabled` only while the drawer is open: this component is mounted
+   * on every page, and fetching while shut would poll the feed all session for an unseen panel.
    */
   const pending = usePendingNotifications();
   const recent = useRecentFeed({ enabled: open });

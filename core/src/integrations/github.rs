@@ -2,25 +2,17 @@
 //!
 //! The GitHub pillar: total capability, autonomy by list.
 //!
-//! Three pieces that do not know each other. `ReadOp`/`ActOp` are what was asked for, as data;
-//! `Policy` answers whether it runs without asking; `execute` answers how. It is the separation
-//! `vcs.rs` keeps between WHEN an operation runs and WHETHER the actor was allowed to ask for it.
+//! Three independent pieces: `ReadOp`/`ActOp` are what was asked for, as data; `Policy` answers
+//! whether it runs without asking; `execute` answers how.
 //!
-//! **The partition between `ReadOp` and `ActOp` is a security boundary and not a tidy-up.**
-//! `permitted_after_untrusted` (`mcp_tools.rs`) is `tool_effect(name) != Acts` — it reads the table
-//! by NAME and never calls `effect_of_call`. A single tool would have to be `ReadsOwn` for the
-//! argument-reading arm to run at all, and `ReadsOwn` makes that function return `true`; a turn that
-//! had already read a stranger's words would pass the barrier and write to GitHub. Two tools with
-//! two parameter types is what makes the barrier work without touching it.
+//! **The `ReadOp`/`ActOp` partition is a security boundary.** `permitted_after_untrusted`
+//! (`mcp_tools.rs`) reads the effect table by NAME and never calls `effect_of_call`; a single tool
+//! would have to be `ReadsOwn`, letting a turn that read a stranger's words write to GitHub. An
+//! operation that acts goes in `ActOp` or nowhere (`read_ops_and_act_ops_partition_op` enforces it).
 //!
-//! Whoever adds a variant owes it to the partition: an operation that acts goes in `ActOp` or it
-//! goes nowhere. `read_ops_and_act_ops_partition_op` fails if it does not.
-//!
-//! Requests are typed, never command strings — the law `vcs.rs` states for its own queue and which
-//! holds here unchanged: parsing shell is the surface `classifier.rs` exists to keep closed, so the
-//! daemon builds every argv itself. **`ActOp::ApiRead` carries `Vec<String>` rather than a line**, and
-//! that is the variant where the law costs most and matters most: the one escape hatch for cases
-//! nobody foresaw is exactly where a command string would undo it.
+//! Requests are typed, never command strings: parsing shell is the surface `classifier.rs` keeps
+//! closed, so the daemon builds every argv itself. `ActOp::ApiRead` carries `Vec<String>`, not a
+//! line, because the escape-hatch variant is where a command string would undo this.
 
 use crate::mcp_tools::ToolEffect;
 use serde::{Deserialize, Serialize};
@@ -30,11 +22,9 @@ use std::time::Duration;
 use self::gh_map::word_is_flag;
 use self::ops::{argv_safe, numeric, single_line};
 
-/// Validating `Deserialize` for every node type, and the reason is `vcs.rs`'s: the check has to hold
-/// on every route in, and there are three — the flat parameters an MCP tool call carries, a raw
-/// `POST /github/requests` body that deserializes an `Op` directly, and a proposal's payload read
-/// back. A `Deserialize` that validates covers all three; a checked constructor covers the first
-/// only, which is how `{"op":"pr_view","repo":"--upload-pack=x"}` would have got through.
+/// Validating `Deserialize` for every node type: the check must hold on every route in (MCP flat
+/// parameters, a raw `POST /github/requests` body, a proposal payload read back). A checked
+/// constructor covers only the first, letting `{"op":"pr_view","repo":"--upload-pack=x"}` through.
 macro_rules! validating_deserialize {
     ($($type:ty),+ $(,)?) => {
         $(
@@ -80,8 +70,7 @@ mod tests {
     use super::*;
     use crate::config::{GithubConfig, load_github_config};
 
-    /// Goes through the real loader rather than around it, so "absent" is genuinely an absent file
-    /// and not a hand-built default that happens to look like one.
+    /// Goes through the real loader, so "absent" is genuinely an absent file.
     fn policy_from(text: Option<&str>) -> Policy {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let path = directory.path().join("github.yaml");
@@ -95,8 +84,7 @@ mod tests {
         Repo::new("owner/name").expect("owner/name is a repository")
     }
 
-    /// A pillar the owner switched off, which is what a test uses when it wants `execute` to refuse
-    /// before spawning anything or touching the Credential Manager.
+    /// A pillar the owner switched off: `execute` refuses before spawning or touching the Credential Manager.
     fn switched_off() -> GithubRuntime {
         GithubRuntime {
             enabled: false,
@@ -107,13 +95,8 @@ mod tests {
     /// A runtime pointed at a stub program instead of `gh`.
     ///
     /// **These spawn `echo`, `false` and `yes` as PROGRAMS**, so on Windows they need Git's
-    /// `usr/bin` on PATH — the same requirement the nine tests in `gate::` and `transcribe::`
-    /// already carry, and the same failure without it: `program not found`, which reads like a
-    /// broken repository and is not.
-    ///
-    /// The stub is what makes the spawn testable at all. `gh` is not on every machine, and the two
-    /// things `execute` needs that a suite cannot have — a real Credential Manager entry and a
-    /// 120-second deadline — are `spawn_gh`'s arguments rather than its constants.
+    /// `usr/bin` on PATH (else `program not found`). `gh` is not on every machine, and the
+    /// credential and the 120-second deadline are `spawn_gh` arguments so a suite can stub them.
     fn pointed_at(program: &str) -> GithubRuntime {
         GithubRuntime {
             enabled: true,
@@ -131,12 +114,8 @@ mod tests {
         })
     }
 
-    /// The law, measured instead of argued. `echo` prints the argv it was handed, so what comes back
-    /// says exactly what the operating system was asked to run.
-    ///
-    /// The body carries a `;`, a `$(...)` and an `&&`. If any shell were anywhere on this path they
-    /// would split the command, run `whoami`, or append a second one; what comes back is one
-    /// argument with all three characters still in it.
+    /// No shell on the path. `echo` prints the argv it was handed; the body carries `;`, `$(...)` and
+    /// `&&`, and must come back as one argument with all three intact.
     #[tokio::test]
     async fn the_argv_is_built_and_never_interpreted() {
         let dangerous = "a; rm -rf / $(whoami) && echo pwned";
@@ -150,26 +129,18 @@ mod tests {
         .expect("echo runs");
 
         assert_eq!(outcome.exit_code, Some(0));
-        // The whole argv, exactly, on ONE line. `echo` writes its arguments separated by spaces and
-        // nothing else, so this is the operating system reporting back what it was asked to run.
-        //
-        // Written first as `!stdout.contains("pwned")`, which was the wrong assertion and failed:
-        // the body CONTAINS that word, so `echo` prints it and always would. What distinguishes an
-        // interpreted line from a literal one is not the presence of the word — it is that a shell
-        // would have put it on a SECOND line, from a second command. Comparing the whole output
-        // against the whole argv says that and says it exactly.
+        // The whole argv, exactly, on ONE line: a shell would have put a second command's output on a
+        // second line, so comparing the whole output against the whole argv is the exact check.
         assert_eq!(
             outcome.stdout.trim_end(),
             format!("pr comment --repo=owner/name --body={dangerous} -- 42"),
         );
     }
 
-    /// **The credential never touches the command line.** A process's argv is readable by any
-    /// process on the machine, so this is the difference between a secret and a broadcast.
+    /// **The credential never touches the command line** (argv is readable by any local process).
     ///
-    /// The token is deliberately NOT token-shaped: a `ghp_...` would be caught by `redact.rs` on the
-    /// way out, and the test would then pass whether or not it had ever been in the argv. This one
-    /// nothing redacts, so its absence is the argument.
+    /// The token is deliberately NOT token-shaped: `redact.rs` would catch a `ghp_...` and the test
+    /// would pass even if it had been in the argv.
     #[tokio::test]
     async fn the_token_goes_by_environment_and_never_as_an_argument() {
         let token = "plainly-not-token-shaped-9876543210";
@@ -189,9 +160,7 @@ mod tests {
         assert!(!outcome.output_tail.contains(token));
     }
 
-    /// And a credential that DOES come back out of the CLI's own diagnostics is redacted, which is
-    /// the other half and a different claim: the first is about what goes in, this is about what
-    /// comes out.
+    /// A credential that comes back out of the CLI's own diagnostics is redacted.
     #[tokio::test]
     async fn a_credential_in_the_output_comes_back_redacted() {
         let leaked = format!("ghp_{}", "a1B2c3D4e5".repeat(4)); // 40 chars after the prefix
@@ -212,9 +181,8 @@ mod tests {
         );
     }
 
-    /// A non-zero exit is an ANSWER and not an error: it comes back with its code for the caller to
-    /// read. Nothing here retries, and `PrComment` is why — a retry of one that failed halfway posts
-    /// it twice, and this module cannot tell halfway from not-at-all.
+    /// A non-zero exit is an ANSWER, not an error. Nothing retries: a retried `PrComment` that failed
+    /// halfway posts twice, and halfway cannot be told from not-at-all.
     #[tokio::test]
     async fn a_non_zero_exit_comes_back_rather_than_failing() {
         let outcome = spawn_gh(
@@ -230,18 +198,12 @@ mod tests {
         assert_eq!(outcome.kind, "pr_comment");
     }
 
-    /// The deadline, against a program that never ends. `yes` repeats its arguments forever, so
-    /// this also drives the output cap: the buffer stops growing and the call still returns.
+    /// The deadline, against a program that never ends. `yes` repeats forever, so this also drives
+    /// the output cap. The deadline is `spawn_gh`'s argument so a suite need not wait two minutes.
     ///
-    /// It is `spawn_gh`'s argument rather than `OPERATION_TIMEOUT` for exactly this reason — the
-    /// production two minutes is not a wait a suite can take, and a deadline that cannot be
-    /// exercised is a deadline nobody has seen fire.
-    ///
-    /// **`ApiRead` and not `PrList`, and the first attempt is the reason.** `yes pr list --repo=o/r`
-    /// exits 1 with "unknown option" — `yes` runs getopt over its arguments like any coreutil, so a
-    /// stub cannot be handed an argv full of flags and be expected to ignore them. `ApiRead` puts every
-    /// caller value after `--`, which is the one argv shape in this module that carries no option at
-    /// all, so it is the shape a stub can actually receive.
+    /// **`ApiRead` and not `PrList`**: `yes` runs getopt, so `yes pr list --repo=o/r` exits 1 with
+    /// "unknown option". `ApiRead` puts every caller value after `--`, the one argv shape carrying
+    /// no option, which a stub can receive.
     #[tokio::test]
     async fn a_command_that_never_ends_dies_on_the_deadline() {
         let refused = spawn_gh(
@@ -257,8 +219,7 @@ mod tests {
         assert_eq!(refused, Err(Failure::TimedOut));
     }
 
-    /// A machine without `gh` is a machine that cannot do this, and that is not a fault. Told
-    /// anything else, somebody goes looking for a broken repository.
+    /// A machine without `gh` cannot do this; that is reported as missing CLI, not a fault.
     #[tokio::test]
     async fn a_binary_that_is_not_there_is_missing_and_not_an_error() {
         let refused = spawn_gh(
@@ -272,14 +233,10 @@ mod tests {
         assert_eq!(refused, Err(Failure::MissingCli));
     }
 
-    /// The cap keeps the END of a long stream, which is the half a failing log is read for.
+    /// The cap keeps the END of a long stream (where a failing log's error is).
     ///
-    /// `drain` and not `spawn_gh`, because a stub that emits a quarter-megabyte of DISTINGUISHABLE
-    /// output is not something `echo` or `yes` can be asked for — `yes` repeats one line, and a
-    /// buffer of identical lines cannot tell a kept head from a kept tail. Numbered lines can.
-    ///
-    /// Written after the bug shipped and was found in use: a red CI run came back with its setup
-    /// lines and without its `failures:` block, under a marker claiming the opposite.
+    /// Uses `drain` not `spawn_gh`: identical lines from `yes` cannot tell a kept head from a kept
+    /// tail; numbered lines can.
     #[tokio::test]
     async fn a_stream_past_the_cap_keeps_its_end_and_not_its_beginning() {
         let mut source: Vec<u8> = Vec::new();
@@ -315,16 +272,13 @@ mod tests {
         );
     }
 
-    /// The override exists for the reason `NUCLEOS_CLAUDE_BIN` exists, and a default that drifted
-    /// from `gh` would be a pillar looking for a program nobody installs.
+    /// The override mirrors `NUCLEOS_CLAUDE_BIN`; the default must stay `gh`.
     #[test]
     fn the_default_binary_is_gh() {
         assert_eq!(GithubRuntime::default().binary, "gh");
     }
 
-    /// The partition. `ReadOp` and `ActOp` cover `Op` with no overlap and no hole: an operation in
-    /// both halves would be the partition undone, and one in neither would be an operation
-    /// `execute` knows how to run and no tool knows how to ask for.
+    /// `ReadOp` and `ActOp` cover `Op` with no overlap and no hole.
     #[test]
     fn read_ops_and_act_ops_partition_op() {
         let reads: Vec<&str> = ReadOp::all().iter().map(|op| op.kind()).collect();
@@ -343,8 +297,7 @@ mod tests {
         assert_eq!(all, every, "an operation of `Op` belongs to neither half");
     }
 
-    /// No read acts and no act fails to. It is the effects table, and this is what makes it
-    /// checkable rather than decorative.
+    /// No read acts and no act fails to (the effects table is checked).
     #[test]
     fn every_operation_declares_an_effect() {
         for op in ReadOp::all() {
@@ -362,13 +315,10 @@ mod tests {
         }
     }
 
-    /// The six reads that carry a stranger's words are marked, and the four that carry structure are
-    /// not. Getting this backwards is the whole failure the per-operation effect exists to stop.
+    /// The six reads that carry a stranger's words are marked; the four structural ones are not.
     ///
-    /// The list is written out here rather than derived, and the duplication is the point: `effect`
-    /// is one `match` and a test that read it back would agree with whatever that `match` said. A
-    /// new variant defaults to `ReadsOwn` in the `_` arm below, so an author who grades a stranger's
-    /// text as structure fails here and reads the grading again.
+    /// Written out rather than derived, on purpose: a test reading back the `match` would agree with
+    /// it. A new variant defaults to `ReadsOwn`, so grading a stranger's text as structure fails here.
     #[test]
     fn prose_is_untrusted_and_structure_is_not() {
         for op in ReadOp::all() {
@@ -381,12 +331,10 @@ mod tests {
         }
     }
 
-    /// The three reads added for a stranger's words, each in the shape its grading claims.
+    /// The three reads of a stranger's words, each in the shape its grading claims.
     ///
-    /// It asserts the argv as well as the effect, because the grading is a claim ABOUT the argv: a
-    /// `pr_diff` that had quietly become `gh pr view` would still say `ReadsUntrusted` and would no
-    /// longer be reading a diff. And it asserts the effect through `effect_of_kind`, which is the
-    /// route `mcp_tools::effect_of_call` actually takes — the one that latches the turn.
+    /// Asserts the argv too (the grading is a claim ABOUT the argv), and the effect through
+    /// `effect_of_kind`, the route `mcp_tools::effect_of_call` takes to latch the turn.
     #[test]
     fn the_three_reads_that_carry_a_strangers_words_say_so() {
         let number = PrNumber::new("42").expect("42 is a pull request number");
@@ -427,10 +375,8 @@ mod tests {
             assert!(!ActOp::all().iter().any(|act| act.kind() == op.kind()));
         }
 
-        // Reading the thread and posting to it are different operations on different sides of the
-        // partition, and each tool sends the other's kind to the right place rather than answering
-        // "unknown operation". This is what the names `pr_thread` and `pr_comment` are for; it was
-        // `pr_comments` and `pr_comment` for one commit, which is one letter to carry a boundary on.
+        // Reading and posting sit on different sides of the partition; each tool points the other's
+        // kind to the right place instead of answering "unknown operation".
         assert!(
             ReadOp::from_request(ReadRequest {
                 operation: "pr_comment".to_owned(),
@@ -453,8 +399,7 @@ mod tests {
             "reading the thread is sent to the reading tool"
         );
 
-        // And the two withdrawn names are gone rather than aliased. An operation that answered to
-        // its old string would be the rename undone in the one place a caller can reach.
+        // And the withdrawn names are gone rather than aliased.
         for withdrawn in ["pr_files", "pr_comments"] {
             assert!(
                 ReadOp::from_request(ReadRequest {
@@ -469,13 +414,9 @@ mod tests {
         }
     }
 
-    /// None of the three is declarable, and that is the decision rather than an oversight.
-    ///
-    /// `READ_CEILING` is what a project may be granted, and it holds only reads of structural shape
-    /// — the constant's own doc refuses `gh pr view` in those words. These three return a stranger's
-    /// text by definition, so admitting them would contradict the sentence that admits anything at
-    /// all. They are reachable the way `pr_view` and `issue_view` are: a run asks for one, gets it,
-    /// and pays the turn's right to act for it.
+    /// None of the three is declarable: `READ_CEILING` holds only structural reads, and these return
+    /// a stranger's text. They are reachable like `pr_view`: a run asks, and the turn loses its right
+    /// to act.
     #[test]
     fn a_stranger_carrying_read_is_reachable_and_not_declarable() {
         let widest = Policy::from_config(&crate::config::GithubConfig {
@@ -498,9 +439,7 @@ mod tests {
         }
     }
 
-    /// The law, in the variant where it costs most and matters most. A `ApiRead` carrying a line would
-    /// be "never a command string" undone by the one variant that exists for the cases nobody
-    /// foresaw.
+    /// `ApiRead` carries argv, never a command line.
     #[test]
     fn api_read_carries_separate_arguments_and_never_a_line() {
         let op = ActOp::ApiRead {
@@ -509,13 +448,10 @@ mod tests {
         assert_eq!(op.argv(), vec!["api", "--", "repos/o/r", "-X", "GET"]);
     }
 
-    /// Every caller value is either behind `--` or inside a `--flag=value`. Nothing this module
-    /// builds hands `gh` a bare `--flag value` pair carrying a caller's string.
+    /// Every caller value is behind `--` or inside a `--flag=value`; never a bare `--flag value` pair.
     ///
-    /// The exceptions are the module's own BOOLEANS, and that is the whole rule they satisfy: a flag
-    /// that takes no value cannot be followed by a caller's string, so it consumes nothing and can
-    /// stand bare. Named one by one rather than waved through by a prefix check — the day a flag
-    /// that DOES take a value is added, the failure should be here and not in a shell.
+    /// The exceptions are the module's own valueless BOOLEANS, named one by one so adding a flag
+    /// that DOES take a value fails here.
     #[test]
     fn no_caller_value_reaches_argv_where_it_could_act_as_a_flag() {
         const OUR_OWN_BOOLEANS: &[&str] = &["--log", "--comments"];
@@ -538,8 +474,8 @@ mod tests {
         }
     }
 
-    /// The terminator goes in when there is a positional to protect and stays out when there is
-    /// not. A stray `--` on `gh pr create` would be an empty positional argument, not a no-op.
+    /// The `--` terminator is present only with a positional to protect; a stray one on `gh pr
+    /// create` would be an empty positional.
     #[test]
     fn the_terminator_appears_exactly_where_a_positional_does() {
         let with = ActOp::RunRerun {
@@ -555,9 +491,7 @@ mod tests {
         assert_eq!(without.argv(), vec!["pr", "list", "--repo=owner/name"]);
     }
 
-    /// `--ref` is built as `--ref=value` and sits BEFORE the terminator, because the workflow name
-    /// is positional. A `["--ref", value]` pair would be read as two positionals the moment
-    /// anything moved.
+    /// `--ref` is built as `--ref=value` BEFORE the terminator, since the workflow name is positional.
     #[test]
     fn a_flag_that_precedes_a_positional_is_written_as_flag_equals_value() {
         let op = ActOp::WorkflowRun {
@@ -578,8 +512,7 @@ mod tests {
         );
     }
 
-    /// The node types refuse what could act as an option, and a `Deserialize` that only called
-    /// `String::deserialize` would let every one of these through.
+    /// The node types refuse what could act as an option.
     #[test]
     fn a_node_type_refuses_a_value_that_could_act_as_an_option() {
         assert!(Repo::new("--upload-pack=x").is_err());
@@ -600,11 +533,8 @@ mod tests {
 
     /// Every spelling git writes for a GitHub `origin` reaches the same `owner/name`.
     ///
-    /// Written as a table because the spellings are the whole content of the function: `git clone`
-    /// over HTTPS, the scp-like form `git@github.com:owner/name.git` that an SSH clone leaves
-    /// behind, the explicit `ssh://` form, and each of those with and without the `.git` suffix a
-    /// trailing slash. A parser that handled three of the four would send `pr_list` at the wrong
-    /// repository for a fourth of this house's checkouts and no error would say so.
+    /// A table of spellings: HTTPS, scp-like `git@github.com:owner/name.git`, explicit `ssh://`, each
+    /// with and without the `.git` suffix or a trailing slash.
     #[test]
     fn every_spelling_of_a_github_remote_names_the_same_repository() {
         for url in [
@@ -617,7 +547,7 @@ mod tests {
             "ssh://git@github.com/owner/name.git",
             "git://github.com/owner/name.git",
             "  https://github.com/owner/name.git  ",
-            // The host is a name and not a case, which is what `eq_ignore_ascii_case` is for.
+            // Host names are case-insensitive.
             "https://GitHub.com/owner/name.git",
         ] {
             assert_eq!(
@@ -628,26 +558,20 @@ mod tests {
         }
     }
 
-    /// A remote this cannot read is `None`, and the list is the reason the caller may not turn that
-    /// into an error.
-    ///
-    /// Each of these is an ordinary thing for a project to have. What the caller does with `None` is
-    /// say which repository it is NOT — `ProjectRepo::NotGithub` carries the URL for exactly that —
-    /// and a function that refused instead would make a project on GitLab look broken.
+    /// A remote this cannot read is `None`, not an error: each of these is an ordinary remote
+    /// (`ProjectRepo::NotGithub` carries the URL), and refusing would make a GitLab project look broken.
     #[test]
     fn a_remote_that_is_not_a_github_repository_names_nothing() {
         for url in [
             "https://gitlab.com/owner/name.git",
             "git@gitlab.com:owner/name.git",
-            // An Enterprise host is a real deployment and it is not the one this `gh` is pointed at.
+            // An Enterprise host is not the one this `gh` is pointed at.
             "https://github.example.com/owner/name.git",
             "https://notgithub.com/owner/name.git",
-            // A local remote — a folder, or a Windows drive letter that a naive `:` split would read
-            // as a host.
+            // A local remote: a folder, or a Windows drive letter a naive `:` split reads as a host.
             "C:/Projects/nucleos",
             "/srv/git/name.git",
-            // GitHub, naming no repository or naming too much of one. `Repo::new` decides, here as
-            // everywhere.
+            // GitHub, naming no repository or too much of one; `Repo::new` decides.
             "https://github.com/owner",
             "https://github.com/owner/name/tree/master",
             "https://github.com",
@@ -661,8 +585,7 @@ mod tests {
         }
     }
 
-    /// The validating `Deserialize` is what covers the raw route, and this is the case that proves
-    /// it is not the constructor doing the work.
+    /// The validating `Deserialize` covers the raw route, not just the constructor.
     #[test]
     fn deserializing_an_op_validates_every_node_it_carries() {
         let good: ReadOp = serde_json::from_value(serde_json::json!({
@@ -677,7 +600,7 @@ mod tests {
         assert!(bad.is_err(), "a dashed repository may not deserialize");
     }
 
-    /// Every other field's default is a convenience; these two are a refusal.
+    /// These two fields have no default: absence is a refusal.
     #[test]
     fn a_github_yaml_that_is_absent_unreadable_or_malformed_is_autonomous_in_nothing() {
         for text in [
@@ -694,9 +617,8 @@ mod tests {
         }
     }
 
-    /// A missing file leaves the pillar CAPABLE and not switched off, which is the asymmetry with
-    /// the web and browser pillars that `GithubConfig`'s doc argues for. Nothing is autonomous;
-    /// everything can still be asked for.
+    /// A missing file leaves the pillar CAPABLE, not switched off (unlike the web and browser
+    /// pillars): nothing is autonomous, everything can still be asked for.
     #[test]
     fn a_missing_file_withholds_autonomy_and_not_capability() {
         let directory = tempfile::tempdir().expect("a temporary directory");
@@ -709,8 +631,7 @@ mod tests {
         assert!(config.autonomous_actions.is_empty());
     }
 
-    /// The file may narrow the ceiling and may never widen it. It asks for two things the ceiling
-    /// does not have and one it does, and keeps the one it does.
+    /// The file may narrow the ceiling, never widen it.
     #[test]
     fn the_file_may_narrow_the_ceiling_and_never_widens_it() {
         let policy = policy_from(Some(
@@ -751,8 +672,8 @@ mod tests {
         assert!(policy.autonomous_reads().is_empty());
     }
 
-    /// **The central test.** The prefix matches and autonomy has to fall anyway: a structural read
-    /// turns into prose — or into a thousand lines of it — without changing subcommand.
+    /// **The central test.** The prefix matches and autonomy must fall anyway: a structural read can
+    /// turn into prose without changing subcommand.
     #[test]
     fn a_refused_flag_takes_autonomy_from_a_prefix_that_had_it() {
         let policy = policy_from(Some("autonomous_reads:\n  - gh run view\n  - gh pr list\n"));
@@ -772,11 +693,10 @@ mod tests {
             "gh pr list --template {{.body}}",
             "gh pr list -t {{.body}}",
             "gh pr list --search 'in:body secret'",
-            // For an injection channel, how many IS the payload.
+            // For an injection channel, how many is the payload.
             "gh pr list --limit 1000",
             "gh pr list --limit=1000",
-            // The alias that a review forgot, on the very entry created to stop aliases being
-            // forgotten.
+            // An alias of a refused flag.
             "gh pr list -L 1000",
         ] {
             assert!(
@@ -828,8 +748,7 @@ mod tests {
         assert!(policy.read_is_autonomous("gh pr list -d"));
     }
 
-    /// `-L` is `--limit` and `-l` is `--label`. Folding the comparison to one case would either
-    /// miss the first or refuse the second, which is why the raw command is what gets read.
+    /// `-L` is `--limit` and `-l` is `--label`, so the comparison is case-sensitive on the raw command.
     #[test]
     fn the_flag_comparison_is_case_sensitive_because_gh_is() {
         let policy = policy_from(Some("autonomous_reads:\n  - gh pr list\n"));
@@ -837,8 +756,7 @@ mod tests {
         assert!(policy.read_is_autonomous("gh pr list -l bug"));
     }
 
-    /// A prefix is a prefix of WORDS. `gh run listen` is not `gh run list`, and a comparison by
-    /// `starts_with` alone would have said it was.
+    /// A prefix is a prefix of WORDS: `gh run listen` is not `gh run list`.
     #[test]
     fn a_prefix_matches_whole_words_and_not_a_string() {
         let policy = policy_from(Some("autonomous_reads:\n  - gh run list\n"));
@@ -848,8 +766,7 @@ mod tests {
         assert!(!policy.read_is_autonomous("gh runlist"));
     }
 
-    /// A pillar the owner switched off is autonomous in nothing, which is the same answer an empty
-    /// list gives — and the reason `enabled` is not carried as a third state.
+    /// A pillar the owner switched off is autonomous in nothing, same as an empty list.
     #[test]
     fn enabled_false_collapses_both_lists() {
         let config = GithubConfig {
@@ -889,27 +806,13 @@ mod tests {
 
     /// **The digest's OUTPUT, pinned to literals, because what it labels is already on disk.**
     ///
-    /// Every other assertion about this function is RELATIVE — two policies hash alike, or they do
-    /// not — and every one of them survives a change to `digest_of` itself, because both sides move
-    /// together. `a_project_that_declared_nothing_is_the_machine_default_exactly` cannot help either,
-    /// for exactly that reason: it compares `for_project`'s answer against the machine's, and a
-    /// rewrite moves the pair. So the property that actually matters here had nothing holding it.
+    /// `policy_digest` is a column in `shadow_decisions`, so a change that renumbers it orphans the
+    /// history: `shadow_readiness` counts distinct digests per action class and would report one
+    /// class spanning two policies, restarting `READINESS_MIN_REVIEWED` progress. Relative
+    /// assertions cannot catch that, and a recomputation would agree with any `digest_of`.
     ///
-    /// That property is not internal consistency. `policy_digest` is a column in
-    /// `shadow_decisions`, written on every governed tool call, and rows carrying these strings
-    /// exist in live databases. A change that renumbers them orphans the history: `shadow_readiness`
-    /// COUNTS distinct digests per action class, so the same class would suddenly be reported as
-    /// spanning two policies on a machine where nobody changed anything, and
-    /// `READINESS_MIN_REVIEWED` would restart ten reviews of progress toward promotion.
-    ///
-    /// **The third assertion is the one that guards the conditional in `digest_of`.** Drop the
-    /// `if !read_ops.is_empty()` and an empty overlay starts hashing `\nread_ops=` — the machine
-    /// default's own label changes, and so does every row already recorded under it. The fourth
-    /// pins the other half: when there IS a name, the suffix is written, so two genuinely different
-    /// effective policies still get different labels.
-    ///
-    /// Literals rather than a recomputation, deliberately. A test that recomputed FNV-1a here would
-    /// agree with whatever `digest_of` did, which is the failure mode this exists to close.
+    /// The third assertion guards the conditional in `digest_of`: an empty overlay must not hash
+    /// `\nread_ops=`. The fourth pins that a named overlay writes its suffix.
     #[tokio::test]
     async fn the_digest_of_a_known_policy_is_a_known_string() {
         let pool = test_pool().await;
@@ -924,8 +827,7 @@ mod tests {
         // `v1\nreads=gh run list\nactions=pr_comment`
         assert_eq!(machine.digest(), "9cef55bb486b8280");
 
-        // A project that declared nothing carries the machine's own byte, and that is the claim
-        // about rows already written rather than a claim about two values in this process.
+        // A project that declared nothing carries the machine's own label (claim about stored rows).
         assert_eq!(
             machine.for_project(&pool, "alpha").await.digest(),
             "9cef55bb486b8280"
@@ -946,9 +848,7 @@ mod tests {
         );
     }
 
-    /// Four failures, four different places to go looking. Collapsing any two of them costs
-    /// somebody an hour in the wrong one, which is the argument `health.rs` already makes about
-    /// `NotRunning` versus `Missing`.
+    /// Four failures, four distinct messages (as `health.rs` keeps `NotRunning` apart from `Missing`).
     #[test]
     fn every_failure_has_a_category_of_its_own() {
         use crate::health::FailureCategory;
@@ -973,8 +873,7 @@ mod tests {
         }
     }
 
-    /// A pillar the owner switched off is refused before anything is spawned and before the
-    /// Credential Manager is touched.
+    /// A switched-off pillar is refused before spawning or touching the Credential Manager.
     #[tokio::test]
     async fn a_switched_off_pillar_executes_nothing() {
         let op = Op::Read(ReadOp::PrList { repo: repo() });
@@ -982,9 +881,7 @@ mod tests {
         assert_eq!(execute(&runtime, &op).await, Err(Failure::NotConfigured));
     }
 
-    /// The tail survives and the head is what goes, because the tail of a failing workflow log is
-    /// where the error is. And the cut lands on a character boundary, which a byte-wise slice of a
-    /// log full of accented commit messages would not.
+    /// The tail survives (a failing log's error is there) and the cut lands on a character boundary.
     #[test]
     fn clipping_keeps_the_tail_and_never_splits_a_character() {
         let short = "a short answer";
@@ -1009,17 +906,13 @@ mod tests {
                 autonomous_actions: actions.iter().map(|entry| (*entry).to_owned()).collect(),
             },
             true,
-            // Never spawned by the tests that use this: they file a proposal, or run against a
-            // pillar that is switched off. A name nothing installs is the honest value — if one of
-            // them ever does start spawning, it fails as `MissingCli` instead of reaching a real
-            // `gh` and doing something on GitHub from a test run.
+            // Never spawned here; a name nothing installs makes an accidental spawn fail as
+            // `MissingCli` instead of reaching a real `gh`.
             "nucleos-gh-never-spawned-here".to_owned(),
         )
     }
 
-    /// A caller that asks the wrong tool is told SO, rather than being told it invented a word.
-    /// Told "unknown operation: pr_comment" it would go looking for a typo in its own request; told
-    /// where the operation lives it sends it there.
+    /// A caller that asks the wrong tool is told where the operation lives, not "unknown operation".
     #[test]
     fn from_request_says_which_tool_an_operation_belongs_to() {
         let asked_read_for_an_action = ReadOp::from_request(ReadRequest {
@@ -1053,8 +946,7 @@ mod tests {
         assert!(nonsense.unwrap_err().contains("unknown read operation"));
     }
 
-    /// A missing field names itself, and `api_read` is settled before the repository is — otherwise the
-    /// one operation that names no repository would be refused for not having one.
+    /// A missing field names itself; `api_read` is settled before the repository, as it names none.
     #[test]
     fn from_request_names_the_field_it_is_missing() {
         let missing = ActOp::from_request(ActRequest {
@@ -1076,8 +968,7 @@ mod tests {
         );
     }
 
-    /// `effect_of_kind` and `effect()` are one answer, because the first is derived from the same
-    /// list the second is exhaustive over.
+    /// `effect_of_kind` and `effect()` give one answer.
     #[test]
     fn the_effect_of_a_kind_is_the_effect_of_the_operation() {
         for op in ReadOp::all() {
@@ -1087,8 +978,7 @@ mod tests {
         assert_eq!(ReadOp::effect_of_kind(""), None);
     }
 
-    /// **Off the list is not refused — it is filed, and the turn carries on.** That is the whole
-    /// reading of this pillar, and a version that answered "denied" would be a different product.
+    /// **Off the list is not refused: it is filed as a proposal, and the turn carries on.**
     #[tokio::test]
     async fn an_action_off_the_list_is_filed_and_never_refused() {
         let pool = test_pool().await;
@@ -1118,14 +1008,12 @@ mod tests {
         );
     }
 
-    /// A read never files, whatever the action list says. What limits reads is the effect and not
-    /// the autonomy, and a read that queued for approval would be the two mixed up.
+    /// A read never files, whatever the action list says: reads are limited by effect, not autonomy.
     #[tokio::test]
     async fn a_read_never_becomes_a_proposal() {
         let pool = test_pool().await;
-        // Switched off, so `execute` refuses before spawning anything and the test needs no `gh`.
-        // What is under test is which BRANCH a read takes, and the refusal proves it took the one
-        // that executes rather than the one that files.
+        // Switched off, so `execute` refuses before spawning (no `gh` needed); the refusal proves the
+        // read took the executing branch, not the filing one.
         let runtime = switched_off();
         let op = Op::Read(ReadOp::PrView {
             repo: repo(),
@@ -1135,8 +1023,7 @@ mod tests {
             submit(&pool, &runtime, op).await,
             Err(Failure::NotConfigured)
         );
-        // Counted straight out of the table and not through `list_pending`, which filters
-        // `kind = 'action-approval'` — asking it would have passed whether or not a row was written.
+        // Counted straight from the table: `list_pending` filters `kind = 'action-approval'`.
         let filed: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM proposals WHERE kind = 'github-action'")
                 .fetch_one(&pool)
@@ -1146,12 +1033,10 @@ mod tests {
     }
 
     /// **The claim comes before the run.** A second approval racing the first loses at the
-    /// compare-and-set, which is what stops one comment being posted twice — and `execute` never
-    /// retrying is the same argument from the other end.
+    /// compare-and-set, so one comment is never posted twice.
     ///
-    /// The pillar is switched off so `gh` is never spawned: what is under test is the ORDER of the
-    /// two writes, and a failure to run is the sharpest way to see it. The row is `approved` with
-    /// nothing published, and the note beneath it says so in words.
+    /// The pillar is switched off so `gh` is never spawned; the ORDER of the two writes is under
+    /// test: the row is `approved` with nothing published, and the note says so.
     #[tokio::test]
     async fn approving_claims_the_proposal_before_running_it() {
         let pool = test_pool().await;
@@ -1192,9 +1077,8 @@ mod tests {
         );
     }
 
-    /// A proposal whose payload is not an operation is refused rather than guessed at, and it is
-    /// refused by the same validating `Deserialize` every other road in uses — so a row edited by
-    /// hand in the database months later cannot put a dashed string on a command line.
+    /// A proposal whose payload is not an operation is refused by the same validating `Deserialize`,
+    /// so a hand-edited row cannot put a dashed string on a command line.
     #[tokio::test]
     async fn a_proposal_carrying_no_usable_operation_is_refused() {
         let pool = test_pool().await;
@@ -1217,8 +1101,7 @@ mod tests {
         }
     }
 
-    /// The ceilings hold to the operations. An `ACTION_CEILING` entry naming a kind no `ActOp` has
-    /// would be a line in the owner's file that grants nothing and says it grants something.
+    /// Every `ACTION_CEILING` entry names a kind some `ActOp` has.
     #[test]
     fn every_action_ceiling_entry_names_a_real_operation() {
         let kinds: Vec<&str> = ActOp::all().iter().map(|op| op.kind()).collect();
@@ -1231,31 +1114,21 @@ mod tests {
         );
     }
 
-    /// Decision #7 as behaviour, and not as a constant that happens to lack a word.
+    /// A `Policy` TOLD to allow `api_read` by every route that can build one still refuses, on the
+    /// reading side too (refused as an action but admitted as a command would be the same
+    /// capability through the other door).
     ///
-    /// The assertion above says `ACTION_CEILING` does not contain the string `api_read`. That is
-    /// worth having and it is not the claim: the claim is that a `Policy` TOLD to allow `api_read`
-    /// by every route that can build one still refuses. So this asks each route in turn, and asks
-    /// the reading side too, because an operation refused as an action and admitted as a command
-    /// would be the same capability through the other door.
+    /// `Policy` has three constructors (`empty`, `from_config`, `for_project`); only the last two can
+    /// be told anything, so adding a constructor must come back here.
     ///
-    /// `Policy` has three constructors — `empty`, `from_config` and `for_project` — and only the
-    /// last two can be told anything. That is why this is a complete enumeration rather than a
-    /// sample, and why adding a fourth constructor is a change that has to come back here.
-    ///
-    /// **Route three is the one this chunk added, and it is the sharpest of the three.** A row in
-    /// `project_github_ops` reaches `read_is_autonomous` through `op_kind_of_gh_command`, and that
-    /// map DOES name `gh api …` — `ApiRead`'s argv is `api -- …`, so the form matches and the answer
-    /// is `Some("api_read")`. Nothing about the map refuses it. What refuses it is `for_project`
-    /// narrowing the stored rows against `declarable_ops` on the way OUT, which is the whole reason
-    /// the read side narrows at all when the write route already validated: this row is written
-    /// straight into the table below, exactly as an out-of-band write or a pre-ceiling row would
-    /// arrive, and without that narrowing `gh api -X DELETE` would run in Bash unasked.
+    /// **Route three is the sharpest.** A `project_github_ops` row reaches `read_is_autonomous`
+    /// through `op_kind_of_gh_command`, which DOES name `gh api …` as `api_read`. What refuses it is
+    /// `for_project` narrowing stored rows against `declarable_ops` on the way OUT; without that an
+    /// out-of-band row would let `gh api -X DELETE` run in Bash unasked.
     #[tokio::test]
     async fn api_read_is_never_autonomous_by_any_route_that_can_ask_for_it() {
-        // Route one: the owner's `~/.nucleos/github.yaml`, asking for it in both lists and asking beside
-        // entries the ceilings DO admit — so a narrowing that dropped the whole file would satisfy
-        // this by accident and the kept entries prove it did not.
+        // Route one: the owner's `~/.nucleos/github.yaml`, with entries the ceilings DO admit beside
+        // it, proving the narrowing did not just drop the whole file.
         let owner = policy_from(Some(
             "autonomous_reads:\n  - gh api\n  - gh run list\n\
              autonomous_actions:\n  - api_read\n  - pr_create\n",
@@ -1263,11 +1136,9 @@ mod tests {
         assert_eq!(owner.autonomous_actions(), ["pr_create"]);
         assert_eq!(owner.autonomous_reads(), ["gh run list"]);
 
-        // Route two: a `GithubConfig` built in code from the ceilings themselves — the widest policy
-        // this codebase can construct, and the one `http::declarable_github_ops` asks in order to
-        // decide what a project may put in `project_github_ops`. A project cannot declare what this
-        // policy refuses, so refusing here is what keeps the per-project table from becoming the
-        // ceiling with a different door on it.
+        // Route two: a `GithubConfig` built from the ceilings themselves, the widest policy
+        // constructible and the one `http::declarable_github_ops` asks; a project cannot declare
+        // what it refuses.
         let widest = Policy::from_config(&crate::config::GithubConfig {
             enabled: true,
             autonomous_reads: READ_CEILING
@@ -1285,8 +1156,8 @@ mod tests {
                 .contains(&"pr_create".to_owned())
         );
 
-        // Route three: a project's own table, written straight past the route that validates it, and
-        // laid over the two widest machine policies there are.
+        // Route three: a project's own table, written past the validating route, over the two widest
+        // machine policies.
         let pool = test_pool().await;
         for kind in ["api_read", "run_list", "pr_create"] {
             sqlx::query(
@@ -1300,8 +1171,7 @@ mod tests {
         }
         let declared = widest.for_project(&pool, "alpha").await;
         let declared_over_nothing = Policy::empty().for_project(&pool, "alpha").await;
-        // The kept rows prove the narrowing dropped one entry and not the whole table, the way the
-        // owner's route above proves it.
+        // The kept rows prove the narrowing dropped one entry, not the whole table.
         assert!(declared_over_nothing.read_is_autonomous("gh run list -R owner/name"));
         assert!(declared_over_nothing.action_is_autonomous("pr_create"));
 
@@ -1317,20 +1187,17 @@ mod tests {
                 !policy.action_is_autonomous("api_read"),
                 "api_read is never an autonomous action"
             );
-            // And not through the reading side either: the argv `ApiRead` actually builds matches no
-            // `READ_CEILING` prefix, so `gh api` is refused as a command exactly as it is refused as
-            // an operation.
+            // Nor through the reading side: `ApiRead`'s argv matches no `READ_CEILING` prefix.
             let argv = ActOp::ApiRead {
                 args: vec!["repos/owner/name".to_owned()],
             }
             .argv();
             assert!(!policy.read_is_autonomous(&format!("gh {}", argv.join(" "))));
             assert!(!policy.read_is_autonomous("gh api repos/owner/name"));
-            // The line the map WOULD name `api_read`, spelled the way it would cost the most.
+            // The line the map WOULD name `api_read`.
             assert!(!policy.read_is_autonomous("gh api -X DELETE repos/owner/name"));
         }
-        // Said once, outside the loop, because it is a fact about the map rather than about any
-        // policy: the map names this line, and the name is not a grant.
+        // A fact about the map, not any policy: the map names this line, and the name is not a grant.
         assert_eq!(
             op_kind_of_gh_command("gh api repos/owner/name"),
             Some("api_read"),
@@ -1338,17 +1205,10 @@ mod tests {
         );
     }
 
-    /// The non-regression, proved rather than argued: a project that declared nothing IS the machine
-    /// default, value for value.
+    /// A project that declared nothing IS the machine default, value for value.
     ///
-    /// Equality over the whole `Policy` and not over its answers, which is the stronger claim and
-    /// the cheaper one to keep: it covers the two lists, the third list this chunk added, and the
-    /// `digest` — the last of which labels rows in a live scoreboard, so an overlay that renumbered
-    /// it would tell `shadow::shadow_readiness` that one action class spans two policies on a
-    /// machine where nothing changed.
-    ///
-    /// Asked of a machine default with entries as well as of an empty one, because the interesting
-    /// direction is the one where there is something to lose.
+    /// Equality over the whole `Policy` (all lists and the `digest`, which labels live scoreboard
+    /// rows), checked for a default with entries as well as an empty one.
     #[tokio::test]
     async fn a_project_that_declared_nothing_is_the_machine_default_exactly() {
         let pool = test_pool().await;
@@ -1366,12 +1226,8 @@ mod tests {
         }
     }
 
-    /// The widening half, and the reason any of this exists: an operation this project declared runs
-    /// without asking HERE and nowhere else.
-    ///
-    /// The machine default is empty throughout, so nothing but the project's own row can be
-    /// producing the `true` — which is what makes this the test a `for_project` that ignored its
-    /// rows would fail.
+    /// An operation this project declared runs without asking HERE and nowhere else. The machine
+    /// default is empty, so only the project's own row can produce the `true`.
     #[tokio::test]
     async fn a_declared_operation_runs_without_asking_in_this_project_and_in_no_other() {
         let pool = test_pool().await;
@@ -1394,14 +1250,12 @@ mod tests {
         assert!(!machine.read_is_autonomous("gh run list -R owner/name"));
         assert!(!machine.action_is_autonomous("pr_comment"));
 
-        // A different effective policy gets a different label, which is the one property `digest`
-        // has to have.
+        // A different effective policy gets a different label.
         assert_ne!(alpha.digest(), machine.digest());
         assert_eq!(beta.digest(), machine.digest());
     }
 
-    /// It ADDS to the machine default; it does not replace it. A project that declares one operation
-    /// keeps every grant the owner's file already gave the machine.
+    /// A project ADDS to the machine default and keeps every grant the owner's file gave the machine.
     #[tokio::test]
     async fn a_projects_declaration_adds_to_the_machine_default_and_never_replaces_it() {
         let pool = test_pool().await;
@@ -1417,19 +1271,16 @@ mod tests {
 
         // The project's own row, granted.
         assert!(alpha.read_is_autonomous("gh pr list -R owner/name"));
-        // And the machine's two, still standing. Under a replacement reading both of these would be
-        // false, and the owner would have had no way to write down that they wanted them kept.
+        // And the machine's two, still standing (both false under a replacement reading).
         assert!(alpha.read_is_autonomous("gh run list -R owner/name"));
         assert!(alpha.action_is_autonomous("pr_comment"));
     }
 
-    /// The ceiling is a ceiling on the way OUT of the table too.
+    /// The ceiling applies on the way OUT of the table too.
     ///
     /// Every row here is one `POST /projects/{id}/github-ops` would refuse, written straight into
-    /// the table the way a row stored before a ceiling narrowed — or written out of band — would
-    /// arrive. `run_logs` and `pr_view` are the interesting pair: both are real `ReadOp`s the map
-    /// names, so nothing about the naming refuses them, and `pr_view` shares no flag with anything —
-    /// it is outside `READ_CEILING` and that alone is what stops it.
+    /// the table (as a pre-narrowing or out-of-band row). `run_logs` and `pr_view` are real
+    /// `ReadOp`s the map names; `pr_view` is stopped only by being outside `READ_CEILING`.
     #[tokio::test]
     async fn a_row_outside_the_ceiling_grants_nothing_however_it_got_there() {
         let pool = test_pool().await;
@@ -1463,16 +1314,11 @@ mod tests {
 
     /// A declared ACTION does not open the reading door in Bash.
     ///
-    /// Decision #5 keeps the partition in the types, and this is what it buys once one list of names
-    /// governs both doors: `op_kind_of_gh_command` names `gh pr comment` perfectly well, and the
-    /// project declared `pr_comment`, so the only thing between that line and running unattended is
-    /// `read_ops` holding no action.
-    ///
-    /// It is the twin of a sentence the machine's own square already measures — "no action is ever
-    /// autonomous in Bash", in `the_map_names_an_operation_and_does_not_yet_make_the_two_doors_agree`
-    /// — asked of the door that did not exist when that was written. There it holds by ARITHMETIC,
-    /// because no `ACTION_CEILING` kind has a `READ_CEILING` prefix; here the prefixes are gone and
-    /// only the partition is left holding it up.
+    /// `op_kind_of_gh_command` names `gh pr comment` and the project declared `pr_comment`, so only
+    /// `read_ops` holding no action keeps that line from running unattended. This is the per-project
+    /// twin of "no action is ever autonomous in Bash" in
+    /// `the_map_names_an_operation_and_does_not_yet_make_the_two_doors_agree`, where it holds
+    /// because no `ACTION_CEILING` kind has a `READ_CEILING` prefix; here only the partition does.
     #[tokio::test]
     async fn a_declared_action_never_becomes_an_autonomous_bash_line() {
         let pool = test_pool().await;
@@ -1490,24 +1336,19 @@ mod tests {
                 "{line:?} acts, and no declaration makes an action an autonomous read"
             );
         }
-        // The one that would hurt most, spelled by hand so the assertion survives a change to
-        // `PrComment`'s argv.
+        // Spelled by hand so the assertion survives a change to `PrComment`'s argv.
         assert!(!alpha.read_is_autonomous("gh pr comment 7 --body hello -R owner/name"));
-        // ...while the typed door answers yes, which is what makes the line above a partition and
-        // not an accident of spelling.
+        // ...while the typed door answers yes, so the line above is the partition, not spelling.
         assert!(alpha.action_is_autonomous("pr_comment"));
     }
 
-    /// **A name from the map is not a grant.** The refused flags bind the named door exactly as they
-    /// bind the prefix one, and they run BEFORE it.
+    /// **A name from the map is not a grant.** The refused flags bind the named door as they bind
+    /// the prefix one, and run BEFORE it.
     ///
-    /// `--log` and `--log-failed` are the flags that change WHICH operation a line is, and the map
-    /// has its own guard for those. The rest of `REFUSED_READ_FLAGS` is a different job: `--json`
-    /// and `--jq` change the SHAPE of what comes back, and `--limit` bounds HOW MUCH — `ReadOp::
-    /// effect` grades `PrList` as `ReadsOwn` precisely because a stranger reaches it through thirty
-    /// short fields and no further. A mapped name allowed past this check would take that grading
-    /// with it, and `gh pr list --limit 1000` would be a thousand stranger-chosen titles in a call
-    /// that marks nothing.
+    /// `--log`/`--log-failed` change WHICH operation a line is (the map guards those). The rest of
+    /// `REFUSED_READ_FLAGS` change the SHAPE (`--json`, `--jq`) or amount (`--limit`) of the output:
+    /// `PrList` is graded `ReadsOwn` only because a stranger reaches it through thirty short fields,
+    /// so `gh pr list --limit 1000` must not pass as an unmarked call.
     #[tokio::test]
     async fn a_declared_name_does_not_survive_a_flag_that_changes_what_comes_back() {
         let pool = test_pool().await;
@@ -1518,7 +1359,7 @@ mod tests {
         }
         let alpha = Policy::empty().for_project(&pool, "alpha").await;
 
-        // The plain forms run, or there would be nothing to take away below.
+        // The plain forms run, so there is something to take away below.
         assert!(alpha.read_is_autonomous("gh run view 1 -R owner/name"));
         assert!(alpha.read_is_autonomous("gh pr list -R owner/name"));
 
@@ -1540,11 +1381,8 @@ mod tests {
 
     /// A pillar the owner switched off stays off, whatever a project declared.
     ///
-    /// `Policy::from_config` collapses a disabled pillar to `empty()`, so by the time a `Policy`
-    /// exists "switched off" and "granted nothing" are the same value and the layering cannot tell
-    /// them apart. `GithubRuntime::policy_for_project` is where the switch is read, and this is the
-    /// test that says so — layering onto the collapsed value directly, as the second half shows,
-    /// would hand a row the pillar's own off switch.
+    /// `Policy::from_config` collapses a disabled pillar to `empty()`, so layering cannot tell "off"
+    /// from "granted nothing"; `GithubRuntime::policy_for_project` is where the switch is read.
     #[tokio::test]
     async fn a_switched_off_pillar_stays_off_whatever_the_project_declared() {
         let pool = test_pool().await;
@@ -1560,7 +1398,7 @@ mod tests {
         assert_eq!(policy, Policy::empty());
         assert!(!policy.read_is_autonomous("gh run list -R owner/name"));
 
-        // The same project, the same row, through a pillar that is on.
+        // The same row through a pillar that is on.
         let on = GithubRuntime::default();
         assert!(
             on.policy_for_project(&pool, "alpha")
@@ -1572,9 +1410,8 @@ mod tests {
 
     /// `pr_create` is inside the ceiling; every other route to it is unchanged.
     ///
-    /// A pull request is a proposal a human still has to act on, which is what puts it beside
-    /// `pr_comment` rather than beside `api_read`. The file may still narrow it away, and the test
-    /// says so: the ceiling decides what MAY be autonomous and the owner decides what is.
+    /// A pull request is a proposal a human still acts on, so it sits beside `pr_comment`, not
+    /// `api_read`. The file may still narrow it away: the ceiling decides what MAY be autonomous.
     #[test]
     fn opening_a_pull_request_is_inside_the_ceiling_and_still_the_owners_choice() {
         assert!(ACTION_CEILING.contains(&"pr_create"));
@@ -1589,13 +1426,9 @@ mod tests {
         );
     }
 
-    /// The reading ceiling holds to the operations too, and it is the half that had drifted.
-    ///
-    /// `gh workflow list` sat in `READ_CEILING` with no `ReadOp` building it, which is the mirror of
-    /// the failure the test above guards against: a prefix that grants a capability the typed path
-    /// cannot ask for is a line the owner reads as a permission and that permits nothing. The
-    /// direction is ceiling to operation and not the reverse — a `ReadOp` outside the ceiling is
-    /// ordinary (`pr_view` is one, deliberately), a ceiling entry outside the operations is not.
+    /// Every `READ_CEILING` prefix is built by some `ReadOp`: a prefix the typed path cannot ask for
+    /// reads as a permission and permits nothing. The direction is ceiling to operation only; a
+    /// `ReadOp` outside the ceiling is ordinary (`pr_view`, deliberately).
     #[test]
     fn every_read_ceiling_prefix_is_built_by_a_real_operation() {
         let commands: Vec<String> = ReadOp::all()
@@ -1617,24 +1450,18 @@ mod tests {
         format!("gh {}", op.argv().join(" "))
     }
 
-    /// **Decision #4's test, and the only one that would catch the map drifting from the
-    /// operations.**
+    /// The only test that catches the map drifting from the operations.
     ///
-    /// One list of NAMES can govern both doors only if a name picks out the SAME operation in each
-    /// vocabulary. So: enable exactly one kind, then ask about every operation twice — once the way
-    /// the typed door asks (is this the kind that is enabled?) and once the way the Bash door would
-    /// have to ask it (does the map name this command line as the kind that is enabled?). The two
-    /// answers have to be the same, for all sixteen operations, sixteen times over.
+    /// One list of NAMES governs both doors only if a name picks the SAME operation in each. Enable
+    /// exactly one kind, then ask about every operation twice: the typed way (is this the enabled
+    /// kind?) and the Bash way (does the map name this command line as the enabled kind?). The
+    /// answers must match for all sixteen operations.
     ///
-    /// **What makes this more than a tautology is the pair `gh run view` serves.** A map that named
-    /// both halves `run_status` would answer yes to `run_logs`'s command line while the typed door
-    /// said no, and one cell of this square is where that shows up; `gh pr view` is the same trap a
-    /// second time. It is written as a loop and not as a list of cases on purpose — a case per
-    /// operation is a second place to forget the eleventh operation, which is the drift the whole
-    /// decision exists to stop.
+    /// The pair `gh run view` serves (and `gh pr view`) is the trap: a map naming both halves
+    /// `run_status` would say yes to `run_logs`'s line while the typed door said no. A loop, not a
+    /// case list, so a new operation cannot be forgotten.
     ///
-    /// **What it does NOT prove is that the two doors behave alike today.** They do not, and the
-    /// test below measures by how much. This proves the map, which is the piece that was missing.
+    /// It does NOT prove the two doors behave alike today; the test below measures that.
     #[test]
     fn one_name_picks_out_the_same_operation_at_both_doors() {
         let operations = Op::all();
@@ -1655,31 +1482,19 @@ mod tests {
         }
     }
 
-    /// What the map does not do, measured rather than promised.
+    /// What the map does not do: the map names an operation but does not change who runs it.
+    /// Under the WIDEST policy a `~/.nucleos/github.yaml` can express (both ceilings, whole), the two
+    /// doors still differ on eleven of the sixteen operations, and this pins which. Reads run typed
+    /// whatever the list says (`submit` never files a proposal for a READ), and no action is
+    /// autonomous in Bash because no `ACTION_CEILING` kind has a `READ_CEILING` prefix.
     ///
-    /// The map names an operation; it does not change who runs it. Under the WIDEST policy a
-    /// `~/.nucleos/github.yaml` can express — both ceilings, whole — the two doors still answer differently
-    /// about eleven of the sixteen operations, and this pins which eleven. Reads run typed whatever
-    /// the list says (`submit`: *«A READ never files a proposal, and that is not an omission»*), and
-    /// no action is ever autonomous in Bash because no `ACTION_CEILING` kind has a `READ_CEILING`
-    /// prefix.
+    /// The second half measures the per-project case: the project list widens the BASH door by
+    /// name, but `submit` (the typed door) reads `runtime.policy`, the machine default, because
+    /// `POST /github/requests` carries no project. So the same eleven still disagree.
     ///
-    /// **`Policy::for_project` has since landed and this test did not fail, which is the fact worth
-    /// recording rather than the promise it replaces.** The paragraph here said the single list
-    /// would be what closed the gap. It is not, and the second half below measures why: the project
-    /// list widens the BASH door by name, and `submit` — the typed door — reads `runtime.policy`,
-    /// the machine default, because `POST /github/requests` carries no project. So a project that
-    /// declares every operation it may declare disagrees with the typed door about exactly the same
-    /// eleven. Decision #6 remains the only thing that closes it.
-    ///
-    /// **And the second arm is a REMINDER, not a tripwire — which this paragraph, of all paragraphs,
-    /// must not get wrong twice.** It was written closing with "what will fail, correctly and loudly,
-    /// on the day the typed door learns which project it is acting for", which is the same species of
-    /// promise the paragraph exists to retract. It will not fail then: the closure below hardcodes
+    /// **The second arm is a REMINDER, not a tripwire:** its closure hardcodes
     /// `widest.action_is_autonomous(...)` and never calls `submit`, so wiring `submit` to a project
-    /// changes nothing here until somebody edits that closure. What the arm does is state today's
-    /// measurement where whoever does that wiring will be standing, with a comment inside the closure
-    /// telling them which line to change. That is worth having and it is not a guard.
+    /// changes nothing here until that closure is edited.
     #[tokio::test]
     async fn the_map_names_an_operation_and_does_not_yet_make_the_two_doors_agree() {
         let widest = Policy::from_config(&crate::config::GithubConfig {
@@ -1706,7 +1521,7 @@ mod tests {
             "the Bash door is the four structural reads and nothing else"
         );
 
-        // The typed door, for the same sixteen, as `submit` decides it.
+        // The typed door for the same sixteen, as `submit` decides it.
         let typed = |op: &Op| match op {
             Op::Read(_) => true,
             Op::Act(act) => widest.action_is_autonomous(act.kind()),
@@ -1719,8 +1534,8 @@ mod tests {
         assert_eq!(
             disagreeing,
             [
-                // Reads the ceiling refuses because they carry a stranger's words, and `run_logs`,
-                // which the ceiling would admit by prefix and `--log` takes back.
+                // Reads the ceiling refuses (stranger's words), and `run_logs`, admitted by prefix
+                // but taken back by `--log`.
                 "pr_view",
                 "issue_view",
                 "run_logs",
@@ -1737,9 +1552,8 @@ mod tests {
             "eleven of sixteen, and `api_read` agrees only because both doors refuse it"
         );
 
-        // And the same square again, for a project that declared everything it MAY declare — the
-        // widest per-project policy there is, laid over the widest machine one. Same eleven, because
-        // `for_project` reaches only the Bash door.
+        // The same square for a project that declared everything it MAY declare, over the widest
+        // machine policy. Same eleven, because `for_project` reaches only the Bash door.
         let pool = test_pool().await;
         for kind in declarable_ops() {
             crate::project::policy::declare_github_op(&pool, "alpha", kind)
@@ -1748,11 +1562,8 @@ mod tests {
         }
         let declared = widest.for_project(&pool, "alpha").await;
         let typed_for_project = |op: &Op| match op {
-            // **THIS is the line to change when `submit` learns which project it is acting for**,
-            // and nothing will fail to tell you so — the header says why that is a reminder and not
-            // a guard. `widest` is written deliberately, because `submit` reads `runtime.policy` and
-            // never a project's: swap it for `declared` on that day and the assertion below is the
-            // measurement of how much the gap actually closed.
+            // **Change this line when `submit` learns which project it acts for:** `widest` is
+            // deliberate because `submit` reads `runtime.policy`; swap it for `declared` then.
             Op::Read(_) => true,
             Op::Act(act) => widest.action_is_autonomous(act.kind()),
         };
@@ -1767,7 +1578,7 @@ mod tests {
         );
     }
 
-    /// The pair that makes the map a map and not a prefix table, asked the way a person types it.
+    /// The pair that makes the map a map and not a prefix table, typed as a person would.
     #[test]
     fn one_subcommand_two_operations_and_a_flag_between_them() {
         assert_eq!(op_kind_of_gh_command("gh run view 123"), Some("run_status"));
@@ -1775,12 +1586,12 @@ mod tests {
             op_kind_of_gh_command("gh run view --log 123"),
             Some("run_logs")
         );
-        // The flag after the positional, which is where a person actually puts it.
+        // The flag after the positional, where a person puts it.
         assert_eq!(
             op_kind_of_gh_command("gh run view 123 --log"),
             Some("run_logs")
         );
-        // pflag's other spelling for a boolean — the one `REFUSED_READ_FLAGS` had to learn too.
+        // pflag's other spelling for a boolean, which `REFUSED_READ_FLAGS` also handles.
         assert_eq!(
             op_kind_of_gh_command("gh run view 123 --log=true"),
             Some("run_logs")
@@ -1800,21 +1611,20 @@ mod tests {
             op_kind_of_gh_command("gh run view --repo=owner/name 123"),
             Some("run_status")
         );
-        // Case-sensitive about the flag, exactly as `read_is_autonomous` is, and for its reason:
-        // `gh` would not read `--LOG` as `--log` either.
+        // Case-sensitive like `read_is_autonomous`: `gh` would not read `--LOG` as `--log`.
         assert_eq!(
             op_kind_of_gh_command("gh run view --LOG 123"),
             Some("run_status")
         );
-        // Past the terminator it is a positional and not a flag.
+        // Past the terminator it is a positional, not a flag.
         assert_eq!(
             op_kind_of_gh_command("gh run view -- 123"),
             Some("run_status")
         );
     }
 
-    /// The map is an allowlist because the operations are a closed set, so everything else is
-    /// nameless — including the four reads `READ_CEILING`'s doc refuses by name.
+    /// The map is an allowlist over a closed set; everything else is nameless, including the four
+    /// reads `READ_CEILING`'s doc refuses by name.
     #[test]
     fn a_command_no_operation_builds_has_no_name() {
         for command in [
@@ -1823,7 +1633,7 @@ mod tests {
             "gh secret list",
             "gh variable list",
             "gh run download 1",
-            // The whole-word compare `read_is_autonomous` needs a prefix rule for.
+            // A whole-word compare.
             "gh run listen",
             "gh runlist",
             "gh",
@@ -1836,23 +1646,14 @@ mod tests {
 
     /// **A flag that changes what comes back changes which operation it is.**
     ///
-    /// `--log-failed` is the case the derivation cannot reach: no `ReadOp` builds it, so no form
-    /// names it, and without the guard `gh run view --log-failed 1` is named `run_status` — a
-    /// `ReadsOwn` operation, inside `READ_CEILING`, and one a project may declare — while returning
-    /// the log of a failed step, which is a stranger's words. The map would be a prefix table with
-    /// respect to exactly the spelling its own doc says a prefix table gets wrong.
-    ///
-    /// `REFUSED_READ_FLAGS` already holds that knowledge, under its own heading: *«The first seven
-    /// change the KIND of thing that comes back»*. So the map reads that list rather than growing a
-    /// second one, and answers `None` — the same rule the tie-break applies, one place further. A
-    /// guess is a worse answer than no answer when the caller is deciding autonomy with it.
-    ///
-    /// The test above covers `gh auth token` and `gh secret list` and not one flag-bearing line,
-    /// which is why this gap was untested as well as unhandled.
+    /// No `ReadOp` builds `--log-failed`, so without the guard `gh run view --log-failed 1` would be
+    /// named `run_status` (`ReadsOwn`, declarable) while returning a failed step's log, a stranger's
+    /// words. The map reads `REFUSED_READ_FLAGS` (the flags that change the KIND of thing returned)
+    /// instead of a second list, and answers `None`: a guess is worse than no answer for autonomy.
     #[test]
     fn a_flag_that_changes_what_comes_back_takes_the_name_away() {
         for command in [
-            // The one that motivated the guard, in all three spellings a person reaches for.
+            // The flag the guard exists for, in all three spellings.
             "gh run view --log-failed 1",
             "gh run view 1 --log-failed",
             "gh run view --log-failed=true 1",
@@ -1867,20 +1668,17 @@ mod tests {
             assert_eq!(op_kind_of_gh_command(command), None, "{command:?}");
         }
 
-        // The flag an operation NAMES is the flag that names it. `--log` is on that constant too,
-        // and `run_logs` is the row that exists to carry it — the exemption is what keeps a refusal
-        // written for prefixes from eating the operation a name can spell.
+        // `--log` is on the constant too, but `run_logs` exists to carry it, so it is exempt.
         assert_eq!(
             op_kind_of_gh_command("gh run view --log 1"),
             Some("run_logs")
         );
-        // `--comments` is not on the constant at all, so the other pair is untouched.
+        // `--comments` is not on the constant, so the other pair is untouched.
         assert_eq!(
             op_kind_of_gh_command("gh pr view --comments 7"),
             Some("pr_thread")
         );
-        // A flag that only chooses WHICH takes nothing away, and `-l` is `--label` while `-L` is
-        // `--limit`: the case sensitivity `read_is_autonomous` keeps, kept here for the same reason.
+        // A flag that only chooses WHICH takes nothing away; `-l` is `--label`, `-L` is `--limit`.
         for (command, kind) in [
             ("gh pr list --state open", "pr_list"),
             ("gh pr list --author octocat", "pr_list"),
@@ -1891,17 +1689,12 @@ mod tests {
         }
     }
 
-    /// What makes "the most switches accounted for" a safe way to break a tie: inside one
-    /// subcommand no two operations carry the same number of switches, so the winner is never a coin
-    /// toss.
+    /// Makes "the most switches accounted for" a safe tie-break: inside one subcommand no two
+    /// operations carry the same number of switches.
     ///
-    /// **It rules out one tie and not every tie, and the difference is worth stating rather than
-    /// implied.** `matches` needs the subcommand to be a PREFIX of the line, so two forms whose
-    /// subcommands are of different lengths — a hypothetical `gh api` beside a `gh api graphql` —
-    /// can both match, and this loop walks past that pair on the `continue`. That case is safe
-    /// without being asserted here: the sort's first key is the subcommand's length, so the more
-    /// specific form wins, which is the answer anybody would want. What would NOT be safe is two
-    /// forms of the same shape, and that is the tie this rules out.
+    /// It rules out same-shape ties only. Forms whose subcommands differ in length (`gh api` beside
+    /// `gh api graphql`) can both match and are skipped by the `continue`; the sort's first key is
+    /// the subcommand length, so the more specific form wins.
     #[test]
     fn no_two_operations_wear_the_same_gh_form() {
         let forms = gh_forms();
@@ -1923,7 +1716,7 @@ mod tests {
         }
     }
 
-    /// The operation the ceiling had been granting to nobody: structural, and matching its prefix.
+    /// A structural operation matching a ceiling prefix.
     #[test]
     fn workflow_list_is_a_structural_read_the_ceiling_already_admitted() {
         let op = ReadOp::WorkflowList { repo: repo() };
@@ -1931,12 +1724,12 @@ mod tests {
         assert_eq!(op.effect(), ToolEffect::ReadsOwn);
         assert_eq!(op.argv(), vec!["workflow", "list", "--repo=owner/name"]);
 
-        // The prefix was always there; what is new is that a typed operation reaches it.
+        // A typed operation reaches the prefix.
         assert!(READ_CEILING.contains(&"gh workflow list"));
         let policy = policy_from(Some("autonomous_reads:\n  - gh workflow list\n"));
         assert!(policy.read_is_autonomous(&format!("gh {}", op.argv().join(" "))));
 
-        // And it is buildable from the flat parameters, or the tool could not ask for it.
+        // And it is buildable from the flat parameters.
         assert_eq!(
             ReadOp::from_request(ReadRequest {
                 operation: "workflow_list".to_owned(),

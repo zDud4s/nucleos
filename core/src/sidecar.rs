@@ -57,21 +57,17 @@ fn next_delay(lived: Duration, current: Duration) -> Duration {
 /// set of sidecars per daemon, not per handler state, and the supervisors are spawned as free tasks
 /// that outlive every request.
 ///
-/// It exists because a dead sidecar was previously visible nowhere. The supervisor restarts it and
-/// writes one line to a log; if the email poller was failing to start, the Mail tab simply looked
-/// like a quiet mailbox — the same thing an empty inbox looks like.
+/// It exists so a dead sidecar is visible: the supervisor restarts it and writes one log line, and
+/// a failing email poller otherwise looks like a quiet mailbox.
 static SIDECARS: LazyLock<Mutex<BTreeMap<String, SidecarState>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 /// Every sidecar this daemon has spawned, held by the kernel so that they die when it does.
 ///
 /// `kill_on_drop` below covers the orderly shutdown and covers nothing else: `TerminateProcess` —
-/// which is what Stop-Process, Task Manager and a crash all are — runs no destructor. MEASURED,
-/// 2026-08-20: two days of daemon restarts had left 31 orphaned sidecars alive, and because an
-/// orphan keeps its loopback port, every freshly spawned replacement died at `bind` and was
-/// "restarted" forever. The browser sidecar the app was actually talking to was two days old and
-/// would have stayed that way through any number of restarts, with `/sidecars` reporting `running`
-/// — which was true, and was about the wrong process.
+/// which is what Stop-Process, Task Manager and a crash all are — runs no destructor. Orphaned
+/// sidecars keep their loopback port, so every freshly spawned replacement would die at `bind` and
+/// be "restarted" forever while `/sidecars` reported `running` about the wrong process.
 ///
 /// Process-wide for the same reason `SIDECARS` is: there is one set of sidecars per daemon. See
 /// [`crate::process_tree::Litter`] for the primitive and for what it does not promise off Windows.
@@ -111,13 +107,11 @@ pub struct SidecarState {
     pub restarts: u32,
     /// The last line this sidecar printed, and when it printed it.
     ///
-    /// The field that closes the gap this module was already half-way through: `last_failure` says
-    /// how a child *ended*, and a sidecar whose every poll fails while the process stays up never
-    /// ends. The email poller is the case that made it matter — it logs `email: poll failed: …` and
-    /// keeps running, so the panel read `running` for eight days while no mail arrived.
+    /// `last_failure` says how a child *ended*, and a sidecar whose every poll fails while the
+    /// process stays up never ends. The email poller logs `email: poll failed: …` and keeps
+    /// running, so without this the panel reads `running` while no mail arrives.
     ///
-    /// One line rather than a buffer. What a reader needs here is "is it still saying something
-    /// wrong"; the history is in the log file, which now has these lines too. A ring buffer in
+    /// One line rather than a buffer: the history is in the log file, and a ring buffer in
     /// process-wide state would be a second, worse log.
     pub last_line: Option<String>,
     pub last_line_at: Option<String>,
@@ -128,8 +122,8 @@ pub struct SidecarState {
     /// already shows the sentence and an `ErrorKind` is not one.
     ///
     /// Cleared on every successful spawn and on every exit, so it only ever describes the failure
-    /// the sidecar is sitting in right now. Left uncleared, a sidecar that once could not start,
-    /// then ran, then crashed would be reported as a missing binary forever after.
+    /// the sidecar is sitting in right now (else a sidecar that once could not start, then ran,
+    /// then crashed would be reported as a missing binary).
     #[serde(skip)]
     pub spawn_error: Option<io::ErrorKind>,
 }
@@ -194,7 +188,7 @@ fn record(name: &str, update: impl FnOnce(&mut SidecarState)) {
 
 /// The longest line kept from a sidecar's output.
 ///
-/// A ceiling rather than a guess about line length: this text is now written to a log file that has
+/// A ceiling rather than a guess about line length: this text is written to a log file that has
 /// retention but no per-line limit, and one child printing a megabyte on a loop would fill the disk
 /// through a path nothing else guards. Generous enough that a Go stack trace's first line survives.
 const MAX_LINE_BYTES: usize = 2_000;
@@ -205,20 +199,19 @@ const MAX_LINE_BYTES: usize = 2_000;
 ///
 /// - **Credentials come out.** A sidecar's environment holds the daemon token and, for email, the
 ///   IMAP password; the ordinary way those escape is a connection error quoting the URL it failed on
-///   (`imaps://user:hunter2@host`). Until now that output only ever reached a console nobody kept.
-///   Writing it to a file that rotates daily and is read later is a different proposition, so
+///   (`imaps://user:hunter2@host`). The output lands in a file that is read later, so
 ///   `redact_url` is applied on the way in.
 /// - **Length is bounded**, on a character boundary so the result is still a `String`.
 ///
-/// `redact_url` is applied per whitespace-separated token, not to the line. It was written for a
-/// string that IS a URL: given `dial imaps://u:p@host failed` it finds `://`, reads the scheme as
+/// `redact_url` is applied per whitespace-separated token, not to the line. It expects a string
+/// that IS a URL: given `dial imaps://u:p@host failed` it finds `://`, reads the scheme as
 /// `dial imaps`, rejects it for the space, and hands the line back untouched — password included.
 /// Splitting first is what puts a real URL in front of it.
 ///
 /// The consequence is that the redactor also eats a bare `someone@example.com` down to its domain,
 /// because that is what `redact_url` does with anything carrying userinfo. That is the right
-/// direction to err in for this particular text: it is a mail sidecar's output, it now persists in
-/// a file, and `redact.rs` already forbids logging what a message says.
+/// direction to err in for this particular text: it is a mail sidecar's output, it persists in a
+/// file, and `redact.rs` forbids logging what a message says.
 ///
 /// Returns `None` for a line that is only whitespace: Go's `log` and a flushing writer both emit
 /// those, and a panel that shows the sidecar's "last line" as an empty string reads as a bug.
@@ -307,9 +300,8 @@ fn binary_file_name_with(name: &str, exe_suffix: &str) -> String {
 ///
 /// Beside the daemon's own executable unless [`SIDECAR_DIR_VAR`] says otherwise. The default is the
 /// layout `scripts/build-sidecars.sh` produces and an installation ships; the variable is for a
-/// daemon built anywhere else. That is not rare on this machine: a build that must not overwrite the
-/// running daemon's binary goes to a target directory of its own, which has no sidecars in it, and
-/// on 2026-09-09 a daemon swapped in from one came up with all five down.
+/// daemon built anywhere else: a build that must not overwrite the running daemon's binary goes to
+/// a target directory of its own, which has no sidecars in it.
 pub fn binary(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("the daemon can name its own executable");
     let file = binary_file_name(name);
@@ -338,7 +330,7 @@ fn spawn_failure(binary_path: &Path, error: &io::Error) -> String {
     format!("could not start {}: {error}{remedy}", binary_path.display())
 }
 
-/// The variable that tells a sidecar its stdin is the daemon's lifeline (portability spec, D3).
+/// The variable that tells a sidecar its stdin is the daemon's lifeline.
 ///
 /// Without it a sidecar reads nothing from stdin: one started by hand, or by a script with stdin at
 /// `/dev/null`, must not take that immediate EOF as its cue to leave.
@@ -358,7 +350,7 @@ fn arm_lifeline(cmd: &mut Command) {
     cmd.env(LIFELINE_VAR, "1");
 }
 
-/// The only variables of the daemon's own environment the remote sidecar may inherit (finding M2).
+/// The only variables of the daemon's own environment the remote sidecar may inherit.
 ///
 /// It faces the tailnet, so it must not carry the daemon's provider keys. The Go gateway reads only
 /// the `remote_env` variables (see `sidecars/remote/config`) and calls no `UserHomeDir` or
@@ -425,17 +417,15 @@ pub async fn supervise(name: String, binary_path: PathBuf, env: Vec<(String, Str
             cmd.env(k, v);
         }
         // A sidecar's environment holds the daemon token, and for email the IMAP password too.
-        // Without this, shutting the daemon down left the process running with both. It is the
-        // orderly half only — see LITTER for the half that survives being terminated.
+        // Without this, shutting the daemon down would leave the process running with both. It is
+        // the orderly half only — see LITTER for the half that survives being terminated.
         cmd.kill_on_drop(true);
-        // Piped rather than inherited, which is what it was. Inheriting sent every sidecar's output
-        // to the daemon's own console and nowhere else: not the log file, not `/sidecars`, not the
-        // health readout. A poller that logged a failure on every cycle and stayed up was therefore
-        // reported as `running` with no failure at all, which is the one shape this registry exists
-        // to make impossible.
+        // Piped rather than inherited: inherited output reaches neither the log file, `/sidecars`
+        // nor the health readout, so a poller that logged a failure on every cycle and stayed up
+        // would be reported as `running` with no failure at all.
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
-        // The lifeline (spec D3); see `arm_lifeline`.
+        // The lifeline; see `arm_lifeline`.
         arm_lifeline(&mut cmd);
         // Defence in depth: never let a console-subsystem sidecar open its own visible window, even
         // if the daemon itself has no console.
@@ -486,17 +476,15 @@ pub async fn supervise(name: String, binary_path: PathBuf, env: Vec<(String, Str
                 });
                 // Ran and then died is a different event from cannot start: a rare crash should
                 // restart promptly rather than inherit a backoff earned by something else. But
-                // only a sidecar that actually RAN has earned that — resetting on every exit
-                // whatsoever turned a binary that dies during startup into a process launch and a
-                // log line every two seconds, for as long as the machine stayed on. How long it
-                // lived is what tells the two apart.
+                // only a sidecar that actually RAN has earned that — resetting on every exit would
+                // turn a binary that dies during startup into a launch and a log line every two
+                // seconds. How long it lived tells the two apart.
                 delay = next_delay(launched.elapsed(), delay);
             }
             Err(error) => {
                 // Exponential, because the usual cause is a binary that was never built — `main.rs`
-                // supervises the echo sidecar unconditionally, built or not. At a flat two seconds
-                // that wrote a warning every two seconds forever, roughly 43k lines a day, into a
-                // log directory that had no retention either.
+                // supervises the echo sidecar unconditionally, built or not. A flat two seconds
+                // would write a warning every two seconds forever.
                 tracing::warn!(
                     sidecar = %name,
                     %error,
@@ -550,7 +538,7 @@ pub const BROWSER_ADDR: &str = "127.0.0.1:8795";
 /// with two homes eventually has two values. The Go side's copy is `config.DefaultAddr` in
 /// `sidecars/quota/config/config.go`, and it too refuses to bind anything that is not loopback —
 /// this process answers with how much of the owner's usage limit is gone, which is nobody else's
-/// business, and it reaches the vendor holding the owner's own token (design D2).
+/// business, and it reaches the vendor holding the owner's own token.
 pub const QUOTA_ADDR: &str = "127.0.0.1:8796";
 
 /// Where the remote gateway answers; `tailscale serve` forwards to it. 8797 follows the quota
@@ -586,7 +574,7 @@ pub fn remote_env(
     ]
 }
 
-/// The quota sidecar's environment (spec §1.4, design D2).
+/// The quota sidecar's environment.
 ///
 /// Deliberately SHORT, and the absences are the design. No credential is passed: the sidecar reads
 /// the owner's Claude token out of Claude Code's own file at the point of use and hands back a
@@ -608,7 +596,7 @@ pub fn quota_env(daemon_url: &str, daemon_token: &str) -> Vec<(String, String)> 
     ]
 }
 
-/// The browser sidecar's environment (spec §8).
+/// The browser sidecar's environment.
 ///
 /// The site lists are deliberately ABSENT, exactly as the trust allowlist is absent from
 /// [`web_env`] and for a sharper version of the same reason. The sidecar enforces a fence per
@@ -651,7 +639,7 @@ pub fn browser_env(
     ]
 }
 
-/// The web sidecar's environment (spec §3.4).
+/// The web sidecar's environment.
 ///
 /// `search_key` is the provider's API key, from Credential Manager, passed to the child process and
 /// never written to a file — the same handling the mail password gets, for the same reason.
@@ -717,7 +705,7 @@ fn smtp_env(config: &crate::config::EmailConfig) -> Vec<(String, String)> {
     ]
 }
 
-/// The email sidecar's environment (spec §3.4). This list is the contract between the núcleo and
+/// The email sidecar's environment. This list is the contract between the núcleo and
 /// the Go sidecar: it reads nothing from disk and holds no config of its own, so anything it needs
 /// is here or it does not exist. The password comes from Credential Manager and never touches a
 /// file — it is passed to the child process and nowhere else.
@@ -793,8 +781,8 @@ pub enum RestartOutcome {
 ///
 /// **A running child is REFUSED rather than killed, and that is the decision this function exists to
 /// hold.** Killing one would need a second registry holding the live [`tokio::process::Child`] —
-/// `supervise` owns it on its own stack — and for the browser sidecar it costs every open session
-/// (spec §9.1). That is a different feature: *stop this sidecar* rather than *stop waiting*, and a
+/// `supervise` owns it on its own stack — and for the browser sidecar it costs every open session.
+/// That is a different feature: *stop this sidecar* rather than *stop waiting*, and a
 /// destructive one. The control this serves is drawn only beside a row that reads `down`, so this
 /// refusal is the backstop for a sidecar that came up between the render and the press.
 ///

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for tree_resources: budget, open, close, gate (spec 2026-10-21, sections 6-8)."""
+"""Tests for tree_resources: budget, open, close, gate."""
 import argparse
 import os
 import shutil

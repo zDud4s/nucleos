@@ -6,35 +6,27 @@ use super::*;
 ///
 /// Every `ReadsOwn` tool, the two mail reads, plus `create_run` and `create_job`.
 ///
-/// The mail reads are here because being asked what arrived is half of what a chat on a phone is
-/// for, and they are the reason `local_agent.rs` carries a barrier rather than a fixed list. A turn
-/// that reads mail has a stranger's words in its context, and from that moment `run_turn` refuses
-/// every `Acts` tool for the rest of the turn — the rule `ToolEffect::ReadsUntrusted` already
-/// states and that `hooks.rs` already enforces for a cloud run. Without it, "read this mail" and
-/// "start a job" in one turn would let a sender write the job.
+/// The mail reads put a stranger's words in the turn's context, which is why `local_agent.rs`
+/// carries a taint barrier rather than a fixed list: once a turn reads mail, `run_turn` refuses
+/// every `Acts` tool for the rest of it (`ToolEffect::ReadsUntrusted`, enforced by `hooks.rs` for
+/// a cloud run). Without it, "read this mail" plus "start a job" would let a sender write the job.
 ///
-/// `list_files` is `ReadsUntrusted` too and is deliberately NOT here: a filename is a poor thing to
-/// answer a chat with, and every untrusted tool added widens the surface for no gain.
+/// `list_files` is `ReadsUntrusted` too and is deliberately NOT here: every untrusted tool added
+/// widens the surface for no gain.
 ///
-/// The write half is the judgement, and it stops short of two things. `approve_proposal`,
-/// `reject_proposal`, `cancel_run` and `set_kill` are absent because a local turn is a chat window
-/// on a phone and those are the controls somebody reaches for when something is going wrong; they
-/// stay where the person can see what they are agreeing to. `vcs_request` is absent for the reason
-/// stated below it in `TOOL_EFFECTS`: it is the only effect on this server that outlives the daemon
-/// and that its owner cannot take back from here.
+/// `approve_proposal`, `reject_proposal`, `cancel_run` and `set_kill` are absent: they are the
+/// controls reached for when something goes wrong and stay where the person can see what they
+/// agree to. `vcs_request` is absent for the reason stated below it in `TOOL_EFFECTS`: its effect
+/// outlives the daemon and cannot be taken back from here.
 ///
-/// `list_teams` is here because `create_job` is, and only because of that. `create_job` now takes a
-/// `team_id`, and a turn that may start a job but cannot learn which teams exist can only name one
-/// by guessing — which the daemon refuses. Offering the act without the read that makes it nameable
-/// is offering a parameter nobody on a phone can fill in.
+/// `list_teams` is here only because `create_job` is: `create_job` takes a `team_id`, and a turn
+/// that cannot learn which teams exist can only guess one, which the daemon refuses.
 pub const LOCAL_TOOLS: &[&str] = &[
     "create_job",
     "create_run",
-    // Here and on no other list, for now. A chat is one turn the owner is watching, and the owner
-    // saying "remember that the daemon holds nucleos-core.exe" is the shortest path there is from a
-    // lesson to the layer. A team or a council declaring is a wider decision — several agents
-    // launched by one sentence, each able to queue a change to every later run's brief — and it
-    // belongs to whoever takes it, in writing, here.
+    // Here and on no other list: a chat is one turn the owner is watching. A team or a council
+    // declaring is a wider decision (several agents launched by one sentence, each able to queue a
+    // change to every later run's brief) and must be taken deliberately, here, in writing.
     "declare_refinement",
     "get_budget",
     "get_email",
@@ -46,6 +38,7 @@ pub const LOCAL_TOOLS: &[&str] = &[
     "list_jobs",
     "list_projects",
     "list_proposals",
+    "list_runs",
     "list_teams",
     // A chat that can teach the layer can also ask what people approved into it.
     "recall",
@@ -54,38 +47,29 @@ pub const LOCAL_TOOLS: &[&str] = &[
 
 /// The tools a council seat may be offered, whichever machine answers it.
 ///
-/// Named rather than computed, and the difference is what the list is for. "Everything that is not
-/// `Acts`" would be shorter and would hand a council every tool added to this server from now on,
-/// decided by whoever added it. A seat is a agent answering somebody's question with N siblings
-/// running beside it, so the surface it gets is a decision taken here, once, in writing.
+/// Named rather than computed: "everything that is not `Acts`" would hand a council every tool
+/// added to this server later, decided by whoever added it. A seat answers with up to eight
+/// siblings beside it, so its surface is decided here, once.
 ///
-/// It is what this machine already knows, and NOTHING that acts. A seat reads runs, proposals, the
-/// budget, the kill switch, the VCS queue, the mail and the files folder; it starts no work, lifts
-/// no approval and touches no switch. `create_run` and `create_job` are on `LOCAL_TOOLS` and
-/// deliberately absent here: a chat is one turn a person is watching, and a council is up to eight
-/// agents launched by one sentence.
+/// It is what this machine already knows and NOTHING that acts: no work started, no approval
+/// lifted, no switch touched. `create_run` and `create_job` are on `LOCAL_TOOLS` and absent here
+/// because a council is up to eight agents launched by one sentence.
 ///
-/// `list_files` IS here where it is absent from `LOCAL_TOOLS`, and the asymmetry is deliberate: a
-/// filename is a poor thing to answer a chat with, and a good thing to answer "what has arrived
-/// about X" with when the seat can then read the mail it came from.
+/// `list_files` IS here (unlike `LOCAL_TOOLS`): it answers "what has arrived about X" when the seat
+/// can then read the mail it came from.
 ///
-/// **`web_search` and `web_read` are absent, and they are the interesting absence** — both are
-/// `ReadsUntrusted` rather than `Acts`, so no rule below excludes them and this list is the only
-/// thing that does. Two reasons, and the second is the one that settles it. A council fans one
-/// question into up to eight agents, so a network door on each multiplies the egress of asking a
-/// question by eight. And an all-local roster is meant to be the way a question stays on this
-/// machine — a `kind: local` seat holding `web_search` would put the question on the network anyway,
-/// which makes the roster stop being the statement of where the question goes. If a seat ever needs
-/// the web, that is a decision to take once, here, with the owner having asked for it.
+/// **`web_search` and `web_read` are absent on purpose.** Both are `ReadsUntrusted` rather than
+/// `Acts`, so no taint rule excludes them and this list is the only thing that does. A council
+/// fans one question into up to eight agents, multiplying egress by eight; and an all-local roster
+/// is how a question stays on this machine, which a `kind: local` seat holding `web_search` would
+/// break.
 ///
-/// The taint rule (`ReadsUntrusted` then no `Acts`) still applies on top and is redundant here by
-/// construction — there is no `Acts` on this list for it to refuse. Two independent reasons for the
-/// same refusal is what one wants at a boundary like this.
-/// `every_council_tool_only_reads` holds this list to `TOOL_EFFECTS`, so reclassifying a tool as
-/// `Acts` without removing it from here fails the gate.
+/// The taint rule (`ReadsUntrusted` then no `Acts`) still applies and is redundant here by
+/// construction, since there is no `Acts` on this list. `every_council_tool_only_reads` holds this
+/// list to `TOOL_EFFECTS`, so reclassifying a tool as `Acts` without removing it from here fails
+/// the gate.
 ///
-/// `vcs_ticket` is absent for a different reason from either: it is the read-back half of
-/// `vcs_request`, and a seat that cannot queue an operation has nothing of its own to read back.
+/// `vcs_ticket` is absent: it reads back `vcs_request`, which a seat cannot queue.
 pub const COUNCIL_TOOLS: &[&str] = &[
     "get_budget",
     "get_email",
@@ -101,51 +85,39 @@ pub const COUNCIL_TOOLS: &[&str] = &[
 /// The tools a team agent may be offered — a director or a specialist, cloud or local.
 ///
 /// **This list is economy; `auth::TEAM_ROUTES` is the boundary.** Narrowing `--allowedTools` to it
-/// stops the model from ever seeing a tool it would only be refused: `runner.rs` otherwise grants
-/// `mcp__nucleos__*` wholesale, a specialist calls `create_run`, takes a 403 and burns its turns —
-/// the failure mode `runner.rs` already documents, arriving by a different road.
+/// stops the model from seeing a tool it would only be refused: `runner.rs` otherwise grants
+/// `mcp__nucleos__*` wholesale and a specialist calling `create_run` takes a 403 and burns turns.
 ///
-/// **The two lists must not diverge, and `every_team_tool_has_a_route` is what holds them
-/// together.** A tool offered to the model and refused by the token is a rain of 403s nobody traces
-/// back to its cause; a tool refused to the model and permitted by the token is a boundary nobody
-/// is testing.
+/// **The two lists must not diverge; `every_team_tool_has_a_route` holds them together.** A tool
+/// offered to the model and refused by the token is a rain of untraceable 403s; one refused to the
+/// model and permitted by the token is a boundary nobody tests.
 ///
-/// It is written out and not computed for the reason `COUNCIL_TOOLS` gives: "everything that is not
-/// `Acts`" would hand every future tool on this server to a department, decided by whoever added it.
+/// Written out, not computed, for the reason `COUNCIL_TOOLS` gives.
 ///
-/// Beside the council's list it gains three and loses four. `read_team_file` is new and is the one
-/// tool of the teams design. `web_search` and `web_read` are the deliberate divergence — a council
-/// answers from the state of this machine, while a department investigates the world, and one that
-/// cannot open a page answers from what it half-remembers. `get_budget` and `get_kill` are gone
-/// because a department is not convened to answer about the machine, and `list_projects` and
-/// `list_proposals` with them: those are the state of the house, a council's subject and not a
-/// marketing department's.
-/// The seventh and eighth entries are the alçada, and they are the only `Acts` a department will
-/// ever hold. (Seventh AND eighth: this paragraph said "the seventh entry" and named one for as long
-/// as there was one, and `propose_teammate` arrived beside it without the sentence moving.)
-/// `propose_action` performs nothing — it records an intention the core carries out later, if a
-/// human agrees — which is what lets one name cover every action a department may ever be granted
-/// instead of one name per action. It is graded `Acts` all the same, and that grading is the
-/// point: a specialist that has read a web page or a colleague's file loses it for the rest of the
-/// turn, which is exactly the door that must close.
-/// `send_team_note` is the ninth, and it is the one entry here that is neither a read nor an ask.
-/// It writes into the department's own state — a row that another node of the SAME run will be
-/// handed — which is what makes it `WritesOwn` and not `Acts`. That grading is load-bearing rather
-/// than cosmetic: six of the eight names beside it are `ReadsUntrusted`, so as an action it would be
-/// shut by the caller's own first `web_read`, and a researching specialist would lose the ability to
-/// tell a colleague the one thing it was convened to find out. What pays for it is at the other end — reading a note taints the
-/// receiving node, so the stranger's words travel WITH the message instead of being refused at the
-/// source, and the blast radius stays inside this list.
+/// Versus the council list: `web_search` and `web_read` are the deliberate divergence (a
+/// department investigates the world); `read_team_file` is new; `get_budget`, `get_kill`,
+/// `list_projects` and `list_proposals` are dropped as a council's subject, not a department's.
+///
+/// `propose_action` and `propose_teammate` are the only `Acts` a department will ever hold.
+/// `propose_action` performs nothing itself (it records an intention the core carries out if a
+/// human agrees), so one name covers every action a department may be granted. It is graded `Acts`
+/// on purpose: a specialist that has read a web page or a colleague's file loses it for the rest of
+/// the turn.
+///
+/// `send_team_note` is neither a read nor an ask: it writes a row that another node of the SAME run
+/// is handed, so it is `WritesOwn` and not `Acts`. That grading is load-bearing: six of the other
+/// names are `ReadsUntrusted`, so as an action it would be shut by the caller's first `web_read`.
+/// Reading a note taints the receiving node, so the stranger's words travel WITH the message and
+/// the blast radius stays inside this list.
 pub const TEAM_TOOLS: &[&str] = &[
     "get_email",
     "get_email_queue",
     "latest_models",
     "list_files",
     "propose_action",
-    // Offered to every team agent and answered only for the director. The narrowing happens in the
-    // handler, against `team_runs.director_run_id`, because a team's key names the RUN and both
-    // nodes present the identical one. A specialist that calls it is told so in a sentence it can
-    // act on — which is better than hiding the tool from a list the two nodes share.
+    // Offered to every team agent and answered only for the director. The handler narrows it
+    // against `team_runs.director_run_id`, because a team's key names the RUN and both nodes present
+    // the identical one. A specialist that calls it is told so in an actionable sentence.
     "propose_teammate",
     "read_team_file",
     "report_to_owner",
@@ -195,8 +167,8 @@ pub const EVERY_BOX_TOOLS: &[&str] = &[
     "task_decline",
 ];
 
-/// The task-claim tools (spec 2026-10-22, section 4). A claim is a row in the daemon's own table,
-/// so they ride with `verify` into every box that has a worktree or a run behind it.
+/// The task-claim tools. A claim is a row in the daemon's own table, so they ride with `verify`
+/// into every box that has a worktree or a run behind it.
 pub const TASK_TOOL_NAMES: [&str; 6] = [
     "task_list",
     "task_claim",
@@ -208,7 +180,7 @@ pub const TASK_TOOL_NAMES: [&str; 6] = [
 
 /// What an interactive (IDE/terminal) session's worktree box serves: `EVERY_BOX_TOOLS` plus the five
 /// work-node tools, so the `orchestrate` skill can run a node tree there, and the five launch tools
-/// (`create_job`, `create_run`, `get_job`, `get_run`, `list_jobs`), so that session can start work
+/// (`create_job`, `create_run`, `get_job`, `get_run`, `list_jobs`, `list_runs`), so that session can start work
 /// and follow it. Sorted.
 ///
 /// Not `EVERY_BOX_TOOLS`: that list is also served by `McpBox::All` and `McpBox::JobNode`, and a job
@@ -216,28 +188,32 @@ pub const TASK_TOOL_NAMES: [&str; 6] = [
 /// rain of 403s (the failure `TEAM_TOOLS` names). `McpBox::All` already serves them.
 ///
 /// No new authority: this box's client already holds the owner's control token (the stored-token
-/// fallback of `client_for_box`), `/nodes` admits exactly that token and an Admin key, and the same
+/// fallback of `client_for_box`), `/nodes` admits exactly that token and an Admin key, and the
 /// session's SessionStart hook forwarder calls them already. The box only decides what the MODEL is
-/// offered. The node effects stay low: `node_open/update/close` are `WritesOwn`, `node_tree/active`
-/// are `ReadsOwn`. The daemon enforces depth, sibling and `owned_paths` limits itself.
-/// Accepted residual: node ids are not fenced to the worktree; they are the owner's own bookkeeping
-/// rows and run nothing. The task tools ride with `verify` here as in every box (`TASK_TOOL_NAMES`).
+/// offered. `node_open/update/close` are `WritesOwn`, `node_tree/active` are `ReadsOwn`; the daemon
+/// enforces depth, sibling and `owned_paths` limits itself. Accepted residual: node ids are not
+/// fenced to the worktree; they are the owner's own bookkeeping rows and run nothing.
 ///
-/// The only `Acts` tools here are `create_job`, `create_run` and `tree_branch_start`, and the person
-/// at this session is who asks for them. `tree_branch_start` starts a branch run of a tree job the
-/// caller's node belongs to; the daemon refuses a node that is not in that tree. No tool here is `ReadsUntrusted` in `TOOL_EFFECTS`, but one call can be: by
-/// content, `get_run` on a triage run returns a model's answer over a stranger's mail (see
-/// `effect_of_call`). Nothing marks an interactive session for that read, so the taint rule could
-/// not bar a later `create_run` here; `call_tool` refuses that call instead, through
-/// `effect_of_call_via_daemon`. The launch tools take no worktree: they are not fenced to this one.
+/// The only `Acts` tools here are `create_job`, `create_run` and `tree_branch_start`, asked for by
+/// the person at this session. `tree_branch_start` starts a branch run of a tree job the caller's
+/// node belongs to; the daemon refuses a node outside that tree. No tool here is `ReadsUntrusted`
+/// in `TOOL_EFFECTS`, but one call can be by content: `get_run` on a triage run returns a model's
+/// answer over a stranger's mail (see `effect_of_call`). Nothing marks an interactive session for
+/// that read, so the taint rule could not bar a later `create_run`; `call_tool` refuses that call
+/// instead, through `effect_of_call_via_daemon`. The launch tools take no worktree: they are not
+/// fenced to this one.
 pub const WORKTREE_BOX_TOOLS: &[&str] = &[
+    "context_list",
     "create_job",
     "create_run",
     "decision_answer",
+    "decision_append",
     "decision_list",
     "get_job",
     "get_run",
     "list_jobs",
+    "list_runs",
+    "memory_append",
     "node_active",
     "node_close",
     "node_open",
@@ -281,11 +257,11 @@ pub const TEAM_BASE: &[&str] = &[
     "web_search",
 ];
 
-/// What a team agent's box may be granted on top of `TEAM_BASE`. Empty this phase, tool by tool:
-/// - every `Acts` tool is out (decisions.md 2026-08-16: the team surface stays read-only);
-/// - project reads, shadow reads, job tools, `get_council`/`list_*`, budget and kill are out by the
-///   teams design and pinned by tests;
-/// - `github_read` rides the owner's Control door (decisions 2026-08-20);
+/// What a team agent's box may be granted on top of `TEAM_BASE`. Empty, tool by tool:
+/// - every `Acts` tool is out (the team surface stays read-only);
+/// - project reads, shadow reads, job tools, `get_council`/`list_*`, budget and kill are out and
+///   pinned by tests;
+/// - `github_read` rides the owner's Control door;
 /// - `browser_*` need a `project_id` a team lacks;
 /// - `verify`/`verify_status`/`record` need a worktree;
 /// - `vcs_ticket` needs a `vcs_request`;
@@ -352,11 +328,9 @@ pub fn is_nucleos_tool(name: &str) -> bool {
 /// Whether a box announces and dispatches one name. `McpBox::All` is the whole server except the
 /// named job-node tools that `EVERY_BOX_TOOLS` does not give back, and the box-only tools.
 ///
-/// Lifted out of `NucleosTools::serves` when a second caller appeared that has no instance to ask:
-/// `advertised_schema_chars` prices what a box WOULD announce, from a launch site that never builds
-/// a server. Two copies of this three-line match is how the price and the surface would come to
-/// disagree — and the disagreement would be silent in both directions, because neither side has any
-/// way to observe the other.
+/// Shared with `advertised_schema_chars`, which prices what a box WOULD announce from a launch site
+/// that never builds a server. Keep one copy: two would let the price and the surface disagree
+/// silently.
 pub(super) fn served_in_box(served: &McpBox, tool: &str) -> bool {
     match served {
         McpBox::All => {
@@ -406,23 +380,46 @@ pub fn worktree_for_call(served: &McpBox, asked: Option<&str>) -> Result<Option<
 /// The branch prefix the tree driver gives every branch of a tree job (`tree/<job>/<name>`).
 const TREE_BRANCH_PREFIX: &str = "refs/heads/tree/";
 
+/// A worktree's git directory: `.git` itself, or where a linked worktree's `.git` file points.
+fn git_dir(worktree: &str) -> Option<std::path::PathBuf> {
+    let root = std::path::Path::new(worktree);
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let pointer = std::fs::read_to_string(&dot_git).ok()?;
+    let target = pointer.trim().strip_prefix("gitdir:")?.trim();
+    let target = std::path::Path::new(target);
+    Some(if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        root.join(target)
+    })
+}
+
+/// The git common directory of a worktree, read from `.git` and `commondir` without running git:
+/// what a main checkout and all its linked worktrees share. `None` when it cannot be resolved.
+fn git_common_dir(worktree: &str) -> Option<std::path::PathBuf> {
+    let gitdir = git_dir(worktree)?;
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(target) => gitdir.join(target.trim()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => gitdir,
+        Err(_) => return None,
+    };
+    std::fs::canonicalize(common).ok()
+}
+
+fn same_repository(a: &str, b: &str) -> bool {
+    match (git_common_dir(a), git_common_dir(b)) {
+        (Some(a), Some(b)) => fence_key(&a.to_string_lossy()) == fence_key(&b.to_string_lossy()),
+        _ => false,
+    }
+}
+
 /// The branch checked out in a worktree, read from `.git` and its HEAD without running git.
 /// `None` when it cannot be read or HEAD is detached.
 fn checked_out_branch(worktree: &str) -> Option<String> {
-    let root = std::path::Path::new(worktree);
-    let dot_git = root.join(".git");
-    let gitdir = if dot_git.is_dir() {
-        dot_git
-    } else {
-        let pointer = std::fs::read_to_string(&dot_git).ok()?;
-        let target = pointer.trim().strip_prefix("gitdir:")?.trim();
-        let target = std::path::Path::new(target);
-        if target.is_absolute() {
-            target.to_path_buf()
-        } else {
-            root.join(target)
-        }
-    };
+    let gitdir = git_dir(worktree)?;
     let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
     head.trim()
         .strip_prefix("ref:")
@@ -469,10 +466,11 @@ pub fn tree_run_decision_refusal(served: &McpBox) -> Option<String> {
     })
 }
 
-/// What a `verify_status` answer becomes in this box. The worktree box reads only tickets of its
-/// own worktree: a ticket of another worktree, or one that names none, is refused with the same
-/// words as a ticket that does not exist, so the refusal does not reveal that it does. The other
-/// boxes hand the answer through untouched.
+/// What a `verify_status` answer becomes in this box. The worktree box reads tickets of its own
+/// worktree, and the tree gate tickets (`tree_gate`, said by the daemon) of its own repository,
+/// which are measured in the branch's worktree. Any other ticket, or one that names no worktree, is
+/// refused with the same words as a ticket that does not exist, so the refusal does not reveal that
+/// it does. The other boxes hand the answer through untouched.
 pub fn ticket_for_box(
     served: &McpBox,
     ticket: i64,
@@ -481,9 +479,15 @@ pub fn ticket_for_box(
     let McpBox::Worktree(own) = served else {
         return Ok(answer);
     };
-    match answer["worktree"].as_str() {
-        Some(theirs) if !theirs.is_empty() && fence_key(theirs) == fence_key(own) => Ok(answer),
-        _ => Err(format!("no ticket {ticket}")),
+    let readable = answer["worktree"].as_str().is_some_and(|theirs| {
+        !theirs.is_empty()
+            && (fence_key(theirs) == fence_key(own)
+                || (answer["tree_gate"] == true && same_repository(own, theirs)))
+    });
+    if readable {
+        Ok(answer)
+    } else {
+        Err(format!("no ticket {ticket}"))
     }
 }
 
@@ -575,6 +579,26 @@ mod tests {
         assert!(WORKTREE_BOX_TOOLS.contains(&"tree_branch_start"));
     }
 
+    /// `verify_queue` and `verify_cancel` are owner-only at the daemon (a run key gets 403), so an
+    /// autonomous agent in a worktree box must not be shown tools it cannot use.
+    #[test]
+    fn the_worktree_box_does_not_serve_the_owner_only_verify_tools() {
+        for tool in ["verify_queue", "verify_cancel"] {
+            assert!(
+                !WORKTREE_BOX_TOOLS.contains(&tool),
+                "{tool} is owner-only and must stay out of the worktree box"
+            );
+            assert!(
+                !JOB_NODE_TOOLS.contains(&tool),
+                "{tool} is not a job-node tool"
+            );
+            assert!(
+                !EVERY_BOX_TOOLS.contains(&tool),
+                "{tool} is not an every-box tool"
+            );
+        }
+    }
+
     /// A worktree whose `.git` file points at a gitdir with the given HEAD.
     fn linked_worktree(head: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -589,6 +613,68 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    /// A main checkout with one linked worktree, laid out as git lays them out.
+    fn repository() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main = dir.path().join("main");
+        let admin = main.join(".git").join("worktrees").join("branch");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let branch = dir.path().join("branch");
+        std::fs::create_dir_all(&branch).unwrap();
+        std::fs::write(
+            branch.join(".git"),
+            format!("gitdir: {}\n", admin.to_string_lossy()),
+        )
+        .unwrap();
+        let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let (main, branch) = (path(&main), path(&branch));
+        (dir, main, branch)
+    }
+
+    fn answer(worktree: &str, tree_gate: bool) -> serde_json::Value {
+        let mut answer = serde_json::json!({ "ticket": 9, "worktree": worktree });
+        if tree_gate {
+            answer["tree_gate"] = serde_json::Value::Bool(true);
+        }
+        answer
+    }
+
+    /// The tree gate is measured in the branch's worktree, and the session that asks about it sits
+    /// in the main checkout (ticket #541).
+    #[test]
+    fn the_worktree_box_reads_the_tree_gate_ticket_of_its_own_repository() {
+        let (_dir, main, branch) = repository();
+        for (own, theirs) in [(&main, &branch), (&branch, &main)] {
+            let gate = answer(theirs, true);
+            assert_eq!(
+                ticket_for_box(&McpBox::Worktree(own.clone()), 9, gate.clone()),
+                Ok(gate)
+            );
+        }
+    }
+
+    #[test]
+    fn the_worktree_box_refuses_other_tickets_of_other_worktrees() {
+        let (_dir, main, branch) = repository();
+        let (_other_dir, _other_main, other_branch) = repository();
+        let served = McpBox::Worktree(main);
+        for refused in [
+            // Not a gate, though of the same repository.
+            answer(&branch, false),
+            // A gate of another repository.
+            answer(&other_branch, true),
+            // A gate whose worktree cannot be placed in any repository.
+            answer("/no/such/dir", true),
+            answer("", true),
+        ] {
+            assert_eq!(
+                ticket_for_box(&served, 9, refused),
+                Err("no ticket 9".to_owned())
+            );
+        }
     }
 
     /// A tree branch's leaf never verifies: only the controller gates. The worktree box of a node
@@ -656,10 +742,10 @@ mod tests {
         assert!(tree_leaf_verify_refusal(&McpBox::Worktree(own)).is_some());
     }
 
-    /// Corpus of the unboxed server's tools that call a daemon route: with the assistant key (the
-    /// one an orchestrator turn and its MCP child now carry, instead of the control token) each
-    /// must reach its route, except the owner-only ones, which must be refused. A new tool that
-    /// calls a route is added here, or the sandboxed assistant silently loses it.
+    /// Corpus of the unboxed server's tools that call a daemon route: with the assistant key (what
+    /// an orchestrator turn and its MCP child carry) each must reach its route, except the
+    /// owner-only ones, which must be refused. A new tool that calls a route is added here, or the
+    /// sandboxed assistant silently loses it.
     #[test]
     fn every_assistant_tool_is_callable_with_the_assistant_scope() {
         use crate::auth::{Scope, permits_route};
@@ -670,6 +756,7 @@ mod tests {
             ("list_teams", Method::GET, "/teams", true),
             ("create_run", Method::POST, "/runs", true),
             ("get_run", Method::GET, "/runs/{id}", true),
+            ("list_runs", Method::GET, "/runs", true),
             ("cancel_run", Method::POST, "/runs/{id}/cancel", true),
             ("create_job", Method::POST, "/jobs", true),
             ("get_job", Method::GET, "/jobs/{id}", true),
@@ -726,6 +813,7 @@ mod tests {
             ),
             ("set_kill", Method::POST, "/autopilot/kill", false),
             ("vcs_request", Method::POST, "/vcs/requests", false),
+            ("vcs_discard", Method::POST, "/vcs/requests", false),
             ("vcs_ticket", Method::GET, "/vcs/requests/{id}", false),
             ("github_read", Method::POST, "/github/requests", false),
             // Owner-level: answering (and reading) a tree decision is the conductor's act.

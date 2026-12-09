@@ -16,9 +16,8 @@ const quotaRs = readFileSync(`${repoRoot}core/src/quota.rs`, "utf8");
 const registryRs = readFileSync(`${repoRoot}core/src/channels/registry.rs`, "utf8");
 
 /**
- * Every `.rs` under `core/src`, subdirectories included. The judge's module (`core/src/judge/`)
- * was the first directory there, and a top-level read would miss every feed kind it writes —
- * the test would pass while the map could not read the kinds the núcleo writes there.
+ * Every `.rs` under `core/src`, subdirectories included: a top-level read would miss every feed
+ * kind a subdirectory module writes, and the test would pass while the map could not read them.
  */
 function coreFiles(): { name: string; source: string }[] {
   const walk = (dir: string, prefix: string): { name: string; source: string }[] =>
@@ -96,9 +95,14 @@ const WRITERS: { name: string; position: number }[] = [
 
 const FORWARDED: Record<string, Record<string, string[]>> = {
   "feed.rs": { kind: [] },
+  // `append` here writes a tree-journal row (its own table and kinds), not a feed line; a call that
+  // has fewer than four arguments reads as an empty one.
+  "tree_journal/mod.rs": { "": [] },
   "execution/job/spawn.rs": { kind: [] },
   "integrations/notify.rs": { kind: [] },
-  "execution/runner/auth_watch.rs": { kind: ["run_on_api_key", "run_on_subscription", "run_rate_limited"] },
+  "execution/runner/auth_watch.rs": {
+    kind: ["run_on_api_key", "run_on_subscription", "run_rate_limited", "run_auth_refused"],
+  },
   // `fail_provisioning` also writes `feed_kind_for("worktree_provision_failed", ..)`, bound to a local `kind`.
   "execution/runs/spawn.rs": {
     kind: ["shadow_run_completed", "worktree_run_completed", "worktree_provision_failed"],
@@ -131,12 +135,17 @@ const FORWARDED: Record<string, Record<string, string[]>> = {
   // `start` appends the line for a root run that did not start under `feed_kind_for(ROOT_START_FAILED_KIND, ..)`,
   // which keeps that kind or holds it.
   "tree_job/http.rs": { kind: ["work_tree_root_start_failed"] },
+  // `discard.rs::feed_line` forwards its `kind` argument; its three callers pass these literals.
+  "execution/git_exec/discard.rs": { kind: ["vcs_discard_refused", "vcs_discard", "vcs_discard_ahead"] },
   "tree_job/after.rs": { kind: ["work_tree_waiting_after", "work_tree_after_released"] },
 };
 
 const EMAIL_CLASS_KINDS = ["email_urgent"];
 // Written by core's `tree_job/after.rs` (sibling node); drop once that lands on master.
 const PENDING_CORE_KINDS = ["work_tree_waiting_after", "work_tree_after_released"];
+// Written by raw `INSERT INTO feed` SQL, which the scan of the feed-writer calls cannot see
+// (`execution/runs/limit_brake.rs`, `FEED_KIND`); mapped by name, so a line is read, not left bare.
+const RAW_SQL_KINDS = ["claude_run_limit"];
 
 function stringConstants(body: string): Map<string, string> {
   return new Map([...body.matchAll(/const (\w+): &str = "([^"]+)";/g)].map(([, key, value]) => [key, value]));
@@ -204,6 +213,12 @@ function writtenFeedKinds(): { kinds: Set<string>; files: number; unresolved: st
       for (const match of body.matchAll(call)) {
         const open = match.index! + match[0].length - 1;
         if (/fn\s+$/.test(body.slice(Math.max(0, match.index! - 8), match.index!))) continue;
+        // `entries::append` writes a central context entry (memory/decision), not a feed line.
+        if (body.slice(Math.max(0, match.index! - 9), match.index!) === "entries::") continue;
+        // `tree_journal::append` writes a tree-journal row (its own table and kinds), not a feed line.
+        if (body.slice(Math.max(0, match.index! - 14), match.index!) === "tree_journal::") continue;
+        // Inside the journal module itself the same `append` is called unqualified.
+        if (name.startsWith("tree_journal/")) continue;
         const argument = argumentAt(body, open, writer.position);
         if (argument === null) continue;
         if (argument.startsWith('"')) {
@@ -282,8 +297,7 @@ describe("state-map completeness", () => {
   it("every job item status the núcleo reads back has a reading, and conflicted is not a summons", () => {
     const start = jobRs.indexOf("fn item_state_from(");
     expect(start, "item_state_from is gone from job.rs").toBeGreaterThan(-1);
-    // The function's own closing brace, at column 0 — `\r?` because the checkout may be CRLF,
-    // and a search for "\n}\n" that never matched ran on into the next function's arms.
+    // The function's own closing brace, at column 0 — `\r?` because the checkout may be CRLF.
     const rest = jobRs.slice(start);
     const end = rest.search(/\r?\n\}\r?\n/);
     expect(end, "could not find where item_state_from ends").toBeGreaterThan(0);
@@ -309,13 +323,11 @@ describe("state-map completeness", () => {
   /**
    * The `quota` domain, which nothing else in this file covers.
    *
-   * Every other block here fixes one domain and one shape in the Rust — an array by name, the arms
-   * of one function, four fixed strings, the feed's emitters. None of them has a generic mechanism
+   * Every other block here fixes one domain and one shape in the Rust. None has a generic mechanism
    * over `StateDomain`, so a domain added to `state-map.ts` is checked by nothing unless somebody
-   * writes the block for it. That was true of this one until this test existed, and the map would
-   * have drifted from `QUOTA_STATES` without a single gate turning red.
+   * writes the block for it.
    *
-   * What a drift costs is worth naming: `readState` returns null for a state it has no row for,
+   * What a drift costs: `readState` returns null for a state it has no row for,
    * `StateBadge` then renders the bare literal, and a ring falls back to a neutral tone. A quota
    * that is spent would be painted the same as one that is fine.
    */
@@ -389,7 +401,7 @@ describe("state-map completeness", () => {
     expect(kinds.size).toBeGreaterThanOrEqual(60);
     const mapped = new Set(statesOf("feed"));
     expect([...kinds].filter((kind) => !mapped.has(kind)).sort()).toEqual([]);
-    expect([...mapped].filter((kind) => !kinds.has(kind) && !EMAIL_CLASS_KINDS.includes(kind) && !PENDING_CORE_KINDS.includes(kind)).sort()).toEqual([]);
+    expect([...mapped].filter((kind) => !kinds.has(kind) && !EMAIL_CLASS_KINDS.includes(kind) && !PENDING_CORE_KINDS.includes(kind) && !RAW_SQL_KINDS.includes(kind)).sort()).toEqual([]);
   });
 
   it("a feed kind the scan cannot read is named, not dropped", () => {

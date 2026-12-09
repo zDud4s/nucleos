@@ -1,10 +1,10 @@
 //! What one tree of work nodes has cost so far: what its runs reported, what the runs that reported
-//! nothing are assumed to have cost, and what the judge cost on those runs (spec 5.1).
+//! nothing are assumed to have cost, and what the judge cost on those runs.
 //!
 //! The sums and tokens are the view `tree_run_costs`, and the price of an unmeasured run is
 //! `governance::budget::unmeasured_usd`: neither is restated here. Only the judge sum is local,
-//! because `judge_spend` has no per-tree scope. The token estimate spec 5.1 adds for top-level
-//! sessions (`devtime_messages`) is not part of this figure yet.
+//! because `judge_spend` has no per-tree scope. The token estimate for top-level sessions
+//! (`devtime_messages`) is not part of this figure.
 
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
@@ -24,6 +24,30 @@ pub struct TreeCost {
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_creation_tokens: i64,
+}
+
+/// `(runs, measured_usd, unmeasured_runs)` of the tree job `job_id`, or `None` when it has no run.
+/// The root id is read first and bound as a plain parameter: with `root_id = (SELECT ...)` in the
+/// `WHERE`, SQLite may not push the filter into the view's aggregate over a UNION, and then
+/// aggregates every run of every tree on each call.
+pub async fn root_run_totals(
+    pool: &SqlitePool,
+    job_id: &str,
+) -> sqlx::Result<Option<(i64, Option<f64>, i64)>> {
+    let root: Option<String> =
+        sqlx::query_scalar("SELECT root_node_id FROM tree_jobs WHERE id = ?1")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(root) = root else {
+        return Ok(None);
+    };
+    sqlx::query_as(
+        "SELECT runs, measured_usd, unmeasured_runs FROM tree_run_costs WHERE root_id = ?1",
+    )
+    .bind(root)
+    .fetch_optional(pool)
+    .await
 }
 
 /// The cost of the tree rooted at `root_id`. `now` closes the duration of a run still open. A root

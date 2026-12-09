@@ -12,7 +12,7 @@ You are the TDD orchestrator. You run the full workflow pipeline end-to-end unde
 
 **The top-level session does not execute: it launches.** Dispatch the RED, GREEN and REFACTOR phases (`Agent`); never edit source yourself. See the `conduct` skill for the size routing.
 
-**Read `.nucleos/workflow/workflow.md` and `.nucleos/workflow/dispatch.md` once before starting.** `workflow.md` holds Rule 3 (verification) and Rule 6 (review) and introduces `<state_dir>` and `<bundle_dir>`; this skill names those rules and never restates them. `dispatch.md` defines the dispatch contract, routing logic (`inline | agent | dispatcher`), prompt-passing convention (temp file -> stdin), resume rule, and dispatch-time error table. Everything below assumes those rules. Do not duplicate them.
+**Read `.nucleos/workflow/workflow.md` and `.nucleos/workflow/dispatch.md` once before starting.** `workflow.md` holds Rule 3 (verification) and Rule 6 (review) and introduces `<state_dir>` and `<bundle_dir>`; this skill names those rules and never restates them. `dispatch.md` defines the dispatch contract, the daemon-run dispatch (`create_run`), the walls, resume rule, and dispatch-time error table. Everything below assumes those rules. Do not duplicate them.
 
 **`<test_one>` is the per-test command from `commands.test_one` in `<state_dir>/project.yaml`**, resolved per stack — `cargo test -p <crate> <name>`, `go test -race -run <name> ./...`, `npm test -- -t <name>`. In this workflow it is a command the plan names and the controller's RED proof runs; executors never run it (see `## Batched test runs`).
 
@@ -46,7 +46,7 @@ Returns a Markdown report containing:
 
 ## Pre-flight checks
 
-As in `orchestrate` §Pre-flight checks (state files, dispatch.md, the `executor` skill, the bridge skill named after `execute.tool`, the `wf-executor` cockpit file), PLUS: you must be able to run the RED proof yourself — you are the authority on RED. If you cannot, you stop at the RED gate rather than trust self-reported evidence (see Error table).
+As in `orchestrate` §Pre-flight checks (state files, dispatch.md, the `executor` skill, the `create_run` tool), PLUS: you must be able to run the RED proof yourself — you are the authority on RED. If you cannot, you stop at the RED gate rather than trust self-reported evidence (see Error table).
 
 ## Phase 1 - Triage + Plan (TDD-aware)
 
@@ -107,7 +107,7 @@ Resolve the executor `(tool, model, reasoning_effort)` from `auto_overrides["exe
 - Tests / To add: the planner's ordered test-case list.
 - Validation: the `<test_one> <test_refs>` it covers, `Test runs: batched`.
 
-Dispatch synchronously through the resolved tool. The phase skill body is `executor` — RED, GREEN and REFACTOR are three `execute` dispatches and all three go through the `wf-executor` cockpit (dispatch.md, "The phase cockpit"). Tool-specific invocation lives in the bridge skill named after `<execute.tool>`, which you read yourself and never inline. Apply the standard exit/escalation handling.
+Dispatch each as a daemon run (`create_run`, dispatch.md "Dispatch contract") and wait for it before moving on. The phase skill body is `executor` — RED, GREEN and REFACTOR are three write-capable runs with `phase` `red`, `green` and `refactor`, pinning `engine` only when the resolved tool/model came from the user or `auto_overrides`. Apply the standard failure/escalation handling.
 
 ### Gate: prove RED (you run it, once, for every packet together)
 
@@ -145,7 +145,7 @@ After the GREEN dispatch returns exit 0 with a complete Handoff (the evidence ga
 
 This is the single home of the wave mechanics. When the speed decision's `workers` is above 1 and the plan carries a `## Parallel execute manifest` (planner skill), GREEN may fan out to one executor per unit, each in its own worktree. Every decision of the wave — whether there is one, how many units run at once, when to stop opening units, what lands — is taken by `<bundle_dir>/scripts/wave_engine.py`. You only sequence its verbs and dispatch the workers it opens. The wave's slots are asked for, kept and given back by `<bundle_dir>/scripts/wave_lease.py`, which the engine calls for you: never call the lease, or the daemon, yourself during a wave.
 
-The workers run in `dispatcher` mode only: a subprocess is the only executor that can be given a worktree. When the `execute` role resolves to `agent` mode, do not prepare a wave. Run GREEN sequentially and add `note: "wave needs a dispatcher-mode executor"` to its record, with no `degraded` entry.
+Every phase is a daemon run (`create_run`, see `dispatch.md`), and a run's working directory is the project checkout: `create_run` takes no per-unit worktree. A wave worker needs its own worktree as cwd, so no wave can open today: do not run `prepare`. Run GREEN sequentially and add `note: "wave needs a per-unit worktree run"` to its record, with no `degraded` entry. Steps 1-6 below describe the engine's verbs and stay dormant until `create_run` can place a run in a worktree.
 
 1. **Prepare.** Start clean for every task: delete `<state_dir>/wave/packets/` and `<state_dir>/wave/frozen.txt` if they exist, so no packet id of an earlier task survives into this one. Then write the frozen RED test paths, one per line, to a fresh `<state_dir>/wave/frozen.txt`, and each unit's filled GREEN packet to `<state_dir>/wave/packets/<packet_id>.md`. Then run `python <bundle_dir>/scripts/wave_engine.py prepare --cwd <absolute project path> --plan <the persisted plan> --packets-dir <state_dir>/wave/packets --workers <the decision's workers> --frozen <state_dir>/wave/frozen.txt`, plus one `--risk-glob <glob>` per `Risk matches` boundary.
    - `"mode": "sequential"`: there is no wave and nothing was created. Run GREEN as in Phase 3, and merge the answer's `metrics_args` dict into the payload of its `metric` record. They carry `workers_requested`, `workers_used: 1`, every `degraded` reason (`wave_disabled` while `parallel_execute` is off, `task_not_decomposable` when the manifest does not validate, the lease's reasons) and a `note` holding any `config_error`.
@@ -153,7 +153,7 @@ The workers run in `dispatcher` mode only: a subprocess is the only executor tha
    - `"mode": "wave"`: go on. From here, step 4 is your `finally`.
    - Whatever the mode, a non-empty `swept` means `prepare` first closed waves an interrupted earlier task left in this checkout. Report each swept wave's `wave_id` and `pending` units to the user: that earlier task's GREEN did not finish, and its pending units were never recovered. A swept entry with `"status": "closing"` still has `leftovers`; report them too, and the next `prepare` retries them.
 2. **Loop on `next`:** `python <bundle_dir>/scripts/wave_engine.py next --cwd <abs> --wave-id <id>`.
-   - `"action": "open"` comes with `unit`, `worktree` and `packet`. Assemble the unit's prompt as for a sequential GREEN dispatch, with `--objective <packet>` and the next free `--n` (`python <bundle_dir>/scripts/assemble_prompt.py --phase green --slug <slug> --n <n> --objective <packet> ... --emit dispatcher`). Then start, in the background (`run_in_background`) and with the Bash tool's `timeout` set to `(worker_timeout_seconds + 600) × 1000` ms, capped at 7200000 (the default background limit would stop the engine before it can time the worker out and write its record), `python <bundle_dir>/scripts/wave_engine.py exec --cwd <abs> --wave-id <id> --unit <unit> --archive <the archive> --tool <tool> --model <model> [--reasoning-effort <e>] [--size <s>] [--risk <r>] -- <the execute command>`. The execute command is the one the bridge skill named after the tool prescribes for a dispatcher-mode execute, with its project-path flag (`-C` for codex) pointing at the unit's `worktree`, and without `timeout`, `cat … |`, `sh -c` or redirections. The engine supplies stdin, cwd, the timeout, the evidence gate and the unit's commit. It records nothing itself: when `exec` returns, take the `record` field of its JSON answer (`{kind, phase, payload}`) and write it with `mcp__nucleos__record` (with the task's `task_id`) — the worker's metric row exists only if you do. Then call `next` again.
+   - `"action": "open"` comes with `unit`, `worktree` and `packet`. Dormant: opening a unit needs a `create_run` `green` run (`dispatch.md`) whose cwd is `worktree`, and the engine's `exec` verb (which ran the worker as a subprocess) is not part of the dispatch contract. When `create_run` accepts a worktree, dispatch the unit with `--objective <packet>` and the next free `--n`, then write the unit's metric row with `mcp__nucleos__record`; call `next` again.
    - `"action": "wait"`: wait for one background `exec` to finish, then call `next`. An `exec` that exits non-zero, or whose background task was stopped, still counts as returned: call `next` all the same. The engine settles such a unit as `errored`, and a unit left `running` past `worker_timeout_seconds` + 600 s is settled the same way by `next`.
    - `"action": "drained"`: go to 3.
    Once the lease is gone, `next` stops opening units, the running ones finish, and the rest come back as `pending` for step 5. A worker that returns after the lapse has its record marked by the engine. There is nothing for you to decide here.
@@ -193,7 +193,7 @@ Review authority (mirrors `orchestrate`, per Rule 6): the final verification has
 ## Phase 6 - Wrap up
 
 1. **Pending deletions.** Ask for confirmation before any deletion; report declined deletions as unresolved.
-2. **Memory updates.** Collect executor/reviewer updates and append them to `<state_dir>/memory.md`. Maintenance auto-detects whether a consolidation pass is needed. Dispatch maintenance only when there are pending updates.
+2. **Memory updates.** Collect executor/reviewer updates and record them with the `memory_append` tool. Maintenance auto-detects whether a consolidation pass is needed. Dispatch maintenance only when there are pending updates.
 3. **Report to user:** Summary, Files changed (tests vs implementation), RED evidence, GREEN evidence, Refactor summary, Review verdict, Risks, Memory updates applied, and the Phase execution log.
 
 ## Hard rules
@@ -224,6 +224,6 @@ As in `orchestrate`: §Dispatched-phase prompt contents (include-ONLY list, excl
 
 ## Notes
 
-- When `dispatch_mode: auto` resolves the executor to `inline` (session tool+model match `execute.*`), the executor work runs in this session and you may write the code yourself — but the TDD sequence is unchanged: author the tests first, prove RED, only then implement, and let the final verification prove GREEN. The independent proofs are mandatory in every mode; inline does not relax them.
+- The controller never writes the code itself: RED, GREEN and REFACTOR are daemon runs. The independent proofs (RED proven failing, final verification proving GREEN) are mandatory on every engine.
 - Manual phase runs are only guaranteed to match `<state_dir>/models.yaml` when launched through the configured tool/model.
 - `request-changes` has no automatic retry cap; each iteration prompts the user.

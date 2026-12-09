@@ -3,7 +3,7 @@ import { setNonce } from "get-nonce";
 /**
  * Handing the window's per-load style nonce to the libraries that inject stylesheets.
  *
- * # The problem this solves, which was invisible until a gate looked for it
+ * # The problem this solves
  *
  * This app runs under `style-src 'self'` with no `unsafe-inline`. Several dependencies lock
  * scrolling or size a scrollbar gutter by building a `<style>` element at runtime — Radix's modal
@@ -11,10 +11,9 @@ import { setNonce } from "get-nonce";
  * dialog it lives in. `style-src-elem` refuses a `<style>` whether markup or a script made it, so
  * every one of those is refused in a packaged build.
  *
- * **And only in a packaged build.** `tauri.conf.json`'s `devCsp` carries `style-src
- * 'unsafe-inline'`, necessarily, because Vite serves CSS in development the same way. So this
- * shipped working perfectly every day and broken every install, and nothing said so until
- * `scripts/csp-gate.mjs` ran the real bundle under the real policy.
+ * Only in a packaged build: `tauri.conf.json`'s `devCsp` carries `style-src 'unsafe-inline'`,
+ * because Vite serves CSS in development the same way. `scripts/csp-gate.mjs` runs the real
+ * bundle under the real policy.
  *
  * # Why a nonce, and not the two easier answers
  *
@@ -41,19 +40,10 @@ import { setNonce } from "get-nonce";
  *
  * # Measured, in the window
  *
- * Everything above about what Tauri sends was read out of Tauri's source, and the gate that keeps
- * it honest runs in Chromium over `http://127.0.0.1` rather than in a WebView2 window over the
- * custom protocol. `scripts/csp-in-the-window.mjs` closes that distance: it builds the application,
- * attaches to the real window, and reports the policy the document was actually served under.
- *
- * ```
- * document:  http://tauri.localhost/
- * style-src: style-src 'self' 'self' 'nonce-2596694693578650474'
- * ```
- *
- * The nonce is there, it differs on every load, and a `<style>` signed with the value this module
- * hands out is accepted and applied while an unsigned one is refused. The doubled `'self'` is Tauri
- * appending to what the configuration already said, and is not a fault.
+ * The csp-gate runs in Chromium over `http://127.0.0.1`, not in WebView2 over the custom protocol.
+ * `scripts/csp-in-the-window.mjs` attaches to the real window and reports the served policy, e.g.
+ * `style-src 'self' 'self' 'nonce-…'`. The doubled `'self'` is Tauri appending to the
+ * configuration, not a fault.
  */
 
 /**
