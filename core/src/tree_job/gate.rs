@@ -654,6 +654,10 @@ pub(super) async fn gate_branch(
     wait: Duration,
     ctx: &crate::execution::worktree::CheckpointContext,
 ) -> Result<GateVerdict, NotMeasured> {
+    // A re-gate launches no node, so a link the worktree lacks is restored here.
+    if let Ok(Some(job)) = store::load(pool, job_id).await {
+        super::worktree_heal::restore_links(&job.manifest.project_root, Path::new(worktree)).await;
+    }
     let head = head_of(worktree, ctx).await?;
     let io = |key, kind, recheck| VerifyIo {
         key,
