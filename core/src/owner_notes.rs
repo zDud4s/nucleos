@@ -1806,6 +1806,12 @@ use crate::{needle}s;"
             if crate::source_scan::module_path(&path).starts_with("route_index/generated/") {
                 continue;
             }
+            // Brain folders' note SQL (`brain_folders/notes.rs` only, not the whole directory):
+            // it writes `owner_notes.folder_id` and reads a note's first line for tree titles and
+            // paths (spec 2026-12-06 section 5).
+            if crate::source_scan::module_path(&path) == "brain_folders/notes.rs" {
+                continue;
+            }
             // The submodules of this module (`owner_notes/embeddings.rs`, ...) are this module,
             // but only under `core/src`: another crate's `owner_notes/` folder is scanned.
             if is_owner_notes_submodule_file(
