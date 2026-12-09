@@ -38,6 +38,19 @@ class PinEnv(unittest.TestCase):
         self.assertEqual((env["SCCACHE_DIR"], env["SCCACHE_CACHE_SIZE"],
                           env["SCCACHE_SERVER_PORT"]), ("x", "2G", "5000"))
 
+    def test_incremental_off_by_default(self):
+        # sccache refuses incremental compiles: workspace members were never cached.
+        self.assertEqual(heavy.pin_sccache_env({})["CARGO_INCREMENTAL"], "0")
+
+    def test_incremental_value_is_worktree_independent(self):
+        a = heavy.pin_sccache_env({"PWD": "C:/wt/a"})["CARGO_INCREMENTAL"]
+        b = heavy.pin_sccache_env({"PWD": "C:/wt/b"})["CARGO_INCREMENTAL"]
+        self.assertEqual(a, b)
+
+    def test_incremental_caller_wins(self):
+        self.assertEqual(heavy.pin_sccache_env({"CARGO_INCREMENTAL": "1"})["CARGO_INCREMENTAL"],
+                         "1")
+
 
 class Stats(unittest.TestCase):
     def test_parse_and_delta(self):
