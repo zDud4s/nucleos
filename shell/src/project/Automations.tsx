@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { classifyWriteFailure, useSettingDoc, useSettingsIndex, useWriteSetting } from "../data/settings";
-import { Badge, Button, ConfirmButton, ConflictNote, Switch, Tip } from "../ui";
+import { Button, ConfirmButton, ConflictNote, StateBadge, Switch, Tip } from "../ui";
 import { RuleForm } from "./RuleForm";
 import { blankDraft, draftOf, readRules, ruleOf, summarize, type Draft, type Rule } from "./automations-model";
 
@@ -143,7 +143,7 @@ function Editor({ scope }: { scope: string }) {
                 />
                 {inert === undefined ? null : (
                   <Tip tip={inert.reason} persist>
-                    <Badge tone="paused">Inert</Badge>
+                    <StateBadge domain="rule" state="inert" />
                   </Tip>
                 )}
                 <span className="text-sm text-text-muted">{summarize(rule)}</span>
