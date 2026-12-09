@@ -271,6 +271,12 @@ pub async fn run_scheduler(state: AppState) {
     let mut interval = tokio::time::interval(TICK);
     loop {
         interval.tick().await;
+        // Auto capacity, outside the kill switch: it only moves numbers, never starts work. Detached
+        // so its probe (at most 20 s, under TICK) never delays the scheduler tick.
+        let pool = state.pool.clone();
+        tokio::spawn(survive_tick_panic(async move {
+            crate::execution::capacity_auto::tick(&pool).await
+        }));
         let tick_state = state.clone();
         survive_tick_panic(async move { scheduler_tick(&tick_state, Utc::now()).await }).await;
     }

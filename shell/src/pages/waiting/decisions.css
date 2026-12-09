@@ -1,0 +1,21 @@
+/* The decisions section as a full-page list: one line per decision, groups open, no inner scroller. */
+
+/* A group's rows flow with the page instead of scrolling inside a box of their own; one nested
+   scroller per group is what made the section hard to read. Beats `.waiting-queue .ui-rows`. */
+.waiting-queue .waiting-decisions-group .ui-rows {
+  max-height: none;
+  overflow: visible;
+}
+
+/* The value of a decision line: the proposed answer, "Notice", or what closed it. Cut short;
+   whole on hover. */
+.waiting-decision-value {
+  flex: 0 1 auto;
+  max-width: 40%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}

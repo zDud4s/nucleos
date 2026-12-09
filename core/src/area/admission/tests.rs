@@ -90,6 +90,24 @@ async fn a_banal_principle_is_rejected_as_not_actionable() {
     );
 }
 
+/// Criterion 24: the spec's own banal example, too short for rule (1) and unverifiable.
+#[tokio::test]
+async fn escreve_codigo_limpo_is_rejected() {
+    let pool = crate::testdb::fresh_pool().await;
+    let v = precheck_with(
+        &pool,
+        None,
+        "coding",
+        &cand("escreve código limpo", "escreve código limpo"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(v, Verdict::Reject(RejectReason::NotActionable)),
+        "{v:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_concrete_actionable_principle_is_admitted() {
     let pool = crate::testdb::fresh_pool().await;

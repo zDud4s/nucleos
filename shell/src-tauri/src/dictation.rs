@@ -445,21 +445,21 @@ mod platform {
     /// physically down" means; the combined session state would answer for synthesised events too.
     const HID_SYSTEM_STATE: i32 = 1;
 
-    /// Not in `core-graphics` 0.25 - it wraps `CGEventSourceCreate` and the event constructors but
-    /// not the flags query - so it is declared here, against the framework the rest of this module
-    /// already links.
+    // Not in `core-graphics` 0.25 - it wraps `CGEventSourceCreate` and the event constructors but
+    // not the flags query - so it is declared here, against the framework the rest of this module
+    // already links.
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         /// The modifier flags currently held for a given source state, as `CGEventFlags` bits.
         fn CGEventSourceFlagsState(state_id: i32) -> u64;
     }
 
-    /// Whether this process has been granted Accessibility access.
-    ///
-    /// It lives in `ApplicationServices` rather than `CoreGraphics`, and in no wrapper crate this
-    /// project already depends on. Deliberately the reading call and not
-    /// `AXIsProcessTrustedWithOptions`, which is the one that can raise the system prompt: raising
-    /// a prompt from inside a paste is not this function's business.
+    // Whether this process has been granted Accessibility access.
+    //
+    // It lives in `ApplicationServices` rather than `CoreGraphics`, and in no wrapper crate this
+    // project already depends on. Deliberately the reading call and not
+    // `AXIsProcessTrustedWithOptions`, which is the one that can raise the system prompt: raising
+    // a prompt from inside a paste is not this function's business.
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         /// Declared returning `u8` and not `bool`: C's `Boolean` is `typedef unsigned char`, and

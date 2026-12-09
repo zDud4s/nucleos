@@ -10,6 +10,7 @@
 //!
 //! Judges whether there is room to start, never what to start or when.
 
+use crate::execution::capacity_auto;
 use crate::execution::worktree::Owner;
 use sqlx::{SqliteConnection, SqlitePool};
 
@@ -76,19 +77,44 @@ pub async fn slots_limit(pool: &SqlitePool, project_id: &str) -> sqlx::Result<i6
 }
 
 async fn slots_limit_on(conn: &mut SqliteConnection, project_id: &str) -> sqlx::Result<i64> {
-    let project_override: Option<Option<i64>> =
-        sqlx::query_scalar("SELECT max_concurrent_slots FROM autopilot_state WHERE project_id = ?")
-            .bind(project_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if let Some(Some(limit)) = project_override {
-        return Ok(limit.max(1));
+    let project_override: Option<(Option<i64>, String)> = sqlx::query_as(
+        "SELECT max_concurrent_slots, max_concurrent_slots_mode FROM autopilot_state
+         WHERE project_id = ?",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((Some(limit), mode)) = project_override {
+        return Ok(in_mode(
+            &capacity_auto::project_key(project_id),
+            &mode,
+            limit.max(1),
+        ));
     }
-    let global: Option<Option<i64>> =
-        sqlx::query_scalar("SELECT max_concurrent_slots FROM autopilot_global LIMIT 1")
-            .fetch_optional(&mut *conn)
-            .await?;
-    Ok(global.flatten().unwrap_or(UNREADABLE_CEILING).max(1))
+    let global: Option<(Option<i64>, String)> = sqlx::query_as(
+        "SELECT max_concurrent_slots, max_concurrent_slots_mode FROM autopilot_global LIMIT 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(limit_in_mode(global, capacity_auto::SLOTS))
+}
+
+/// A configured number in its mode: `auto` floats it up from the configured floor
+/// (`capacity_auto`); `fixed` keeps it.
+fn in_mode(key: &str, mode: &str, fixed: i64) -> i64 {
+    if mode == "auto" {
+        capacity_auto::effective(key, fixed)
+    } else {
+        fixed
+    }
+}
+
+/// An unreadable number stays `UNREADABLE_CEILING`, whatever its mode.
+fn limit_in_mode(row: Option<(Option<i64>, String)>, key: &str) -> i64 {
+    match row {
+        Some((Some(limit), mode)) => in_mode(key, &mode, limit.max(1)),
+        _ => UNREADABLE_CEILING,
+    }
 }
 
 /// The ceiling across every project at once, so N projects cannot saturate the machine together.
@@ -97,11 +123,12 @@ pub async fn house_limit(pool: &SqlitePool) -> sqlx::Result<i64> {
 }
 
 async fn house_limit_on(conn: &mut SqliteConnection) -> sqlx::Result<i64> {
-    let global: Option<Option<i64>> =
-        sqlx::query_scalar("SELECT max_concurrent_total FROM autopilot_global LIMIT 1")
-            .fetch_optional(&mut *conn)
-            .await?;
-    Ok(global.flatten().unwrap_or(UNREADABLE_CEILING).max(1))
+    let global: Option<(Option<i64>, String)> = sqlx::query_as(
+        "SELECT max_concurrent_total, max_concurrent_total_mode FROM autopilot_global LIMIT 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(limit_in_mode(global, capacity_auto::TOTAL))
 }
 
 /// How many slots are held right now, everywhere.

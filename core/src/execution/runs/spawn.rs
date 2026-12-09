@@ -414,6 +414,9 @@ pub(super) fn spawn_run(
             // previous attempt's mirror has nothing left to say; dropped on every exit path.
             let _live_context_fill =
                 mirror_context_fill(&pool, id, std::sync::Arc::clone(&context_fill));
+            // The pair is on the row seconds into the run, not only once it has ended.
+            let _live_given =
+                super::context_given::mirror(&pool, id, std::sync::Arc::clone(&transcript));
             let _watch = crate::tree_job::heartbeat::watch_run(
                 &pool,
                 id,
