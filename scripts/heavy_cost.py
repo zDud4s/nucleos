@@ -451,6 +451,43 @@ def light_entry(light: dict, cls: str) -> dict | None:
     return None
 
 
+LIGHT_TOOL_MAX_DEFAULT = 2
+
+# Static light entries for go/npx verification classes, used only when light.json has no
+# qualifying entry for the class. Measured 2026-12-07 (broker log): go ran median 1 s / p90 10 s
+# but waited p90 976 s; npx vitest/tsc ran median 60 s / p90 146 s but waited p90 2161 s. The
+# learned thresholds refuse them (go test p90 2.5 GB / 190 s, vitest 4.3 GB / 7.5 cores), so
+# mem/cores here are the measured peaks rounded up: `light_fits` then only admits one while the
+# machine really has that room. `go build` is left out: it is build work that writes to disk.
+# (tool, sub) -> (mem_mb, run_s, cores)
+_TOOL_LIGHT: dict[tuple[str, str], tuple[float, float, float]] = {
+    ("go", "test"): (2560.0, 10.0, 1.0),
+    ("go", "vet"): (1024.0, 10.0, 1.0),
+    ("npx", "vitest"): (4608.0, 146.0, 8.0),
+    ("npm", "exec:vitest"): (4608.0, 146.0, 8.0),
+    ("npx", "tsc"): (1536.0, 146.0, 1.5),
+    ("npm", "exec:tsc"): (1536.0, 146.0, 1.5),
+}
+
+
+def light_tool_max() -> int:
+    """Static-fallback (go/npx) light runs allowed at once (NUCLEOS_HEAVY_LIGHT_TOOL_MAX). They
+    have their own cap so a few long vitest runs never take the places python/fmt steps use."""
+    try:
+        return max(0, int(os.environ.get("NUCLEOS_HEAVY_LIGHT_TOOL_MAX", "").strip()))
+    except ValueError:
+        return LIGHT_TOOL_MAX_DEFAULT
+
+
+def tool_light_entry(cls: str) -> dict | None:
+    """The static light entry of a go/npx class, or None (cargo and everything else)."""
+    parts = str(cls).split("|")
+    v = _TOOL_LIGHT.get((parts[0], parts[1] if len(parts) > 1 else "-"))
+    if v is None:
+        return None
+    return {"n": 0, "mem_mb": v[0], "run_s": v[1], "cores": v[2], "light": True}
+
+
 def light_fits(entry: dict, p: dict, margin: float | None = None) -> tuple[bool, dict]:
     """Room for one light run now: its memory plus a margin is available, and the CPUs
     already busy leave it its cores with one to spare."""
