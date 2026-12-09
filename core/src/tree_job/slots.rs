@@ -270,19 +270,51 @@ pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
     slot_candidates(manifest).len()
 }
 
+/// The [`slot_candidates`] of `manifest` that really [consume capacity](consumes_capacity). Every
+/// project-wide count (`max_live_branches_global`, `max_live_vip`, `max_live_leaves`) sums this.
+pub(crate) async fn consuming_leaves(pool: &sqlx::SqlitePool, manifest: &Manifest) -> usize {
+    let mut live = 0;
+    for branch in slot_candidates(manifest) {
+        if consumes_capacity(pool, branch).await {
+            live += 1;
+        }
+    }
+    live
+}
+
 /// Whether a candidate leaf really consumes build/test capacity: its node has a live run, or a gate
 /// ticket of it is still in flight. A leaf in an active state with neither (its run ended and
 /// nothing relaunched it yet, e.g. after the run-rate cap refused a relaunch) takes no global slot,
 /// else a stuck tree would starve every other start. A leaf with no node yet is mid-open and
-/// counts; a storage error counts as nothing, as the cap is a throttle.
+/// counts, unless its slot reservation is older than [`RESERVATION_MINUTES`] (a start that died
+/// before binding its node); a storage error counts as nothing, as the cap is a throttle.
 async fn consumes_capacity(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
     let Some(node_id) = branch.node_id.as_deref() else {
-        return true;
+        return !reservation_expired(branch);
     };
     node_has_live_run(pool, node_id).await || gate_in_flight(pool, branch).await
 }
 
-/// Whether the current run of work node `node_id` is live (`running`, `awaiting_approval` or `queued`).
+/// Whether `branch` carries a slot reservation older than [`RESERVATION_MINUTES`]. A branch with no
+/// readable reservation has not expired (the manifest predates the key).
+fn reservation_expired(branch: &Branch) -> bool {
+    branch
+        .extra
+        .get(SLOT_RESERVED_KEY)
+        .and_then(Value::as_str)
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .is_some_and(|at| {
+            chrono::Utc::now().signed_duration_since(at)
+                >= chrono::Duration::minutes(RESERVATION_MINUTES)
+        })
+}
+
+/// How long a `queued` run counts as live. Startup recovery leaves `queued` rows alone, so a run
+/// whose spawn died with the daemon would otherwise hold its leaf's slot for ever.
+const QUEUED_RUN_GRACE_MINUTES: i64 = 30;
+
+/// Whether the current run of work node `node_id` is live: `running`, `awaiting_approval`, or
+/// `queued` for less than [`QUEUED_RUN_GRACE_MINUTES`] (an unreadable creation time counts).
 async fn node_has_live_run(pool: &sqlx::SqlitePool, node_id: &str) -> bool {
     let run_id: Option<String> =
         sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ? AND run_id IS NOT NULL")
@@ -294,18 +326,33 @@ async fn node_has_live_run(pool: &sqlx::SqlitePool, node_id: &str) -> bool {
     let Some(run_id) = run_id.and_then(|text| text.parse::<i64>().ok()) else {
         return false;
     };
-    let status: Option<String> = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?")
-        .bind(run_id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten();
-    status.is_some_and(|status| status == "queued" || LIVE_RUN_STATUSES.contains(&status.as_str()))
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT status, created_at FROM runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some((status, created_at)) = row else {
+        return false;
+    };
+    if status == "queued" {
+        return !created_at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| {
+                chrono::Utc::now().signed_duration_since(at)
+                    >= chrono::Duration::minutes(QUEUED_RUN_GRACE_MINUTES)
+            });
+    }
+    LIVE_RUN_STATUSES.contains(&status.as_str())
 }
 
-/// Whether any verify ticket the branch's gate holds exists, is not done yet and has begun: a
-/// ticket whose units are all still queued in the broker runs nothing, so it holds no slot (it
-/// may queue for hours and would fill the cap while nothing starts).
+/// Whether any verify ticket the branch's gate holds exists, is not done yet and has a unit
+/// running: a ticket whose units are all still queued in the broker runs nothing, so it holds no
+/// slot (it may queue for hours and would fill the cap while nothing starts), and neither does one
+/// with nothing queued or running (its units vanished or were never planned), which no run would
+/// ever finish.
 async fn gate_in_flight(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
     for key in super::gate::TICKET_KEYS {
         let Some(id) = branch
@@ -319,7 +366,7 @@ async fn gate_in_flight(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
         // Read-only: classifying would let a mere count inherit results.
         if let Ok(Some((ticket, _))) = crate::verify::read_ticket_with(pool, None, id, false).await
             && !ticket.done
-            && !(ticket.progress.queued > 0 && ticket.progress.running.is_empty())
+            && !ticket.progress.running.is_empty()
         {
             return true;
         }
@@ -389,11 +436,7 @@ async fn project_live_scoped(pool: &sqlx::SqlitePool, project_root: &str, only_v
         .filter(|job| normalize_root(&job.manifest.project_root) == wanted)
         .filter(|job| !only_vip || is_vip(&job.manifest))
     {
-        for branch in slot_candidates(&job.manifest) {
-            if consumes_capacity(pool, branch).await {
-                live += 1;
-            }
-        }
+        live += consuming_leaves(pool, &job.manifest).await;
     }
     live
 }
