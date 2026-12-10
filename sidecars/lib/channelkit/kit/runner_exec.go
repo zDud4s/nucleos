@@ -79,8 +79,16 @@ func (r *Runner) execute(ctx context.Context, a contract.Action) (refs []string,
 }
 
 // dispatch hands a to the adapter: create_topic goes to its TopicCreator (the new
-// thread id is the only platform ref), everything else to Execute.
+// thread id is the only platform ref), rename_topic to its TopicRenamer (no refs),
+// everything else to Execute.
 func dispatch(ctx context.Context, ad Adapter, a contract.Action) ([]string, error) {
+	if rt, ok := a.(contract.RenameTopic); ok {
+		renamer, ok := ad.(TopicRenamer)
+		if !ok {
+			return nil, Permanent(ReasonUnsupportedCapability)
+		}
+		return nil, renamer.RenameTopic(ctx, rt.Conversation, rt.ThreadID, rt.Name)
+	}
 	ct, ok := a.(contract.CreateTopic)
 	if !ok {
 		return ad.Execute(ctx, a)
