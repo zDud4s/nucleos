@@ -30,6 +30,8 @@ func (f *fakeSendBot) AnswerCallbackQueryCtx(context.Context, string, string) er
 
 func (f *fakeSendBot) CreateForumTopic(context.Context, int64, string) (int64, error) { return 42, nil }
 
+func (f *fakeSendBot) EditForumTopic(context.Context, int64, int64, string) error { return nil }
+
 type editCall struct {
 	chatID, messageID int64
 	text, parseMode   string
