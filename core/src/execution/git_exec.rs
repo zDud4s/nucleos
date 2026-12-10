@@ -2989,6 +2989,51 @@ integration_steps:
         assert!(path.join("feature.txt").exists());
     }
 
+    /// An empty directory where the postgate tree belongs is the leftover of an interrupted removal;
+    /// it is replaced by a working worktree instead of blocking every gate.
+    #[tokio::test]
+    async fn an_empty_orphan_directory_is_replaced_by_the_postgate_worktree() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (_container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-pgorphan-");
+        let roots = space_free_tempdir("nucleos-gitexec-pgorphan-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        let master = sha_of(&repo, "master");
+
+        let orphan = crate::verify::postgate::postgate_worktree(&repo);
+        std::fs::create_dir_all(&orphan).expect("an empty orphan directory");
+
+        let path = prepare_postgate_worktree(&repo, &master, deadline())
+            .await
+            .expect("an empty orphan directory must not block the postgate worktree");
+        assert_eq!(path, orphan);
+        assert!(path.join(".git").is_file(), "a linked worktree was created");
+        assert_eq!(sha_of(&path, "HEAD"), master);
+    }
+
+    /// The data-loss guard stays: a non-empty directory that is not a worktree is refused untouched.
+    #[tokio::test]
+    async fn a_non_empty_plain_directory_is_still_refused_for_the_postgate_worktree() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (_container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-pgplain-");
+        let roots = space_free_tempdir("nucleos-gitexec-pgplain-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        let master = sha_of(&repo, "master");
+
+        let plain = crate::verify::postgate::postgate_worktree(&repo);
+        std::fs::create_dir_all(&plain).expect("a plain directory");
+        std::fs::write(plain.join("keep.txt"), "not ours\n").expect("write");
+
+        let error = prepare_postgate_worktree(&repo, &master, deadline())
+            .await
+            .expect_err("a non-empty directory that is not a worktree must be refused");
+        assert!(error.contains("is not a git worktree"), "got: {error}");
+        assert_eq!(
+            std::fs::read_to_string(plain.join("keep.txt")).expect("read"),
+            "not ours\n",
+            "the refused directory is left untouched"
+        );
+    }
+
     /// The proof tree of `verify::probe` is its own directory, apart from the post-merge gate's.
     #[tokio::test]
     async fn the_probe_worktree_is_its_own_directory_and_moves_to_the_sha() {
@@ -3161,6 +3206,8 @@ integration_steps:
         let _env = WorktreeRootEnv::set(&roots);
         let integration = integration_worktree(&repo);
         std::fs::create_dir_all(&integration).expect("a directory that is not a worktree");
+        // Not empty: an empty directory is an orphan and is replaced, not refused.
+        std::fs::write(integration.join("keep.txt"), "not ours\n").expect("write");
 
         let outcome = compute_merge(&repo, "feat/x", "master", deadline())
             .await
