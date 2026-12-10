@@ -244,8 +244,9 @@ def test_a_red_step_keeps_its_full_log() -> None:
         text = Path(match.group(1).strip()).read_text(encoding="utf-8")
         assert "noisy line 1\n" in text and "noisy line 500\n" in text, text[:200]
         assert "noisy's own verdict" in text
-        logs = list((Path(tmp) / "dev" / "scratch" / "gate-logs").glob("*.log"))
-        assert len(logs) == 3, logs
+        root = Path(tmp) / "dev" / "scratch" / "gate-logs"
+        green, red = list(root.glob("*.log")), list((root / "failed").glob("*.log"))
+        assert (len(green), len(red)) == (1, 2), (green, red)
 
 
 def test_old_logs_are_pruned_to_forty() -> None:
@@ -256,6 +257,24 @@ def test_old_logs_are_pruned_to_forty() -> None:
             (logs / f"2000010100{i:04d}Z-1-old.log").write_text("x")
         drive('run "fake: fine" . true', Path(tmp))
         assert len(list(logs.glob("*.log"))) == 40
+
+
+def test_green_logs_never_rotate_a_red_one_away_and_red_ones_are_bounded_too() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        failed = Path(tmp) / "dev" / "scratch" / "gate-logs" / "failed"
+        failed.mkdir(parents=True)
+        (failed / "20000101000000Z-1-old.log").write_text("the diagnostic")
+        for i in range(60):
+            (failed.parent / f"2001010100{i:04d}Z-1-old.log").write_text("x")
+        drive('run "fake: fine" . true', Path(tmp))
+        assert (failed / "20000101000000Z-1-old.log").read_text() == "the diagnostic"
+    with tempfile.TemporaryDirectory() as tmp:
+        failed = Path(tmp) / "dev" / "scratch" / "gate-logs" / "failed"
+        failed.mkdir(parents=True)
+        for i in range(60):
+            (failed / f"2000010100{i:04d}Z-1-old.log").write_text("x")
+        drive('run "fake: red" . false', Path(tmp))
+        assert len(list(failed.glob("*.log"))) == 40
 
 
 def test_a_broker_queue_timeout_exits_75_unless_a_step_really_failed() -> None:
@@ -438,6 +457,101 @@ def test_any_other_nextest_red_is_not_retried() -> None:
     assert (status, calls) == (0, 1), (status, calls, output[-2000:])
 
 
+COULD_NOT = "error: could not compile `nucleos-core` (lib)\n"
+SCCACHE = ("   Compiling nucleos-core v0.1.0\n"
+           "sccache: error: failed to execute compile\n"
+           "sccache: caused by: error reading compile response from server\n"
+           "sccache: caused by: Failed to read response header\n"
+           "sccache: caused by: An existing connection was forcibly closed by the remote host. (os error 10054)\n"
+           + COULD_NOT +
+           "\nCaused by:\n  process didn't exit successfully: `sccache.exe rustc " + "--cfg x " * 60 +
+           "` (exit code: 254)\n"
+           "warning: build failed, waiting for other jobs to finish...\n"
+           "error: command `cargo.exe test --no-run` exited with code 101\n")
+RUSTC = ("error[E0432]: unresolved import `crate::gone`\n"
+         " --> core/src/lib.rs:3:5\n"
+         "  |\n"
+         "3 | use crate::gone;\n"
+         "\n")
+FILLER = "".join(f"   Compiling filler{i} v1.0.0\n" for i in range(40))
+
+
+def test_a_compile_failure_carries_its_diagnostic_above_the_untouched_tail() -> None:
+    long_error = "error: second problem " + "z" * 300 + "\n --> core/src/b.rs:1:1\n\n"
+    text = RUSTC + long_error + "error: third problem\n\n" + FILLER + COULD_NOT + "the last line\n"
+    status, output, calls = drive_step("core: invariants", [(101, text), (0, "must not run\n")])
+    assert (status, calls) == (1, 1), (status, calls, output[-3000:])
+    evidence = summary_blocks(output)["core: invariants"]
+    assert evidence[0] == "error[E0432]: unresolved import `crate::gone`", evidence
+    assert " --> core/src/lib.rs:3:5" in evidence, evidence
+    assert any(line.startswith("error: second problem") for line in evidence), evidence
+    assert "error: third problem" not in evidence, evidence
+    # The tail is all still there, after the diagnostic.
+    assert evidence[-1] == "the last line" and "   Compiling filler39 v1.0.0" in evidence, evidence
+    assert sum(len(line) + 7 for line in evidence) <= 1500, evidence
+
+    # The sccache lines are found far above the tail too, and cargo's very long line is cut.
+    status, output, _ = drive_step("fake: cargo", [(101, SCCACHE + FILLER)])
+    evidence = summary_blocks(output)["fake: cargo"]
+    assert "sccache: caused by: error reading compile response from server" in evidence, evidence
+    assert all(len(line) <= 200 for line in evidence), evidence
+    assert sum(len(line) + 7 for line in evidence) <= 1500, evidence
+
+
+def test_only_the_first_compile_failure_gets_a_diagnostic_so_the_summary_stays_small() -> None:
+    body = "".join(f"error: problem {i} " + "q" * 300 + "\n\n" for i in range(5)) + FILLER + COULD_NOT
+    steps = "broken() { cat body; return 101; }\n" + "".join(
+        f'run "fake: {name}" . broken\n' for name in ("one", "two", "three"))
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "body").write_bytes(body.encode())
+        status, output = drive(steps, Path(tmp))
+    assert status == 1, (status, output[-2000:])
+    blocks = summary_blocks(output)
+    assert blocks["fake: one"][0].startswith("error: problem 0 "), blocks
+    for name in ("fake: two", "fake: three"):
+        assert not any(line.startswith("error: problem") for line in blocks[name]), blocks[name]
+    summary = output.split("\ngates FAILED:\n", 1)[1]
+    assert len(summary.encode()) < TAIL, len(summary.encode())
+
+
+def test_an_sccache_failure_alone_is_retried_once_and_the_retry_decides() -> None:
+    red = (101, SCCACHE)
+    for label in ("core: clippy", "core: invariants", "core: test"):
+        status, output, calls = drive_step(label, [red, (0, "suite passed\n")])
+        assert (status, calls) == (0, 2), (label, status, calls, output[-3000:])
+        assert "\nretry " + label + ": " in output and "this verdict is from a retry" in output, output[-1000:]
+        assert output.count("full log: ") == 1, "the first run's log is kept"
+    status, output, calls = drive_step("core: test", [red, red, (0, "must not run\n")])
+    assert (status, calls) == (1, 2), (status, calls, output[-2000:])
+    status, output, calls = drive_step("core: test", [red, (75, "queue timeout\n")])
+    assert (status, calls) == (75, 2), (status, calls, output[-2000:])
+
+
+def test_a_real_compile_error_is_never_retried() -> None:
+    cases = {
+        "a rustc error code beside sccache's": ("core: test", 101, RUSTC + SCCACHE),
+        "an error with no code": ("core: clippy", 101, "error: unused variable: `x`\n --> a.rs:1:1\n" + SCCACHE),
+        "a short-format error": ("core: test", 101, "core/src/a.rs:1:1: error: bad\n" + SCCACHE),
+        "previous errors": ("core: test", 101, SCCACHE + COULD_NOT.strip() + " due to 1 previous error\n"),
+        "no sccache error": ("core: test", 101, COULD_NOT),
+        "sccache failing for another reason": (
+            "core: test", 101, "sccache: error: failed to execute compile\n"
+            "sccache: caused by: No such file or directory\n" + COULD_NOT),
+        "no compile failure": ("core: test", 101, SCCACHE.replace("could not compile", "did not finish")),
+        "a broker queue timeout": ("core: test", 75, SCCACHE),
+        "a different step": ("shell/src-tauri: test", 101, SCCACHE),
+    }
+    for name, (label, code, text) in cases.items():
+        status, output, calls = drive_step(label, [(code, text), (0, "must not run\n")])
+        assert calls == 1, (name, status, calls, output[-2000:])
+        assert status != 0 and "\nretry " not in output, (name, output[-2000:])
+
+
+test_a_compile_failure_carries_its_diagnostic_above_the_untouched_tail()
+test_only_the_first_compile_failure_gets_a_diagnostic_so_the_summary_stays_small()
+test_an_sccache_failure_alone_is_retried_once_and_the_retry_decides()
+test_a_real_compile_error_is_never_retried()
+test_green_logs_never_rotate_a_red_one_away_and_red_ones_are_bounded_too()
 test_start_timeouts_alone_are_retried_once_and_the_retry_decides()
 test_any_other_red_is_not_retried()
 test_vanished_test_executables_alone_are_retried_once_with_a_diagnosis()
