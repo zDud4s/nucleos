@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::automations::{self, Event};
+use crate::automations::{self, Event, preconditions};
 use crate::config::AutopilotRules;
 use crate::execution::git_exec;
 use crate::verify::postgate::{State, covers_local_targets};
@@ -117,11 +117,14 @@ pub(super) async fn emit_local_green_if_due(
     state: &State,
     rules: &AutopilotRules,
 ) {
-    if rules.release_branch().is_some() || !covers_local_targets(state, rules) {
+    // The settings-only condition is the one the HTTP door refuses automations on.
+    let targets_declared = preconditions::gate_targets_declared(rules);
+    if rules.release_branch().is_some() || !targets_declared || !covers_local_targets(state, rules)
+    {
         // The guard above decides; the pure function only names which precondition failed.
         let reason = local_green_precondition(
             rules.release_branch().is_some(),
-            rules.gate_targets.is_some(),
+            targets_declared,
             state.green_targets.as_deref(),
             &rules.local_targets(),
         )

@@ -116,15 +116,6 @@ def _tokens(segment, posix):
     return _load_classify().shell_tokens(segment, posix)
 
 
-def _owner_wait_max():
-    """The owner's NUCLEOS_HEAVY_WAIT_MAX as a positive int, else None (no cap injected)."""
-    try:
-        n = int(os.environ.get("NUCLEOS_HEAVY_WAIT_MAX", ""))
-    except ValueError:
-        return None
-    return n if n > 0 else None
-
-
 def _deny(reason):
     return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
@@ -218,8 +209,6 @@ def decide(payload, main, broker_ok, py):
             rest = f"{v.run_with} {rest}"
         envelope = f"{env} " if env else ""
         opts = f"--prio {prio} --agent {agent}"
-        if subagent and _owner_wait_max() is not None:
-            opts += f" --wait-max {_owner_wait_max()}"
         call = f"{broker} {opts} -- {rest}"
         # No `& ` call operator: a bare program path runs in PowerShell, and the
         # operator would make the program name non-literal for worktree isolation.

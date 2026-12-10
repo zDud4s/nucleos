@@ -275,6 +275,13 @@ async fn wrap_node(
         }
         (true, _) => Ok(false),
         (false, Some("handoff")) => {
+            // A top node whose only open work is its children waits for them (ticket #796): no
+            // relaunch, and nothing counted against the chain. It is woken here once they settle.
+            if branch.is_some_and(|branch| {
+                super::split_wait::waits_for_children(&job.manifest, &branch.name)
+            }) {
+                return Ok(false);
+            }
             let suffix = handoff.as_deref().map(|path| with_handoff("", path));
             relaunch_or_stop(state, &job.id, node_id, &run_id, &WRAPPED, suffix).await
         }
@@ -834,6 +841,80 @@ mod tests {
 
         assert_eq!(first, 1);
         assert_eq!(launches(&state, NODE, "wrap-42").await, first);
+    }
+
+    /// A building branch topped by `NODE` whose dead run 52 reported `handoff`.
+    async fn handed_off_top_node() -> AppState {
+        let state = state().await;
+        seed_node(&state, Some("building"), "open", NODE, Some(52)).await;
+        seed_run(&state, 52, "interrupted").await;
+        seed_launch(&state, NODE).await;
+        report(&state, NODE, 52, "handoff").await;
+        state
+    }
+
+    async fn edit_manifest(state: &AppState, edit: impl FnOnce(&mut Manifest)) {
+        let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
+        edit(&mut job.manifest);
+        store::update(&state.pool, &job).await.unwrap();
+    }
+
+    fn add_child(manifest: &mut Manifest, child_state: &str) {
+        let mut child = Branch::new("kid", &["core/src/kid/**".to_owned()], "core", None);
+        child.parent = Some("branch".to_owned());
+        child.state = child_state.to_owned();
+        manifest.branches.insert(child.name.clone(), child);
+    }
+
+    #[tokio::test]
+    async fn a_handoff_report_with_a_pending_child_is_not_relaunched_and_spends_no_relaunch() {
+        let state = handed_off_top_node().await;
+        edit_manifest(&state, |manifest| {
+            manifest.extra.insert(
+                "pending_starts".to_owned(),
+                serde_json::json!({ "kid": { "caller": NODE, "parent": "branch" } }),
+            );
+        })
+        .await;
+
+        tick(&state).await;
+        tick(&state).await;
+
+        assert_eq!(all_launches(&state, NODE).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_handoff_report_with_a_building_child_is_not_relaunched_and_spends_no_relaunch() {
+        let state = handed_off_top_node().await;
+        edit_manifest(&state, |manifest| add_child(manifest, "building")).await;
+
+        tick(&state).await;
+        tick(&state).await;
+
+        assert_eq!(all_launches(&state, NODE).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_handoff_report_is_relaunched_once_the_child_is_merged_and_nothing_is_pending() {
+        let state = handed_off_top_node().await;
+        edit_manifest(&state, |manifest| {
+            manifest.extra.insert(
+                "pending_starts".to_owned(),
+                serde_json::json!({ "kid": { "caller": NODE, "parent": "branch" } }),
+            );
+        })
+        .await;
+        tick(&state).await;
+        assert_eq!(all_launches(&state, NODE).await, 0);
+
+        edit_manifest(&state, |manifest| {
+            manifest.extra.remove("pending_starts");
+            add_child(manifest, "merged");
+        })
+        .await;
+        tick(&state).await;
+
+        assert_eq!(launches(&state, NODE, "wrap-52").await, 1);
     }
 
     #[tokio::test]
