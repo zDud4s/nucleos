@@ -215,7 +215,8 @@ Voice is edited under System, Channels. It is off by default because it opens a 
 A resident transcriber or speaker on loopback (`stt_url`, `tts_url`) is preferred over the command form when
 both are set. The command form appends the audio path last for transcription, and for speech it takes text
 on standard input and returns a WAV on standard output. `hints` lists terms said often and heard badly.
-`capture_hotkey` opens the Brain capture box.
+`capture_hotkey` opens the Brain capture box. `transcribe_cmd` is accepted as another name for `stt_command`;
+setting both is an error. Voice messages from the messaging channels use the same transcriber.
 
 ## Project documents
 
