@@ -16,6 +16,7 @@ use super::http::{
     DOCS_LAYER, admission_book, branch_admission, job_lock, live_sizes_gb, tree_limits,
 };
 use super::model::{JOB_TERMINAL_STATE, Manifest};
+use super::pending_order::{Hold, note_hold};
 use super::store::{self, TreeJob};
 use crate::state::AppState;
 use crate::work_nodes;
@@ -320,11 +321,14 @@ async fn retry_pending_start(
             // Disk, slot or project cap: each clears by itself later, so the record stays for the
             // next sweep, and the records queued behind it stay too: dropping it for a missing
             // slot would strand the whole subtree behind it.
+            let refusal = json!(admission.reasons);
+            note_hold(pool, &job.id, name, Hold::Capacity(&refusal)).await;
             return Ok(Replay::Refused);
         }
     }
     // The slot goes to the oldest start of the project that can take it: this one waits.
     if super::pending_order::older_takes_the_slot(pool, job, name, record).await {
+        note_hold(pool, &job.id, name, Hold::Order).await;
         return Ok(Replay::Refused);
     }
     let body = match super::branch_start::start_pending_status(state, &job.id, name, record).await {
@@ -347,7 +351,11 @@ async fn retry_pending_start(
             set_waits_for_base(pool, &job.id, name, base).await?;
             return Ok(Replay::Settled);
         }
-        return Ok(queued_replay(&body));
+        let replay = queued_replay(&body);
+        if replay == Replay::Refused {
+            note_hold(pool, &job.id, name, Hold::Capacity(&body["reason"])).await;
+        }
+        return Ok(replay);
     }
 
     // A record with a decision goes on to answer it, whatever it also waited for.
