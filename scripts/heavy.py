@@ -91,6 +91,7 @@ TerminateProcess.
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import os
@@ -5711,11 +5712,13 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         stop = mark_started(held)
         if stop is not None:
             return stop
+        tail = OutputTail()
         try:
-            code, stats = run_child(argv, env, None)
+            code, stats = run_child(argv, env, None, tap=tail.feed)
         except OSError as exc2:
             code, stats = _spawn_failed(argv, exc2), _new_stats()
-        append_log({
+            tail = None
+        fallback_row = {
             "v": LOG_VERSION, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "token": had_token, "nested": nested, "in_held": in_held,
             "end": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -5724,7 +5727,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             "run_s": round(time.time() - t_start, 3), "compiled": stats["compiled"],
             "fp_hit": False, "fp_miss": False, "exit": code,
             "argv0": argv[0], "argv": _log_argv(argv), "broker_error": f"{type(exc).__name__}: {exc}",
-        }, _safe_state_dir())
+        }
+        _tail_save(tail, _safe_state_dir(), fallback_row)
+        append_log(fallback_row, _safe_state_dir())
         return code
 
     stop = mark_started(held)  # admitted: the unit's warm dir is in use from here on
@@ -5765,15 +5770,18 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         if env is not None and (_is_cargo(argv) or kind == "cargo"):
             ensure_sccache_server(env)  # before the child, so it is not born inside `job`
         sc_before = sccache_counters(env) if env is not None and _is_cargo(argv) else None
+        tail = OutputTail()
         code, stats = run_child(run_argv, env, job, low=warm,
                                 progress=directory / "progress" / str(os.getpid()),
                                 yield_check=yield_check, on_test_phase=on_test_phase,
-                                tap=row_tap, facts=facts,
+                                tap=_join_taps(row_tap, tail.feed),
+                                facts=facts,
                                 held_dir=directory if own_held else None,
                                 held_extra=held_extra)
     except OSError as exc:
         code, stats = _spawn_failed(argv, exc), _new_stats()
         row["broker_error"] = f"spawn: {exc}"
+        tail = None  # the command never ran: there is no output to keep
     except BaseException:
         _release_all(directory, lock_hash, holding, lease)
         raise
@@ -5832,6 +5840,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             _record_fingerprint(directory, fp, root, code, stats)
     except Exception as exc:  # a full disk must never change the job's exit code
         sys.stderr.write(f"heavy: could not record the fingerprint: {exc}\n")
+    _tail_save(tail, directory, row)
     append_log(row, directory)
     if rec.get("dedup_key") and not (stalled or preempted or pressure):
         _dedup_publish(directory, rec, arrival_q, code)
@@ -5888,6 +5897,93 @@ def _join_taps(*taps):
         for t in taps:
             t(seg)
     return both
+
+
+# The end of each job's output, kept in `<state dir>/tails/` where it can be read after the job
+# is gone; the job's log.jsonl row names the file.
+TAIL_DIR_NAME = "tails"
+TAIL_MAX_LINES = 200
+TAIL_MAX_BYTES = 64 * 1024
+TAIL_KEEP_FILES = 200
+TAIL_KEEP_S = 7 * 86400.0
+
+
+class OutputTail:
+    """The last TAIL_MAX_LINES output segments, never more than TAIL_MAX_BYTES of them."""
+
+    def __init__(self) -> None:
+        self._lines: collections.deque[bytes] = collections.deque()
+        self._size = 0
+        self._lock = threading.Lock()  # stdout and stderr are pumped by two threads
+
+    def feed(self, seg: bytes) -> None:
+        """One segment of either stream, terminator included. A segment ending in a lone `\\r`
+        is a progress bar redraw, about to be overwritten: keeping them would push the real
+        lines out."""
+        if seg.endswith(b"\r"):
+            return
+        seg = seg[-TAIL_MAX_BYTES:]  # one huge line keeps only its end
+        with self._lock:
+            self._lines.append(seg)
+            self._size += len(seg)
+            while len(self._lines) > TAIL_MAX_LINES or self._size > TAIL_MAX_BYTES:
+                self._size -= len(self._lines.popleft())
+
+    def data(self) -> bytes:
+        with self._lock:
+            return b"".join(self._lines)
+
+    def save(self, directory) -> str | None:
+        """Write the tail to a new file under `directory`/tails and prune the older ones.
+        Returns the file's path, or None when it could not be written."""
+        tails = Path(directory).absolute() / TAIL_DIR_NAME
+        # The pid tells concurrent jobs apart; the random part, a reused pid within a second.
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{os.urandom(4).hex()}.log"
+        path = tails / name
+        try:
+            tails.mkdir(parents=True, exist_ok=True)
+            with open(path, "xb") as f:
+                f.write(self.data())
+        except OSError:
+            return None
+        _prune_tails(tails, keep=path)
+        return str(path)
+
+
+def _prune_tails(tails: Path, keep: Path) -> None:
+    """Remove tail files older than TAIL_KEEP_S, then the oldest beyond TAIL_KEEP_FILES. `keep`
+    (the file just written) counts towards the limit and is never removed."""
+    found: list[tuple[float, Path]] = []
+    try:
+        for f in tails.glob("*.log"):
+            if f.name == keep.name:
+                continue
+            try:
+                found.append((f.stat().st_mtime, f))
+            except OSError:
+                pass  # another broker pruned it first
+    except OSError:
+        return
+    found.sort(reverse=True)  # newest first
+    now = time.time()
+    for i, (mtime, f) in enumerate(found):
+        if i >= TAIL_KEEP_FILES - 1 or now - mtime > TAIL_KEEP_S:
+            try:
+                f.unlink()
+            except OSError:
+                pass  # already gone, or open in a reader
+
+
+def _tail_save(tail: OutputTail | None, directory: Path, row: dict) -> None:
+    """Write the tail and note its path in the job's log row; never changes the job's outcome."""
+    if tail is None:
+        return
+    try:
+        path = tail.save(directory)
+        if path:
+            row["output_tail"] = path
+    except Exception:
+        pass
 
 
 def _cache_hit(plan, argv: list[str], opts: dict) -> int:
