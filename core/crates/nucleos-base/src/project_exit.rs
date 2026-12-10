@@ -725,7 +725,7 @@ fn too_big_beside(root: &Path, homes: impl IntoIterator<Item = String>) -> bool 
         .components()
         .filter(|part| matches!(part, Component::Normal(_)))
         .count();
-    if normal < 2 {
+    if normal < 2 || macos_system_folder(root) {
         return true;
     }
     // The home directory, and everything it is inside: `C:/Users` is the one that gets missed, and
@@ -740,6 +740,41 @@ fn too_big_beside(root: &Path, homes: impl IntoIterator<Item = String>) -> bool 
         }
     }
     false
+}
+
+/// PURE (no file system): the macOS folders two components deep that hold far more than a project.
+///
+/// Refused: a whole mounted disk (`/Volumes/<name>`), `/Users/Shared`, `/Applications` and anything
+/// inside it (an installed app, never a project), and anything under `/System`. Matched on path
+/// components and case-insensitively, as the default macOS volume is; a `/`-rooted path holding
+/// `..` is refused too, since its depth says nothing. Applied on every OS: these
+/// names only match a path rooted at `/` with no drive prefix, which Windows refuses as relative
+/// already, and on Linux a refusal there costs one sentence, never a disk.
+fn macos_system_folder(root: &Path) -> bool {
+    use std::path::Component;
+
+    let mut components = root.components();
+    if components.next() != Some(Component::RootDir) {
+        return false;
+    }
+    let mut names = Vec::new();
+    for part in components {
+        match part {
+            Component::Normal(name) => names.push(name.to_str().unwrap_or_default()),
+            // `..` makes the depth meaningless (`/Volumes/Disk/x/..` is the disk): refuse.
+            _ => return true,
+        }
+    }
+    let is = |index: usize, expected: &str| {
+        names
+            .get(index)
+            .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+    };
+    let depth = names.len();
+    (is(0, "Volumes") && depth <= 2)
+        || (is(0, "Users") && is(1, "Shared") && depth <= 2)
+        || is(0, "Applications")
+        || is(0, "System")
 }
 
 /// Whether this project's folder may be deleted, and why not when it may not.
@@ -2418,6 +2453,50 @@ mod tests {
         assert!(too_big_beside(Path::new("/home/someone"), home()));
         assert!(too_big_beside(Path::new("/home"), home()));
         assert!(!too_big_beside(Path::new("/home/someone/repos"), home()));
+    }
+
+    /// A whole external disk, the shared account folder, installed apps and the system: refused by
+    /// component matching alone, so this runs on every OS (`/x` parses as root + names on Windows).
+    #[test]
+    fn macos_disks_shared_apps_and_system_folders_are_never_deleted() {
+        for refused in [
+            "/Volumes/Backup",
+            "/volumes/backup",
+            "/Users/Shared",
+            "/Applications",
+            "/Applications/Xcode.app",
+            "/Applications/Tools/thing",
+            "/System",
+            "/System/Library",
+            "/System/Volumes/Data/x",
+            "/Volumes/Backup/work/..",
+        ] {
+            assert!(macos_system_folder(Path::new(refused)), "{refused}");
+        }
+        for allowed in [
+            "/Volumes/Backup/work",
+            "/Users/Shared/work",
+            "/Users/me/repos/alpha",
+            "/opt/Applications/x",
+            "C:/System/x",
+            "repos/System",
+        ] {
+            assert!(!macos_system_folder(Path::new(allowed)), "{allowed}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn too_big_beside_refuses_the_macos_folders_and_keeps_projects_inside_a_disk() {
+        let nowhere = || Vec::<String>::new();
+        assert!(too_big_beside(Path::new("/Volumes/Backup"), nowhere()));
+        assert!(too_big_beside(Path::new("/Users/Shared"), nowhere()));
+        assert!(too_big_beside(Path::new("/Applications/X"), nowhere()));
+        assert!(too_big_beside(Path::new("/System/Library"), nowhere()));
+        assert!(!too_big_beside(
+            Path::new("/Volumes/Backup/alpha"),
+            nowhere()
+        ));
     }
 
     /// A monorepo and one of its own packages, both on the roster: deleting the outer folder would

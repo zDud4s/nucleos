@@ -22,6 +22,55 @@ pub(super) fn escalated(reason: String, result: &CommandResult) -> Outcome {
     }
 }
 
+/// A conflicted merge INTO a branch a run's own worktree has checked out is staged in that worktree.
+///
+/// `compute_merge` conflicts in the integration worktree and aborts, so the asker would be left with
+/// nothing to resolve (and a resolver would be started beside it). When `worktree` is a linked
+/// worktree standing on `target` — never the project's main checkout — the same merge is repeated
+/// there and left STAGED, and the row ends `Blocked` rather than `Escalated`: the asker resolves and
+/// commits, and no resolution agent is started for it. Anything else, or a merge that cannot be
+/// staged there (a dirty tree, a refusal), returns `outcome` untouched.
+pub(super) async fn stage_conflict_in_own_worktree(
+    project_root: &Path,
+    worktree: &Path,
+    source: &str,
+    target: &str,
+    outcome: Outcome,
+    deadline: std::time::Instant,
+) -> Outcome {
+    let Outcome::Escalated {
+        exit_code,
+        output_tail,
+        ..
+    } = &outcome
+    else {
+        return outcome;
+    };
+    let (Ok(own), Ok(main)) = (
+        toplevel(worktree, deadline).await,
+        toplevel(project_root, deadline).await,
+    ) else {
+        return outcome;
+    };
+    if own == main || current_branch(&own, deadline).await.ok().as_deref() != Some(target) {
+        return outcome;
+    }
+    match crate::execution::worktree::catch_up(&own, source).await {
+        Ok(crate::execution::worktree::CatchUp::Conflicted) => Outcome::Blocked {
+            reason: format!(
+                "merging {source} into {target} conflicts, and the merge has been left STAGED in                  your worktree: the conflict markers are in the files and MERGE_HEAD is set.                  Resolve the conflicted files and commit; do not run `git merge`, `git merge                  --abort` or `git rebase`."
+            ),
+            output_tail: format!(
+                "{output_tail}
+(exit code {})",
+                exit_code.map_or_else(|| "unknown".to_owned(), |code| code.to_string())
+            ),
+        },
+        // Merged cleanly here after all, or could not be staged: the queue's own verdict stands.
+        _ => outcome,
+    }
+}
+
 /// Ensures the integration worktree exists and is clean, and returns its path.
 ///
 /// Resetting is safe here because the directory is the daemon's own: always detached, never edited.

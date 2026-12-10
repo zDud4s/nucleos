@@ -21,6 +21,7 @@ mod discard;
 mod executor;
 #[cfg(any(test, feature = "testkit"))]
 mod fixture;
+mod map_claims;
 mod ops;
 mod publish;
 mod repo;
@@ -36,6 +37,7 @@ pub use self::changed::*;
 use self::clean_move::*;
 pub use self::compute::*;
 pub use self::executor::*;
+use self::map_claims::*;
 use self::ops::*;
 pub use self::publish::*;
 pub use self::repo::*;
@@ -1309,7 +1311,7 @@ integration_steps:
         git_stdout(&repo, &["checkout", "feat/x"]);
         std::fs::write(
             repo.join(crate::tests_map::MAP_FILE),
-            "version: 1\ntests:\n  groups: {}\n",
+            "version: 1\ntests:\n  groups: {}\n  no_test: [seed.txt, feature.txt]\n",
         )
         .expect("write the map");
         git_stdout(&repo, &["add", "-A"]);
@@ -1458,6 +1460,93 @@ integration_steps:
         assert_eq!(rows, 0);
     }
 
+    // ---- every tracked file of a landed tree is claimed by the test map -------------------------
+
+    /// No gate runs, so a refusal can only be the map's claim check.
+    const UNGATED: &str = "gate_command: git rev-parse --verify nao-existe\n";
+
+    /// Commits a map on `master` that leaves `claimed` out of testing and claims nothing else.
+    fn commit_claims_on_master(repo: &Path, claimed: &str) {
+        std::fs::write(
+            repo.join(crate::tests_map::MAP_FILE),
+            format!("version: 1\ntests:\n  groups: {{}}\n  no_test: [{claimed}]\n"),
+        )
+        .expect("write the map");
+        git_stdout(repo, &["add", "-A"]);
+        git_stdout(repo, &["commit", "--no-verify", "-m", "add the map"]);
+    }
+
+    #[tokio::test]
+    async fn a_merge_adding_a_file_the_map_does_not_claim_is_refused() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (_container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-claims-refused-");
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        write_autopilot_rules(UNGATED);
+        commit_claims_on_master(&repo, "seed.txt");
+        let before = sha_of(&repo, "master");
+
+        let outcome = land_with(&repo, None, None, None).await;
+
+        match outcome {
+            Outcome::Failed {
+                reason, exit_code, ..
+            } => {
+                assert!(reason.contains("feature.txt"), "{reason}");
+                assert!(!reason.contains("seed.txt"), "{reason}");
+                assert!(reason.contains("no_test"), "{reason}");
+                assert_eq!(exit_code, None);
+            }
+            other => panic!("an unclaimed file must refuse the merge, got {other:?}"),
+        }
+        assert_eq!(sha_of(&repo, "master"), before, "master moved");
+    }
+
+    #[tokio::test]
+    async fn a_merge_adding_a_claimed_file_lands() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (_container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-claims-claimed-");
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        write_autopilot_rules(UNGATED);
+        commit_claims_on_master(&repo, "seed.txt, feature.txt");
+        let before = sha_of(&repo, "master");
+
+        let outcome = land_with(&repo, None, None, None).await;
+
+        assert!(matches!(outcome, Outcome::Succeeded { .. }), "{outcome:?}");
+        assert_ne!(sha_of(&repo, "master"), before, "nothing was published");
+    }
+
+    #[tokio::test]
+    async fn a_merge_adding_no_file_ignores_an_unclaimed_file_already_there() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let container = space_free_tempdir("nucleos-gitexec-claims-nonew-");
+        let repo = container.path().join("repo");
+        committed_repo(
+            &repo,
+            &RepoSpec {
+                branch: Some("master"),
+                autocrlf_false: true,
+            },
+        );
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        write_autopilot_rules(UNGATED);
+        std::fs::write(repo.join("stray.txt"), "nobody claims me\n").expect("write");
+        commit_claims_on_master(&repo, "seed.txt");
+        git_stdout(&repo, &["checkout", "-b", "feat/x"]);
+        std::fs::write(repo.join("seed.txt"), "changed on the branch\n").expect("write");
+        git_stdout(&repo, &["commit", "--no-verify", "-am", "change the seed"]);
+        git_stdout(&repo, &["checkout", "master"]);
+        let before = sha_of(&repo, "master");
+
+        let outcome = land_with(&repo, None, None, None).await;
+
+        assert!(matches!(outcome, Outcome::Succeeded { .. }), "{outcome:?}");
+        assert_ne!(sha_of(&repo, "master"), before, "nothing was published");
+    }
+
     // ---- `gate_before_publish` combined with `gate_after_land` ----------------------------------
     //
     // Every fixture pairs a RED `gate_command` with a GREEN map group (or the reverse), so the
@@ -1474,8 +1563,8 @@ integration_steps:
         std::fs::write(
             repo.join(crate::tests_map::MAP_FILE),
             format!(
-                "version: 1\ntests:\n  groups:\n    feature:\n      paths: [feature.txt]\n      \
-                 check: {group_command}\n      command: {group_command}\n"
+                "version: 1\ntests:\n  no_test: [seed.txt, probe.txt]\n  groups:\n    feature:\n      \
+                 paths: [feature.txt]\n      check: {group_command}\n      command: {group_command}\n"
             ),
         )
         .expect("write the map");
@@ -2200,6 +2289,85 @@ integration_steps:
             std::fs::read_to_string(repo.join("seed.txt")).expect("read"),
             "ours\n",
             "the user's file is byte-identical"
+        );
+    }
+
+    /// A run's merge into the branch its own worktree stands on leaves the conflict STAGED there,
+    /// and ends `Blocked` so no resolver is started beside the asker.
+    #[tokio::test]
+    async fn a_conflicted_merge_into_a_runs_own_branch_is_staged_in_its_worktree() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (_container, repo) = init_contained_repo("nucleos-gitexec-ownconflict-");
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+
+        assert!(git_ok(
+            &repo,
+            &[OsStr::new("branch"), OsStr::new("-M"), OsStr::new("master")]
+        ));
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("checkout"),
+                OsStr::new("-b"),
+                OsStr::new("feat/x")
+            ]
+        ));
+        std::fs::write(repo.join("seed.txt"), "theirs\n").expect("write");
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("commit"),
+                OsStr::new("-am"),
+                OsStr::new("theirs")
+            ]
+        ));
+        assert!(git_ok(
+            &repo,
+            &[OsStr::new("checkout"), OsStr::new("master")]
+        ));
+        let own = roots.path().join("own");
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-b"),
+                OsStr::new("node/a"),
+                own.as_os_str()
+            ]
+        ));
+        std::fs::write(own.join("seed.txt"), "ours\n").expect("write");
+        assert!(git_ok(
+            &own,
+            &[OsStr::new("commit"), OsStr::new("-am"), OsStr::new("ours")]
+        ));
+
+        let escalated = compute_merge(&repo, "feat/x", "node/a", deadline())
+            .await
+            .expect_err("a conflict must not produce a merge commit");
+        let outcome =
+            stage_conflict_in_own_worktree(&repo, &own, "feat/x", "node/a", escalated, deadline())
+                .await;
+
+        assert!(
+            matches!(outcome, Outcome::Blocked { .. }),
+            "a staged conflict is the asker's to resolve: {outcome:?}"
+        );
+        let unmerged = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&own)
+            .args(["ls-files", "--unmerged"])
+            .output()
+            .expect("git");
+        assert!(
+            !unmerged.stdout.is_empty(),
+            "the conflict must be staged in the worktree"
+        );
+        assert!(
+            std::fs::read_to_string(own.join("seed.txt"))
+                .expect("read")
+                .contains("<<<<<<<")
         );
     }
 

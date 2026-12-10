@@ -20,6 +20,15 @@ use super::store::{self, TreeJob};
 use crate::state::AppState;
 use crate::work_nodes;
 
+/// PURE: whether a start is still waiting to be replayed. Its branch may not be in the tree yet.
+pub(crate) fn has_pending_starts(manifest: &Manifest) -> bool {
+    manifest
+        .extra
+        .get("pending_starts")
+        .and_then(Value::as_object)
+        .is_some_and(|pending| !pending.is_empty())
+}
+
 /// Stores a start that there is no room to run now (a slot, the disk, a cap or the account limit)
 /// and answers its caller that it is queued, with the refusal as the reason.
 pub(super) async fn queue_for_room(
@@ -228,7 +237,8 @@ async fn retry_pending_start(
         .get(name)
         .is_none_or(|branch| branch.node_id.is_none());
     if let Some(parent) = record["parent"].as_str().filter(|_| unbound) {
-        match parent_gate(&job.manifest, parent, name) {
+        let waited_alive = super::waits_for::waited_node_alive(pool, &job.manifest, parent).await;
+        match parent_gate(&job.manifest, parent, name, waited_alive) {
             ParentGate::Open => {}
             ParentGate::Waits(parent_state) => {
                 // As for a base: it does not hold the queue back, and it is noted once.
@@ -279,9 +289,14 @@ async fn retry_pending_start(
         // the branch fails with that reason instead of being replayed (and refused) forever. The
         // parent is not reopened: it closed with its own report, and reopening it would rerun
         // work the tree already counted as finished.
-        let parent_waits = record["parent"].as_str().is_some_and(|parent| {
-            super::engine::parent_waits_for_child(&job.manifest, parent, name)
-        });
+        let parent_waits = match record["parent"].as_str() {
+            Some(parent) => {
+                let waited_alive =
+                    super::waits_for::waited_node_alive(pool, &job.manifest, parent).await;
+                super::engine::parent_takes_child(&job.manifest, parent, name, waited_alive)
+            }
+            None => false,
+        };
         if !parent_waits && parent_is_closed(&caller_node.status, caller == job.root_node_id) {
             let reason = format!(
                 "parent node {caller} is already {}; it cannot take new children",
@@ -340,8 +355,8 @@ async fn retry_pending_start(
         // No owner question was ever asked for it: the record is consumed and the start announced.
         drop_pending_start(pool, &job.id, name).await?;
         let line = format!(
-            "{}: branch {name} started automatically, its base is merged",
-            job.goal
+            "{}: branch «{name}» started automatically, its base is merged",
+            super::store::short_name(pool, job).await
         );
         if let Err(error) = crate::feed::append(
             pool,
@@ -358,30 +373,13 @@ async fn retry_pending_start(
         return Ok(Replay::Settled);
     }
 
-    // Start, then answer, then drop the record: a crash between any two repeats safely. A
-    // congestion record never asked anybody, so it answers nothing. Another record with no id may
-    // still have a decision (a crash between the ask and the id): the id is fixed.
-    let congestion = record["congestion"] == json!(true);
-    if !congestion || record["decision_id"].as_str().is_some() {
-        let generation = record["generation"].as_u64().unwrap_or(1);
-        let fallback = super::branch_start::pending_decision_id(&job.id, name, generation);
-        let decision = record["decision_id"].as_str().unwrap_or(&fallback);
-        let text = format!("slot freed: branch {name} admitted automatically");
-        match decisions::answer(pool, decision, &text, "driver").await {
-            // The owner answered first: their answer stays. No row: nothing was ever asked.
-            Ok(_)
-            | Err(
-                decisions::DecisionError::AlreadyDecided(_) | decisions::DecisionError::NotFound(_),
-            ) => {}
-            Err(error) => {
-                tracing::warn!(job = %job.id, decision, %error, "could not answer the pending start's decision");
-            }
-        }
-    }
+    // Start, then answer, then drop the record: a crash between any two repeats safely.
+    let text = format!("slot freed: branch {name} admitted automatically");
+    answer_pending_decision(pool, &job.id, name, record, &text).await;
     drop_pending_start(pool, &job.id, name).await?;
     let line = format!(
-        "{}: branch {name} admitted automatically, a slot freed",
-        job.goal
+        "{}: branch «{name}» admitted automatically, a slot freed",
+        super::store::short_name(pool, job).await
     );
     if let Err(error) = crate::feed::append(
         pool,
@@ -396,6 +394,57 @@ async fn retry_pending_start(
         tracing::warn!(job = %job.id, %error, "could not announce an admitted pending start");
     }
     Ok(Replay::Settled)
+}
+
+/// Answers the decision the record of `name` asked, if any, with `text`. A congestion record never
+/// asked anybody. Another record with no id may still have a decision (a crash between the ask and
+/// the id): the id is fixed.
+async fn answer_pending_decision(
+    pool: &SqlitePool,
+    job_id: &str,
+    name: &str,
+    record: &Value,
+    text: &str,
+) {
+    if record["congestion"] == json!(true) && record["decision_id"].as_str().is_none() {
+        return;
+    }
+    let generation = record["generation"].as_u64().unwrap_or(1);
+    let fallback = super::branch_start::pending_decision_id(job_id, name, generation);
+    let decision = record["decision_id"].as_str().unwrap_or(&fallback);
+    match decisions::answer(pool, decision, text, "driver").await {
+        // The owner answered first: their answer stays. No row: nothing was ever asked.
+        Ok(_)
+        | Err(
+            decisions::DecisionError::AlreadyDecided(_) | decisions::DecisionError::NotFound(_),
+        ) => {}
+        Err(error) => {
+            tracing::warn!(job = job_id, decision, %error, "could not answer the pending start's decision");
+        }
+    }
+}
+
+/// Consumes the record of `name`, if any, after a start the replay did not make: the branch runs,
+/// so nothing is left to replay and its question, if one was asked, is answered.
+pub(super) async fn consume_started(
+    pool: &SqlitePool,
+    job_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    let Some(job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    let Some(record) = job
+        .manifest
+        .extra
+        .get("pending_starts")
+        .and_then(|pending| pending.get(name))
+    else {
+        return Ok(());
+    };
+    let text = format!("branch {name} was started by a direct call");
+    answer_pending_decision(pool, job_id, name, record, &text).await;
+    drop_pending_start(pool, job_id, name).await
 }
 
 /// Makes the record of `name` wait for `base`, under the job's lock.
@@ -426,7 +475,7 @@ async fn set_waits_for_base(
 
 /// What the parent branch of a pending start lets its replay do.
 #[derive(Debug, PartialEq, Eq)]
-enum ParentGate {
+pub(super) enum ParentGate {
     /// Nothing to wait for here: the replay goes on, and the route has the last word.
     Open,
     /// The parent, in this state, takes no child now but can later.
@@ -436,14 +485,21 @@ enum ParentGate {
 }
 
 /// PURE: the gate of the parent branch `parent`. A parked branch resumes, possibly to `queued`,
-/// and a queued one opens; a merged, dropped or missing one never takes a child.
-fn parent_gate(manifest: &Manifest, parent: &str, child: &str) -> ParentGate {
+/// and a queued one opens; a merged, dropped or missing one never takes a child. `waited_alive` is
+/// `waits_for::waited_node_alive` of the parent's waited branch.
+pub(super) fn parent_gate(
+    manifest: &Manifest,
+    parent: &str,
+    child: &str,
+    waited_alive: bool,
+) -> ParentGate {
     let Some(branch) = manifest.branches.get(parent) else {
         return ParentGate::Never(format!("parent branch {parent} is not in this tree"));
     };
     match branch.state.as_str() {
-        // Parked waiting for this very child: the child is what ends the wait, so it starts now.
-        "parked" if super::engine::parent_waits_for_child(manifest, parent, child) => {
+        // Parked waiting for this very child, or for a dead one this child replaces: the child is
+        // what ends the wait, so it starts now (the route points the wait at it).
+        "parked" if super::engine::parent_takes_child(manifest, parent, child, waited_alive) => {
             ParentGate::Open
         }
         "parked" => ParentGate::Waits("parked"),
@@ -714,7 +770,8 @@ async fn fail_pending_start(
         // The owner may have answered first (or nothing was asked): either way the answer stays.
         let _ = decisions::answer(&state.pool, decision, reason, "driver").await;
     }
-    let line = format!("{}: branch {name} could not start, {reason}", job.goal);
+    let tree = super::store::short_name(&state.pool, job).await;
+    let line = format!("{tree}: branch «{name}» could not start, {reason}");
     if let Err(error) = crate::feed::append(
         &state.pool,
         job.project_id.as_deref(),
@@ -1223,9 +1280,21 @@ mod tests {
         assert!(refused.is_empty(), "no refusal is noted: {refused:?}");
     }
 
+    /// Adds `name` under `api` in `state`, with no node bound (a start in flight reads as alive).
+    async fn add_child_of_api(state: &AppState, name: &str, branch_state: &str) {
+        let mut job = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        let mut child = super::super::model::Branch::new(name, &[], "core", None);
+        child.parent = Some("api".to_owned());
+        child.state = branch_state.to_owned();
+        job.manifest.branches.insert(name.to_owned(), child);
+        store::update(&state.pool, &job).await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_pending_start_stays_while_its_parked_parent_waits_for_something_else() {
         let (state, _repo, node) = tree_with_a_pending_child().await;
+        // The waited branch is live: a missing one would be dead, and its replacement let in.
+        add_child_of_api(&state, "some-other-branch", "building").await;
         park_api_waiting_for(&state, &node, "some-other-branch").await;
 
         retry_pending_starts(&state, TREE).await.unwrap();
@@ -1233,6 +1302,28 @@ mod tests {
         let job = store::load(&state.pool, TREE).await.unwrap().unwrap();
         assert!(job.manifest.extra["pending_starts"]["api-x"].is_object());
         assert!(!job.manifest.branches.contains_key("api-x"));
+        assert_eq!(
+            job.manifest.branches["api"].park.as_ref().unwrap()["waits_for"],
+            "some-other-branch"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_replacement_of_a_dead_waited_child_starts_and_takes_over_the_wait() {
+        let (state, _repo, node) = tree_with_a_pending_child().await;
+        add_child_of_api(&state, "api-x-3", "dropped").await;
+        park_api_waiting_for(&state, &node, "api-x-3").await;
+
+        retry_pending_starts(&state, TREE).await.unwrap();
+
+        let job = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        assert!(!job.manifest.extra.contains_key("pending_starts"));
+        let api = &job.manifest.branches["api"];
+        assert_eq!(api.state, "parked");
+        assert_eq!(api.park.as_ref().unwrap()["waits_for"], "api-x");
+        let child = &job.manifest.branches["api-x"];
+        assert_eq!(child.parent.as_deref(), Some("api"));
+        assert!(child.node_id.is_some(), "the replacement has its node");
     }
 
     #[tokio::test]
@@ -1259,7 +1350,7 @@ mod tests {
         for state in ["parked", "queued", "merged", "dropped", "building"] {
             parent.state = state.to_owned();
             manifest.branches.insert("api".to_owned(), parent.clone());
-            let gate = parent_gate(&manifest, "api", "kid");
+            let gate = parent_gate(&manifest, "api", "kid", true);
             match state {
                 "parked" | "queued" => assert_eq!(gate, ParentGate::Waits(state)),
                 "merged" | "dropped" => assert!(matches!(gate, ParentGate::Never(_))),
@@ -1267,8 +1358,35 @@ mod tests {
             }
         }
         assert!(matches!(
-            parent_gate(&manifest, "gone", "kid"),
+            parent_gate(&manifest, "gone", "kid", true),
             ParentGate::Never(_)
         ));
+    }
+
+    #[test]
+    fn a_parked_parent_opens_its_gate_to_the_replacement_of_a_dead_waited_child() {
+        let mut manifest = Manifest::new(TREE, "feat/tree", "Ship it", "C:/repo", &[]);
+        let mut parent = super::super::model::Branch::new("api", &[], "core", None);
+        parent.state = "parked".to_owned();
+        parent.park = Some(json!({"prev_state": "building", "waits_for": "kid-3"}));
+        manifest.branches.insert("api".to_owned(), parent);
+        let mut waited = super::super::model::Branch::new("kid-3", &[], "core", None);
+        waited.state = "building".to_owned();
+        manifest.branches.insert("kid-3".to_owned(), waited);
+        // The waited child itself always passes; another child only once the waited one is dead.
+        assert_eq!(
+            parent_gate(&manifest, "api", "kid-3", true),
+            ParentGate::Open
+        );
+        assert_eq!(
+            parent_gate(&manifest, "api", "kid", true),
+            ParentGate::Waits("parked")
+        );
+        assert_eq!(
+            parent_gate(&manifest, "api", "kid", false),
+            ParentGate::Open
+        );
+        manifest.branches.get_mut("kid-3").unwrap().state = "dropped".to_owned();
+        assert_eq!(parent_gate(&manifest, "api", "kid", true), ParentGate::Open);
     }
 }

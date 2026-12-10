@@ -317,6 +317,7 @@ const OPEN_KINDS: ReadonlySet<string> = new Set([
   "council_started",
   "council_stage",
   "vcs_resolution_started",
+  "vcs_resolution_continued",
   "judge_correction_started",
 ]);
 
