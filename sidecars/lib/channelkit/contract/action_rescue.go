@@ -33,6 +33,9 @@ func (Edit) Lane() Lane { return Ordered }
 // Lane returns Ordered for create_topic.
 func (CreateTopic) Lane() Lane { return Ordered }
 
+// Lane returns Immediate for rename_topic: the core queues it on the immediate lane.
+func (RenameTopic) Lane() Lane { return Immediate }
+
 // Lane returns Immediate for answer_action.
 func (AnswerAction) Lane() Lane { return Immediate }
 
@@ -68,7 +71,7 @@ func DecodeAction(raw []byte) (Action, *Ack, error) {
 	var typ string
 	if json.Unmarshal(head.Type, &typ) == nil {
 		switch ActionType(typ) {
-		case ActionSend, ActionEdit, ActionAnswerAction, ActionCreateTopic:
+		case ActionSend, ActionEdit, ActionAnswerAction, ActionCreateTopic, ActionRenameTopic:
 		default:
 			reason = ReasonUnsupportedAction
 		}
