@@ -8,6 +8,7 @@ import { NewDepartment, POWER_LABEL } from "../team/Charter";
 import { RosterMatrix, headcountOf, specialistsOf } from "../team/RosterMatrix";
 import {
   GRANTABLE_ACTIONS,
+  effectiveGrantMode,
   teamRunIsAlive,
   useOpenTeamActions,
   useTeamRun,
@@ -720,9 +721,10 @@ function OnItsOwn({ grants, triggers }: { grants: TeamGrant[]; triggers: TeamTri
 type Mode = "allow" | "propose" | "none" | "unmapped";
 
 function modeOf(grants: TeamGrant[], kind: string): Mode {
-  const raw = grants.find((grant) => grant.kind === kind)?.mode;
-  if (raw === undefined) return "none";
-  if (raw === "allow" || raw === "propose") return raw;
+  const grant = grants.find((held) => held.kind === kind);
+  if (grant === undefined) return "none";
+  const mode = effectiveGrantMode(grant);
+  if (mode === "allow" || mode === "propose") return mode;
   return "unmapped";
 }
 
