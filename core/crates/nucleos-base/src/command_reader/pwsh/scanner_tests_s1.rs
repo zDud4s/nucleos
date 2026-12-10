@@ -1,4 +1,4 @@
-//! S1 RED: skeleton, words, strings, comments. Expected values fixed against
+//! Skeleton, words, strings, comments. Expected values fixed against
 //! `System.Management.Automation.Language.Parser` (pwsh 7): `CommandElements[0].Extent.Text`.
 
 use super::scanner_tests_common::{err, ok};

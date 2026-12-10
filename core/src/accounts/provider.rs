@@ -57,6 +57,10 @@ pub enum LoginEvent {
 pub trait ProviderAdapter: Send + Sync {
     fn engine(&self) -> &'static str;
     fn provider(&self) -> &'static str;
+    /// Whether the run limit brake gates this engine's runs. Default: yes.
+    fn run_brake_applies(&self) -> bool {
+        true
+    }
     /// Env that makes the process use `account`. MUST be empty when `credential_locator` is None,
     /// so one account per provider launches exactly as before the pool.
     fn account_env(&self, account: &Account) -> Vec<(String, String)>;
@@ -68,13 +72,13 @@ pub trait ProviderAdapter: Send + Sync {
     fn credential_paths(&self, account: &Account) -> Vec<PathBuf>;
     /// What the quota sidecar can measure for this engine.
     fn usage_source(&self) -> crate::quota::Fidelity;
-    /// `NotPortable` until a spike says otherwise.
+    /// `NotPortable` unless the adapter knows a session can move.
     fn session_portability(&self) -> SessionPortability;
     /// Session files to copy or share for a mid-conversation switch. Default: none.
     fn session_paths(&self, _account: &Account, _session_id: &str) -> Vec<PathBuf> {
         Vec::new()
     }
-    /// `(link, target)` for the shared-store mechanism of spike S1: `link` (inside the account's
+    /// `(link, target)` for the shared-store mechanism: `link` (inside the account's
     /// dir) would point at `target` (inside `store`). Documented and unused: no caller creates
     /// the link while `session_portability` is `NotPortable`. Never covers credential or
     /// settings files. Default: none.
@@ -86,8 +90,8 @@ pub trait ProviderAdapter: Send + Sync {
     fn classify_failure(&self, stdout: &str, stderr: &str) -> Option<LimitHit>;
 }
 
-/// Line classifier shared by the CLI adapters. INFERRED from the CLIs' behaviour (spike S1,
-/// nothing executed): an `https://` URL is the authorization URL, a "paste ... code" line is a
+/// Line classifier shared by the CLI adapters. Inferred from the CLIs' behaviour, not from a
+/// recorded session: an `https://` URL is the authorization URL, a "paste ... code" line is a
 /// code prompt, and "logged in" / "error" / "failed" end the login.
 pub fn parse_cli_login_line(line: &str) -> Option<LoginEvent> {
     let line = line.trim();
@@ -116,7 +120,7 @@ pub fn parse_cli_login_line(line: &str) -> Option<LoginEvent> {
     None
 }
 
-/// A line that is only a device code such as `ABCD-EFGH` (INFERRED from `codex login
+/// A line that is only a device code such as `ABCD-EFGH` (inferred from `codex login
 /// --device-auth`, which prints the code alone on its line): two groups of 4 to 8 upper-case
 /// letters or digits joined by one dash.
 fn is_device_code(line: &str) -> bool {

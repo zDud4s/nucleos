@@ -13,14 +13,12 @@ import { POLL } from "./poll";
  * on whether the request threw. An empty answer and an unanswered question look identical on
  * screen and mean opposite things.
  *
- * **`state` comes from the núcleo, not from a threshold in here.** The bands become the owner's
- * settings in a later phase, and a copy of them in TypeScript would be a second policy drifting on
- * its own schedule. A component hands the literal to `readState("quota", …)` and paints what comes
+ * **`state` comes from the núcleo, not from a threshold in here.** A copy of the bands in
+ * TypeScript would be a second policy drifting on its own schedule. A component hands the literal to `readState("quota", …)` and paints what comes
  * back.
  *
  * **`used_fraction` is a fraction in [0,1], never a percentage.** Both providers report percentages
- * in fields named inconsistently and the sidecar converts at its own edge — that conversion was
- * missing once and drew every ring full at 54%.
+ * in fields named inconsistently and the sidecar converts at its own edge.
  */
 
 /** One limit period of one provider — `quota::Window`. */

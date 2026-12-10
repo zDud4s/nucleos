@@ -1,14 +1,14 @@
-import { useEffect, useId, useRef } from "react";
-import { TRASH_RETENTION_DAYS, fileName, parentPath, trashDaysLeft, useTrash, type Trashed } from "../../data/files";
-import { Button, Count, Quiet, RelativeTime, Row, Rows, Skeleton, StaleNote } from "../../ui";
-import { RefusalOrError, TRASH_SENTENCES, onEscape, type Undo } from "./shared";
+import { useEffect, useId, useRef, useState } from "react";
+import { fileName, parentPath } from "../../data/files";
+import { Button } from "../../ui";
+import { onEscape, type Undo } from "./shared";
 
 /*
  * Why this file does not use the shared `useUndoable`: that hook DELAYS the real action and
  * hides the item meanwhile. A file delete here is already reversible on the server (it goes to
  * the trash and `Restore` brings it back), and a move is undone by moving back, so both run
- * at once and the undo note below stays up for as long as it is useful (and answers Ctrl+Z).
- * A window that expires would make a still-valid undo disappear.
+ * at once and the undo stays valid for as long as it is useful (and answers Ctrl+Z). Only the
+ * overlay that announces it times out; the undo itself does not expire.
  */
 
 /* -------------------------------------------------------------- delete -- */
@@ -60,8 +60,7 @@ export function NotEmptyNote({
         ))}
       </ul>
       <p className="fi-ask-then">
-        Deleting {one ? "it" : "them"} moves everything inside to Recently deleted as well, where it can be restored
-        for {TRASH_RETENTION_DAYS} days.
+        Deleting {one ? "it" : "them"} deletes everything inside too.
       </p>
       <div className="fi-ask-actions">
         <Button variant="ghost" data-safe onClick={onCancel}>
@@ -85,8 +84,8 @@ export function undoSummary(undo: Undo): string {
   if (undo.kind === "trash") {
     const [first] = undo.items;
     return undo.items.length === 1 && first !== undefined
-      ? `moved ${fileName(first.path)}${first.is_dir ? "/" : ""} to Recently deleted`
-      : `moved ${String(undo.items.length)} items to Recently deleted`;
+      ? `deleted ${fileName(first.path)}${first.is_dir ? "/" : ""}`
+      : `deleted ${String(undo.items.length)} items`;
   }
   const [first] = undo.moves;
   if (first === undefined) return "";
@@ -96,6 +95,9 @@ export function undoSummary(undo: Undo): string {
     ? `moved ${fileName(first.from)}${first.is_dir ? "/" : ""} to ${into}`
     : `moved ${String(undo.moves.length)} items to ${into}`;
 }
+
+/** How long the undo overlay stays up, in milliseconds. */
+export const UNDO_NOTE_MS = 8000;
 
 /**
  * What a delete, a move or a rename just did, and the way back from it.
@@ -114,11 +116,19 @@ export function UndoNote({
   onUndo: () => void;
   onDismiss: () => void;
 }) {
+  // The overlay leaves by itself; the undo stays available (Ctrl+Z, the selection bar).
+  const [expired, setExpired] = useState(false);
+  useEffect(() => {
+    setExpired(false);
+    const timer = setTimeout(() => setExpired(true), UNDO_NOTE_MS);
+    return () => clearTimeout(timer);
+  }, [undo]);
   const trashed = undo.kind === "trash" ? undo.items : [];
   const [first] = trashed;
   const [moved] = undo.kind === "move" ? undo.moves : [];
+  if (expired) return null;
   return (
-    <div className="fi-undo">
+    <div className="fi-undo" role="group" aria-label={`Undo: ${undoSummary(undo)}`}>
       <p role="status">
         {undo.kind === "move" && moved !== undefined ? (
           undo.renamed ? (
@@ -139,11 +149,10 @@ export function UndoNote({
           )
         ) : trashed.length === 1 && first !== undefined ? (
           <>
-            moved <span className="fi-undo-name">{fileName(first.path)}{first.is_dir ? "/" : ""}</span> to Recently
-            deleted
+            deleted <span className="fi-undo-name">{fileName(first.path)}{first.is_dir ? "/" : ""}</span>
           </>
         ) : (
-          <>moved {trashed.length} items to Recently deleted</>
+          <>deleted {trashed.length} items</>
         )}
       </p>
       <Button variant="ghost" disabled={busy} aria-keyshortcuts="Control+Z" onClick={onUndo}>
@@ -173,62 +182,4 @@ export function UndoKeys() {
       Ctrl+Z
     </kbd>
   );
-}
-
-/**
- * The trash, folded to one line under the tree until it is wanted.
- *
- * A disclosure rather than a panel of its own: it is the place a person goes
- * after the undo has gone, not something to read on every visit, and in normal
- * operation it should cost the page one line.
- */
-export function RecentlyDeleted({
-  trash,
-  busy,
-  onRestore,
-}: {
-  trash: ReturnType<typeof useTrash>;
-  busy: boolean;
-  onRestore: (item: Trashed) => void;
-}) {
-  const items = trash.data;
-  return (
-    <details className="fi-fold">
-      <summary className="fi-fold-summary">
-        Recently deleted <Count n={items?.length} />
-      </summary>
-      <p className="fi-trash-note">kept {TRASH_RETENTION_DAYS} days, then removed for good.</p>
-      {trash.isError && items !== undefined && <StaleNote dataUpdatedAt={trash.dataUpdatedAt} />}
-      {trash.isError && items === undefined && (
-        <RefusalOrError error={trash.error} sentences={TRASH_SENTENCES} what="nothing is known about the trash" />
-      )}
-      {!trash.isError && items === undefined && <Skeleton label="Reading the trash…" variant="row" count={2} />}
-      {items !== undefined && items.length === 0 && <Quiet says="nothing deleted recently." />}
-      {items !== undefined && items.length > 0 && (
-        <Rows label="Recently deleted">
-          {items.map((item) => (
-            <Row key={item.id} layout="line" dense>
-              {/* The daemon's own purge is the term; this only says how near it is. */}
-              <span className="fi-trash-path">
-                {item.path}
-                {item.is_dir ? "/" : ""}
-              </span>
-              <span className="fi-trash-when">
-                <RelativeTime at={item.deleted_at} /> · {daysLeft(item.deleted_at)}
-              </span>
-              <Button variant="ghost" disabled={busy} onClick={() => onRestore(item)} aria-label={`Restore ${item.path}`}>
-                Restore
-              </Button>
-            </Row>
-          ))}
-        </Rows>
-      )}
-    </details>
-  );
-}
-
-/** A trashed row's own term, so the one that goes tomorrow does not read like the one that just arrived. */
-function daysLeft(deletedAt: string): string {
-  const days = trashDaysLeft(deletedAt);
-  return days <= 1 ? "goes within a day" : `${String(days)} days left`;
 }

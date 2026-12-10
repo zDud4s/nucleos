@@ -2,8 +2,9 @@ import { useId, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { TriangleAlert } from "lucide-react";
 import type { AnalyticsReport, QuotaHistory } from "../data/analytics";
+import { useCentralMachines } from "../data/central";
 import { compactTokens, humanMinutes } from "../data/project-readings";
-import { DAEMON_NAME } from "../copy";
+import { DAEMON_NAME, THIS_MACHINE_ONLY } from "../copy";
 import { percentText } from "../lib/format";
 import { plural } from "../lib/plural";
 import { AreaChart, ErrorNote, ShareBar, Skeleton, StaleNote, StepLine, usd, type ChartDatum, type ChartKey } from "../ui";
@@ -28,10 +29,10 @@ import {
 } from "./series";
 
 /**
- * The view's pieces (spec §12), "numbers first": four metric cards, the one detail chart the
- * selected card opens, and a lower row of the costliest sessions and, global only, quota. Every
- * piece takes the whole report and reads only its block, so a later phase adds a metric to
- * `metrics` and a panel to `PANELS`, not a page.
+ * The view's pieces, "numbers first": four metric cards, the one detail chart the selected card
+ * opens, and a lower row of the costliest sessions and, global only, quota. Every piece takes the
+ * whole report and reads only its block, so a new metric goes into `metrics` and a panel into
+ * `PANELS`, not a page.
  */
 
 export interface SectionProps {
@@ -177,7 +178,9 @@ export function MetricCard({ metric, open, controls, onOpen }: MetricCardProps) 
     <div className={classes.filter((name) => name !== "").join(" ")}>
       <button type="button" className="an-metric-button" aria-pressed={open} aria-controls={controls} onClick={onOpen}>
         <span className="an-metric-top">
-          <span className="an-metric-label">{metric.label}</span>
+          <span className="an-metric-label" title={metric.key === "delivered" ? THIS_MACHINE_ONLY : undefined}>
+            {metric.label}
+          </span>
           <span className="an-metric-hint" aria-hidden="true">
             {open ? "showing" : "show chart"}
           </span>
@@ -242,9 +245,8 @@ export interface PanelContent {
 }
 
 /**
- * Spend per day, its breakdown by project or mode in the tooltip and the share bar (§9.3). The
- * measured total excludes both the estimate and the judge, so each is named beside it, never folded
- * in silently (§4.4, §4.9).
+ * Spend per day, its breakdown by project or mode in the tooltip and the share bar. The measured
+ * total excludes both the estimate and the judge, so each is named beside it, never folded in.
  */
 function costPanel({ cost, days }: AnalyticsReport): PanelContent {
   const data = costBars(cost);
@@ -275,7 +277,7 @@ function costPanel({ cost, days }: AnalyticsReport): PanelContent {
   };
 }
 
-/** Runs per day; the verdicts stay five, never merged (§4.6), in the share bar under it. */
+/** Runs per day; the verdicts stay five, never merged, in the share bar under it. */
 function runsPanel({ throughput, days }: AnalyticsReport): PanelContent {
   const data = gateBars(throughput);
   return {
@@ -425,10 +427,8 @@ export function TopRunsSection({ report }: SectionProps) {
               const day = run.completed_at.slice(0, 10);
               // A share of the costliest, as an svg attribute: a bar width in CSS would be inline style.
               const share = top > 0 ? Math.round((run.cost_usd / top) * 1000) / 10 : 0;
-              return (
-                <li key={run.run_id}>
-                  {/* `run_id` is the session's last run, an integer: `/runs/$runId` as the rest of the shell links it. */}
-                  <Link to={`/runs/${run.run_id}`} className="an-top-link">
+              const inner = (
+                <>
                     <span className="an-top-name">{global ? (run.project_id ?? "No project") : run.mode}</span>
                     <span className="an-top-meta">{global ? `${run.mode} · ${day}` : day}</span>
                     <svg
@@ -447,8 +447,20 @@ export function TopRunsSection({ report }: SectionProps) {
                         <span aria-hidden="true">est.</span>
                         <span className="sr-only"> (estimated)</span>
                       </span>
-                    ) : null}
-                  </Link>
+    ) : null}
+                </>
+              );
+              return (
+                <li key={`${run.machine_id}:${run.run_id}`}>
+                  {/* `run_id` is the session's last run, an integer: `/runs/$runId` as the rest of the shell links it. */}
+                  {/* A run of another machine has no page here: the row is plain. */}
+                  {run.local ? (
+                    <Link to={`/runs/${run.run_id}`} className="an-top-link">
+                      {inner}
+                    </Link>
+                  ) : (
+                    <div className="an-top-link">{inner}</div>
+                  )}
                 </li>
               );
             })}
@@ -481,7 +493,7 @@ export interface QuotaSectionProps extends SectionProps {
 }
 
 /**
- * Global only (§9.8). The time axis ends at the report's `now` and starts at the later of the
+ * Global only. The time axis ends at the report's `now` and starts at the later of the
  * window's first day and the day of the first recorded reading: before that there is nothing to
  * draw, and a chart four-fifths empty says so less clearly than the note above it.
  * A step line, not an area: each reading holds until the next, and a curve between them would claim
@@ -496,6 +508,7 @@ export function QuotaSection({ report, history, failed, staleSince, onRetry }: Q
 }
 
 function QuotaBody({ report, history, failed, staleSince, onRetry }: QuotaSectionProps) {
+  const machines = useCentralMachines().data?.machines;
   if (history === undefined) {
     return failed ? (
       <ErrorNote onRetry={onRetry}>{unreachable("the quota history")}</ErrorNote>
@@ -516,7 +529,7 @@ function QuotaBody({ report, history, failed, staleSince, onRetry }: QuotaSectio
           : `Recorded since ${since}, only while the app is open. Each reading holds until the next.`}
       </p>
       <StepLine
-        series={quotaSeries(history)}
+        series={quotaSeries(history, new Map((machines ?? []).map((one) => [one.machine_id, one.name])))}
         from={from}
         to={Date.parse(report.now)}
         label={`Quota used, 5h and 7d windows, last ${report.days} days`}

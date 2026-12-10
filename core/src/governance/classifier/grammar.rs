@@ -1,12 +1,10 @@
 //! PURE: the read-only command shapes defined by a grammar rather than by a prefix.
 //!
 //! A prefix list says "this program is harmless"; these say "this exact spelling of a program is".
-//! They live beside `classifier.rs` and not in it because that file is at its size ceiling.
 
 /// Whether a normalized command is read-only by the shape of its arguments alone.
 ///
-/// Called from `is_safe_command`, so it inherits the shape guards (`shell_form_is_readable`) that
-/// every compiled permission clears first.
+/// Called from `is_safe_command`, after the shape guards (`shell_form_is_readable`).
 pub(super) fn reads_by_grammar(command: &str) -> bool {
     prints_lines_by_address(command)
         || prints_help_only(command)
@@ -18,14 +16,13 @@ pub(super) fn reads_by_grammar(command: &str) -> bool {
 /// PURE: a command's words, split where the shell splits them, with their quotes KEPT — or `None`
 /// when that split cannot be proved.
 ///
-/// Kept rather than stripped (the opposite of `shell_words`) because the grammars below have to know
-/// HOW a word was quoted: `$` is an address or a regex anchor only inside single quotes, and is a
-/// variable everywhere else.
+/// Unlike `shell_words`, the grammars need to know HOW a word was quoted: `$` is an address or a
+/// regex anchor only inside single quotes, and a variable elsewhere.
 ///
-/// `None` for an unterminated quote, and for a backslash in front of a quote anywhere but inside
-/// single quotes. A POSIX shell reads `\'` and `\"` as literal characters while this walk would read
-/// them as quotes, so the two would disagree about where every word after them begins — and a
-/// grammar that counts operands, as `uniq`'s does, must never count fewer than the shell does.
+/// `None` for an unterminated quote, and for a backslash before a quote anywhere but inside single
+/// quotes: a POSIX shell reads `\'` and `\"` as literal characters, so this walk would disagree
+/// about where later words begin, and a grammar that counts operands (`uniq`) must never count
+/// fewer than the shell does.
 pub(super) fn quoted_words(command: &str) -> Option<Vec<&str>> {
     let mut words = Vec::new();
     let mut start = None;
@@ -75,19 +72,17 @@ pub(super) fn single_quoted(word: &str) -> Option<&str> {
 
 /// PURE: what the program will receive for a word, as far as whether it is an option goes.
 ///
-/// `sed -n 1p f '-i'` hands sed a bare `-i` — an in-place edit — and a check that reads the raw
-/// word sees a quote first and calls it a file. Every operand below is judged on this instead.
+/// `sed -n 1p f '-i'` hands sed a bare `-i` (an in-place edit), but the raw word starts with a
+/// quote and reads as a file. Every operand below is judged on this instead.
 pub(super) fn unquoted(word: &str) -> String {
     word.chars().filter(|c| !matches!(c, '\'' | '"')).collect()
 }
 
 /// PURE: a `/regex/` at the start of `text`, returned as what follows its closing slash.
 ///
-/// The end of the regex is the one fact that matters, and sed and awk disagree about it: GNU sed
-/// ends at the first unescaped `/`, while gawk lets a `/` stand inside a bracket expression. So a
-/// `/` inside brackets is refused outright, and a bracket that is not closed before the end is
-/// refused with it — with neither, both programs end the regex exactly where this does, and the
-/// text after it is the text the grammar goes on to read.
+/// Sed and awk disagree on where the regex ends: GNU sed ends at the first unescaped `/`, gawk
+/// lets a `/` stand inside a bracket expression. So a `/` inside brackets, and an unclosed bracket,
+/// are refused; otherwise both programs end the regex exactly where this does.
 fn regex_literal(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     if bytes.first() != Some(&b'/') {
@@ -148,22 +143,16 @@ fn after_digits(text: &str) -> Option<&str> {
 /// `'10,$p'`, `'1,45p;60,140p'`, `'/re/,$p'` — which is `head`, `tail` and `grep` in another
 /// spelling.
 ///
-/// Measured on job 27, 2026-09-14: an implement node was refused
-/// `cd "<worktree>/core" && sed -n '1,40p' Cargo.toml`, a read of the first forty lines of a
-/// manifest. `sed` stays off the prefix list for the reasons written there — `-i` edits in place,
-/// `w` writes, `e` executes — and this admits the spellings that can do none of them. It is a
-/// grammar rather than a blocklist: `-n`, one script of `p` commands, then files. No other flag in
-/// any position (GNU takes options after operands, so `sed -n 1p f -i` edits in place), so no `-e`,
-/// no `-f` and no `--in-place` — and a QUOTED `'-i'` is the same flag, so operands are read
-/// unquoted.
+/// `sed` stays off the prefix list (`-i` edits in place, `w` writes, `e` executes); this admits
+/// only spellings that can do none of them: `-n`, one script of `p` commands, then files. No other
+/// flag in any position (GNU takes options after operands, so `sed -n 1p f -i` edits in place), no
+/// `-e`, `-f` or `--in-place`, and a QUOTED `'-i'` is the same flag, so operands are read unquoted.
 ///
-/// `$` is an address only inside single quotes. Anywhere else the shell expands `$p` before sed
-/// ever sees it, and the script becomes whatever that variable holds. A regex address is admitted
-/// under single quotes too, for the same reason, and only as the start or end of a RANGE: a lone
-/// `/re/p` is `grep`, which is already on the list.
+/// `$` is an address only inside single quotes; elsewhere the shell expands `$p` before sed sees
+/// it. A regex address needs single quotes too, and only as the start or end of a RANGE: a lone
+/// `/re/p` is `grep`, already on the list.
 ///
-/// Read off the normalized command, as the lists are: lowercasing folds `P` into `p`, and `P`
-/// only prints as well.
+/// Read off the normalized command: lowercasing folds `P` into `p`, and `P` only prints as well.
 fn prints_lines_by_address(command: &str) -> bool {
     let Some(words) = quoted_words(command) else {
         return false;
@@ -217,7 +206,7 @@ fn prints_by_address(script: &str) -> bool {
                     },
                 };
             }
-            // A lone regex address is `grep`, and stays with it.
+            // A lone regex address is `grep`.
             None if by_regex => return false,
             None => {}
         }
@@ -254,19 +243,17 @@ fn sed_address(text: &str, single_quoted: bool) -> Option<(&str, bool)> {
 /// `'/^## A/,/^## B/'` — which prints the lines it matches and does nothing else.
 ///
 /// `awk` stays off the prefix list because its ACTIONS are a language: `system()` runs a command,
-/// `print > f` writes one, `getline` reads from a command. A program without braces has no action,
-/// and awk's default action is to print the record. So this is a grammar of patterns only, built up
-/// from three terms — a regex, `NR` compared to a number, a bare number — joined by `&&`, with at
-/// most one `,` making a range. Nothing else parses, so there is no function to call and no
-/// variable to read: `ENVIRON`, `system` and `getline` are not refused, they are simply not words
-/// this grammar has.
+/// `print > f` writes one, `getline` reads from a command. A program without braces has no action
+/// (the default prints the record), so this is a grammar of patterns only: a regex, `NR` compared
+/// to a number, or a bare number, joined by `&&`, with at most one `,` making a range. Nothing else
+/// parses, so `ENVIRON`, `system` and `getline` are simply not words this grammar has.
 ///
-/// The program must be ONE single-quoted word, because inside double quotes the shell expands `$`
-/// first. No flag is admitted in any position — `-f` reads a program from a file, `-v` assigns,
-/// `-i inplace` edits — and at most one operand, which may not be an `x=y` assignment either.
+/// The program must be ONE single-quoted word (inside double quotes the shell expands `$`). No
+/// flag is admitted in any position (`-f` reads a program from a file, `-v` assigns, `-i inplace`
+/// edits) and at most one operand, which may not be an `x=y` assignment.
 ///
-/// Read off the normalized command, so `NR` arrives as `nr`. The fold cannot widen anything: under
-/// any casing the variable is either the record number or an unset name that compares as zero.
+/// Read off the normalized command, so `NR` arrives as `nr`; under any casing it is either the
+/// record number or an unset name that compares as zero, so the fold cannot widen anything.
 fn prints_lines_by_pattern(command: &str) -> bool {
     let Some(words) = quoted_words(command) else {
         return false;
@@ -317,10 +304,9 @@ fn awk_term(text: &str) -> Option<&str> {
 /// `uniq` with at most ONE file operand, and only the flags that change what it prints:
 /// `-c`, `-d`, `-u`, `-i` and their long names.
 ///
-/// Left off the prefix list because a SECOND positional argument is an output file — `uniq in out`
-/// writes `out` — and counting operands means knowing which of its flags take values. This admits
-/// only flags that take none, so every other word is an operand and there can be at most one.
-/// Folding `-D` into `-d` changes nothing: `-D` prints every repeated line, and also only prints.
+/// Off the prefix list because a SECOND positional argument is an output file (`uniq in out`
+/// writes `out`). Only flags that take no value are admitted, so every other word is an operand
+/// and there can be at most one. Folding `-D` into `-d` is harmless: `-D` also only prints.
 fn folds_adjacent_lines(command: &str) -> bool {
     let Some(words) = quoted_words(command) else {
         return false;
@@ -354,14 +340,13 @@ fn folds_adjacent_lines(command: &str) -> bool {
 /// `git branch` asked to LIST — `--no-merged master`, `--merged`, `--contains <ref>`,
 /// `--list 'fix/*'`, `-a -v`, `--format=...` — and never to create, delete, rename or retrack.
 ///
-/// The exact spellings in `SAFE_EXACT_COMMANDS` cover the flag-only forms; this is the form with a
-/// NAME in it, and a name is precisely what turns `git branch` from a listing into a creation. git
-/// reads a positional word as a pattern only in list mode, which `--list` asks for and the
-/// filters `--merged`, `--no-merged`, `--contains`, `--no-contains` and `--points-at` imply
-/// (`builtin/branch.c`). So a positional word is admitted only beside one of those, and every flag
-/// must come from the listing set: `-d`, `-m`, `-c`, `-f`, `-u`, `-t` and every `--set-upstream`,
-/// `--unset-upstream` or `--edit-description` are simply absent. `-l` is absent too: before git
-/// 2.19 it meant `--create-reflog`.
+/// `SAFE_EXACT_COMMANDS` covers the flag-only forms; this is the form with a NAME, which is what
+/// would turn a listing into a creation. git reads a positional word as a pattern only in list
+/// mode, which `--list` asks for and the filters `--merged`, `--no-merged`, `--contains`,
+/// `--no-contains` and `--points-at` imply (`builtin/branch.c`). So a positional word is admitted
+/// only beside one of those, and every flag must come from the listing set: `-d`, `-m`, `-c`,
+/// `-f`, `-u`, `-t`, `--set-upstream`, `--unset-upstream` and `--edit-description` are absent. `-l`
+/// is absent too: before git 2.19 it meant `--create-reflog`.
 ///
 /// No `$` anywhere: `--format` takes `%(...)` atoms, and a `$` there would be the shell's.
 fn lists_branches(command: &str) -> bool {
@@ -413,13 +398,12 @@ fn is_listing_flag(flag: &str) -> bool {
 
 /// `python <script>.py --help` (or `-h`) and nothing else: exactly three tokens.
 ///
-/// It runs the script's import-time code, which is the same surface `pytest` and `cargo test`
-/// already have in `SAFE_COMMAND_PREFIXES`; owner-confirmed 2026-10-11 (intent outcome 3). The
-/// script must be a relative `.py` path that stays under the working directory, with no expansion
-/// character in it, so the name cannot become something else once the shell has seen it. `python
-/// x.py` without `--help` stays unrecognized, and so does `-c`, `-m` or any extra argument.
+/// It runs the script's import-time code, the same surface `pytest` and `cargo test` already have
+/// in `SAFE_COMMAND_PREFIXES`. The script must be a relative `.py` path that stays under the
+/// working directory, with no expansion character in it. `python x.py` without `--help` stays
+/// unrecognized, and so do `-c`, `-m` and any extra argument.
 ///
-/// Read off the normalized (lowercased) command, as the lists are.
+/// Read off the normalized (lowercased) command.
 fn prints_help_only(command: &str) -> bool {
     let tokens: Vec<&str> = command.split_whitespace().collect();
     let [program, script, flag] = tokens[..] else {

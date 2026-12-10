@@ -40,17 +40,30 @@ def make_donor(warm, name, age=OLD):
     return target
 
 
+def make_check_donor(root, name, age=OLD):
+    """A donor whose registry deps are rmeta-only, as a check or clippy run leaves them."""
+    target = root / name / "target"
+    d = target / "debug"
+    touch(d / ".fingerprint" / "serde-aaaa" / "lib-serde", age)
+    touch(d / "deps" / "libserde-aaaa.rmeta", age, "rmeta")
+    return target
+
+
 class SeedTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.warm = Path(self._tmp.name) / "warm"
         self.target = self.warm / "me" / "target"
+        self.pools = Path(self._tmp.name) / "devhome"
+        self.pools.mkdir()
+        self.env = {"NUCLEOS_HEAVY_TD_ROOT": str(self.pools)}
 
     def tearDown(self):
         self._tmp.cleanup()
 
-    def run_main(self, env=None):
-        return gate_seed.main(["gate_seed.py", str(self.target)], env=env if env is not None else {})
+    def run_main(self, env=None, kind="build"):
+        e = dict(self.env, **(env or {}))
+        return gate_seed.main(["gate_seed.py", str(self.target), kind], env=e)
 
     def test_workspace_crates_excluded_registry_copied(self):
         make_donor(self.warm, "donor")
@@ -67,7 +80,7 @@ class SeedTests(unittest.TestCase):
         self.assertFalse((self.warm / "me" / ".target.seed.lock").exists())
 
     def test_busy_donor_skipped(self):
-        make_donor(self.warm, "donor", age=30)
+        make_donor(self.warm, "donor", age=5)
         self.run_main()
         self.assertFalse((self.target / "debug").exists())
 
@@ -102,7 +115,7 @@ class SeedTests(unittest.TestCase):
     def test_most_recent_donor_wins(self):
         make_donor(self.warm, "older", age=7200)
         make_donor(self.warm, "newer", age=3600)
-        self.assertEqual(gate_seed.find_donor(str(self.target), time.time()), str(self.warm / "newer" / "target"))
+        self.assertEqual(gate_seed.find_donor(str(self.target), time.time(), ("build",), self.env), str(self.warm / "newer" / "target"))
 
     def test_held_lock_skips(self):
         make_donor(self.warm, "donor")
@@ -110,6 +123,144 @@ class SeedTests(unittest.TestCase):
         (self.warm / "me" / ".target.seed.lock").mkdir()
         self.run_main()
         self.assertFalse((self.target / "debug").exists())
+
+
+    def test_donor_chosen_per_kind(self):
+        make_donor(self.warm, "build-donor", age=7200)
+        make_check_donor(self.warm, "check-donor", age=3600)  # more recent, but rmeta-only
+        now = time.time()
+
+        def find(kinds):
+            return gate_seed.find_donor(str(self.target), now, kinds, self.env)
+
+        self.assertEqual(find(("check",)), str(self.warm / "check-donor" / "target"))
+        self.assertEqual(find(("build",)), str(self.warm / "build-donor" / "target"))
+        self.assertEqual(find(("test",)), str(self.warm / "build-donor" / "target"))
+
+    def test_no_donor_covers_kind(self):
+        make_donor(self.warm, "build-donor")
+        self.assertIsNone(gate_seed.find_donor(str(self.target), time.time(), ("check",), self.env))
+
+    def test_recent_busy_fingerprint_falls_back(self):
+        make_donor(self.warm, "busy", age=5)
+        make_donor(self.warm, "idle", age=7200)
+        got = gate_seed.find_donor(str(self.target), time.time(), ("build",), self.env)
+        self.assertEqual(got, str(self.warm / "idle" / "target"))
+
+    def test_held_lock_file_is_busy(self):
+        busy = make_donor(self.warm, "busy", age=3600)
+        make_donor(self.warm, "idle", age=7200)
+        lock = busy / "debug" / ".cargo-lock"
+        lock.write_text("")
+        with open(lock, "r+b") as f:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(gate_seed.lock_held(str(busy)))
+            got = gate_seed.find_donor(str(self.target), time.time(), ("build",), self.env)
+            self.assertEqual(got, str(self.warm / "idle" / "target"))
+        self.assertFalse(gate_seed.lock_held(str(busy)))
+
+    def test_pool_dir_is_a_donor(self):
+        pool = make_donor(self.pools, "unused")
+        pool_dir = self.pools / ".cargo-target-pool-0"
+        pool.rename(pool_dir)
+        self.run_main()
+        self.assertTrue((self.target / "debug" / "deps" / "libserde-aaaa.rlib").is_file())
+        out = (self.target / "debug" / "build" / "serde-aaaa" / "output").read_text()
+        self.assertNotIn(str(pool_dir), out)
+
+    def test_hardlinks_for_artifacts_copies_for_rewritten(self):
+        donor = make_donor(self.warm, "donor")
+        touch(donor / "debug" / "build" / "serde-aaaa" / "out" / "gen.rs", text="gen")
+        touch(donor / "debug" / "build" / "serde-bbbb" / "build_script_build-bbbb.exe", text="bin")
+        self.run_main()
+        d, s = self.target / "debug", donor / "debug"
+
+        def same(rel):
+            return os.path.samefile(d / rel, s / rel)
+
+        self.assertTrue(same("deps/libserde-aaaa.rlib"))
+        self.assertFalse(same("build/serde-aaaa/out/gen.rs"))
+        self.assertFalse(same("build/serde-bbbb/build_script_build-bbbb.exe"))
+        self.assertFalse(same("build/serde-aaaa/output"))
+        self.assertFalse(same(".fingerprint/serde-aaaa/lib-serde"))
+
+    def test_summary_line(self):
+        import contextlib
+        import io
+        make_donor(self.warm, "donor")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.run_main()
+        self.assertRegex(err.getvalue(), r"gates: seeded \d+ entries from .* \(kind=build, linked=\d+, copied=\d+ MB\)")
+
+
+class MasterDonorTests(unittest.TestCase):
+    """The master checkout's warm target dir is preferred over a more recent sibling."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.warm = Path(self._tmp.name) / "warm"
+        self.target = self.warm / "me" / "target"
+        self.pools = Path(self._tmp.name) / "devhome"
+        self.pools.mkdir()
+        self.env = {"NUCLEOS_HEAVY_TD_ROOT": str(self.pools)}
+        self.master = self.warm / gate_seed.warm_id("C:/Projects/Repo") / "target"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def find(self, kinds=("build",)):
+        return gate_seed.find_donor(str(self.target), time.time(), kinds, self.env, master=str(self.master))
+
+    def test_master_preferred_over_newer_sibling(self):
+        make_donor(self.warm, self.master.parent.name, age=7200)
+        make_donor(self.warm, "newer", age=3600)
+        self.assertEqual(self.find(), str(self.master))
+
+    def test_fallback_when_master_missing(self):
+        make_donor(self.warm, "older", age=7200)
+        make_donor(self.warm, "newer", age=3600)
+        self.assertEqual(self.find(), str(self.warm / "newer" / "target"))
+
+    def test_fallback_when_master_stale(self):
+        make_donor(self.warm, self.master.parent.name, age=4 * 86400)
+        make_donor(self.warm, "sibling", age=7200)
+        self.assertEqual(self.find(), str(self.warm / "sibling" / "target"))
+
+    def test_fallback_when_master_busy(self):
+        make_donor(self.warm, self.master.parent.name, age=5)
+        make_donor(self.warm, "sibling", age=7200)
+        self.assertEqual(self.find(), str(self.warm / "sibling" / "target"))
+
+    def test_fallback_when_master_lacks_kind(self):
+        make_check_donor(self.warm, self.master.parent.name)  # rmeta-only: no build artifacts
+        make_donor(self.warm, "sibling", age=7200)
+        self.assertEqual(self.find(("build",)), str(self.warm / "sibling" / "target"))
+        self.assertEqual(self.find(("check",)), str(self.master))
+
+    def test_warm_id_is_lexical_and_case_insensitive(self):
+        a = gate_seed.warm_id("C:/Projects/Repo")
+        self.assertEqual(len(a), 16)
+        for same in ("c:/projects/repo", "C:\\Projects\\Repo", "C:/Projects/Repo/", "//?/C:/Projects/Repo"):
+            self.assertEqual(gate_seed.warm_id(same), a, same)
+        self.assertNotEqual(gate_seed.warm_id("C:/Projects/Other"), a)
+
+    def test_master_worktree_from_porcelain(self):
+        text = ("worktree C:/Projects/Repo\nHEAD 1111\nbranch refs/heads/feature\n\n"
+                "worktree C:/Projects/Repo/.wt/m\nHEAD 2222\nbranch refs/heads/master\n\n"
+                "worktree C:/Projects/Repo/.wt/d\nHEAD 3333\ndetached\n")
+        self.assertEqual(gate_seed.master_worktree(text), "C:/Projects/Repo/.wt/m")
+        no_master = "worktree C:/Projects/Repo\nHEAD 1111\nbranch refs/heads/feature\n"
+        self.assertEqual(gate_seed.master_worktree(no_master), "C:/Projects/Repo")
+        self.assertIsNone(gate_seed.master_worktree(""))
+
+    def test_master_target_fails_open_outside_a_repo(self):
+        self.assertIsNone(gate_seed.master_target(str(self.target), cwd=str(self.pools)))
 
 
 class NativePathTests(unittest.TestCase):

@@ -233,11 +233,10 @@ func reopeners(open []span) string {
 func StripTags(html string) string {
 	plain := tagPattern.ReplaceAllString(html, "")
 	// A tag whose `>` never arrived is still markup to a reader. tagPattern cannot match it (it
-	// needs the closing bracket), so the fallback used to show `<a hre` as text.
+	// needs the closing bracket), so it is stripped separately.
 	plain = truncatedTagPattern.ReplaceAllString(plain, "")
-	// Mirrors escapeHTML entry for entry, `&quot;` included: this is the fallback a user actually
-	// reads when Telegram rejects the HTML send, so an entity escapeHTML can emit and this cannot
-	// decode surfaces as raw `&quot;` in their chat.
+	// Mirrors escapeHTML entry for entry, `&quot;` included: an entity escapeHTML emits and this
+	// cannot decode shows raw in the user's chat.
 	//
 	// One `strings.Replacer` pass, not sequential ReplaceAll calls: sequential ones would decode
 	// `&amp;lt;` twice and hand back `<`, re-materialising markup the escape had neutralised.
@@ -251,9 +250,8 @@ func StripTags(html string) string {
 
 func inline(text string) string {
 	// Placeholders below are delimited by NUL, a byte no message legitimately carries. Dropping any
-	// the input already had is what stops a line from forging one: a forged placeholder used to be
-	// restored as if it were a span this function had held itself, rendering someone else's content
-	// twice and letting the input pick what it turned into.
+	// the input already had is what stops a line from forging one: a forged placeholder would be
+	// restored as a span this function held itself.
 	text = strings.ReplaceAll(text, "\x00", "")
 
 	held := make([]string, 0)
@@ -263,8 +261,8 @@ func inline(text string) string {
 	}
 
 	// Code spans and links are both held aside BEFORE emphasis runs. Emphasis inside them is not
-	// emphasis: an underscore in `.../a_b_c` is part of a URL, and the italic pattern used to
-	// rewrite it into markup that the link pattern then no longer matched.
+	// emphasis: an underscore in `.../a_b_c` is part of a URL, and the italic pattern
+	// would rewrite it into markup the link pattern no longer matches.
 	protected := codePattern.ReplaceAllStringFunc(text, func(span string) string {
 		return hold("<code>" + escapeHTML(span[1:len(span)-1]) + "</code>")
 	})
@@ -397,9 +395,7 @@ func isWord(r rune) bool {
 
 // escapeHTML escapes for BOTH contexts this package emits: element text and the one attribute value
 // it builds, `href="..."` in inline(). The quote is what makes it safe in the second: without it a
-// URL carrying `"` closes the attribute early and the remainder becomes stray markup. Today the
-// link regex forbids whitespace, so nothing can follow with a new attribute name, but that is the
-// regex holding a line that escaping should hold.
+// URL carrying `"` closes the attribute early and the remainder becomes stray markup.
 //
 // `strings.Replacer` scans once and does not re-examine what it wrote, so `<` -> `&lt;` cannot be
 // re-escaped into `&amp;lt;` by the `&` rule that precedes it.

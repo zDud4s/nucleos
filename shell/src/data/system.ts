@@ -63,8 +63,8 @@ export interface ProjectSummary {
    * The two queues that total is made of.
    *
    * Optional because the shell can be newer than the daemon it talks to. Absent reads as "not
-   * known", and every caller then says only the total — the behaviour before these existed —
-   * rather than inventing a zero for a queue that may be full.
+   * known", and every caller then says only the total rather than inventing a zero for a queue
+   * that may be full.
    */
   open_proposals?: number;
   open_shadow_decisions?: number;
@@ -74,10 +74,8 @@ export interface ProjectSummary {
    * Whether the recorded folder is actually on the disk, answered by the daemon.
    *
    * **Three states, and `data/roster.ts` keeps them three.** `null` means no folder was ever named,
-   * which is unfinished; `false` means one was named and is not there, which is broken. The roster
-   * used to work this out by asking for a directory listing per project — twenty-five requests on
-   * every load to learn one bit each — and its headline counted recorded roots while its rows
-   * probed folders, so the two could contradict each other on screen.
+   * which is unfinished; `false` means one was named and is not there, which is broken. The
+   * daemon probes it so the shell does not need a directory listing per project.
    *
    * Optional because the shell can be newer than the daemon: absent reads as `null`, which says
    * "not named" rather than inventing a folder that is there.
@@ -264,7 +262,7 @@ export interface BudgetChange {
  * Replace the budget, whole.
  *
  * `POST /autopilot/budget` answers **200 with the full `BudgetResponse`**
- * (`http.rs:1876-1892`), not 204 — so the mutation is typed against
+ * (not 204) — so the mutation is typed against
  * `BudgetView` and its result is written straight into the cache in
  * `onSuccess`, confirmed by an `invalidateQueries` in `onSettled`. No
  * optimistic write, unlike the kill switches above: a ceiling drawn before the
@@ -372,9 +370,9 @@ export async function postAttention(projectId?: string): Promise<void> {
 
 /**
  * The System pillar's health: the daemon's own subsystem readout and the
- * sidecars' liveness rows, moved here from `data/browser.ts` — this is the
- * ONE health query in the app, and every pillar's own reading (Browser's
- * included) narrows this same cache entry rather than asking again.
+ * sidecars' liveness rows. This is the ONE health query in the app; every
+ * pillar's own reading (Browser's included) narrows this same cache entry
+ * rather than asking again.
  */
 
 /** One sidecar's own liveness row — `sidecar::SidecarState`, `GET /sidecars`. */
@@ -452,7 +450,7 @@ export interface HealthReadout {
  * The whole daemon's health, in the daemon's own subsystem order — render it
  * as given, never sorted: `sqlite_pool`, `cli_binary`, `credential_manager`,
  * `worktree_disk`, `echo_sidecar`, `telegram_sidecar`, `email_sidecar`,
- * `web_sidecar`, `browser_sidecar`, `voice_transcriber` (`health.rs:142-183`).
+ * `web_sidecar`, `browser_sidecar`, `voice_transcriber`.
  */
 export function useSystemHealth(refetchInterval: number = POLL.fast) {
   return useQuery({
@@ -537,18 +535,14 @@ export function isAggregateTimeout(readout: HealthReadout): boolean {
 /**
  * Is this a reading somebody should go and look at?
  *
- * A named function rather than a comparison inside the rail, because it decides
- * what the word "alert" means for the whole app and that is worth stating once,
- * in the file that owns the type, where a test can hold it.
+ * Defines what "alert" means for the whole app, in one place a test can hold.
  *
  * `down` and `degraded`, and deliberately not `disabled`: a subsystem nobody
- * configured is not a fault, and drawing a dot for one would teach people that
- * the dot means nothing. That is the same rule the rail's dimmed rows already
- * follow — present, plainly not ready, and not an emergency.
+ * configured is not a fault, and a dot for one would teach people the dot means
+ * nothing (the rail's dimmed rows follow the same rule).
  *
- * `undefined` is `false`, and that is the honest-absence rule rather than
- * optimism: nothing has answered yet, so there is nothing to report. A dot drawn
- * before the first answer would be a claim nobody measured.
+ * `undefined` is `false`: nothing has answered yet, and a dot drawn before the
+ * first answer would be a claim nobody measured.
  */
 export function wantsAttention(readout: HealthReadout | undefined): boolean {
   return readout?.status === "down" || readout?.status === "degraded";
@@ -687,7 +681,7 @@ export function useSetAutostart() {
  * Take a snapshot now.
  *
  * `POST /backup` — SINGULAR, one letter apart from the listing route above and
- * answered by a different handler (`http.rs:48-49`). No body; the daemon
+ * answered by a different handler. No body; the daemon
  * decides the name and retention.
  */
 export function useTakeBackup() {
@@ -838,14 +832,9 @@ export interface VoiceConfig {
 /**
  * `GET /calendar/config` — also NOT under `/config/`, and owned by the pillar.
  *
- * Re-exported rather than declared, because it was declared twice: this module
- * had its own `CalendarConfig` and `useCalendarConfig` against the same route,
- * keyed `["system","config","calendar"]`, while `data/calendar.ts` had
- * `CalendarConfigView` keyed `["calendar","config"]`. Two identical types and
- * two cache entries for one route — the System page and the Calendar page each
- * fetching it and neither able to see the other's answer. The pillar's module
- * is the owner; the alias keeps this module's name for the System page, which
- * reads it as one config among six.
+ * Re-exported rather than declared: two declarations meant two cache entries for
+ * one route. The pillar's module (`data/calendar.ts`) is the owner; the alias
+ * keeps this module's name for the System page.
  */
 export type { CalendarConfigView as CalendarConfig } from "./calendar";
 export { useCalendarConfig } from "./calendar";
@@ -876,7 +865,7 @@ export interface PiiTallyRow {
   count: number;
 }
 
-/** The PII tally. No `refetchInterval` — read once per open, per design §6.20. */
+/** The PII tally. No `refetchInterval` — read once per open. */
 export function usePiiTally() {
   return useQuery({
     queryKey: keys.system.pii,
@@ -932,22 +921,18 @@ export function useObservedKinds() {
  *
  * Sends the policy WHOLE rather than a delta, because the núcleo replaces
  * rather than merges: a partial write would invite the two halves to drift.
- * Two people editing at once means the last save wins, silently — accepted
- * rather than solved, because this is a single-owner desktop app and optimistic
- * concurrency is machinery for a case that needs two windows open on the same
- * page at the same time.
+ * Two windows editing at once means the last save wins, silently — accepted for
+ * a single-owner desktop app.
  *
  * `retry: false` like every mutation here — a 400 is a refusal, not a glitch —
- * and `onSettled` invalidates the read, the same pattern `useMintToken` uses.
- * That is what replaces the poll: the read does not repeat on a clock, it
- * repeats when somebody saves.
+ * and `onSettled` invalidates the read, which has no poll: it repeats when
+ * somebody saves.
  *
- * What it does NOT do is undo a refused edit. React Query shares structure
- * between fetches, so a refetch that finds the policy unchanged hands back the
- * SAME object, and a page keyed on that reference never re-seeds. The rejected
- * switches stay as the owner left them — which is the better outcome anyway,
- * because the refusal names the row they need to fix and throwing their edits
- * away would make them type it twice.
+ * It does NOT undo a refused edit. React Query shares structure between
+ * fetches, so a refetch that finds the policy unchanged hands back the SAME
+ * object and a page keyed on that reference never re-seeds. The rejected
+ * switches stay as the owner left them, which is wanted: the refusal names the
+ * row to fix.
  */
 export function useSetNotifyPolicy() {
   const queryClient = useQueryClient();

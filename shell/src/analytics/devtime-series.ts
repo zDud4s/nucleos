@@ -8,7 +8,7 @@ import type { ChartDatum, ChartKey, ShareItem } from "../ui";
 export const NONE_KEY = "__none__";
 export const OTHER_KEY = "__other__";
 const TOP = 8;
-/** Five minutes: five ingest cycles of 60 s (spec §7.1). */
+/** Five minutes: five ingest cycles of 60 s. */
 export const STALE_AFTER_MS = 5 * 60_000;
 
 export const WASTE_KEYS: ChartKey[] = [
@@ -60,7 +60,7 @@ export function turnBars(series: DevtimeDay[]): ChartDatum[] {
 export const COST_KEYS: ChartKey[] = [{ key: "cost", label: "Estimated cost", className: "ui-chart-cost" }];
 
 /**
- * The cost card's sparkline (owner, 2026-10-18, open decision 5). A `null` day carries no part — never a
+ * The cost card's sparkline. A `null` day carries no part — never a
  * written `0`, since null is absent — and with no priced day at all there is no series, so the card
  * draws no sparkline, just as its number shows `Unread` when `tokens.cost_usd` is null.
  */
@@ -81,7 +81,7 @@ function topShares(rows: { key: string; ms: number }[], none: string): ShareItem
   return rest > 0 ? [...head, { key: OTHER_KEY, label: "Other", value: rest, className: "ui-chart-other" }] : head;
 }
 
-/** Top eight, the rest (including the daemon's own `__other__`) folded into one "Other" (spec §7.4). */
+/** Top eight, the rest (including the daemon's own `__other__`) folded into one "Other". */
 export function ruleShares(rows: RuleWaste[]): ShareItem[] {
   return topShares(rows.map((row) => ({ key: row.rule_id, ms: row.ms })), "No rule");
 }
@@ -95,7 +95,7 @@ export function duration(ms: number, humanMinutes: (minutes: number) => string):
   return humanMinutes(Math.round(ms / 60_000));
 }
 
-/** A ratio's change, in percentage points (spec §6.4); under one point is level. */
+/** A ratio's change, in percentage points; under one point is level. */
 export function versusPoints(now: number | null, before: number | null, days: number): string {
   if (now === null || before === null) return "";
   const window = `the previous ${days} days`;
@@ -105,7 +105,7 @@ export function versusPoints(now: number | null, before: number | null, days: nu
   return `${plural(n, "point")} ${points > 0 ? "more" : "less"} than ${window}`;
 }
 
-/** "83% in 12 cases" or "few cases (3)" — `n` always shown (spec risk 4); global in a project's view. */
+/** "83% in 12 cases" or "few cases (3)" — `n` always shown; global in a project's view. */
 export function precisionText(rule: RuleView, inProject: boolean): string {
   const text = rule.precision === null ? `few cases (${rule.n_cases})` : `${percentText(rule.precision)} in ${rule.n_cases} cases`;
   return inProject ? `${text} · global, all projects` : text;
@@ -118,7 +118,7 @@ function ago(ms: number): string {
   return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} days ago`;
 }
 
-/** The strip's clauses; zero counts are left out. Amber past five cycles or with ingest off (spec §7.1). */
+/** The strip's clauses; zero counts are left out. Amber past five cycles or with ingest off. */
 export function qualityLine(quality: DevtimeQuality, now: number): { clauses: string[]; amber: boolean; quality: DevtimeQuality } {
   const read = quality.last_cycle_at === null ? null : Date.parse(quality.last_cycle_at);
   const clauses = [

@@ -18,39 +18,34 @@ import (
 
 // Proxy is the fence's third layer: a loopback HTTP proxy every agent-mode request goes through.
 //
-// It exists because CDP is blind to one channel. The spike measured `Fetch.requestPaused` never
-// arriving for a ws: url, and measured Network.setBlockedURLs — the mechanism the first version of
-// the spec named — completing the handshake anyway with ["*"] set. A proxy sees that handshake as an
-// ordinary GET carrying `Upgrade: websocket`, and refuses it.
+// It exists because CDP is blind to one channel: `Fetch.requestPaused` never arrives for a ws: url,
+// and Network.setBlockedURLs completes the handshake anyway with ["*"] set. A proxy sees that
+// handshake as an ordinary GET carrying `Upgrade: websocket`, and refuses it.
 //
-// # What it does not close, said plainly
+// # What it does not close
 //
 // `wss://` reaches it as `CONNECT host:443`, byte-identical to the CONNECT for any https sub-resource,
-// and everything inside that tunnel is TLS to a host the page chose. There is nothing here to
-// distinguish them, so this layer does not try; the injected `connect-src 'none'` closes it instead
-// (see [Directives]). That makes the proxy a thin layer, and it is described as one — the pillar's
-// security does not rest on it.
+// and everything inside that tunnel is TLS to a host the page chose. This layer does not try to
+// distinguish them; the injected `connect-src 'none'` closes it instead (see [Directives]). The
+// pillar's security does not rest on this layer.
 //
 // # The one thing that IS a boundary here
 //
 // Loopback. Agent mode is launched with --proxy-bypass-list=<-loopback> so that this process sees
-// requests to 127.0.0.1 at all, and the consequence is that a page can address the núcleo's API, the
-// other sidecars (the browser has no debugging port: it is driven over a pipe). [DecideTunnel] refuses them unless the
+// requests to 127.0.0.1 at all, so a page could address the núcleo's API and the other sidecars (the
+// browser has no debugging port: it is driven over a pipe). [DecideTunnel] refuses them unless the
 // profile's Loopback list names them. The CDP layer refuses the same thing for plain HTTP, so a
 // change to one of the two is not a hole in the other.
 //
-// # Why it is not an open relay worth worrying about
+// # Why it is not an open relay
 //
 // It listens on loopback and forwards GET, HEAD, and a POST to an origin the profile has a write
-// grant for — and refuses loopback destinations it was not told about. Any local process that could
-// reach it could already make the same request directly, so it hands out no reach that was not
-// already there.
+// grant for, and refuses loopback destinations it was not told about. Any local process that could
+// reach it could already make the same request directly.
 //
-// The POST is the one thing here that a person's decision opens, and this layer answers only the
-// part of the write rule it is able to: whether the origin was granted. It cannot see whether a
-// request is a document, and it has no idea what an act is doing, so the other four conditions are
-// the CDP fence's — which is the same division this layer already makes for the site allowlist, for
-// the same reason. See decideWrite.
+// This layer answers only the part of the write rule it can: whether the origin was granted. It
+// cannot see whether a request is a document or what an act is doing, so the other four conditions
+// are the CDP fence's (as for the site allowlist). See decideWrite.
 type Proxy struct {
 	// policy is swapped only on an embedded proxy, by SetEmbeddedPolicy; every request reads it once.
 	policy    atomic.Pointer[Policy]
@@ -181,13 +176,11 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// ResourceType is left empty on purpose, and it is READ as a signal rather than merely absent.
-	// This layer sees bytes, not Chrome's classification, so it cannot tell a document from a
-	// sub-resource — and two of Decide's rules turn on exactly that. The allowlist applies only to
-	// documents (spec §5.4, §5.5), and the write rule's other four conditions need to know both which
-	// requests are documents and which act is in flight. Both are left to the layer that can see, and
-	// Decide branches on the empty string to say so. See decideWrite for what this layer still
-	// answers, and for the gate run that found the two layers disagreeing.
+	// ResourceType is left empty on purpose, and it is READ as a signal. This layer sees bytes, not
+	// Chrome's classification, so it cannot tell a document from a sub-resource, and two of Decide's
+	// rules turn on that: the allowlist applies only to documents, and the write rule's other four
+	// conditions need to know which requests are documents and which act is in flight. Decide
+	// branches on the empty string to leave those to the CDP layer. See decideWrite.
 	verdict := Verdict{Allow: true}
 	if !p.person.Load() {
 		verdict = Decide(*p.policy.Load(), Request{

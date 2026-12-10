@@ -222,12 +222,18 @@ async fn open_sibling(
     let parent = work_nodes::get(pool, parent_id).await.map_err(node_error)?;
     let goal = with_handoff(&source.goal, handoff);
     check_guards(pool, source, &parent, &goal).await?;
+    // The sibling starts from what the source started from, plus the learned pointers when the pair
+    // is live; its scope (`owned_paths`) is the source's, unchanged.
+    let pointers =
+        crate::context_fit::learn::with_learned(pool, &source.owned_paths, source.pointers.clone())
+            .await;
     let args = OpenArgs {
         parent_id: Some(parent.id.clone()),
         kind: source.kind.clone(),
         title: source.title.clone(),
         goal,
         owned_paths: source.owned_paths.clone(),
+        pointers,
         budget_tokens: source.budget_tokens,
         task_id: source.task_id.clone(),
         ..OpenArgs::default()
@@ -240,17 +246,14 @@ async fn open_sibling(
     let limits = limits_for(pool, source.project_id.as_deref()).await;
     match work_nodes::open_linked(pool, source.project_id.as_deref(), &limits, &args, links).await {
         Ok(opened) => Ok(opened.id),
-        Err(NodeError::Db(error))
-            if error
-                .as_database_error()
-                .is_some_and(|database_error| database_error.is_unique_violation()) =>
-        {
+        // A concurrent winner refuses this open through whichever guard it trips first (overlap,
+        // width) or through the unique index, so any refusal asks whether there is one.
+        Err(error) => {
             let winner = existing_continuation(pool, &source.id)
                 .await
                 .map_err(db_error)?;
-            winner.map(|(id, _)| id).ok_or_else(|| db_error(error))
+            winner.map(|(id, _)| id).ok_or_else(|| node_error(error))
         }
-        Err(error) => Err(node_error(error)),
     }
 }
 
@@ -488,6 +491,26 @@ mod tests {
             goal.contains("Keep the original goal"),
             "the goal lost the original text: {goal:?}"
         );
+    }
+
+    /// The loser of two concurrent calls reaches `open_sibling` after the winner's sibling is
+    /// already running, so a guard refuses it before the unique index can.
+    #[tokio::test]
+    async fn a_late_open_sibling_answers_the_one_already_open() {
+        let state = state().await;
+        seed_node(&state, "root", None, "root", 0, "running", None, None).await;
+        seed_handoff(&state, "handoff", "root", "root").await;
+        let source = work_nodes::get(&state.pool, "handoff").await.unwrap();
+
+        let first = open_sibling(&state.pool, &source, "handoff.md", None)
+            .await
+            .unwrap();
+        let second = open_sibling(&state.pool, &source, "handoff.md", None)
+            .await
+            .unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(children(&state, "root").await, 2);
     }
 
     #[tokio::test]

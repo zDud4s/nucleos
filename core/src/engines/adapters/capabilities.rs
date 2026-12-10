@@ -1,6 +1,5 @@
-//! What an engine's CLI can do on its own, declared by its adapter (spec
-//! `2026-11-18-motor-por-contrato-design.md` §6.2). Plain data: a caller asks the capability, never
-//! the engine's name, and a missing one is refused or replaced by the daemon (§6.3).
+//! What an engine's CLI can do on its own, declared by its adapter. Plain data: a caller asks the
+//! capability, never the engine's name, and a missing one is refused or replaced by the daemon.
 
 use crate::execution::runner::Permission;
 

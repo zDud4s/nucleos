@@ -1,4 +1,4 @@
-//! The person's seat in the agent's headless browser (spec browser-volante §4.3).
+//! The person's seat in the agent's headless browser.
 //!
 //! Holds the in-memory state of that seat: the `seat_nonce` the shell must present with each input
 //! (never persisted, never logged) and the "wheel returned" flag the UI is told about once.

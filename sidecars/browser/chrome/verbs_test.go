@@ -247,9 +247,8 @@ func TestAVerbThatNamesAnElementIsRefusedWithoutOne(t *testing.T) {
 
 // TestARefFromNoSnapshotSaysThatIsWhatHappened.
 //
-// This used to come back as off-allowlist, which told the agent that a security decision had been
-// taken about a page when what had actually happened was that the page moved. The two point in
-// opposite directions: one says ask somewhere else, the other says look again.
+// It must not read as off-allowlist (a security decision) when the page merely moved: one says ask
+// somewhere else, the other says look again.
 func TestARefFromNoSnapshotSaysThatIsWhatHappened(t *testing.T) {
 	_, driver := connected(t)
 	session := opened(t, driver)

@@ -101,8 +101,8 @@ func TestAClickThatStartsNothingCostsOnlyTheReactionWindow(t *testing.T) {
 			t.Fatalf("click %d: %v", i, err)
 		}
 	}
-	// MEASURED at about five and a half seconds, which is mostly not this wait: an act already pays
-	// the fence's refusal window, and three of those are the bulk of it. The number below sits
+	// Typically about five and a half seconds, mostly not this wait: an act already pays the
+	// fence's refusal window, and three of those are the bulk of it. The number below sits
 	// between the two worlds this can be in — about five seconds when an inert click reacts and
 	// returns, about fifty when each one falls through to the load deadline instead.
 	if spent := time.Since(began); spent > 12*time.Second {

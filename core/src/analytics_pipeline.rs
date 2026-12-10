@@ -1,7 +1,7 @@
-//! Pipeline and autopilot health for the analytics page (spec 2026-10-17-analytics-pipeline).
+//! Pipeline and autopilot health for the analytics page.
 //!
 //! Read side: one report per scope and window, built block by block; a block that fails becomes
-//! `{"error": ...}` and the others still come (spec D5). Write side lives in `sampler` (slot
+//! `{"error": ...}` and the others still come. Write side lives in `sampler` (slot
 //! samples) and in `verify::postgate::record_transition` (colour changes).
 
 pub mod autopilot;
@@ -19,7 +19,7 @@ use sqlx::SqlitePool;
 
 use crate::analytics::{Scope, Span, Window};
 
-/// A block, or why it could not be computed (spec D5): nine good blocks and one error beat an
+/// A block, or why it could not be computed: nine good blocks and one error beat an
 /// empty screen.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -43,7 +43,7 @@ pub(crate) fn block<T>(name: &'static str, result: sqlx::Result<T>) -> Block<T> 
     }
 }
 
-/// Since when the two new records hold data (spec §7.1, §8 "sem histórico").
+/// Since when the two new records hold data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct History {
     /// When recording began: the transitions migration's own `installed_on`, so "no red since"
@@ -185,7 +185,7 @@ pub(crate) mod tests {
         serde_json::to_value(built).unwrap()
     }
 
-    /// The envelope is F1's (spec §7.1): scope, days, UTC, the two inclusive spans, and history.
+    /// The envelope: scope, days, UTC, the two inclusive spans, and history.
     #[tokio::test]
     async fn the_envelope_matches_the_first_phase_and_dates_the_history() {
         let pool = crate::testdb::fresh_pool().await;
@@ -228,7 +228,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// `Block<T>` serialises as the block itself or as `{"error": code}` (spec §7.1, D5).
+    /// `Block<T>` serialises as the block itself or as `{"error": code}`.
     #[test]
     fn a_block_is_its_value_or_an_error_object() {
         let ready: Block<i64> = Block::Ready(3);
@@ -242,7 +242,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Spec §11 and D5: a block whose query fails answers `{"error"}` and the rest still render.
+    /// A block whose query fails answers `{"error"}` and the rest still render.
     #[tokio::test]
     async fn a_failing_block_returns_its_error_and_the_others_still_render() {
         let pool = crate::testdb::fresh_pool().await;
@@ -259,7 +259,7 @@ pub(crate) mod tests {
         assert!(json["pressure"].is_object(), "metric 10 is built: {json}");
     }
 
-    /// Spec §12.6: the pipeline's reads search an index, globally and per project. Exempt, on
+    /// The pipeline's reads search an index, globally and per project. Exempt, on
     /// purpose: `postgate_state` (one row per project) and `postgate_transitions` (a few rows per
     /// incident, read whole up to the window's end); `flaky::history` uses the existing
     /// `(project_id, started_at)` index, and `observe::deviation` (per project, for the bypass)
@@ -319,7 +319,7 @@ pub(crate) mod tests {
         assert!(scans.is_empty(), "full scans: {scans:#?}");
     }
 
-    /// Spec §10: the three history tables exist with the columns and constraints it names.
+    /// The three history tables exist with the columns and constraints it names.
     #[tokio::test]
     async fn the_history_tables_take_the_spec_columns() {
         let pool = crate::testdb::fresh_pool().await;

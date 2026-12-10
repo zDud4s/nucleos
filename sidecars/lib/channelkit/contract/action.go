@@ -6,13 +6,23 @@ import (
 	"strconv"
 )
 
-// ActionType discriminates an outbox action (T3).
+// ActionType discriminates an outbox action.
 type ActionType string
 
 const (
 	ActionSend         ActionType = "send"
 	ActionEdit         ActionType = "edit"
 	ActionAnswerAction ActionType = "answer_action"
+	ActionCreateTopic  ActionType = "create_topic"
+	ActionRenameTopic  ActionType = "rename_topic"
+)
+
+// Failure reasons of topic actions that the core matches. All are permanent
+// (retryable: false).
+const (
+	ReasonNotForum       = "not_forum"
+	ReasonNoRights       = "no_rights"
+	ReasonThreadNotFound = "thread_not_found"
 )
 
 // UnmarshalJSON accepts only the known action types; any other is a decode error.
@@ -22,7 +32,7 @@ func (t *ActionType) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	switch ActionType(s) {
-	case ActionSend, ActionEdit, ActionAnswerAction:
+	case ActionSend, ActionEdit, ActionAnswerAction, ActionCreateTopic, ActionRenameTopic:
 		*t = ActionType(s)
 		return nil
 	}
@@ -87,6 +97,8 @@ type actionRaw struct {
 	Buttons            [][]buttonRaw `json:"buttons,omitempty"`
 	Silent             bool          `json:"silent,omitempty"`
 	Generation         *uint64       `json:"generation,omitempty"`
+	Name               *string       `json:"name,omitempty"`
+	ThreadID           *string       `json:"thread_id,omitempty"`
 }
 
 // Validate checks the fields common to all actions, then the rules of the type.
@@ -100,11 +112,14 @@ func (a *actionRaw) Validate() *Error {
 	if err := checkRef(*a.Conversation, "/conversation"); err != nil {
 		return err
 	}
+	if a.ThreadID != nil && *a.Type != ActionRenameTopic {
+		return errForbidden("/thread_id")
+	}
 	switch *a.Type {
 	case ActionSend:
 		if err := firstForbidden(
 			a.Target != nil, "/target", a.TargetPlatformRefs != nil, "/target_platform_refs",
-			a.ActionRef != nil, "/action_ref", a.Text != nil, "/text"); err != nil {
+			a.ActionRef != nil, "/action_ref", a.Text != nil, "/text", a.Name != nil, "/name"); err != nil {
 			return err
 		}
 		return a.validateSend()
@@ -112,6 +127,10 @@ func (a *actionRaw) Validate() *Error {
 		return a.validateEdit()
 	case ActionAnswerAction:
 		return a.validateAnswer()
+	case ActionCreateTopic:
+		return a.validateCreateTopic()
+	case ActionRenameTopic:
+		return a.validateRenameTopic()
 	}
 	return &Error{Code: CodeDecode, At: "/type"}
 }
@@ -130,7 +149,7 @@ func firstForbidden(pairs ...any) *Error {
 func (a *actionRaw) validateEdit() *Error {
 	if err := firstForbidden(
 		a.ReplyTo != nil, "/reply_to", a.ReplyToPlatformRef != nil, "/reply_to_platform_ref",
-		a.ActionRef != nil, "/action_ref", a.Text != nil, "/text"); err != nil {
+		a.ActionRef != nil, "/action_ref", a.Text != nil, "/text", a.Name != nil, "/name"); err != nil {
 		return err
 	}
 	if a.Target == nil {
@@ -167,7 +186,7 @@ func (a *actionRaw) validateAnswer() *Error {
 	if err := firstForbidden(
 		a.ReplyTo != nil, "/reply_to", a.ReplyToPlatformRef != nil, "/reply_to_platform_ref",
 		a.Target != nil, "/target", a.TargetPlatformRefs != nil, "/target_platform_refs",
-		a.Parts != nil, "/parts", a.Buttons != nil, "/buttons"); err != nil {
+		a.Parts != nil, "/parts", a.Buttons != nil, "/buttons", a.Name != nil, "/name"); err != nil {
 		return err
 	}
 	if a.ActionRef == nil {
@@ -183,6 +202,62 @@ func (a *actionRaw) validateAnswer() *Error {
 		return errRequiredIf("/text")
 	}
 	return nil
+}
+
+// validateCreateTopic allows only the name beyond the common fields.
+func (a *actionRaw) validateCreateTopic() *Error {
+	if err := firstForbidden(
+		a.ReplyTo != nil, "/reply_to", a.ReplyToPlatformRef != nil, "/reply_to_platform_ref",
+		a.Target != nil, "/target", a.TargetPlatformRefs != nil, "/target_platform_refs",
+		a.Parts != nil, "/parts", a.Buttons != nil, "/buttons", a.Silent, "/silent",
+		a.ActionRef != nil, "/action_ref", a.Text != nil, "/text"); err != nil {
+		return err
+	}
+	if a.Name == nil {
+		return errRequiredIf("/name")
+	}
+	if *a.Name == "" {
+		return errEmpty("/name")
+	}
+	return checkRef(*a.Name, "/name")
+}
+
+// validateRenameTopic allows only the thread (a decimal thread id) and the new name
+// beyond the common fields.
+func (a *actionRaw) validateRenameTopic() *Error {
+	if err := firstForbidden(
+		a.ReplyTo != nil, "/reply_to", a.ReplyToPlatformRef != nil, "/reply_to_platform_ref",
+		a.Target != nil, "/target", a.TargetPlatformRefs != nil, "/target_platform_refs",
+		a.Parts != nil, "/parts", a.Buttons != nil, "/buttons", a.Silent, "/silent",
+		a.ActionRef != nil, "/action_ref", a.Text != nil, "/text"); err != nil {
+		return err
+	}
+	if a.ThreadID == nil {
+		return errRequiredIf("/thread_id")
+	}
+	if !decimalThread(*a.ThreadID) {
+		return errGrammar("/thread_id")
+	}
+	if a.Name == nil {
+		return errRequiredIf("/name")
+	}
+	if *a.Name == "" {
+		return errEmpty("/name")
+	}
+	return checkRef(*a.Name, "/name")
+}
+
+// decimalThread reports whether s is a thread id: 1-20 ASCII digits.
+func decimalThread(s string) bool {
+	if s == "" || len(s) > 20 {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *actionRaw) validateSend() *Error {
@@ -315,7 +390,7 @@ type Button struct {
 	Token string `json:"token"`
 }
 
-// Action is one outbox action: Send, Edit or AnswerAction.
+// Action is one outbox action: Send, Edit, AnswerAction, CreateTopic or RenameTopic.
 type Action interface {
 	// ActionID is the id of the outbox row the action came from (always >= 1).
 	ActionID() uint64
@@ -362,7 +437,7 @@ type sendWire struct {
 	Generation         uint64     `json:"generation,omitempty"`
 }
 
-// MarshalJSON encodes the action in its wire form, omitting defaults (T6).
+// MarshalJSON encodes the action in its wire form, omitting defaults.
 func (s Send) MarshalJSON() ([]byte, error) {
 	return json.Marshal(sendWire{s.ID, ActionSend, s.Conversation, s.ReplyTo, s.ReplyToPlatformRef, s.Parts, s.Buttons, s.Silent, s.Generation})
 }
@@ -437,7 +512,7 @@ type editWire struct {
 	Generation         uint64     `json:"generation,omitempty"`
 }
 
-// MarshalJSON encodes the action in its wire form, omitting defaults (T6).
+// MarshalJSON encodes the action in its wire form, omitting defaults.
 func (e Edit) MarshalJSON() ([]byte, error) {
 	return json.Marshal(editWire{e.ID, ActionEdit, e.Conversation, e.Target, e.TargetPlatformRefs, e.Parts, e.Buttons, e.Generation})
 }
@@ -474,6 +549,73 @@ func (a AnswerAction) MarshalJSON() ([]byte, error) {
 	return json.Marshal(answerWire{a.ID, ActionAnswerAction, a.Conversation, a.ActionRef, a.Text, a.Generation})
 }
 
+// CreateTopic creates a topic named Name in a chat (Conversation carries no
+// thread). The ok ack carries platform_refs = [thread_id], a decimal string.
+// The core emits it only to an adapter that declared the topics capability.
+type CreateTopic struct {
+	ID           uint64
+	Conversation string
+	Name         string
+	Generation   uint64
+}
+
+// ActionID returns the outbox row id.
+func (c CreateTopic) ActionID() uint64 { return c.ID }
+
+// LeaseGeneration returns the lease generation of the delivery.
+func (c CreateTopic) LeaseGeneration() uint64 { return c.Generation }
+
+// Type returns ActionCreateTopic.
+func (CreateTopic) Type() ActionType { return ActionCreateTopic }
+
+type createTopicWire struct {
+	ID           uint64     `json:"id"`
+	Type         ActionType `json:"type"`
+	Conversation string     `json:"conversation"`
+	Name         string     `json:"name"`
+	Generation   uint64     `json:"generation,omitempty"`
+}
+
+// MarshalJSON encodes the action in its wire form.
+func (c CreateTopic) MarshalJSON() ([]byte, error) {
+	return json.Marshal(createTopicWire{c.ID, ActionCreateTopic, c.Conversation, c.Name, c.Generation})
+}
+
+// RenameTopic renames an existing topic in place: Conversation is the chat (no
+// thread), ThreadID the topic's thread id as a decimal string. The ok ack carries
+// no platform refs; a platform answering "not modified" counts as ok. The core
+// emits it only to an adapter that declared the topics capability.
+type RenameTopic struct {
+	ID           uint64
+	Conversation string
+	ThreadID     string
+	Name         string
+	Generation   uint64
+}
+
+// ActionID returns the outbox row id.
+func (r RenameTopic) ActionID() uint64 { return r.ID }
+
+// LeaseGeneration returns the lease generation of the delivery.
+func (r RenameTopic) LeaseGeneration() uint64 { return r.Generation }
+
+// Type returns ActionRenameTopic.
+func (RenameTopic) Type() ActionType { return ActionRenameTopic }
+
+type renameTopicWire struct {
+	ID           uint64     `json:"id"`
+	Type         ActionType `json:"type"`
+	Conversation string     `json:"conversation"`
+	ThreadID     string     `json:"thread_id"`
+	Name         string     `json:"name"`
+	Generation   uint64     `json:"generation,omitempty"`
+}
+
+// MarshalJSON encodes the action in its wire form.
+func (r RenameTopic) MarshalJSON() ([]byte, error) {
+	return json.Marshal(renameTopicWire{r.ID, ActionRenameTopic, r.Conversation, r.ThreadID, r.Name, r.Generation})
+}
+
 // ParseAction decodes one outbox action leniently (an output shape: unknown keys
 // are ignored). Unknown types and invalid actions return an error; DecodeAction
 // wraps this and also builds the rescue ack.
@@ -499,6 +641,10 @@ func ParseAction(b []byte) (Action, error) {
 		}, nil
 	case ActionAnswerAction:
 		return AnswerAction{ID: *r.ID, Conversation: *r.Conversation, ActionRef: *r.ActionRef, Text: *r.Text, Generation: generation}, nil
+	case ActionCreateTopic:
+		return CreateTopic{ID: *r.ID, Conversation: *r.Conversation, Name: *r.Name, Generation: generation}, nil
+	case ActionRenameTopic:
+		return RenameTopic{ID: *r.ID, Conversation: *r.Conversation, ThreadID: *r.ThreadID, Name: *r.Name, Generation: generation}, nil
 	}
 	s := Send{
 		ID:           *r.ID,

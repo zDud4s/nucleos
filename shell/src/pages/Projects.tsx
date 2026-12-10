@@ -47,82 +47,34 @@ import "./projects.css";
  * Projects — the inspector: a project's tree, read-only, and for now the
  * "On its own" view, which is not.
  *
- * The page exists because two facts about a project were only readable by
- * leaving the app: what it will do on its own (its `autopilot.yaml`, on disk)
- * and what its tree currently looks like. Both are shown here, and this page
- * edits neither FILE.
+ * Two facts about a project: what it will do on its own (its `autopilot.yaml`)
+ * and what its tree looks like. This page edits no FILE: a shell that wrote
+ * repo files would be a second author of documents git owns.
  *
- * **The rule that used to justify that, and what is left of it.** The sentence
- * was: a shell that offered to write the rules file would be a second author of
- * a document git already owns. That is still true of every `.rs`, every
- * `package.json`, every file in the tree below — which is the whole of what
- * this page browses, and why nothing here is editable.
+ * The one exception is `autopilot.yaml`, which is not git-owned: it is
+ * **per-developer configuration, kept in `~/.nucleos/projects/<id>/`**, parsed by
+ * the núcleo with a schema, a range check and `deny_unknown_fields`. The boundary
+ * is **who is the file's legitimate author**, and it lives as data in
+ * `core/src/ownership.rs`, served by `GET /projects/{id}/ownership`. Its editor
+ * is in the project workspace, as raw text and not as a form, because
+ * re-serialising the YAML would delete the comments somebody left in it.
  *
- * It stopped being true of one file, and the exception is worth writing down so
- * nobody restores the rule over it in six months. The project's `autopilot.yaml`
- * is not a document git owns: it is **per-developer configuration, kept in
- * `~/.nucleos/projects/<id>/` and not in the project at all**, that the
- * núcleo itself parses, with a schema, a range check and `deny_unknown_fields`.
- * An editor that holds text to that schema before saving is not a distracted
- * second author, it is a better-informed one — `vim` saves `gate_commmand:`
- * happily and leaves the project silently ungated for ever. The boundary is
- * therefore not *read vs. write* but **who is the file's legitimate author**,
- * and it lives as data in `core/src/ownership.rs`, served by
- * `GET /projects/{id}/ownership`. The editor for it is in the project workspace,
- * which is where a person goes to change how a project behaves; this page is
- * where they go to look at what is in it.
+ * The "On its own" view makes two writes, both to the núcleo's database and
+ * neither to a file: the WIP ceiling and the judge that answers for a
+ * conversation on Auto. Both are safety controls and live in
+ * `project/OnItsOwn.tsx`; this page mounts it for its `rules` view. Browse,
+ * Search and Diff only read.
  *
- * The sentence still constrains the *form* even there, which is the part most
- * easily lost: the workspace edits that file as raw text and not as a form,
- * because a form would have to re-serialise the YAML and re-serialising deletes
- * the comment somebody left explaining why a schedule is switched off.
+ * The four views are in the route (`/projects/$projectId/inspect/$view`), and so
+ * are the folder, the open file and the query, so a reload keeps them and they
+ * can be linked to. An unknown `$view` falls back to `browse` rather than 404ing.
  *
- * **It is not read-only, whatever this header used to say.** The "On its own"
- * view makes two writes, both to the núcleo's
- * database and neither to a file: the WIP ceiling and the judge that answers for
- * a conversation on Auto. Both are safety controls, and both now live in
- * `project/OnItsOwn.tsx` — lifted out whole so they can move to the project
- * workspace, where a person goes to change how a project behaves. Until they do,
- * this page mounts that component for its `rules` view. Browse, Search and Diff
- * are the part that reads and only reads.
- *
- * The four views are in the route (`/projects/$projectId/inspect/$view`) so a
- * folder somebody is looking at survives a reload and can be linked to. An
- * unknown `$view` falls back to `browse` rather than 404ing: a route parameter
- * is a string, anybody can type one, and a typo in a path is not a missing page.
- *
- * ---
- *
- * **What the 2026-08-30 pass changed, and why none of it is a new author.**
- *
- * The page had every right answer and no hierarchy. Four views drawn as equal
- * peers, though three of them read the tree — and are superseded by the Código
- * mode, as `router.tsx` says — while the fourth reads what the project does
- * without you and is superseded by nothing that exists. Under that fourth tab,
- * five panels of equal weight in the order the struct declares its fields.
- *
- * Three things were wrong in ways only pixels showed:
- *
- * - A completely halted project — rules that will not parse, a queue refusing
- *   every merge, a brake holding — produced one loud alert followed by two
- *   panels saying "nothing is scheduled" and "no commit starts anything here",
- *   which the alert directly above had just disclaimed, and then the two most
- *   consequential sentences on the page in the quietest style on it. So: the
- *   findings are lifted into a strip at the top, visible from every view; the
- *   empty lists are not drawn at all when the alert has already explained them;
- *   and the gate's contradiction is an alert rather than muted body text.
- * - `Badge` was doing four jobs, and `armed` meant two different things in two
- *   adjacent panels. Now a filled badge is the state of a **rule** and nothing
- *   else. A file's state is a word beside its name, a gate is a command, a
- *   ceiling is a `Meter`.
- * - The header said what the page *is* rather than what it *found*, which
- *   `PageHeader`'s own docstring forbids — and said it about a folder even on
- *   the view that reads no folder.
- *
- * And the header's oldest claim was not true: the *view* was in the route, but
- * the folder, the open file and the query were component state that died on
- * every reload. They are search params now, so the promise the module made is
- * one the module keeps.
+ * Design rules kept here: the findings are lifted into a strip at the top, visible
+ * from every view, and empty lists are not drawn when an alert has already
+ * explained them. A filled `Badge` is the state of a **rule** and nothing else (a
+ * file's state is a word beside its name, a gate is a command, a ceiling is a
+ * `Meter`). The header says what the page *found*, not what it *is*, as
+ * `PageHeader`'s own docstring requires.
  */
 
 /** What the inspector carries in the location besides the view. */
@@ -139,16 +91,14 @@ interface InspectSearch {
    * The line a search hit points at, in the open file. `unknown` because it is
    * read straight off the location and `lineOf` decides what it means — until
    * `router.tsx` validates it, the real route strips it and a hit opens the file
-   * at the top, which is what it did before this param existed.
+   * at the top.
    */
   line?: unknown;
 }
 
 /**
- * Where this inspector lives, now that the workspace owns the shorter path.
- *
- * One function rather than three template literals, because the two callers
- * below drifted apart the moment there was a prefix to forget.
+ * Where this inspector lives (the workspace owns the shorter path). One function,
+ * so callers cannot drift apart on the prefix.
  */
 function inspectPath(projectId: string, view: ProjectView): string {
   return `/projects/${projectId}/inspect/${view}`;
@@ -267,30 +217,17 @@ const WEIGHT_MARK: Record<ConcernWeight, string> = {
 /**
  * Everything wrong with this project, at the top, on every view.
  *
- * Modelled on the Teams console's in-flight strip, including the part that
- * matters most: **it renders nothing when there is nothing**. An "all clear"
- * row would be a permanent hole in every healthy project's page, and the
- * headline already reports the state.
+ * Modelled on the Teams console's in-flight strip: **it renders nothing when
+ * there is nothing** (the headline already reports the state).
  *
- * It exists because these findings were unreachable. Three of them lived under
- * the fourth tab — the one with the most generic name, behind a link from the
- * Código mode that advertises only the other three — and two of those were
- * muted body text. Somebody landing on `browse`, which is where every arrival
- * lands, could not learn from this page that the project in front of them was
- * doing nothing at all.
+ * **Each finding leads to where it is fixed, named by what you do there**, not
+ * to the inspector tab that merely shows it.
  *
- * **Each finding leads to where it is fixed, named by what you do there.** It
- * used to link to the inspector tab that showed it — "On its own" on every row,
- * including "no folder has been recorded", which that tab cannot fix — so the
- * person who has to make the fix got a diagnosis and a link back to it.
+ * **On the view that shows a finding at length, the row is not drawn at all**, so
+ * the same fact is not said twice; the block below carries its own way to the fix.
  *
- * **On the view that shows a finding at length, the row is not drawn at all.**
- * Dropping only its link left the same fact twice, a hundred and fifty pixels
- * apart; the block below says it in full and carries its own way to the fix.
- *
- * The weight is spoken as well as drawn. The glyph is `aria-hidden`, so a screen
- * reader heard every row as the same kind of sentence; "Stopped:" and "Held:"
- * are the difference between a fault and a brake doing its job.
+ * The weight is spoken as well as drawn. The glyph is `aria-hidden`; "Stopped:"
+ * and "Held:" are the difference between a fault and a brake doing its job.
  */
 function Concerns({
   rules,
@@ -348,17 +285,12 @@ function ConcernRow({ concern }: { concern: Concern }) {
  * The shared tab strip (`.ui-tab-list`, `.ui-tab`) used directly rather than `LinkTabs`, which
  * has no non-link tab and no divider.
  *
- * Browse, Search and Diff are three ways of reading the tree and are superseded
- * by the Código mode the day it grows them. "On its own" answers a different
- * question, is superseded by nothing that exists, and holds the page's two
- * controls — which is why it is leaving for the project workspace. Drawn as four
- * equal tabs, the durable one was the last of four and had the most generic name
- * on the screen.
+ * Browse, Search and Diff are three ways of reading the tree; "On its own" answers
+ * a different question and holds the page's two controls.
  *
- * **Search and Diff are not links when there is no folder.** Both would open on
- * the same refusal the browse view already gives, which is a click spent learning
- * something the page knew. They stay on the row — a tab that vanishes leaves no
- * trace of what is missing — as text, with the reason on it.
+ * **Search and Diff are not links when there is no folder**: both would open on
+ * the refusal browse already gives. They stay on the row as text, with the reason
+ * on it, since a vanished tab leaves no trace of what is missing.
  */
 function ViewTabs({
   projectId,
@@ -440,26 +372,18 @@ function ProjectViews({
  * The shell can tell the first apart with certainty (it holds `project_root`).
  * It cannot tell the second from the third, and says so rather than picking.
  *
- * **All three answers are `RefusalNote` now.** Two of them were a hand-rolled
- * copy of it — `.pj-absence`, an info tint with a 3px left rule, which is that
- * component's recipe under a page's own name — and they carried the same
- * `role="status"` for the same reason: a refusal is a considered answer and
- * nothing broke, so nothing should interrupt what a screen reader is in the
- * middle of saying. What the primitive adds is the refusal's own code beside
- * the sentence, which is the string that survives a rewording and the one a
- * person quotes when the sentence does not explain enough.
+ * All three answers are `RefusalNote` (`role="status"`: a refusal is a considered
+ * answer and nothing broke, so it should not interrupt a screen reader), which
+ * also shows the refusal's own code beside the sentence.
  *
  * The 404 sentence is keyed on `error.code` rather than on the literal
- * `not_found`, and that is not cleverness for its own sake: `client.ts` derives
- * a code from the status only when the daemon did not name one itself, so a
- * route answering 404 under a name of its own would slip past a hardcoded key
- * and take the generic sentence instead. The branch has already decided this is
- * the 404; the key only says "whatever this one was called".
+ * `not_found`: `client.ts` derives a code from the status only when the daemon did
+ * not name one itself, so a route answering 404 under a name of its own would slip
+ * past a hardcoded key. The branch has already decided this is the 404.
  *
- * **And the 404 carries the way to the fix.** Both of its causes that are not a
- * typo are put right on the Autopilot page, where a folder is recorded — which
- * the sentence used to say as plain text, leaving the person to go and find it.
- * `RefusalNote` takes a sentence and not a link, so the link sits under it.
+ * The 404 carries the way to the fix: both of its causes that are not a typo are
+ * put right on the Autopilot page, where a folder is recorded. `RefusalNote` takes
+ * a sentence and not a link, so the link sits under it.
  */
 function InspectAbsence({
   error,
@@ -505,10 +429,8 @@ function InspectAbsence({
 /**
  * The tree, and one file beside it.
  *
- * Two columns rather than a listing with the file underneath it: a folder and
- * the file you opened from it are read together, and a file pushed below a nine
- * row listing puts the thing you asked for off the bottom of the screen. The
- * shape is the Código mode's, deliberately — that surface solved this first.
+ * Two columns rather than a listing with the file underneath it, so the file you
+ * opened is not pushed off the bottom of the screen. The shape is the Código mode's.
  *
  * The folder and the open file live in the location. Walking into a folder
  * **pushes**, because it is going somewhere and back should walk you out again.
@@ -673,11 +595,9 @@ function useSlashFocus(field: { current: HTMLInputElement | null }) {
 /**
  * Where in the tree you are, and every step back out of it.
  *
- * The segment you are standing on is **text**, not a disabled control. It was a
- * `Button variant="link" disabled`, which is the accent colour at 45% opacity
- * with no background of its own — so the one crumb somebody most wants to read
- * was drawn as the faintest thing in the trail, and looked broken rather than
- * current. jsdom cannot see that; the screenshot could.
+ * The segment you are standing on is **text**, not a disabled control: a disabled
+ * link button is drawn at 45% opacity, the faintest thing in the trail, and looks
+ * broken rather than current.
  */
 function Breadcrumbs({ path, onGo }: { path: string; onGo: (path: string) => void }) {
   const segments = pathSegments(path);
@@ -724,16 +644,9 @@ function Breadcrumbs({ path, onGo }: { path: string; onGo: (path: string) => voi
  * Never rendered as markup, and there is no `dangerouslySetInnerHTML` on this
  * page: everything shown here is somebody else's file, and a project under
  * autopilot is a project where an agent may have written it. The numbers are
- * text nodes in a column of their own, so that stays true — and they are here
- * because the search beside this view answers in line numbers, and a hit at
- * line 612 was previously unfindable in the file it named.
+ * text nodes in a column of their own, so that stays true.
  *
- * Titled by its path. It was titled "File" with the path on a faint second
- * line — a heading that named the kind of thing and a caption that named the
- * thing, which is the wrong way round for the one fact the panel is about.
- *
- * A `line` from a search hit is scrolled to and marked, so "612" is somewhere
- * the page takes you rather than a number you carry in your head and scroll for.
+ * Titled by its path. A `line` from a search hit is scrolled to and marked.
  */
 function FileView({
   projectId,
@@ -833,10 +746,8 @@ function FileBody({ text, line }: { text: string; line: number | null }) {
  * Plain text, over a subtree, answered in line numbers.
  *
  * What was **asked** lives in the location and what is being **typed** does
- * not: typing is not searching, and a query per keystroke would walk somebody's
- * whole tree once per character. Putting the asked query in the route is what
- * makes a result something you can send to a person — which the module header
- * has claimed since it was written and which was not true until now.
+ * not: a query per keystroke would walk somebody's whole tree once per character.
+ * The asked query in the route makes a result linkable.
  */
 function GrepPanel({ projectId, projectRoot }: { projectId: string; projectRoot: string | null }) {
   const navigate = useNavigate();

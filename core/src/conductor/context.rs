@@ -47,8 +47,8 @@ fn is_orchestrator(kind: &str) -> bool {
 }
 
 /// The defaults of `nodes.leaf_budget` and `nodes.orchestrator_budget` in `speed.yaml`.
-const DEFAULT_LEAF_BUDGET: i64 = 120_000;
-const DEFAULT_ORCHESTRATOR_BUDGET: i64 = 150_000;
+const DEFAULT_LEAF_BUDGET: i64 = 100_000;
+const DEFAULT_ORCHESTRATOR_BUDGET: i64 = 125_000;
 
 /// The limits a budget gives: warn at 80% of it, wrap at 100%.
 fn limits_for_budget(budget: i64, block: i64) -> ContextLimits {
@@ -161,12 +161,14 @@ pub async fn verdict_for_run(
     }))
 }
 
+/// The directory holding every handoff file of one tree root; the parent of `handoff_path`.
+pub fn handoff_dir(state_dir: &Path, root_id: &str) -> PathBuf {
+    state_dir.join("nodes").join(root_id)
+}
+
 /// The only file a node at its context limit may write.
 pub fn handoff_path(state_dir: &Path, root_id: &str, node_id: &str) -> PathBuf {
-    state_dir
-        .join("nodes")
-        .join(root_id)
-        .join(format!("{node_id}.md"))
+    handoff_dir(state_dir, root_id).join(format!("{node_id}.md"))
 }
 
 /// Enforces the narrow tool set allowed while a node wraps its context.
@@ -209,28 +211,41 @@ mod tests {
     const KINDS: [&str; 2] = ["leaf", "orchestrator"];
 
     #[test]
+    fn handoff_dir_is_the_parent_of_handoff_path() {
+        let state = Path::new("state");
+        assert_eq!(
+            handoff_path(state, "root-1", "node-2").parent(),
+            Some(handoff_dir(state, "root-1").as_path())
+        );
+        assert_eq!(
+            handoff_dir(state, "root-1"),
+            state.join("nodes").join("root-1")
+        );
+    }
+
+    #[test]
     fn leaf_warns_at_80_percent_of_its_budget() {
-        assert_eq!(limits("leaf").warn, 96_000);
-        assert_eq!(verdict("leaf", Some(95_999)), Fill::Ok);
-        assert_eq!(verdict("leaf", Some(96_000)), Fill::Warn);
+        assert_eq!(limits("leaf").warn, 80_000);
+        assert_eq!(verdict("leaf", Some(79_999)), Fill::Ok);
+        assert_eq!(verdict("leaf", Some(80_000)), Fill::Warn);
     }
 
     #[test]
     fn leaf_wraps_at_its_budget() {
-        assert_eq!(limits("leaf").wrap, 120_000);
-        assert_eq!(verdict("leaf", Some(119_999)), Fill::Warn);
-        assert_eq!(verdict("leaf", Some(120_000)), Fill::Wrap);
+        assert_eq!(limits("leaf").wrap, 100_000);
+        assert_eq!(verdict("leaf", Some(99_999)), Fill::Warn);
+        assert_eq!(verdict("leaf", Some(100_000)), Fill::Wrap);
     }
 
     #[test]
-    fn orchestrator_warns_at_120k_wraps_at_150k() {
+    fn orchestrator_warns_at_100k_wraps_at_125k() {
         let limits = limits("orchestrator");
-        assert_eq!(limits.warn, 120_000);
-        assert_eq!(limits.wrap, 150_000);
-        assert_eq!(verdict("orchestrator", Some(119_999)), Fill::Ok);
-        assert_eq!(verdict("orchestrator", Some(120_000)), Fill::Warn);
-        assert_eq!(verdict("orchestrator", Some(149_999)), Fill::Warn);
-        assert_eq!(verdict("orchestrator", Some(150_000)), Fill::Wrap);
+        assert_eq!(limits.warn, 100_000);
+        assert_eq!(limits.wrap, 125_000);
+        assert_eq!(verdict("orchestrator", Some(99_999)), Fill::Ok);
+        assert_eq!(verdict("orchestrator", Some(100_000)), Fill::Warn);
+        assert_eq!(verdict("orchestrator", Some(124_999)), Fill::Warn);
+        assert_eq!(verdict("orchestrator", Some(125_000)), Fill::Wrap);
     }
 
     #[test]
@@ -416,7 +431,7 @@ nodes:
     #[tokio::test]
     async fn verdict_for_run_reads_fill_and_node_kind() {
         let pool = crate::testdb::fresh_pool().await;
-        let run_id = seed_run(&pool, Some(120_000)).await;
+        let run_id = seed_run(&pool, Some(100_000)).await;
         seed_node(&pool, "the-node", "leaf", run_id).await;
 
         let verdict = verdict_for_run(&pool, run_id, None, None).await.unwrap();
@@ -480,7 +495,7 @@ nodes:
             ("an-orchestrator", "orchestrator", Fill::Warn),
             ("a-root", "root", Fill::Warn),
         ] {
-            let run_id = seed_run(&pool, Some(120_000)).await;
+            let run_id = seed_run(&pool, Some(100_000)).await;
             seed_node(&pool, node_id, kind, run_id).await;
             assert_eq!(fill_of(&pool, run_id, None, None).await, expected, "{kind}");
         }

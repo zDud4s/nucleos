@@ -11,11 +11,11 @@ import (
 )
 
 // This file answers the HTTP-auth challenges the fence asked for. Fetch.enable carries
-// handleAuthRequests from Connect, so a 401 no longer falls through to a credential sheet nobody sees:
+// handleAuthRequests from Connect, so a 401 does not fall through to a credential sheet nobody sees:
 // the request pauses and the question is ours.
 //
-// With nobody driving the answer is CancelAuth, which is what a pass-through amounted to before. While
-// a person drives it is an auth prompt, answered by continueWithAuth. The credentials the person types
+// With nobody driving the answer is CancelAuth. While a person drives it is an auth prompt,
+// answered by continueWithAuth. The credentials the person types
 // travel from their answer to that one call and nowhere else: not into a log, not into a record, not
 // into an error.
 

@@ -1,4 +1,4 @@
-//! The owner's door to the themes (`/themes*`, spec 2026-10-22 section 6). Owner-only by omission from
+//! The owner's door to the themes (`/themes*`). Owner-only by omission from
 //! every scoped route table in `auth.rs`. The detail answers with the member labels the Brain graph
 //! shows (a note's first line, a knowledge title) and the synthesis column; nothing here is logged.
 

@@ -15,7 +15,7 @@ import (
 const searxngBodyLimit = 1 << 20
 
 // Searxng is the no-API-key provider: a metasearch aggregator the owner runs themselves, very often
-// on loopback. It is not the default for two reasons written down in the spec §3.3 — it is another
+// on loopback. It is not the default for two reasons — it is another
 // process to supervise on Windows, against `sidecars/AGENTS.md`'s static-binary rule, and it breaks
 // on its own when an upstream engine changes its HTML or rate-limits the house IP.
 type Searxng struct {

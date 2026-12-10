@@ -883,14 +883,6 @@ span.calendar-skeleton-event {
   color-scheme: dark;
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .calendar-draft input:not([type="checkbox"]),
-  :root:not([data-theme="dark"]) .calendar-move input {
-    color-scheme: light;
-  }
-}
-
-/* An explicit choice of the light theme wins over the system's preference. */
 :root[data-theme="light"] .calendar-draft input:not([type="checkbox"]),
 :root[data-theme="light"] .calendar-move input {
   color-scheme: light;
@@ -924,9 +916,9 @@ span.calendar-skeleton-event {
 
 .calendar-notification {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: 9rem minmax(0, 1fr) auto;
   align-items: baseline;
-  gap: var(--space-2);
+  gap: var(--space-3);
 }
 
 .calendar-notification-kind {
@@ -940,5 +932,8 @@ span.calendar-skeleton-event {
   font-size: var(--text-sm);
   line-height: var(--leading-snug);
   color: var(--text-muted);
-  overflow-wrap: anywhere;
+  /* One line; the full summary is in the title. */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

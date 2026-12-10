@@ -22,7 +22,7 @@ export function NotchProviders() {
   return (
     <Panel
       title="Quota notch"
-      aside={
+      tip={
         <Tip
           name="About the quota notch"
           tip="A preference of this screen only: it is kept in this browser, not on the background service, and does not follow you to another machine. Each switch decides whether the notch at the top of the window draws that subscription. Saved as you switch; only what the notch draws changes, the quota brake is not affected."

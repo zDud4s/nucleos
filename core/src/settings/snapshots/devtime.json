@@ -2,7 +2,7 @@
   "$defs": {
     "DevtimeActionsConfig": {
       "additionalProperties": false,
-      "description": "The automatic actions' thresholds (actions design spec, sections 4 and 6). A partial or absent\nblock is valid: every field has the spec default.",
+      "description": "The automatic actions' thresholds. A partial or absent\nblock is valid: every field has the spec default.",
       "properties": {
         "effect_min_days": {
           "default": 14,
@@ -84,11 +84,18 @@
           "default": {
             "inject": [
               "D3",
-              "D6"
+              "D6",
+              "D4",
+              "D5",
+              "CTX"
             ],
             "propose": [
               "F1",
-              "F2"
+              "F2",
+              "E2",
+              "B6",
+              "B2",
+              "B3"
             ]
           },
           "description": "Action to the rule ids that start in shadow.",
@@ -341,6 +348,64 @@
       "additionalProperties": false,
       "description": "The context-fit card's thresholds. A partial or absent block is valid: every field has the spec default.",
       "properties": {
+        "learn_budget_min_nodes": {
+          "default": 10,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_max_pointers": {
+          "default": 5,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_min_nodes": {
+          "default": 3,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_sample_limit": {
+          "default": 300,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_small_fit_share": {
+          "default": 0.5,
+          "format": "double",
+          "type": "number"
+        },
+        "learn_small_peak_percent": {
+          "default": 30,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_split_share": {
+          "default": 0.3,
+          "format": "double",
+          "type": "number"
+        },
+        "learn_step_down_percent": {
+          "default": 75,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_step_up_percent": {
+          "default": 125,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_window_days": {
+          "default": 30,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "o1_unread_share": {
           "default": 0.5,
           "format": "double",
@@ -369,6 +434,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "recompute_batch": {
+          "default": 20,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "s2_handoffs": {
           "default": 2,
           "format": "uint32",
@@ -391,7 +462,7 @@
     },
     "DevtimeHitRateMin": {
       "additionalProperties": false,
-      "description": "The per-action floor on the shadow hit rate (spec 4.1).",
+      "description": "The per-action floor on the shadow hit rate.",
       "properties": {
         "inject": {
           "default": 0.6,
@@ -459,7 +530,7 @@
     },
     "DevtimePrecisionConfig": {
       "additionalProperties": false,
-      "description": "How a rule's precision is judged (spec §7).",
+      "description": "How a rule's precision is judged.",
       "properties": {
         "floor": {
           "default": 0.8,
@@ -551,7 +622,7 @@
     },
     "DevtimeRulesConfig": {
       "additionalProperties": false,
-      "description": "The rule engine's whole configuration: every threshold, program list and vocabulary a rule reads.\nRule code holds no such literal (spec §3.5), so a partial file at any nesting level is valid and\nevery field has the default the spec states.",
+      "description": "The rule engine's whole configuration: every threshold, program list and vocabulary a rule reads.\nRule code holds no such literal, so a partial file at any nesting level is valid and\nevery field has the default the spec states.",
       "properties": {
         "adapters": {
           "$ref": "#/$defs/DevtimeAdaptersConfig",
@@ -813,7 +884,7 @@
         },
         "d3_search_burst": {
           "default": 6,
-          "description": "D3: a Grep/Glob streak without an edit.",
+          "description": "A Grep/Glob streak without an edit.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -861,7 +932,7 @@
         },
         "late_scope_fraction": {
           "default": 0.3,
-          "description": "D14 / LATE SCOPE.",
+          "description": "LATE SCOPE.",
           "format": "double",
           "type": "number"
         },
@@ -873,7 +944,7 @@
         },
         "thrash_repeats": {
           "default": 3,
-          "description": "D1 / THRASH.",
+          "description": "THRASH.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -1030,11 +1101,18 @@
         "pairs": {
           "inject": [
             "D3",
-            "D6"
+            "D6",
+            "D4",
+            "D5",
+            "CTX"
           ],
           "propose": [
             "F1",
-            "F2"
+            "F2",
+            "E2",
+            "B6",
+            "B2",
+            "B3"
           ]
         },
         "precision_wilson_lower": 0.6,
@@ -1054,16 +1132,27 @@
     "context_fit": {
       "$ref": "#/$defs/DevtimeContextFitConfig",
       "default": {
+        "learn_budget_min_nodes": 10,
+        "learn_max_pointers": 5,
+        "learn_min_nodes": 3,
+        "learn_sample_limit": 300,
+        "learn_small_fit_share": 0.5,
+        "learn_small_peak_percent": 30,
+        "learn_split_share": 0.3,
+        "learn_step_down_percent": 75,
+        "learn_step_up_percent": 125,
+        "learn_window_days": 30,
         "o1_unread_share": 0.5,
         "o2_initial_share": 0.4,
         "o3_min_nodes": 20,
         "o3_pct": 90,
         "o3_window_days": 30,
+        "recompute_batch": 20,
         "s2_handoffs": 2,
         "s5_peak_share": 0.8,
         "u1_reads": 8
       },
-      "description": "The context-fit thresholds (context-fit spec section 5)."
+      "description": "The context-fit thresholds."
     },
     "cycle_seconds": {
       "default": 60,

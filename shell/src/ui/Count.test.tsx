@@ -9,7 +9,7 @@ describe("Count", () => {
    *
    * Every page in the app puts a number in a heading's corner, and four of them
    * had drawn it as a pill — the same shape `.ui-badge` gives a *state*, `.ui-who`
-   * gives a specialist and `.ui-limit` used to give a ceiling. Four classes of
+   * gives a specialist. Several classes of
    * thing in one shape means none of them can be told from another without being
    * read, which is the opposite of what a badge is for. A count is a reading.
    */

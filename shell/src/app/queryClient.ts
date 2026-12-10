@@ -3,9 +3,8 @@ import { QueryClient } from "@tanstack/react-query";
 /**
  * The one cache, with the house rules baked into its defaults.
  *
- * Every rule below is a *product* decision that would otherwise have to be
- * repeated at each of the ~40 hooks the shell will end up with — and repeated
- * decisions are decisions that drift.
+ * Every rule below is a product decision set once here so it cannot drift
+ * across the shell's many hooks.
  */
 export function createAppQueryClient(): QueryClient {
   return new QueryClient({
@@ -14,32 +13,25 @@ export function createAppQueryClient(): QueryClient {
         /**
          * A hidden window does not poll.
          *
-         * The shell lives in the tray for hours at a time, and a tray icon that
-         * keeps the fleet at 3 s is a laptop fan for nobody's benefit. The two
-         * queries that must keep going when hidden — the health probe and the
-         * kill switch — say so for themselves, out loud, in `data/system.ts`.
-         * Making the *quiet* case the default means the noisy ones have to
-         * justify themselves.
+         * The shell lives in the tray for hours. The two queries that must keep
+         * going when hidden (health probe, kill switch) opt in themselves in
+         * `data/system.ts`.
          */
         refetchIntervalInBackground: false,
 
         /**
          * No retries on reads either.
          *
-         * This looks aggressive and is not: polling *is* the retry. Every read
-         * in this app is on an interval, so a failed fetch is already going to
-         * be attempted again in 1.5–30 s. react-query's default three retries
-         * with backoff would only delay the moment the shell admits it cannot
-         * reach the daemon — which is the one thing the connection gate exists
-         * to say quickly and honestly.
+         * Polling *is* the retry: every read is on an interval (1.5–30 s). Default
+         * retries with backoff would only delay the connection gate admitting the
+         * daemon is unreachable.
          */
         retry: false,
       },
       mutations: {
         /**
-         * A refusal is settled, and a retried write is a second attempt at an
-         * action a person asked for once. `POST /jobs` retried after a 409 is
-         * two jobs if the first one actually landed.
+         * A refusal is settled, and a retried write repeats an action asked for
+         * once (`POST /jobs` retried after a 409 can make two jobs).
          */
         retry: false,
       },
@@ -50,10 +42,8 @@ export function createAppQueryClient(): QueryClient {
 /**
  * `placeholderData: keepPreviousData` is deliberately *not* a default here.
  *
- * It is right for lists — a roster that blanks on every refetch makes the whole
- * shell flicker once every three seconds — and wrong for detail queries, where
- * it would show the previous run's output under the current run's title while
- * the new one loads. That is not a stale view, it is the wrong view. So the
- * lists opt in one by one (`useProjects`, `useProposals` in `data/system.ts`)
- * and details never do.
+ * Right for lists (a roster that blanks on every refetch flickers), wrong for
+ * detail queries, where it would show the previous run's output under the
+ * current run's title. Lists opt in one by one (`useProjects`, `useProposals`
+ * in `data/system.ts`); details never do.
  */

@@ -31,10 +31,7 @@ export interface StatCardProps {
  * figure (`to`); nothing behind one mutates.
  *
  * No tone of its own. A card whose figure is bad news says so by wrapping its `detail` in
- * `.ui-wrong` at the call site, which is what every other wrong clause in the app does. The
- * `tone="danger"` prop that used to paint the figure is gone: one piece of news wearing two
- * treatments is the thing round 9 fixed on the boundary readout, and `6/10` is a reading
- * that is true either way.
+ * `.ui-wrong` at the call site, like every other wrong clause in the app.
  */
 export function StatCard({ label, value, detail, bar, to, unread }: StatCardProps) {
   const unreadFigure = value === undefined;

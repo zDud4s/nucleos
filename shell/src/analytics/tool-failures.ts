@@ -1,5 +1,5 @@
 // Pure adapters for the devtime tool-failures panel (metric 7, follow-up A). The daemon sends
-// programs only, never full arguments, a worktree or a session (spec analytics-devtime §8).
+// programs only, never full arguments, a worktree or a session.
 import type { DevtimeToolFailures, ErrorClassFailures, ToolFailureRow } from "../data/devtime";
 import type { ShareItem } from "../ui";
 

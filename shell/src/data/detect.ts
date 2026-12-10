@@ -6,11 +6,9 @@ import { keys } from "./keys";
 /**
  * What is already in a folder somebody is about to hand this app.
  *
- * §9's second step. A project worth adding has a history, commands its people type every day, and
- * often a written-down way of working — **this repository's is `.ai/`, and it built NucleOS.** The
- * núcleo reads all of that and this offers it; what gets saved is what somebody ticked, which is the
- * same rule the command registry already runs on. A list that changed by itself when a
- * `package.json` was edited would be noise, and there would be nowhere in it to mark the gate.
+ * The núcleo reads the folder's history, commands and written-down way of working, and this offers
+ * them; what gets saved is what somebody ticked, the same rule the command registry runs on. A list
+ * that changed by itself when a `package.json` was edited would be noise, with nowhere to mark the gate.
  */
 
 export interface Suggestion {

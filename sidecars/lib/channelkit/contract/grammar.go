@@ -5,7 +5,7 @@ import (
 	"unicode/utf8"
 )
 
-// Grammars of annex C.2 (T7). Each regex is the single owner of its grammar;
+// Grammars of annex C.2. Each regex is the single owner of its grammar;
 // shape validators use them and never redefine them.
 var (
 	// kindRe is a channel or conversation kind.

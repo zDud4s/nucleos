@@ -30,19 +30,19 @@ import {
 // By its own path until the barrel exports it — `ui/index.ts` is not this change's file.
 import { Diff, type LineLink } from "../ui/Diff";
 import { DAEMON_NAME } from "../copy";
+// The shared frame first, so this tab's own sheet always lands after it in the cascade.
+import "../pages/workspace.css";
+import "./mode-code.css";
 
 /**
  * "What is this?" — a review surface, not an IDE.
  *
- * The difference is about the **subject**. A file browser's subject is the repository, and it opens
- * on four thousand files; this one's subject is the **run**, so it opens on what changed and says
- * how many files nobody touched. The button that closes the screen is not *save* — it is *approve
- * and land*, and it lives with the proposal that asked.
+ * Its subject is the **run**, not the repository: it opens on what changed and says how many
+ * files nobody touched. The closing button is *approve and land*, and it lives with the proposal
+ * that asked.
  *
- * Where code is *changed* is VS Code, already open on the same machine and the same repository,
- * reached at the file and the line. Not embedded, and the argument is not about the desktop: this
- * núcleo approves work from Telegram and e-mail too, where an editor is useless and a good diff
- * reader is exactly right.
+ * Code is *changed* in VS Code, reached at the file and the line, and not embedded: this núcleo
+ * also approves work from Telegram and e-mail, where an editor is useless and a diff reader fits.
  */
 
 export interface ModeCodeProps {
@@ -68,9 +68,8 @@ export function ModeCode({ projectId, run, onPickRun }: ModeCodeProps) {
   /**
    * The runs there are to review, from the capacity readout.
    *
-   * No route of its own: `/concurrency` already reports which runs hold a worktree in this project,
-   * which is exactly the set that has anything to review. A second route would be a second answer
-   * to a question already answered.
+   * No route of its own: `/concurrency` already reports which runs hold a worktree in this
+   * project, which is the set that has anything to review.
    */
   const runs =
     concurrency.data?.projects
@@ -88,17 +87,21 @@ export function ModeCode({ projectId, run, onPickRun }: ModeCodeProps) {
   */
   if (concurrency.data === undefined && concurrency.isError && selected === null) {
     return (
-      <ErrorNote>
-        The {DAEMON_NAME} gave no reply, so there is no telling which runs have anything to review here.
-      </ErrorNote>
+      <div className="ws-page ws-code">
+        <ErrorNote>
+          The {DAEMON_NAME} gave no reply, so there is no telling which runs have anything to review here.
+        </ErrorNote>
+      </div>
     );
   }
 
   if (concurrency.data === undefined && selected === null) {
     return (
-      <p className="text-sm text-text-muted" role="status">
-        Reading what there is to review…
-      </p>
+      <div className="ws-page ws-code">
+        <p className="ws-code-note" role="status">
+          Reading what there is to review…
+        </p>
+      </div>
     );
   }
 
@@ -111,15 +114,33 @@ export function ModeCode({ projectId, run, onPickRun }: ModeCodeProps) {
       left here is what a person needs once they have pressed anyway.
     */
     return (
-      <Quiet says="Nothing to review" action={<InspectorLink projectId={projectId} />}>
-        This mode reads a run&rsquo;s worktree. When one is working here, its changed files appear
-        on the left, and the whole repository stays where it is, in the editor.
-      </Quiet>
+      <div className="ws-page ws-code">
+        <Panel>
+          <Quiet says="Nothing to review" action={<InspectorLink projectId={projectId} />}>
+            This mode reads a run&rsquo;s worktree. When one is working here, its changed files appear
+            on the left, and the whole repository stays where it is, in the editor.
+          </Quiet>
+        </Panel>
+        {/* A drawn outline of what fills this tab once a run holds a worktree: files beside a diff.
+            Decorative only, so the empty tab keeps the shape of the full one. */}
+        <div className="ws-code-ghost" aria-hidden="true">
+          <div className="ws-code-ghost-files">
+            {[62, 80, 48, 70, 56].map((w, at) => (
+              <span key={at} style={{ width: `${w}%` }} />
+            ))}
+          </div>
+          <div className="ws-code-ghost-diff">
+            {[90, 74, 82, 40, 66, 78, 52, 86].map((w, at) => (
+              <span key={at} data-tone={at === 2 || at === 6 ? "add" : at === 3 ? "del" : undefined} style={{ width: `${w}%` }} />
+            ))}
+          </div>
+        </div>
+      </div>
     );
   }
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="ws-page ws-code">
       {/* The runs listed are the capacity reading's, so a failed poll says how old that list is. */}
       {concurrency.isError ? <StaleNote dataUpdatedAt={concurrency.dataUpdatedAt} /> : null}
       {/* Outside the keyed review below, so the pill just pressed keeps focus when its run opens. */}
@@ -144,10 +165,9 @@ export function ModeCode({ projectId, run, onPickRun }: ModeCodeProps) {
 /**
  * One run, under review.
  *
- * `path` and `view` are this component's state and not the location's, and that is a gap rather
- * than a choice: the route's search validator (`router.tsx`) keeps `run` and drops everything else,
- * so a `?path=` written here would be stripped on the next navigation. Until it admits them, a
- * reload returns to the whole run's diff.
+ * `path` and `view` are this component's state, not the location's: the route's search validator
+ * (`router.tsx`) keeps `run` and drops everything else, so a `?path=` would be stripped on the
+ * next navigation. A reload returns to the whole run's diff.
  */
 function Review({
   projectId,
@@ -174,7 +194,7 @@ function Review({
         worktree={worktree.data}
       />
 
-      <div className="grid grid-cols-1 gap-4 min-[60rem]:grid-cols-[16rem_minmax(0,1fr)]">
+      <div className="ws-code-body">
         <ChangedFiles
           changed={changed}
           worktree={worktree.data?.path}
@@ -202,10 +222,9 @@ function Review({
 /**
  * Which run this is, what state it is in, and where it is decided.
  *
- * Always drawn, even for the only run. Somebody arrives here from Waiting or from a slot carrying
- * "the proposal from that agent", and a review that said only what changed left them holding which
- * run it was in their head — at the moment of deciding whether to trust it. The two links are the
- * way out that the review ends on: the run's own page, and the queue where its decision waits.
+ * Always drawn, even for the only run, so nobody has to hold in their head which run they are
+ * deciding on. The two links are the way out the review ends on: the run's own page, and the
+ * queue where its decision waits.
  */
 function ReviewHeader({
   projectId,
@@ -223,9 +242,9 @@ function ReviewHeader({
   const headingId = useId();
 
   return (
-    <section aria-labelledby={headingId} className="flex min-w-0 flex-col gap-1">
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <h2 id={headingId} className="font-display text-lg font-semibold text-text">
+    <section aria-labelledby={headingId} className="ws-code-head">
+      <div className="ws-code-headline">
+        <h2 id={headingId} className="ws-code-run">
           Run #{run}
         </h2>
         {described === undefined ? null : (
@@ -233,18 +252,18 @@ function ReviewHeader({
             <StateBadge domain="run" state={described.status} />
             {/* Plain words and not a badge: `shadow` and `real` are how the run was asked to act,
                 not a state it is in, and the run domain has no reading for either. */}
-            <span className="text-xs text-text-muted">{described.mode} run</span>
+            <span className="ws-eyebrow">{described.mode} run</span>
           </>
         )}
         {worktree === undefined ? null : (
-          <span className="font-mono text-xs text-text-muted">
+          <span className="ws-code-branch">
             {worktree.branch}
             {worktree.base_sha === null
               ? " · no recorded branch point"
               : ` · from ${worktree.base_sha.slice(0, 7)}`}
           </span>
         )}
-        <span className="ml-auto flex flex-wrap gap-x-4 text-sm">
+        <span className="ws-code-doors">
           {waiting === 0 ? null : (
             <Link to="/waiting" search={{ project: projectId }}>
               {waiting === 1 ? "Its decision is waiting →" : `${waiting} decisions waiting →`}
@@ -256,7 +275,7 @@ function ReviewHeader({
         </span>
       </div>
       {described === undefined ? null : (
-        <p className="max-w-prose truncate text-sm text-text" title={described.prompt_excerpt}>
+        <p className="ws-code-prompt" title={described.prompt_excerpt}>
           {described.prompt_excerpt}
         </p>
       )}
@@ -276,7 +295,7 @@ function RunPicker({
   onPick: (run: number) => void;
 }) {
   return (
-    <nav aria-label="Runs to review" className="flex flex-wrap gap-2">
+    <nav aria-label="Runs to review" className="ws-code-picker">
       {runs.map((candidate) => {
         const prompt = described.get(candidate)?.prompt_excerpt;
         return (
@@ -295,11 +314,9 @@ function RunPicker({
               The prompt rides with the number because three pills reading `run #39 / #40 / #41`
               could not be told apart without leaving for another page.
             */
-            className={`flex max-w-72 items-baseline gap-2 rounded-md border border-border px-3 py-1 text-xs ${
-              candidate === selected ? "ui-current text-text" : "text-text-muted hover:text-text"
-            }`}
+            className={candidate === selected ? "ws-code-pill ui-current" : "ws-code-pill"}
           >
-            <span className="font-mono">run #{candidate}</span>
+            <span className="ws-figure">run #{candidate}</span>
             {prompt === undefined ? null : <span className="truncate">{prompt}</span>}
           </button>
         );
@@ -311,24 +328,19 @@ function RunPicker({
 /**
  * The doors to the read-only inspector, and the one place in the app that opens them.
  *
- * **It is not this mode with a different skin, and that is why it survives.** The Código mode reads
- * a RUN&rsquo;s worktree: what one piece of work changed, against the branch it started from. The
- * inspector reads the project&rsquo;s own folder as it is on disk right now — no run, no branch
- * point — which is what somebody wants when they are asking whether a file is even there, or
- * grepping for a name across the repository.
+ * **Not this mode with a different skin.** The Código mode reads a RUN&rsquo;s worktree against its
+ * branch point; the inspector reads the project&rsquo;s own folder as it is on disk right now,
+ * for "is that file even there" or grepping a name across the repository.
  *
- * **Two links and not one, because the inspector answers two questions with different
- * lifespans.** Browse, search and diff read the tree, and this mode supersedes all three the day
- * it grows them. *On its own* reads what the project does when nobody asks — its schedules, its
- * repo triggers, its gate, its ceiling — and nothing that exists supersedes it; the config editor
- * that would is still only designed. One link advertising only the three condemned views left the
- * one durable view unmentioned at the only entrance to the page that holds it, which is how a
- * capability gets lost without anybody deciding to lose it.
+ * **Two links, because the inspector answers two questions with different lifespans.** Browse,
+ * search and diff read the tree, and this mode supersedes them once it grows them. *On its own*
+ * reads what the project does when nobody asks (schedules, repo triggers, gate, ceiling) and
+ * nothing supersedes it; one link advertising only the first three would leave the durable view
+ * unreachable.
  *
- * The links live here rather than in the rail because that is the design&rsquo;s rule about the
- * rail, and here rather than on the roster because the roster answers about every project at once
- * and this is about one. In a review they come LAST: they lead away from the run, and they used to
- * be the first thing read, above the run they lead away from.
+ * The links live here rather than in the rail (the design&rsquo;s rule) and not on the roster
+ * (which answers about every project at once). In a review they come LAST: they lead away from
+ * the run.
  */
 function InspectorLink({ projectId }: { projectId: string }) {
   return (
@@ -337,9 +349,8 @@ function InspectorLink({ projectId }: { projectId: string }) {
        everything around it, which is the sort of thing a passing suite says
        nothing about. Muted and not faint: this is a sentence with two links in
        it, content somebody reads, not a caption. */
-    <p className="mt-2 max-w-prose text-xs text-text-muted">
+    <p className="ws-code-doorline">
       <Link
-        className="underline underline-offset-2"
         to="/projects/$projectId/inspect/$view"
         params={{ projectId, view: "browse" }}
       >
@@ -347,7 +358,6 @@ function InspectorLink({ projectId }: { projectId: string }) {
       </Link>
       {" · "}
       <Link
-        className="underline underline-offset-2"
         to="/projects/$projectId/inspect/$view"
         params={{ projectId, view: "rules" }}
       >
@@ -369,9 +379,8 @@ interface EditorDoor {
  * The editor's door, with its failure said out loud.
  *
  * `openInVscode` rejects when nothing on this machine claims `vscode://` or the opener's scope
- * refuses the URL, and its own docstring leaves the sentence to the caller. `void` swallowed it: a
- * press that did nothing and said nothing, which is exactly the seam-that-fails-silently the
- * absolute-path rule below exists to prevent.
+ * refuses the URL, and leaves the sentence to the caller. Swallowing it would be a press that
+ * does nothing and says nothing, the silent seam the absolute-path rule below exists to prevent.
  */
 function useEditorDoor(): EditorDoor {
   const [failed, setFailed] = useState<DoorPlace | null>(null);
@@ -396,14 +405,12 @@ function DoorFailed() {
 /**
  * The left column, which **opens on what changed**.
  *
- * The whole tree is not the first thing offered and is not offered here at all yet: this mode's
- * subject is the run, and the run touched twelve files. What the panel does say is how many it did
- * not touch, because "twelve changed" alone tells you nothing about the size of what you are
- * trusting.
+ * The whole tree is not offered here: the subject is the run. The panel says how many files it
+ * did not touch, because "twelve changed" alone says nothing about the size of what you trust.
  *
- * And when it was read. Nothing here polls — each read walks the worktree with git — so the list
- * is as old as the moment it was read, and a run keeps writing after that. The time and the button
- * beside it are what keep "changed nothing yet" from quietly becoming a lie.
+ * It also shows when it was read. Nothing polls (each read walks the worktree with git), so the
+ * list ages while the run keeps writing; the time and the button keep "changed nothing yet" from
+ * quietly becoming a lie.
  */
 function ChangedFiles({
   changed,
@@ -421,7 +428,6 @@ function ChangedFiles({
   onRefresh: () => Promise<void>;
   door: EditorDoor;
 }) {
-  const headingId = useId();
   const read =
     changed.dataUpdatedAt > 0
       ? new Date(changed.dataUpdatedAt).toLocaleTimeString(UI_LOCALE, {
@@ -431,33 +437,33 @@ function ChangedFiles({
       : null;
 
   return (
-    <section aria-labelledby={headingId} className="flex min-w-0 flex-col gap-2">
-      <div className="flex items-baseline justify-between gap-2">
-        <h3 id={headingId} className="text-xs uppercase tracking-wide text-text-muted">
-          Changed <Count n={changed.data?.paths.length} />
-        </h3>
-        <Button variant="ghost" disabled={changed.isFetching} onClick={() => void onRefresh()}>
-          {changed.isFetching ? "Reading…" : "Refresh"}
-        </Button>
-      </div>
-      <p className="text-xs text-text-muted">
-        {read === null ? "Not read yet." : `Read at ${read}.`}
-      </p>
-      <ChangedBody changed={changed} path={path} onPick={onPick} />
-      {/*
-        Absent until the path is known, rather than a button that opens nothing. A door built from a
-        repository-relative path fails silently — VS Code takes a full path and nothing else — and a
-        seam that fails silently is worse than one that is not there yet.
-      */}
-      {worktree === undefined ? null : (
-        <div className="mt-1">
+    <Panel
+      title="Changed"
+      aside={
+        <>
+          <Count n={changed.data?.paths.length} />
+          <Button variant="ghost" disabled={changed.isFetching} onClick={() => void onRefresh()}>
+            {changed.isFetching ? "Reading…" : "Refresh"}
+          </Button>
+        </>
+      }
+    >
+      <div className="ws-code-files">
+        <p className="ws-code-stamp">{read === null ? "Not read yet." : `Read at ${read}.`}</p>
+        <ChangedBody changed={changed} path={path} onPick={onPick} />
+        {/*
+          Absent until the path is known, rather than a button that opens nothing. A door built from
+          a repository-relative path fails silently — VS Code takes a full path and nothing else —
+          and a seam that fails silently is worse than one that is not there yet.
+        */}
+        {worktree === undefined ? null : (
           <Button variant="link" onClick={() => door.open(worktree, null, "worktree")}>
             Open the worktree in VS Code
           </Button>
-        </div>
-      )}
-      {door.failed === "worktree" ? <DoorFailed /> : null}
-    </section>
+        )}
+        {door.failed === "worktree" ? <DoorFailed /> : null}
+      </div>
+    </Panel>
   );
 }
 
@@ -488,7 +494,7 @@ function ChangedBody({
 
   if (changed.data === undefined) {
     return (
-      <p className="text-sm text-text-muted" role="status">
+      <p className="ws-code-note" role="status">
         Reading what changed…
       </p>
     );
@@ -502,7 +508,7 @@ function ChangedBody({
       {paths.length === 0 ? (
         <Quiet says="This run has changed nothing yet." />
       ) : (
-        <ul className="flex flex-col">
+        <ul className="ws-code-tree">
           {asTree(paths).map((node) => (
             <Node key={node.label} node={node} depth={0} selected={path} onPick={onPick} />
           ))}
@@ -513,7 +519,7 @@ function ChangedBody({
         nothing to be twelve out of. "By this run", because that is what the subtraction measures —
         the files this run did not change, which is not the same as files nobody ever touched.
       */}
-      <p className="mt-1 text-xs text-text-muted">
+      <p className="ws-code-stamp">
         {`${untouched.toLocaleString(UI_LOCALE)} ${untouched === 1 ? "file" : "files"} nobody touched in this run`}
       </p>
     </>
@@ -535,7 +541,7 @@ function Node({
     return (
       <li>
         <p
-          className="truncate py-0.5 font-mono text-xs text-text-faint"
+          className="ws-code-dir"
           style={{ paddingLeft: `${depth * 0.75}rem` }}
         >
           {node.label}
@@ -565,11 +571,7 @@ function Node({
           `.ui-current`, the same mark the run picker uses, and not the raised fill it had: in the
           light theme `--surface` and `--surface-raised` are both white, and the open file vanished.
         */
-        className={
-          node.path === selected
-            ? "ui-current w-full truncate rounded-sm px-1 py-0.5 text-left font-mono text-xs text-text"
-            : "w-full truncate rounded-sm px-1 py-0.5 text-left font-mono text-xs text-text-muted hover:text-text"
-        }
+        className={node.path === selected ? "ws-code-file ui-current" : "ws-code-file"}
         style={{ paddingLeft: `${depth * 0.75 + 0.25}rem` }}
       >
         {node.label}
@@ -621,9 +623,9 @@ function Centre({
 
   return (
     <Panel>
-      <div className="flex min-w-0 flex-col gap-3">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-          <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-muted">
+      <div className="ws-code-centre">
+        <div className="ws-code-bar">
+          <span className="ws-code-path">
             {path === "" ? "everything this run changed" : path}
           </span>
           {/*
@@ -660,14 +662,14 @@ function Centre({
                 event.preventDefault();
                 door.open(absolute, null, "file");
               }}
-              className="text-sm underline underline-offset-2"
+              className="ws-code-edit"
             >
               Edit in VS Code
             </a>
           )}
         </div>
         {path === "" ? (
-          <p id={reasonId} className="text-xs text-text-muted">
+          <p id={reasonId} className="ws-code-stamp">
             Pick a file on the left.
           </p>
         ) : null}
@@ -691,7 +693,7 @@ type LineLinker = (file: string | null, line: number) => LineLink | null;
 
 function Reading() {
   return (
-    <p className="text-sm text-text-muted" role="status">
+    <p className="ws-code-note" role="status">
       Reading…
     </p>
   );
@@ -713,7 +715,7 @@ function DiffView({
   if (diff.data === undefined) return <Reading />;
   // An empty diff is a fact, not a failure — and the most likely answer of the four.
   if (diff.data.trim() === "") {
-    return <p className="text-sm text-text-muted">No difference from the branch point.</p>;
+    return <p className="ws-code-note">No difference from the branch point.</p>;
   }
   return (
     <Diff
@@ -759,9 +761,9 @@ function FileView({
       role="region"
       aria-label={`${path}, as run ${run} has it`}
       tabIndex={0}
-      className="grid max-h-[32rem] grid-cols-[auto_minmax(0,1fr)] gap-3 overflow-auto overscroll-none rounded-sm border border-border bg-surface-sunken px-3 py-2 font-mono text-sm leading-snug [tab-size:4]"
+      className="ws-code-source"
     >
-      <span className="flex select-none flex-col text-right tabular-nums text-text-faint">
+      <span className="ws-code-gutter">
         {lines.map((_, at) => {
           const link = linked ? lineLink(path, at + 1) : null;
           return link === null ? (
@@ -776,14 +778,14 @@ function FileView({
                 event.preventDefault();
                 link.open();
               }}
-              className="text-inherit hover:text-text hover:underline"
+              className="ws-code-ln"
             >
               {at + 1}
             </a>
           );
         })}
       </span>
-      <pre className="m-0 whitespace-pre text-text">{lines.join("\n")}</pre>
+      <pre className="ws-code-pre">{lines.join("\n")}</pre>
     </div>
   );
 }
@@ -804,14 +806,14 @@ function BlameView({
   if (blame.data === undefined) return <Reading />;
 
   return (
-    <div className="max-h-[32rem] overflow-auto overscroll-none">
-      <table className="w-full font-mono text-sm leading-snug">
+    <div className="ws-code-blame">
+      <table>
         <tbody>
           {blame.data.map((line) => {
             const link = lineLink(path, line.line);
             return (
-              <tr key={line.line} className="align-top">
-                <td className="select-none pr-2 text-right tabular-nums text-text-faint">
+              <tr key={line.line}>
+                <td className="ws-code-num">
                   {link === null ? (
                     line.line
                   ) : (
@@ -823,7 +825,7 @@ function BlameView({
                         event.preventDefault();
                         link.open();
                       }}
-                      className="text-inherit hover:text-text hover:underline"
+                      className="ws-code-ln"
                     >
                       {line.line}
                     </a>
@@ -834,10 +836,10 @@ function BlameView({
                   placeholders — "Not Committed Yet", the current time — and drawing them like any other
                   would credit somebody who never wrote the line.
                 */}
-                <td className="max-w-32 truncate pr-3 text-xs text-text-muted" title={line.summary}>
+                <td className="ws-code-who" title={line.summary}>
                   {line.uncommitted ? "uncommitted" : line.author}
                 </td>
-                <td className="whitespace-pre text-text">{line.text}</td>
+                <td className="ws-code-text">{line.text}</td>
               </tr>
             );
           })}

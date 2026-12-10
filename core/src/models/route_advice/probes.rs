@@ -1,10 +1,10 @@
 //! Capability probes of the router: whether an engine can take a run of a given shape, answered
-//! from what its adapter declares (spec `2026-11-18-motor-por-contrato-design.md` §3.3, §6.2), never
-//! from the engine's name. `codex_refusal` stays in the parent as the named exception until the
-//! 2026-11-03 gate lands (§10 phase 3); the tests here pin that this probe agrees with it.
+//! from what its adapter declares, never from the engine's name. `codex_refusal` stays in the
+//! parent as the named exception until the gate lands; the tests here pin that this probe agrees
+//! with it.
 
 use super::{RunShape, RunnerKind};
-use crate::engines::adapters::{capabilities_of, execution_of};
+use crate::engines::adapters::{Support, capabilities_of, execution_of};
 use crate::execution::runner::{Permission, ToolPolicy};
 
 /// Why the engine would refuse a run of this shape, in a sentence; `None` when it can take it, and
@@ -13,7 +13,10 @@ use crate::execution::runner::{Permission, ToolPolicy};
 /// run without a wired `PreToolUse` hook, and a tool policy the CLI cannot enforce itself.
 pub(super) fn shape_refusal(id: &str, shape: RunShape) -> Option<String> {
     let capabilities = capabilities_of(id)?;
-    if !capabilities.permission_modes.contains(&shape.permission) {
+    // A governed `Bypass` run is safe on an engine whose `PreToolUse` hook is wired: the gate, not
+    // the permission rung, keeps it in check (the governed check below then decides on the hook).
+    let governed_bypass = shape.permission == Permission::Bypass && shape.classifier_governs_tools;
+    if !capabilities.permission_modes.contains(&shape.permission) && !governed_bypass {
         if shape.permission == Permission::Plan {
             return Some(format!(
                 "{id} has no plan mode, so a plan-only run cannot be pinned to it"
@@ -25,8 +28,15 @@ pub(super) fn shape_refusal(id: &str, shape: RunShape) -> Option<String> {
         ));
     }
     if shape.classifier_governs_tools {
-        let wired = execution_of(id)?.wire_pretool("probe");
-        if let Err(refusal) = wired {
+        // An engine whose hook depends on the installed CLI's version is ready only while the
+        // run's `gate_ready` says so; any other engine is asked whether its hook is wired.
+        if matches!(capabilities.pretool_hook, Support::FromVersion(_)) {
+            if !shape.gate_ready {
+                return Some(format!(
+                    "{id}: the PreToolUse gate is not ready, so a classifier-governed run cannot be pinned to it"
+                ));
+            }
+        } else if let Err(refusal) = execution_of(id)?.wire_pretool("probe") {
             return Some(format!(
                 "{id}: {refusal}, so a classifier-governed run cannot be pinned to it"
             ));
@@ -79,6 +89,7 @@ mod tests {
             classifier_governs_tools: false,
             tool_policy: ToolPolicy::Unrestricted,
             resume: false,
+            gate_ready: crate::models::route_advice::codex_gate_ready(),
         }
     }
 
@@ -104,6 +115,7 @@ mod tests {
                         classifier_governs_tools,
                         tool_policy,
                         resume: false,
+                        gate_ready: crate::models::route_advice::codex_gate_ready(),
                     });
                 }
             }

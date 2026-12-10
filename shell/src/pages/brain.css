@@ -50,7 +50,7 @@
      label and shape rather than by a colour key. */
   display: flex;
   flex-direction: column;
-  gap: var(--space-5);
+  gap: var(--space-4);
 }
 
 /* --------------------------------------------------------------- composer -- */
@@ -66,7 +66,6 @@
   border: var(--hairline) solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
   transition: border-color var(--dur-quick) var(--ease);
 }
 
@@ -258,11 +257,19 @@
  * keep `.app-page`'s measure and padding. Capture, the weekly review and the filters are a tool
  * overlay on the canvas, and the selected node is a drawer over its right edge.
  */
-.app-main:has(> .app-page > .brain-page-graph) {
+.app-main:has(> .app-page > .ui-page-transition > .brain-page-graph) {
   overflow: hidden;
 }
 
-.app-page:has(> .brain-page-graph) {
+/* `PageTransition` wraps the route: the wrapper carries the height and the column. */
+.app-page:has(> .ui-page-transition > .brain-page-graph) > .ui-page-transition {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.app-page:has(> .ui-page-transition > .brain-page-graph) {
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -272,7 +279,7 @@
   padding-bottom: 0;
 }
 
-.app-page:has(> .brain-page-graph) > .ui-page-header {
+.app-page:has(> .ui-page-transition > .brain-page-graph) > .ui-page-transition > .ui-page-header {
   padding-inline: var(--space-6);
   /* The canvas starts right at the header rule: no band of page ground between them. */
   margin-bottom: 0;

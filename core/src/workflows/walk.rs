@@ -1,8 +1,8 @@
 //! §spec motor-de-workflows 3.2 / 3.3 / 3.5 / 4.5 - the pure graph walker.
 //!
 //! A graph, the state of its nodes and the published facts go in; the next [`Step`] comes out.
-//! Nothing here touches a database, a worktree, a subprocess or the clock, so every question the job
-//! driver used to answer in one hand-written function is a table test.
+//! Nothing here touches a database, a worktree, a subprocess or the clock, so every question is a
+//! table test.
 //!
 //! # The queue rules are not written twice
 //!
@@ -111,15 +111,15 @@ pub enum Step {
     Replan { node_id: String },
     /// A node is in flight, or a branch is waiting on one.
     Wait,
-    /// A gate would not run: silence, never a verdict (3.2).
+    /// A gate would not run: silence, never a verdict.
     GateErrored {
         node_id: String,
         item: Option<usize>,
     },
-    /// 4.5: a decision's key nobody published (or a cycle with no decision in it).
+    /// A decision's key nobody published (or a cycle with no decision in it).
     Stuck(GraphStuck),
     /// The job is over. `Finish(Outcome::Completed)` is the contract's `Complete`; the other
-    /// outcomes ride the same variant because the old `Next::Finish(Outcome)` carried them.
+    /// outcomes ride the same variant.
     Finish(Outcome),
 }
 
@@ -384,7 +384,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Leave a node that passed: the edge matching the verdict for a gate, the first unconditioned
-    /// edge for anything else (`when` on those is a drawing label, 4.4).
+    /// edge for anything else (`when` on those is a drawing label).
     fn advance(&self, node: &'a Node, verdict: Verdict) -> Flow<'a> {
         let gate = is_gate(&self.graph.edges, &node.id);
         match self
@@ -484,14 +484,14 @@ impl<'a> Walk<'a> {
                 Err(step) => Flow::Out(step),
                 Ok(value) => match self.catching(node, value) {
                     Some(edge) => Flow::To(&edge.to),
-                    // 4.4 wants both values covered; the loop's exit needs one uncovered. The graph
+                    // Validation wants both values covered; the loop's exit needs one uncovered. The graph
                     // ends where nothing catches the value.
                     None => Flow::End,
                 },
             };
         };
 
-        // The round decision, in the order `close_the_round` always asked its questions.
+        // The round decision; the order of the questions below matters.
         if state.max_rounds <= 1 {
             return self.first_plain_edge(node);
         }
@@ -547,7 +547,7 @@ impl<'a> Walk<'a> {
             item: Some(item),
         };
 
-        // An empty queue is a finished job, in any round (kept from the old decision, D3).
+        // An empty queue is a finished job, in any round.
         if items.is_empty() {
             return Flow::Out(Step::Finish(Outcome::Completed));
         }
@@ -1369,7 +1369,10 @@ edges:
     #[test]
     fn the_autopilot_asset_parses_and_validates_for_the_walker() {
         let g = autopilot();
-        graph::validate(&g).expect("the seeded autopilot installs");
+        assert!(
+            graph::validate(&g).is_empty(),
+            "the seeded autopilot installs"
+        );
         assert_eq!(entry(&g).unwrap().id, "spec");
 
         let returns = return_edges(&g, "spec");

@@ -5,16 +5,29 @@ use super::*;
 /// What a refused verification command is told: the daemon verifies, the run does not.
 pub(super) const VERIFY_GUARD_REFUSAL: &str = "this project verifies through the daemon: call mcp__nucleos__verify instead of running build, test or gate commands yourself; it answers within seconds with the verdict or a ticket whose verdict is delivered to you (a daemon worktree run: end your turn and it resumes you with it; a job node is not resumed, its item gate verifies after it ends) or waited on with `nucleos-core --verify-ticket <id>` in the background (IDE sessions); never poll verify_status";
 
-/// F2b steps 1-2: records a verification command the run executed by itself, and says whether
-/// the call must be refused (`true`).
+/// What a refused verification command is told when the run has no `verify` tool: the daemon runs
+/// the project gate once the run exits, and the run may run the project's own check commands itself.
+pub(super) const VERIFY_GUARD_REFUSAL_NO_TOOL: &str = "this project verifies through the daemon, and this run has no verify tool: the daemon runs the project gate after you exit, so do not run the gate or its build and test commands to fake a pass; run the project's own check commands (the ones the project documents) directly if you need a quick check while working";
+
+/// The refusal text for a run of `mode`, by whether that run is launched with the `verify` tool
+/// ([`crate::execution::runs::mode_has_verify_tool`], the predicate that decides its MCP box).
+pub(super) fn verify_guard_refusal(mode: &str) -> &'static str {
+    if crate::execution::runs::mode_has_verify_tool(mode) {
+        VERIFY_GUARD_REFUSAL
+    } else {
+        VERIFY_GUARD_REFUSAL_NO_TOOL
+    }
+}
+
+/// Records a verification command the run executed by itself, and says whether the call must be
+/// refused (`true`).
 ///
-/// Step 1 only observes. Step 2 may refuse, and only by explicit opt-in (`verify_guard: refuse`
-/// in the project's rules file that was actually read); it never replaces a classifier `deny`
-/// and is not counted against the prober allowance. A missing or invalid tests map, an
-/// unreadable rules file or a failed insert all end in `false` (or a warning), never in a
-/// different answer for the call.
+/// It observes by default and refuses only by explicit opt-in (`verify_guard: refuse` in the
+/// project's rules file that was actually read); it never replaces a classifier `deny` and is not
+/// counted against the prober allowance. A missing or invalid tests map, an unreadable rules file
+/// or a failed insert all end in `false` (or a warning), never in a different answer for the call.
 ///
-/// Step 3 detects against the union of the worktree's tests map and the project root's
+/// Detection runs against the union of the worktree's tests map and the project root's
 /// (`verify_guard::detection_union`): the agent owns the worktree's file, not the root's. A missing
 /// or invalid worktree map leaves the root's alone.
 ///
@@ -131,9 +144,9 @@ const BASE_MAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// deleting, corrupting or narrowing `nucleos.tests.yaml` in the tree — or committing that edit —
 /// leaves this answer as it was.
 ///
-/// `None` for a tree with no recorded base (rows from before migration 0062), a
-/// base without a map, a base map the loader refuses, or a git that would not answer — each of
-/// them a tree whose base had no guard for the agent to weaken, or (the last) today's behaviour.
+/// `None` for a tree with no recorded base, a base without a map, a base map the loader refuses, or
+/// a git that would not answer — each of them a tree whose base had no guard for the agent to
+/// weaken, or (the last) a fallback to the working file.
 async fn base_map(state: &AppState, run_id: i64, cwd: &str) -> Option<crate::tests_map::TestsMap> {
     let row: Option<(String, String)> = match sqlx::query_as(
         "SELECT project_root, base_sha FROM worktrees

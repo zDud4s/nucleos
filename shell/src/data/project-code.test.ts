@@ -4,10 +4,8 @@ import { absolutePath, asTree } from "./project-code";
 
 describe("absolutePath", () => {
   /**
-   * The mistake this exists to stop, and it was made once before this function existed: a door built
-   * from the repository-relative half alone. VS Code's URL handler takes a full path and nothing
-   * else, so `vscode://file/core/src/http.rs` opens nothing — silently, with no error anywhere, which
-   * is the worst way for a seam to fail.
+   * A door built from the repository-relative half alone fails silently: VS Code's URL handler
+   * takes a full path, so `vscode://file/core/src/http.rs` opens nothing.
    */
   it("joins a repository-relative path onto the worktree it belongs to", () => {
     expect(absolutePath("C:/Projects/nucleos-run-41", "core/src/http.rs")).toBe(

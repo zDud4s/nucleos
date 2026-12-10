@@ -1,10 +1,5 @@
-//! Items passed without a gate (`gate_after_each_item` off) keep their work.
-//!
-//! Job 1 (2026-11-04): items 0-3 passed unmeasured with no checkpoint, the last item's gate went
-//! red past its retries, and `settle_revert` reset the branch to `jobs.head_sha` — the nearest
-//! footing — destroying every earlier item's finished edits. These pin the fix: an ungated item is
-//! checkpointed, so a revert takes off the failing item's own changes and nothing else, and an item
-//! that changed nothing is not called `passed`.
+//! Items passed without a gate (`gate_after_each_item` off) keep their work: an ungated item is checkpointed, so a revert takes off only the failing item's
+//! own changes, and an item that changed nothing is not called `passed`.
 
 use super::tests::{seed_job, seed_worktree, test_pool, test_state};
 use super::*;

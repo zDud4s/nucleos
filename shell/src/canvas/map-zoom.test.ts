@@ -37,11 +37,9 @@ describe("how far out a drawing stands", () => {
   });
 
   it("stops at the smallest step rather than shrinking a drawing out of legibility", () => {
-    // Out is not the answer to a picture this big; going into it is, which is
-    // what the community list is for. NOT a legibility floor, though it was
-    // written as one: `unreadableAt` below shows the labels stop reading two
-    // steps above this, so the clamp and the legibility bound are different
-    // numbers and this one is only the clamp.
+    // Out is not the answer to a picture this big; going into it is. NOT a
+    // legibility floor: `unreadableAt` below shows the labels stop reading two
+    // steps above this, so the clamp and the legibility bound differ.
     expect(fitZoom(100_000, ASSUMED_ROOM)).toBe(ZOOM_STEPS[0]);
   });
 
@@ -67,8 +65,8 @@ describe("stepping", () => {
   });
 
   it("leaves a factor it does not hold alone", () => {
-    // Nothing produces one today. Without this, `indexOf` answering -1 would
-    // make the next step `ZOOM_STEPS[0]` — a press of `+` jumping to 25%.
+    // Without this, `indexOf` answering -1 would make the next step
+    // `ZOOM_STEPS[0]` — a press of `+` jumping to 25%.
     expect(zoomBy(0.42, 1)).toBe(0.42);
   });
 

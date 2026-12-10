@@ -58,8 +58,15 @@ pub enum Scan {
     },
 }
 
-/// Scans every project with a folder. Fail-open: a failed project is logged and the next one runs.
+/// The resolver loop's step: `scan_projects`, then the stale tickets, which are closed even when
+/// the projects cannot be listed.
 pub async fn scan_all(pool: &SqlitePool) {
+    scan_projects(pool).await;
+    super::autoclose::close_stale(pool).await;
+}
+
+/// Scans every project with a folder. Fail-open: a failed project is logged and the next one runs.
+async fn scan_projects(pool: &SqlitePool) {
     let projects: Vec<(String, String)> = match sqlx::query_as(
         "SELECT project_id, project_root FROM autopilot_state WHERE project_root IS NOT NULL",
     )
@@ -76,6 +83,21 @@ pub async fn scan_all(pool: &SqlitePool) {
         if let Err(error) = scan_project(pool, &project_id, Path::new(&root), Utc::now()).await {
             tracing::warn!(project = %project_id, %error, "direct writes: scan failed");
         }
+    }
+}
+
+/// Closes `direct-write:<target>` when `scan` of it was clean; fail-open, like the scan itself.
+async fn close_if_clean(
+    pool: &SqlitePool,
+    project_id: &str,
+    target: &str,
+    scan: &Scan,
+    now: DateTime<Utc>,
+) {
+    if let Err(error) =
+        super::autoclose::close_direct_write_if_clean(pool, project_id, target, scan, now).await
+    {
+        tracing::warn!(project = %project_id, %error, "direct writes: could not close the ticket of a clean scan");
     }
 }
 
@@ -101,6 +123,9 @@ pub async fn scan_project(
         Some(target) => scan_branch(pool, project_id, root, target, false, now).await,
         None => Ok(Scan::Skipped("no integration branch")),
     };
+    if let (Some(target), Ok(scan)) = (&integration, &result) {
+        close_if_clean(pool, project_id, target, scan, now).await;
+    }
     // The release branch (rule `release_branch`) has its own watch row. Only the queue's promote
     // moves it; a direct write there also means it left the promotion path, so the
     // `release-diverged` ticket opens next to the direct-write one.
@@ -117,7 +142,7 @@ pub async fn scan_project(
                     tracing::warn!(project = %project_id, %error, "direct writes: could not open release-diverged");
                 }
             }
-            Ok(_) => {}
+            Ok(scan) => close_if_clean(pool, project_id, &release, &scan, now).await,
             Err(error) => {
                 tracing::warn!(project = %project_id, %error, "direct writes: release branch scan failed");
             }
@@ -741,6 +766,11 @@ mod tests {
         let found = scan(&pool, &repo).await;
         assert!(matches!(found, Scan::Detected { .. }), "{found:?}");
         let opened = live_ticket(&pool).await;
+        // The report gate holds a second daemon report inside the minimum gap; age the first one.
+        sqlx::query("UPDATE task_claim_reports SET at = '2000-01-01T00:00:00Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
         let second = commit_by_hand(&repo, "second.txt");
 
         assert_eq!(

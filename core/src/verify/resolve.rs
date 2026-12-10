@@ -376,7 +376,7 @@ pub async fn resolve_base(
 }
 
 /// The base a `cover` request diffs from: the post-merge gate's newest proof for the project's land
-/// target that the worktree descends from (F3-13).
+/// target that the worktree descends from.
 ///
 /// The candidates are `covered_sha` and `last_green_sha`; each must resolve here and be an ancestor
 /// of the worktree's `HEAD`. When both qualify the newer one wins. A diff from an older green is a
@@ -576,18 +576,37 @@ pub async fn changed_paths(
 mod tests {
     use super::*;
 
+    /// A generous budget for the production `git` calls under test: it is a guard against a hang, not
+    /// a measurement. A 30 s one expired on a loaded gate, `advance_base` then (correctly) kept the
+    /// recorded base, and the assertion read as a sha mismatch.
+    const BUDGET: Duration = Duration::from_secs(600);
+
+    /// Git isolated from the machine it runs on: no system or global config (no `fsmonitor`, hooks,
+    /// `gc`, `autocrlf` or template directory of whoever runs the suite), and a fixed identity and
+    /// date from the environment, so commit ids do not depend on the clock.
     fn run_git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
             .args([
                 "-c",
-                "core.fsmonitor=",
+                "core.fsmonitor=false",
                 "-c",
-                "user.name=t",
+                "core.autocrlf=false",
                 "-c",
-                "user.email=t@t",
+                "gc.auto=0",
+                "-c",
+                "commit.gpgsign=false",
             ])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.join(".no-global-gitconfig"))
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .env("GIT_MERGE_AUTOEDIT", "no")
             .args(args)
             .output()
             .unwrap();
@@ -655,7 +674,7 @@ mod tests {
         std::fs::write(root.join(".codex/x"), "x").unwrap();
         std::fs::create_dir_all(root.join("core/src")).unwrap();
         std::fs::write(root.join("core/src/new.rs"), "").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + BUDGET;
         let paths = changed_paths(root, &base, deadline).await.unwrap();
         assert_eq!(paths, [".nucleos/flows.yaml", "core/src/new.rs"]);
     }
@@ -664,7 +683,7 @@ mod tests {
     async fn a_branch_that_merged_the_integration_branch_diffs_from_the_newer_merge_base() {
         let (dir, c0, c1) = fixture();
         run_git(dir.path(), &["merge", "-q", "--no-edit", "master"]);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + BUDGET;
         let base = advance_base(dir.path(), &c0, "refs/heads/master", deadline).await;
         assert_eq!(base, c1);
     }
@@ -672,7 +691,7 @@ mod tests {
     #[tokio::test]
     async fn a_branch_that_never_merged_keeps_its_recorded_base() {
         let (dir, c0, _c1) = fixture();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + BUDGET;
         let base = advance_base(dir.path(), &c0, "refs/heads/master", deadline).await;
         assert_eq!(base, c0);
     }
