@@ -210,6 +210,19 @@ impl TestsMap {
             .iter()
             .any(|pattern| matches(pattern, path))
     }
+
+    /// The paths the map says nothing about, in the order given: not swept, in no group, and not
+    /// listed in `no_test`.
+    pub fn unclaimed<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+        paths
+            .into_iter()
+            .filter(|path| {
+                !self.sweeps(path)
+                    && !self.tests.groups.values().any(|group| group.claims(path))
+                    && !self.untested(path)
+            })
+            .collect()
+    }
 }
 
 /// What a project's root holds, as far as the test map goes.
@@ -511,6 +524,26 @@ fn covered_by(pattern: &str, reads: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unclaimed_keeps_only_the_paths_nothing_in_the_map_speaks_for() {
+        let map = parse(
+            "version: 1\ntests:\n  groups:\n    core:\n      paths: [core/]\n      \
+             command: git --version\n  full_sweep: [Cargo.toml]\n  no_test: [docs/]\n",
+        )
+        .expect("a valid map");
+
+        let unclaimed = map.unclaimed([
+            "core/src/main.rs",
+            "Cargo.toml",
+            MAP_FILE,
+            "docs/a.md",
+            "stray.txt",
+            "shell/new.ts",
+        ]);
+
+        assert_eq!(unclaimed, ["stray.txt", "shell/new.ts"]);
+    }
 
     #[test]
     fn a_pattern_without_a_wildcard_is_a_prefix_on_whole_segments() {

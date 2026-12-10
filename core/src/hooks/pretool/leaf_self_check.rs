@@ -24,9 +24,9 @@ fn leaf_self_check_enabled(cwd: &Path) -> bool {
 }
 
 /// Whether this call is a tree leaf's self-check: an `unrecognized` shell line that is exactly
-/// one of the broker-wrapped forms `classifier::leaf_self_check_form` admits, run by a `Leaf`, with
-/// the broker scripts byte-identical to the main checkout's. The cheap pure parse goes first, and
-/// the role is read only once it matched. Never lifts a `deny` or a destructive class.
+/// one of the forms `classifier::leaf_self_check_form` admits, run by a `Leaf`, with the broker
+/// scripts byte-identical to the main checkout's. The cheap pure parse goes first, and the role is
+/// read only once it matched. Never lifts a `deny` or a destructive class.
 pub(super) async fn leaf_self_check_admitted(
     state: &AppState,
     payload: &PreToolUsePayload,
