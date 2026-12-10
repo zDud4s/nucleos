@@ -48,19 +48,19 @@ describe("TopicsPanel", () => {
   it("draws one row per category with its state and keeps the reason in a tip", async () => {
     renderWithQuery(<TopicsPanel channel={channel} />);
     await screen.findByRole("switch", { name: "Auto topics" });
-    expect(within(row("Trabalho")).getByText("Active")).toBeTruthy();
-    expect(within(row("Verificação")).getByText("Creating")).toBeTruthy();
-    expect(within(row("Limpeza")).getByText("Stale")).toBeTruthy();
-    expect(within(row("Falhas")).getByText("Unavailable")).toBeTruthy();
-    expect(within(row("Outros")).getByText("Not created")).toBeTruthy();
-    expect(within(row("Falhas")).getByRole("button", { name: "About Falhas" })).toBeTruthy();
-    expect(within(row("Trabalho")).queryByRole("button", { name: "About Trabalho" })).toBeNull();
+    expect(within(row("Work")).getByText("Active")).toBeTruthy();
+    expect(within(row("Verification")).getByText("Creating")).toBeTruthy();
+    expect(within(row("Cleanup")).getByText("Stale")).toBeTruthy();
+    expect(within(row("Failures")).getByText("Unavailable")).toBeTruthy();
+    expect(within(row("Other")).getByText("Not created")).toBeTruthy();
+    expect(within(row("Failures")).getByRole("button", { name: "About Failures" })).toBeTruthy();
+    expect(within(row("Work")).queryByRole("button", { name: "About Work" })).toBeNull();
   });
 
   it("recreates the topic of the row", async () => {
     renderWithQuery(<TopicsPanel channel={channel} />);
     await screen.findByRole("switch", { name: "Auto topics" });
-    fireEvent.click(within(row("Falhas")).getByRole("button", { name: "Recreate" }));
+    fireEvent.click(within(row("Failures")).getByRole("button", { name: "Recreate" }));
     await waitFor(() =>
       expect(daemon.apiFetch).toHaveBeenCalledWith("/channels/telegram/topics/falhas/recreate", { method: "POST" }),
     );
