@@ -219,6 +219,13 @@ pub async fn propose_action(
     // Default deny. The absence of a row is the refusal — there is no `mode = 'deny'` to disagree
     // with it.
     let mode = mode.ok_or_else(|| ActionError::Ungranted(request.kind.clone()))?;
+    // The agent never writes to the calendar on its own (calendar design, D4): `allow` buys no way
+    // past the person for this one kind, so it is handled as `propose` from here on.
+    let mode = if request.kind == "calendar_event" {
+        "propose".to_owned()
+    } else {
+        mode
+    };
 
     let payload =
         validate_payload(&request.kind, &request.payload).map_err(ActionError::Malformed)?;
@@ -346,9 +353,9 @@ const OPEN_ACTIONS_SQL: &str = "SELECT COUNT(*)
 
 /// Everything decided and not yet done, oldest first.
 ///
-/// `proposal_id IS NULL` is an `allow` action, which was decided when it was written. Otherwise the
-/// proposal has to read `approved`: `rejected` is handled by `refuse_action`, and `pending` means
-/// nobody has answered.
+/// `proposal_id IS NULL` is an `allow` action, which was decided when it was written (never true
+/// of a `calendar_event`; `perform` refuses one that says so). Otherwise the proposal has to read
+/// `approved`: `rejected` is handled by `refuse_action`, and `pending` means nobody has answered.
 ///
 /// An action of a run that has ended in ANY way is never carried out. The state list is spelled out
 /// because sqlx refuses a query built at runtime; `the_due_actions_query_skips_every_terminal_state`
@@ -494,6 +501,15 @@ async fn perform(state: &AppState, action: &TeamAction) -> Result<(), String> {
         }
 
         "calendar_event" => {
+            // A row with no proposal was queued under an `allow` grant before calendar events
+            // always asked. Nobody approved it, so it is not written.
+            if action.proposal_id.is_none() {
+                return Err(
+                    "nobody approved this event, and a calendar event is never written without \
+                     approval; ask for it again"
+                        .to_owned(),
+                );
+            }
             // Parsed again rather than trusted, though `validate_payload` already parsed it: the row
             // has been sitting in a table since, and this is the last moment before it becomes an
             // event somebody's week is arranged around.
@@ -549,4 +565,137 @@ pub async fn refuse_action(pool: &sqlx::SqlitePool, proposal_id: i64) -> sqlx::R
     .execute(pool)
     .await
     .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A started run of a department granted `calendar_event` with mode `allow`. The returned
+    /// directory is the files root and has to outlive the state.
+    async fn allowed_calendar_run() -> (AppState, String, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let state =
+            crate::team::test_support::state_with(std::fs::canonicalize(root.path()).unwrap())
+                .await;
+        for id in ["director", "copywriter"] {
+            sqlx::query(
+                "INSERT INTO agents
+                     (id, name, speciality, prompt, engine, model, capabilities, created_at,
+                      updated_at)
+                 VALUES (?, ?, 'writes things', 'you write things', 'claude', NULL,
+                         '[\"mcp.nucleos\"]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+        create(
+            &state.pool,
+            TeamRequest {
+                name: "Marketing".to_owned(),
+                mission: "sell the thing".to_owned(),
+                director_agent_id: "director".to_owned(),
+                max_rounds: 3,
+                max_parallel: 1,
+                budget_usd: None,
+                max_open_actions: DEFAULT_MAX_OPEN_ACTIONS,
+                max_live_runs: 1,
+                grants: vec![TeamGrant {
+                    kind: "calendar_event".to_owned(),
+                    mode: "allow".to_owned(),
+                }],
+                members: vec!["copywriter".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+        let run_id = start(&state, "marketing", "plan the launch", None)
+            .await
+            .unwrap();
+        (state, run_id, root)
+    }
+
+    fn an_event() -> serde_json::Value {
+        serde_json::json!({
+            "title": "launch review",
+            "starts_at_local": "2026-08-17T09:30:00",
+            "duration_minutes": 45,
+            "tz": "Europe/Lisbon",
+        })
+    }
+
+    async fn events(state: &AppState) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM calendar_events")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_allow_grant_still_asks_before_writing_a_calendar_event() {
+        let (state, run_id, _root) = allowed_calendar_run().await;
+        let filed = propose_action(
+            &state,
+            &crate::auth::Scope::TeamRun(run_id),
+            &axum::http::HeaderMap::new(),
+            &ProposeActionRequest {
+                kind: "calendar_event".to_owned(),
+                payload: an_event(),
+                why: "the launch needs a review".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        let proposal_id = filed.proposal_id.expect("a calendar event asks somebody");
+        assert!(filed.outcome.contains(&format!("#{proposal_id}")));
+        assert_eq!(
+            crate::proposals::get(&state.pool, proposal_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
+        );
+
+        execute_due_actions(&state).await;
+        assert_eq!(events(&state).await, 0, "nobody has approved it yet");
+
+        crate::proposals::transition(&state.pool, proposal_id, "approved", "approved by user")
+            .await
+            .unwrap();
+        execute_due_actions(&state).await;
+        assert_eq!(events(&state).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_queued_calendar_event_with_no_proposal_is_never_written() {
+        let (state, run_id, _root) = allowed_calendar_run().await;
+        let id = sqlx::query(
+            "INSERT INTO team_actions
+               (team_run_id, ordinal, kind, payload, why, proposal_id, state, created_at)
+             VALUES (?, NULL, 'calendar_event', ?, 'queued under allow', NULL, 'pending',
+                     '2026-01-01T00:00:00Z')",
+        )
+        .bind(&run_id)
+        .bind(an_event().to_string())
+        .execute(&state.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        execute_due_actions(&state).await;
+
+        assert_eq!(events(&state).await, 0);
+        let (after, error): (String, Option<String>) =
+            sqlx::query_as("SELECT state, error FROM team_actions WHERE id = ?")
+                .bind(id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(after, "failed");
+        assert!(error.is_some_and(|why| why.contains("nobody approved")));
+    }
 }

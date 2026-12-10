@@ -159,7 +159,8 @@ pub async fn create(pool: &sqlx::SqlitePool, request: TeamRequest) -> Result<Tea
 /// `no_grantable_action_is_a_control_of_the_daemon`.
 pub const GRANTABLE_ACTIONS: &[&str] = &["calendar_event", "file_document", "send_email"];
 
-/// `propose` puts a human in the middle; `allow` does not.
+/// `propose` puts a human in the middle; `allow` does not — except for `calendar_event`, which
+/// `propose_action` always files for approval whatever the grant says.
 ///
 /// There is no `deny`, and its absence is the design: a team with no row for a kind may not ask for
 /// it, exactly as `auth::permits` refuses anything not listed. Two ways of saying no is where they
