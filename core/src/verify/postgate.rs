@@ -771,11 +771,23 @@ pub async fn settle_covered(
     if done.rows_affected() == 0 {
         return Ok(false);
     }
+    // The caller's `summary` carries the proof (ticket, bases): the log keeps it, the feed gets a
+    // short line.
+    tracing::info!(
+        project_id,
+        target,
+        sha,
+        detail = summary,
+        "post-merge gate covered"
+    );
     crate::feed::append_on(
         &mut tx,
         Some(project_id),
         POSTGATE_HELD_KIND,
-        summary,
+        &format!(
+            "post-merge gate on «{target}» skipped for {}: a verify already passed on the same tree",
+            sha.get(..7).unwrap_or(sha)
+        ),
         None,
         None,
     )
@@ -783,6 +795,32 @@ pub async fn settle_covered(
     tx.commit().await?;
     crate::execution::vcs::release_awaiting_gate(pool, project_id).await;
     Ok(true)
+}
+
+/// The feed line of a hold for `reason`: short, without the idle command's output, which goes to
+/// the log with the caller's summary. A busy hold still names the idle command — the first
+/// backtick-quoted span of `summary` — so the human knows what the gate is waiting on.
+fn held_line(target: &str, reason: &str, summary: &str) -> String {
+    match reason {
+        "interval" => format!("post-merge gate on «{target}» held for its minimum interval"),
+        "busy" => match quoted_command(summary) {
+            Some(command) => format!(
+                "post-merge gate on «{target}» held until the machine is idle (`{command}`)"
+            ),
+            None => format!("post-merge gate on «{target}» held until the machine is idle"),
+        },
+        other => format!("post-merge gate on «{target}» held ({other})"),
+    }
+}
+
+/// The first non-empty backtick-quoted span of `text`, if any.
+fn quoted_command(text: &str) -> Option<&str> {
+    let mut parts = text.split('`');
+    parts.next()?;
+    parts
+        .next()
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
 }
 
 /// Records that the start of a gate for `target` is being held for `reason` (`"interval"` or
@@ -811,11 +849,18 @@ pub async fn hold(
     if done.rows_affected() == 0 {
         return Ok(false);
     }
+    tracing::info!(
+        project_id,
+        target,
+        reason,
+        detail = summary,
+        "post-merge gate held"
+    );
     crate::feed::append_on(
         &mut tx,
         Some(project_id),
         POSTGATE_HELD_KIND,
-        summary,
+        &held_line(target, reason, summary),
         None,
         None,
     )
@@ -1816,6 +1861,22 @@ mod tests {
         assert_eq!(RedPhase::Bisect.as_str(), "bisect");
     }
 
+    #[test]
+    fn a_busy_hold_names_the_idle_command_but_not_its_output() {
+        assert_eq!(
+            held_line(
+                "main",
+                "busy",
+                "waits for an idle machine (`probe --quiet`: exit 1, stderr: boom)"
+            ),
+            "post-merge gate on «main» held until the machine is idle (`probe --quiet`)"
+        );
+        assert_eq!(
+            held_line("main", "busy", "no command quoted"),
+            "post-merge gate on «main» held until the machine is idle"
+        );
+    }
+
     /// How many `postgate_held` lines the feed holds.
     async fn held_lines(pool: &SqlitePool) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM feed WHERE kind = 'postgate_held'")
@@ -1923,7 +1984,8 @@ mod tests {
             vec![(
                 Some("p".to_owned()),
                 POSTGATE_HELD_KIND.to_owned(),
-                "tip c1 was not gated".to_owned()
+                "post-merge gate on «main» skipped for c1: a verify already passed on the same tree"
+                    .to_owned()
             )]
         );
 
@@ -2004,6 +2066,15 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(held_lines(&pool).await, 2);
+        // The feed gets a short line of its own, not the caller's detail.
+        let summaries: Vec<String> = feed_lines(&pool).await.into_iter().map(|l| l.2).collect();
+        assert_eq!(
+            summaries,
+            vec![
+                "post-merge gate on «main» held for its minimum interval".to_owned(),
+                "post-merge gate on «main» held until the machine is idle".to_owned(),
+            ]
+        );
         assert!(
             !hold(&pool, "p", "main", "busy", "waiting for an idle machine")
                 .await

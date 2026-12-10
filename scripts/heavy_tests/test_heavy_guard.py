@@ -121,15 +121,12 @@ class HeavyGuardTests(unittest.TestCase):
         self.assertIs(ui["run_in_background"], True)
         self.assertTrue(new.endswith("-- go test -run TestX ./..."), new)
 
-    def test_owner_wait_max_override(self):
+    def test_owner_wait_max_env_not_injected(self):
+        # The broker reads NUCLEOS_HEAVY_WAIT_MAX itself; the hook adds no flag.
         with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_WAIT_MAX": "540"}):
             ui = self.rewritten(self.decide(bash("go test -run TestX ./...", agent_id="a1")))
-        self.assertIn("--prio 2 --agent a1 --wait-max 540 -- go test", ui["command"])
+        self.assertNotIn("--wait-max", ui["command"])
         self.assertIs(ui["run_in_background"], True)
-        for bad in ("0", "-5", "abc", ""):
-            with self.subTest(bad=bad), mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_WAIT_MAX": bad}):
-                ui = self.rewritten(self.decide(bash("go test -run TestX ./...", agent_id="a1")))
-                self.assertNotIn("--wait-max", ui["command"])
 
     def test_main_session_rewrite_not_backgrounded(self):
         with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_WAIT_MAX": "540"}):

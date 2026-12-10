@@ -160,7 +160,7 @@ the contract, not a snapshot.
 | `automations/ci_watch.rs` | The CI watch: state of the CI of every sha an automation pushed (the `ci_watch` table), and the pure `decide` of what one poll of `gh` concludes. |
 | `automations/dispatch.rs` | The engine: an event comes in, the project's enabled rules that answer it fire once each. Touches no git; writes `automation_firings` and, for a `push`, queues a daemon-only `push-sha`. |
 | `automations/firings.rs` | The log of rule firings, unique per `(project_id, rule, event_key)` so a re-emitted green records one firing and queues one push. |
-| `automations/preconditions.rs` | A table (`PRECONDITIONS`) of "switched on but can never fire" checks, one row each (first: a `push` on `published_green` without `gate_targets` and without `release_branch`). `hits` is pure per project, `hits_in` walks a snapshot; read by the health `automations` row and warn-logged at settings load and on an `automations`/`autopilot` write. |
+| `automations/preconditions.rs` | The one answer to "why can this trigger not fire under these `autopilot` rules" (`missing_settings`: `published_green` needs `gate_after_land`, plus `gate_targets` without a `release_branch`; `ci_finished` needs nothing). `hits` (enabled rules only) is pure per project, `hits_in` walks a snapshot; read by the HTTP settings guard, the health `automations` row and the warn log at settings load and on an `automations`/`autopilot` write. |
 | `automations/testkit.rs` | Shared fixtures of the automation tests: a scripted `CiGh` and a project whose `origin` is a GitHub repository. No network, no `gh` binary. |
 | `backfill.rs` | Background data-backfill runner: `register(name, batch_fn)`, bounded idempotent batches with a yield and retry on busy after `storage::open`, and a done marker per backfill in `backfills` (migration 0375). Migrations carry DDL only. |
 | `background.rs` | Binary-only periodic maintenance loops started by `main`: cached-web retention and conductor liveness observations. It decides neither startup configuration nor work admission. |
@@ -240,10 +240,12 @@ the contract, not a snapshot.
 | `channels/replies.rs` | Turn cycle and queue notices sent back to a channel. |
 | `channels/routing.rs` | Notifications to the primary channel. |
 | `channels/routing/alerts.rs` | Kill switch and budget pause/resume announcements to the primary channel, and the gate that spaces spend-driven budget evaluations. |
-| `channels/routing/announce.rs` | Feed lines to the primary channel's outbox (policy, category topic, project prefix, 24 h TTL). |
+| `channels/routing/announce.rs` | Feed lines to the primary channel's outbox (policy, category topic, project prefix, repeats, 24 h TTL). |
 | `channels/routing/category.rs` | Which topic category a feed kind belongs to (`category_of`, pure). |
+| `channels/routing/dedup.rs` | The in-memory record of feed messages just sent, so a repeat within 10 minutes is dropped. |
 | `channels/routing/digest.rs` | The hourly digest of refused actions to the home conversation, and its marker. |
 | `channels/routing/policy.rs` | Per-channel notification policy: resolving, merging and storing it. |
+| `channels/routing/render.rs` | One readable line per feed kind: emoji, project, names, the length cut (pure). |
 | `channels/routing/seed.rs` | Routing cursors per channel (seed, reseed, turn watermark) and the routing state readout. |
 | `channels/schema.rs` | Test-only: checks that migrations 0220-0227, 0230 and 0237 create the channel tables, indexes and CHECKs. |
 | `channels/streaming.rs` | Progress streaming of a running channel turn: throttled edits of the ack message with the live text tail, and the "finished" edit at turn end. |
@@ -256,6 +258,8 @@ the contract, not a snapshot.
 | `channels/topics/http.rs` | Shell routes: topic status per category and forced recreation. |
 | `channels/topics/lifecycle.rs` | Eager topic creation, `create_topic` ack, deleted-topic re-route and the owner notice. |
 | `channels/topics/lifecycle_tests.rs` | Topic creation, refusal, timeout and deletion behaviour. |
+| `channels/topics/rename.rs` | Startup rename in place of topics whose stored name is not the canonical one: `rename_topic` enqueue, ok ack, failure warned once per cause. |
+| `channels/topics/rename_tests.rs` | Rename idempotence, kept thread, failure keeps the name and warns once. |
 | `chats.rs` | The conversations the app itself opened: the table that IS the window's list, and nothing beyond it. A row is born from opening a chat in the window, so the channels' conversations (Telegram among them, `channel:<id>` origins) are absent without anything having to filter them out. Owns `Brain` (cloud/local); `brain_of` returns an `Option` and the `None` is load-bearing — it separates "this chat chose cloud" from "nobody chose", which is the whole of the precedence rule in `assistant.rs`. `waiting` is COUNTED AT READ TIME against `last_seen_turn_id` rather than written as a flag when a turn ends: a flag would need five ending paths to agree, and one of them runs no code at all (the daemon killed mid-turn), whereas a watermark compared at read time is correct after a crash without anything having been written. The watermark is chosen by the daemon and is the last SETTLED turn — a client naming its own could mark a turn it had not drawn yet, and opening a chat mid-turn would swallow the answer still being written. |
 | `chats/auto_resume.rs` | A chat turn a restart interrupted resumes itself: the `chats.auto_resumes` count (migration 0281), `AUTO_RESUME_LIMIT`, and the queued resume `reconcile_orphaned_runs` asks for. SQL on `chats`/`chat_queue` only. |
 | `chats/codex_mcp_install.rs` | Writes the `[mcp_servers.nucleos]` table into `~/.codex/config.toml` (comment-preserving `toml_edit`, `.bak` once, atomic rename); env as names only. No SQL. |
@@ -738,6 +742,7 @@ the contract, not a snapshot.
 | `http/run_queue.rs` | Runs, the vcs queue, worktrees and the feed (`/runs/*`, `/vcs/*`, `/worktrees`, `/feed`). |
 | `http/sandbox.rs` | The OS sandbox's state and banner, read-only (`GET /sandbox/status`); no route changes the switch. |
 | `http/settings.rs` | Settings documents over HTTP (`/settings*`): index, read, history, PUT with optimistic versioning, rollback. |
+| `http/settings/automation_guard.rs` | Child of `http/settings.rs`: refuses (422 `invalid`) a PUT or rollback that enables an automation whose trigger cannot fire, or an `autopilot` write that makes an enabled one impossible; builds the `inert` field of the `automations` read. At the HTTP door only, so import and load never fail. |
 | `http/settings/devtime_void_tests.rs` | Test-only: a write or rollback of the `devtime` document voids the pending shadow rows decided under the old thresholds (`thresholds_hash`) and nothing else; the write itself is never in question. |
 | `http/stepup.rs` | The device-only ticket-creation door plus gateway-only ticket lookup and consume doors. It names no arbitrary device; the session middleware supplies the ticket owner. |
 | `http/tasks.rs` | The HTTP face of `task_claims`: `/tasks/*` per worktree (tools and runs; `/tasks/report` adds a report to a ticket without claiming it), `/projects/{id}/tasks*` for the owner only (hooks and the shell). A project off the roster is "claims unavailable", never a server error. |

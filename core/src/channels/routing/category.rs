@@ -33,6 +33,19 @@ impl Category {
         }
     }
 
+    /// The canonical topic name: what a topic is created with and renamed to. Geral is the
+    /// platform's own General and is never created nor renamed.
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Geral => "General",
+            Category::Trabalho => "Work",
+            Category::Verificacao => "Verification",
+            Category::Limpeza => "Cleanup",
+            Category::Falhas => "Failures",
+            Category::Outros => "Other",
+        }
+    }
+
     pub fn from_key(key: &str) -> Option<Category> {
         Category::TOPICS
             .into_iter()
@@ -232,5 +245,15 @@ mod tests {
         }
         assert_eq!(Category::Geral.key(), None);
         assert_eq!(Category::from_key("geral"), None);
+    }
+
+    #[test]
+    fn topic_names_are_english() {
+        let names: Vec<&str> = Category::TOPICS.into_iter().map(Category::name).collect();
+        assert_eq!(
+            names,
+            ["Work", "Verification", "Cleanup", "Failures", "Other"]
+        );
+        assert_eq!(Category::Geral.name(), "General");
     }
 }

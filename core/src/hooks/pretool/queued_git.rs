@@ -109,8 +109,8 @@ pub(super) async fn queued_git_decision(
         let caller = crate::role_policy::Caller {
             agent_id: payload.agent_id.clone(),
             agent_type: payload.agent_type.clone(),
-            // As at the leaf self-check: `agent_id` is the signal here.
-            subagent: false,
+            // A call with subagent markers but no usable `agent_id` must not resolve to the root.
+            subagent: payload.subagent,
         };
         let who = crate::role_policy::resolve_requester(&state.pool, &caller, Some(run_id)).await;
         if !permission.admits(&who) {
