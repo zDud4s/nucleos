@@ -362,9 +362,9 @@ struct Body {
     silent: bool,
 }
 
-/// Handles the loss of a category topic; `false` when the conversation is not one. The topic is
-/// marked (a created one `stale`, the owner's own `unavailable`, never recreated) and the content
-/// goes once to Outros, else home. A row that is itself a replacement is never re-routed.
+/// Handles the loss of a category topic; `false` when the conversation is not one. A created topic
+/// turns `stale`; Outros and the owner's own turn `unavailable`, so no sweep recreates them. The
+/// content goes once to Outros, else home. A replacement row is never re-routed.
 pub async fn topic_lost(
     tx: &mut Transaction<'_, Sqlite>,
     state: &AppState,
@@ -417,7 +417,8 @@ pub async fn topic_lost(
         .await?;
     }
     sqlx::query(
-        "UPDATE channel_topics SET state = 'stale', \
+        "UPDATE channel_topics SET \
+         state = CASE WHEN category = 'outros' THEN 'unavailable' ELSE 'stale' END, \
          notified_at = CASE WHEN reason = 'deleted' THEN notified_at END, reason = 'deleted' \
          WHERE channel = ? AND conversation_ref = ? AND state = 'active'",
     )
