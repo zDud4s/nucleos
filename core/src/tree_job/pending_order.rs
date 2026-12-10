@@ -8,7 +8,8 @@ use sqlx::SqlitePool;
 
 use super::http::{DOCS_LAYER, global_cap, job_lock, project_live_branches};
 use super::pending_start::{
-    base_is_gone, base_still_unmerged, fifo_order, is_due, parent_is_closed, tree_admission,
+    ParentGate, base_is_gone, base_still_unmerged, fifo_order, is_due, parent_gate,
+    parent_is_closed, tree_admission,
 };
 use super::store::{self, TreeJob};
 use crate::work_nodes;
@@ -90,9 +91,10 @@ pub(super) async fn older_takes_the_slot(
 }
 
 /// How many records of `job` that come before `mine` would take a project-wide slot if its driver
-/// swept now. It walks them as `retry_pending_starts` does: a record that waits (backoff, base) or
-/// settles without a start is passed over, and the first one the tree's own admission refuses ends
-/// the walk, as it ends the sweep.
+/// swept now. It walks them as `retry_pending_starts` does: a record that waits (backoff, parent,
+/// base) or settles without a start is passed over, and the first one the tree's own admission
+/// refuses ends the walk, as it ends the sweep. A branch already `queued` in the manifest is
+/// admitted like any other, since opening it asks the same.
 async fn eligible_older(pool: &SqlitePool, job: &TreeJob, mine: QueueKey<'_>) -> usize {
     let vip = super::slots::is_vip(&job.manifest);
     let manifest = &job.manifest;
@@ -115,25 +117,31 @@ async fn eligible_older(pool: &SqlitePool, job: &TreeJob, mine: QueueKey<'_>) ->
         let Ok(caller_node) = work_nodes::get(pool, caller).await else {
             continue;
         };
+        let branch = manifest.branches.get(name);
+        let unbound = branch.is_none_or(|branch| branch.node_id.is_none());
+        if let Some(parent) = record["parent"].as_str().filter(|_| unbound) {
+            let waited_alive = super::waits_for::waited_node_alive(pool, manifest, parent).await;
+            if parent_gate(manifest, parent, name, waited_alive) != ParentGate::Open {
+                continue;
+            }
+        }
         if let Some(base) = record["waits_for_base"].as_str()
             && (base_is_gone(manifest, base) || base_still_unmerged(manifest, base))
         {
             continue;
         }
-        let layer = record["layer"].as_str().unwrap_or("code");
-        if let Some(branch) = manifest.branches.get(name) {
+        if let Some(branch) = branch {
             let waits = branch
                 .base
                 .as_deref()
                 .is_some_and(|base| base_still_unmerged(manifest, base));
-            if branch.state == "queued" && !waits && layer != DOCS_LAYER {
-                count += 1;
+            if branch.state != "queued" || waits {
+                continue;
             }
+        } else if parent_is_closed(&caller_node.status, caller == job.root_node_id) {
             continue;
         }
-        if parent_is_closed(&caller_node.status, caller == job.root_node_id) {
-            continue;
-        }
+        let layer = record["layer"].as_str().unwrap_or("code");
         match tree_admission(manifest, layer).await {
             Ok(admission) if !admission.admit => break,
             Ok(_) if layer != DOCS_LAYER => count += 1,
@@ -221,6 +229,7 @@ mod tests {
     use super::*;
     use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
     use crate::state::AppState;
+    use crate::tree_job::model::Branch;
     use crate::tree_job::pending_start::retry_pending_starts;
 
     const OLD_TREE: &str = "order-old-tree";
@@ -370,6 +379,56 @@ mod tests {
         job.manifest.extra.get_mut("pending_starts").unwrap()["first"]["next_attempt_at"] =
             json!("2999-01-01T00:00:00+00:00");
         store::update(&state.pool, &job).await.unwrap();
+
+        retry_pending_starts(&state, YOUNG_TREE).await.unwrap();
+
+        assert!(started(&state, YOUNG_TREE, "second").await);
+    }
+
+    /// Queues "first" in the old tree ahead of "second" in the young one, with "first" already a
+    /// `queued` branch of its manifest, then lets `block` make the old tree unable to start it.
+    async fn two_queued_behind(block: impl FnOnce(&mut TreeJob)) -> (AppState, tempfile::TempDir) {
+        let (state, repo, old, young) = two_trees().await;
+        queue(&state, OLD_TREE, "first", &old, "2026-01-01T10:00:00+00:00").await;
+        queue(
+            &state,
+            YOUNG_TREE,
+            "second",
+            &young,
+            "2026-01-01T10:00:01+00:00",
+        )
+        .await;
+        let mut job = store::load(&state.pool, OLD_TREE).await.unwrap().unwrap();
+        let branch = Branch::new("first", &["first/**".to_owned()], "core", None);
+        job.manifest.branches.insert("first".to_owned(), branch);
+        block(&mut job);
+        store::update(&state.pool, &job).await.unwrap();
+        (state, repo)
+    }
+
+    #[tokio::test]
+    async fn an_older_start_behind_a_parked_parent_does_not_hold_a_younger_one_back() {
+        let (state, _repo) = two_queued_behind(|job| {
+            let mut parent = Branch::new("mid", &["mid/**".to_owned()], "core", None);
+            parent.state = "parked".to_owned();
+            job.manifest.branches.insert("mid".to_owned(), parent);
+            job.manifest.extra.get_mut("pending_starts").unwrap()["first"]["parent"] = json!("mid");
+        })
+        .await;
+
+        retry_pending_starts(&state, YOUNG_TREE).await.unwrap();
+
+        assert!(started(&state, YOUNG_TREE, "second").await);
+    }
+
+    #[tokio::test]
+    async fn an_older_queued_branch_its_tree_cannot_admit_does_not_hold_a_younger_one_back() {
+        let (state, _repo) = two_queued_behind(|job| {
+            job.manifest
+                .costs_gb
+                .insert("core".to_owned(), json!(1.0e9));
+        })
+        .await;
 
         retry_pending_starts(&state, YOUNG_TREE).await.unwrap();
 
