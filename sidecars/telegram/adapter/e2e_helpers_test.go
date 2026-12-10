@@ -133,6 +133,10 @@ func (b *e2eBot) CreateForumTopic(context.Context, int64, string) (int64, error)
 	return 0, errors.New("e2eBot: topics are not used by these tests")
 }
 
+func (b *e2eBot) EditForumTopic(context.Context, int64, int64, string) error {
+	return errors.New("e2eBot: topics are not used by these tests")
+}
+
 func (b *e2eBot) GetFile(string) (string, error)      { return "", errors.New("e2eBot: no files") }
 func (b *e2eBot) DownloadFile(string) ([]byte, error) { return nil, errors.New("e2eBot: no files") }
 

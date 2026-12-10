@@ -331,10 +331,14 @@ pub async fn gc_pass(
 
                 let branch_deleted =
                     delete_branch_if_merged(&worktree.project_root, &worktree.branch).await;
+                // Named by branch, or by folder: the absolute path stays in the app.
                 let summary = if branch_deleted {
-                    format!("removed worktree + merged branch {}", worktree.branch)
+                    format!(
+                        "removed the worktree and merged branch «{}»",
+                        worktree.branch
+                    )
                 } else {
-                    format!("removed worktree {}", worktree.path)
+                    format!("removed the worktree «{}»", worktree_name(&worktree))
                 };
                 let _ = feed::append(
                     pool,
