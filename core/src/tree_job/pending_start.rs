@@ -16,6 +16,7 @@ use super::http::{
     DOCS_LAYER, admission_book, branch_admission, job_lock, live_sizes_gb, tree_limits,
 };
 use super::model::{JOB_TERMINAL_STATE, Manifest};
+use super::pending_order::{Hold, note_hold};
 use super::store::{self, TreeJob};
 use crate::state::AppState;
 use crate::work_nodes;
@@ -320,11 +321,14 @@ async fn retry_pending_start(
             // Disk, slot or project cap: each clears by itself later, so the record stays for the
             // next sweep, and the records queued behind it stay too: dropping it for a missing
             // slot would strand the whole subtree behind it.
+            let refusal = json!(admission.reasons);
+            note_hold(pool, &job.id, name, Hold::Capacity(&refusal)).await;
             return Ok(Replay::Refused);
         }
     }
     // The slot goes to the oldest start of the project that can take it: this one waits.
     if super::pending_order::older_takes_the_slot(pool, job, name, record).await {
+        note_hold(pool, &job.id, name, Hold::Order).await;
         return Ok(Replay::Refused);
     }
     let body = match super::branch_start::start_pending_status(state, &job.id, name, record).await {
@@ -347,7 +351,11 @@ async fn retry_pending_start(
             set_waits_for_base(pool, &job.id, name, base).await?;
             return Ok(Replay::Settled);
         }
-        return Ok(queued_replay(&body));
+        let replay = queued_replay(&body);
+        if replay == Replay::Refused {
+            note_hold(pool, &job.id, name, Hold::Capacity(&body["reason"])).await;
+        }
+        return Ok(replay);
     }
 
     // A record with a decision goes on to answer it, whatever it also waited for.
@@ -355,8 +363,8 @@ async fn retry_pending_start(
         // No owner question was ever asked for it: the record is consumed and the start announced.
         drop_pending_start(pool, &job.id, name).await?;
         let line = format!(
-            "{}: branch {name} started automatically, its base is merged",
-            job.goal
+            "{}: branch «{name}» started automatically, its base is merged",
+            super::store::short_name(pool, job).await
         );
         if let Err(error) = crate::feed::append(
             pool,
@@ -373,30 +381,13 @@ async fn retry_pending_start(
         return Ok(Replay::Settled);
     }
 
-    // Start, then answer, then drop the record: a crash between any two repeats safely. A
-    // congestion record never asked anybody, so it answers nothing. Another record with no id may
-    // still have a decision (a crash between the ask and the id): the id is fixed.
-    let congestion = record["congestion"] == json!(true);
-    if !congestion || record["decision_id"].as_str().is_some() {
-        let generation = record["generation"].as_u64().unwrap_or(1);
-        let fallback = super::branch_start::pending_decision_id(&job.id, name, generation);
-        let decision = record["decision_id"].as_str().unwrap_or(&fallback);
-        let text = format!("slot freed: branch {name} admitted automatically");
-        match decisions::answer(pool, decision, &text, "driver").await {
-            // The owner answered first: their answer stays. No row: nothing was ever asked.
-            Ok(_)
-            | Err(
-                decisions::DecisionError::AlreadyDecided(_) | decisions::DecisionError::NotFound(_),
-            ) => {}
-            Err(error) => {
-                tracing::warn!(job = %job.id, decision, %error, "could not answer the pending start's decision");
-            }
-        }
-    }
+    // Start, then answer, then drop the record: a crash between any two repeats safely.
+    let text = format!("slot freed: branch {name} admitted automatically");
+    answer_pending_decision(pool, &job.id, name, record, &text).await;
     drop_pending_start(pool, &job.id, name).await?;
     let line = format!(
-        "{}: branch {name} admitted automatically, a slot freed",
-        job.goal
+        "{}: branch «{name}» admitted automatically, a slot freed",
+        super::store::short_name(pool, job).await
     );
     if let Err(error) = crate::feed::append(
         pool,
@@ -411,6 +402,57 @@ async fn retry_pending_start(
         tracing::warn!(job = %job.id, %error, "could not announce an admitted pending start");
     }
     Ok(Replay::Settled)
+}
+
+/// Answers the decision the record of `name` asked, if any, with `text`. A congestion record never
+/// asked anybody. Another record with no id may still have a decision (a crash between the ask and
+/// the id): the id is fixed.
+async fn answer_pending_decision(
+    pool: &SqlitePool,
+    job_id: &str,
+    name: &str,
+    record: &Value,
+    text: &str,
+) {
+    if record["congestion"] == json!(true) && record["decision_id"].as_str().is_none() {
+        return;
+    }
+    let generation = record["generation"].as_u64().unwrap_or(1);
+    let fallback = super::branch_start::pending_decision_id(job_id, name, generation);
+    let decision = record["decision_id"].as_str().unwrap_or(&fallback);
+    match decisions::answer(pool, decision, text, "driver").await {
+        // The owner answered first: their answer stays. No row: nothing was ever asked.
+        Ok(_)
+        | Err(
+            decisions::DecisionError::AlreadyDecided(_) | decisions::DecisionError::NotFound(_),
+        ) => {}
+        Err(error) => {
+            tracing::warn!(job = job_id, decision, %error, "could not answer the pending start's decision");
+        }
+    }
+}
+
+/// Consumes the record of `name`, if any, after a start the replay did not make: the branch runs,
+/// so nothing is left to replay and its question, if one was asked, is answered.
+pub(super) async fn consume_started(
+    pool: &SqlitePool,
+    job_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    let Some(job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    let Some(record) = job
+        .manifest
+        .extra
+        .get("pending_starts")
+        .and_then(|pending| pending.get(name))
+    else {
+        return Ok(());
+    };
+    let text = format!("branch {name} was started by a direct call");
+    answer_pending_decision(pool, job_id, name, record, &text).await;
+    drop_pending_start(pool, job_id, name).await
 }
 
 /// Makes the record of `name` wait for `base`, under the job's lock.
@@ -441,7 +483,7 @@ async fn set_waits_for_base(
 
 /// What the parent branch of a pending start lets its replay do.
 #[derive(Debug, PartialEq, Eq)]
-enum ParentGate {
+pub(super) enum ParentGate {
     /// Nothing to wait for here: the replay goes on, and the route has the last word.
     Open,
     /// The parent, in this state, takes no child now but can later.
@@ -453,7 +495,12 @@ enum ParentGate {
 /// PURE: the gate of the parent branch `parent`. A parked branch resumes, possibly to `queued`,
 /// and a queued one opens; a merged, dropped or missing one never takes a child. `waited_alive` is
 /// `waits_for::waited_node_alive` of the parent's waited branch.
-fn parent_gate(manifest: &Manifest, parent: &str, child: &str, waited_alive: bool) -> ParentGate {
+pub(super) fn parent_gate(
+    manifest: &Manifest,
+    parent: &str,
+    child: &str,
+    waited_alive: bool,
+) -> ParentGate {
     let Some(branch) = manifest.branches.get(parent) else {
         return ParentGate::Never(format!("parent branch {parent} is not in this tree"));
     };
@@ -731,7 +778,8 @@ async fn fail_pending_start(
         // The owner may have answered first (or nothing was asked): either way the answer stays.
         let _ = decisions::answer(&state.pool, decision, reason, "driver").await;
     }
-    let line = format!("{}: branch {name} could not start, {reason}", job.goal);
+    let tree = super::store::short_name(&state.pool, job).await;
+    let line = format!("{tree}: branch «{name}» could not start, {reason}");
     if let Err(error) = crate::feed::append(
         &state.pool,
         job.project_id.as_deref(),
