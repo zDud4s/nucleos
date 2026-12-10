@@ -129,8 +129,8 @@ pub enum Text {
     DecisionWrongChannel,
 }
 
-// The five topic names. English: spec 2026-12-03-telegram-mensagens-legiveis-design section C
-// renamed them, superseding the Portuguese names of the topics spec.
+// The five topic names, in English: section C of the telegram-mensagens-legiveis spec overrides
+// the Portuguese names the topics spec gives.
 pub const TOPIC_WORK: &str = "Work";
 pub const TOPIC_VERIFICATION: &str = "Verification";
 pub const TOPIC_CLEANUP: &str = "Cleanup";
