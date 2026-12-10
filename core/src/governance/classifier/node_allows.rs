@@ -5,13 +5,12 @@
 //! Everything is PURE but for the reads `leaf_self_check_scripts_intact` and `main_checkout_of` do.
 //! A form not recognised here falls through to the rest of the classifier.
 //!
-//! - the broker and the invariant checker run from the worktree's OWN `scripts/` (the form
+//! - the broker run from the worktree's OWN `scripts/` (the form
 //!   `write_guards::heavy_wrapper_inner` refuses, because the run could have rewritten the
-//!   script), admitted only when the copy is byte-identical to the main checkout's;
+//!   script), admitted only when the copy is byte-identical to the main checkout's. The invariant
+//!   checker and the module map fixer are safe-listed for every mode, in `approved_scripts`;
 //! - the route index gate, checking or with `--write`, bare or broker-wrapped, under the same
 //!   comparison;
-//! - the module map fixer, with no arguments, bare or broker-wrapped, while it and the checker it
-//!   loads match; it writes `core/MODULE_MAP.md` in the worktree;
 //! - a redirect whose target is a file the Write chain would accept;
 //! - `sed -i` with several plain scripts, and a `python` body that stays in the workspace;
 //! - `git fetch` of a named remote, which updates remote-tracking refs and nothing else;
@@ -27,7 +26,7 @@ fn is_python(program: &str) -> bool {
 
 /// Whether `script`, as written, is the worktree's own `scripts/<name>`: the worktree root is the
 /// first ancestor of `cwd` holding a `.git` entry, so a node standing in `core/` is covered.
-fn is_own_script(script: &str, cwd: &Path, name: &str) -> bool {
+pub(super) fn is_own_script(script: &str, cwd: &Path, name: &str) -> bool {
     let Some(tree) = cwd.ancestors().find(|a| a.join(".git").exists()) else {
         return false;
     };
@@ -104,9 +103,8 @@ pub(super) fn own_heavy_inner(segment: &str, cwd: Option<&Path>) -> Option<Strin
     if let [program, script, ..] = wrapped.as_slice()
         && is_python(program)
         && script.ends_with(".py")
-        && !is_own_invariants_run(inner, Some(cwd))
+        && approved_scripts::direct_run(inner, Some(cwd)).is_none()
         && !is_own_route_index_run(inner, Some(cwd))
-        && !is_own_module_map_fix(inner, Some(cwd))
     {
         return None;
     }
@@ -172,20 +170,6 @@ pub(super) fn is_own_route_index_run(segment: &str, cwd: Option<&Path>) -> bool 
         && route_index_gate_intact(segment, cwd)
 }
 
-/// `python scripts/fix_module_map.py` and nothing else on the line (it takes no arguments), while
-/// it, the checker it loads at run time and the broker match the main checkout's. It rewrites only
-/// `core/MODULE_MAP.md`. The comparison picks the scripts by the names the line spells, so a
-/// spelling that hides the name is not trusted.
-pub(super) fn is_own_module_map_fix(segment: &str, cwd: Option<&Path>) -> bool {
-    let Some(cwd) = cwd else {
-        return false;
-    };
-    let words = shell_words(segment);
-    matches!(words.as_slice(), [py, script] if is_python(py) && is_own_script(script, cwd, "fix_module_map.py"))
-        && segment.contains("fix_module_map.py")
-        && leaf_self_check_scripts_intact(cwd, segment)
-}
-
 /// Whether `script` lies under the worktree's `scripts/` but the same relative path does not exist
 /// under the main checkout's `scripts/`: a script the leaf could have written itself, which
 /// confinement must not wave through for pointing inside the workspace. A leaf cannot write to the
@@ -220,17 +204,6 @@ pub(super) fn is_git_fetch(segment: &str) -> bool {
         strs.as_slice(),
         ["git", "fetch", ..] | ["git", "-C", _, "fetch", ..]
     )
-}
-
-/// `python scripts/check_invariants.py` and nothing else on the line, the script being the
-/// worktree's own copy and unmodified (see `own_heavy_inner`).
-pub(super) fn is_own_invariants_run(segment: &str, cwd: Option<&Path>) -> bool {
-    let Some(cwd) = cwd else {
-        return false;
-    };
-    let words = shell_words(segment);
-    matches!(words.as_slice(), [py, script] if is_python(py) && is_own_script(script, cwd, "check_invariants.py"))
-        && leaf_self_check_scripts_intact(cwd, segment)
 }
 
 /// The tail a leaf prints after a broker call: `echo "exit ${PIPESTATUS[0]}"`, `echo rc=$?`.
@@ -794,7 +767,6 @@ mod tests {
             "python scripts/heavy.py -- python scripts/other.py",
             "python scripts/heavy.py --agent $(id) -- cargo fmt -p core",
             "python scripts/heavy.py --agent leaf-$N;x -- cargo fmt -p core",
-            "python scripts/check_invariants.py --fix",
             "python scripts/heavy.py -- cargo fmt -p core; echo $(id)",
         ] {
             refused(&tree, command);
@@ -877,15 +849,10 @@ mod tests {
         ];
         for command in bare.iter().chain(&wrapped) {
             allowed(&tree, command);
-            let (decision, class) = judge(&tree, command, Unrecognized::AsksAPerson);
-            assert_ne!(decision, "allow", "{command} -> {class}");
         }
         let odd = [
             "python -u scripts/fix_module_map.py",
-            "python scripts/fix_module_map.py --fix",
-            "python scripts/fix_module_map.py extra",
             "python scripts/heavy.py -- python -u scripts/fix_module_map.py",
-            "python scripts/heavy.py -- python scripts/fix_module_map.py --write",
         ];
         for command in odd {
             refused(&tree, command);
