@@ -538,7 +538,7 @@ async fn at_work(
                     let suffix = rescue::stopped_suffix(ended, handoff.as_deref());
                     // A rescue that cannot start is a rescue spent: an error here would end the
                     // pass for the branch every tick and never reach the owner question.
-                    match rescue::attempt(state, &node, run, &suffix).await {
+                    match super::spawn_death::rescue(state, &node, run, &suffix).await {
                         Ok(true) => return Ok(()),
                         Ok(false) => {}
                         // The exec cap refused the run: nothing started and no rescue was spent
