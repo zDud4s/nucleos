@@ -3835,8 +3835,8 @@ def ensure_sccache_server(env: dict, timeout: float = 15.0) -> None:
     """Start the shared sccache server OUTSIDE any job's kill-on-close job, before the child that
     would otherwise start it is spawned.
 
-    WHY (#802): the first rustc client starts the server, so it was born inside that run's job
-    object and died with it (normal exit, stall or pressure kill), cutting every other build's
+    WHY (#802, #811): the first rustc client starts the server, so it was born inside that run's
+    job object and died with it (normal exit, stall or pressure kill), cutting every other build's
     connection ("error reading compile response from server ... os error 10054").
 
     A non-zero exit means a server already runs. An isolated broker (NUCLEOS_HEAVY_DIR, the
@@ -3881,34 +3881,6 @@ def sccache_counters(env: dict, timeout: float = 5.0) -> dict | None:
         return parse_sccache_stats(out.stdout.decode("utf-8", "replace"))
     except Exception:
         return None
-
-
-def ensure_sccache_server(env: dict, timeout: float = 10.0) -> None:
-    """Start the shared sccache server from the broker, outside the job's kill-on-close Job
-    object (#811). Left to the first rustc wrapper call, it is born inside one job's tree, dies
-    when that job closes, and resets every other worktree's compile (os error 10054). An
-    "already running" failure is fine. Best effort: it must never fail a job.
-    NUCLEOS_HEAVY_SCCACHE_START=0 turns it off."""
-    try:
-        if os.environ.get("NUCLEOS_HEAVY_SCCACHE_START") == "0":
-            return
-        exe = _sccache_exe(env)
-        if not exe:
-            return
-        cmd = [exe, "--start-server"]
-        # No pipe the server could hold open, and no cwd inside a worktree it would pin.
-        kw: dict = dict(env=env, cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
-        if os.name != "nt":
-            subprocess.run(cmd, start_new_session=True, **kw)
-            return
-        base = 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-        try:
-            subprocess.run(cmd, creationflags=base | 0x01000000, **kw)  # breakaway
-        except OSError:
-            subprocess.run(cmd, creationflags=base, **kw)  # an outer job forbids breakaway
-    except Exception:
-        pass
 
 
 def parse_sccache_stats(text: str) -> dict | None:
