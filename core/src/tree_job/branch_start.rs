@@ -38,7 +38,7 @@ use super::pending_start::queue_for_room;
 pub(super) use super::pending_start::{
     GENERATION_KEY, current_generation, heal_pending_decision, pending_decision_id,
 };
-use super::pending_start::{ask_for_pending, set_decision_id};
+use super::pending_start::{ask_for_pending, consume_started, set_decision_id};
 use super::start_log::{self, StartShape};
 use super::store::{self, StoreError, launch_recovering};
 use crate::auth::Scope;
@@ -532,7 +532,7 @@ pub(super) async fn start_pending_status(
         "estimate_tokens": record["estimate_tokens"],
     });
     call(
-        routes(),
+        routes().layer(Extension(DriverReplay)),
         state,
         format!("/trees/{job_id}/branch_start"),
         body,
@@ -544,14 +544,20 @@ pub(super) async fn start_pending_status(
     })
 }
 
+/// Marks a request as the driver's replay of a pending record, which consumes that record itself.
+#[derive(Clone, Copy)]
+struct DriverReplay;
+
 /// `POST /trees/{id}/branch_start`. Checked first: the names, then the job, the caller (404 when it
 /// is not a node of this tree) and a finished job (409). Then the five steps; a refusal at any of
 /// them answers as that step does and leaves the earlier ones in place for the replay. `replayed` is
-/// true only when every step found its work already done.
+/// true only when every step found its work already done. A branch started here leaves no pending
+/// start behind.
 async fn post_branch_start(
     State(state): State<AppState>,
     Path(id): Path<String>,
     scope: Option<Extension<Scope>>,
+    replay: Option<Extension<DriverReplay>>,
     body: Result<Json<StartBody>, JsonRejection>,
 ) -> Result<Json<Value>, Refusal> {
     let body = body
@@ -566,8 +572,16 @@ async fn post_branch_start(
         Ok(body) => {
             let (work_state, work_id) = (state.clone(), id.clone());
             let scope = scope.map(|Extension(scope)| scope);
+            let direct_name = body.name.clone().filter(|_| replay.is_none());
             crate::door::uncancellable(async move {
-                start_branch(&work_state, &work_id, scope, body).await
+                let outcome = start_branch(&work_state, &work_id, scope, body).await;
+                if let (Ok(Json(answer)), Some(name)) = (&outcome, direct_name)
+                    && answer["queued"] != json!(true)
+                    && let Err(error) = consume_started(&work_state.pool, &work_id, &name).await
+                {
+                    tracing::warn!(job = %work_id, branch = %name, %error, "could not consume the pending record of a started branch");
+                }
+                outcome
             })
             .await
             .unwrap_or_else(|status| Err(refuse(status, "the branch start task failed")))
@@ -1459,6 +1473,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(job.manifest.branches["later"].node_id.is_some());
+    }
+
+    /// A caller that repeats the start by hand starts the branch: nothing is left to replay.
+    #[tokio::test]
+    async fn a_direct_start_consumes_the_remembered_record() {
+        let (state, app, caller, _repo) = tree().await;
+        post(&app, &uri(), body(&caller)).await;
+        post(&app, &uri(), dependent_body(&caller)).await;
+        let mut job = job_of(&state).await;
+        job.manifest.branches.get_mut("notes").unwrap().state = "merged".to_owned();
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+
+        let (status, started) = post(&app, &uri(), dependent_body(&caller)).await;
+
+        assert_eq!(status, StatusCode::OK, "{started:?}");
+        assert!(started["run_id"].is_number(), "{started:?}");
+        let job = job_of(&state).await;
+        let pending = job.manifest.extra.get("pending_starts");
+        assert!(
+            pending.is_none_or(|pending| pending["later"].is_null()),
+            "{pending:?}"
+        );
     }
 
     /// The root closes as `done` once its dispatch report arrives, before the base merges. The replay
