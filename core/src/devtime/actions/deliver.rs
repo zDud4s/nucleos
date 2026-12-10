@@ -120,7 +120,7 @@ pub async fn deliver_proposals(
         if !pair_is_live(pool, "propose", &rule_id).await? {
             continue;
         }
-        let mut tx = pool.begin().await?;
+        let mut tx = crate::devtime::store::writer(pool).begin().await?;
         let proposal_id: i64 = sqlx::query_scalar(
             "INSERT INTO proposals (kind, status, project_id, reasoning, created_at) \
              VALUES (?, 'pending', ?, ?, ?) RETURNING id",
