@@ -355,8 +355,8 @@ async fn retry_pending_start(
         // No owner question was ever asked for it: the record is consumed and the start announced.
         drop_pending_start(pool, &job.id, name).await?;
         let line = format!(
-            "{}: branch {name} started automatically, its base is merged",
-            job.goal
+            "{}: branch «{name}» started automatically, its base is merged",
+            super::store::short_name(pool, job).await
         );
         if let Err(error) = crate::feed::append(
             pool,
@@ -395,8 +395,8 @@ async fn retry_pending_start(
     }
     drop_pending_start(pool, &job.id, name).await?;
     let line = format!(
-        "{}: branch {name} admitted automatically, a slot freed",
-        job.goal
+        "{}: branch «{name}» admitted automatically, a slot freed",
+        super::store::short_name(pool, job).await
     );
     if let Err(error) = crate::feed::append(
         pool,
@@ -731,7 +731,8 @@ async fn fail_pending_start(
         // The owner may have answered first (or nothing was asked): either way the answer stays.
         let _ = decisions::answer(&state.pool, decision, reason, "driver").await;
     }
-    let line = format!("{}: branch {name} could not start, {reason}", job.goal);
+    let tree = super::store::short_name(&state.pool, job).await;
+    let line = format!("{tree}: branch «{name}» could not start, {reason}");
     if let Err(error) = crate::feed::append(
         &state.pool,
         job.project_id.as_deref(),

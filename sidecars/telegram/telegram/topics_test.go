@@ -2,8 +2,53 @@ package telegram
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 )
+
+func TestEditForumTopicBody(t *testing.T) {
+	fake, client := newExAPI(t, `true`)
+	if err := client.EditForumTopic(context.Background(), -100123, 42, "Work"); err != nil {
+		t.Fatalf("EditForumTopic() error = %v", err)
+	}
+	if fake.method != "editForumTopic" {
+		t.Errorf("method = %q, want editForumTopic", fake.method)
+	}
+	if len(fake.body) != 3 || fake.body["chat_id"] != float64(-100123) ||
+		fake.body["message_thread_id"] != float64(42) || fake.body["name"] != "Work" {
+		t.Errorf("body = %#v", fake.body)
+	}
+}
+
+// failingAPI answers every call with a 400 carrying description.
+func failingAPI(t *testing.T, description string) *Client {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"` + description + `"}`))
+	}))
+	t.Cleanup(server.Close)
+	client := New("123:SECRET-TOKEN")
+	client.apiBase = server.URL
+	return client
+}
+
+func TestEditForumTopicNotModifiedIsSuccess(t *testing.T) {
+	client := failingAPI(t, "Bad Request: TOPIC_NOT_MODIFIED")
+	if err := client.EditForumTopic(context.Background(), -100123, 42, "Work"); err != nil {
+		t.Fatalf("TOPIC_NOT_MODIFIED must be a success, got %v", err)
+	}
+}
+
+func TestEditForumTopicOtherFailuresAreErrors(t *testing.T) {
+	client := failingAPI(t, "Bad Request: not enough rights to manage topics")
+	err := client.EditForumTopic(context.Background(), -100123, 42, "Work")
+	if err == nil || IsTopicNotModified(err) {
+		t.Fatalf("err = %v, want a failure", err)
+	}
+}
 
 func TestCreateForumTopicBodyAndThreadID(t *testing.T) {
 	fake, client := newExAPI(t, `{"message_thread_id":42,"name":"nucleos"}`)
