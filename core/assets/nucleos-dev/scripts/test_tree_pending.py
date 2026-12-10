@@ -143,6 +143,83 @@ class PendingTest(unittest.TestCase):
         run(parser.parse_args(["clear", "--tree", "t1", "--all"]))
         self.assertEqual(self.listing()["pending"], [])
 
+    # --- deliver: 3 retries with backoff, then queue --------------------------------------------
+
+    def test_deliver_returns_on_first_success_without_sleeping(self):
+        sleeps = []
+        out = tree_pending.deliver("t1", "n1", "close", "node_close", {"id": "n1"},
+                                   lambda tool, payload: {"ok": True}, sleep=sleeps.append)
+        self.assertTrue(out["sent"])
+        self.assertEqual(out["attempts"], 1)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(self.listing()["pending"], [])
+
+    def test_deliver_retries_three_times_with_backoff_then_succeeds(self):
+        calls, sleeps = [], []
+
+        def flaky(tool, payload):
+            calls.append(tool)
+            if len(calls) < 4:
+                raise ConnectionError("down")
+            return {"ok": True}
+
+        out = tree_pending.deliver("t1", "n1", "close", "node_close", {"id": "n1"}, flaky,
+                                   sleep=sleeps.append)
+        self.assertTrue(out["sent"])
+        self.assertEqual(out["attempts"], 4)
+        self.assertEqual(sleeps, [1, 2, 4])
+        self.assertEqual(self.listing()["pending"], [])
+
+    def test_deliver_queues_the_payload_after_the_retries_are_spent(self):
+        sleeps, calls = [], []
+
+        def down(tool, payload):
+            calls.append(1)
+            raise ConnectionError("refused")
+
+        payload = {"id": "n1", "status": "done"}
+        out = tree_pending.deliver("t1", "n1", "close", "node_close", payload, down, sleep=sleeps.append)
+        self.assertFalse(out["sent"])
+        self.assertTrue(out["queued"])
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(sleeps, [1, 2, 4])
+        entries = self.listing()["pending"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["payload"], payload)
+        self.assertTrue(any(p.name.endswith("-node_close.json") for p in self.pending_dir().iterdir()))
+
+    def test_register_send_queues_when_the_daemon_is_down(self):
+        verbs = {}
+        tree_pending.register(verbs)
+        configure, run = verbs["pending"]
+        parser = argparse.ArgumentParser()
+        configure(parser)
+        args = parser.parse_args(["send", "--tree", "t1", "--node", "n1", "--transition", "close",
+                                  "--tool", "node_close", "--payload", '{"id": "n1"}'])
+        with mock.patch.object(tree_pending, "daemon_call", side_effect=ConnectionError("down")), \
+                mock.patch("time.sleep"):
+            out = run(args)
+        self.assertFalse(out["sent"])
+        self.assertEqual(len(self.listing()["pending"]), 1)
+
+    def test_replay_sends_and_removes_entries_oldest_first(self):
+        self.add(node="a", payload={"id": "a"})
+        self.add(node="b", payload={"id": "b"})
+        seen = []
+        with mock.patch.object(tree_pending, "daemon_call", side_effect=lambda t, p: seen.append(p["id"])):
+            out = tree_pending.run_replay(argparse.Namespace(tree="t1"))
+        self.assertEqual(seen, ["a", "b"])
+        self.assertEqual(out["replayed"], 2)
+        self.assertEqual(self.listing()["pending"], [])
+
+    def test_replay_stops_at_the_first_failure_and_keeps_the_rest(self):
+        self.add(node="a", payload={"id": "a"})
+        self.add(node="b", payload={"id": "b"})
+        with mock.patch.object(tree_pending, "daemon_call", side_effect=ConnectionError("down")):
+            out = tree_pending.run_replay(argparse.Namespace(tree="t1"))
+        self.assertEqual(out["replayed"], 0)
+        self.assertEqual(len(self.listing()["pending"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

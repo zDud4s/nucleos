@@ -1108,6 +1108,7 @@ mod tests {
             query_embedded: false,
             agent: None,
             team: None,
+            area: None,
         }
     }
 

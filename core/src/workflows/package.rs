@@ -5,10 +5,8 @@
 //! or out of a tracked source tree laid out as the bundle itself, with
 //! `--source <dir>` in place of the last two ([`package_source`]).
 //!
-//! The library (`workflows.rs`) could list, pin, eject and drift bundles, and the only way one got
-//! INTO it was the daemon seeding its own autopilot. A workflow a person already works by — this
-//! repository's former `.ai/` harness was the case in point — had no way in short of copying
-//! files by hand into a directory whose layout nothing documented.
+//! This is the way into the library (`workflows.rs`) other than the daemon seeding its own
+//! autopilot.
 //!
 //! # The manifest says what the workflow is, and nothing here second-guesses it
 //!
@@ -262,16 +260,14 @@ const MAX_NAMED: usize = 20;
 /// OUT of a project that runs it; this is the way in for a workflow whose tracked source is not
 /// any project's live tree (`core/assets/nucleos-dev/`).
 ///
-/// So it also does what that project used to do for itself: it generates `.agents/skills/` from
-/// `.claude/skills/`, and checks what the project's own gates checked — the cockpits' and skills'
-/// frontmatter — plus the one thing a bundle meant for any project must not do, which is point
-/// into a `.ai/` that project does not have.
+/// So it also generates `.agents/skills/` from `.claude/skills/`, and checks the cockpits' and
+/// skills' frontmatter, plus that the bundle does not point into a `.ai/` another project lacks.
 ///
 /// **Checked as it will be published.** The tree is copied into a staging directory beside the
 /// version, the mirror generated there, every check run there, and only then renamed into place.
-/// Checking the source and copying after would validate a tree that is not the one shipped — the
-/// generated mirror is in neither the source nor the manifest author's head — and a failure leaves
-/// no version behind.
+/// Checking the source and copying after would validate a tree that is not the one shipped (the
+/// generated mirror is in neither the source nor the manifest), and a failure leaves no version
+/// behind.
 pub async fn package_source(
     library_root: &Path,
     name: &str,

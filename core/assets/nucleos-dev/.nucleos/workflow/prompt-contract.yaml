@@ -60,7 +60,7 @@ phases:
     required: [phase_skill, packet_schema, project_yaml, objective, prior_artifacts]
 
   maintenance:
-    # Writes memory.md, so it needs the file rather than a view of it.
+    # Records memory through memory_append, and needs the whole file to judge a consolidation.
     allowed: [phase_skill, project_yaml, objective, memory_full, decisions, prior_artifacts]
     required: [phase_skill, project_yaml, objective]
 

@@ -1,4 +1,4 @@
-//! What moving a session to another account costs (design §7.3, B2). Pure.
+//! What moving a session to another account costs. Pure.
 //!
 //! Nothing here names a provider: the TTL and the price ratios come from the adapter's
 //! `CacheModel`, the cached size from the session's own last turn.
@@ -17,11 +17,11 @@ pub enum SwitchCost {
     /// The cache has expired: nothing is lost.
     Zero,
     Fraction(f64),
-    /// Treated as high: the session only moves for risk or after a limit error (B2).
+    /// Treated as high: the session only moves for risk or after a limit error.
     Unknown,
 }
 
-/// Builder choice (§13): tokens of plain input that one "reference session" of the destination
+/// Tokens of plain input that one "reference session" of the destination
 /// spends, i.e. the size at which `per_session_fraction` of a window is consumed.
 pub const TOKENS_PER_REFERENCE_SESSION: f64 = 200_000.0;
 /// Used when the destination has no per-session projection at all.
@@ -41,7 +41,7 @@ pub fn switch_cost(
 ///
 /// - the cache expired (time since the last write > TTL): `Zero`. The TTL is the stream's, else
 ///   the adapter's, else `default_ttl`;
-/// - no recorded cache write, no `cache_model` or no cached size: `Unknown` (B2);
+/// - no recorded cache write, no `cache_model` or no cached size: `Unknown`;
 /// - otherwise the cached prefix times `(write price - read price)`, converted to a fraction of the
 ///   destination's window through its per-session projection.
 pub fn switch_cost_at(

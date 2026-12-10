@@ -4,17 +4,16 @@ import { keys } from "./keys";
 import type { Delivered } from "./project-readings";
 
 /**
- * Analytics, phase 1 (spec `2026-10-17-analytics-fundacao`): daily series and window totals, global
- * or for one project, plus the quota history. The shapes are §6's, written by hand like
- * `project-readings.ts`.
+ * Analytics: daily series and window totals, global or for one project, plus the quota history.
+ * The shapes are written by hand like `project-readings.ts`.
  *
  * **`null` is absent, never zero** — a cache ratio with nothing measured, a median with no timed
- * merge. Counts that are zero are real zeros: a day with no runs is a day with no runs (§4.1).
+ * merge. Counts that are zero are real zeros: a day with no runs is a day with no runs.
  *
  * Read when the view opens and not polled: a 30-day series does not move between two ticks.
  */
 
-/** The only windows the routes accept; anything else is a 400 (§4.1), so the shell never sends one. */
+/** The only windows the routes accept; anything else is a 400, so the shell never sends one. */
 export const WINDOWS = [7, 30, 90] as const;
 export type AnalyticsDays = (typeof WINDOWS)[number];
 export const DEFAULT_DAYS: AnalyticsDays = 30;
@@ -26,14 +25,19 @@ export function parseDays(raw: unknown): AnalyticsDays | undefined {
   return (WINDOWS as readonly number[]).includes(asked) ? (asked as AnalyticsDays) : undefined;
 }
 
-export function analyticsPath(projectId: string | undefined, days: AnalyticsDays): string {
-  return projectId === undefined
-    ? `/analytics?days=${days}`
-    : `/projects/${encodeURIComponent(projectId)}/analytics?days=${days}`;
+/** `&machine=<id>` for one machine, nothing for every machine. */
+export function machineParam(machine: string | undefined): string {
+  return machine === undefined ? "" : `&machine=${encodeURIComponent(machine)}`;
 }
 
-export function quotaPath(days: AnalyticsDays): string {
-  return `/analytics/quota?days=${days}`;
+export function analyticsPath(projectId: string | undefined, days: AnalyticsDays, machine?: string): string {
+  return projectId === undefined
+    ? `/analytics?days=${days}${machineParam(machine)}`
+    : `/projects/${encodeURIComponent(projectId)}/analytics?days=${days}${machineParam(machine)}`;
+}
+
+export function quotaPath(days: AnalyticsDays, machine?: string): string {
+  return `/analytics/quota?days=${days}${machineParam(machine)}`;
 }
 
 /** Inclusive UTC days, `YYYY-MM-DD`. */
@@ -44,9 +48,9 @@ export interface DayRange {
 
 export interface CostTotal {
   measured_usd: number;
-  /** Runs with no reported cost, estimated from elapsed time. Shown apart, never summed silently (§4.4). */
+  /** Runs with no reported cost, estimated from elapsed time. Shown apart, never summed silently. */
   estimated_usd: number;
-  /** The judge's spend (§4.9), by the verdict's own `created_at`. */
+  /** The judge's spend, by the verdict's own `created_at`. */
   judge_usd: number;
   runs: number;
   estimated_runs: number;
@@ -109,7 +113,7 @@ export interface TokenBlock {
   series: TokenPoint[];
 }
 
-/** The four gate literals `GateTally` keeps apart, plus `other` so the sum is always `runs_completed` (§4.6). */
+/** The four gate literals `GateTally` keeps apart, plus `other` so the sum is always `runs_completed`. */
 export interface ThroughputTotal {
   runs_completed: number;
   passed: number;
@@ -138,7 +142,7 @@ export interface ThroughputBlock {
   total: ThroughputTotal;
   previous: ThroughputTotal;
   series: ThroughputPoint[];
-  /** Runs desc, then mode. Unknown modes arrive raw and are shown raw (§4.5). */
+  /** Runs desc, then mode. Unknown modes arrive raw and are shown raw. */
   by_mode: ModeCount[];
   in_flight: number;
 }
@@ -159,6 +163,10 @@ export interface DeliveredBlock {
 export interface TopRun {
   /** The session's last run — an integer, linked as `/runs/$runId`. */
   run_id: number;
+  /** The machine the session ran on. */
+  machine_id: string;
+  /** Whether that machine is this one: only then does `run_id` open a run page here. */
+  local: boolean;
   /** `null` for a run that belongs to no project. */
   project_id: string | null;
   mode: string;
@@ -181,7 +189,7 @@ export interface AnalyticsReport {
   tokens: TokenBlock;
   throughput: ThroughputBlock;
   delivered: DeliveredBlock;
-  /** At most ten, ordered as §4.8. */
+  /** At most ten. */
   top_runs: TopRun[];
 }
 
@@ -194,6 +202,8 @@ export interface QuotaHistoryPoint {
 }
 
 export interface QuotaHistorySeries {
+  /** The machine the readings come from; empty for a pre-central row. */
+  machine_id: string;
   provider: string;
   window: "5h" | "7d";
   fidelity: "official" | "derived";
@@ -209,19 +219,21 @@ export interface QuotaHistory {
   series: QuotaHistorySeries[];
 }
 
-export function useAnalytics(projectId: string | undefined, days: AnalyticsDays) {
+export function useAnalytics(projectId: string | undefined, days: AnalyticsDays, machine?: string) {
   return useQuery({
     queryKey:
-      projectId === undefined ? keys.analytics.global(days) : keys.projects.analytics(projectId, days),
-    queryFn: () => apiFetch<AnalyticsReport>(analyticsPath(projectId, days)),
+      projectId === undefined
+        ? keys.analytics.global(days, machine)
+        : keys.projects.analytics(projectId, days, machine),
+    queryFn: () => apiFetch<AnalyticsReport>(analyticsPath(projectId, days, machine)),
   });
 }
 
-/** Global only (§9.8); `enabled` is false in a project's view so the route is never asked there. */
-export function useQuotaHistory(days: AnalyticsDays, enabled: boolean) {
+/** Global only; `enabled` is false in a project's view so the route is never asked there. */
+export function useQuotaHistory(days: AnalyticsDays, enabled: boolean, machine?: string) {
   return useQuery({
-    queryKey: keys.analytics.quota(days),
-    queryFn: () => apiFetch<QuotaHistory>(quotaPath(days)),
+    queryKey: keys.analytics.quota(days, machine),
+    queryFn: () => apiFetch<QuotaHistory>(quotaPath(days, machine)),
     enabled,
   });
 }
@@ -233,12 +245,15 @@ export function useQuotaHistory(days: AnalyticsDays, enabled: boolean) {
 export function validateAnalyticsSearch(search: Record<string, unknown>): {
   days?: AnalyticsDays;
   section?: AnalyticsSection;
+  machine?: string;
 } {
   const days = parseDays(search.days);
   const section = parseSection(search.section);
+  const machine = typeof search.machine === "string" && search.machine !== "" ? search.machine : undefined;
   return {
     ...(days === undefined ? {} : { days }),
     ...(section === undefined ? {} : { section }),
+    ...(machine === undefined ? {} : { machine }),
   };
 }
 

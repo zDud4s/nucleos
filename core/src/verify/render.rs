@@ -39,7 +39,7 @@ pub fn render_units(ticket: &Value) -> String {
             out.push_str(&format!(" (pending: {text})"));
         }
         out.push('\n');
-        if matches!(status, "failed" | "errored")
+        if matches!(status, "failed" | "errored" | "infra")
             && let Some(tail) = unit["output_tail"].as_str()
         {
             for line in tail.lines() {

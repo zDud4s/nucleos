@@ -2,7 +2,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, apiText, isApiRefusal } from "./client";
 import { keys } from "./keys";
 // `roster.ts` imports only TYPES from this file, which are erased — so there is no runtime cycle.
-import { whereWaiting } from "./roster";
 
 /**
  * A project's rules, and the read-only window onto its tree.
@@ -24,8 +23,7 @@ import { whereWaiting } from "./roster";
  * changes when the person changes it.
  *
  * Three writes live here, and none is a file: the WIP ceiling, the judge and the IDE verify switch,
- * all rows in the núcleo's database. "The one write is the WIP ceiling" was true until the judge arrived beside it,
- * and a sentence that outlives its truth is read as a promise.
+ * all rows in the núcleo's database.
  */
 
 /* ----------------------------------------------------------------- shapes -- */
@@ -272,8 +270,7 @@ export function useProjectGrep(
 export function useProjectDiff(projectId: string | null, enabled = true) {
   return useQuery({
     // The key carries a path the route does not take: `keys.projects.diff` is
-    // declared with one, and passing the empty string keeps the shape rather
-    // than editing a namespace this packet does not own.
+    // declared with one, so the empty string keeps the key's shape.
     queryKey: keys.projects.diff(projectId ?? "", ""),
     queryFn: () => apiText(`/projects/${encodeURIComponent(projectId ?? "")}/diff`),
     enabled: enabled && projectId !== null,
@@ -592,7 +589,7 @@ export function scheduleCapped(schedule: ScheduleView): boolean {
  * The folder a path sits in. The root is the empty path.
  *
  * What a grep hit links to beside the file it names: the listing next to an opened file is its
- * folder, and a link that carried only the file left the listing on the project root.
+ * folder.
  */
 export function parentPath(path: string): string {
   const segments = pathSegments(path);
@@ -626,12 +623,8 @@ export type ProjectView = (typeof VIEWS)[number];
  * Falls back rather than refusing. TanStack hands route params through as
  * strings with no validation of its own, so `/projects/alpha/brwose` is a path
  * a person can reach by typing — and answering a typo with a dead end teaches
- * nothing. Browse is the right landing: it is the view that needs no input.
- *
- * `rules` needs no input either, and is the view worth more. It is not the
- * landing anyway: this is a documented, tested contract with a stated reason,
- * and the header and the concerns strip now report a project's faults from
- * every view — so landing on `browse` is no longer landing on a dead end.
+ * nothing. Browse is the landing: it needs no input, and the header and the concerns strip report
+ * a project's faults from every view.
  */
 export function normaliseView(raw: string | undefined): ProjectView {
   const candidate = (raw ?? "").trim().toLowerCase();
@@ -643,21 +636,16 @@ export function normaliseView(raw: string | undefined): ProjectView {
 /**
  * What makes a rule go: a clock, or a commit.
  *
- * The two used to be two panels, and a project with two schedules and one
- * trigger read as two half-empty lists rather than as *three things run here
- * without you*. They are one class of thing — a rule that starts work when
- * nobody asked — with different clocks, so they are one table with a column
- * that says which clock.
+ * They are one class of thing — a rule that starts work when nobody asked — with different
+ * clocks, so they are one table with a column that says which clock.
  */
 export type RuleClock = "cron" | "commit";
 
 /**
  * One vocabulary for the state of a rule, across both clocks.
  *
- * `armed` used to mean two different things in two adjacent panels: on a
- * schedule that the cron parses and today's allowance is not spent, on a
- * trigger that a commit has been seen. Same word, same green pill, different
- * fact. `unseen` is the trigger's own state and says so.
+ * `armed` means: on a schedule, the cron parses and today's allowance is not spent; on a trigger,
+ * a commit has been seen. `unseen` is the trigger's own state.
  */
 export type RuleState = "armed" | "never-fires" | "capped" | "unseen";
 
@@ -738,11 +726,7 @@ export function autonomyOf(rules: ProjectRules): AutonomyRule[] {
  * The ways a project can be stopped without looking stopped.
  *
  * Every one of these means *this project is doing less than somebody thinks*,
- * and not one of them is visible from the roster. They used to be scattered
- * across three of five stacked panels, two of them in muted body text — so the
- * page that a completely halted project produced was one alert, two panels
- * saying "nothing is scheduled" (which the alert had just disclaimed), and the
- * two most consequential sentences on the page in the quietest style on it.
+ * and not one of them is visible from the roster.
  */
 export type ConcernKind =
   | "rules-unreadable"
@@ -765,10 +749,8 @@ export type ConcernWeight = "stopped" | "held" | "unfinished";
 /**
  * Where a finding is put right, named by what you do there.
  *
- * A route and a verb rather than the name of a tab. The strip used to link every finding to "On its
- * own" — including "no folder has been recorded", which that view cannot fix: the folder is named
- * on the Autopilot page, and the concern's own sentence was the only place that said so, as text.
- * A diagnosis that does not lead to the fix leaves the person who has to make it holding both.
+ * A route and a verb rather than the name of a tab: a diagnosis must lead to where it is fixed
+ * (e.g. the folder is named on the Autopilot page, not in any inspector view).
  */
 export interface ConcernFix {
   /** A route that exists in `router.tsx` today. Never one this file wishes existed. */
@@ -910,12 +892,7 @@ export function concernsOf(rules: ProjectRules, rootExists: boolean | null | und
 /**
  * One derived sentence about this project, for the page header.
  *
- * The header used to carry a constant — "reading the folder as it is on disk
- * right now" — which describes the page rather than reporting on its subject,
- * and which is false on the view that reads no folder at all. `PageHeader` says
- * what belongs here in its own docstring: *the line that changes*.
- *
- * Nothing to say returns `undefined`, and the header then draws no line.
+ * `PageHeader` says what belongs here in its own docstring: *the line that changes*.
  */
 export function headlineFor(rules: ProjectRules): string {
   const parts: string[] = [rules.project_root ?? "no folder recorded"];
@@ -931,16 +908,10 @@ export function headlineFor(rules: ProjectRules): string {
     parts.push(inert === 0 ? said : `${said}, ${inert} never firing`);
   }
 
-  // Where they are, not just how many. See `whereWaiting` — a full queue and an empty proposals
-  // list were both true at once, and the total alone could not say so.
-  const where = whereWaiting(rules);
-  const suffix = where === null ? "" : ` (${where})`;
   if (rules.wip_limit === null) {
-    parts.push(`${rules.open_review_items} open${suffix}, no ceiling`);
+    parts.push(`${rules.open_review_items} open, no ceiling`);
   } else {
-    parts.push(
-      `${rules.open_review_items} of ${rules.wip_limit} open${suffix}${rules.queue_full ? ", holding" : ""}`,
-    );
+    parts.push(`${rules.open_review_items} of ${rules.wip_limit} open${rules.queue_full ? ", holding" : ""}`);
   }
 
   return parts.join(" · ");

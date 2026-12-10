@@ -78,12 +78,12 @@ def git(cwd, *args):
 
 class Registry(CliCase):
     def test_both_register_styles_reach_the_parser(self):
-        def resources(verbs):  # chunk 5 style: an argparse-like add_parser plus set_defaults(func=)
+        def resources(verbs):  # an argparse-like add_parser plus set_defaults(func=)
             p = verbs.add_parser("budget", help="x")
             p.add_argument("--tree", default=None)
             p.set_defaults(func=lambda args: {"verb": "budget", "tree": args.tree})
 
-        def record(verbs):  # chunk 6 style: a dict entry (add_arguments, run)
+        def record(verbs):  # a dict entry (add_arguments, run)
             verbs["record"] = (lambda p: p.add_argument("node_id"),
                                lambda args: {"verb": "record", "node": args.node_id})
 
@@ -133,6 +133,23 @@ class Registry(CliCase):
             calls.clear()  # init() ran main() once already; assert on a single invocation
             self.ok("status")
         self.assertEqual(sorted(calls),["tree_doctor", "tree_pending", "tree_plan"])
+
+    def test_help_says_tree_py_is_retired_once_r1_r5_are_in_production(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            tree.main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        text = " ".join(out.getvalue().split())
+        self.assertIn("deprecated", text)
+        self.assertIn("retired once R1-R5", text)
+
+    def test_status_lists_the_pending_queue(self):
+        import tree_pending
+
+        self.init()
+        tree_pending.run_add(argparse.Namespace(
+            tree="root-1", node="n1", transition="close", tool="node_close", payload='{"id": "n1"}'))
+        self.assertEqual([e["node"] for e in self.ok("status")["pending"]], ["n1"])
 
     def test_a_refusal_prints_the_error_and_exits_two(self):
         code, out = self.cli("init", "../x", "--feature-branch", "f", "--goal", "g")
@@ -261,7 +278,7 @@ class PromptGoalFile(CliCase):
 
 
 class Prompt(CliCase):
-    NO_CARGO = "never `cargo check`, `test`, `build`, `clippy` or `--workspace`"
+    NO_CARGO = "Never `cargo check`, `test`, `build`, `clippy` or `--workspace`"
     FMT_EXCEPTION = "runs only `cargo fmt -p <crate>`"
 
     def setUp(self):
@@ -304,6 +321,17 @@ class Prompt(CliCase):
         with mock.patch.dict(ts.OUTCOME_STATUS, {"split": "blocked"}):
             self.assertIn("done -> done; split and contract_request and blocked -> blocked", self.prompt()["prompt"])
 
+    def test_the_prompt_carries_the_fill_in_report_template_with_placeholders_filled(self):
+        # F1-TEMPLATE: the packet's `### template` block is copied under `## Report`.
+        text = self.prompt("n-tpl", "leaf")["prompt"]
+        report = text[text.index("## Report"):]
+        self.assertIn("Model report (fill every field):", report)
+        self.assertIn("Node ID: n-tpl", report)  # master (#370) fills the ids
+        self.assertIn("Role: leaf", report)
+        self.assertNotIn("{role}", report)
+        self.assertNotIn("{handoff}", report)
+        self.assertNotIn("<!--", report)
+
     def test_pointers_reach_the_node_record_as_a_node_update_payload(self):
         out = self.ok("prompt", "n-7", "--branch", "core", "--kind", "leaf", "--goal", "Add the wheel",
                       "--paths", "core/src/wheel.rs", "--pointers", "core/src/wheel.rs:222-275 - the loop",
@@ -334,6 +362,9 @@ class Prompt(CliCase):
         self.assertIn(str(ts.contract_path("root-1")).replace("\\", "/"), text)
         self.assertIn(str(ts.handoff_file("root-1", "n-5")).replace("\\", "/"), text)
         self.assertIn("Write it to", text)
+        self.assertIn("Contract used: none", text)
+        self.assertNotIn("<your node id>", text)
+        self.assertNotIn("<the root id>", text)
         self.assertEqual(Path(out["prompt_file"]).read_text(encoding="utf-8"), text)
         self.assertEqual(Path(out["prompt_file"]).parent, ts.tree_dir("root-1") / "prompts")
 

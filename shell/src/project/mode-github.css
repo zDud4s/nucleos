@@ -1,0 +1,481 @@
+/* ------------------------------------------------------------------ authority -- */
+
+/**
+ * The Permissions tab, in the project-page contract (DESIGN.md section 10): readings first, then a
+ * `ws-split` of section cards (`ui-panel` with a head and a hairline). Inside a card the groups are
+ * hairline-separated regions, not cards of their own, and the rows bleed to the card edge.
+ */
+.ws-authority .ws-sec {
+  min-width: 0;
+}
+
+.ws-authority .ws-sec-body {
+  padding: 0;
+}
+
+/* A section's stack of groups: no gap, a hairline between them. */
+.ws-authority .ws-sec-body > .flex-col {
+  gap: 0;
+}
+
+.ws-authority .ws-sec-body > .flex-col > * + * {
+  border-top: 1px solid var(--border-row);
+}
+
+/* Whatever sits directly in a section (a line, a note, the add button) pads like the card. */
+.ws-authority .ws-sec-body > :not(.flex-col),
+.ws-authority .ws-sec-body > .flex-col > :not(.ui-panel-inset):not(form):not(.ws-autonomy):not(.lg\:col-span-2) {
+  padding: var(--space-3) var(--space-5);
+}
+
+/* A group is a flat region: no fill, no frame (the card around it is the frame). */
+.ws-authority .ui-panel-inset {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5);
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+
+/* A table group: its head and notes pad, its rows run edge to edge. */
+.ws-authority .ws-sec-body > .flex-col > .ui-panel-inset {
+  gap: 0;
+  padding: 0;
+}
+
+.ws-authority .ws-sec-body > .flex-col > .ui-panel-inset > :not(.ws-items) {
+  padding: var(--space-2) var(--space-5);
+}
+
+.ws-authority .ws-sec-body > .flex-col > .ui-panel-inset > :first-child:not(.ws-items) {
+  padding-top: var(--space-3);
+}
+
+.ws-authority .ws-sec-body > .flex-col > .ui-panel-inset > :last-child:not(.ws-items) {
+  padding-bottom: var(--space-3);
+}
+
+/* A group's title: the body face in sentence case, one step under the section's. */
+.ws-subhead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* A section's heading with its info mark right after the text, not at the far edge. */
+.ws-headline {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ws-subtitle {
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--text-muted);
+}
+
+.ws-items {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/** One grant or rule: what it is on the leading side, its state and controls on the trailing. */
+.ws-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-1) var(--space-4);
+  min-height: var(--hit-min);
+  padding: var(--space-2) var(--space-5);
+  border-top: 1px solid var(--border-row);
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+/* The first row of a group that has no title has no rule above it. */
+.ws-items:first-child > .ws-item:first-child {
+  border-top: 0;
+}
+
+/* Anything after the two columns (a failure sentence) takes the full width under them. */
+.ws-item > :nth-child(n + 3) {
+  grid-column: 1 / -1;
+}
+
+/* The leading column: the name, and one line of small facts under it. */
+.ws-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.ws-item-name {
+  font-size: var(--text-sm);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.ws-item-sub {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+/* Facts on one line, separated by a middle dot rather than by whatever gap their lengths leave. */
+.ws-item-sub > * + *::before {
+  content: "\00b7";
+  margin-inline-end: var(--space-2);
+  color: var(--text-faint);
+}
+
+/* The one state that widens what runs may do wears the active tone, and its words say it too. */
+.ws-item-state-on {
+  color: var(--tone-active-fg);
+  font-weight: var(--weight-medium);
+}
+
+/* The controls, in one trailing column, each one a button that looks like one. */
+.ws-trail {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.ws-trail .ui-button-quiet {
+  min-height: 1.75rem;
+  padding: 0 var(--space-3);
+  border-color: var(--border-strong);
+  border-radius: var(--radius-md);
+  text-decoration: none;
+  font-size: var(--text-xs);
+}
+
+.ws-trail .ui-button-quiet:hover:not(:disabled) {
+  border-color: var(--text-faint);
+  background: var(--surface-raised);
+}
+
+/* The remote's header line: repo and url on the left, read time and Ask again at the end. */
+.ws-authority .ws-sec-body > .flex-col > p:has(.ws-trail) .ws-trail {
+  margin-inline-start: auto;
+}
+
+/*
+  A \`ConfirmButton\` reserves its armed label's width inside the button, which drew "grant" as a
+  box sized for "grant without asking". Here the box fits the word it shows; arming grows it toward
+  the start, and the trailing edge every row shares does not move.
+*/
+.ws-trail .ui-confirm-stack > [aria-hidden="true"] {
+  display: none;
+}
+
+/*
+  A shell rule is one short line: effect badge, the command or path in the machine's face, the
+  justification and the day trailing off in muted text, the controls on the right. A group of
+  forty rules is then forty lines, and past a screenful the list scrolls inside itself rather than
+  pushing the next section away.
+*/
+.ws-rule-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ws-rule-count {
+  min-width: 1.5rem;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.ws-rule-head .ui-button {
+  margin-inline-start: auto;
+}
+
+.ws-rule-filter {
+  width: 100%;
+  max-width: 24rem;
+  font-size: var(--text-sm);
+}
+
+.ws-rule-list {
+  max-height: 20rem;
+  overflow-y: auto;
+}
+
+.ws-rule {
+  min-height: 2rem;
+  padding-block: var(--space-1);
+}
+
+.ws-rule .ws-item-main {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--space-3);
+}
+
+.ws-rule .ws-item-name {
+  display: block;
+  flex: 0 1 auto;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--text-sm);
+}
+
+.ws-rule .ws-item-sub {
+  display: block;
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ws-rule .ws-item-sub > * + *::before {
+  display: inline;
+  /* Block flow has no column-gap, so the dot brings its own space before it. */
+  margin-inline-start: var(--space-2);
+}
+
+/* The one row that explains itself needs its sentence whole, so it may wrap. */
+.ws-rule-wrap .ws-item-main {
+  flex-wrap: wrap;
+}
+
+.ws-rule-wrap .ws-item-name,
+.ws-rule-wrap .ws-item-sub {
+  max-width: none;
+  white-space: normal;
+}
+
+.ws-rule-effect {
+  display: inline-block;
+  margin-inline-end: var(--space-2);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-family: var(--font-body);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  line-height: var(--leading-snug);
+}
+
+.ws-rule-effect-allow {
+  color: var(--tone-active-fg);
+  background: var(--tone-active-bg);
+  border-color: var(--tone-active-border);
+}
+
+.ws-rule-effect-deny {
+  color: var(--tone-danger-fg);
+  background: var(--tone-danger-bg);
+  border-color: var(--tone-danger-border);
+}
+
+.ws-rule-effect-inert {
+  color: var(--tone-pending-fg);
+  background: var(--tone-pending-bg);
+  border-color: var(--tone-pending-border);
+}
+
+/* ------------------------------------------------------------- autonomy block -- */
+
+/*
+  Mode and the proposal ceiling share one row of a two-column grid and stretch to the same height,
+  with the same padding and heading, so their first lines of content sit on one baseline. The
+  switch sizes to its three words (the generic \`.ws-page .ui-switch\` above spans its card, which
+  is for the cards that hold nothing else).
+*/
+/*
+  The offer to act is not the setting, so on this page it wears the same plain segment as its
+  neighbours instead of the teal inset edge, whose right side read as detached from the track.
+  The armed state (the fill and ring) is untouched.
+*/
+.ws-page.ws-authority
+  .ui-switch-seg-wrap
+  > .ui-confirm:not(.ui-confirm-armed)
+  > .ui-button-approve:not(:disabled):not([aria-disabled="true"]),
+.ws-page.ws-authority
+  .ui-switch-seg-wrap
+  > .ui-confirm:not(.ui-confirm-armed)
+  > .ui-button-approve:not(:disabled):not([aria-disabled="true"]):hover {
+  background: none;
+  box-shadow: none;
+  color: var(--text-muted);
+}
+
+.ws-page.ws-authority
+  .ui-switch-seg-wrap
+  > .ui-confirm:not(.ui-confirm-armed)
+  > .ui-button-approve:not(:disabled):not([aria-disabled="true"]):hover {
+  color: var(--text);
+}
+
+.ws-page.ws-authority .ui-switch {
+  display: inline-flex;
+  align-self: flex-start;
+}
+
+.ws-page.ws-authority .ui-switch > * {
+  flex: 0 0 auto;
+}
+
+.ws-page.ws-authority .ui-switch-seg-wrap > .ui-confirm,
+.ws-page.ws-authority .ui-switch-seg-wrap > .ui-confirm > .ui-button {
+  width: auto;
+}
+
+/* The main column is wider than the shared split gives it: Autonomy's tables want the room. */
+.ws-authority.ws-page .ws-split {
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+}
+
+@media (max-width: 62rem) {
+  .ws-authority.ws-page .ws-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* The Mode card's switch (`fill`): the track spans the card, the segments share it equally. */
+.ws-page.ws-authority .ui-switch.ui-switch-fill {
+  display: flex;
+  align-self: stretch;
+  width: 100%;
+}
+
+.ws-page.ws-authority .ui-switch.ui-switch-fill > * {
+  flex: 1 1 auto;
+  min-width: max-content;
+  justify-content: center;
+  white-space: nowrap;
+  padding-inline: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.ws-page.ws-authority .ui-switch-fill .ui-switch-seg-wrap > .ui-confirm,
+.ws-page.ws-authority .ui-switch-fill .ui-switch-seg-wrap > .ui-confirm > .ui-button {
+  flex: 1 1 auto;
+  width: 100%;
+}
+
+/*
+  The standing readings: one card per count, label over mono figure, a 2px strong top edge, like
+  `.ws-cards`. The DOM keeps term before value (the reading order), so no reordering is needed.
+*/
+.ws-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8.75rem, 1fr));
+  gap: var(--section-gap);
+  margin: 0;
+}
+
+.ws-stat {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: var(--card-pad);
+  border: 1px solid var(--border);
+  border-top: 2px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.ws-stat > dt {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+/* The figure takes what is left of the card and wraps rather than clipping ("1 failed", a branch). */
+.ws-stat > dd {
+  margin: 0;
+  margin-top: auto;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--text-xl);
+  font-weight: var(--weight-medium);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  line-height: var(--leading-snug);
+}
+
+/* The one wrong reading: the top edge and the label wear the danger tone; the figure stays ink. */
+.ws-stat-wrong {
+  border-top-color: var(--tone-danger-fg);
+  background: linear-gradient(to bottom, var(--tone-danger-bg), var(--surface) 70%);
+}
+
+.ws-stat-wrong > dd {
+  color: var(--tone-danger-fg);
+}
+
+.ws-stat-wrong > dt {
+  color: var(--tone-danger-fg);
+}
+
+/* The autonomy block's three regions (mode, ceiling, classes) are divided by hairlines. */
+.ws-authority .ws-autonomy {
+  gap: 0;
+  align-items: stretch;
+}
+
+.ws-authority .ws-autonomy > * + *,
+.ws-authority .ws-autonomy > .lg\:col-span-2 {
+  border-top: 1px solid var(--border-row);
+}
+
+@media (min-width: 64rem) {
+  /* Mode needs the room for its three words; the ceiling is a number and a bar. */
+  .ws-authority .ws-autonomy {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  }
+
+  .ws-authority .ws-autonomy > :nth-child(2) {
+    border-top: 0;
+    border-left: 1px solid var(--border-row);
+  }
+}
+
+/* The text `gh` printed: mono, scrolling at the cap, with no sunken fill of its own. */
+.ws-gh {
+  margin: 0;
+  max-height: var(--well-cap);
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  color: var(--text);
+  white-space: pre;
+}
+
+/* The one quiet line for operations this build does not allow. */
+.ws-outside {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}

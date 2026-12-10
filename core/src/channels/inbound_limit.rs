@@ -1,4 +1,4 @@
-//! Rate limit for inbound events from unknown senders (sec-inbound#1). Ingest asks it before the
+//! Rate limit for inbound events from unknown senders. Ingest asks it before the
 //! `channel_events` row is written, so a stranger flooding a bot cannot grow the database: an
 //! event over the limit is only counted (`Drops::unknown_sender_limited`) and dropped. Senders that
 //! own a `channel_identities` row never reach it. Memory only, and bounded: at most

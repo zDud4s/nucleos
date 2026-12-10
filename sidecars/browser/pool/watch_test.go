@@ -39,7 +39,7 @@ func (w *watchingInstance) Watch(ctx context.Context, _ browser.SessionID, sink 
 }
 
 // watchLauncher launches headless browsers that can be watched. LaunchHuman is the embedded
-// fakeLauncher's, so a person's browser is NOT a Watcher — which is what spec §3.1 says it must not be.
+// fakeLauncher's, so a person's browser is NOT a Watcher — by design.
 type watchLauncher struct {
 	*fakeLauncher
 	mu   sync.Mutex
@@ -233,7 +233,7 @@ func TestWatchShutdownEndsWithGone(t *testing.T) {
 	}
 }
 
-// Spec §3.1: a person's browser is not watchable. The refusal is ErrPersonIsDriving (a 409 on the
+// A person's browser is not watchable. The refusal is ErrPersonIsDriving (a 409 on the
 // wire), not "no such session": the session exists, the pillar just will not show it.
 func TestWatchOnAHumanBrowserIsRefused(t *testing.T) {
 	pool, _ := watchPool(t)
@@ -255,7 +255,7 @@ func TestWatchOnAnUnknownSessionIsNoSuchSession(t *testing.T) {
 }
 
 // A viewer that never drains its sink must not hold the wheel hostage: ending watchers cancels them
-// and returns, it never waits for them (spec §3.1).
+// and returns, it never waits for them.
 func TestWatchTakeWheelDoesNotWaitForAStuckViewer(t *testing.T) {
 	pool, launcher := watchPool(t)
 	placement := project("acme", "https://jira.example.org")

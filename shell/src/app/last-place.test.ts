@@ -16,9 +16,7 @@ describe("where the window opens", () => {
   });
 
   it("refuses a remembered value that is not a path of ours", () => {
-    // Read from storage a person can edit and handed straight to the router. The rule is narrow on
-    // purpose: a remembered place is a convenience, and there is no version of it worth a launch
-    // that lands somewhere nobody asked for.
+    // Read from editable storage and handed straight to the router, so the rule is narrow on purpose.
     for (const hostile of [
       "https://example.com/",
       "//example.com/",

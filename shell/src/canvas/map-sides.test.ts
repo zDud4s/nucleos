@@ -171,8 +171,8 @@ describe("buildSides", () => {
 
 describe("isBlindSpot", () => {
   it("separates a folder this map cannot read at all from one it merely has files left over in", () => {
-    // `core/` has 131 unread files and a box; `sidecars/` has 168 and none. Reporting them the same
-    // way would say the núcleo is as invisible as the Go services, which is the opposite of true.
+    // `core/` has unread files and a box; `sidecars/` has unread files and none. Reporting them the
+    // same way would say the núcleo is as invisible as the Go services.
     const sides = buildSides(
       [module("core/src/a.rs")],
       [],
@@ -186,9 +186,8 @@ describe("isBlindSpot", () => {
 
 describe("the boxes and the header above them", () => {
   it("add up, because a screen that disagrees with itself is worse than one number", () => {
-    // The panel breaks §8's debt down a side at a time and the header states it once. Two counts
-    // of one question, drawn together, must reconcile — otherwise the reader is left to guess
-    // which of them measured something, which is the doubt this whole map exists to remove.
+    // The panel breaks the declared-header debt down a side at a time and the header states it
+    // once. Two counts of one question, drawn together, must reconcile.
     const modules = [
       module("core/src/a.rs", { cites: cite, spec: "map" }),
       module("core/src/b.rs", { cites: cite }),

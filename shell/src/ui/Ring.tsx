@@ -11,10 +11,8 @@ export interface RingTrack extends StateBadgeProps {
   /**
    * Whether the figure is real.
    *
-   * `false` draws the track dashed and empty — the convention `.ui-runpipe-unreached` already
-   * carries in this app, where a dash says *this did not happen* rather than borrowing a state's
-   * colour to say it. It is the difference between a quota that is untouched and a quota nobody
-   * could read, and the two must never be one picture.
+   * `false` draws the track dashed and empty (the `.ui-runpipe-unreached` convention). An
+   * untouched quota and an unreadable one must never be one picture.
    */
   measured: boolean;
 }
@@ -33,11 +31,8 @@ export interface RingProps {
   /**
    * Drawn at the centre, inside the innermost track.
    *
-   * A slot and not a `provider` argument, so this primitive goes on knowing nothing about quota:
-   * it draws arcs, and it draws whatever it was handed in the hole they leave. `QuotaNotch` is the
-   * only thing that knows a provider has a mark, which is where that knowledge belongs — the same
-   * division `tracks` already has, where the caller decides what a track means and the ring only
-   * decides where it sits.
+   * A slot and not a `provider` argument, so this primitive knows nothing about quota;
+   * `QuotaNotch` is the only thing that knows a provider has a mark.
    *
    * Absent, the middle stays empty. It carries `pointer-events: none` in the stylesheet, so
    * whatever goes in there cannot take the hover the arcs' own `<title>` elements answer.
@@ -48,10 +43,8 @@ export interface RingProps {
 /**
  * The default outer diameter: what fits legibly in a notch beside a second provider.
  *
- * Forty-four and not thirty-four, and what the extra ten pixels buy is the hole rather than the
- * ring. Two tracks cost a fixed `2 * STROKE + GAP` of radius whatever the diameter, so the clear
- * middle is what a small ring runs out of first: at 34 it was 15px across, and a mark with any air
- * round it had nowhere to be. At 44 it is 22px. `.app-main-notched` in `app.css` is measured off
+ * Two tracks cost a fixed `2 * STROKE + GAP` of radius whatever the diameter, so the clear
+ * middle is what a small ring runs out of first; at 44 it is 22px across. `.app-main-notched` in `app.css` is measured off
  * this number and has to follow it.
  */
 const SIZE = 44;
@@ -68,16 +61,13 @@ const GAP = 3;
  * and the badge on the same fact cannot disagree. A state the map has no reading for draws in
  * Switched Off Grey, which is the tone with the least claim in it.
  *
- * **The drawing is hidden from assistive tech and a sentence stands in for it**, the pattern
- * `SlotPips` uses and a deliberate choice rather than an imitation: two of the three comparable
- * primitives put `role="img"` and an `aria-label` on the track itself, which suits a single bar.
- * This is a composite of several arcs whose meaning is the combination, so one sentence over the
- * whole thing — "claude: 7d 46% within the window, 5h 56% within the window" — is the reading, and
- * each arc's own title is the hover text.
+ * **The drawing is hidden from assistive tech and a sentence stands in for it** (the `SlotPips`
+ * pattern): this is a composite of several arcs whose meaning is the combination, so one sentence
+ * — "claude: 7d 46% within the window, 5h 56% within the window" — is the reading, and each arc's
+ * own title is the hover text.
  *
  * Percentages are rounded for the sentence only. The arc is drawn from the fraction, so a ring at
- * 99.6% is not drawn full — being near the cap and being at it are different facts, and this is the
- * second place that distinction has to survive.
+ * 99.6% is not drawn full: near the cap and at it are different facts.
  */
 export function Ring({ label, tracks, size = SIZE, stroke = STROKE, gap = GAP, mark }: RingProps) {
   const drawn = tracks.map((track, index) => {

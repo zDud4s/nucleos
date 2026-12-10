@@ -1,4 +1,4 @@
-//! Every number of the live fleet tree, in one place (spec 2026-10-20 §5). Nothing else in
+//! Every number of the live fleet tree, in one place. Nothing else in
 //! `fleet/` writes a literal for any of these. The shell's own constants (30 s of client silence,
 //! the F9 group threshold of 6, the 60% card zoom) live in `shell/src/fleet/`.
 

@@ -143,12 +143,15 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(self.run_cmd(argv)[3], 1)
         self.assertEqual(self.entries(), [])
 
-    def test_final_gate_trees_never_use_the_cache(self) -> None:
+    def test_final_gate_trees_never_cache_a_targeted_run(self) -> None:
+        # An unfiltered clippy/nextest/test may replay there (test_heavy_cache_reuse.py); a run
+        # that selects a test subset never does.
+        argv = self.ARGV + ["a::one"]
         for name in ("postgate-demo", "integration-7"):
             with self.subTest(tree=name):
                 tree = _fp.make_repo(self.tmp / "gt" / ".nucleos" / "worktrees" / name)
-                self.assertEqual(self.run_cmd(self.ARGV, cwd=tree)[3], 1)
-                self.assertEqual(self.run_cmd(self.ARGV, cwd=tree)[3], 1)
+                self.assertEqual(self.run_cmd(argv, cwd=tree)[3], 1)
+                self.assertEqual(self.run_cmd(argv, cwd=tree)[3], 1)
                 self.assertEqual(self.entries(), [], "and nothing is stored")
 
     def test_non_verification_commands_are_not_cached(self) -> None:
@@ -216,12 +219,13 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(ran, 1, "the record wins over any cache entry")
         self.assertIn("ONLY", err)
 
-    def test_full_env_bypasses_the_cache(self) -> None:
-        self.run_cmd(self.ARGV)
-        self.assertEqual(self.run_cmd(self.ARGV, NUCLEOS_HEAVY_FULL="1")[3], 1)
+    def test_full_env_bypasses_the_cache_for_a_targeted_run(self) -> None:
+        argv = self.ARGV + ["a::one"]
+        self.run_cmd(argv)
+        self.assertEqual(self.run_cmd(argv, NUCLEOS_HEAVY_FULL="1")[3], 1)
         shutil.rmtree(self.state / "rescache")
-        self.run_cmd(self.ARGV, NUCLEOS_HEAVY_FULL="1")
-        self.assertEqual(self.entries(), [], "a FULL run stores nothing either")
+        self.run_cmd(argv, NUCLEOS_HEAVY_FULL="1")
+        self.assertEqual(self.entries(), [], "a targeted FULL run stores nothing either")
 
     def test_opt_out(self) -> None:
         self.run_cmd(self.ARGV, NUCLEOS_HEAVY_CACHE="0")
@@ -245,14 +249,44 @@ class CacheTests(unittest.TestCase):
         p.write_text(json.dumps(rec), encoding="utf-8")
         self.assertEqual(self.run_cmd(self.ARGV)[3], 1, "past the TTL")
 
-    def test_other_worktree_misses(self) -> None:
+    def test_other_worktree_with_the_same_tree_hits(self) -> None:
         self.run_cmd(self.ARGV)
+        rc, _, err, ran = self.run_cmd(self.ARGV, cwd=self.repo2)
+        self.assertEqual((rc, ran), (0, 0), "same argv and same git tree in another worktree")
+        self.assertIn("CACHED", err)
+
+    def test_other_worktree_with_a_different_tree_misses(self) -> None:
+        self.run_cmd(self.ARGV)
+        edited = self.repo2 / "core" / "src" / "main.rs"
+        edited.write_text(edited.read_text(encoding="utf-8") + "// edit\n", encoding="utf-8")
         self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2)[3], 1)
+
+    def test_other_target_dir_still_hits(self) -> None:
+        self.run_cmd(self.ARGV)
+        self.assertEqual(self.run_cmd(self.ARGV, CARGO_TARGET_DIR=str(self.tmp / "td2"))[3], 0,
+                         "the pooled target dir differs per worktree and is not a result input")
+        self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2,
+                                      CARGO_TARGET_DIR=str(self.tmp / "td3"))[3], 0)
+
+    def test_rustflags_change_still_misses(self) -> None:
+        self.run_cmd(self.ARGV, RUSTFLAGS="-Dwarnings")
+        self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2, RUSTFLAGS="-Dwarnings")[3], 0)
+        self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2, RUSTFLAGS="-Cdebuginfo=2")[3], 1)
+        self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2)[3], 1)
+
+    def test_env_value_containing_the_worktree_path_is_normalized(self) -> None:
+        flags = "--remap-path-prefix={}=/w"
+        self.run_cmd(self.ARGV, RUSTFLAGS=flags.format(self.repo))
+        self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2,
+                                      RUSTFLAGS=flags.format(self.repo2))[3], 0,
+                         "the worktree path inside an env value is a placeholder in the key")
+        self.assertEqual(self.run_cmd(self.ARGV, cwd=self.repo2,
+                                      RUSTFLAGS="--remap-path-prefix=/other=/w")[3], 1,
+                         "a value without the worktree path stays distinct")
 
     def test_other_argv_and_env_miss(self) -> None:
         self.run_cmd(self.ARGV)
         self.assertEqual(self.run_cmd(["cargo", "test", "-p", "y"])[3], 1)
-        self.assertEqual(self.run_cmd(self.ARGV, CARGO_TARGET_DIR=str(self.tmp / "td2"))[3], 1)
         self.assertEqual(self.run_cmd(self.ARGV, RUSTFLAGS="-Dwarnings")[3], 1)
         self.assertEqual(self.run_cmd(self.ARGV)[3], 0)
 
@@ -303,18 +337,29 @@ class CacheTests(unittest.TestCase):
 
     def test_state_cost_is_small(self) -> None:
         # Cost is counted in git invocations (load-independent), not wall time: a fixed
-        # handful, never one per file or per entry.
+        # handful, never one per file or per entry. git is faked: a real call returns None past
+        # its timeout on a loaded machine. The index path does not exist, so this is the longest
+        # path (with read-tree).
         calls: list[tuple] = []
-        real = hc._git
+        replies = {
+            ("rev-parse", "--show-toplevel"): str(self.repo).encode("utf-8") + b"\n",
+            ("rev-parse", "HEAD"): b"a" * 40 + b"\n",
+            ("rev-parse", "--path-format=absolute", "--git-path", "index"):
+                str(self.tmp / "no-index").encode("utf-8") + b"\n",
+            ("read-tree", "HEAD"): b"",
+            ("add", "-A"): b"",
+            ("write-tree",): b"b" * 40 + b"\n",
+        }
 
-        def counting(cwd, *args, **kw):
+        def fake(cwd, *args, **kw):
             calls.append(args)
-            return real(cwd, *args, **kw)
+            return replies.get(args)
 
-        hc._git = counting
-        self.addCleanup(setattr, hc, "_git", real)
+        self.addCleanup(setattr, hc, "_git", hc._git)
+        hc._git = fake
         st = hc.source_state(str(self.repo))
-        self.assertIsNotNone(st)
+        self.assertEqual(st, ("b" * 40, "a" * 40))
+        self.assertIn(("read-tree", "HEAD"), calls)
         self.assertLessEqual(len(calls), 6, calls)
 
     def test_store_is_bounded(self) -> None:

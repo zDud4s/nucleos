@@ -26,15 +26,13 @@ func otherHost(s *site) string {
 //
 // `Accessibility.getFullAXTree` is asked of ONE target. A same-process iframe is part of that
 // target's tree; a cross-site one is a separate process with a separate target, and the driver
-// already knows this — it re-arms auto-attach per target precisely because the spike measured that
-// a cross-site frame never appears otherwise (chrome/driver.go, onEvent). The snapshot never
-// re-crosses that boundary. So the SSO form the agent was sent to fill can be absent from the
+// re-arms auto-attach per target because a cross-site frame never appears otherwise
+// (chrome/driver.go, onEvent). The snapshot never re-crosses that boundary. So the SSO form the agent was sent to fill can be absent from the
 // reading with nothing anywhere reporting a problem: an empty frame is a correct reading of a
 // target that genuinely contains nothing.
 //
 // Polled rather than read once, because a snapshot taken the instant Open returns is racing the
-// frame's own load. That race is a defect in its own right and is fixed elsewhere; measuring
-// through it would be measuring the wrong thing.
+// frame's own load, and measuring through that race would measure the wrong thing.
 func TestTheSnapshotReachesInsideACrossSiteFrame(t *testing.T) {
 	site := newSite(t)
 	policy := admitting(site)
@@ -191,23 +189,14 @@ func TestAPageFetchesItsOwnContentThroughTheFence(t *testing.T) {
 
 // TestAnotherNameForTheSameServerIsAnotherOrigin.
 //
-// # What this test used to say, and why it says something else now
+// The ferry follows the browser's own rule (see chrome/ferry.go and gate/cors_test.go): the profile
+// must admit the other host, and the SERVER must opt in before the answer is handed to the page.
 //
-// It asserted that the ferry carried nothing off the page's own origin, full stop — that not even
-// the REQUEST was made. That rule was replaced on purpose: same-origin-only left every page whose
-// data lives on a neighbouring host reading as blank, which is a large part of the modern web, and
-// the fence reported nothing an agent could act on. What replaced it is the browser's own rule (see
-// chrome/ferry.go and gate/cors_test.go): the profile must admit the other host, and the SERVER
-// must opt in before the answer is handed to the page.
+// No new egress: `fence.Decide` applies the allowlist only to documents, so a sub-resource such as
+// an `<img src>` already reaches any host; a ferried GET, restricted to hosts the profile admits, is
+// strictly narrower. What the CORS check governs is READING the answer.
 //
-// The egress that changes hands here is none. `fence.Decide` applies the allowlist only to
-// documents, so a sub-resource — an `<img src>` — already reaches any host at all; a ferried GET,
-// restricted to hosts the profile admits, is strictly narrower than what the page could already do.
-// What the CORS check governs is the half that was never open: READING the answer.
-//
-// # What it still uniquely says
-//
-// That the rule is applied by ORIGIN and not by "is this the same server". This is the same
+// This test says that the rule is applied by ORIGIN and not by "is this the same server". This is the same
 // httptest server under a name Chromium treats as a different site, and one the profile admits — so
 // nothing here is refused by the allowlist, and the request is made. `/content` says nothing about
 // who may read it, so the page does not get it, and the reading says so.

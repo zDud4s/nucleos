@@ -38,7 +38,7 @@ interface Removal {
 }
 
 /**
- * Who is paired on a channel and where (annex E.5, E.8).
+ * Who is paired on a channel and where.
  *
  * Drawn as cards ("Paired", then "Projects" when there are any) that are direct grid items of the
  * detail's `ChannelCards`: the wrapper is `display: contents`.
@@ -52,7 +52,7 @@ interface Removal {
  *
  * The panel also acts: "Make home" moves the home to one of a sender's
  * conversations, and the two removals sit behind a modal that says what the
- * removal leaves behind. Removing the last identity is allowed (E.5), so the
+ * removal leaves behind. Removing the last identity is allowed, so the
  * modal warns instead of refusing: "no home" when the home goes with it, "no
  * owner" when nobody would be left to talk to the bot. `primary` sharpens the
  * first warning, because a primary without a home silences the notifications.

@@ -40,7 +40,9 @@ import nucleos_paths
 # `<state_dir>/wave/leases/`, found through `.nucleos/workflow/project.json`.
 STATE_DIR: Path | None = None
 DEFAULT_DAEMON_URL = "http://127.0.0.1:8791"
-# `core/src/wave.rs` MAX_WORKERS: the daemon answers 400 to a wave of more.
+# The FALLBACK daemon cap: `core/src/wave.rs` MAX_WORKERS, the default of the setting
+# `autopilot_global.max_wave_workers`. The live cap is `daemon_max_workers` (GET
+# /concurrency/capacity); this is used only when that cannot be read.
 DAEMON_MAX_WORKERS = 4
 TIMEOUT_SECONDS = 5
 EXIT_HELD = 0
@@ -80,10 +82,11 @@ def read_limits(path: Path | None = None) -> Limits:
     return Limits(**values)
 
 
-def requested_workers(units: int, decision_workers: int, limits: Limits) -> int:
+def requested_workers(units: int, decision_workers: int, limits: Limits,
+                      daemon_cap: int = DAEMON_MAX_WORKERS) -> int:
     """How many slots to ask for: never more than the units, the speed decision's `workers`
-    (spec §3.3 names this controller as its consumer), the config, or the daemon allows."""
-    return max(1, min(units, decision_workers, limits.max_workers, DAEMON_MAX_WORKERS))
+    (this controller is its consumer), the config, or the daemon allows (`daemon_cap`)."""
+    return max(1, min(units, decision_workers, limits.max_workers, daemon_cap))
 
 
 # Every way the daemon can fail to answer: refused, reset, timed out, or not HTTP at all.
@@ -135,6 +138,31 @@ def call(method: str, path: str, token: str, body: dict | None = None) -> tuple[
         return error.code, error.read()
 
 
+def daemon_max_workers(token: str | None) -> int:
+    """The daemon's live wave cap: the `wave_workers` entry of GET /concurrency/capacity
+    (its `value`, else `fixed`). Above it POST /concurrency/waves answers 400.
+
+    Never raises: no token, no answer, a refusal (404 on a daemon without the route), an
+    unreadable body or a missing entry all answer the fallback DAEMON_MAX_WORKERS.
+    """
+    if not token:
+        return DAEMON_MAX_WORKERS
+    try:
+        status, body = call("GET", "/concurrency/capacity", token)
+        if status != 200:
+            return DAEMON_MAX_WORKERS
+        entry = next(n for n in json.loads(body)["numbers"]
+                     if isinstance(n, dict) and n.get("key") == "wave_workers")
+        value = entry.get("value")
+        if value is None:
+            value = entry.get("fixed")
+    except Exception:  # NO_ANSWER, bad JSON, wrong shape, no entry: the fallback, never a crash
+        return DAEMON_MAX_WORKERS
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 1:
+        return DAEMON_MAX_WORKERS
+    return int(value)
+
+
 def request_wave(cwd: str, units: int, decision_workers: int, limits: Limits,
                  token: str | None) -> Opening:
     """The contract's table, row by row. Anything the daemon did not grant is one worker.
@@ -145,7 +173,11 @@ def request_wave(cwd: str, units: int, decision_workers: int, limits: Limits,
     if units > limits.max_units:
         return Opening(1, 1, degraded=[NOT_DECOMPOSABLE],
                        reason=f"{units} units is more than max_units {limits.max_units}")
-    requested = requested_workers(units, decision_workers, limits)
+    daemon_cap = DAEMON_MAX_WORKERS
+    if token is not None and min(units, decision_workers, limits.max_workers) > 1:
+        # Only a wave that will ask the daemon reads its live cap, and before the POST.
+        daemon_cap = daemon_max_workers(token)
+    requested = requested_workers(units, decision_workers, limits, daemon_cap)
     if requested <= 1:
         # A wave of one is today's sequential run, which holds no slot; asking for one would not
         # be "normal" any more.

@@ -7,9 +7,8 @@ use super::tests::{
 };
 use super::*;
 
-/// A replan node that writes nothing used to re-read the previous round's `plan.json` and could
-/// re-open the same queue. The dispatcher now clears the file after `archive_plans`; the ingest of
-/// that landing sees an absent file and takes the existing `stop_after_replan` path.
+/// A replan node that writes nothing must not re-open the previous round's queue: the dispatcher
+/// clears `plan.json` after `archive_plans`.
 #[tokio::test]
 async fn a_replan_that_writes_nothing_stops_the_job_and_does_not_reuse_the_last_plan() {
     let pool = test_pool().await;
@@ -338,8 +337,8 @@ async fn fail_again_on_the_api(pool: &sqlx::SqlitePool, job_id: i64) {
 }
 
 /// A node that never reached the API says nothing about the item: the item waits out 30s, then
-/// 2m, then 8m, each wait read off the clock the pass is handed, and goes back to `pending` for a
-/// fresh run of the SAME item — the count is on the item's row, no new item is queued.
+/// /// 2m, then 8m (read off the clock the pass is handed), and goes back to `pending` for a fresh run
+/// of the SAME item; no new item is queued.
 #[tokio::test]
 async fn an_item_that_failed_on_a_transient_api_error_is_retried_on_the_backoff_schedule() {
     let pool = test_pool().await;

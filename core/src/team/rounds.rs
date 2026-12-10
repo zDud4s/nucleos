@@ -219,7 +219,7 @@ pub(super) async fn seat_budget_of(state: &AppState, run: &TeamRun) -> Option<f6
 ///
 /// Keyed on `root_id` with an index, not a recursive walk of `parent_id`: this is asked at every
 /// pass of every run in the tree, one indexed read beats a CTE that arrives at the same answer by a
-/// route that can be got wrong. It rests on `runs.team_run_id` (migration 0084) — without that
+/// route that can be got wrong. It rests on `runs.team_run_id` — without that
 /// column a run's cost counts the specialists alone, and a tree ceiling built on a sum that
 /// undercounts errs towards spending, multiplied by the depth.
 pub async fn spend_of_tree(pool: &sqlx::SqlitePool, root_id: &str) -> f64 {

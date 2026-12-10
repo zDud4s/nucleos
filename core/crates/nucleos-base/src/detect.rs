@@ -2,36 +2,25 @@
 //!
 //! What is already in a folder somebody is about to hand this app.
 //!
-//! §9's second step, and the one that decides whether the app is hostile to what exists. A project
-//! worth adding has been developed for a while: it has a git history, it has commands its people
-//! type every day, and — increasingly — it has a written-down way of working. An app that asked for
-//! all of that to be recreated in its own forms before it would admit the project exists would be
-//! asking somebody to do a day's work to describe a thing that is sitting right there.
+//! This reads and **proposes**. Nothing here is stored: what gets stored is what somebody ticked,
+//! the same rule as for commands.
 //!
-//! So this reads and **proposes**. Nothing here is stored: what gets stored is what somebody ticked,
-//! which is the same rule §8 settled for commands. A list that changed by itself because a
-//! `package.json` was edited would be noise, and there would be nowhere in it to mark which one is
-//! the gate.
+//! # This reads a path nobody has vouched for
 //!
-//! # This reads a path nobody has vouched for, and that is worth saying out loud
-//!
-//! Every other reader in this daemon is rooted: `inspect` under a project's root, `files` under the
-//! files root. This one takes an absolute path off a request, because pointing at a folder is what
+//! Every other reader in this daemon is rooted (`inspect` under a project's root, `files` under the
+//! files root). This one takes an absolute path off a request, because pointing at a folder is what
 //! adding a project IS, and there is no root it could be under yet.
 //!
 //! Two things bound it. The route is in no scope table, so `auth::permits` — default-deny — leaves
-//! it to Admin and Control, which is the key of the person sitting at the machine. And it reads
-//! **files by name**, never a tree: a `package.json`, a `Makefile`, a Cargo config, and the
-//! existence of three folders. It cannot be
-//! pointed at a directory to have its contents enumerated, which is the capability worth not
-//! building.
+//! it to Admin and Control. And it reads **files by name**, never a tree: a `package.json`, a
+//! `Makefile`, a Cargo config, and the existence of three folders. It cannot be pointed at a
+//! directory to have its contents enumerated; do not add that capability.
 //!
 //! The one exception is [`propose_tests_map`], which does enumerate: it walks up to two levels
 //! below the root looking for `go.mod` and `package.json`, and the directory names it finds come
 //! back in group names and `sources`. That is safe only because it starts from the root of a
 //! project already registered, and so is called by the `/projects/{id}/tests-map` route alone. It
-//! is never reached from `inspect_folder` or `get_project_detect`, which take a path nobody has
-//! vouched for: the paragraph above stays true of that path.
+//! must never be reached from `inspect_folder` or `get_project_detect`, which take an unvouched path.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -46,15 +35,12 @@ pub const MAX_NAME: usize = 60;
 
 /// The most of any one file this will read before deciding it has seen enough.
 ///
-/// A `package.json` with a scripts block is a few kilobytes. A file above this is a lockfile, a
-/// bundle or somebody's mistake, and reading it whole to find a `scripts` key nobody put in it is
-/// work with no reader.
+/// A file above this is a lockfile, a bundle or somebody's mistake.
 const MAX_FILE: u64 = 512 * 1024;
 
 /// How many commands are proposed at most.
 ///
-/// A monorepo's root `package.json` with ninety scripts is real, and a wizard that listed all of
-/// them would be a wizard nobody finishes. The overflow is reported rather than dropped silently.
+/// The overflow is reported rather than dropped silently.
 const MAX_SUGGESTIONS: usize = 40;
 
 /// One command this project appears to have, offered for somebody to accept.
@@ -63,7 +49,7 @@ pub struct Suggestion {
     pub name: String,
     pub command: String,
     /// Where it was found — `package.json`, `Makefile`, `.cargo/config.toml`. Shown, because a
-    /// name like `check` means different things in each and somebody has to be able to tell.
+    /// name like `check` means different things in each.
     pub source: &'static str,
 }
 
@@ -74,8 +60,7 @@ pub struct Harness {
     pub path: String,
     /// What it is, in a sentence, for the person deciding whether to adopt it.
     pub what: &'static str,
-    /// How many files are in it, bounded. A folder with two files in it and one with two hundred
-    /// are different propositions, and the count is the cheapest way to say which this is.
+    /// How many files are in it, bounded.
     pub files: usize,
 }
 
@@ -83,13 +68,11 @@ pub struct Harness {
 /// where the proposal came from.
 ///
 /// A proposal and never a setting: onboarding (`crate::onboarding`) shows it in an editable field
-/// and stores only what a person confirmed there. Guessing the quality bar and writing it down
-/// unasked would put a claim in the project nobody made.
+/// and stores only what a person confirmed there.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GateProposal {
     pub command: String,
-    /// Shown beside the field, for the reason [`Suggestion::source`] is: somebody deciding whether
-    /// this is their bar has to be able to tell which file said so.
+    /// Shown beside the field, for the reason [`Suggestion::source`] is.
     pub source: String,
 }
 
@@ -114,16 +97,13 @@ pub struct Detected {
     pub gate: Option<GateProposal>,
     /// A project this daemon already has at this root, if any.
     ///
-    /// The one thing here that is not about the folder. Adding a project twice under two names is
-    /// the mistake this prevents, and it is invisible from the folder alone.
+    /// The one thing here that is not about the folder; it prevents adding a project twice.
     pub taken_by: Option<String>,
 }
 
 /// The folders this app recognises as a way of working, and what each one is.
 ///
-/// Named individually rather than matched by a pattern, because each needs its own sentence and
-/// because a pattern would sweep in `.vscode` and `.idea`, which are editor settings and not a way
-/// of developing anything.
+/// Named individually rather than matched by a pattern, which would sweep in `.vscode` and `.idea`.
 ///
 /// No folder of NucleOS's own workflow is here: the workflow is a bundle the daemon materializes
 /// (`crate::workflows`), not a folder a project is recognised by.
@@ -190,9 +170,8 @@ fn propose_gate(commands: &[Suggestion]) -> Option<GateProposal> {
 
 /// Files under a folder, stopping at a depth and a count.
 ///
-/// Bounded because this runs against a path nobody has vouched for. `.claude/` with a plugin cache
-/// in it is tens of thousands of files, and a count nobody reads is not worth a walk that stalls a
-/// request.
+/// Bounded because this runs against a path nobody has vouched for (a `.claude/` with a plugin
+/// cache is tens of thousands of files).
 fn count_files(dir: &Path, depth: usize) -> usize {
     const MAX_DEPTH: usize = 4;
     const CEILING: usize = 500;
@@ -227,9 +206,8 @@ fn read_bounded(path: &Path) -> Option<String> {
 
 /// Every command this project appears to have, from the three places projects declare them.
 ///
-/// **Only the root of each**, never a walk. A monorepo has a `package.json` per workspace, and a
-/// wizard that proposed four hundred scripts would be one nobody reads to the end — while the root
-/// one is where `test` and `lint` actually live.
+/// **Only the root of each**, never a walk: a monorepo has a `package.json` per workspace, and the
+/// root one is where `test` and `lint` live.
 fn suggestions(root: &Path) -> (Vec<Suggestion>, usize) {
     let mut found = Vec::new();
     let mut seen = BTreeSet::new();
@@ -285,9 +263,7 @@ fn suggestions(root: &Path) -> (Vec<Suggestion>, usize) {
 
 /// Add a suggestion unless something already offers that name.
 ///
-/// A repository with a `test` npm script and a `test` Makefile target has one thing called `test`
-/// as far as anybody typing it is concerned, and two rows with one name would collide the moment
-/// they were declared — `project_commands` keys on the name.
+/// Two rows with one name would collide once declared — `project_commands` keys on the name.
 fn push(found: &mut Vec<Suggestion>, seen: &mut BTreeSet<String>, suggestion: Suggestion) {
     if seen.insert(suggestion.name.clone()) {
         found.push(suggestion);
@@ -296,9 +272,8 @@ fn push(found: &mut Vec<Suggestion>, seen: &mut BTreeSet<String>, suggestion: Su
 
 /// The keys of `scripts` in a `package.json`.
 ///
-/// Through `serde_json` rather than a regex, because a `package.json` is JSON and a regex over it
-/// would find `"scripts"` inside a description string. Anything that is not an object of strings is
-/// no scripts at all rather than an error: this is somebody else's file and it can be anything.
+/// Through `serde_json` rather than a regex, which would find `"scripts"` inside a description
+/// string. Anything that is not an object of strings is no scripts rather than an error.
 fn npm_scripts(text: &str) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
         return Vec::new();
@@ -316,11 +291,8 @@ fn npm_scripts(text: &str) -> Vec<String> {
 
 /// The keys of `[alias]` in a Cargo config.
 ///
-/// Read by hand rather than with a TOML parser, and that is a deliberately small dependency
-/// decision: this crate has no TOML parser, one section of one file is a handful of lines, and
-/// adding a parser to read a suggestion list would be a tree pulled in for a wizard. A file this
-/// misreads produces a wrong suggestion somebody does not tick, which is the cheapest possible
-/// failure — nothing here is stored without being confirmed.
+/// Read by hand rather than with a TOML parser: this crate has none, and a misread only yields a
+/// wrong suggestion somebody does not tick — nothing here is stored without being confirmed.
 fn cargo_aliases(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut inside = false;
@@ -371,9 +343,8 @@ fn make_targets(text: &str) -> Vec<String> {
 
 /// Whether a name can be a command's name at all.
 ///
-/// The same bounds `project_commands::validate` enforces, checked here so that nothing is proposed
-/// which would be refused the moment somebody accepted it — a suggestion that cannot be taken is
-/// worse than no suggestion.
+/// The same bounds `project_commands::validate` enforces, so nothing is proposed that would be
+/// refused on acceptance.
 fn usable(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME
@@ -383,8 +354,8 @@ fn usable(name: &str) -> bool {
 }
 
 /// A test map this folder's build files suggest, as the YAML somebody would commit, and the files
-/// it was read from. Always a proposal: it is shown with a copy button and never written (spec
-/// §3.3) — the map decides what verifies a change, so it is the owner's claim to make.
+/// it was read from. Always a proposal: shown with a copy button and never written — the map
+/// decides what verifies a change, so it is the owner's claim to make.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TestsMapProposal {
     pub yaml: String,
@@ -576,8 +547,8 @@ fn cargo_groups(root: &Path, tests: &mut Tests, sources: &mut Vec<String>) {
             continue;
         };
         // Every member's directory, not only this one's: a member that depends on another by path
-        // is broken by a change there, and the map is a conservative superset (spec D6). Narrowing
-        // this to the real dependency graph is F4's `{crates}`.
+        // is broken by a change there, and the map is a conservative superset. Narrowing this to
+        // the real dependency graph is `{crates}`'s job.
         let mut paths: Vec<String> = if member == "." {
             ["src/", "tests/", "benches/", "examples/", "build.rs"]
                 .iter()
@@ -882,8 +853,7 @@ mod tests {
         assert_eq!(xtask.source, ".cargo/config.toml");
     }
 
-    /// Two files offering one name is one command as far as anybody typing it is concerned, and two
-    /// rows would collide the moment they were declared — `project_commands` keys on the name.
+    /// Two files offering one name is one command; `project_commands` keys on the name.
     #[test]
     fn one_name_is_proposed_once_however_many_files_offer_it() {
         let temp = folder();
@@ -938,7 +908,8 @@ mod tests {
     }
 
     /// A way of working a project keeps in a folder is recognised rather than asked for again — and
-    /// `.ai/` is not one of those folders: NucleOS's own workflow is a bundle, not a folder.
+    /// The legacy `.ai/` layout is not one of those folders: NucleOS's own workflow is a bundle,
+    /// not a folder.
     #[test]
     fn the_written_down_way_of_working_a_project_already_has_is_recognised() {
         let temp = folder();
@@ -956,7 +927,8 @@ mod tests {
     }
 
     /// The gate is proposed from a conventional name, `test` before `check` — and never from a
-    /// workflow's own `.ai/project.yaml`, which NucleOS does not read.
+    /// workflow's own `project.yaml` (or the retired `.ai/project.yaml`), which this detection does
+    /// not read.
     #[test]
     fn the_gate_is_proposed_from_a_conventional_name() {
         let temp = folder();

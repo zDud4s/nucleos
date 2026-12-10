@@ -1,4 +1,4 @@
-//! The acknowledged opt-in of the agy engine over HTTP (`/engines/agy`, plan Node 2 section 5).
+//! The acknowledged opt-in of the agy engine over HTTP (`/engines/agy`).
 //!
 //! Like `/settings`, the route is in no scope table of `auth.rs`: only the control token and an Admin key reach it.
 
@@ -231,7 +231,7 @@ mod tests {
         );
     }
 
-    /// E15 F2: a stored row is not run through `finish` on load, so GET reports the gate (`enabled()`),
+    /// A stored row is not run through `finish` on load, so GET reports the gate (`enabled()`),
     /// not the raw field.
     #[tokio::test]
     async fn get_engines_agy_reports_the_gate_not_the_raw_field() {
@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(answer["acknowledged"], true, "{answer}");
     }
 
-    /// E16 F8 / E21: a chat reads the switch at once; the router drops agy at once but only gains it when the daemon restarts; a `primary_runner` of agy takes effect when the daemon restarts.
+    /// A chat reads the switch at once; the router drops agy at once but only gains it when the daemon restarts; a `primary_runner` of agy takes effect when the daemon restarts.
     #[tokio::test]
     async fn put_engines_agy_takes_effect_names_chats_and_restart() {
         let (_home, state) = fixture().await;

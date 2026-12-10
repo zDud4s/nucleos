@@ -25,6 +25,13 @@ func g2Dist(t *testing.T) string {
 	write("index.html", `<!doctype html><html><head><style nonce="__CSP_NONCE__"></style></head><body>app</body></html>`)
 	write("assets/app.js", "console.log('app')")
 	write(".secret", "hidden")
+	write("docs/index.html", "<html><body>docs home</body></html>")
+	write("docs/x/index.html", "<html><body>docs x</body></html>")
+	write("docs/_astro/a.css", "body{}")
+	write("docs/.hidden/index.html", "hidden docs")
+	if err := os.MkdirAll(filepath.Join(dir, "docs", "y"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	return dir
 }
 
@@ -79,5 +86,63 @@ func TestStaticServesIndexWithNonceAndSpaFallback(t *testing.T) {
 	}
 	if resp := g2Do(t, gw, "POST", "/", "", nil); resp.StatusCode != 405 {
 		t.Errorf("POST /: status = %d, want 405", resp.StatusCode)
+	}
+}
+
+func TestStaticServesDirectoryIndexBeforeSpaFallback(t *testing.T) {
+	cfg := g2Config("http://127.0.0.1:1")
+	cfg.DistDir = g2Dist(t)
+	gw := g2Gateway(t, cfg)
+
+	for path, want := range map[string]string{"/docs/": "docs home", "/docs/x/": "docs x"} {
+		resp := g2Do(t, gw, "GET", path, "", nil)
+		body := g2Body(t, resp)
+		if resp.StatusCode != 200 || !strings.Contains(body, want) {
+			t.Errorf("%s: status = %d body = %q, want 200 with %q", path, resp.StatusCode, body, want)
+		}
+		if ct := resp.Header.Get("Content-Type"); ct != "text/html; charset=utf-8" {
+			t.Errorf("%s: Content-Type = %q", path, ct)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+			t.Errorf("%s: Cache-Control = %q", path, cc)
+		}
+	}
+
+	for path, want := range map[string]string{"/docs": "/docs/", "/docs?q=1": "/docs/?q=1", "/docs/x": "/docs/x/"} {
+		resp := g2Do(t, gw, "GET", path, "", nil)
+		if resp.StatusCode != 301 || resp.Header.Get("Location") != want {
+			t.Errorf("%s: status = %d Location = %q, want 301 to %q", path, resp.StatusCode, resp.Header.Get("Location"), want)
+		}
+	}
+
+	// A directory without an index, or a missing one, is still a client route.
+	for _, path := range []string{"/docs/y/", "/docs/missing/", "/assets/"} {
+		resp := g2Do(t, gw, "GET", path, "", nil)
+		if body := g2Body(t, resp); resp.StatusCode != 200 || !strings.Contains(body, "app") || strings.Contains(body, "docs") {
+			t.Errorf("%s: status = %d body = %q, want the shell", path, resp.StatusCode, body)
+		}
+	}
+
+	resp := g2Do(t, gw, "GET", "/docs/_astro/a.css", "", nil)
+	if resp.StatusCode != 200 || g2Body(t, resp) != "body{}" {
+		t.Errorf("asset under /docs: status = %d", resp.StatusCode)
+	}
+
+	resp = g2Do(t, gw, "HEAD", "/docs/", "", nil)
+	if resp.StatusCode != 200 || g2Body(t, resp) != "" {
+		t.Errorf("HEAD /docs/: status = %d, want 200 with no body", resp.StatusCode)
+	}
+
+	for _, path := range []string{"/docs/.hidden/", "/docs/.hidden/index.html"} {
+		if resp := g2Do(t, gw, "GET", path, "", nil); resp.StatusCode != 404 {
+			t.Errorf("%s: status = %d, want 404", path, resp.StatusCode)
+		}
+	}
+
+	// A path with doubled slashes must never turn into a redirect to another host.
+	resp = g2Do(t, gw, "GET", "//docs", "", nil)
+	// The mux cleans it to a same-host path (307), never a scheme-relative one.
+	if resp.StatusCode != 307 || resp.Header.Get("Location") != "/docs" {
+		t.Errorf("//docs: status = %d Location = %q, want 307 to %q", resp.StatusCode, resp.Header.Get("Location"), "/docs")
 	}
 }

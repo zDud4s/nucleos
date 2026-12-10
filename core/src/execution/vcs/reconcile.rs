@@ -4,19 +4,8 @@ use super::*;
 
 /// Marks every request still `running` at startup as `interrupted` — the daemon died mid-operation,
 /// and nothing can say whether git finished. Called once at startup, the same moment
-/// `runs::reconcile_orphaned_runs` runs its counterpart pass over `runs`.
-///
-/// No auto-retry: a re-run `merge` is harmless, a re-run `tag` is not, and telling the two apart
-/// from a cold start is guessing. The row is left `interrupted` with a reason a human can act on,
-/// not silently re-queued.
-///
-/// One statement, not a `SELECT` then an `UPDATE`: nothing else is racing a fresh startup for these
-/// rows, so the two-step shape `claim_next`'s doc comment warns against is not the risk here — the
-/// single statement is simply the smaller diff to read `RETURNING id, project_id, run_id` off.
-///
-/// The feed write is best-effort per row (this crate's convention — see `runs.rs`, `job.rs`,
-/// `scheduler.rs`): it is observational, so a write it cannot make must not undo the row it is
-/// only reporting on. Contrast `finish`, where the terminal write itself is load-bearing.
+/// `runs::reconcile_orphaned_runs` runs its counterpart pass over `runs`. No auto-retry: a re-run
+/// `tag` is not harmless, so the row stays `interrupted` with a reason a human can act on.
 pub async fn reconcile_interrupted(pool: &sqlx::SqlitePool) -> sqlx::Result<u64> {
     let finished_at = chrono::Utc::now().to_rfc3339();
     let reconciled: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
@@ -46,20 +35,11 @@ pub async fn reconcile_interrupted(pool: &sqlx::SqlitePool) -> sqlx::Result<u64>
 /// gone rather than not yet registered.
 pub(super) const STRANDED_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Settles `running` rows no live drain owns, and returns how many it settled.
-///
-/// A drain whose terminal write failed (or that was dropped) leaves its row `running`, and the
-/// partial unique index then refuses every later request for that repository until a restart. This
-/// is the same release, done while the daemon is up. A row counts as stranded when it is not in
-/// the in-flight registry and `started_at` is older than `grace`.
-///
-/// - A `merge` whose source `executor.landed_sha` reports as already in the target: `succeeded`
-///   with that sha.
-/// - A `merge` that has not landed: back to `queued` (re-running a merge is harmless).
-/// - Any other operation: `interrupted`, as at startup; re-running a tag or push is not idempotent.
-///
-/// Every update is guarded on `status = 'running' AND started_at = <seen>`, so a row that moved
-/// since the read is left alone.
+/// Settles `running` rows no live drain owns (not in the in-flight registry, `started_at` older than
+/// `grace`), and returns how many it settled. A `merge` already in the target becomes `succeeded`
+/// with that sha, one that has not landed goes back to `queued`, and any other operation becomes
+/// `interrupted`. Every update is guarded on `status = 'running' AND started_at = <seen>`, so a row
+/// that moved since the read is left alone.
 pub async fn reconcile_stranded_running(
     pool: &sqlx::SqlitePool,
     executor: &dyn VcsExecutor,
@@ -176,29 +156,10 @@ pub async fn reconcile_stranded_running(
     Ok(settled)
 }
 /// Cancels every request run `run_id` asked for that has not started, and returns how many.
-///
-/// **`running` is deliberately excluded.** Spec §7: an operation already in flight finishes. A merge
-/// abandoned half-way is worse than one nobody is waiting for any more, and the queue could not stop
-/// it in any case — the git it spawned belongs to the daemon, not to the run whose context ran out.
-/// What this reclaims is the place a dead run would otherwise hold in the FIFO.
-///
-/// `awaiting_approval` is swept alongside `queued`, and that is the arm that matters most: a request
-/// nobody has approved yet, belonging to a run that no longer exists, would otherwise sit there until
-/// a human approved work for an agent that is gone.
-///
-/// **Why this cannot race the claim**, which is worth writing down because it is conditional on
-/// something a future edit could break: `claim_next` opens a transaction whose FIRST statement is its
-/// conditional UPDATE, so it takes SQLite's single write lock outright. Either the claim commits
-/// first — the row is `running`, and the filter below excludes it — or this commits first and the
-/// claim's subquery finds no `queued` row. There is no window in which a row goes `cancelled` while
-/// git is running against it. And even if there were, `finish` is scoped to `status = 'running'`, so
-/// a lost race lands in `drain_once`'s existing warn arm rather than overwriting a terminal status.
-///
-/// The feed write is best-effort per row, this crate's convention for observational writes: a feed
-/// row that cannot be written must not undo the cancellation it is only reporting on.
-///
-/// `approved_map_blob IS NULL` spares a row the owner approved while it waited: the owner's decision,
-/// not the run's end, settles it. Only `approve_for_owner` ever sets that column.
+/// `running` is excluded (an operation in flight finishes), `awaiting_approval` is swept with
+/// `queued`, and a row the owner approved (`approved_map_blob` set) is spared. It cannot race the
+/// claim: `claim_next` takes the write lock with its first statement, so a row is either already
+/// `running` (and filtered out) or still `queued` when this commits.
 pub async fn cancel_for_run(pool: &sqlx::SqlitePool, run_id: i64) -> sqlx::Result<u64> {
     let finished_at = chrono::Utc::now().to_rfc3339();
     let cancelled: Vec<(i64, String)> = sqlx::query_as(
@@ -230,70 +191,18 @@ pub async fn cancel_for_run(pool: &sqlx::SqlitePool, run_id: i64) -> sqlx::Resul
 }
 /// Retires every request in this repository whose submitting run is no longer alive — it ended, or
 /// its row is gone — and returns how many. Called by `drain_once` before it claims.
-///
-/// **This is the pull half of spec §7's "the agent that submitted dies", and it exists because the
-/// push half cannot be complete.** `runs::finalize_termination` sweeps the paths that go through it,
-/// but a run's terminal status is also written by direct UPDATEs elsewhere, and the next one will be
-/// written by somebody who does not know the list exists. Asking here — at the one point that must be
-/// correct anyway, because it is where a merge is about to be executed — makes the guarantee true by
-/// construction rather than by everyone remembering.
-///
-/// "Elsewhere" is deliberately not a number. It was written as "four other places" and an audit put
-/// the real count at roughly twice that, which is the argument for this function rather than against
-/// it — but a count in a comment is a claim that goes stale on its own, and this one would go stale
-/// in the direction of sounding smaller than it is.
-///
-/// `cancel_for_run` is kept alongside it and is not redundant: it makes a cancelled run's requests
-/// disappear *immediately*, rather than at the next poll of a repository that may have nothing else
-/// queued for hours.
-///
-/// **The three cases, decided here rather than left to be reassembled by a reader.**
-///
-/// 1. *The run is alive* — including paused at `awaiting_approval`, which resumes — and its request
-///    is **kept**. This is the case the whole shape exists to protect: a merge cancelled out from
-///    under a run that was only waiting on a human is work destroyed for no reason.
-/// 2. *The run has ended* and its request is **reaped**, because nothing will ever come back for it.
-/// 3. *The run's row is gone* and its request is **reaped too** — a row that is not there cannot be
-///    running. Nothing ties `run_id` to `runs` (`0048_vcs_requests.sql` writes no foreign key) and
-///    rows really are deleted from `runs`, so this is an ordinary state and not a corrupt one. Kept,
-///    such a request would eventually be claimed and **executed**: a merge performed against the
-///    repository on behalf of a run that no longer exists.
-///
-/// Case 3 is the only reason the predicate is `NOT EXISTS (… still alive …)` rather than the
-/// `EXISTS (… already ended …)` it reads as the obvious spelling of. The two agree on every row
-/// whose run row exists, and differ only when it does not — where this direction is the one spec §7
-/// asks for.
-///
-/// The status list comes from `runs::ENDED_RUN_STATUSES` rather than being spelled here. Note what
-/// is NOT in it: a run at `awaiting_approval` is paused for a human and will resume, so its merge
-/// must survive; and a run that finished its work normally never reaches `finalize_termination` at
-/// all, which is correct — it asked for the merge and should have it.
-///
-/// `running` is excluded by the same status filter `cancel_for_run` uses, and for the same reason
-/// spelled out there: an operation already in flight finishes. Here it is also structural — this
-/// runs *before* the claim, so there is nothing of this drain's in flight to protect.
-///
-/// The `IN` clause's placeholders are generated from the constant's length and every element bound,
-/// rather than the list being interpolated into the string: a status is data, and a query built by
-/// formatting values into SQL is the shape that stops being safe the moment one of them stops being
-/// a literal somebody wrote by hand.
+/// A request of a live run (including one paused at `awaiting_approval`) is kept; one whose run
+/// ended or whose row is gone is reaped, since it would otherwise execute for a run that no longer
+/// exists. `running` rows are never touched.
 pub async fn reap_requests_of_ended_runs(
     pool: &sqlx::SqlitePool,
     repo_key: &str,
 ) -> sqlx::Result<u64> {
     let placeholders = vec!["?"; crate::execution::runs::ENDED_RUN_STATUSES.len()].join(", ");
-    // `run_id IS NOT NULL` is **load-bearing**, and it is the `NOT EXISTS` shape that makes it so.
-    // A NULL joins nothing, so for a request no run owns the subquery is empty and `NOT EXISTS` is
-    // TRUE — without this line every human's request in the repository would be reaped as though
-    // its run had vanished, which is the very case 3 below is about. It reads like the sentence the
-    // reaper means (a request no run owns is not one a run can have abandoned) and it is also the
-    // guard; `a_humans_request_is_never_reaped` is what holds it.
-    //
-    // `NOT EXISTS (… alive …)` rather than `EXISTS (… ended …)`: see this function's doc comment.
-    // The two differ on exactly one row shape — a `run_id` naming a run row that is gone — and this
-    // is the direction that retires it instead of queueing a merge for it for ever.
-    // `approved_map_blob IS NULL` spares a request the owner approved while it waited (it is back
-    // to `queued` with its run_id intact): the owner's decision, not the run's end, settles it.
+    // `run_id IS NOT NULL` is load-bearing: a NULL joins nothing, so for a request no run owns
+    // `NOT EXISTS` is TRUE, and without this line every human's request in the repository would be
+    // reaped. `NOT EXISTS (alive)` rather than `EXISTS (ended)` so a `run_id` whose run row is gone
+    // is reaped too. `approved_map_blob IS NULL` spares a request the owner approved while it waited.
     let sql = format!(
         "UPDATE vcs_requests
             SET status = 'cancelled', finished_at = ?,
@@ -308,10 +217,9 @@ pub async fn reap_requests_of_ended_runs(
     );
 
     let finished_at = chrono::Utc::now().to_rfc3339();
-    // `AssertSqlSafe` because sqlx 0.9 only trusts `&'static str`, and this string is built at
-    // runtime. Audited, and the audit is short: the only interpolation is `placeholders`, which is
-    // `n` question marks derived from a compile-time constant's length. No value reaches the SQL —
-    // the statuses themselves are bound below, one per placeholder.
+    // `AssertSqlSafe` because sqlx only trusts `&'static str` and this string is built at runtime.
+    // The only interpolation is `placeholders`, `n` question marks from a constant's length; every
+    // status is bound below.
     let mut query = sqlx::query_as::<_, (i64, String, Option<i64>)>(sqlx::AssertSqlSafe(sql))
         .bind(finished_at)
         .bind(repo_key.to_string());
@@ -337,15 +245,6 @@ pub async fn reap_requests_of_ended_runs(
     Ok(reaped.len() as u64)
 }
 /// How long a finished request keeps what git printed.
-///
-/// Thirty days, the same window `runs::prune_transcripts` gives a run's transcript, because it is
-/// the same kind of thing: the tail is what a subprocess said, kept so a person can read why an
-/// operation ended the way it did, and nobody reads that a month later. What people DO read months
-/// later is the metadata — which operation, against which repository, which sha came out — and that
-/// is a couple of hundred bytes.
-///
-/// The bulk is real rather than theoretical: `git_exec::OUTPUT_TAIL_BYTES` caps one tail at 8 KiB,
-/// and a conflicted merge in a large repository reaches it.
 pub const DEFAULT_OUTPUT_RETENTION_DAYS: i64 = 30;
 /// The window, overridable for an operator who wants a different one — the shape
 /// `runs::transcript_retention_days` uses, for the reason it gives.
@@ -355,29 +254,10 @@ pub fn output_retention_days() -> i64 {
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(DEFAULT_OUTPUT_RETENTION_DAYS)
 }
-/// Empties the output of every finished request past the window, leaving the row.
-///
-/// **The row survives, and here that is not merely the tidier choice — it is the only correct one.**
-/// `runs::prune_transcripts` keeps its rows because a feed entry, a job item or a proposal still
-/// points at them. This table has a sharper version of the same fact: `action_grants.queued_request_id`
-/// (migration 0054) names a request by id and carries **no foreign key** — checked, it is a bare
-/// `INTEGER`. So a DELETE would not fail and would not cascade; it would leave a takeover grant
-/// pointing at nothing, and `proposals::matching_queued_request` would go on telling a run that
-/// request 7 holds its work.
-///
-/// It also discharges, rather than merely dodging, the obligation `wait_for` records: that function
-/// answers `RowNotFound` immediately because a missing row *cannot ever arrive*, and its doc comment
-/// says the first pruning pass in this module invalidates that silently. Emptying instead of
-/// deleting keeps it true by construction.
-///
-/// `COALESCE(finished_at, created_at)` because a terminal row with no finish stamp is possible —
-/// `reconcile_interrupted` writes one, but a hand-edited or half-written row need not — and ageing
-/// such a row from nothing would exempt it for ever.
-///
-/// The cutoff is RFC 3339 built in Rust and never SQLite's `datetime('now','-N days')`, for the
-/// reason `web::prune` sets out in full and the other three sweeps repeat: the two spellings are
-/// compared as TEXT and `T` (0x54) sorts after the space (0x20), so within the cutoff's own day a
-/// row hours too old compares as newer and survives every sweep for ever.
+/// Empties the output of every finished request past the window, leaving the row. The row must
+/// survive: `action_grants.queued_request_id` names a request with no foreign key, and `wait_for`
+/// relies on a row never disappearing. The cutoff is RFC 3339 built in Rust, not SQLite's
+/// `datetime('now', ...)`, because the two spellings compare as TEXT and sort wrongly within a day.
 pub async fn prune_output_tails(
     pool: &sqlx::SqlitePool,
     retain_days: i64,

@@ -46,7 +46,7 @@ const STATES: readonly (readonly [GFilters["state"], string])[] = [
   ["all", "All"],
 ];
 
-/** In force, every kind, every link type, archived and orphans off (spec §3.3). Fresh sets each call. */
+/** In force, every kind, every link type, archived and orphans off. Fresh sets each call. */
 export function defaultGraphFilters(): GFilters {
   return {
     state: "in_force",

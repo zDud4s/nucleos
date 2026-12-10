@@ -168,7 +168,7 @@ describe("SessionColumn", () => {
     expect(within(ungrouped).getByText("busy one")).toBeDefined();
     expect(within(ungrouped).queryByText("needs an answer")).toBeNull();
 
-    // The dot names the state, with the tone the plan fixes.
+    // The dot names the state, with the state's tone.
     expect(within(group).getByLabelText("Needs input").className).toContain("chats-dot-needs_input");
     expect(within(ungrouped).getByLabelText("Working").className).toContain("chats-dot-working");
     expect(within(ungrouped).getByLabelText("Unread").className).toContain("chats-dot-unread");

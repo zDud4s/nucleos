@@ -1,4 +1,4 @@
-//! The daily digest of capture questions (spec 2026-10-22 B7, section 7). No model: the text is a
+//! The daily digest of capture questions. No model: the text is a
 //! fixed template.
 
 use super::{

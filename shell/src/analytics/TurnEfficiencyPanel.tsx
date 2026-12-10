@@ -1,5 +1,6 @@
 import type { DevtimeTurnClasses, DevtimeUnexplained, UnexplainedItem } from "../data/devtime";
 import { humanMinutes } from "../data/project-readings";
+import { THIS_MACHINE_ONLY } from "../copy";
 import { percentText } from "../lib/format";
 import { Table, Td, Th } from "../ui";
 import { classLabel, criteriaText, explainedText, perCallText, slowTurns } from "./turn-efficiency";
@@ -9,7 +10,7 @@ const minutes = (ms: number) => humanMinutes(Math.round(ms / 60_000));
 /**
  * Turn efficiency (metric 9, follow-up B): the owner's turns by size (tool calls per turn) and the slow
  * turns no rule explains. A turn is located by project and day only — never a session, a worktree or a
- * prompt (spec analytics-devtime §8).
+ * prompt.
  */
 export function TurnEfficiencyPanel({ classes, unexplained, showProject }: {
   classes: DevtimeTurnClasses;
@@ -21,7 +22,7 @@ export function TurnEfficiencyPanel({ classes, unexplained, showProject }: {
   const slow = unexplained === undefined || unexplained.turns === 0 ? [] : slowTurns(unexplained.items);
   return (
     <section aria-label="Turn efficiency">
-      <p className="an-dt-share-title">Turn efficiency</p>
+      <p className="an-dt-share-title" title={THIS_MACHINE_ONLY}>Turn efficiency</p>
       <Table label="Turns by size">
         <thead>
           <tr>

@@ -18,7 +18,7 @@ func TestTheFencePolicyCarriesTheDirectivesItIsFor(t *testing.T) {
 		"form-action http: https:": "a form submitting anywhere the fence cannot see it; where it may GO is the allowlist's rule",
 		"object-src 'none'":        "a plugin document, which connect-src does not govern",
 		"base-uri 'none'":          "a rewritten <base>, which changes what every relative url resolves to",
-		"webrtc 'block'":           "ignored by Chrome 151 and sent anyway; spec §6.2b closes when Chrome implements it",
+		"webrtc 'block'":           "ignored by Chrome 151 and sent anyway; closes when Chrome implements it",
 	}
 	for directive, why := range required {
 		if !strings.Contains(Directives, directive) {
@@ -29,11 +29,9 @@ func TestTheFencePolicyCarriesTheDirectivesItIsFor(t *testing.T) {
 
 // TestTheFenceDoesNotDecideWhetherSomethingIsAForm.
 //
-// The directive used to be 'none', and this test is the guard on putting it back — which is easy to
-// do by reflex, because "the fence blocks form submission" reads like a security property and is not
-// one. A GET form submits to action?fields, which is a document GET; the same GET reached by a link
-// or by goto was always allowed. Refusing it decided by what the ELEMENT is, in a section of §6.2
-// whose title is that the boundary is the network and not the intent.
+// Guards against restoring 'none', which is easy to do by reflex: "the fence blocks form submission"
+// reads like a security property and is not one. A GET form submits to action?fields, a document GET
+// that a link or goto already reaches. The boundary is the network, not what the ELEMENT is.
 //
 // The rules that DO bound a form submission are asserted next door, in policy_test.go: a POST is
 // refused by the method filter, and an off-allowlist target is refused as a document. Neither of
@@ -52,7 +50,7 @@ func TestTheFenceDoesNotDecideWhetherSomethingIsAForm(t *testing.T) {
 }
 
 // TestTheFenceDoesNotGovernRendering. script-src and friends would stop the page running at all, and
-// a page the agent cannot read is not a page it is safer with — the taint barrier of spec §6.0
+// a page the agent cannot read is not a page it is safer with — the taint barrier
 // already assumes everything read here is hostile.
 func TestTheFenceDoesNotGovernRendering(t *testing.T) {
 	for _, directive := range []string{"script-src", "img-src", "style-src", "default-src"} {

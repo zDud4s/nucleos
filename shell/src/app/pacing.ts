@@ -48,12 +48,10 @@ export function dueWhileBlurred(query: Query, now: number): boolean {
 /**
  * Teach the cache that a window somebody is not using is not a window to poll at full speed.
  *
- * React-query's own notion of focus is page visibility, so a window left open behind another app
- * polled exactly as hard as the one being typed into — every page's 1.5–3 s cadence, all day.
- * Here focus also means the window has keyboard focus. While it does not, the regular intervals
- * stand still (they already skip ticks when unfocused) and a one-second sweep refreshes whatever
- * has come due at the blurred cadence instead. Focus coming back refetches everything stale at
- * once, which is react-query's refetch on focus, so the window is current the moment it is used.
+ * React-query's own notion of focus is page visibility, so a window behind another app would
+ * poll at full cadence. Here focus also means keyboard focus. While blurred, the regular
+ * intervals stand still and a one-second sweep refreshes whatever has come due at the blurred
+ * cadence. Focus coming back refetches everything stale at once (refetch on focus).
  *
  * Returns the teardown. Installed once, by the main window: the notch is never focused by design
  * and its one query already polls once a minute.

@@ -15,8 +15,6 @@ import type { ConversationPhase } from "../lib/conversation";
  * those directly; only the paint needs a canvas. Like `VoiceOrb` it is decoration and says so to
  * assistive technology, and under reduced motion it runs no loop at all — the sand is settled for the
  * current phase and drawn once.
- *
- * Ported from the prototype's variant G7 (a round plate in a sheet of G4's fine sand).
  */
 
 /** The prototype's `chaos`: how often sand jumps on its own, how freely it moves, how much is loose. */

@@ -1,4 +1,4 @@
-//! `run_launch`: an `EdgeSource` over "who launched this" columns (spec 2026-10-20 §4, item 5).
+//! `run_launch`: an `EdgeSource` over "who launched this" columns.
 //!
 //! - `runs.launched_by_chat_id` (migration 0195) links a run launched from a chat turn to that chat.
 //!   A chat has no node of its own: its turns are `runs` rows (`mode='assistant'`, `chat_id`) that
@@ -23,8 +23,7 @@ use super::model::{NodeKey, Timestamp};
 use super::source::{Edge, EdgeSource, SourceResult};
 use super::work_nodes_edges::{MAX_EDGE_ROWS, coarse_bound, in_window, run_keys};
 
-/// The harness label of a Claude Code subagent node, keyed by the bare `agentId` (= `chat_tasks.task_id`;
-/// contract amendment 5).
+/// The harness label of a Claude Code subagent node, keyed by the bare `agentId` (= `chat_tasks.task_id`).
 const CLAUDE_HARNESS: &str = "claude-code";
 
 fn task_key(task_id: &str) -> NodeKey {
@@ -43,7 +42,7 @@ struct LaunchRow {
     turn_session: Option<String>,
 }
 
-/// A chat task and the session of the run that launched it, joined in one query (contract amendment 12).
+/// A chat task and the session of the run that launched it, joined in one query.
 #[derive(sqlx::FromRow)]
 struct TaskRow {
     launched_by_run_id: i64,
@@ -55,7 +54,20 @@ struct TaskRow {
     finished_at: Option<String>,
 }
 
-/// `EdgeSource` over `runs.launched_by_chat_id` and `chat_tasks.launched_by_run_id`.
+/// A run that names its parent run (`runs.parent_run_id`), plus the parent's session.
+#[derive(sqlx::FromRow)]
+struct ParentRow {
+    id: i64,
+    session_id: Option<String>,
+    status: String,
+    created_at: String,
+    completed_at: Option<String>,
+    parent_id: i64,
+    parent_session: Option<String>,
+}
+
+/// `EdgeSource` over `runs.launched_by_chat_id`, `runs.parent_run_id` and
+/// `chat_tasks.launched_by_run_id`.
 pub struct RunLaunchEdges {
     pool: SqlitePool,
 }
@@ -98,6 +110,42 @@ impl RunLaunchEdges {
                 seen,
                 &run_keys(row.id, row.session_id.as_deref()),
                 &run_keys(turn, row.turn_session.as_deref()),
+            );
+        }
+        Ok(())
+    }
+
+    /// A run asked for as a phase (or by another run) is a child of that run (migration 0355).
+    async fn parent_edges(
+        &self,
+        since: Timestamp,
+        out: &mut Vec<Edge>,
+        seen: &mut HashSet<(NodeKey, NodeKey)>,
+    ) -> SourceResult<()> {
+        let rows: Vec<ParentRow> = sqlx::query_as(
+            "SELECT r.id AS id, r.session_id AS session_id, r.status AS status, r.created_at AS created_at,
+                    r.completed_at AS completed_at, p.id AS parent_id, p.session_id AS parent_session
+               FROM runs r
+               JOIN runs p ON p.id = r.parent_run_id
+              WHERE r.parent_run_id IS NOT NULL
+                AND (r.status = 'running' OR COALESCE(r.completed_at, r.created_at) >= ?)
+              ORDER BY r.id DESC
+              LIMIT ?",
+        )
+        .bind(coarse_bound(since))
+        .bind(MAX_EDGE_ROWS)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in rows {
+            let stamp = row.completed_at.as_deref().unwrap_or(&row.created_at);
+            if row.status != "running" && !in_window(stamp, since) {
+                continue;
+            }
+            push_pairs(
+                out,
+                seen,
+                &run_keys(row.id, row.session_id.as_deref()),
+                &run_keys(row.parent_id, row.parent_session.as_deref()),
             );
         }
         Ok(())
@@ -169,6 +217,7 @@ impl EdgeSource for RunLaunchEdges {
         let mut edges = Vec::new();
         let mut seen = HashSet::new();
         self.run_edges(since, &mut edges, &mut seen).await?;
+        self.parent_edges(since, &mut edges, &mut seen).await?;
         self.task_edges(since, &mut edges, &mut seen).await?;
         Ok(edges)
     }
@@ -511,5 +560,27 @@ mod tests {
             !got.iter()
                 .any(|(child, _)| child == "claude-code:b1" || child.contains("old-agent"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_phase_run_is_listed_as_a_child_of_its_caller() {
+        let pool = crate::testdb::fresh_pool().await;
+        let now = Utc::now().to_rfc3339();
+        let caller = insert_run(&pool, "real", None, None, None, "running", &now).await;
+        let phase = insert_run(&pool, "real", None, None, None, "running", &now).await;
+        sqlx::query("UPDATE runs SET parent_run_id = ? WHERE id = ?")
+            .bind(caller)
+            .bind(phase)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let got = ids(&RunLaunchEdges::new(pool)
+            .edges(since_10_min())
+            .await
+            .unwrap());
+        assert!(got.contains(&(
+            format!("daemon:run-{phase}"),
+            format!("daemon:run-{caller}")
+        )));
     }
 }

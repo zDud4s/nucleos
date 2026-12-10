@@ -73,4 +73,9 @@ describe("parseView", () => {
     expect(parseView("list")).toBe("list");
     expect(parseView("graph")).toBe("graph");
   });
+
+  it("parseView accepts areas", () => {
+    expect(parseView("areas")).toBe("areas");
+    expect(parseView("bogus")).toBe("list");
+  });
 });

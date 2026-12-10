@@ -159,7 +159,8 @@ pub async fn create(pool: &sqlx::SqlitePool, request: TeamRequest) -> Result<Tea
 /// `no_grantable_action_is_a_control_of_the_daemon`.
 pub const GRANTABLE_ACTIONS: &[&str] = &["calendar_event", "file_document", "send_email"];
 
-/// `propose` puts a human in the middle; `allow` does not.
+/// `propose` puts a human in the middle; `allow` does not — except for `calendar_event`, which
+/// `propose_action` always files for approval whatever the grant says.
 ///
 /// There is no `deny`, and its absence is the design: a team with no row for a kind may not ask for
 /// it, exactly as `auth::permits` refuses anything not listed. Two ways of saying no is where they
@@ -384,7 +385,7 @@ pub async fn delete(pool: &sqlx::SqlitePool, id: &str) -> Result<(), TeamError> 
         ));
     }
 
-    // One transaction for the whole cascade (spec §4.4): the team and everything that hangs off
+    // One transaction for the whole cascade: the team and everything that hangs off
     // it — the loadout rows, context refs, and memory archive included — go together or not at
     // all. A NotFound below returns before the commit, and dropping the transaction rolls it back.
     let mut tx = pool.begin().await?;
@@ -438,7 +439,7 @@ pub async fn delete(pool: &sqlx::SqlitePool, id: &str) -> Result<(), TeamError> 
     if result.rows_affected() == 0 {
         return Err(TeamError::NotFound);
     }
-    // Spec §4.4: the team's memory is archived with it, in this same transaction.
+    // The team's memory is archived with it, in this same transaction.
     crate::agent::archive_owner_memory(&mut tx, "team", id).await?;
     tx.commit().await?;
     Ok(())

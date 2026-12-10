@@ -52,15 +52,17 @@ export function ExclusionsPanel() {
 function ExclusionRow({ rule, onLift }: { rule: FleetExclusion; onLift: () => void }) {
   return (
     <Inset as="li" className="ap-job">
-      <div className="ap-card-head">
+      {/* Only the higher id waits: the daemon parks it while the lower one holds a slot. */}
+      <div
+        className="ap-card-head ap-job-head"
+        title={`Never at the same time: job ${rule.job_high} waits`}
+      >
         <span className="ap-card-id">
           job {rule.job_low} · job {rule.job_high}
         </span>
-        <span className="ap-meta">{rule.project_id}</span>
+        <span className="ap-meta ap-job-round">{rule.project_id}</span>
         <RelativeTime at={rule.created_at} />
       </div>
-      {/* Only the higher id waits: the daemon parks it while the lower one holds a slot. */}
-      <p className="ap-meta">never at the same time: job {rule.job_high} waits</p>
       <div className="ap-actions">
         <ConfirmButton
           label="Lift"

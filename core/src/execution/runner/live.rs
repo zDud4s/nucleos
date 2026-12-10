@@ -13,32 +13,14 @@ pub struct LiveTurn {
     /// Roughly how many tokens the model spent thinking, or `None` when it did not think or the
     /// stream never said.
     ///
-    /// The only thing about a thought that this machine can actually have. The CLI emits the
-    /// signature and a running `thinking_tokens` estimate and WITHHOLDS the text: asked of a real
-    /// interactive session, 610 thinking blocks, every one of them `thinking: ""`. So a window that
-    /// offered to show the reasoning would be offering something nothing here holds — and this is
-    /// what it says instead, which is true.
-    ///
-    /// An estimate, and named one. It is the CLI's own running count, and what it has to be right
-    /// about is whether the model deliberated and roughly how hard.
+    /// The CLI's own running estimate: it withholds the thinking text, so this is all there is.
     pub thought_tokens: Option<i64>,
     /// What the model thought before it answered, oldest first.
     ///
-    /// Empty in practice on every stream this daemon has seen, for the reason above — the parse is
-    /// here so that the day the CLI stops withholding the words, they arrive. Empty is therefore
-    /// the ordinary case and not a failure, and nothing downstream may read it as one.
-    ///
-    /// Apart from `text` and never joined to it. Thinking is not the reply: it is working, often
-    /// wrong on the way to being right, and a window that concatenated the two would record the
-    /// model's private reasoning as the thing it said — which is then what a replay quotes back to
-    /// it, and what a person reads as its answer.
+    /// Empty is the ordinary case, not a failure. Never joined to `text`: thinking is not the reply.
     pub thought: Vec<String>,
-    /// Every tool the turn ran, oldest first.
-    ///
-    /// Beside the text and not folded into it: a turn that read four files and ran the tests
-    /// answered with more than its last paragraph, and the paragraph on its own reads as an opinion
-    /// rather than as work. It is also the only place a turn's actions are visible at all — the
-    /// window shows the reply, and nothing else ever said what produced it.
+    /// Every tool the turn ran, oldest first. Kept beside the text: it is the only place a turn's
+    /// actions are visible.
     pub did: Vec<ToolCall>,
 }
 
@@ -48,36 +30,24 @@ pub struct ToolCall {
     pub name: String,
     /// The one argument that says what this call was about, or `None` when none of them does.
     ///
-    /// A path, a command, a pattern, a URL — deliberately not the whole input. A `Write` carries
-    /// the file it is writing, and a chat that printed that argument would print the file.
+    /// A path, command, pattern or URL, deliberately not the whole input: a `Write`'s content must
+    /// not be echoed into the chat.
     pub detail: Option<String>,
     /// The plan this call wrote, when the call was one that writes plans. Empty for every other.
     ///
-    /// The exception to "the one argument": a `TodoWrite` carries no path and no command, so
-    /// `detail_of` finds nothing and the call used to arrive as a bare name with nothing beside it
-    /// — while what it actually carried was the whole plan. A model working through a list is the
-    /// shape of most real work, and none of it reached the page.
+    /// The exception to "the one argument": a `TodoWrite` carries no path or command, so
+    /// `detail_of` finds nothing and the plan is what the call actually said.
     ///
-    /// Defaulted on the way in. `tools_used` is stored JSON and every turn already recorded is a
-    /// row without this field; a row that predates the plan reads as a call that wrote none, which
-    /// is exactly what it was.
+    /// Defaulted on the way in: `tools_used` is stored JSON, and a row without this field reads as
+    /// a call that wrote no plan.
     #[serde(default)]
     pub todos: Vec<Todo>,
     /// What the tool answered, cut to `RESULT_LIMIT` characters, or `None` when nothing came back.
     ///
-    /// Until this existed a turn said what it REACHED FOR and never what it found: `Bash` beside
-    /// `cargo test dates::` with no way to learn, from the conversation, whether the tests passed.
-    /// The model's paragraph underneath is a summary of this, and a summary is exactly the thing
-    /// somebody opening a tool call has decided not to take on trust.
-    ///
-    /// Cut, because a `Read` of a three-thousand-line file answers with the file. The full length
-    /// is kept beside it in `result_chars`, so the window can say what it is NOT showing rather
-    /// than present a truncation as the whole answer.
-    ///
-    /// **Not on the transcript.** `ToolCall::without_result` strips this before the turn list is
-    /// serialised, and the answers are fetched per turn on request — the transcript route is
-    /// polled at a live turn's cadence, and a hundred turns of tool output on a one-second poll
-    /// is a cost paid forever for something almost nobody has open.
+    /// Cut because a `Read` answers with a whole file; the full length is kept in `result_chars` so
+    /// a truncation is not shown as the whole answer. Not on the transcript:
+    /// `ToolCall::without_result` strips it before the turn list is serialised, and answers are
+    /// fetched per turn, since the transcript route is polled at a live turn's cadence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     /// How long the whole answer was, in characters. `None` when nothing came back.
@@ -85,10 +55,7 @@ pub struct ToolCall {
     pub result_chars: Option<i64>,
     /// Whether the tool answered with an error rather than an answer.
     ///
-    /// Its own field and not inferred from the text: "the command failed" and "the command printed
-    /// something that mentions an error" are different facts, and only the stream knows which this
-    /// was. False on every turn recorded before the field existed, which is the honest default —
-    /// nothing about those rows says a tool failed.
+    /// Its own field, not inferred from the text. False on rows recorded before it existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub result_failed: bool,
     // Everything below is what the agent map draws: who made the call, when, and what became of
@@ -188,19 +155,12 @@ pub(super) fn plan_of(name: &str, input: Option<&serde_json::Value>) -> Vec<Todo
 /// The longest detail kept. A command line can be a heredoc.
 pub(super) const DETAIL_LIMIT: usize = 120;
 
-/// The longest tool answer kept.
-///
-/// Two thousand characters is about thirty lines: enough for a test summary, a short diff or the
-/// head of a compiler's complaint, which is what somebody opening a tool call is looking for. A
-/// `Read` answers with a whole file and a `Grep` with every hit, and neither belongs in a row of
-/// a database that is read back in full every time a conversation is opened.
+/// The longest tool answer kept: about thirty lines, enough for a test summary or a short diff.
 pub(super) const RESULT_LIMIT: usize = 2000;
 
 /// What a `tool_result` block actually said, flattened.
 ///
-/// The CLI sends `content` two ways — a bare string, or an array of content blocks — and both are
-/// ordinary. Anything else comes back as `None` rather than as a JSON dump: a window showing the
-/// serialisation of a shape this daemon did not recognise is worse than one showing nothing.
+/// `content` is a bare string or an array of blocks; any other shape is `None`, not a JSON dump.
 pub(super) fn result_text(content: Option<&serde_json::Value>) -> Option<String> {
     match content? {
         serde_json::Value::String(text) => Some(text.clone()),
@@ -218,20 +178,13 @@ pub(super) fn result_text(content: Option<&serde_json::Value>) -> Option<String>
 
 /// The argument of a tool call worth showing beside its name.
 ///
-/// A fixed list of keys tried in order, rather than "the first string in the object": the input
-/// keys belong to the tools, and an unknown tool would otherwise contribute whichever field
-/// happened to be ordered first — a different answer between two runs of the same call.
+/// A fixed list of keys tried in order, not "the first string in the object", so the answer is
+/// stable across runs of the same call.
 pub fn detail_of(input: &serde_json::Value) -> Option<String> {
     // `description` last, and last on purpose: it is what a `Task` carries and nothing else does,
     // and a tool that also says where it acted must answer with that instead. A key ordered above
-    // it would make the sentence a model wrote win over the file it opened.
-    //
-    // `notebook_path` is here because `NotebookEdit` names its target with it and nothing else in
-    // this list matched, so every notebook write showed as a bare tool name with no file beside
-    // it. That is cosmetic on an allow and it is not cosmetic on an approval: a person was being
-    // asked to permit a write without being told what it writes, which is not a question anyone
-    // can answer. It sits beside `file_path` because it IS the file path, under the one tool that
-    // spells it differently.
+    // it would make the sentence a model wrote win over the file it opened. `notebook_path` is
+    // `NotebookEdit`'s spelling of the file path, so an approval names what it writes.
     const KEYS: [&str; 8] = [
         "file_path",
         "notebook_path",
@@ -273,19 +226,9 @@ pub(super) fn cut_detail(text: &str) -> String {
 
 /// Distils a stream still being written into the two things worth showing while it is.
 ///
-/// Beside `extract_reply`, and for the same stated reason: knowing the CLI's output format is this
-/// module's job. The alternative was to teach the window these shapes, which would put a format the
-/// app does not own — and which changes without asking — into the one place that cannot be tested
-/// against the real thing.
-///
-/// The two sources of the same words are the whole difficulty. With `--include-partial-messages`
-/// the text arrives twice: once as `text_delta`s while it is typed, and again in the completed
-/// `assistant` message. So the deltas fill a buffer, and a completed message REPLACES that buffer
-/// with what it says — which is also what makes this correct when no partials arrive at all.
-///
-/// Completed messages accumulate rather than replace each other: text, a tool call, then more text
-/// is one answer with a gap in it, and keeping only the newest message would silently drop
-/// everything the model said before it reached for anything.
+/// With `--include-partial-messages` the text arrives twice: as `text_delta`s, then in the completed
+/// `assistant` message. Deltas fill a buffer and a completed message REPLACES it; completed messages
+/// accumulate, so text, a tool call, then more text is one answer.
 pub fn live_from_stream(stream: &str) -> LiveTurn {
     stream
         .lines()
@@ -534,8 +477,7 @@ impl LiveStream {
 
     /// What the stream read so far says: the answer, the thought and the tool calls.
     ///
-    /// A thought or an answer still being typed is worth showing — that is most of what a live turn
-    /// IS while it is hard — so the open buffers count here without being closed.
+    /// Open buffers count without being closed, since a thought or answer still being typed is worth showing.
     pub fn snapshot(&self) -> LiveTurn {
         let mut finished = self.finished.clone();
         if !self.writing.trim().is_empty() {
@@ -558,9 +500,7 @@ impl LiveStream {
 
 /// The larger of what is known and what a line claims, ignoring a line that claims nothing.
 ///
-/// `estimated_tokens` is a RUNNING total and arrives on two different kinds of line, one of which
-/// sometimes sends it null. Taking the largest is what makes a stream read at any point report the
-/// whole thought so far rather than whichever line happened to come last.
+/// `estimated_tokens` is a RUNNING total, sometimes null on one of the two line kinds that carry it.
 pub(super) fn larger(known: Option<i64>, claimed: Option<&serde_json::Value>) -> Option<i64> {
     match claimed.and_then(serde_json::Value::as_i64) {
         Some(seen) => Some(known.map_or(seen, |known| known.max(seen))),
@@ -570,9 +510,8 @@ pub(super) fn larger(known: Option<i64>, claimed: Option<&serde_json::Value>) ->
 
 /// When this daemon first saw each keyed event, for lines that carry no clock of their own.
 ///
-/// `live_from_stream` re-reads the whole stream on every poll and once more at turn end, so "now"
-/// taken during a parse would move each time. Remembered by key (a `tool_use` id) instead, so the
-/// first parse fixes the time and every later one repeats it.
+/// The stream is re-parsed on every poll, so the first parse fixes the time by key (a `tool_use`
+/// id) and later ones repeat it.
 pub(super) static FIRST_SEEN: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, String>>,
 > = std::sync::LazyLock::new(Default::default);

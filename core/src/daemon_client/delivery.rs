@@ -43,6 +43,31 @@ impl DaemonClient {
         }
     }
 
+    /// Queues a discard and returns the daemon's answer to the SAME POST: for a discard the route
+    /// waits itself and replies `{id, status, ref, oid, ahead, recover, failure_reason}`, which the
+    /// ticket route does not carry (no `ref`), so this does not poll `vcs_ticket`.
+    pub async fn vcs_discard(
+        &self,
+        project_id: &str,
+        branch: Option<&str>,
+        worktree: Option<&str>,
+    ) -> Result<Value, String> {
+        let body = vcs_submit_body(project_id, "discard", branch, worktree)?;
+        let response = self
+            .request(reqwest::Method::POST, "/vcs/requests")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "the daemon refused the request: {}",
+                response.status()
+            ));
+        }
+        response.json().await.map_err(|e| e.to_string())
+    }
+
     /// Reads something from GitHub, through the daemon that holds the credential.
     ///
     /// The flat parameters become a typed `ReadOp` HERE, before anything is sent, so a bad
@@ -112,6 +137,7 @@ impl DaemonClient {
 
     /// Ask the daemon to verify a worktree. The answer is a ticket: finished when the daemon's wait
     /// ceiling allowed, otherwise with progress to be read back through `verify_status`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn verify(
         &self,
         kind: &str,
@@ -120,6 +146,7 @@ impl DaemonClient {
         files: Option<&[String]>,
         base: Option<&str>,
         task_id: Option<&str>,
+        force: bool,
     ) -> Result<Value, String> {
         self.verify_request(
             "/verify",
@@ -130,6 +157,7 @@ impl DaemonClient {
                 "files": files,
                 "base": base,
                 "task_id": task_id,
+                "force": force,
                 "wait": true,
             }),
         )
@@ -140,6 +168,12 @@ impl DaemonClient {
     /// arguments as the box resolved them; the daemon validates it and picks the project.
     pub async fn record(&self, body: &Value) -> Result<Value, String> {
         self.verify_request("/workflow/records", body).await
+    }
+
+    /// `POST /context/entries`: one of `memory_append`, `decision_append` and `list`, with the
+    /// worktree the box resolved. The daemon picks the project.
+    pub async fn context_call(&self, body: &Value) -> Result<Value, String> {
+        self.verify_request("/context/entries", body).await
     }
 
     /// `POST /tasks/{op}`: the body is the tool's arguments as the box resolved them (the worktree,
@@ -187,6 +221,13 @@ impl DaemonClient {
         self.verify_request("/verify/status", &body).await
     }
 
+    /// Ends one verify unit by id (`POST /verify/cancel`): queued, running or a ghost row. A unit
+    /// that already finished is refused with its status.
+    pub async fn verify_cancel(&self, id: i64) -> Result<Value, String> {
+        self.verify_request("/verify/cancel", &serde_json::json!({ "id": id }))
+            .await
+    }
+
     /// Tells the daemon an IDE session's verify box is still there (`POST /verify/box/beat`).
     pub async fn verify_box_beat(&self, worktree: &str) -> Result<Value, String> {
         self.verify_request(
@@ -194,6 +235,12 @@ impl DaemonClient {
             &serde_json::json!({ "worktree": worktree }),
         )
         .await
+    }
+
+    /// The verify queue as the owner sees it (`POST /verify/queue`); `args` are the optional
+    /// filters (`project`, `worktree`, `status`, `include_finished`, `limit`).
+    pub async fn verify_queue(&self, args: &Value) -> Result<Value, String> {
+        self.verify_request("/verify/queue", args).await
     }
 
     /// The one request every verify call makes (`verify`, `verify_status`, `verify_box_beat`, and

@@ -80,11 +80,11 @@ describe("adding a project", () => {
   });
 
   /**
-   * §9's second step, and the reason it exists. This repository's way of working is a folder,
+   * The second step, and the reason it exists. This repository's way of working is a folder,
    * and the app has to recognise it rather than ask for it to be described again.
    *
    * Adopting copies nothing, so the sentence has to say what it does give up — updates — because a
-   * pin that quietly never updates is the silence §6.1 spends a section on.
+   * pin that quietly never updates is a silence the design guards against.
    */
   it("recognises the way of working a project already has, and says what adopting costs", async () => {
     await openWizard({
@@ -114,7 +114,7 @@ describe("adding a project", () => {
    * The whole flow, asserted on what was SENT. Four routes in one order, and the order is the
    * design: the project row first, because everything after it is addressed by the id it creates.
    *
-   * **Shadow, always.** §9 says so, and the reason is the design's restraint: a project that started
+   * **Shadow, always.** The reason is the design's restraint: a project that started
    * acting on its own the moment it was added would be one nobody had decided to trust yet.
    */
   it("registers in shadow, adopts the folder, declares what was ticked, and sets the ceiling", async () => {

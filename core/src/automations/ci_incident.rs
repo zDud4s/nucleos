@@ -602,6 +602,14 @@ mod tests {
         );
     }
 
+    /// The report gate holds a second daemon report inside its minimum gap; age the stored ones.
+    async fn age_reports(pool: &SqlitePool) {
+        sqlx::query("UPDATE task_claim_reports SET at = '2000-01-01T00:00:00Z'")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn a_second_red_on_the_same_branch_appends_and_opens_no_second_ticket() {
         let project = "ci-inc-append";
@@ -611,6 +619,7 @@ mod tests {
         let gh = FakeCiGh::new();
 
         dispatch_with(&pool, project, red(SHA_1, 11), &gh).await;
+        age_reports(&pool).await;
         dispatch_with(&pool, project, red(SHA_2, 12), &gh).await;
 
         let ticket = live(&pool, project).await.unwrap();
@@ -638,6 +647,7 @@ mod tests {
 
         // The owner turns auto_fix off between two reds: the same ticket stops being launchable.
         publish_automations(project, &rule(true, false, ""));
+        age_reports(&pool).await;
         dispatch_with(&pool, project, red(SHA_2, 12), &gh).await;
         let reporting = live(&pool, project).await.unwrap();
         assert_eq!(reporting.detail["auto_fix"], Value::Bool(false));
@@ -855,6 +865,7 @@ mod tests {
         let gh = FakeCiGh::new();
 
         dispatch_with(&pool, project, red(SHA_1, 11), &gh).await;
+        age_reports(&pool).await;
         dispatch_with(&pool, project, red(SHA_2, 12), &gh).await;
 
         let ticket = live(&pool, project).await.unwrap();

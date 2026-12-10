@@ -9,12 +9,10 @@ import type { DragHandlers, Slot } from "./slot";
  * The week grid.
  *
  * **jsdom computes no layout, so every assertion here is on the geometry this
- * component WROTE, never on geometry a browser worked out.** That is a real
- * limit and the reason `scripts/preview-shots.mjs` grew four calendar shots:
- * these tests prove the arithmetic reaches the DOM, and only the pictures
- * prove it reads. What they cover is exactly the half a screenshot cannot
- * check by itself — that a 23-hour column really got 23 bands, that two
- * colliding meetings really got half the width each.
+ * component WROTE, never on geometry a browser worked out.** These tests prove
+ * the arithmetic reaches the DOM (a 23-hour column got 23 bands, two colliding
+ * meetings got half the width each); only `scripts/preview-shots.mjs`
+ * pictures prove it reads.
  */
 beforeAll(() => {
   vi.stubEnv("TZ", "Europe/Lisbon");
@@ -107,7 +105,6 @@ describe("placing a block", () => {
 });
 
 describe("overlap lanes", () => {
-  /** `overlapLanes` had been written, table-tested, and called by nothing at all. */
   it("halves two meetings that collide, and puts them side by side", () => {
     week([
       occurrence({ event_id: 1, title: "Standup" }),
@@ -189,9 +186,8 @@ describe("the working day", () => {
 
 describe("a day that is not 24 hours", () => {
   /**
-   * The whole reason each column measures itself instead of sharing one set of
-   * marks across the row: on the week of a transition, six columns have 24
-   * bands and one does not.
+   * Each column measures itself instead of sharing one set of marks: on the
+   * week of a transition, six columns have 24 bands and one does not.
    */
   it("gives the short day 23 bands while its neighbours keep 24", () => {
     const { container } = render(
@@ -314,14 +310,11 @@ describe("dragging a block", () => {
 
   /**
    * On the day the clocks go forward there is no **01** band, so a drag cannot
-   * ask for an hour that does not exist on that day. That is the whole reason
-   * the hour is read off the band's own instant rather than counted from the
-   * index — counting would have offered 01:00 and then 22:00 twice.
+   * ask for an hour that does not exist. That is why the hour is read off the
+   * band's own instant rather than counted from the index.
    *
-   * The missing hour is 01 and not 02, which is worth stating because the
-   * first draft of this test asserted the wrong one: Lisbon jumps at 01:00
-   * WET, so the clock goes 00:59 → 02:00 and it is one o'clock that never
-   * happens.
+   * The missing hour is 01, not 02: Lisbon jumps at 01:00 WET, so the clock
+   * goes 00:59 → 02:00.
    */
   it("offers no 01:00 band on the day the clocks go forward", () => {
     render(
@@ -349,7 +342,7 @@ describe("dragging a block", () => {
 });
 
 describe("selecting", () => {
-  /** Design §6.14 asks for the draft form "inline no slot clicado" — so a slot has to be clickable. */
+  /** The draft form opens from a slot, so a slot has to be clickable. */
   it("names a day AND an hour when an empty slot is clicked", () => {
     const chosen: Slot[] = [];
     week([], (slot) => chosen.push(slot));

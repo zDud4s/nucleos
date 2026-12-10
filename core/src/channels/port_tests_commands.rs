@@ -237,7 +237,7 @@ fn port_a_proposal_without_a_project_does_not_invent_one() {
     assert!(named.contains("project: nucleos"), "{named}");
 }
 
-/// Adapted: a busy conversation no longer refuses (the message is queued), so the "gesture" a
+/// A busy conversation queues the message, so the "gesture" a
 /// refusal names is the queue position; a real refusal is said as a sentence, never a status code.
 #[test]
 fn port_a_turn_refused_says_what_undoes_it() {
@@ -803,14 +803,7 @@ async fn port_feed_notifications_are_sent_as_plain_text() {
     assert_eq!(payload["parts"][0]["type"], "text");
     assert_eq!(
         payload["parts"][0]["text"],
-        "mail_triaged: <b>bold</b> & <script>x</script>"
-    );
-    assert_eq!(
-        strings::render(&Text::Feed {
-            kind: "k".into(),
-            summary: "<i>s</i>".into()
-        }),
-        "k: <i>s</i>"
+        "\u{2139}\u{FE0F} Mail triaged: <b>bold</b> & <script>x</script>"
     );
 }
 
@@ -880,7 +873,7 @@ async fn port_reenabling_a_family_replays_nothing() {
     // The muted line moved the cursor with it: only what came after is announced.
     assert_eq!(
         answers(&state).await,
-        vec!["job_failed: arrived while on".to_string()]
+        vec!["\u{26A0}\u{FE0F} Job failed: arrived while on".to_string()]
     );
 }
 
@@ -901,7 +894,10 @@ async fn port_the_notifier_fails_open_when_the_policy_cannot_be_read() {
         routing::route_once(&state, now(), wanted(true, false, false))
             .await
             .expect("an unreadable policy failed the pass instead of failing open");
-        assert_eq!(answers(&state).await, vec!["run: fresh".to_string()]);
+        assert_eq!(
+            answers(&state).await,
+            vec!["\u{2139}\u{FE0F} Run: fresh".to_string()]
+        );
     }
 }
 

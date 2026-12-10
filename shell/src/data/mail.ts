@@ -14,14 +14,14 @@ import { POLL } from "./poll";
  * **`POST /email/triage` never throws for the reasons this page cares about.**
  * Every refusal — the pillar not armed, a batch already in flight, nothing
  * waiting, a governance gate closed — comes back `200 Json<TriageOutcome>`
- * with `queued: 0` and a sentence in `reason` (`triage.rs:910-917`). Only a
+ * with `queued: 0` and a sentence in `reason` (`triage.rs`). Only a
  * panicked task answers with a real 5xx. So `reason` is a *value* on the
  * mutation's success data, never an `ApiRefusal` a page catches — treating it
  * as an error would be inventing a failure the daemon did not report.
  *
  * **A queued row's `triage_class` being NULL is not the same fact as it being
  * `"noise"`.** NULL is triage not having reached this message yet
- * (`email.rs:791`); `"noise"` is triage having read it and found nothing
+ * (`email.rs`); `"noise"` is triage having read it and found nothing
  * worth surfacing. `ui/state-map.ts`'s `email_class` domain is what keeps a
  * badge from blurring the two.
  *

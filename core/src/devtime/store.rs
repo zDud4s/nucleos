@@ -240,7 +240,7 @@ pub struct AttemptRow {
     pub parser_version: i64,
     /// `completed|failed|killed` ([`BG_STATUSES`]) once a background task's notification said so.
     pub bg_status: Option<String>,
-    /// JSON arrays of 8-hex reference hashes (see the plan's D4/D5 rows); empty is written as `[]`.
+    /// JSON arrays of 8-hex reference hashes (rules D4 and D5); empty is written as `[]`.
     pub refs_in: String,
     pub refs_out: String,
 }
@@ -1151,6 +1151,7 @@ mod tests {
                     "rules_at",
                     "run_id",
                     "node_id",
+                    "machine_id",
                 ],
             ),
             (

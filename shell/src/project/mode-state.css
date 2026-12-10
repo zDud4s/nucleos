@@ -1,0 +1,437 @@
+/**
+ * The Overview tab (`ModeState.tsx`): occupancy slots, branches, the Setup group.
+ *
+ * Moved out of `workspace.css` unchanged. Every rule is scoped to this tab's own `ws-` classes;
+ * the shared frame, card and row primitives stay in `pages/workspace.css`.
+ */
+
+/* An identifier — a branch, a path — in the mono face, and only that. */
+.ws-mono {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+/**
+ * The worktree slots, as one meter: a cell per slot, the taken ones filled and named, the free ones
+ * recessed. It was a row of 160px boxes, the free ones dashed — four frames to say "one of four".
+ */
+.ws-slots {
+  display: grid;
+  /* 4.5rem and not 7rem: a ceiling of four fits one row down to a narrow column instead of three
+     cells and an orphaned "free" beneath them. A taken cell's kind and number wrap inside it. */
+  grid-template-columns: repeat(auto-fit, minmax(4.5rem, 1fr));
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: hidden;
+  border-radius: var(--radius-xl);
+}
+
+.ws-slot {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-height: 2.75rem;
+  padding: var(--space-2) var(--space-4);
+  align-content: center;
+  flex-wrap: wrap;
+  background: var(--surface-raised);
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.ws-slot-free {
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-sunken);
+  color: var(--text-faint);
+}
+
+.ws-slot-door {
+  padding: 0;
+}
+
+.ws-slot-link {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  color: inherit;
+  text-decoration: none;
+}
+
+.ws-slot-link:hover {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
+.ws-slot-kind {
+  color: var(--text-muted);
+  text-transform: capitalize;
+}
+
+/*
+  A branch line is one row, left-aligned: name, standing, then the last subject taking what is left
+  and truncating, and the age at the far end. The shared line wraps, which on a narrow page set the
+  message on its own line under a centred name and left the rows ragged.
+*/
+.ui-rows-row.ws-branch-line {
+  flex-wrap: nowrap;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.ws-branch-name {
+  flex: 0 1 auto;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-branch-subject {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* One dense line per branch; the skeleton rows use the same height so nothing jumps on load. */
+.ws-page .ui-rows-row.ws-branch-line {
+  min-height: 2rem;
+  padding-block: var(--space-2);
+  gap: var(--space-2);
+}
+
+.ws-branch-skeleton {
+  padding-inline: var(--space-4);
+}
+
+/* The real rows arrive with a short fade instead of popping in. */
+.ws-fade-in {
+  animation: ws-fade-in 160ms ease-out;
+}
+
+@keyframes ws-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ws-fade-in {
+    animation: none;
+  }
+}
+
+/* A collapsed "Details" disclosure for the long explanation a Setup row used to carry as prose. */
+.ws-details > summary {
+  cursor: pointer;
+  width: fit-content;
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.ws-details > p {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+
+/* The way from the State readings to their trends; the bare anchor's colour, a quiet size. */
+.ws-trends-link {
+  font-size: var(--text-sm);
+}
+
+/**
+ * The Setup group: four sections, each one row. The section's own title becomes the row's label —
+ * full ink, the body size — and what it says sits on the trailing side.
+ */
+.ws-setup > .ui-section {
+  position: relative;
+  flex-flow: row wrap;
+  align-items: baseline;
+  column-gap: var(--space-3);
+  min-height: 3rem;
+  padding: var(--space-3) var(--space-4);
+}
+
+.ws-setup > .ui-section +.ui-section::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: var(--space-4);
+  right: 0;
+  height: 1px;
+  background: var(--border-row);
+}
+
+.ws-setup > .ui-section > .ui-section-title {
+  min-width: 7rem;
+  padding: 0;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-regular);
+  color: var(--text);
+}
+
+/* A row's one action sits at its trailing edge, where every grouped list keeps its control. */
+.ws-setup .ui-quiet-action {
+  margin-inline-start: auto;
+}
+
+.ws-setup > .ui-section > :not(.ui-section-title) {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+/*
+  Info icon rule: right after the label it explains, same line, centred. A quiet row's mark is
+  lifted out of the value and ordered straight after the title; the value follows it.
+*/
+.ws-setup > .ui-section > .ui-section-title {
+  order: 0;
+  min-width: 0;
+  flex: none;
+  width: 6.75rem;
+}
+
+/* Values share one start whether or not the row has a mark: the mark's slot is 1.25rem. */
+.ws-setup > .ui-section > :not(.ui-section-title):not(.ui-quiet),
+.ws-setup > .ui-section > .ui-quiet:not(:has(> .ui-quiet-anchor)) > p {
+  margin-inline-start: 1.25rem;
+}
+
+.ws-setup > .ui-section > .ui-quiet {
+  display: contents;
+}
+
+.ws-setup .ui-quiet > .ui-quiet-anchor {
+  order: 1;
+  flex: none;
+  align-self: center;
+  width: 1rem;
+  margin-inline-start: calc(var(--space-2) * -1);
+}
+
+.ws-setup .ui-quiet > p {
+  order: 2;
+  flex: 1 1 8rem;
+  min-width: 0;
+  margin: 0;
+}
+
+.ws-setup .ui-quiet > .ui-quiet-action {
+  order: 3;
+}
+
+/*
+  Rework (project page contract, DESIGN.md section 10). Occupancy and Branches keep their `Section`
+  semantics (aria-label, tests) but draw as the same card a `Panel` is: surface, border, a head with
+  a hairline, a padded body.
+*/
+.ws-state .ws-split-main > .ui-section {
+  gap: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.ws-state .ws-split-main > .ui-section > .ui-section-title {
+  margin: 0;
+  padding: var(--space-3) var(--space-5);
+  border-bottom: 1px solid var(--border-row);
+}
+
+.ws-state .ws-split-main > .ui-section > :not(.ui-section-title) {
+  padding: var(--space-4) var(--space-5);
+}
+
+/* Branch rows bleed to the card edge, hairline between, like `.ws-list`. */
+.ws-state .ws-split-main > .ui-section > .ws-fade-in {
+  gap: 0;
+  padding: 0;
+}
+
+.ws-state .ws-branch-line {
+  padding-inline: var(--space-5);
+  border-bottom: 1px solid var(--border-row);
+}
+
+.ws-state .ws-branch-line:last-child {
+  border-bottom: 0;
+}
+
+/* Slots: the meter sits inside the card, so square its outer rounding to the inner radius. */
+.ws-state .ws-slots {
+  border-radius: var(--radius-md);
+}
+
+/* Setup: title is a quiet group head; rows at the shared density, labels in the muted ink. */
+.ws-state .ws-setup {
+  overflow: visible;
+}
+
+.ws-state .ws-setup > .ui-section {
+  padding: var(--space-3) var(--space-5);
+}
+
+.ws-state .ws-setup > .ui-section > .ui-section-title {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.ws-state .ws-setup > .ui-section + .ui-section::before {
+  left: 0;
+}
+
+/* The trends link and the window age share the Readings head's trailing corner on one line. */
+.ws-state .ws-section-head > :last-child {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+}
+
+/* ===================================================================== round 2: structure ==== */
+
+/* Readings: the gate leads. It is the only reading with a verdict, so it gets the widest column and
+   a taller gauge; the other three share the rest at one size. */
+.ws-state .ws-metrics {
+  grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr));
+}
+
+.ws-state .ws-metrics .ui-stat {
+  min-height: 8.5rem;
+  justify-content: flex-start;
+}
+
+.ws-state .ws-metrics > :first-child .ui-stat-value {
+  font-size: var(--text-3xl, 2.25rem);
+}
+
+.ws-state .ws-metrics > :first-child [role="img"] {
+  height: 0.5rem;
+  margin-block: var(--space-1);
+}
+
+@media (max-width: 62rem) {
+  .ws-state .ws-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* The window age is a pill-quiet mono figure, the link a plain trailing action. */
+.ws-state .ws-section-head {
+  align-items: center;
+}
+
+/* The one concern: a door with a faint ground in the concern's tone. */
+.ws-state a.ws-lead-door {
+  background: color-mix(in srgb, var(--ws-lead-tone, transparent) 8%, var(--surface-raised));
+  padding-block: var(--space-4);
+}
+
+.ws-state .ws-lead-line::before {
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--ws-lead-tone, transparent) 22%, transparent);
+}
+
+/* Occupancy: a meter. The count reads first, mono; taken cells carry a tone edge, free ones sink. */
+.ws-state .ws-split-main .ws-foot {
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.ws-state .ws-slots {
+  gap: var(--space-2);
+  overflow: visible;
+  border-radius: 0;
+}
+
+.ws-state .ws-slot {
+  min-height: 3.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  background: color-mix(in srgb, var(--tone-active-fg) 8%, var(--surface-raised));
+}
+
+.ws-state .ws-slot-free {
+  border-style: dashed;
+  border-color: var(--border-row);
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--text-xs);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+}
+
+.ws-state .ws-slot-door {
+  overflow: hidden;
+}
+
+/* Branches: a name is the row's anchor; the standing and age recede. */
+.ws-state .ws-branch-line {
+  min-height: 2.5rem;
+}
+
+.ws-state .ws-branch-name {
+  font-weight: var(--weight-medium);
+}
+
+/* Setup: a card with the same head as Occupancy and Branches (the bare title floated above it). */
+.ws-state .ws-setup-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.ws-state .ws-setup-head {
+  margin: 0;
+  padding: var(--space-3) var(--space-5);
+  border-bottom: 1px solid var(--border-row);
+  font-family: var(--font-body);
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.ws-state .ws-setup-card > .ws-setup {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+/* "Not set up" is the normal state of most rows: quiet, so a row with a value stands out. */
+.ws-state .ws-setup .ui-quiet > p {
+  color: var(--text-faint);
+}
+
+.ws-state .ws-setup > .ui-section > .ui-section-title {
+  width: 6.75rem;
+}
+
+/* A row's one action drops under its value, flush left with it, not stranded at the far edge. */
+.ws-state .ws-setup .ui-quiet-action {
+  flex-basis: 100%;
+  margin-inline-start: calc(6.75rem + var(--space-3) + 1.25rem);
+}
+
+/* The proposed test map: code stays on its lines and scrolls, instead of wrapping mid-token. */
+.ws-state .ws-setup pre {
+  white-space: pre;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.ws-state .ws-setup > .ui-section {
+  padding: var(--space-3) var(--space-5);
+  min-height: 2.75rem;
+  column-gap: var(--space-2);
+}

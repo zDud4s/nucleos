@@ -11,8 +11,8 @@ use std::time::Duration;
 
 pub const DEFAULT_RETENTION: usize = 10;
 
-/// Automatic copies kept. Two weekly snapshots of a database that is hundreds of megabytes is the
-/// ceiling the owner chose (2026-10-19); the manual copies are never counted against it.
+/// Automatic copies kept: two weekly snapshots of a database that is hundreds of megabytes. Manual
+/// copies are never counted against it.
 pub const AUTO_RETENTION: usize = 2;
 
 /// How long the newest automatic copy stays good before the maintenance loop takes another.
@@ -171,14 +171,66 @@ fn newest_auto_backup_at(db_path: &Path) -> Result<Option<DateTime<Utc>>, Backup
         .map(|taken| taken.and_utc()))
 }
 
+/// Removes what an interrupted automatic copy left behind: an `auto-nucleos-*.db` with its
+/// `-journal` beside it (both go), and an `auto-*.db-journal` with no database. Left alone, the
+/// half-written file passes for a fresh backup and pushes a good one out through retention.
+///
+/// A journal also sits beside a copy that is still being written, so this must only run before an
+/// automatic copy starts, from the one caller that starts them. Manual copies, pre-compaction
+/// copies and whatever a restore marker names are never touched.
+fn remove_interrupted_auto_backups(db_path: &Path) -> Result<(), BackupError> {
+    let directory = backup_dir(db_path)?;
+    if !directory.exists() {
+        return Ok(());
+    }
+    let mut protected = HashSet::new();
+    for marker in [pending_marker_path(db_path), safety_marker_path(db_path)] {
+        if marker.exists() {
+            let recorded = PathBuf::from(fs::read_to_string(marker)?);
+            protected.extend(recorded.file_name().map(|name| name.to_os_string()));
+        }
+    }
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let journal = entry.file_name().to_string_lossy().into_owned();
+        let Some(name) = journal.strip_suffix("-journal") else {
+            continue;
+        };
+        if !name.starts_with(AUTO_PREFIX)
+            || !name.ends_with(".db")
+            || protected.contains(std::ffi::OsStr::new(name))
+        {
+            continue;
+        }
+        let copy = directory.join(name);
+        if copy.exists() {
+            if split_name(name).is_err() {
+                continue;
+            }
+            // The copy first: if this fails, the journal still marks it as interrupted.
+            fs::remove_file(&copy)?;
+            tracing::warn!(%name, "backup: removed an interrupted automatic copy");
+        }
+        remove_if_exists(&entry.path())?;
+        tracing::warn!(name = %journal, "backup: removed a leftover journal");
+    }
+    Ok(())
+}
+
 /// Takes an automatic copy when [`auto_backup_due`] says so, and returns it; `None` means the
 /// newest one is still fresh. The age comes from the file name, so it survives a daemon restart.
+///
+/// Leftovers of interrupted automatic copies are removed first, so calls must not overlap.
 pub async fn take_auto_backup_if_due(
     pool: &SqlitePool,
     retention: usize,
     now: DateTime<Utc>,
 ) -> Result<Option<BackupInfo>, BackupError> {
     let db_path = database_path(pool).await?;
+    remove_interrupted_auto_backups(&db_path)?;
     let last = newest_auto_backup_at(&db_path)?;
     if !auto_backup_due(last, now) {
         return Ok(None);
@@ -292,11 +344,9 @@ pub struct Compacted {
 }
 
 /// How many times the database (plus its WAL) must fit in the free space before a compaction is
-/// tried. The database is in WAL mode, so `VACUUM` writes the rebuilt database through the `-wal`
-/// file (up to about one more database) and builds it in a temp database in SQLite's temp
-/// directory. The factor covers, on the database's own volume, the database itself, the
-/// `pre-compact` copy and that WAL. The owner's 440 MB database wants ~1.3 GB free, which is what
-/// keeps a full disk from being the thing a "reclaim space" button causes.
+/// tried. `VACUUM` writes the rebuilt database through the `-wal` file and builds it in a temp
+/// database in SQLite's temp directory; the factor covers, on the database's own volume, the
+/// database, the `pre-compact` copy and that WAL, so a "reclaim space" button cannot fill the disk.
 const COMPACTION_ROOM_FACTOR: u64 = 3;
 
 /// Safety copies taken by [`apply_pending_compaction`]. The name deliberately does not parse as a
@@ -1169,6 +1219,55 @@ mod tests {
             .await
             .unwrap();
         assert!(taken.is_some());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_auto_copy_is_removed_and_not_counted_as_fresh() {
+        let db = TempDb::new().await;
+        let backups = db.path().join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let now = Utc::now();
+        let name = format!("auto-nucleos-{}-0000.db", now.format("%Y%m%dT%H%M%S%.9fZ"));
+        let partial = backups.join(&name);
+        let journal = backups.join(format!("{name}-journal"));
+        let orphan = backups.join("auto-nucleos-19700101T000000.000000000Z-0000.db-journal");
+        for path in [&partial, &journal, &orphan] {
+            fs::write(path, b"partial").unwrap();
+        }
+
+        let taken = take_auto_backup_if_due(&db.pool, AUTO_RETENTION, now)
+            .await
+            .unwrap()
+            .expect("the interrupted copy is not a fresh one");
+
+        assert!(!partial.exists() && !journal.exists() && !orphan.exists());
+        assert_eq!(listed_names(&db.pool).await, vec![taken.name]);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_leaves_manual_pre_compact_and_pending_restore_copies() {
+        let db = TempDb::new().await;
+        let db_path = db.path().join("nucleos.db");
+        let staged = take_auto_backup(&db.pool, 5).await.unwrap();
+        stage_restore(&db.pool, &staged.name).await.unwrap();
+        let manual = take_backup(&db.pool, 5).await.unwrap();
+        let backups = db.path().join("backups");
+        let pre_compact = format!("{PRE_COMPACT_PREFIX}19700101T000000.000000000Z.db");
+        fs::write(backups.join(&pre_compact), b"old").unwrap();
+        let mut kept = Vec::new();
+        for name in [&staged.name, &manual.name, &pre_compact] {
+            let journal = backups.join(format!("{name}-journal"));
+            fs::write(&journal, b"journal").unwrap();
+            kept.extend([backups.join(name), journal]);
+        }
+
+        remove_interrupted_auto_backups(&db_path).unwrap();
+
+        for path in kept {
+            assert!(path.exists(), "{} must be left alone", path.display());
+        }
         db.close().await;
     }
 

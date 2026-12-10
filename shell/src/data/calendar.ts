@@ -19,11 +19,10 @@ import { POLL } from "./poll";
  * SURVIVES a move) and the UTC instant it currently resolves to (`starts_at`
  * / `ends_at`), and the two are never the same field doing two jobs.
  *
- * **`GET /calendar/config` carries no DST field** — design §6.14 assumed
- * otherwise. The short/long-day badge is computed locally instead, which is
- * exactly why `lib/calendar-grid.ts` exports `dayBounds` and `hoursInSpan`:
- * a day whose local span is 23 or 25 hours, not 24, is the short or long one.
- * {@link dayHours} is the one place that arithmetic happens.
+ * **`GET /calendar/config` carries no DST field.** The short/long-day badge is computed locally
+ * (`lib/calendar-grid.ts` exports `dayBounds` and `hoursInSpan`): a day whose local span is 23 or
+ * 25 hours, not 24, is the short or long one. {@link dayHours} is the one place that arithmetic
+ * happens.
  */
 
 /** One expanded occurrence, exactly as `GET /calendar/events` serialises it. */
@@ -31,7 +30,7 @@ export interface EventOccurrence {
   /** The SERIES id — there is no separate occurrence id. */
   event_id: number;
   title: string;
-  /** "human" | "proposal" — an approved calendar-event proposal gets its own style per §6.14. */
+  /** "human" | "proposal" — an approved calendar-event proposal gets its own style. */
   source: string;
   /**
    * The ORIGINAL local start, `"YYYY-MM-DDTHH:MM:SS"`. Identifies the
@@ -87,11 +86,8 @@ export function useCalendarEvents(from: string, to: string) {
 /**
  * Whether this machine currently reads as busy.
  *
- * `POLL.slow`, alongside the events, because design §6.14 pairs the two at
- * 30 s. This ran at `POLL.fast` (3 s) — ten times the cadence the design asked
- * for, and quietly doing a second job: the page's `now` was a bare `new Date()`
- * at render, so this poll was what advanced the clock. `useMinuteClock` owns
- * that now, which is what made slowing this down safe rather than a regression.
+ * `POLL.slow`, alongside the events (30 s). The page's clock is owned by `useMinuteClock`, not by
+ * this poll.
  */
 export function useBusy() {
   return useQuery({
@@ -104,12 +100,9 @@ export function useBusy() {
 /**
  * The calendar's own configuration. Read-only from this page.
  *
- * **No `refetchInterval`** — design §6.14 says config is read once, and working
- * hours do not change while a window is open. It polled at 30 s, which is how
- * one route came to be read twice a minute under two cache keys: `data/system.ts`
- * declared a second `useCalendarConfig` for the System page, against the same
- * `/calendar/config`, with a different key and no poll. It re-exports this one
- * now, so there is a single entry again.
+ * **No `refetchInterval`**: config is read once, and working hours do not change while a window is
+ * open. `data/system.ts` re-exports this hook, so there is a single cache entry for
+ * `/calendar/config`.
  */
 export function useCalendarConfig() {
   return useQuery({
@@ -247,7 +240,7 @@ export interface DayHours {
  * The short/long-day fact for one local day, computed rather than asked for
  * — see this module's header for why `GET /calendar/config` cannot answer
  * this. Built on `dayBounds`/`hoursInSpan` from `lib/calendar-grid.ts`,
- * which are read-only and untouched by this slice.
+ * which are read-only.
  */
 export function dayHours(day: Date): DayHours {
   const [start, end] = dayBounds(day);

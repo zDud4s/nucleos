@@ -7,11 +7,11 @@ import { describe, expect, it } from "vitest";
  * A `<Field label=...>` names its control with the visible label. An `aria-label` on the child
  * says a second, possibly different name, so the screen reader and the eye disagree. This catches
  * the child of a `Field` carrying one. The allowlist is a ratchet: unlisted files fail, and a
- * listed file that no longer violates fails too, so it can only shrink (emptied in W3).
+ * listed file that no longer violates fails too, so it can only shrink.
  */
 const shellSource = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-/** Files that violate today. Each is removed by the W3 page batch that drops the aria-label. */
+/** Files that violate today; each is removed once it drops the aria-label. */
 const ALLOWED = new Set<string>();
 
 /** Source of every `<Field ...>...</Field>` block that has a `label` attribute, with its line. */

@@ -2,11 +2,9 @@
 
 // Package cdptest is a fake browser that speaks CDP over a real socket.
 //
-// It exists so the driver can be tested without Chrome, for the reason `search.Fake` exists in the
-// web sidecar: a browser pillar that needs a browser to be tested is a browser pillar that is not
-// tested. It is a real listener and a real WebSocket, not a mock of the transport — the ordering
-// this package is used to assert (the fence before the navigation) is only meaningful if the
-// messages actually go over a wire in the order the driver sent them.
+// It exists so the driver can be tested without Chrome. It is a real listener and a real WebSocket,
+// not a mock of the transport: the ordering this package asserts (the fence before the navigation)
+// is only meaningful if the messages go over a wire in the order the driver sent them.
 package cdptest
 
 import (
@@ -30,7 +28,7 @@ type Call struct {
 }
 
 // Handler answers a command. Returning an error makes the browser reply with a CDP protocol error,
-// which is how a test simulates "Fetch.enable is not available" — the case spec §6.2a turns into a
+// which is how a test simulates "Fetch.enable is not available" — the case that must turn into a
 // refusal to navigate.
 type Handler func(call Call) (any, error)
 
@@ -210,10 +208,8 @@ func (b *Browser) serve(conn net.Conn) {
 		}
 		writeFrame(conn, encoded)
 
-		// A real browser finishes loading, and the driver now waits to be told so. A fake that
-		// answered `Page.navigate` and then went silent would model a page that never arrives — so
-		// every test that opens anything would sit out the readiness deadline, and the suite would
-		// be measuring a timeout instead of the driver.
+		// A real browser finishes loading, and the driver waits to be told so; a fake that went
+		// silent after `Page.navigate` would make every test sit out the readiness deadline.
 		if incoming.Method == "Page.navigate" && reply["error"] == nil && !b.NoAutoLoad {
 			b.Emit(incoming.SessionID, "Page.loadEventFired", map[string]any{})
 			b.Emit(incoming.SessionID, "Page.lifecycleEvent", map[string]any{"name": "networkAlmostIdle"})

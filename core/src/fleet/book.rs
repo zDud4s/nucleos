@@ -190,8 +190,8 @@ impl Book {
         }
     }
 
-    /// The status reads to perform once the native reads of a pass are applied (contract
-    /// amendment 1): finished nodes in the view that a daemon run launched but whose lines come
+    /// The status reads to perform once the native reads of a pass are applied:
+    /// finished nodes in the view that a daemon run launched but whose lines come
     /// from a native adapter. The adapter cannot know how the run ended, so the hub asks the
     /// daemon source (`ReadJob.source` is its registry index) for its last line, from the start,
     /// and hands the answer to `apply_error`. Each death is asked once; a node whose closing
@@ -558,7 +558,7 @@ impl Book {
     }
 }
 
-/// Fills a node's `ended_at` (contract amendment 3) and clears it for a live node. The hub's own
+/// Fills a node's `ended_at` and clears it for a live node. The hub's own
 /// observation wins over the sighting's: a node the book saw live gets `now` when it first sees it
 /// dead. Already dead in the book: the first stamp stays. Met dead: the sighting's, else last activity.
 fn settle_end(incoming: &mut FusedNode, previous: Option<&FleetNode>, now: Timestamp) {
@@ -1422,7 +1422,7 @@ mod tests {
 
     #[test]
     fn a_finished_run_gets_its_error_line_once_after_the_native_closing_line() {
-        // Contract amendment 1 / spec §11: failed, cancelled and timed-out runs end `Done` + Error.
+        // Failed, cancelled and timed-out runs end `Done` + Error.
         let mut book = Book::new(BTreeSet::new());
         book.apply_fusion(vec![native_with_run(NodeState::Busy)], at(1));
         book.read_jobs(ReadWhich::Pending);

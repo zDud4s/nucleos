@@ -60,10 +60,9 @@ describe("Home", () => {
     expect(within(spend).getByText(/\$1\.42/)).toBeDefined();
     expect(spend.getAttribute("href")).toBe("/system");
 
-    // Four cards now plus the spend meter row (not an article): "Subsystems healthy" is
+    // Four cards plus the spend meter row (not an article): "Subsystems healthy" is
     // System's own headline, on the first screen because that is where somebody finds out
-    // a subsystem is down. The readings of §6.1 are still all there and still say what §6.1
-    // says they say.
+    // a subsystem is down.
     expect(screen.getAllByRole("article")).toHaveLength(4);
   });
 

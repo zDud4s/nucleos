@@ -1,0 +1,242 @@
+{
+ "format": "uml-editor",
+ "version": 1,
+ "current": "arch",
+ "diagrams": [
+  {
+   "id": "arch",
+   "name": "Architecture",
+   "nodes": [
+    {
+     "id": "shell",
+     "type": "component",
+     "x": 192.0,
+     "y": 0,
+     "w": 336,
+     "h": 76,
+     "text": "<<component>>\nshell/  Tauri v2 + React\nthin client, holds no state",
+     "fill": "#d9ecff"
+    },
+    {
+     "id": "core",
+     "type": "component",
+     "x": 192.0,
+     "y": 140,
+     "w": 336,
+     "h": 84,
+     "text": "<<component>>\ncore/  nucleos-core (Rust)\nscheduler, runs, classifier, git queue",
+     "fill": "#fdf3c4"
+    },
+    {
+     "id": "db",
+     "type": "database",
+     "x": 640,
+     "y": 140,
+     "w": 80,
+     "h": 84,
+     "text": "SQLite",
+     "fill": "#eceff3"
+    },
+    {
+     "id": "runner",
+     "type": "package",
+     "x": 0,
+     "y": 304,
+     "w": 232,
+     "h": 212,
+     "text": "agent runners\none per run, own worktree"
+    },
+    {
+     "id": "side",
+     "type": "package",
+     "x": 272,
+     "y": 304,
+     "w": 448,
+     "h": 212,
+     "text": "sidecars/  Go\none process per integration"
+    },
+    {
+     "id": "cc",
+     "type": "component",
+     "x": 16,
+     "y": 356,
+     "w": 200,
+     "h": 40,
+     "text": "Claude Code",
+     "fill": "#dff3e2"
+    },
+    {
+     "id": "cx",
+     "type": "component",
+     "x": 16,
+     "y": 408,
+     "w": 200,
+     "h": 40,
+     "text": "Codex",
+     "fill": "#dff3e2"
+    },
+    {
+     "id": "ol",
+     "type": "component",
+     "x": 16,
+     "y": 460,
+     "w": 200,
+     "h": 40,
+     "text": "local\nOllama",
+     "fill": "#dff3e2"
+    },
+    {
+     "id": "s0",
+     "type": "component",
+     "x": 288,
+     "y": 356,
+     "w": 200,
+     "h": 40,
+     "text": "email",
+     "fill": "#ece4fb"
+    },
+    {
+     "id": "s1",
+     "type": "component",
+     "x": 504,
+     "y": 356,
+     "w": 200,
+     "h": 40,
+     "text": "web",
+     "fill": "#ece4fb"
+    },
+    {
+     "id": "s2",
+     "type": "component",
+     "x": 288,
+     "y": 408,
+     "w": 200,
+     "h": 40,
+     "text": "browser",
+     "fill": "#ece4fb"
+    },
+    {
+     "id": "s3",
+     "type": "component",
+     "x": 504,
+     "y": 408,
+     "w": 200,
+     "h": 40,
+     "text": "quota",
+     "fill": "#ece4fb"
+    },
+    {
+     "id": "s4",
+     "type": "component",
+     "x": 288,
+     "y": 460,
+     "w": 200,
+     "h": 40,
+     "text": "remote",
+     "fill": "#ece4fb"
+    },
+    {
+     "id": "s5",
+     "type": "component",
+     "x": 504,
+     "y": 460,
+     "w": 200,
+     "h": 40,
+     "text": "telegram\nchannel adapter",
+     "fill": "#ece4fb"
+    }
+   ],
+   "edges": [
+    {
+     "id": "e1",
+     "type": "arrow",
+     "from": "shell",
+     "to": "core",
+     "fa": {
+      "fx": 0.5,
+      "fy": 0.5
+     },
+     "ta": {
+      "fx": 0.5,
+      "fy": 0.5
+     },
+     "route": "straight",
+     "label": "HTTP + WebSocket · localhost · bearer token"
+    },
+    {
+     "id": "e2",
+     "type": "arrow",
+     "from": "core",
+     "to": "db",
+     "fa": {
+      "fx": 0.5,
+      "fy": 0.5
+     },
+     "ta": {
+      "fx": 0.5,
+      "fy": 0.5
+     },
+     "route": "straight",
+     "label": "sole writer"
+    },
+    {
+     "id": "e3",
+     "type": "arrow",
+     "from": "core",
+     "to": "runner",
+     "fa": {
+      "fx": 0.5,
+      "fy": 0.5
+     },
+     "ta": {
+      "fx": 0.5,
+      "fy": 0.5
+     },
+     "route": "ortho",
+     "label": "spawns",
+     "pts": [
+      [
+       360.0,
+       256
+      ],
+      [
+       116.0,
+       256
+      ]
+     ]
+    },
+    {
+     "id": "e4",
+     "type": "arrow",
+     "from": "core",
+     "to": "side",
+     "fa": {
+      "fx": 0.5,
+      "fy": 0.5
+     },
+     "ta": {
+      "fx": 0.5,
+      "fy": 0.5
+     },
+     "route": "ortho",
+     "label": "supervises",
+     "pts": [
+      [
+       360.0,
+       256
+      ],
+      [
+       496.0,
+       256
+      ]
+     ]
+    }
+   ],
+   "view": {
+    "x": 60,
+    "y": 40,
+    "k": 1
+   }
+  }
+ ]
+}

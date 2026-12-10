@@ -564,7 +564,7 @@ mod tests {
         }
     }
 
-    /// The 2026-11-10 audit of the foundation spec: every criterion in doubt and verify not green.
+    /// The audit of the foundation spec: every criterion in doubt and verify not green.
     /// That is not a miss a tree could fix, so it is inconclusive, never NotDone.
     #[test]
     fn only_doubts_and_verify_not_green_is_inconclusive() {

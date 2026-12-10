@@ -31,8 +31,7 @@ const twoGroups = (() => {
 
 describe("what a community is called", () => {
   it("carries its side when the project has more than one", () => {
-    // `transcription`, `transcription (2)`: nothing said which was the core's and which the
-    // shell's, so every numbered row had to be opened to find out.
+    // Bare `transcription`, `transcription (2)` would not say which side each row is on.
     const modules = ["core/src/job.rs", "core/src/run.rs", "shell/src/job.ts", "shell/src/run.ts"].map(mod);
     const matrix = buildCommunities(modules, [
       link("core/src/run.rs", "core/src/job.rs"),

@@ -29,7 +29,7 @@ type Account struct {
 }
 
 // Format renders an Account without its token under every fmt verb (%v, %+v, %#v, %s), so a stray
-// log line or error cannot leak it. The directory stays, as before.
+// log line or error cannot leak it. The directory stays.
 func (a Account) Format(f fmt.State, _ rune) {
 	redacted := ""
 	if a.Token != "" {
@@ -54,7 +54,7 @@ const maxAccountsBody = 1 << 20
 
 // validate rejects a list the sidecar cannot act on, before any of it is applied. An engine this
 // sidecar has no reader for is NOT an error here: it is read as Unmeasured, because the pool may
-// grow engines faster than this process, and "no source" is an honest answer (design R4).
+// grow engines faster than this process, and "no source" is an honest answer.
 func validate(accounts []Account) error {
 	seen := make(map[string]bool, len(accounts))
 	for i, a := range accounts {
