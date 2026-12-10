@@ -305,11 +305,11 @@ async fn find_or_open_node(
     pointers: &[String],
     kind: Kind,
     parent_waits_for_it: bool,
-) -> Result<(String, bool), Refusal> {
+) -> Result<(String, bool, Vec<crate::context_fit::learn::Suggestion>), Refusal> {
     let lock = job_lock(job_id);
     let _guard = lock.lock().await;
     if let Some(found) = existing_node(state, caller, name).await? {
-        return Ok((found, true));
+        return Ok((found, true, Vec::new()));
     }
     check_tree_budget(state, root_id).await?;
     let limits = NodeLimits::load(Some(FsPath::new(project_root)));
@@ -321,9 +321,9 @@ async fn find_or_open_node(
         parent_may_be_blocked: parent_waits_for_it,
         ..work_nodes::OpenLinks::default()
     };
-    // Same rule as `POST /nodes`: learned pointers join only when the pointer pair is live, and
-    // never touch `owned_paths`.
-    let pointers =
+    // Same rule as `POST /nodes`: the learned changes apply only when the pointer pair is live,
+    // and never touch `owned_paths`.
+    let learned =
         crate::context_fit::learn::with_learned(&state.pool, paths, pointers.to_vec()).await;
     let opened = work_nodes::open_linked(
         &state.pool,
@@ -335,7 +335,7 @@ async fn find_or_open_node(
             title: name.to_owned(),
             goal: goal.to_owned(),
             owned_paths: paths.to_vec(),
-            pointers,
+            pointers: learned.pointers,
             ..OpenArgs::default()
         },
         links,
@@ -343,7 +343,7 @@ async fn find_or_open_node(
     .await
     .map_err(node_refusal)?;
     report_soft(state, root_id).await;
-    Ok((opened.id, false))
+    Ok((opened.id, false, learned.suggestions))
 }
 
 /// Whether the launch `(node, key)` already holds a run id.
@@ -1043,6 +1043,7 @@ async fn start_branch(
     let worktree = worktree.unwrap_or_else(|| job.manifest.project_root.clone());
 
     // 3. The node: the one the branch is bound to, else the one an earlier call made, else a new one.
+    let mut suggestions = Vec::new();
     let node_id = match &branch.node_id {
         Some(bound) => bound.clone(),
         None => {
@@ -1067,8 +1068,9 @@ async fn start_branch(
             if opened.is_err() {
                 mark_refused(&state, &id, &name).await;
             }
-            let (node_id, found) = opened?;
+            let (node_id, found, learned) = opened?;
             replayed &= found;
+            suggestions = learned;
             node_id
         }
     };
@@ -1099,6 +1101,12 @@ async fn start_branch(
     } else {
         prompt
     };
+    // The agent has no `node.md`: the pointers stored on its node reach it in the prompt.
+    let pointers = work_nodes::get(&state.pool, &node_id)
+        .await
+        .map_err(node_refusal)?
+        .pointers;
+    let prompt = crate::context_fit::learn::with_pointer_list(&prompt, &pointers);
     let launched = launch_recovering(
         &state,
         &node_id,
@@ -1109,6 +1117,8 @@ async fn start_branch(
         LAUNCH_MODE,
     )
     .await;
+    // What the caller (the planner) is told about the node's pointers, started or queued.
+    let learned = json!({"pointers": pointers, "pointer_suggestions": suggestions});
     let run_id = match launched {
         Ok(run_id) => run_id,
         // No room to run it right now. The branch and its node stay, and the start is queued like
@@ -1129,6 +1139,7 @@ async fn start_branch(
             if account {
                 queued.0["capacity"] = json!(false);
             }
+            queued.0 = with_shape(queued.0, &learned);
             return Ok(queued);
         }
         Err(error) => return Err(run_refusal(error)),
@@ -1137,7 +1148,7 @@ async fn start_branch(
         super::journal_facts::branch_started(&state.pool, &id, &name, &node_id, &goal).await;
     }
 
-    Ok(Json(with_shape(
+    let started = with_shape(
         json!({
             "branch": name,
             "node_id": node_id,
@@ -1146,7 +1157,8 @@ async fn start_branch(
             "replayed": replayed,
         }),
         &shape_json,
-    )))
+    );
+    Ok(Json(with_shape(started, &learned)))
 }
 
 /// `response` with the `kind`, `depth`, `parent` and `degraded` of the start added.
@@ -1361,6 +1373,26 @@ mod tests {
         };
         assert_eq!(stored(&response).await, r#"["core/p/a.rs","core/p/b.rs"]"#);
         assert_eq!(stored(&plain).await, "[]");
+    }
+
+    /// The branch's agent has no `node.md`, so its prompt is where the pointers reach it, and the
+    /// answer is where the planner that opened it sees them.
+    #[tokio::test]
+    async fn branch_start_puts_the_pointers_in_the_prompt_and_in_the_answer() {
+        let (state, app, caller, _repo) = tree().await;
+        let pointed = with(body(&caller), "pointers", json!(["docs/a.md"]));
+
+        let (status, response) = post(&app, &uri(), pointed).await;
+
+        assert_eq!(status, StatusCode::OK, "{response:?}");
+        assert_eq!(response["pointers"], json!(["docs/a.md"]));
+        assert_eq!(response["pointer_suggestions"], json!([]));
+        let prompt: String = sqlx::query_scalar("SELECT prompt FROM runs WHERE id = ?")
+            .bind(response["run_id"].as_i64().unwrap())
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert!(prompt.contains("## Pointers\n- docs/a.md\n"), "{prompt}");
     }
 
     /// A docs branch works in the main checkout with no worktree, and its write guard lives in the
