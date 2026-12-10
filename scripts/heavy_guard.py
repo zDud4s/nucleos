@@ -116,13 +116,6 @@ def _tokens(segment, posix):
     return _load_classify().shell_tokens(segment, posix)
 
 
-def _wait_max(tool_input):
-    t = tool_input.get("timeout")
-    if isinstance(t, bool) or not isinstance(t, (int, float)):
-        return 90
-    return max(30, int(t / 1000) - 30)
-
-
 def _deny(reason):
     return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
@@ -216,8 +209,6 @@ def decide(payload, main, broker_ok, py):
             rest = f"{v.run_with} {rest}"
         envelope = f"{env} " if env else ""
         opts = f"--prio {prio} --agent {agent}"
-        if subagent:
-            opts += f" --wait-max {_wait_max(tool_input)}"
         call = f"{broker} {opts} -- {rest}"
         # No `& ` call operator: a bare program path runs in PowerShell, and the
         # operator would make the program name non-literal for worktree isolation.
@@ -226,6 +217,9 @@ def decide(payload, main, broker_ok, py):
     parts.append(command[pos:])
     updated = dict(tool_input)
     updated["command"] = "".join(parts)
+    if subagent:
+        # A queued wait is unbounded: in the background it never hits the tool timeout.
+        updated["run_in_background"] = True
     return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "updatedInput": updated,

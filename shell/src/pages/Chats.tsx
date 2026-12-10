@@ -5624,7 +5624,7 @@ function MarkNote({ mark }: { mark: Mark }) {
 
 /* -------------------------------------------------------------- composer -- */
 
-const MESSAGE_SENTENCES: Record<string, string> = {
+export const MESSAGE_SENTENCES: Record<string, string> = {
   turn_in_progress:
     "this conversation already has a turn in flight. It clears on its own once that turn answers",
   kill_switch:

@@ -1,11 +1,12 @@
 //! Deferred notification delivery: the one module that knows a feed row IS a notification.
 //!
-//! The Telegram sidecar forwards new `feed` entries, so DEFERRING a notification means **not
-//! writing the feed row yet**: this module is the feed's waiting room, not a second channel.
+//! The channel hub (`channels::routing`) announces new `feed` rows by cursor and has no queue of
+//! its own, so DEFERRING a notification means **not writing the feed row yet**: this module is the
+//! feed's waiting room, not a second channel.
 //!
-//! `notify_policy.rs` answers WHETHER a kind is wanted at all (in the sidecar, and in
-//! `channels::routing` for the primary channel); this module answers WHEN a wanted one is written,
-//! for every channel at once. The selection deliberately stays out of this module.
+//! `channels::routing` answers WHETHER a kind is wanted at all, per channel (`notify_policy` merged
+//! with `channel_notify_policy` overrides; never in a sidecar); this module answers WHEN a wanted
+//! one is written, for every channel at once. The selection deliberately stays out of this module.
 //!
 //! `feed.rs` is purely observational and `calendar.rs` knows nothing about notifications; this
 //! module is the only place the two meet.
@@ -227,6 +228,63 @@ mod tests {
         );
     }
 
+    /// The retry half of "one row that fails": the row left behind is not abandoned, the next tick
+    /// delivers it once whatever refused it is gone. The cursor is the row's state, not memory.
+    #[tokio::test]
+    async fn a_failed_delivery_goes_out_on_the_next_flush() {
+        let pool = test_pool().await;
+        book_around_now(&pool).await;
+        deliver_or_defer(&pool, "email_urgent", "poison")
+            .await
+            .expect("the hold to succeed");
+        sqlx::query(
+            "CREATE TRIGGER refuse_poison BEFORE INSERT ON feed
+             WHEN NEW.summary = 'poison' BEGIN SELECT RAISE(ABORT, 'poison'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM calendar_events")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(flush_due(&pool).await.expect("the first flush"), 0);
+        assert_eq!(undelivered_count(&pool).await, 1);
+
+        sqlx::query("DROP TRIGGER refuse_poison")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(flush_due(&pool).await.expect("the retry"), 1);
+        assert_eq!(feed_count(&pool).await, 1);
+        assert_eq!(undelivered_count(&pool).await, 0);
+    }
+
+    /// D13 seen from the caller: a calendar that cannot be read answers "free", so the notification
+    /// is written now instead of being held behind a busy check that will never succeed.
+    #[tokio::test]
+    async fn an_unreadable_calendar_still_delivers_the_notification() {
+        let pool = test_pool().await;
+        sqlx::query("DROP TABLE calendar_exceptions")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE calendar_events")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let delivered = deliver_or_defer(&pool, "email_urgent", "the roof is on fire")
+            .await
+            .expect("the write to succeed");
+
+        assert!(delivered, "a read error must notify, never hold");
+        assert_eq!(feed_count(&pool).await, 1);
+        assert_eq!(undelivered_count(&pool).await, 0);
+    }
+
     #[tokio::test]
     async fn a_free_calendar_writes_the_feed_row_immediately() {
         let pool = test_pool().await;
@@ -250,11 +308,7 @@ mod tests {
             .expect("the write to succeed");
 
         assert!(!delivered);
-        assert_eq!(
-            feed_count(&pool).await,
-            0,
-            "nothing reaches the sidecar yet"
-        );
+        assert_eq!(feed_count(&pool).await, 0, "nothing reaches a channel yet");
         assert_eq!(undelivered_count(&pool).await, 1);
     }
 

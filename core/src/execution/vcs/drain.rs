@@ -546,12 +546,15 @@ pub(super) fn parked_push_may_proceed(
     other_green && !gate_still_on_it
 }
 
+/// One `awaiting_gate` row: `(project_id, output_tail, op, args)`.
+type ParkedRow = (String, Option<String>, String, String);
+
 /// Releases parked pushes whose wake was missed (a restart, a failed release, a lost race): for each
 /// project with `awaiting_gate` rows, one state load, and a release only when
 /// [`parked_push_may_proceed`] holds for some parked row. Not unconditional, because a re-park
 /// writes a feed line each time. Returns how many rows it requeued.
 pub async fn sweep_awaiting_gate(pool: &sqlx::SqlitePool) -> u64 {
-    let parked: Vec<(String, Option<String>, String, String)> = match sqlx::query_as(
+    let parked: Vec<ParkedRow> = match sqlx::query_as(
         "SELECT project_id, output_tail, op, args FROM vcs_requests WHERE status = 'awaiting_gate'",
     )
     .fetch_all(pool)

@@ -286,7 +286,7 @@ fn clip(text: &str, max: usize) -> String {
 pub async fn scan(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<usize> {
     let mut written = 0;
     let finished: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM tree_jobs WHERE state = ? ORDER BY updated_at DESC LIMIT 50",
+        "SELECT id FROM tree_jobs WHERE state = ? ORDER BY updated_at DESC, id DESC LIMIT 50",
     )
     .bind(JOB_TERMINAL_STATE)
     .fetch_all(pool)
@@ -321,7 +321,7 @@ pub async fn scan(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<usize> 
         "SELECT d.id, d.tree_id, d.node_id, d.question, d.at FROM decisions d
            JOIN tree_jobs t ON t.id = d.tree_id
           WHERE d.status = ? AND t.state != ?
-          ORDER BY d.at DESC LIMIT 50",
+          ORDER BY d.at DESC, d.id DESC LIMIT 50",
     )
     .bind(STATUS_OPEN)
     .bind(JOB_TERMINAL_STATE)
@@ -493,16 +493,41 @@ pub async fn deliver_pending(state: &AppState) {
             }
             Delivery::Retry(reason) | Delivery::Fail(reason) => {
                 tracing::warn!(tree = %tree_id, session, %reason, "could not wake the launching session");
-                let summary =
-                    format!("could not wake session {session} about tree {tree_id}: {reason}");
-                let _ =
-                    crate::feed::append(pool, None, FAILED_FEED_KIND, &summary, None, None).await;
+                let (summary, project) = failed_line(pool, &tree_id).await;
+                let _ = crate::feed::append(
+                    pool,
+                    project.as_deref(),
+                    FAILED_FEED_KIND,
+                    &summary,
+                    None,
+                    None,
+                )
+                .await;
                 settle_row(pool, id, ST_FAILED, Some(&reason), true, "").await
             }
         };
         if let Err(error) = written {
             tracing::warn!(%error, id, "could not record a session wake's outcome");
         }
+    }
+}
+
+/// The feed line of a wake given up, and its project: the tree by name, never the session id or
+/// the tree id (the reason and the ids stay on the `session_wakes` row). The `{name}: ` lead is
+/// what the app groups a tree's lines by.
+async fn failed_line(pool: &sqlx::SqlitePool, tree_id: &str) -> (String, Option<String>) {
+    match store::load(pool, tree_id).await {
+        Ok(Some(job)) => (
+            format!(
+                "{}: could not wake the session that launched the tree",
+                store::short_name(pool, &job).await
+            ),
+            job.project_id,
+        ),
+        _ => (
+            "could not wake the session that launched a tree".to_owned(),
+            None,
+        ),
     }
 }
 

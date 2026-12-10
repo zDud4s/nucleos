@@ -14,6 +14,7 @@ pub struct Decision {
 
 mod approvable;
 mod approval;
+mod approved_scripts;
 mod area;
 mod culprit;
 mod grammar;
@@ -40,7 +41,7 @@ use self::verify_client::*;
 use self::write_guards::*;
 pub use self::write_guards::{heavy_wrapper_arguments, path_has_suffix, split_first_token};
 
-pub const CLASSIFIER_VERSION: u32 = 26;
+pub const CLASSIFIER_VERSION: u32 = 27;
 
 /// Tools that change nothing outside the session: they bring information in, or move the agent's own
 /// bookkeeping.
@@ -878,6 +879,8 @@ fn classify_shell_command(
     let mut declared = false;
     let mut cd_elsewhere: Option<(String, String)> = None;
     let mut after_cd_reads = 0usize;
+    // Whether an earlier `cd` left the run's own directory (`names_one_after_a_move`).
+    let mut moved = false;
     // PowerShell only: the names `$b = git merge-base ...` assigned earlier on this line, see
     // `reads::powershell_git_assignment`.
     let mut variables: Vec<String> = Vec::new();
@@ -929,6 +932,18 @@ fn classify_shell_command(
                     .flatten()
             })
             .unwrap_or_else(|| classify_segment(&segment, cwd, policy, rules, shell, unrecognized));
+        // `MayBeConfined` runs any script in the workspace, so there is nothing to hold there.
+        let verdict = if moved
+            && unrecognized != Unrecognized::MayBeConfined
+            && approved_scripts::names_one_after_a_move(&segment)
+        {
+            Segment::Unrecognized(format!(
+                "`{raw_segment}` names a repo script after `cd` left the run's directory"
+            ))
+        } else {
+            verdict
+        };
+        moved |= is_directory_change(&segment) && approved_scripts::moves_away(&segment, cwd);
         // A `cd` out of the workspace followed only by pure reads: the `cd` is held back here and
         // settled below (`cd_elsewhere`), so `cd C:/x && git status` reads and a bare `cd C:/x`
         // keeps its park.
@@ -1187,21 +1202,19 @@ fn classify_segment(
     if let Some(inner) = heavy_wrapper_inner(segment, cwd) {
         return classify_segment(&inner, cwd, policy, rules, shell, unrecognized);
     }
-    // A tree node's own copy of the broker and of the invariant checker, trusted only while it is
-    // byte-identical to the main checkout's, and the tail it prints (`node_allows`).
+    // The two safe-listed repo scripts, in every mode (`approved_scripts`).
+    if let Some(verdict) = approved_scripts::approved_run(segment, cwd) {
+        return verdict;
+    }
+    // A tree node's own copy of the broker, trusted only while it is byte-identical to the main
+    // checkout's, and the tail it prints (`node_allows`).
     if unrecognized.is_tree_node() {
         if let Some(inner) = node_allows::own_heavy_inner(segment, cwd) {
             return classify_segment(&inner, cwd, policy, rules, shell, unrecognized);
         }
-        if node_allows::is_own_invariants_run(segment, cwd)
-            || node_allows::is_own_route_index_run(segment, cwd)
-            || node_allows::is_status_echo(segment)
+        if node_allows::is_own_route_index_run(segment, cwd) || node_allows::is_status_echo(segment)
         {
             return Segment::ReadLocal;
-        }
-        // Writes `core/MODULE_MAP.md` in the node's own worktree.
-        if node_allows::is_own_module_map_fix(segment, cwd) {
-            return Segment::Confined;
         }
         // Not admitted above, so the copy differs from the main checkout's or the options are not
         // plain: never let the confinement rule run it for pointing at a file in the workspace.
@@ -2994,33 +3007,41 @@ mod tests {
     #[test]
     fn the_leaf_self_check_admits_exactly_the_broker_wrapped_forms() {
         for command in [
-            "python scripts/heavy.py -- cargo fmt -p nucleos-core",
-            "python scripts/heavy.py cargo fmt -p nucleos_core",
-            "python ./scripts/heavy.py --prio 2 -- cargo fmt -p core",
-            r"python scripts\heavy.py -- cargo fmt -p core",
-            "python3 scripts/heavy.py -- python scripts/check_invariants.py",
-            "py scripts/heavy.py -- python scripts/check_invariants.py",
+            "python scripts/heavy.py --agent leaf-fec35b57 -- cargo fmt -p nucleos-core",
+            "python scripts/heavy.py --agent=leaf-a_1 cargo fmt -p nucleos_core",
+            "python ./scripts/heavy.py --prio 2 --agent leaf-x -- cargo fmt -p core",
+            r"python scripts\heavy.py --agent leaf-x -- cargo fmt -p core",
+            "python3 scripts/heavy.py --agent leaf-x -- python scripts/check_invariants.py",
+            "py scripts/heavy.py --kind fmt --agent leaf-x -- python scripts/check_invariants.py",
         ] {
             assert!(leaf_self_check_form(command, false), "{command}");
         }
         for command in [
             "cargo fmt -p core",
-            "python scripts/check_invariants.py",
-            "python scripts/heavy.py -- cargo fmt",
-            "python scripts/heavy.py -- cargo fmt --all",
-            "python scripts/heavy.py -- cargo fmt -p core --check",
-            "python scripts/heavy.py -- cargo fmt -p -x",
-            "python scripts/heavy.py -- cargo fmt -p core; rm x",
-            "python scripts/heavy.py -- cargo fmt -p core && ls",
-            "python scripts/heavy.py -- cargo fmt -p $(x)",
-            "python scripts/heavy.py -- cargo fmt -p \"core\"",
-            "python scripts/heavy.py -- cargo check -p core --tests",
-            "python scripts/heavy.py -- cargo test -p core",
-            "python scripts/heavy.py -- cargo clippy -p core",
-            "python scripts/heavy.py -- cargo build -p core",
-            "python scripts/heavy.py -- cargo fmt --workspace",
-            "python scripts/heavy.py -- python scripts/other.py",
-            "python scripts/heavy.py -- python scripts/check_invariants.py --fix",
+            "python scripts/heavy.py -- cargo fmt -p core",
+            "python scripts/heavy.py --agent orchestrator-x -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf- -- cargo fmt -p core",
+            "python scripts/heavy.py --agent= -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-a.b -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-a/b -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-$N -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-a;b -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-a --agent leaf-b -- cargo fmt -p core",
+            "python scripts/heavy.py --agent -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt --all",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p core --check",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p -x",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p core; rm x",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p core && ls",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p $(x)",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p \"core\"",
+            "python scripts/heavy.py --agent leaf-x -- cargo check -p core --tests",
+            "python scripts/heavy.py --agent leaf-x -- cargo test -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo clippy -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo build -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt --workspace",
+            "python scripts/heavy.py --agent leaf-x -- python scripts/other.py",
             "python tools/heavy.py -- cargo fmt -p core",
             "python ../scripts/heavy.py -- cargo fmt -p core",
             "node scripts/heavy.py -- cargo fmt -p core",
@@ -3036,7 +3057,7 @@ mod tests {
     #[test]
     fn the_leaf_self_check_admits_its_harmless_dressing() {
         let fmt = "python scripts/heavy.py --agent leaf-b1835318 cargo fmt -p nucleos-core";
-        let inv = "python scripts/heavy.py -- python scripts/check_invariants.py";
+        let inv = "python scripts/heavy.py --agent leaf-x -- python scripts/check_invariants.py";
         for command in [
             format!("{fmt} 2>&1 | tail -5"),
             format!("{fmt} 2>&1 | tail -n 5"),
@@ -3056,7 +3077,7 @@ mod tests {
     /// Nothing the dressing could smuggle in.
     #[test]
     fn the_leaf_self_check_dressing_admits_no_execution_or_writes() {
-        let fmt = "python scripts/heavy.py cargo fmt -p core";
+        let fmt = "python scripts/heavy.py --agent leaf-x cargo fmt -p core";
         for command in [
             format!("{fmt} | sh"),
             format!("{fmt} | tail -5 | sh"),
@@ -3082,14 +3103,16 @@ mod tests {
 
     #[test]
     fn the_leaf_cargo_check_needs_the_flag() {
-        let command = "python scripts/heavy.py -- cargo check -p nucleos-core --tests";
+        let command =
+            "python scripts/heavy.py --agent leaf-x -- cargo check -p nucleos-core --tests";
         assert!(!leaf_self_check_form(command, false));
         assert!(leaf_self_check_form(command, true));
         for refused in [
-            "python scripts/heavy.py -- cargo check -p core",
-            "python scripts/heavy.py -- cargo check --workspace --tests",
-            "python scripts/heavy.py -- cargo check -p core --tests --release",
-            "python scripts/heavy.py -- cargo test -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo check -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo check --workspace --tests",
+            "python scripts/heavy.py -- cargo check -p core --tests",
+            "python scripts/heavy.py --agent leaf-x -- cargo check -p core --tests --release",
+            "python scripts/heavy.py --agent leaf-x -- cargo test -p core",
         ] {
             assert!(!leaf_self_check_form(refused, true), "{refused}");
         }
@@ -5329,7 +5352,7 @@ mod tests {
     /// It means the code; `shadow_decisions.policy_digest` covers the policy files.
     #[test]
     fn exposes_current_classifier_version() {
-        assert_eq!(CLASSIFIER_VERSION, 26);
+        assert_eq!(CLASSIFIER_VERSION, 27);
     }
 
     /// `(decision, action_class)` of a Bash line, with the cwd every test in this group uses.
