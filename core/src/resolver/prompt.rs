@@ -384,8 +384,7 @@ mod tests {
 
     #[test]
     fn no_prompt_asks_for_the_invariant_checker() {
-        // A resolver run is not a tree node: the classifier parks `check_invariants.py` for it,
-        // and the gate runs the invariants anyway.
+        // The gate runs the invariants, so a resolver run is not asked to.
         let prompt = resolution_prompt("feat/x", "master", &facts(), None);
         assert!(!prompt.contains("check_invariants"), "{prompt}");
         let work = NewWork {
