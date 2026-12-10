@@ -332,6 +332,15 @@ pub(super) async fn pretooluse_decision_from(
         return decision;
     }
 
+    // A tree leaf compiles and tests nothing: that is the gate's. Before every rule that could
+    // allow the command, and never counted as a denial.
+    let node_facts = facts.as_ref().ok().and_then(|found| found.as_deref());
+    if let Some(decision) =
+        leaf_self_check::leaf_cargo_decision(&payload, node_facts, cwd.as_deref())
+    {
+        return decision;
+    }
+
     // The retired `.ai/` layout takes no new writes from any run: its material lives under
     // `<state_dir>` now. Before the docs rule, so a docs run is told where to write instead.
     if let Some(decision) =
@@ -430,7 +439,9 @@ pub(super) async fn pretooluse_decision_from(
     // A docs node's writes are fenced to its declared paths, so it never gets the tree-node
     // "confined to the workspace" allowance; an unrecognized command asks a person, which a tree
     // run turns into a deny.
+    // Only a shell line is judged by this policy, so no other tool pays the docs read.
     if unrecognized == classifier::Unrecognized::TreeNode
+        && classifier::reads_github_policy(&payload.tool_name)
         && node_context::is_docs_node(&state, run_id).await
     {
         unrecognized = classifier::Unrecognized::AsksAPerson;
@@ -3129,5 +3140,318 @@ mod tests {
         let (status, approvals) = run_status_and_action_approvals(&state, run_id).await;
         assert_eq!(status, "running");
         assert_eq!(approvals, 0);
+    }
+
+    /// A tree leaf runs no cargo command that compiles; every other run is untouched.
+    mod leaf_cargo {
+        use super::super::leaf_self_check::runs_compiling_cargo;
+        use super::*;
+        use crate::command_reader::Shell;
+
+        const RULE: &str = "a leaf does not run cargo test";
+
+        /// A leaf run in a linked worktree whose project turns `leaf_self_check` to `flag`, with the
+        /// broker scripts identical in both checkouts. The guard keeps the directories alive.
+        async fn leaf_in_worktree(flag: bool) -> (AppState, tempfile::TempDir, i64, String) {
+            let (tmp, main, wt) = checkout_pair("tree/x");
+            for checkout in [&main, &wt] {
+                std::fs::create_dir_all(checkout.join("scripts")).unwrap();
+                std::fs::write(checkout.join("scripts").join("heavy.py"), "pass\n").unwrap();
+                std::fs::write(
+                    checkout.join("scripts").join("check_invariants.py"),
+                    "pass\n",
+                )
+                .unwrap();
+            }
+            std::fs::create_dir_all(main.join(".nucleos").join("workflow")).unwrap();
+            std::fs::write(
+                main.join(".nucleos").join("workflow").join("speed.yaml"),
+                format!("autonomy:\n  leaf_self_check: {flag}\n"),
+            )
+            .unwrap();
+            let state = test_state().await;
+            let (run_id, node_id, _) = seed_node_run(&state, "worktree", "leaf", Some(1_000)).await;
+            sqlx::query("UPDATE runs SET cwd = ? WHERE id = ?")
+                .bind(wt.to_str().unwrap())
+                .bind(run_id)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+            (state, tmp, run_id, node_id)
+        }
+
+        async fn shell(state: &AppState, run_id: i64, tool: &str, command: &str) -> Decision {
+            decide(state, run_id, tool, json!({ "command": command })).await
+        }
+
+        fn assert_refused(decision: &Decision, what: &str) {
+            assert_eq!(decision.decision, "deny", "{what}: {}", decision.reason);
+            assert!(
+                decision.reason.contains(RULE),
+                "{what}: {}",
+                decision.reason
+            );
+        }
+
+        #[tokio::test]
+        async fn a_leaf_may_not_run_cargo_test_with_the_self_check_flag_on_or_off() {
+            for flag in [false, true] {
+                let (state, _tmp, run_id, node_id) = leaf_in_worktree(flag).await;
+                let decision = shell(&state, run_id, "Bash", "cargo test -p x").await;
+                assert_refused(&decision, "cargo test");
+                for text in [
+                    "tests are the gate's".to_owned(),
+                    "red_expected: [<names>]".to_owned(),
+                    format!("python scripts/heavy.py --agent leaf-{node_id} cargo fmt -p <crate>"),
+                    format!(
+                        "python scripts/heavy.py --agent leaf-{node_id} python scripts/check_invariants.py"
+                    ),
+                ] {
+                    assert!(
+                        decision.reason.contains(&text),
+                        "{text}: {}",
+                        decision.reason
+                    );
+                }
+                // The check form is named only when it is permitted.
+                assert_eq!(
+                    decision.reason.contains("cargo check -p <crate> --tests"),
+                    flag,
+                    "{}",
+                    decision.reason
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_leaf_may_not_reach_cargo_through_a_wrapper_a_cd_or_an_assignment() {
+            let (state, _tmp, run_id, node_id) = leaf_in_worktree(true).await;
+            for command in [
+                format!("python scripts/heavy.py --agent leaf-{node_id} cargo test -p x"),
+                format!("python scripts/heavy.py --agent leaf-{node_id} -- cargo test --workspace"),
+                format!("python scripts/heavy.py --agent leaf-{node_id} cargo check --workspace"),
+                "cd core && cargo test".to_owned(),
+                "RUSTFLAGS=-Dwarnings cargo build".to_owned(),
+                "cargo fmt -p core && cargo clippy --all-targets".to_owned(),
+            ] {
+                assert_refused(&shell(&state, run_id, "Bash", &command).await, &command);
+            }
+            assert_refused(
+                &shell(&state, run_id, "PowerShell", "cd core; cargo test -p x").await,
+                "PowerShell",
+            );
+        }
+
+        #[tokio::test]
+        async fn a_leaf_keeps_its_admitted_self_check_forms() {
+            for flag in [false, true] {
+                let (state, _tmp, run_id, node_id) = leaf_in_worktree(flag).await;
+                let heavy = format!("python scripts/heavy.py --agent leaf-{node_id}");
+                for command in [
+                    format!("{heavy} cargo fmt -p core"),
+                    format!("{heavy} python scripts/check_invariants.py"),
+                ] {
+                    assert_allowed(&shell(&state, run_id, "Bash", &command).await, &command);
+                }
+                for subcommand in ["check", "clippy"] {
+                    let command = format!("{heavy} cargo {subcommand} -p core --tests");
+                    let decision = shell(&state, run_id, "Bash", &command).await;
+                    if flag {
+                        assert_allowed(&decision, &command);
+                    } else {
+                        assert_refused(&decision, &command);
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_leaf_may_still_mention_cargo_and_run_what_does_not_compile() {
+            let (state, _tmp, run_id, _) = leaf_in_worktree(false).await;
+            assert_allowed(
+                &shell(&state, run_id, "Bash", "grep \"cargo test\" README.md").await,
+                "grep",
+            );
+            for command in [
+                "cargo fmt -p core --check",
+                "cargo metadata --no-deps",
+                "cargo tree",
+                "cargo --version",
+            ] {
+                let decision = shell(&state, run_id, "Bash", command).await;
+                assert!(
+                    !decision.reason.contains(RULE),
+                    "{command}: {}",
+                    decision.reason
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_run_that_is_not_a_leaf_may_still_run_cargo_test() {
+            let state = test_state().await;
+            let plain = seed_run(&state, "worktree", Some(1_000)).await;
+            assert_allowed(
+                &shell(&state, plain, "Bash", "cargo test -p x").await,
+                "a run with no node",
+            );
+            for kind in ["orchestrator", "root"] {
+                let (run_id, _, _) = seed_node_run(&state, "worktree", kind, Some(1_000)).await;
+                let decision = shell(&state, run_id, "Bash", "cargo test -p x").await;
+                assert!(
+                    !decision.reason.contains(RULE),
+                    "{kind}: {}",
+                    decision.reason
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn the_cargo_refusal_never_counts_toward_the_denial_limit() {
+            let (state, _tmp, run_id, _) = leaf_in_worktree(false).await;
+            for _ in 0..8 {
+                assert_refused(
+                    &shell(&state, run_id, "Bash", "cargo test -p x").await,
+                    "cargo test",
+                );
+            }
+            let denials: i64 = sqlx::query_scalar("SELECT denials FROM runs WHERE id = ?")
+                .bind(run_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+            assert_eq!(denials, 0);
+        }
+
+        #[test]
+        fn every_compiling_spelling_of_cargo_is_seen() {
+            for command in [
+                "cargo test",
+                "cargo t -p x",
+                "cargo b",
+                "cargo c",
+                "cargo r",
+                "cargo d",
+                "cargo bench",
+                "cargo doc",
+                "cargo rustc -p x",
+                "cargo nextest run --workspace",
+                "cargo build --workspace",
+                "cargo +nightly --color never clippy",
+                "cargo.exe check",
+                "/c/rust/bin/cargo test",
+                "env FOO=1 cargo test",
+                "timeout 600 cargo test",
+                "time cargo build 2>&1 | tail -5",
+                "ls; cargo test",
+                "(cd core && cargo test)",
+                "for p in a b; do cargo test -p $p; done",
+                "echo $(cargo test)",
+                "python3 scripts/heavy.py --prio 1 -- cargo test",
+            ] {
+                assert!(runs_compiling_cargo(command, Shell::Posix), "{command}");
+            }
+            assert!(runs_compiling_cargo(
+                "$env:RUST_LOG='x'; cargo test",
+                Shell::PowerShell
+            ));
+        }
+
+        #[test]
+        fn a_line_that_compiles_nothing_is_left_alone() {
+            for command in [
+                "cargo fmt -p core",
+                "cargo fmt --all -- --check",
+                "cargo metadata",
+                "cargo tree -i serde",
+                "cargo --version",
+                "grep \"cargo test\" x",
+                "rg 'cargo build' core",
+                "echo cargo test",
+                "git commit -m \"cargo test passes\"",
+                "python scripts/check_invariants.py",
+                "python scripts/heavy.py --agent leaf-a cargo fmt -p core",
+            ] {
+                assert!(!runs_compiling_cargo(command, Shell::Posix), "{command}");
+            }
+        }
+    }
+
+    /// A warm `Read` costs at most two SQL statements, counted from sqlx's own statement log.
+    mod warm_read_statements {
+        use super::*;
+        use std::fmt::Debug;
+        use std::sync::Mutex;
+        use tracing::Instrument;
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+        use tracing_subscriber::registry::LookupSpan;
+
+        /// Only statements issued inside this span are counted, so a test sharing the process adds
+        /// none.
+        const COUNTED: &str = "counted_statements";
+
+        static STATEMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        /// sqlx runs a SQLite statement on the connection's own thread, inside the caller's span. A
+        /// thread-local subscriber never sees that thread, so this layer is installed globally.
+        struct StatementLog;
+
+        impl<S> Layer<S> for StatementLog
+        where
+            S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+        {
+            fn on_event(&self, event: &tracing::Event<'_>, context: Context<'_, S>) {
+                if event.metadata().target() != "sqlx::query" {
+                    return;
+                }
+                let counted = context
+                    .event_scope(event)
+                    .is_some_and(|mut scope| scope.any(|span| span.name() == COUNTED));
+                if counted {
+                    let mut summary = Summary(String::new());
+                    event.record(&mut summary);
+                    STATEMENTS.lock().unwrap().push(summary.0);
+                }
+            }
+        }
+
+        struct Summary(String);
+
+        impl Visit for Summary {
+            fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+                if field.name() == "summary" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_warm_read_makes_at_most_two_statements() {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::registry().with(StatementLog),
+            )
+            .expect("no other test installs a global subscriber");
+            run_cache::set_test_ttl(Duration::from_secs(60));
+            let state = test_state().await;
+            let (run_id, _, _) = seed_node_run(&state, "worktree", "leaf", Some(1_000)).await;
+            let cold = answer(&state, run_id, "Read", read_input()).await;
+            assert_allowed(&cold.decision, "the cold read");
+
+            let warm = answer(&state, run_id, "Read", read_input())
+                .instrument(tracing::info_span!(COUNTED))
+                .await;
+            run_cache::set_test_ttl(Duration::ZERO);
+            assert_allowed(&warm.decision, "the warm read");
+
+            let statements = STATEMENTS.lock().unwrap().clone();
+            // Zero would mean the count sees nothing, not that the read is free: the verdict is
+            // recorded.
+            assert!(
+                (1..=2).contains(&statements.len()),
+                "a warm read ran {} statements: {statements:#?}",
+                statements.len()
+            );
+        }
     }
 }

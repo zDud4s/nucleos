@@ -381,7 +381,7 @@ fn docs_workspace_navigation_or_creation(segment: &str) -> bool {
 
 /// This guard only refuses. It may therefore inspect a mutable in-checkout `heavy.py` wrapper,
 /// unlike the general classifier, which cannot trust it when deciding to allow a command.
-fn docs_heavy_wrapper_inner(segment: &str) -> Option<&str> {
+pub(super) fn docs_heavy_wrapper_inner(segment: &str) -> Option<&str> {
     let (program, rest) = crate::governance::classifier::split_first_token(segment)?;
     let program = std::path::Path::new(&program)
         .file_name()?
