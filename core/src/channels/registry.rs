@@ -905,6 +905,10 @@ fn health_row(status: &ChannelStatus, binary: &str) -> crate::health::SubsystemR
                 "unknown_sender_limited",
                 i64::try_from(status.drops.unknown_sender_limited).unwrap_or(i64::MAX),
             ),
+            (
+                "conversation_not_allowed",
+                i64::try_from(status.drops.conversation_not_allowed).unwrap_or(i64::MAX),
+            ),
             ("outbox_failed", i64::from(status.outbox.failed)),
         ])),
     }
@@ -1700,6 +1704,53 @@ mod tests {
             rows.iter()
                 .all(|r| r.status == crate::health::HealthState::Disabled)
         );
+    }
+
+    /// The counts of the `telegram_sidecar` row after one event from `sender` in a conversation
+    /// that is not paired, with `42` as the only owner.
+    async fn health_counts_after_a_drop(sender: &str) -> BTreeMap<&'static str, i64> {
+        let st = state().await;
+        sqlx::query(
+            "INSERT INTO channel_identities (channel, sender_ref, conversation_ref, \
+             conversation_kind, home, created_at) \
+             VALUES ('telegram', '42', '7', 'private', 1, 't')",
+        )
+        .execute(&st.pool)
+        .await
+        .unwrap();
+        let verdict = crate::channels::access::admit(
+            &st,
+            "telegram",
+            &contract::Conversation {
+                reference: "-9".to_string(),
+                kind: contract::ConversationKind::Group,
+                parent: None,
+            },
+            &contract::Sender {
+                reference: sender.to_string(),
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(verdict, crate::channels::access::Verdict::Drop(_)));
+        let rows = health_rows(&st).await;
+        let row = rows.into_iter().find(|r| r.name == "telegram_sidecar");
+        row.unwrap().counts.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_unknown_sender_drop_is_counted_in_the_health_row() {
+        let counts = health_counts_after_a_drop("stranger").await;
+        assert_eq!(counts["unknown_sender"], 1);
+        assert_eq!(counts["conversation_not_allowed"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_conversation_not_allowed_drop_is_counted_in_the_health_row() {
+        let counts = health_counts_after_a_drop("42").await;
+        assert_eq!(counts["conversation_not_allowed"], 1);
+        assert_eq!(counts["unknown_sender"], 0);
     }
 
     #[tokio::test]

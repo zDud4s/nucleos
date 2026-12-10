@@ -2782,6 +2782,19 @@ resolve_effort: \"  \"
         assert!(load_voice_config(&path).armed());
     }
 
+    /// `transcribe_cmd` is another name for `stt_command`, and writing both is refused.
+    #[test]
+    fn voice_config_accepts_transcribe_cmd_as_stt_command() {
+        let aliased =
+            parse_voice_config("enabled: true\ntranscribe_cmd: whisper-cli -m model.bin\n")
+                .unwrap();
+        assert_eq!(aliased.stt_command, "whisper-cli -m model.bin");
+        assert!(aliased.armed());
+
+        let both = parse_voice_config("stt_command: one\ntranscribe_cmd: two\n").unwrap_err();
+        assert!(both.contains("duplicate field `stt_command`"), "{both}");
+    }
+
     /// `enabled: true` with nothing to transcribe with is off, not half-on.
     ///
     /// The direction matters: the alternative is a hotkey that records audio and then has nowhere to
