@@ -1,18 +1,21 @@
-//! The self-check a tree leaf may run before closing, each form wrapped by
-//! `python scripts/heavy.py`: the formatter, the invariant checker and (only with the setting on)
-//! a crate check (`cargo check -p <crate> --tests` or `cargo clippy -p <crate> --tests`). PURE
-//! form checks plus one comparison of the scripts with the main checkout's copies.
+//! The self-check a tree leaf may run before closing: the invariant checker and the module map
+//! fixer, bare or wrapped by `python scripts/heavy.py`, and, wrapped with the leaf's `--agent`,
+//! the formatter and (only with the setting on) a crate check (`cargo check -p <crate> --tests` or
+//! `cargo clippy -p <crate> --tests`). PURE form checks plus one comparison of the scripts with
+//! the main checkout's copies.
 
 use std::path::Path;
 
+use super::approved_scripts::{is_path_python, is_plain_argument};
 use super::shell_shape::program_name;
 use super::write_guards::{heavy_wrapper_arguments, main_checkout_of, split_first_token};
 
-/// PURE: whether `command` is exactly one of the self-check forms, each wrapped by
-/// `python scripts/heavy.py`: `cargo fmt -p <crate>`, `python scripts/check_invariants.py`, and
-/// (only with `self_check`) `cargo check -p <crate> --tests` or `cargo clippy -p <crate> --tests`.
-/// Any metacharacter, quote or other shape is `false`. Script trust is
-/// `leaf_self_check_scripts_intact`'s job.
+/// PURE: whether `command` is exactly one of the self-check forms:
+/// `python scripts/check_invariants.py [args]` or `python scripts/fix_module_map.py [args]`, bare
+/// or wrapped by `python scripts/heavy.py`; or, wrapped with `--agent leaf-<id>`,
+/// `cargo fmt -p <crate>` and (only with `self_check`) `cargo check -p <crate> --tests` or
+/// `cargo clippy -p <crate> --tests`. Any metacharacter, quote or other shape is `false`. Script
+/// trust is `leaf_self_check_scripts_intact`'s job.
 pub fn leaf_self_check_form(command: &str, self_check: bool) -> bool {
     // Harmless dressing (`timeout N`, `2>&1`, `| tail -N`, `; echo rc=$?`) is parsed as whole
     // pieces, so the core below still sees no metacharacter.
@@ -56,7 +59,7 @@ pub fn leaf_self_check_form(command: &str, self_check: bool) -> bool {
     leaf_self_check_core(&core_words.join(" "), self_check)
 }
 
-/// PURE: the bare wrapped form, with no dressing around it. See `leaf_self_check_form`.
+/// PURE: the form with no dressing around it. See `leaf_self_check_form`.
 fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
     const FORBIDDEN: &[char] = &[
         ';', '|', '&', '<', '>', '$', '`', '\n', '\r', '(', ')', '{', '}', '*', '?', '~', '!', '#',
@@ -73,6 +76,17 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
         let program = program_name(token).to_ascii_lowercase();
         program.starts_with("python") || program == "py"
     };
+    // The two safe-listed repo scripts, which need no broker and so no leaf `--agent`.
+    let approved = |words: &[&str]| {
+        matches!(words, [py, script, arguments @ ..]
+            if is_path_python(py)
+                && (script_is(script, "scripts/check_invariants.py")
+                    || script_is(script, "scripts/fix_module_map.py"))
+                && arguments.iter().all(|a| is_plain_argument(a)))
+    };
+    if approved(&command.split_whitespace().collect::<Vec<_>>()) {
+        return true;
+    }
     let Some((program, rest)) = split_first_token(command) else {
         return false;
     };
@@ -80,9 +94,6 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
         return false;
     };
     if !is_python(&program) || !script_is(&script, "scripts/heavy.py") {
-        return false;
-    }
-    if leaf_agent_option(rest).is_none() {
         return false;
     }
     let Some(wrapped) = heavy_wrapper_arguments(rest) else {
@@ -96,10 +107,15 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     };
+    if approved(&words) {
+        return true;
+    }
+    if leaf_agent_option(rest).is_none() {
+        return false;
+    }
     match words.as_slice() {
         ["cargo", "fmt", "-p", name] => crate_name_ok(name),
         ["cargo", "check" | "clippy", "-p", name, "--tests"] => self_check && crate_name_ok(name),
-        [py, script] => is_python(py) && script_is(script, "scripts/check_invariants.py"),
         _ => false,
     }
 }
