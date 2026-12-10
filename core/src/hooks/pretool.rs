@@ -723,7 +723,7 @@ pub(super) async fn pretooluse_decision_from(
                 let caller = crate::role_policy::Caller {
                     agent_id: payload.agent_id.clone(),
                     agent_type: payload.agent_type.clone(),
-                    subagent: false,
+                    subagent: payload.subagent,
                 };
                 let who =
                     crate::role_policy::resolve_requester(&state.pool, &caller, Some(run_id)).await;

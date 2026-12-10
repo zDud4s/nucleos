@@ -24,7 +24,7 @@ Unlike a plain `wf-executor`, you write your own handoff and close your own node
 
 - `node_update` records each decision and state change on **your own node** when it happens.
 - `node_close` closes **your own node** with a summary of at most 1500 chars; the full handoff
-  file is the path your prompt names (normally `<state_dir>/nodes/<root_id>/<node_id>.md`;
+  file is the path your prompt names (the `tree.py` default is `<state_dir>/nodes/<root_id>/<node_id>.md`;
   schema `packets/handoff.md`), written with `Write`.
 - `node_update` also takes `log: {kind: tried|failed|decided|note, text}` (text at most 300 chars,
   no ids or paths as the main content; `decided` means you decided alone) at a failed approach, a
@@ -35,7 +35,9 @@ Unlike a plain `wf-executor`, you write your own handoff and close your own node
   names the missing fields: repeat the call with them.
 - `task_report` is for reporting a blocker or a ticket on your task, when your prompt tells you to.
 
-A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`. It fails open only when the check cannot run (broker/spawn/timeout/infra error); when `check_invariants.py` runs and reports a MODULE_MAP.md row missing or misplaced, or a file past its size ceiling, fix it before `node_close` (missing rows: `python scripts/fix_module_map.py`; size overrun: split the file, never raise the baseline silently) and re-run until clean. Never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`. Any other command you need run goes under `## Commands for the root` in your handoff; the controller runs it.
+A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`. It fails open only when the check cannot run (broker/spawn/timeout/infra error); when `check_invariants.py` runs and reports a MODULE_MAP.md row missing or misplaced, or a file past its size ceiling, fix it before `node_close` (missing rows: `python scripts/fix_module_map.py`; size overrun: split the file, never raise the baseline silently) and re-run until clean. Never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`. When you touched Go files, run `gofmt -l <dir>` and fix what it lists with Edit (the gate runs gofmt on sidecars; `gofmt -w` is refused by the classifier). Any other command you need run goes under `## Commands for the root` in your handoff; the controller runs it.
+
+If you write tests that the gate must see red (the RED half of RED/GREEN), close with `red_expected: [<test names>]` in your report: the gate of that commit must be red on exactly those tests, which counts as success and spends no fix. You never run the tests yourself.
 
 You have no `Task` on purpose. You do not delegate, and you do not get a second opinion.
 

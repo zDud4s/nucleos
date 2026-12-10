@@ -394,8 +394,10 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     // `execution/runs/limit_brake.rs` (raw SQL): claude launches are held while the plan limit or the failure breaker pauses them; the journal's briefing counts these lines.
     claude_run_limit: { tone: "paused", label: "claude launches held by a limit" },
   },
-  /** Rule settings are shell derivations: armed is stated, capped is a ceiling, and never-fires is a fault. */
-  rule: { armed: { tone: "info", label: "armed" }, "never-fires": { tone: "danger", label: "never fires" }, capped: { tone: "paused", label: "capped today" }, unseen: { tone: "info", label: "no commit seen yet" } },
+  /** Rule settings are shell derivations: armed is stated, capped is a ceiling, and never-fires is a fault.
+   * `inert` is the settings read listing an enabled rule whose trigger cannot fire until a setting is added, so it is held.
+   */
+  rule: { armed: { tone: "info", label: "armed" }, "never-fires": { tone: "danger", label: "never fires" }, capped: { tone: "paused", label: "capped today" }, unseen: { tone: "info", label: "no commit seen yet" }, inert: { tone: "paused", label: "Inert" } },
   /** Folder facts are derived by the shell; an unnamed folder is off, while a missing named one is a fault.
    * A healthy folder is the absence of a fact, so `ok` is absent rather than a map row nobody renders.
    */

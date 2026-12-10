@@ -200,9 +200,13 @@ async fn find_node(pool: &SqlitePool, caller: &Caller, run_id: Option<i64>) -> O
 }
 
 /// Resolves the caller's role: the node bound to its `agent_id`, then the node bound to its
-/// `run_id`, then [`role_without_node`]. A storage error is treated as "no node" and so never
-/// resolves upwards of what the markers allow.
+/// `run_id`, then [`role_without_node`]. A subagent with no usable `agent_id` gets
+/// [`most_restricted`] without a lookup, so it never inherits the run's node (D12). A storage error
+/// is treated as "no node" and so never resolves upwards of what the markers allow.
 pub async fn resolve(pool: &SqlitePool, caller: &Caller, run_id: Option<i64>) -> Role {
+    if caller.subagent && caller.agent_id().is_none() {
+        return most_restricted();
+    }
     match find_node(pool, caller, run_id).await {
         Some((role, _)) => role,
         None => role_without_node(caller),
@@ -438,12 +442,20 @@ pub struct Requester {
 }
 
 /// Like [`resolve`], with the top-level flag and the depth. Fails closed: a run id or a subagent
-/// marker with no readable node is never top-level.
+/// marker with no readable node is never top-level. A subagent with no usable `agent_id` gets
+/// [`most_restricted`] at unknown depth without a lookup, so it never inherits the run's node.
 pub async fn resolve_requester(
     pool: &SqlitePool,
     caller: &Caller,
     run_id: Option<i64>,
 ) -> Requester {
+    if caller.subagent && caller.agent_id().is_none() {
+        return Requester {
+            role: most_restricted(),
+            top_level: false,
+            depth: None,
+        };
+    }
     match find_node(pool, caller, run_id).await {
         Some((role, depth)) => Requester {
             role,
@@ -769,6 +781,28 @@ mod tests {
         );
         // Nothing at all: the root.
         assert_eq!(resolve(&pool, &Caller::default(), None).await, Role::Root);
+    }
+
+    #[tokio::test]
+    async fn a_subagent_with_no_agent_id_does_not_inherit_the_runs_node() {
+        let pool = pool().await;
+        node(&pool, "n-root", "root", "[]", None, Some("7")).await;
+        let sub = caller(None, None, true);
+
+        assert_eq!(resolve(&pool, &sub, Some(7)).await, most_restricted());
+        assert_eq!(
+            resolve_requester(&pool, &sub, Some(7)).await,
+            Requester {
+                role: most_restricted(),
+                top_level: false,
+                depth: None
+            }
+        );
+        // The run's own call still gets the run's node.
+        assert_eq!(
+            resolve(&pool, &Caller::default(), Some(7)).await,
+            Role::Root
+        );
     }
 
     async fn node_at(pool: &SqlitePool, id: &str, kind: &str, depth: i64, agent: Option<&str>) {
