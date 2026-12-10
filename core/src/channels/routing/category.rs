@@ -1,5 +1,7 @@
 //! Which forum topic a feed kind belongs to. Pure: a name in, a category out.
 
+use crate::channels::strings;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Category {
     /// The home conversation: whatever waits for the owner. Never a topic.
@@ -38,11 +40,11 @@ impl Category {
     pub fn name(self) -> &'static str {
         match self {
             Category::Geral => "General",
-            Category::Trabalho => "Work",
-            Category::Verificacao => "Verification",
-            Category::Limpeza => "Cleanup",
-            Category::Falhas => "Failures",
-            Category::Outros => "Other",
+            Category::Trabalho => strings::TOPIC_WORK,
+            Category::Verificacao => strings::TOPIC_VERIFICATION,
+            Category::Limpeza => strings::TOPIC_CLEANUP,
+            Category::Falhas => strings::TOPIC_FAILURES,
+            Category::Outros => strings::TOPIC_OTHER,
         }
     }
 
@@ -129,7 +131,19 @@ mod tests {
     #[test]
     fn every_known_kind_has_its_category() {
         let table: [(Category, &[&str]); 6] = [
-            (Category::Geral, &GERAL_KINDS),
+            // Spelled out rather than `GERAL_KINDS`, so the test pins the list itself.
+            (
+                Category::Geral,
+                &[
+                    "tree_needs_owner",
+                    "judge_needs_owner",
+                    "capture_requested",
+                    "decision_triage_item",
+                    "account_needs_login",
+                    "account_pinned_blocked",
+                    "channel_topics_unavailable",
+                ],
+            ),
             (
                 Category::Trabalho,
                 &[
@@ -162,6 +176,47 @@ mod tests {
                     "judge_resolve_demoted",
                     "judge_correction_started",
                     "promotion_ready",
+                    "work_tree_after_released",
+                    "work_tree_conflict",
+                    "work_tree_finished",
+                    "work_tree_pending",
+                    "work_tree_pending_stale",
+                    "work_tree_root_start_held",
+                    "work_tree_root_started",
+                    "work_tree_waiting_after",
+                    "node_handoff",
+                    "node_continuation_stopped",
+                    "node_launch_unresolved_cleared",
+                    "job_expired",
+                    "job_finished",
+                    "job_gate_scoped",
+                    "job_graph_stuck",
+                    "job_graph_unreadable",
+                    "job_item_account_limit",
+                    "job_item_conflicted",
+                    "job_item_orphaned",
+                    "job_item_retry",
+                    "job_node_invalid_output",
+                    "job_node_retried",
+                    "job_planned",
+                    "job_replanned",
+                    "job_review_retried",
+                    "job_review_skipped",
+                    "job_stopped",
+                    "job_waiting",
+                    "job_walker_diverged",
+                    "run_timed_out",
+                    "vcs_discard",
+                    "vcs_discard_ahead",
+                    "vcs_request_cancelled",
+                    "vcs_request_finished",
+                    "vcs_request_interrupted",
+                    "vcs_request_reconciled",
+                    "vcs_request_settled",
+                    "vcs_resolution_cancelled",
+                    "vcs_resolution_continued",
+                    "vcs_resolution_discarded",
+                    "vcs_resolution_skipped",
                 ],
             ),
             (
@@ -176,6 +231,10 @@ mod tests {
                     "worktree_branch_kept",
                     "branch_gc",
                     "discarded_refs_pruned",
+                    "worktree_gate_held",
+                    "worktree_gate_scoped",
+                    "worktree_provision_held",
+                    "worktree_workflow_missing",
                 ],
             ),
             (
@@ -195,6 +254,19 @@ mod tests {
                     "schedule_rule_invalid",
                     "run_auth_refused",
                     "run_rate_limited",
+                    "work_tree_stalled",
+                    "worktree_provision_failed",
+                    "email_triage_stalled",
+                    "judge_correction_failed",
+                    "job_gate_failed",
+                    "job_item_failed",
+                    "job_node_failed",
+                    "job_node_refused",
+                    "job_plan_failed",
+                    "node_failed",
+                    "node_continuation_refused",
+                    "session_stalled",
+                    "vcs_discard_refused",
                 ],
             ),
             (
@@ -227,6 +299,33 @@ mod tests {
                     "run_stopped_by_judge",
                     "health_breach_intent",
                     "kill_switch",
+                    "resume_did_not_act",
+                    "email_urgent",
+                    "email_action",
+                    "email_triage_paused",
+                    "email_fetch_skipped",
+                    "email_sent_mailbox_foreign",
+                    "secret_stored",
+                    "secret_forgotten",
+                    "workflow_changed",
+                    "workflow_param_written",
+                    "workflow_param_mode",
+                    "config_written",
+                    "team_item_dropped",
+                    "team_run_finished",
+                    "team_run_started",
+                    "team_trigger_armed",
+                    "team_trigger_skipped",
+                    "voice.memo",
+                    "web.read",
+                    "spec_done",
+                    "spec_blocked",
+                    "spec_loop_let_go",
+                    "session_silent",
+                    "session_blocked_on_prompt",
+                    "session_dead",
+                    "conductor_would_deny",
+                    "tree_budget_soft",
                     "a_kind_nobody_wrote_yet",
                 ],
             ),
@@ -255,5 +354,18 @@ mod tests {
             ["Work", "Verification", "Cleanup", "Failures", "Other"]
         );
         assert_eq!(Category::Geral.name(), "General");
+    }
+
+    #[test]
+    fn every_topic_is_named_by_its_channel_string() {
+        let constants = [
+            strings::TOPIC_WORK,
+            strings::TOPIC_VERIFICATION,
+            strings::TOPIC_CLEANUP,
+            strings::TOPIC_FAILURES,
+            strings::TOPIC_OTHER,
+        ];
+        assert_eq!(Category::TOPICS.map(Category::name), constants);
+        assert_eq!(Category::TOPICS.map(strings::topic_name), constants);
     }
 }
