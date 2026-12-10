@@ -722,19 +722,12 @@ pub async fn observe_run(pool: &sqlx::SqlitePool, run_id: i64) -> sqlx::Result<(
             continue;
         }
 
-        // Through the waiting room rather than straight to the feed. Governance alerts — kill
-        // switch, budget — are immediate by definition; an efficiency observation is not
-        // governance, and it can wait for the calendar to say the person is free.
+        // Straight to the feed, whatever the calendar says: only mail notifications are deferred.
         //
         // Logged rather than propagated: a `?` here would abandon every signal after this one for
         // this run, and the streaks they were about to record with it.
-        if let Err(error) = crate::integrations::notify::deliver_or_defer(
-            pool,
-            FEED_KIND,
-            &summarise(signal, &measures, &baseline, streak),
-        )
-        .await
-        {
+        let summary = summarise(signal, &measures, &baseline, streak);
+        if let Err(error) = crate::feed::append(pool, None, FEED_KIND, &summary, None, None).await {
             tracing::warn!(%error, signal = signal.key(), "efficiency alert not delivered");
         }
     }
@@ -1204,6 +1197,41 @@ mod tests {
         let run_id = insert_cold_run(&pool).await;
         observe_run(&pool, run_id).await.unwrap();
         assert_eq!(feed_rows(&pool).await, 1);
+    }
+
+    /// Only mail waits for the calendar: the alert is on the feed during a meeting, and nothing is
+    /// parked for later.
+    #[tokio::test]
+    async fn an_alert_is_not_held_back_by_a_busy_calendar() {
+        let pool = test_pool().await;
+        let started = (Utc::now() - chrono::Duration::minutes(30))
+            .with_timezone(&chrono_tz::Europe::Lisbon)
+            .naive_local();
+        crate::integrations::calendar::insert_event(
+            &pool,
+            "in a meeting",
+            started,
+            120,
+            chrono_tz::Europe::Lisbon,
+            "human",
+            None,
+            None,
+        )
+        .await
+        .expect("the event to insert");
+        assert!(crate::integrations::calendar::busy_at(&pool, Utc::now()).await);
+
+        for _ in 0..STREAK_BEFORE_ALERT {
+            let run_id = insert_cold_run(&pool).await;
+            observe_run(&pool, run_id).await.unwrap();
+        }
+
+        assert_eq!(feed_rows(&pool).await, 1);
+        let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_notifications")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(held, 0);
     }
 
     #[tokio::test]

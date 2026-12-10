@@ -572,22 +572,19 @@ pub async fn submit_with(
         Err(error) => {
             // Decision #7: a resolver agent's own session is not a person watching for the answer
             // the way an ordinary landing's caller is, so a resolution that the agent could not get
-            // admitted has to say so on its own — through the feed's waiting room, since an
-            // unresolved landing is stuck work, not governance, and does not earn an immediate
-            // ping. An ordinary landing's admission failure is unchanged: its caller is a live
-            // session that already sees the refusal in its own response.
+            // admitted has to say so on its own — straight to the feed, whatever the calendar says,
+            // since only mail notifications are deferred. An ordinary landing's admission failure is
+            // unchanged: its caller is a live session that already sees the refusal in its own
+            // response.
             if from_resolution {
                 let summary = format!(
                     "{}'s conflict resolution on {} could not be admitted: {error}",
                     repo.project_id(),
                     source.as_str()
                 );
-                if let Err(notify_error) = crate::integrations::notify::deliver_or_defer(
-                    pool,
-                    RESOLUTION_FAILED_KIND,
-                    &summary,
-                )
-                .await
+                if let Err(notify_error) =
+                    crate::feed::append(pool, None, RESOLUTION_FAILED_KIND, &summary, None, None)
+                        .await
                 {
                     tracing::warn!(%notify_error, "land: could not notify about a failed resolution");
                 }
@@ -2094,6 +2091,23 @@ mod tests {
         seed_project(&pool, "alpha", &repo, Some("master")).await;
         let repo_id = ResolvedRepo::synthetic("alpha", &repo.to_string_lossy(), "alpha");
 
+        // A meeting covering now: only mail waits for the calendar, so this must go out anyway.
+        let started = (chrono::Utc::now() - chrono::Duration::minutes(30))
+            .with_timezone(&chrono_tz::Europe::Lisbon)
+            .naive_local();
+        crate::integrations::calendar::insert_event(
+            &pool,
+            "in a meeting",
+            started,
+            120,
+            chrono_tz::Europe::Lisbon,
+            "human",
+            None,
+            None,
+        )
+        .await
+        .expect("the event to insert");
+
         sqlx::query("DROP TABLE vcs_requests")
             .execute(&pool)
             .await
@@ -2122,6 +2136,11 @@ mod tests {
             .await
             .expect("a resolution that could not be admitted has to say so on the feed");
         assert!(summary.contains("nucleos/run-77"), "{summary}");
+        let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_notifications")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(held, 0, "a failed resolution is never held back");
     }
 
     /// `feat/x` and `fix/x` both derive `.cargo-target-x`; landing one must not take the other's.
