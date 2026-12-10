@@ -426,8 +426,13 @@ async fn terminal_feed(
             report.reported.push(("run_timed_out".to_owned(), subject));
         }
     }
+    // A child node often carries no project of its own: the project comes from its root node or
+    // its tree job, so every node line can be prefixed with `[project]` by the announcer.
     let nodes: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, status, project_id FROM work_nodes WHERE kind != 'root' AND status IN ('done', 'failed', 'handoff') AND closed_at >= ? \
+        "SELECT id, status, COALESCE(project_id, \
+                  (SELECT r.project_id FROM work_nodes r WHERE r.id = work_nodes.root_id), \
+                  (SELECT t.project_id FROM tree_jobs t WHERE t.root_node_id = work_nodes.root_id)) \
+         FROM work_nodes WHERE kind != 'root' AND status IN ('done', 'failed', 'handoff') AND closed_at >= ? \
          AND COALESCE(summary, '') NOT LIKE 'Liveness sweep:%' \
          AND NOT EXISTS (SELECT 1 FROM feed f WHERE f.kind = 'node_' || work_nodes.status \
                          AND f.subject = 'node:' || work_nodes.id)",
@@ -1888,6 +1893,63 @@ mod tests {
     #[tokio::test]
     async fn node_handoff_gets_one_feed_line() {
         assert_one_node_line("handoff", "node_handoff").await;
+    }
+
+    /// A child node with no project of its own takes it from its root node, or else from its
+    /// tree job, so the announcer can prefix the line with `[project]`.
+    #[tokio::test]
+    async fn node_lines_record_the_project_of_their_root_or_tree() {
+        let state = state().await;
+        let now = Utc::now();
+        seed_node(&state, "root-a", "root", "running", None).await;
+        seed_node(&state, "root-b", "root", "running", None).await;
+        sqlx::query("UPDATE work_nodes SET project_id = 'from-root' WHERE id = 'root-a'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, project_id, goal, state, manifest, \
+                                    created_at, updated_at) \
+             VALUES ('job-b', 'root-b', 'from-tree', 'goal', 'running', '{}', ?, ?)",
+        )
+        .bind(now.to_rfc3339())
+        .bind(now.to_rfc3339())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        seed_closed_node(&state, "leaf-a", "leaf", "done", now - minutes(5)).await;
+        seed_closed_node(&state, "leaf-b", "leaf", "failed", now - minutes(5)).await;
+        for (leaf, root) in [("leaf-a", "root-a"), ("leaf-b", "root-b")] {
+            sqlx::query("UPDATE work_nodes SET root_id = ?, depth = 1 WHERE id = ?")
+                .bind(root)
+                .bind(leaf)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+        }
+
+        tick(&state, &[], &limits(), now).await.unwrap();
+
+        let project = |subject: String| {
+            let pool = state.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT project_id FROM feed WHERE subject = ?",
+                )
+                .bind(subject)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(
+            project(node_key("leaf-a")).await.as_deref(),
+            Some("from-root")
+        );
+        assert_eq!(
+            project(node_key("leaf-b")).await.as_deref(),
+            Some("from-tree")
+        );
     }
 
     /// A settled pass reports nothing and adds no row; a node closed after it is still fed.
