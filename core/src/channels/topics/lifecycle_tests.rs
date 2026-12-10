@@ -1,6 +1,6 @@
 //! The 'Criação' cases: what a hello asks for, what the acks settle, and what a lost topic does.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -239,21 +239,25 @@ async fn a_deleted_topic_reroutes_once_and_is_recreated_once() {
     let state = primed(ChannelConfig::default()).await;
     hello(&state, true).await;
     accept_all(&state).await;
-    // `backup_taken` lines belong to some category; wherever it goes, that topic is the one lost.
-    nucleos_base::feed::append(&state.pool, None, "backup_taken", "a line", None, None)
+    // A Limpeza line: its topic is thread 12, Outros is thread 14.
+    nucleos_base::feed::append(&state.pool, None, "worktree_removed", "a line", None, None)
         .await
         .unwrap();
     pass(&state, Utc::now()).await;
     let first = sends(&state).await;
     assert_eq!(first.len(), 1, "{first:?}");
     let (id, lost_ref, payload) = first[0].clone();
-    assert_ne!(lost_ref, HOME, "the line must have gone to a topic");
+    assert_eq!(lost_ref, "-100:12");
 
     ack(&state, id, permanent("thread_not_found")).await;
+    assert_eq!(
+        topic(&state, "limpeza").await,
+        ("stale".to_owned(), Some("deleted".to_owned()))
+    );
     let after = sends(&state).await;
     assert_eq!(after.len(), 2, "{after:?}");
     let (replacement, target, copy) = after[1].clone();
-    assert_ne!(target, lost_ref);
+    assert_eq!(target, "-100:14");
     let text = |payload: &str| {
         let value: serde_json::Value = serde_json::from_str(payload).unwrap();
         value["parts"].clone()
@@ -265,11 +269,112 @@ async fn a_deleted_topic_reroutes_once_and_is_recreated_once() {
 
     pass(&state, Utc::now()).await;
     pass(&state, Utc::now()).await;
-    // At least the topic of the line, and the fallback if it was lost too, once each.
+    // Only the topic of the line comes back; the lost Outros does not.
     let asked = creations(&state).await;
-    let distinct: BTreeSet<&String> = asked.iter().map(|(_, category)| category).collect();
-    assert!(!asked.is_empty());
-    assert_eq!(distinct.len(), asked.len(), "{asked:?}");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].1, "limpeza");
+    assert_eq!(
+        topic(&state, "outros").await,
+        ("unavailable".to_owned(), Some("deleted".to_owned()))
+    );
+    assert_eq!(notices(&state).await, 1);
+}
+
+#[tokio::test]
+async fn a_deleted_outros_topic_reroutes_home_and_is_not_recreated() {
+    let state = primed(ChannelConfig::default()).await;
+    hello(&state, true).await;
+    accept_all(&state).await;
+    nucleos_base::feed::append(&state.pool, None, "backup_taken", "a line", None, None)
+        .await
+        .unwrap();
+    pass(&state, Utc::now()).await;
+    let (id, lost_ref, _) = sends(&state).await[0].clone();
+    assert_eq!(lost_ref, "-100:14");
+
+    ack(&state, id, permanent("thread_not_found")).await;
+    let after = sends(&state).await;
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[1].1, HOME);
+
+    pass(&state, Utc::now()).await;
+    pass(&state, Utc::now()).await;
+    assert!(creations(&state).await.is_empty());
+    assert_eq!(
+        topic(&state, "outros").await,
+        ("unavailable".to_owned(), Some("deleted".to_owned()))
+    );
+    assert_eq!(notices(&state).await, 1);
+}
+
+/// One Limpeza line while its topic is still `creating`, with or without Outros acked; the
+/// conversations it was sent to.
+async fn sent_before_the_ack(outros_active: bool) -> Vec<String> {
+    let state = primed(ChannelConfig::default()).await;
+    hello(&state, true).await;
+    if outros_active {
+        let asked = creations(&state).await;
+        let (outros, _) = asked.iter().find(|(_, c)| c == "outros").unwrap();
+        ack(&state, *outros, ok("14")).await;
+    }
+    nucleos_base::feed::append(&state.pool, None, "worktree_removed", "a line", None, None)
+        .await
+        .unwrap();
+    pass(&state, Utc::now()).await;
+    assert_eq!(topic(&state, "limpeza").await.0, "creating");
+    sends(&state)
+        .await
+        .into_iter()
+        .map(|(_, conversation, _)| conversation)
+        .collect()
+}
+
+#[tokio::test]
+async fn before_the_ack_a_line_goes_to_an_active_outros() {
+    assert_eq!(sent_before_the_ack(true).await, ["-100:14"]);
+}
+
+#[tokio::test]
+async fn before_any_ack_a_line_goes_home() {
+    assert_eq!(sent_before_the_ack(false).await, [HOME]);
+}
+
+#[tokio::test]
+async fn no_rights_is_told_once_and_retried_once_when_topics_auto_changes() {
+    let state = primed(ChannelConfig::default()).await;
+    hello(&state, true).await;
+    let (first, _) = creations(&state).await[0].clone();
+    ack(&state, first, permanent("no_rights")).await;
+
+    for category in ["trabalho", "verificacao", "limpeza", "falhas", "outros"] {
+        assert_eq!(
+            topic(&state, category).await,
+            ("unavailable".to_owned(), Some("no_rights".to_owned())),
+            "{category}"
+        );
+    }
+    pass(&state, Utc::now()).await;
+    pass(&state, Utc::now()).await;
+    assert!(creations(&state).await.is_empty());
+    assert_eq!(notices(&state).await, 1);
+
+    let set_auto = |value: bool| {
+        let mut configs = state.channels.configs.write().unwrap();
+        configs.get_mut("telegram").unwrap().topics_auto = Some(value);
+    };
+    set_auto(false);
+    pass(&state, Utc::now()).await;
+    assert!(creations(&state).await.is_empty());
+    set_auto(true);
+    pass(&state, Utc::now()).await;
+    let again = creations(&state).await;
+    assert_eq!(again.len(), 5, "{again:?}");
+    pass(&state, Utc::now()).await;
+    assert_eq!(creations(&state).await, again);
+
+    ack(&state, again[0].0, permanent("no_rights")).await;
+    pass(&state, Utc::now()).await;
+    assert!(creations(&state).await.is_empty());
     assert_eq!(notices(&state).await, 1);
 }
 
