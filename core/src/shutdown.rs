@@ -3,7 +3,7 @@
 //! An installed copy that updates itself has to stop the daemon, and the daemon must not take
 //! work down with it. The order is: the shell asks `GET /system/update-readiness`, the user
 //! accepts, `POST /system/shutdown` puts the daemon in **draining**, the daemon waits until no run
-//! is live, and only then does it leave through the same graceful path as `/daemon/shutdown`, with
+//! blocks ([`blocking_runs`]), and only then does it leave through the same graceful path as `/daemon/shutdown`, with
 //! exit code 0. That code is what makes the Windows supervisor (`--supervise`, see
 //! `nucleos_core::supervise`) stop instead of relaunching the daemon; the logon task itself no
 //! longer carries `RestartOnFailure`, which was measured inert. (systemd's `Restart=on-failure`
@@ -35,7 +35,7 @@ use sqlx::SqlitePool;
 
 use crate::execution::concurrency::LIVE_RUN_STATUSES;
 
-// `live_runs` binds the two statuses by position; a third one must be bound there too.
+// `live_runs` and `live_rows` bind the two statuses by position; a third one must be bound there too.
 const _: () = assert!(LIVE_RUN_STATUSES.len() == 2);
 
 /// How long `POST /system/shutdown` waits for the live runs by default.
@@ -154,7 +154,8 @@ pub fn job_passes_in_flight() -> usize {
     JOB_PASSES_IN_THIS_TEST.with(|n| n.get())
 }
 
-/// How many runs are live: the same two statuses a slot is held for (`LIVE_RUN_STATUSES`).
+/// How many runs are live: the same two statuses a slot is held for (`LIVE_RUN_STATUSES`). This is
+/// the keep-awake count; a restart counts fewer (see [`blocking_runs`]).
 pub async fn live_runs(pool: &SqlitePool) -> sqlx::Result<i64> {
     sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE status IN (?, ?)")
         .bind(LIVE_RUN_STATUSES[0])
@@ -174,11 +175,40 @@ pub struct BlockingRun {
 /// crate, above this one.
 pub type ParkedTest<'a> = &'a (dyn Fn(i64) -> bool + Send + Sync);
 
+/// A row with a live status, as a restart looks at it.
+#[derive(sqlx::FromRow)]
+struct LiveRow {
+    id: i64,
+    chat_id: Option<String>,
+    parked_for_approval: bool,
+}
+
+/// Every run with a live status, ordered by id. A run is parked for approval when it is
+/// `awaiting_approval` on a pending action-approval proposal: it has no process, and the proposal
+/// resumes it whether or not the daemon restarted in between. The predicate is the one
+/// `reconcile_stranded_approvals` spares at startup; an `awaiting_approval` run without such a
+/// proposal is mid-pause or stranded, and the next start would mark it `interrupted`.
+async fn live_rows(pool: &SqlitePool) -> sqlx::Result<Vec<LiveRow>> {
+    sqlx::query_as(
+        "SELECT id, chat_id,
+                status = 'awaiting_approval' AND EXISTS (
+                    SELECT 1 FROM proposals
+                    WHERE proposals.run_id = runs.id
+                      AND proposals.kind = 'action-approval'
+                      AND proposals.status = 'pending') AS parked_for_approval
+         FROM runs WHERE status IN (?, ?) ORDER BY id",
+    )
+    .bind(LIVE_RUN_STATUSES[0])
+    .bind(LIVE_RUN_STATUSES[1])
+    .fetch_all(pool)
+    .await
+}
+
 /// The live runs a restart has to wait for. Left out: a run parked on a question (it holds no work
-/// that a restart loses, the question outlives it) and the requester. `NUCLEOS_RUN_ID` in a kept
-/// process is the first turn's run but the same chat's, so the requester's whole chat is excluded;
-/// a requester with no chat excludes only its own run. Runs parked in `awaiting_approval` still
-/// count: the drain's time limit already settles that case.
+/// that a restart loses, the question outlives it), a run parked for approval (see [`live_rows`])
+/// and the requester. `NUCLEOS_RUN_ID` in a kept process is the first turn's run but the same
+/// chat's, so the requester's whole chat is excluded; a requester with no chat excludes only its
+/// own run.
 pub async fn blocking_runs(
     pool: &SqlitePool,
     requester_run: Option<i64>,
@@ -194,22 +224,20 @@ pub async fn blocking_runs(
         }
         None => None,
     };
-    let live: Vec<(i64, Option<String>)> =
-        sqlx::query_as("SELECT id, chat_id FROM runs WHERE status IN (?, ?) ORDER BY id")
-            .bind(LIVE_RUN_STATUSES[0])
-            .bind(LIVE_RUN_STATUSES[1])
-            .fetch_all(pool)
-            .await?;
-    Ok(live
+    Ok(live_rows(pool)
+        .await?
         .into_iter()
-        .filter(|(run_id, chat_id)| {
+        .filter(|run| {
             let is_requester = match &requester_chat {
-                Some(chat) => chat_id.as_deref() == Some(chat.as_str()),
-                None => Some(*run_id) == requester_run,
+                Some(chat) => run.chat_id.as_deref() == Some(chat.as_str()),
+                None => Some(run.id) == requester_run,
             };
-            !is_requester && !parked(*run_id)
+            !is_requester && !run.parked_for_approval && !parked(run.id)
         })
-        .map(|(run_id, chat_id)| BlockingRun { run_id, chat_id })
+        .map(|run| BlockingRun {
+            run_id: run.id,
+            chat_id: run.chat_id,
+        })
         .collect())
 }
 
@@ -264,17 +292,21 @@ pub async fn run_keep_awake_loop(pool: SqlitePool, enabled: bool) {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Readiness {
     pub version: &'static str,
+    /// Runs with a live status, without those in `parked_for_approval`.
     pub live_runs: i64,
     pub draining: bool,
     /// Job passes (scheduler `job_tick`) in flight; the drain waits for them like for a live run.
     pub job_passes: usize,
-    /// What a restart would wait on right now. Additive: `live_runs` keeps its meaning.
+    /// What a restart would wait on right now.
     pub waiting_on: Vec<BlockingRun>,
+    /// Runs waiting on an undecided approval, by id. They hold no restart and are still waiting
+    /// after it.
+    pub parked_for_approval: Vec<i64>,
     /// This daemon's process id, so `--restart` can tell a new daemon from the one it asked.
     pub pid: u32,
 }
 
-/// The readiness with every live run counted as blocking (no requester, nothing parked).
+/// The readiness with no requester and nothing parked on a question.
 pub async fn readiness(pool: &SqlitePool) -> sqlx::Result<Readiness> {
     readiness_for(pool, None, &|_| false).await
 }
@@ -285,12 +317,17 @@ pub async fn readiness_for(
     requester_run: Option<i64>,
     parked: ParkedTest<'_>,
 ) -> sqlx::Result<Readiness> {
+    let (approval, live): (Vec<LiveRow>, Vec<LiveRow>) = live_rows(pool)
+        .await?
+        .into_iter()
+        .partition(|run| run.parked_for_approval);
     Ok(Readiness {
         version: env!("CARGO_PKG_VERSION"),
-        live_runs: live_runs(pool).await?,
+        live_runs: live.len() as i64,
         draining: is_draining(),
         job_passes: job_passes_in_flight(),
         waiting_on: blocking_runs(pool, requester_run, parked).await?,
+        parked_for_approval: approval.into_iter().map(|run| run.id).collect(),
         pid: std::process::id(),
     })
 }
@@ -922,6 +959,164 @@ mod tests {
                 chat_id: Some("chat-b".to_owned())
             }]
         );
+    }
+
+    /// A run paused on an action nobody has decided yet: its process is gone and the proposal is
+    /// what resumes it. Returns the run and the proposal.
+    async fn seed_run_parked_for_approval(pool: &SqlitePool) -> (i64, i64) {
+        let run = seed_run(pool, "awaiting_approval").await;
+        let proposal = sqlx::query(
+            "INSERT INTO proposals (kind, status, run_id, reasoning, created_at)
+             VALUES ('action-approval', 'pending', ?, 'why', '2026-10-19T00:00:00Z')",
+        )
+        .bind(run)
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        (run, proposal)
+    }
+
+    #[tokio::test]
+    async fn a_run_parked_for_approval_does_not_hold_a_restart() {
+        let pool = crate::testdb::fresh_pool().await;
+        let (run, _) = seed_run_parked_for_approval(&pool).await;
+
+        let ready = readiness(&pool).await.unwrap();
+        assert_eq!(ready.live_runs, 0);
+        assert!(ready.waiting_on.is_empty());
+        assert_eq!(ready.parked_for_approval, vec![run]);
+        assert_eq!(
+            live_runs(&pool).await.unwrap(),
+            1,
+            "the keep-awake count is not the readiness count"
+        );
+
+        let _reopen = Reopen;
+        assert!(begin_draining());
+        let stopped = std::cell::Cell::new(false);
+        let outcome = restart_when_idle(
+            &pool,
+            None,
+            Duration::ZERO,
+            Duration::from_millis(1),
+            false,
+            || stopped.set(true),
+            &|_| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, DrainOutcome::Stopped);
+        assert!(stopped.get());
+    }
+
+    #[tokio::test]
+    async fn a_running_run_holds_a_restart_beside_one_parked_for_approval() {
+        let pool = crate::testdb::fresh_pool().await;
+        let (parked, _) = seed_run_parked_for_approval(&pool).await;
+        let working = seed_run(&pool, "running").await;
+
+        let ready = readiness(&pool).await.unwrap();
+        assert_eq!(ready.live_runs, 1);
+        assert_eq!(
+            ready.waiting_on,
+            vec![BlockingRun {
+                run_id: working,
+                chat_id: None
+            }]
+        );
+        assert_eq!(ready.parked_for_approval, vec![parked]);
+
+        let _reopen = Reopen;
+        assert!(begin_draining());
+        let outcome = restart_when_idle(
+            &pool,
+            None,
+            Duration::ZERO,
+            Duration::from_millis(1),
+            false,
+            || panic!("stopped under a live run"),
+            &|_| false,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            DrainOutcome::TimedOut { live_runs: 1, .. }
+        ));
+    }
+
+    /// Only a pending action approval parks a run. Any other proposal leaves it with nothing that
+    /// could resume it after a restart, so it still holds one.
+    #[tokio::test]
+    async fn a_decided_or_unrelated_proposal_does_not_park_a_run() {
+        let pool = crate::testdb::fresh_pool().await;
+        let (decided, proposal) = seed_run_parked_for_approval(&pool).await;
+        sqlx::query("UPDATE proposals SET status = 'approved' WHERE id = ?")
+            .bind(proposal)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (unrelated, proposal) = seed_run_parked_for_approval(&pool).await;
+        sqlx::query("UPDATE proposals SET kind = 'team-action' WHERE id = ?")
+            .bind(proposal)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let ready = readiness(&pool).await.unwrap();
+        assert_eq!(ready.live_runs, 2);
+        assert_eq!(
+            ready
+                .waiting_on
+                .iter()
+                .map(|b| b.run_id)
+                .collect::<Vec<_>>(),
+            vec![decided, unrelated]
+        );
+        assert!(ready.parked_for_approval.is_empty());
+    }
+
+    /// The restart and the next start's reconciliations leave a parked run as it was: the same
+    /// proposal is still there to approve.
+    #[tokio::test]
+    async fn a_run_parked_for_approval_survives_a_restart() {
+        let pool = crate::testdb::fresh_pool().await;
+        let (run, proposal) = seed_run_parked_for_approval(&pool).await;
+
+        let _reopen = Reopen;
+        assert!(begin_draining());
+        let outcome = restart_when_idle(
+            &pool,
+            None,
+            Duration::ZERO,
+            Duration::from_millis(1),
+            false,
+            || {},
+            &|_| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, DrainOutcome::Stopped);
+
+        crate::execution::runs::reconcile_orphaned_runs(&pool)
+            .await
+            .unwrap();
+        crate::execution::runs::reconcile_stranded_approvals(&pool)
+            .await
+            .unwrap();
+        crate::proposals::expire_orphaned_approvals(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(status_of(&pool, run).await, "awaiting_approval");
+        let pending: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM proposals WHERE run_id = ? AND status = 'pending'")
+                .bind(run)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(pending, vec![proposal]);
     }
 
     #[tokio::test]
