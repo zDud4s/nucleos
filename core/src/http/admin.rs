@@ -656,7 +656,8 @@ pub(super) struct UpdateReadinessQuery {
 /// already draining. What the updater asks before it stops anything.
 ///
 /// `waiting_on` leaves out runs parked on a question, and the requester's own chat when
-/// `requester_run` is given.
+/// `requester_run` is given. A run waiting on an undecided approval is in neither `live_runs` nor
+/// `waiting_on`; it is listed in `parked_for_approval`.
 async fn get_update_readiness(
     State(state): State<AppState>,
     Query(query): Query<UpdateReadinessQuery>,
@@ -922,10 +923,10 @@ struct SystemShutdownQuery {
     requester_run: Option<i64>,
 }
 
-/// `POST /system/shutdown`: stop the daemon once no run is live, without ever interrupting one.
+/// `POST /system/shutdown`: stop the daemon once no run blocks, without ever interrupting one.
 ///
 /// Answers 202 at once with the readiness it saw; the wait happens in a task and new work is
-/// refused from then on (`shutdown.rs`). With no run live the daemon leaves by the graceful path of
+/// refused from then on (`shutdown.rs`). With no run blocking the daemon leaves by the graceful path of
 /// `/daemon/shutdown` (exit 0, which also stops the Windows `--supervise` loop relaunching it). On
 /// timeout it carries on and `GET /system/update-readiness` shows `draining: false`. A second
 /// request while draining changes nothing.
