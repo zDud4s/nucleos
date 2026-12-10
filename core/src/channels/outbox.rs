@@ -190,7 +190,7 @@ pub async fn enqueue(
 ) -> sqlx::Result<i64> {
     // `verb` names what the `action` column cannot hold (see migration 0380).
     let verb = matches!(action, NewAction::CreateTopic { .. }).then_some("create_topic");
-    // `verb_ext` names what `verb` cannot hold either (see migration 0394).
+    // `verb_ext` names what `verb` cannot hold either (see migration 0399).
     let verb_ext = matches!(action, NewAction::RenameTopic { .. }).then_some("rename_topic");
     let (name, lane, payload, ttl) = match &action {
         NewAction::Send {

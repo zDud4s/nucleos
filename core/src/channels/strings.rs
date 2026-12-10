@@ -105,10 +105,6 @@ pub enum Text {
         project: String,
     },
     MailNotArmed,
-    Feed {
-        kind: String,
-        summary: String,
-    },
     /// Why a channel's category topics cannot be used; the one notice that names its channel.
     TopicsUnavailable {
         channel: String,
@@ -271,7 +267,6 @@ pub fn render(text: &Text) -> String {
         Text::PairInvalid => "That pairing code is invalid or expired.".to_string(),
         Text::ProjectPrefix { project } => format!("[{project}] "),
         Text::MailNotArmed => "Mail is not armed.".to_string(),
-        Text::Feed { kind, summary } => format!("{kind}: {summary}"),
         Text::TopicsUnavailable { channel, cause } => {
             let why = match cause.as_str() {
                 "not_forum" => "the home chat has no topics enabled",
@@ -556,10 +551,6 @@ mod tests {
             Text::TopicsUnavailable {
                 channel: "telegram".into(),
                 cause: "not_forum".into(),
-            },
-            Text::Feed {
-                kind: "job_done".into(),
-                summary: "built".into(),
             },
             Text::DecisionApplied {
                 question: "Which database?".into(),

@@ -240,10 +240,12 @@ the contract, not a snapshot.
 | `channels/replies.rs` | Turn cycle and queue notices sent back to a channel. |
 | `channels/routing.rs` | Notifications to the primary channel. |
 | `channels/routing/alerts.rs` | Kill switch and budget pause/resume announcements to the primary channel, and the gate that spaces spend-driven budget evaluations. |
-| `channels/routing/announce.rs` | Feed lines to the primary channel's outbox (policy, category topic, project prefix, 24 h TTL). |
+| `channels/routing/announce.rs` | Feed lines to the primary channel's outbox (policy, category topic, project prefix, repeats, 24 h TTL). |
 | `channels/routing/category.rs` | Which topic category a feed kind belongs to (`category_of`, pure). |
+| `channels/routing/dedup.rs` | The in-memory record of feed messages just sent, so a repeat within 10 minutes is dropped. |
 | `channels/routing/digest.rs` | The hourly digest of refused actions to the home conversation, and its marker. |
 | `channels/routing/policy.rs` | Per-channel notification policy: resolving, merging and storing it. |
+| `channels/routing/render.rs` | One readable line per feed kind: emoji, project, names, the length cut (pure). |
 | `channels/routing/seed.rs` | Routing cursors per channel (seed, reseed, turn watermark) and the routing state readout. |
 | `channels/schema.rs` | Test-only: checks that migrations 0220-0227, 0230 and 0237 create the channel tables, indexes and CHECKs. |
 | `channels/streaming.rs` | Progress streaming of a running channel turn: throttled edits of the ack message with the live text tail, and the "finished" edit at turn end. |
