@@ -33,3 +33,14 @@ type TopicCreator interface {
 	// ReasonNoRights and ReasonThreadNotFound are Permanent.
 	CreateTopic(ctx context.Context, conversation, name string) (threadID string, err error)
 }
+
+// TopicRenamer is the optional interface of an adapter that can rename topics in
+// place. The Runner hands it rename_topic actions instead of calling Execute; a
+// rename_topic reaching an adapter that does not implement it fails permanently.
+// As with TopicCreator, the adapter declares Topics in its Capabilities.
+type TopicRenamer interface {
+	// RenameTopic renames the topic threadID (a decimal string) of the chat
+	// conversation to name. A platform answering that nothing changed is a success.
+	// Failures are classified as in Execute.
+	RenameTopic(ctx context.Context, conversation, threadID, name string) error
+}

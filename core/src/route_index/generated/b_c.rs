@@ -683,6 +683,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_capacity",
     },
     RouteEntry {
+        method: "PUT",
+        path: "/concurrency/capacity/{key}",
+        purpose: "Sets one number's mode, `fixed` or `auto`; the key is a readout key (`slots`, `total`, `wave_workers`, `slots:<project>`).",
+        body: Body::Shapeless("CapacityModeRequest"),
+        handler: "put_capacity_mode",
+    },
+    RouteEntry {
         method: "POST",
         path: "/concurrency/waves",
         purpose: "A controller's wave asks here for the slots its workers will hold, keeps them by renewing, and gives them back.",
