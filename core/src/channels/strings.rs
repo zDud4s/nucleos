@@ -129,6 +129,14 @@ pub enum Text {
     DecisionWrongChannel,
 }
 
+// The five topic names. English: spec 2026-12-03-telegram-mensagens-legiveis-design section C
+// renamed them, superseding the Portuguese names of the topics spec.
+pub const TOPIC_WORK: &str = "Work";
+pub const TOPIC_VERIFICATION: &str = "Verification";
+pub const TOPIC_CLEANUP: &str = "Cleanup";
+pub const TOPIC_FAILURES: &str = "Failures";
+pub const TOPIC_OTHER: &str = "Other";
+
 /// The name a category's topic is created with: `Category::name`.
 pub fn topic_name(category: Category) -> &'static str {
     category.name()
