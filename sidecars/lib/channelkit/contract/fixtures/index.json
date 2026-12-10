@@ -2,7 +2,7 @@
   "tags": ["hello", "hello_response", "error_response", "media_response",
            "event", "conversation", "event.action", "event_response",
            "part_in.text", "part_in.audio", "part_in.image", "part_in.file", "part_in.unsupported",
-           "outbox_response", "ephemeral", "action", "action.send", "action.edit", "action.answer_action", "action.create_topic",
+           "outbox_response", "ephemeral", "action", "action.send", "action.edit", "action.answer_action", "action.create_topic", "action.rename_topic",
            "part_out.text", "part_out.image", "part_out.file", "part_out.audio", "buttons",
            "ack.ok", "ack.failed", "ack_response", "renew", "renew_response"],
   "fixtures": [
@@ -79,6 +79,8 @@
     {"file": "outbox/create-topic.json", "shape": "action", "covers": ["action", "action.create_topic"], "valid": true, "expect": {"/conversation": "-100123", "/name": "nucleos"}},
     {"file": "outbox/create-topic-without-name.json", "shape": "action", "covers": ["action.create_topic"], "valid": false, "error": {"code": "required_if", "at": "/name"}, "go": {"fallback_ack": "invalid_action"}},
     {"file": "outbox/create-topic-with-parts.json", "shape": "action", "covers": ["action.create_topic"], "valid": false, "error": {"code": "forbidden", "at": "/parts"}, "go": {"fallback_ack": "invalid_action"}},
+    {"file": "outbox/rename-topic.json", "shape": "action", "covers": ["action", "action.rename_topic"], "valid": true, "expect": {"/conversation": "-100123", "/thread_id": "42", "/name": "Work"}},
+    {"file": "outbox/rename-topic-without-thread.json", "shape": "action", "covers": ["action.rename_topic"], "valid": false, "error": {"code": "required_if", "at": "/thread_id"}, "go": {"fallback_ack": "invalid_action"}},
     {"file": "outbox/send-with-generation.json", "shape": "action", "covers": ["action", "action.send"], "valid": true, "expect": {"/generation": 2}},
     {"file": "outbox/send-unknown-field.json", "shape": "action", "covers": ["action.send"], "valid": false, "error": {"code": "decode"}, "go": {"valid": true, "canonical": "outbox/send-text.json"}},
     {"file": "outbox/send-empty-parts.json", "shape": "action", "covers": ["action.send"], "valid": false, "error": {"code": "empty", "at": "/parts"}, "go": {"fallback_ack": "invalid_action"}},
