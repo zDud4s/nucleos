@@ -3,7 +3,7 @@
 //! S8 adds two closers: `direct-write:<target>` closes when the scan of that target comes back
 //! clean ([`close_direct_write_if_clean`], called by `direct_write::scan_project`), and every other
 //! ticket goes stale on the clocks of `stale_ids`. [`close_stale`], a step of its own on the resolver
-//! tick (it used to ride `direct_write::scan_all`, whose git work can eat the step timeout), runs
+//! tick (apart from `direct_write::scan_all`, whose git work can eat the step timeout), runs
 //! [`revalidate_parked`], that and the subject-vanished sweep of `vanished`.
 //!
 //! `machine::open_conflict_tickets` reopens `conflict:<source>-><target>` on every tick while an
@@ -213,7 +213,7 @@ pub async fn close_stale_at(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Resu
 }
 
 /// Looks again at every parked ticket (the launcher gave up on it and nobody has touched it since)
-/// and closes the ones whose work is no longer the queue's to do: `duplicate of #N` when a newer live
+/// and closes the ones whose work belongs to someone else: `duplicate of #N` when a newer live
 /// ticket of the project has the same title fingerprint, `covered by <owner>` when a spec tree's
 /// pending start, live branch or open node contains all of its paths. Machine tickets (`master-red`,
 /// `ci-red`, `conflict`, `release-diverged`, ...) are left to their own closers. Tickets without a
