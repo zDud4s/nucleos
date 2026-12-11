@@ -72,6 +72,7 @@ mod stepup;
 mod tasks;
 mod tasks_session;
 mod team;
+mod brain_folders;
 mod themes;
 mod tree_diff;
 mod tree_overview;
@@ -178,6 +179,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::route_index::routes())
         .merge(team::routes())
         .merge(themes::routes())
+        .merge(brain_folders::routes())
         .merge(tree_overview::routes())
         .merge(crate::tree_job::http::routes())
         .merge(crate::tree_job::open::routes())
