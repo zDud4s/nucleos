@@ -21,9 +21,27 @@ pub(super) enum Queueable {
     MergeOnly,
 }
 
+/// What the reads concluded about an operation the queue applies to.
+enum Admission {
+    Refuse(Decision),
+    AlreadyQueued {
+        request_id: i64,
+        rest: &'static str,
+    },
+    Submit {
+        repo: crate::execution::vcs::ResolvedRepo,
+        op: crate::execution::vcs::Op,
+        why: String,
+        rest: &'static str,
+    },
+}
+
 /// The `deny` that answers a call whose operation the queue takes, or `None` when it does not apply
 /// and the call keeps its verdict. The caller has already established that the run is in flight and
 /// that the project's rules were read.
+///
+/// The reads are bounded by the hook's budget, and running out of it is a `None` like any other
+/// failed probe. The writes come after them, outside the bound, so none is cut half way.
 pub(super) async fn queued_git_decision(
     state: &AppState,
     run_id: i64,
@@ -31,7 +49,58 @@ pub(super) async fn queued_git_decision(
     cwd: Option<&str>,
     payload: &PreToolUsePayload,
     queueable: Queueable,
+    started: Instant,
 ) -> Option<Decision> {
+    let reads = admission(state, run_id, project_id, cwd, payload, queueable);
+    match hook_budget::within(started, run_id, "declared git probes", reads)
+        .await
+        .flatten()?
+    {
+        Admission::Refuse(decision) => Some(decision),
+        Admission::AlreadyQueued { request_id, rest } => {
+            let _ = count_denial_and_stop_a_prober(state, run_id, &payload.tool_name).await;
+            Some(Decision {
+                decision: "deny".to_owned(),
+                reason: format!(
+                    "this action is already in the daemon's git queue as request {request_id}, and \
+                     will be carried out there — do not attempt it again{rest}"
+                ),
+            })
+        }
+        Admission::Submit {
+            repo,
+            op,
+            why,
+            rest,
+        } => {
+            let request_id = crate::execution::vcs::submit_declared(
+                &state.pool,
+                &repo,
+                &op,
+                crate::execution::vcs::Origin::Run(run_id),
+            )
+            .await
+            .ok()?;
+            Some(Decision {
+                decision: "deny".to_owned(),
+                reason: format!(
+                    "this action was handed to the daemon's git queue as request {request_id} \
+                     because {why}, and will be carried out there — do not attempt it again{rest}"
+                ),
+            })
+        }
+    }
+}
+
+/// The read-only half of [`queued_git_decision`]: safe to drop at any await.
+async fn admission(
+    state: &AppState,
+    run_id: i64,
+    project_id: Option<&str>,
+    cwd: Option<&str>,
+    payload: &PreToolUsePayload,
+    queueable: Queueable,
+) -> Option<Admission> {
     let project_id = project_id?;
     let run_cwd = cwd?;
     let command = payload.tool_input.get("command").and_then(Value::as_str)?;
@@ -120,10 +189,10 @@ pub(super) async fn queued_git_decision(
     // A run is never the owner's top-level session, so a declared push does not auto-queue: it is
     // refused and says who may push.
     if matches!(op, crate::execution::vcs::Op::Push { .. }) {
-        return Some(Decision {
+        return Some(Admission::Refuse(Decision {
             decision: "deny".to_owned(),
             reason: crate::role_policy::PUSH_REFUSAL.to_owned(),
-        });
+        }));
     }
 
     let rest = if segments.len() > 1 {
@@ -138,33 +207,17 @@ pub(super) async fn queued_git_decision(
             .await
             .ok()?
     {
-        let _ = count_denial_and_stop_a_prober(state, run_id, &payload.tool_name).await;
-        return Some(Decision {
-            decision: "deny".to_owned(),
-            reason: format!(
-                "this action is already in the daemon's git queue as request {request_id}, and \
-                 will be carried out there — do not attempt it again{rest}"
-            ),
-        });
+        return Some(Admission::AlreadyQueued { request_id, rest });
     }
-    let request_id = crate::execution::vcs::submit_declared(
-        &state.pool,
-        &repo,
-        &op,
-        crate::execution::vcs::Origin::Run(run_id),
-    )
-    .await
-    .ok()?;
     let why = if declaration.is_some() {
         format!("{project_id} declared {} in advance", op.kind())
     } else {
         "a tree leaf may bring its tree's base into its own worktree".to_owned()
     };
-    Some(Decision {
-        decision: "deny".to_owned(),
-        reason: format!(
-            "this action was handed to the daemon's git queue as request {request_id} because \
-             {why}, and will be carried out there — do not attempt it again{rest}"
-        ),
+    Some(Admission::Submit {
+        repo,
+        op,
+        why,
+        rest,
     })
 }
