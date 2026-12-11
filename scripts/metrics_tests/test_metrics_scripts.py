@@ -64,6 +64,26 @@ class LeafContext(unittest.TestCase):
         before, after = lic.measure(c, "2026-10-29", "2026-11-10", "2026-11-11T06:00:00")
         self.assertEqual((before, after), ([100, 300], [50]))
 
+    def test_shared_fixture_matches_the_value_the_daemon_stores(self):
+        """The same stream and expected number are checked by the Rust test in
+        core/src/execution/runs/context_given.rs (`initial_context` is `runs.initial_context`)."""
+        here = os.path.join(os.path.dirname(__file__), "fixtures")
+        with open(os.path.join(here, "leaf_initial_context_stream.jsonl"), encoding="utf-8") as f:
+            lines = [line for line in f.read().splitlines() if line.strip()]
+        with open(os.path.join(here, "leaf_initial_context_expected.txt"), encoding="utf-8") as f:
+            expected = int(f.read().strip())
+        c = fixture()
+        c.execute("INSERT INTO work_nodes VALUES ('n','leaf','done','j')")
+        c.execute("INSERT INTO runs VALUES (1,'2026-11-12')")
+        c.execute("INSERT INTO work_node_runs VALUES ('n',1)")
+        for seq, line in enumerate(lines):
+            c.execute(
+                "INSERT INTO run_events VALUES (1,?,?,?)",
+                (seq, json.loads(line)["type"], line),
+            )
+        before, after = lic.measure(c, "2026-10-29", "2026-11-10", "2026-11-11T06:00:00")
+        self.assertEqual((before, after), ([], [expected]))
+
 
 if __name__ == "__main__":
     unittest.main()
