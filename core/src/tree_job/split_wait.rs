@@ -4,7 +4,8 @@
 //! `manifest.extra["pending_starts"]` with that `parent` (a start a slot or the disk kept out of
 //! the tree has no branch yet). `close` records a `split` report of a held top node only when it
 //! has a child; the driver keeps the branch waiting, with no rescue and no owner question, while a
-//! child is unsettled or still pending.
+//! child is unsettled or still pending. The relaunch that follows a `handoff` report waits too
+//! (`wrap`, ticket #796): nothing is started or counted until the children settle.
 
 use serde_json::Value;
 

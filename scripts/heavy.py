@@ -91,6 +91,7 @@ TerminateProcess.
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import os
@@ -3791,7 +3792,11 @@ def pin_sccache_env(env: dict) -> dict:
     refuses every incremental compile (`CannotCache(incremental)` in its log, measured
     2026-12-09 for nucleos_base). With it off the members become cacheable across target dirs.
     The value is a constant, so it is byte-identical in every worktree.
+
+    SCCACHE_IDLE_TIMEOUT=0: the server stays up between jobs instead of exiting when idle and
+    being restarted by a rustc inside some job's kill-on-close job (see ensure_sccache_server).
     Edits env in place and returns it."""
+    env.setdefault("SCCACHE_IDLE_TIMEOUT", "0")
     env.setdefault("SCCACHE_DIR", str(_dev_home() / "sccache"))
     env.setdefault("SCCACHE_CACHE_SIZE", "10G")
     env.setdefault("SCCACHE_SERVER_PORT", SCCACHE_DEFAULT_PORT)
@@ -3804,6 +3809,63 @@ def _sccache_exe(env: dict) -> str | None:
     if wrapper and "sccache" in os.path.basename(wrapper).lower() and os.path.exists(wrapper):
         return wrapper
     return shutil.which("sccache", path=env.get("PATH"))
+
+
+def _sccache_wrapper(env: dict) -> str | None:
+    """The sccache a cargo child will wrap rustc with, or None when it uses none. Cargo's own
+    precedence: RUSTC_WRAPPER (even empty), CARGO_BUILD_RUSTC_WRAPPER, then
+    `build.rustc-wrapper` in the user-level cargo config."""
+    wrapper = env.get("RUSTC_WRAPPER", env.get("CARGO_BUILD_RUSTC_WRAPPER"))
+    if wrapper is None:
+        import tomllib
+
+        home = Path(env.get("CARGO_HOME") or (_own_profile(env) + "/.cargo"))
+        cfg = home / "config.toml"
+        if not cfg.is_file():
+            cfg = home / "config"
+        if not cfg.is_file():
+            return None
+        data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+        wrapper = (data.get("build") or {}).get("rustc-wrapper")
+    if not isinstance(wrapper, str) or "sccache" not in os.path.basename(wrapper).lower():
+        return None
+    return _sccache_exe(dict(env, RUSTC_WRAPPER=wrapper))
+
+
+def ensure_sccache_server(env: dict, timeout: float = 15.0) -> None:
+    """Start the shared sccache server OUTSIDE any job's kill-on-close job, before the child that
+    would otherwise start it is spawned.
+
+    WHY (#802, #811): the first rustc client starts the server, so it was born inside that run's
+    job object and died with it (normal exit, stall or pressure kill), cutting every other build's
+    connection ("error reading compile response from server ... os error 10054").
+
+    A non-zero exit means a server already runs. An isolated broker (NUCLEOS_HEAVY_DIR, the
+    tests) never starts one, since it would take over the machine's port with its own cache dir;
+    NUCLEOS_HEAVY_SCCACHE_START=1/0 forces it on or off. Best effort: never raises."""
+    try:
+        switch = env.get("NUCLEOS_HEAVY_SCCACHE_START")
+        if switch == "0" or (switch != "1" and env.get("NUCLEOS_HEAVY_DIR")):
+            return
+        exe = _sccache_wrapper(env)
+        if not exe:
+            return
+        # DEVNULL: a server that inherits a pipe keeps it open and the reader waits for ever.
+        # cwd: on Windows a long-lived server would pin the worktree it was started in.
+        kw: dict = dict(env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=timeout, cwd=tempfile.gettempdir())
+        cmd = [exe, "--start-server"]
+        if os.name != "nt":
+            subprocess.run(cmd, start_new_session=True, **kw)
+            return
+        no_window, breakaway = 0x08000000, 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
+        try:
+            subprocess.run(cmd, creationflags=no_window | breakaway, **kw)
+        except OSError:
+            # An outer job that forbids breakaway refuses CreateProcess.
+            subprocess.run(cmd, creationflags=no_window, **kw)
+    except Exception:
+        pass
 
 
 def sccache_counters(env: dict, timeout: float = 5.0) -> dict | None:
@@ -3820,34 +3882,6 @@ def sccache_counters(env: dict, timeout: float = 5.0) -> dict | None:
         return parse_sccache_stats(out.stdout.decode("utf-8", "replace"))
     except Exception:
         return None
-
-
-def ensure_sccache_server(env: dict, timeout: float = 10.0) -> None:
-    """Start the shared sccache server from the broker, outside the job's kill-on-close Job
-    object (#811). Left to the first rustc wrapper call, it is born inside one job's tree, dies
-    when that job closes, and resets every other worktree's compile (os error 10054). An
-    "already running" failure is fine. Best effort: it must never fail a job.
-    NUCLEOS_HEAVY_SCCACHE_START=0 turns it off."""
-    try:
-        if os.environ.get("NUCLEOS_HEAVY_SCCACHE_START") == "0":
-            return
-        exe = _sccache_exe(env)
-        if not exe:
-            return
-        cmd = [exe, "--start-server"]
-        # No pipe the server could hold open, and no cwd inside a worktree it would pin.
-        kw: dict = dict(env=env, cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
-        if os.name != "nt":
-            subprocess.run(cmd, start_new_session=True, **kw)
-            return
-        base = 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-        try:
-            subprocess.run(cmd, creationflags=base | 0x01000000, **kw)  # breakaway
-        except OSError:
-            subprocess.run(cmd, creationflags=base, **kw)  # an outer job forbids breakaway
-    except Exception:
-        pass
 
 
 def parse_sccache_stats(text: str) -> dict | None:
@@ -5618,6 +5652,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             pin_sccache_env(env)  # one server, one cache for every job (also a wrapper's cargo)
         if env is not None and _is_cargo(argv):
             env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
+        if env is not None and (held or kind == "cargo" or cargo_argv):
+            ensure_sccache_server(env)  # #802: before the child joins the kill-on-close job
         ff = _failfirst_plan(argv, run_argv, directory)
         run_argv = ff.run_argv
         facts = _test_facts(argv)
@@ -5676,11 +5712,13 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         stop = mark_started(held)
         if stop is not None:
             return stop
+        tail = OutputTail()
         try:
-            code, stats = run_child(argv, env, None)
+            code, stats = run_child(argv, env, None, tap=tail.feed)
         except OSError as exc2:
             code, stats = _spawn_failed(argv, exc2), _new_stats()
-        append_log({
+            tail = None
+        fallback_row = {
             "v": LOG_VERSION, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "token": had_token, "nested": nested, "in_held": in_held,
             "end": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -5689,7 +5727,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             "run_s": round(time.time() - t_start, 3), "compiled": stats["compiled"],
             "fp_hit": False, "fp_miss": False, "exit": code,
             "argv0": argv[0], "argv": _log_argv(argv), "broker_error": f"{type(exc).__name__}: {exc}",
-        }, _safe_state_dir())
+        }
+        _tail_save(tail, _safe_state_dir(), fallback_row)
+        append_log(fallback_row, _safe_state_dir())
         return code
 
     stop = mark_started(held)  # admitted: the unit's warm dir is in use from here on
@@ -5730,15 +5770,18 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         if env is not None and (_is_cargo(argv) or kind == "cargo"):
             ensure_sccache_server(env)  # before the child, so it is not born inside `job`
         sc_before = sccache_counters(env) if env is not None and _is_cargo(argv) else None
+        tail = OutputTail()
         code, stats = run_child(run_argv, env, job, low=warm,
                                 progress=directory / "progress" / str(os.getpid()),
                                 yield_check=yield_check, on_test_phase=on_test_phase,
-                                tap=row_tap, facts=facts,
+                                tap=_join_taps(row_tap, tail.feed),
+                                facts=facts,
                                 held_dir=directory if own_held else None,
                                 held_extra=held_extra)
     except OSError as exc:
         code, stats = _spawn_failed(argv, exc), _new_stats()
         row["broker_error"] = f"spawn: {exc}"
+        tail = None  # the command never ran: there is no output to keep
     except BaseException:
         _release_all(directory, lock_hash, holding, lease)
         raise
@@ -5797,6 +5840,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             _record_fingerprint(directory, fp, root, code, stats)
     except Exception as exc:  # a full disk must never change the job's exit code
         sys.stderr.write(f"heavy: could not record the fingerprint: {exc}\n")
+    _tail_save(tail, directory, row)
     append_log(row, directory)
     if rec.get("dedup_key") and not (stalled or preempted or pressure):
         _dedup_publish(directory, rec, arrival_q, code)
@@ -5853,6 +5897,93 @@ def _join_taps(*taps):
         for t in taps:
             t(seg)
     return both
+
+
+# The end of each job's output, kept in `<state dir>/tails/` where it can be read after the job
+# is gone; the job's log.jsonl row names the file.
+TAIL_DIR_NAME = "tails"
+TAIL_MAX_LINES = 200
+TAIL_MAX_BYTES = 64 * 1024
+TAIL_KEEP_FILES = 200
+TAIL_KEEP_S = 7 * 86400.0
+
+
+class OutputTail:
+    """The last TAIL_MAX_LINES output segments, never more than TAIL_MAX_BYTES of them."""
+
+    def __init__(self) -> None:
+        self._lines: collections.deque[bytes] = collections.deque()
+        self._size = 0
+        self._lock = threading.Lock()  # stdout and stderr are pumped by two threads
+
+    def feed(self, seg: bytes) -> None:
+        """One segment of either stream, terminator included. A segment ending in a lone `\\r`
+        is a progress bar redraw, about to be overwritten: keeping them would push the real
+        lines out."""
+        if seg.endswith(b"\r"):
+            return
+        seg = seg[-TAIL_MAX_BYTES:]  # one huge line keeps only its end
+        with self._lock:
+            self._lines.append(seg)
+            self._size += len(seg)
+            while len(self._lines) > TAIL_MAX_LINES or self._size > TAIL_MAX_BYTES:
+                self._size -= len(self._lines.popleft())
+
+    def data(self) -> bytes:
+        with self._lock:
+            return b"".join(self._lines)
+
+    def save(self, directory) -> str | None:
+        """Write the tail to a new file under `directory`/tails and prune the older ones.
+        Returns the file's path, or None when it could not be written."""
+        tails = Path(directory).absolute() / TAIL_DIR_NAME
+        # The pid tells concurrent jobs apart; the random part, a reused pid within a second.
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{os.urandom(4).hex()}.log"
+        path = tails / name
+        try:
+            tails.mkdir(parents=True, exist_ok=True)
+            with open(path, "xb") as f:
+                f.write(self.data())
+        except OSError:
+            return None
+        _prune_tails(tails, keep=path)
+        return str(path)
+
+
+def _prune_tails(tails: Path, keep: Path) -> None:
+    """Remove tail files older than TAIL_KEEP_S, then the oldest beyond TAIL_KEEP_FILES. `keep`
+    (the file just written) counts towards the limit and is never removed."""
+    found: list[tuple[float, Path]] = []
+    try:
+        for f in tails.glob("*.log"):
+            if f.name == keep.name:
+                continue
+            try:
+                found.append((f.stat().st_mtime, f))
+            except OSError:
+                pass  # another broker pruned it first
+    except OSError:
+        return
+    found.sort(reverse=True)  # newest first
+    now = time.time()
+    for i, (mtime, f) in enumerate(found):
+        if i >= TAIL_KEEP_FILES - 1 or now - mtime > TAIL_KEEP_S:
+            try:
+                f.unlink()
+            except OSError:
+                pass  # already gone, or open in a reader
+
+
+def _tail_save(tail: OutputTail | None, directory: Path, row: dict) -> None:
+    """Write the tail and note its path in the job's log row; never changes the job's outcome."""
+    if tail is None:
+        return
+    try:
+        path = tail.save(directory)
+        if path:
+            row["output_tail"] = path
+    except Exception:
+        pass
 
 
 def _cache_hit(plan, argv: list[str], opts: dict) -> int:
