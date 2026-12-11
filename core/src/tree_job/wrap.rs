@@ -2,7 +2,8 @@
 //! when its run ended with a `handoff` report or died without one.
 //!
 //! The driver owns every other outcome: a node whose run is gone after a `done`, `blocked` or
-//! `failed` report is left alone here.
+//! `failed` report is left alone here. So is a branch's top node that died without a report while
+//! it waits for its children (`split_wait`), until they settle.
 //!
 //! A run that died on an API error a later attempt can get past (a 429 rate limit, the service busy
 //! or unreachable) is not a death of the node's work: it is started again after a backoff, under a
@@ -306,6 +307,14 @@ async fn wrap_node(
             match transient_death(pool, &run_id).await? {
                 Some(ended) => {
                     relaunch_after_backoff(state, &job.id, node_id, &run_id, ended).await
+                }
+                // A top node that waits for its children has nothing to do until they settle.
+                // The interrupted runs above are started again: they may not have opened them all.
+                None if branch.is_some_and(|branch| {
+                    super::split_wait::waits_for_children(&job.manifest, &branch.name)
+                }) =>
+                {
+                    Ok(false)
                 }
                 None => relaunch_or_stop(state, &job.id, node_id, &run_id, &DIED, None).await,
             }
@@ -818,6 +827,81 @@ mod tests {
                 .await
                 .unwrap();
         assert!(prompt.contains("handoff.md"), "{prompt:?}");
+    }
+
+    /// Replaces the children of `branch`: a start queued under `pending_starts` when `queued`,
+    /// and a child branch in `child_state` when one is given.
+    async fn set_children(state: &AppState, queued: bool, child_state: Option<&str>) {
+        let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
+        job.manifest.extra.remove("pending_starts");
+        if queued {
+            job.manifest.extra.insert(
+                "pending_starts".to_owned(),
+                serde_json::json!({ "kid-queued": { "caller": NODE, "parent": "branch" } }),
+            );
+        }
+        if let Some(child_state) = child_state {
+            let mut kid = Branch::new("kid", &[], "core", None);
+            kid.parent = Some("branch".to_owned());
+            kid.state = child_state.to_owned();
+            job.manifest.branches.insert(kid.name.clone(), kid);
+        }
+        store::update(&state.pool, &job).await.unwrap();
+    }
+
+    /// A top node whose run ended without a report while it has children.
+    async fn waiting_top_node(run_id: i64, queued: bool, child_state: Option<&str>) -> AppState {
+        let state = state().await;
+        seed_node(&state, Some("building"), "open", NODE, Some(run_id)).await;
+        seed_run(&state, run_id, "completed").await;
+        seed_launch(&state, NODE).await;
+        set_children(&state, queued, child_state).await;
+        state
+    }
+
+    async fn assert_left_waiting(state: &AppState) {
+        tick(state).await;
+        tick(state).await;
+
+        assert_eq!(all_launches(state, NODE).await, 0, "not relaunched");
+        let (branch, asked) = parked_and_asked(state).await;
+        assert_eq!(branch, "building");
+        assert!(asked.is_empty(), "nobody is asked: {asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_top_node_with_a_queued_child_is_not_relaunched_as_died() {
+        let state = waiting_top_node(61, true, None).await;
+        assert_left_waiting(&state).await;
+    }
+
+    #[tokio::test]
+    async fn a_top_node_with_a_building_child_is_not_relaunched_as_died() {
+        let state = waiting_top_node(62, false, Some("building")).await;
+        assert_left_waiting(&state).await;
+    }
+
+    #[tokio::test]
+    async fn a_top_node_still_silent_after_its_children_settled_is_relaunched() {
+        for (run_id, settled) in [(63, "merged"), (64, "dropped")] {
+            let state = waiting_top_node(run_id, true, Some("building")).await;
+            assert_left_waiting(&state).await;
+
+            set_children(&state, false, Some(settled)).await;
+            tick(&state).await;
+
+            assert_eq!(launches(&state, NODE, "died-").await, 1, "{settled}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handoff_report_relaunches_a_top_node_that_has_children() {
+        let state = waiting_top_node(65, true, Some("building")).await;
+        report(&state, NODE, 65, "handoff").await;
+
+        tick(&state).await;
+
+        assert_eq!(launches(&state, NODE, "wrap-65").await, 1);
     }
 
     #[tokio::test]
