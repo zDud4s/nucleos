@@ -2,8 +2,8 @@
 //!
 //! `decisions::park*` writes the decision and a feed line of its own kind, but not the notice for
 //! the owner. The notice is written straight to the feed, which is what the forwarders read: only
-//! mail notifications wait for the calendar (spec 2026-08-01-calendario-local-design D14). The
-//! driver calls `announce_park` once per newly created decision.
+//! mail notifications wait for the calendar (local calendar spec, D14). The driver calls
+//! `announce_park` once per newly created decision.
 
 use sqlx::SqlitePool;
 
