@@ -4,7 +4,7 @@
 //! [`unclaimed`] gives it back while the pass waits on its trees. What keeps two passes apart on one
 //! spec is [`drive_lock`]: held from the launch decision to the closing audit, so a spec never gets
 //! a second tree and is never audited twice at once. This module also holds the queue of single-spec
-//! requests and the bound on transient tree-resume failures.
+//! requests and the bound on every retry of one spec.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,13 +15,14 @@ use std::time::Duration;
 use sqlx::SqlitePool;
 
 use super::finish::{FinishClaim, FinishError, FinishReport, FinishScope, claim_project};
+use super::model::SpecStatus;
 use super::store;
 use crate::backoff_store::{self, KIND_SPEC_RESUME};
 use crate::state::AppState;
 
 /// How often a pass that gave its claim back looks for it again.
 const RECLAIM_EVERY: Duration = Duration::from_millis(20);
-/// Transient resume failures, one per backoff window, after which the owner is asked.
+/// Failures of one streak, one per backoff window, after which the owner is asked.
 pub(super) const RESUME_ATTEMPTS: u32 = 8;
 /// A queued request that keeps failing is dropped after this long.
 const QUEUED_CEILING_HOURS: i64 = 24;
@@ -160,6 +161,33 @@ pub(super) async fn resume_failed(pool: &SqlitePool, spec_id: &str) -> bool {
         tracing::warn!(%error, %spec_id, "could not record the resume backoff");
     }
     false
+}
+
+/// The backoff key of the failures [`give_up`] counts, apart from the resume streak.
+pub(super) fn error_key(spec_id: &str) -> String {
+    format!("error:{spec_id}")
+}
+
+/// Counts one failure that holds the spec for a later pass: an error while preparing or driving it,
+/// a refused launch, an audit that could not read the database. Counted like [`resume_failed`]; once
+/// the attempts are spent the spec goes to the owner with `reason` and this answers true.
+pub(super) async fn give_up(pool: &SqlitePool, spec_id: &str, reason: &str) -> bool {
+    if !resume_failed(pool, &error_key(spec_id)).await {
+        return false;
+    }
+    let reason = format!("still failing after {RESUME_ATTEMPTS} tries: {reason}");
+    match store::set_status(pool, spec_id, SpecStatus::NeedsOwner, Some(&reason)).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, %spec_id, "could not hand a failing spec to the owner");
+            false
+        }
+    }
+}
+
+/// Ends the streak [`give_up`] counts.
+pub(super) async fn recovered(pool: &SqlitePool, spec_id: &str) {
+    resume_ok(pool, &error_key(spec_id)).await;
 }
 
 /// Ends the streak of resume failures.
