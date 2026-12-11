@@ -4683,6 +4683,20 @@ def release_cap(directory: Path) -> None:
         pass
 
 
+def leaf_run(args: list[str]) -> int:
+    """`broker_run` behind the leaf limits (scripts/heavy_leaf.py). Fail-open."""
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import heavy_leaf  # type: ignore
+    except Exception:
+        return broker_run(args)
+    opts, argv = parse_args(args)
+    agent = opts["agent"] or os.environ.get("NUCLEOS_HEAVY_AGENT")
+    return heavy_leaf.gate(agent, argv, state_dir, lambda: broker_run(args))
+
+
 def broker_run(args: list[str], held: bool = False) -> int:
     """The per-kind cap around `_broker_run`: at most `cap_max()` brokers whose `--agent` starts
     with `cap_prefix()` are in flight at once, so one target slot stays free for the gate.
@@ -6037,7 +6051,7 @@ def main(argv: list[str]) -> int:
                     release_session_slots(state_dir(), os.getpid())
                     maybe_sweep(state_dir())
         try:
-            return broker_run(argv)
+            return leaf_run(argv)
         finally:
             if os.environ.get("NUCLEOS_HEAVY") != "0":
                 maybe_sweep(state_dir())
