@@ -20,6 +20,7 @@ pub mod approved_paths;
 pub mod autoclose;
 pub mod branch_gc;
 pub mod competence;
+pub mod dedup;
 pub mod detect;
 pub mod direct_write;
 pub mod keys;
@@ -225,6 +226,12 @@ pub struct ReportOutcome {
     pub created: bool,
     pub reports: i64,
     pub similar: Vec<TaskRow>,
+    /// Set when the report matched a live ticket by title fingerprint or paths instead of by key:
+    /// `task` is that ticket and `created` is `false`.
+    pub attached: bool,
+    /// Set when the ticket's paths lie inside work a spec tree already plans: the ticket was opened
+    /// and closed at once (`task` is that closed row, `created` is `false`), naming the owner here.
+    pub covered_by: Option<String>,
 }
 
 /// Who closes a task. `Holder`: the owner, by `task_done`. `Green`: the master went green at `sha`
