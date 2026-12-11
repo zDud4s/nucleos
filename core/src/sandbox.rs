@@ -47,7 +47,7 @@ use tokio::process::Command;
 #[cfg(not(windows))]
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
-use crate::process_tree::{TreeKiller, spawn_in_own_group};
+use crate::process_tree::{Litter, TreeKiller, spawn_in_own_group};
 
 pub use crossing::{
     CrossingError, CrossingWriter, InProcessWriter, Untrusted, current_writer, read_crossing,
@@ -604,13 +604,29 @@ fn apply_profile_env(command: &mut Command, profile: &Profile) {
 
 /// The one launch every spawn goes through. With no backend the profile is not enforced; its env is
 /// applied only when the profile asks for it ([`Profile::env_applied`]).
-fn launch(mut command: Command, profile: &Profile) -> io::Result<Contained> {
+fn launch(command: Command, profile: &Profile) -> io::Result<Contained> {
+    launch_into(command, profile, None)
+}
+
+/// [`launch`], also putting the child in `litter` when there is one.
+///
+/// The litter takes the child BEFORE the [`TreeKiller`] does: Windows lets the killer's fresh job
+/// nest under a shared job, but refuses to add a process that already sits in a job of its own to a
+/// shared job with other members, and `Litter::adopt` says nothing about a refusal.
+fn launch_into(
+    mut command: Command,
+    profile: &Profile,
+    litter: Option<&Litter>,
+) -> io::Result<Contained> {
     if profile.env_applied {
         apply_profile_env(&mut command, profile);
     }
     spawn_in_own_group(&mut command);
     command.kill_on_drop(true);
     let child = command.spawn()?;
+    if let (Some(litter), Some(pid)) = (litter, child.id()) {
+        litter.adopt(pid);
+    }
     let killer = child.id().map(TreeKiller::new);
     #[cfg(windows)]
     let child = ContainedChild::Plain(child);
