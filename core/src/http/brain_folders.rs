@@ -134,7 +134,10 @@ pub(super) async fn patch_folder(
     .map_err(|status| {
         (
             status,
-            Json(FolderError::new(FolderErrorCode::Internal, "the request was interrupted")),
+            Json(FolderError::new(
+                FolderErrorCode::Internal,
+                "the request was interrupted",
+            )),
         )
     })?
     .map_err(fail)?;
@@ -190,11 +193,7 @@ pub(super) async fn get_text(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, Failure> {
-    let mut conn = state
-        .pool
-        .acquire()
-        .await
-        .map_err(|e| fail(e.into()))?;
+    let mut conn = state.pool.acquire().await.map_err(|e| fail(e.into()))?;
     let text = folders::folder_text(&mut conn, id).await.map_err(fail)?;
     Ok(Json(serde_json::json!({ "text": text })))
 }
@@ -349,7 +348,10 @@ mod tests {
             .iter()
             .find(|f| f["id"] == a)
             .unwrap();
-        assert_eq!((moved["name"].as_str(), moved["parent_id"].as_i64()), (Some("Gamma"), Some(b)));
+        assert_eq!(
+            (moved["name"].as_str(), moved["parent_id"].as_i64()),
+            (Some("Gamma"), Some(b))
+        );
 
         let (status, _) = call(&state, "PATCH", &uri, Some(r#"{"parent_id":null}"#)).await;
         assert_eq!(status, StatusCode::OK);
@@ -381,12 +383,19 @@ mod tests {
         let state = state().await;
         let (_, tree) = call(&state, "GET", "/brain/folders", None).await;
         let inbox = tree["inbox_id"].as_i64().unwrap();
-        let (status, error) = call(&state, "DELETE", &format!("/brain/folders/{inbox}"), None).await;
-        assert_eq!((status, error["error"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden")));
+        let (status, error) =
+            call(&state, "DELETE", &format!("/brain/folders/{inbox}"), None).await;
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::FORBIDDEN, Some("forbidden"))
+        );
 
         let (status, error) =
             call(&state, "POST", "/brain/folders", Some(r#"{"name":"a/b"}"#)).await;
-        assert_eq!((status, error["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_name")));
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_name"))
+        );
 
         let parent = new_folder(&state, "P", None).await;
         let child = new_folder(&state, "C", Some(parent)).await;
@@ -397,11 +406,17 @@ mod tests {
             Some(&format!(r#"{{"parent_id":{child}}}"#)),
         )
         .await;
-        assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("cycle")));
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::CONFLICT, Some("cycle"))
+        );
 
         let (status, error) =
             call(&state, "DELETE", &format!("/brain/folders/{parent}"), None).await;
-        assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("not_empty")));
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::CONFLICT, Some("not_empty"))
+        );
 
         let mut deepest = child;
         for level in 3..=8 {
@@ -409,7 +424,10 @@ mod tests {
         }
         let body = format!(r#"{{"name":"too deep","parent_id":{deepest}}}"#);
         let (status, error) = call(&state, "POST", "/brain/folders", Some(&body)).await;
-        assert_eq!((status, error["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("too_deep")));
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("too_deep"))
+        );
     }
 
     #[tokio::test]
@@ -438,7 +456,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!((moved["items"].as_u64(), moved["folders"].as_u64()), (Some(2), Some(1)));
+        assert_eq!(
+            (moved["items"].as_u64(), moved["folders"].as_u64()),
+            (Some(2), Some(1))
+        );
         let (_, tree) = call(&state, "GET", "/brain/folders", None).await;
         let in_to = tree["items"]
             .as_array()
@@ -447,7 +468,12 @@ mod tests {
             .filter(|i| i["folder_id"] == to)
             .count();
         assert_eq!(in_to, 2);
-        let sub_row = tree["folders"].as_array().unwrap().iter().find(|f| f["id"] == sub).unwrap();
+        let sub_row = tree["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == sub)
+            .unwrap();
         assert_eq!(sub_row["parent_id"], to);
 
         let (status, error) = call(
@@ -457,7 +483,10 @@ mod tests {
             Some(r#"{"to":999999}"#),
         )
         .await;
-        assert_eq!((status, error["error"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")));
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::NOT_FOUND, Some("not_found"))
+        );
     }
 
     #[tokio::test]
@@ -467,7 +496,11 @@ mod tests {
         let body = format!(r#"{{"folder_id":{folder}}}"#);
         for uri in ["/owner-notes/999999/folder", "/knowledge/999999/folder"] {
             let (status, error) = call(&state, "PATCH", uri, Some(&body)).await;
-            assert_eq!((status, error["error"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")), "{uri}");
+            assert_eq!(
+                (status, error["error"].as_str()),
+                (StatusCode::NOT_FOUND, Some("not_found")),
+                "{uri}"
+            );
         }
         let note = add_note(&state, "n").await;
         let (status, _) = call(
@@ -486,14 +519,23 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let (_, events) = call(&state, "GET", &format!("/brain/folders/{folder}/events"), None).await;
+        let (_, events) = call(
+            &state,
+            "GET",
+            &format!("/brain/folders/{folder}/events"),
+            None,
+        )
+        .await;
         let item_move = events
             .as_array()
             .unwrap()
             .iter()
             .find(|e| e["event"] == "item_move")
             .unwrap();
-        assert_eq!((item_move["who"].as_str(), item_move["item_kind"].as_str()), (Some("owner"), Some("note")));
+        assert_eq!(
+            (item_move["who"].as_str(), item_move["item_kind"].as_str()),
+            (Some("owner"), Some("note"))
+        );
         assert!(
             !item_move.to_string().contains("\"n\"") || item_move["detail"].get("text").is_none(),
             "no note text in an event"
@@ -508,14 +550,23 @@ mod tests {
         let (status, got) = call(&state, "GET", &text_uri, None).await;
         assert_eq!((status, got["text"].is_null()), (StatusCode::OK, true));
 
-        let (status, _) = call(&state, "PUT", &text_uri, Some(r#"{"text":"what lives here"}"#)).await;
+        let (status, _) = call(
+            &state,
+            "PUT",
+            &text_uri,
+            Some(r#"{"text":"what lives here"}"#),
+        )
+        .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (_, got) = call(&state, "GET", &text_uri, None).await;
         assert_eq!(got["text"], "what lives here");
 
         let long = serde_json::json!({ "text": "x".repeat(4001) }).to_string();
         let (status, error) = call(&state, "PUT", &text_uri, Some(&long)).await;
-        assert_eq!((status, error["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("too_long")));
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("too_long"))
+        );
         let exact = serde_json::json!({ "text": "x".repeat(4000) }).to_string();
         let (status, _) = call(&state, "PUT", &text_uri, Some(&exact)).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
@@ -530,16 +581,34 @@ mod tests {
         let (status, _) = call(&state, "PUT", &uri, Some(r#"{"visibility":"on"}"#)).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (_, tree) = call(&state, "GET", "/brain/folders", None).await;
-        let row = tree["folders"].as_array().unwrap().iter().find(|f| f["id"] == folder).unwrap();
-        assert_eq!((row["visibility"].as_str(), row["agent_visible"].as_bool()), (Some("on"), Some(true)));
+        let row = tree["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == folder)
+            .unwrap();
+        assert_eq!(
+            (row["visibility"].as_str(), row["agent_visible"].as_bool()),
+            (Some("on"), Some(true))
+        );
         let (status, _) = call(&state, "PUT", &uri, Some(r#"{"visibility":"maybe"}"#)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
-        let (_, events) = call(&state, "GET", &format!("/brain/folders/{folder}/events?limit=2"), None).await;
+        let (_, events) = call(
+            &state,
+            "GET",
+            &format!("/brain/folders/{folder}/events?limit=2"),
+            None,
+        )
+        .await;
         let events = events.as_array().unwrap();
         assert_eq!(events.len(), 2);
         assert!(events.iter().all(|e| e["who"] == "owner"));
-        assert!(!events.iter().any(|e| e.to_string().contains("what lives here")));
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.to_string().contains("what lives here"))
+        );
     }
 
     /// Every route of this module, with a concrete path.
