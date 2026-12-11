@@ -13,6 +13,7 @@
 
 use crate::storage;
 use sqlx::SqlitePool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -70,6 +71,20 @@ impl MaintenanceLock {
 pub fn global() -> &'static MaintenanceLock {
     static LOCK: OnceLock<MaintenanceLock> = OnceLock::new();
     LOCK.get_or_init(MaintenanceLock::new)
+}
+
+static STARTUP_SETTLED: AtomicBool = AtomicBool::new(false);
+
+/// Records that startup's own work (resuming what the last process left open) has finished.
+/// Nothing unsets it.
+pub fn mark_startup_settled() {
+    STARTUP_SETTLED.store(true, Ordering::Release);
+}
+
+/// Whether [`mark_startup_settled`] has been called in this process. Scheduled maintenance that is
+/// heavy, such as the automatic backup, does not start before it.
+pub fn startup_settled() -> bool {
+    STARTUP_SETTLED.load(Ordering::Acquire)
 }
 
 #[cfg(test)]
@@ -157,6 +172,16 @@ mod tests {
         );
         drop(guard);
         db.close().await;
+    }
+
+    // The only test that marks the process-wide flag, so it can see it unset first.
+    #[test]
+    fn startup_is_not_settled_until_marked_and_stays_so() {
+        assert!(!startup_settled());
+        mark_startup_settled();
+        assert!(startup_settled());
+        mark_startup_settled();
+        assert!(startup_settled());
     }
 
     #[test]
