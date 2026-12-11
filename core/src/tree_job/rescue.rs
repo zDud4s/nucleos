@@ -37,7 +37,7 @@ pub(super) fn tail(text: &str, max: usize) -> &str {
 /// last handoff, when one was written.
 pub(super) fn stopped_suffix(outcome: &str, handoff: Option<&str>) -> String {
     let mut suffix = format!(
-        "\n\nYour previous run ended {outcome}. This is the one automatic rescue run before the owner is asked: find what stopped you, fix the cause and finish the node again."
+        "\n\nYour previous run ended {outcome}. This is an automatic rescue run before the owner is asked: find what stopped you, fix the cause and finish the node again."
     );
     if let Some(handoff) = handoff.map(str::trim).filter(|text| !text.is_empty()) {
         suffix.push_str("\n\nYour last handoff said:\n");
@@ -50,7 +50,7 @@ pub(super) fn stopped_suffix(outcome: &str, handoff: Option<&str>) -> String {
 /// (`fix`, the findings and what to do with them) and the warning that this is the last try.
 pub(super) fn red_suffix(fix: &str) -> String {
     format!(
-        "{fix}\n\nThis is the one automatic rescue run left: the gate stayed red after the automatic fixes, so look for the root cause rather than patching the last finding."
+        "{fix}\n\nThis is the last automatic rescue run before the owner is asked: the gate stayed red after the automatic fixes, so look for the root cause rather than patching the last finding."
     )
 }
 
