@@ -17,13 +17,10 @@ const BACKOFF_MS: [u64; 3] = [100, 300, 700];
 /// (directory name invalid), whatever else it says: a spawn refused that way fails the same way on
 /// every try, so it must fail the branch at the first attempt rather than be waited out as `_held`.
 pub fn is_transient_message(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    if ["os error 206", "os error 267"]
-        .iter()
-        .any(|marker| message.contains(marker))
-    {
+    if is_permanent_launch_error(message) {
         return false;
     }
+    let message = message.to_ascii_lowercase();
     [
         "database is locked",
         "database table is locked",
@@ -32,6 +29,14 @@ pub fn is_transient_message(message: &str) -> bool {
     ]
     .iter()
     .any(|marker| message.contains(marker))
+}
+
+/// Whether a launch error names Windows `os error 206` or `267`, which every further try repeats.
+pub fn is_permanent_launch_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    ["os error 206", "os error 267"]
+        .iter()
+        .any(|marker| message.contains(marker))
 }
 
 /// [`is_transient_message`] for a typed error: `PoolTimedOut` always, anything else by its text.
@@ -125,6 +130,18 @@ mod tests {
             ),
             "worktree_provision_failed"
         );
+    }
+
+    /// AC3: the launch retry loop gives up at once on a 206/267, and only on those.
+    #[test]
+    fn only_206_and_267_are_permanent_launch_errors() {
+        for code in [206, 267] {
+            let error = std::io::Error::from_raw_os_error(code).to_string();
+            assert!(is_permanent_launch_error(&error), "{error}");
+        }
+        for text in ["program not found (os error 2)", "database is locked", ""] {
+            assert!(!is_permanent_launch_error(text), "{text}");
+        }
     }
 
     #[test]
