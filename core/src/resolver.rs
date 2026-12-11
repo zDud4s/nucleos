@@ -119,6 +119,12 @@ async fn full_tick(state: &AppState, refused: &mut Refusals) {
         crate::task_claims::autoclose::close_settled_conflicts(&state.pool),
     )
     .await;
+    // Before the scan, and on its own: the scan's git work can use up its whole timeout.
+    step_with_timeout(
+        "close_stale_tickets",
+        crate::task_claims::autoclose::close_stale(&state.pool),
+    )
+    .await;
     step_with_timeout(
         "scan_direct_writes",
         crate::task_claims::direct_write::scan_all(&state.pool),
