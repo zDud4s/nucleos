@@ -3868,6 +3868,25 @@ def ensure_sccache_server(env: dict, timeout: float = 15.0) -> None:
         pass
 
 
+def _ensure_sccache_server(env: dict) -> None:
+    """#805: start the shared sccache server outside our jobs (heavy_sccache_server.py). Fails
+    open: a missing module or any error changes nothing."""
+    try:
+        exe = _sccache_exe(env)
+        if not exe or os.name != "nt":
+            return
+        if os.environ.get("NUCLEOS_HEAVY_LOCAL") or os.environ.get("NUCLEOS_HEAVY_DIR"):
+            return  # the broker's tests / an isolated broker: never start a real server
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import heavy_sccache_server  # type: ignore
+
+        heavy_sccache_server.ensure_server(env, exe)
+    except Exception:
+        pass
+
+
 def sccache_counters(env: dict, timeout: float = 5.0) -> dict | None:
     """Server-wide hit/miss/non-cacheable totals from `sccache --show-stats`, or None on any
     failure (no sccache, timeout, bad JSON). Best effort: it must never fail a job."""
@@ -5654,6 +5673,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
         if env is not None and (held or kind == "cargo" or cargo_argv):
             ensure_sccache_server(env)  # #802: before the child joins the kill-on-close job
+            _ensure_sccache_server(env)  # #805: WMI fallback when the job forbids breakaway
         ff = _failfirst_plan(argv, run_argv, directory)
         run_argv = ff.run_argv
         facts = _test_facts(argv)
