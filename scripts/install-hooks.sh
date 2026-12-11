@@ -243,6 +243,16 @@ cat > "$target/reference-transaction" <<'HOOK_EOF'
 # it (core/src/task_claims/direct_write.rs). Covered by scripts/test-reference-transaction.py.
 state="$1"
 case "$state" in prepared|committed) ;; *) exit 0 ;; esac
+# Read stdin first and keep only branch refs: the guarded branch names come from git config, so
+# any refs/heads/ line could concern them, but a transaction touching none (tags, stash, remotes)
+# exits here without forking `git config`. `read` and `case` are builtins.
+nl='
+'
+heads=""
+while read -r old new name; do
+  case "$name" in refs/heads/*) heads="$heads$old $new $name$nl" ;; esac
+done
+[ -n "$heads" ] || exit 0
 target="$(git config --get nucleos.integrationBranch 2>/dev/null)"
 release="$(git config --get nucleos.releaseBranch 2>/dev/null)"
 [ -n "$target" ] || [ -n "$release" ] || exit 0
@@ -284,7 +294,9 @@ while read -r old new name; do
   if [ -n "$logging" ]; then
     printf 'bypass %s %s %s\n' "$(date +%s)" "$hit" "$ref" >> "$common/nucleos-direct-writes.log"
   fi
-done
+done <<REFS_EOF
+$heads
+REFS_EOF
 [ -n "$hit" ] || exit 0
 target="$target_name"
 # Every git process the queue starts carries the marker (QUEUE_MARKER in
