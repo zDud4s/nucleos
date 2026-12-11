@@ -249,7 +249,7 @@ pub(super) async fn project_is_red(
 // ---- reads ---------------------------------------------------------------------------------------
 
 /// The unresolved rows of a project, in id order, without the dead probes.
-async fn live_rows_on(
+pub(super) async fn live_rows_on(
     conn: &mut SqliteConnection,
     project_id: &str,
     now: DateTime<Utc>,
@@ -417,8 +417,8 @@ pub(super) async fn insert_open(
     now: DateTime<Utc>,
 ) -> sqlx::Result<i64> {
     let id = sqlx::query(
-        "INSERT INTO task_claims (project_id, task_key, kind, title, detail, guard_paths, hint_paths, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)",
+        "INSERT INTO task_claims (project_id, task_key, kind, title, detail, guard_paths, hint_paths, status, created_at, title_fp)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
     )
     .bind(project_id)
     .bind(new.key.as_str())
@@ -428,6 +428,7 @@ pub(super) async fn insert_open(
     .bind(serde_json::to_string(&new.guard_paths).unwrap_or_else(|_| "[]".to_owned()))
     .bind(serde_json::to_string(&new.hint_paths).unwrap_or_else(|_| "[]".to_owned()))
     .bind(stamp(now))
+    .bind(super::dedup::fingerprint(&new.title))
     .execute(&mut *conn)
     .await?
     .last_insert_rowid();
@@ -508,7 +509,20 @@ pub async fn claim(
         tx.commit().await?;
         return Ok(outcome);
     }
-    let task_id = match unresolved_by_key(&mut tx, project_id, &new.key).await? {
+    let existing = match unresolved_by_key(&mut tx, project_id, &new.key).await? {
+        Some(row) => Some(row),
+        // A reworded duplicate of a live ticket is that ticket: the claim adopts it below.
+        None => {
+            let paths: Vec<String> = new
+                .guard_paths
+                .iter()
+                .chain(&new.hint_paths)
+                .cloned()
+                .collect();
+            super::dedup::find_attach_target(&mut tx, project_id, &new, &paths, now).await?
+        }
+    };
+    let task_id = match existing {
         None => insert_open(&mut tx, project_id, &new, now).await?,
         Some(row) => {
             // Binding assignment: a refused claimer never reaches the adoption below.
@@ -3507,5 +3521,147 @@ mod tests {
         assert!(!out.created);
         assert_eq!(out.task.id, incident);
         assert_eq!(out.reports, 1);
+    }
+
+    fn titled(key: &str, title: &str, paths: &[&str]) -> NewTask {
+        let mut new = task(key);
+        new.title = title.to_owned();
+        new.hint_paths = paths.iter().map(|p| (*p).to_owned()).collect();
+        new
+    }
+
+    #[tokio::test]
+    async fn a_reworded_report_attaches_to_the_live_ticket_with_the_same_title_fingerprint() {
+        let pool = test_pool().await;
+        let first = report_one(
+            &pool,
+            titled("topic:retry-flaky", "Flaky retry logic in the sidecar", &[]),
+            &session("s1"),
+            "a",
+            t0(),
+        )
+        .await;
+        assert!(first.created);
+
+        let second = report_one(
+            &pool,
+            titled("topic:sidecar-retry", "sidecar retry logic is flaky", &[]),
+            &session("s2"),
+            "b",
+            t0() + secs(1),
+        )
+        .await;
+
+        assert!(!second.created && second.attached);
+        assert_eq!(second.task.id, first.task.id);
+        assert_eq!(second.reports, 2);
+        let tickets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_claims")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tickets, 1);
+    }
+
+    #[tokio::test]
+    async fn overlapping_paths_attach_only_under_the_same_key_kind() {
+        let pool = test_pool().await;
+        let first = report_one(
+            &pool,
+            titled("topic:alpha-one", "alpha one problem here", &["core/src/a.rs"]),
+            &session("s1"),
+            "a",
+            t0(),
+        )
+        .await;
+        let same_kind = report_one(
+            &pool,
+            titled("topic:beta-two", "beta two other words", &["core/src/a.rs"]),
+            &session("s2"),
+            "b",
+            t0() + secs(1),
+        )
+        .await;
+        assert!(same_kind.attached);
+        assert_eq!(same_kind.task.id, first.task.id);
+
+        let other_kind = report_one(
+            &pool,
+            titled("file:core/src/a.rs", "gamma three third words", &["core/src/a.rs"]),
+            &session("s3"),
+            "c",
+            t0() + secs(2),
+        )
+        .await;
+        assert!(other_kind.created && !other_kind.attached);
+        assert_ne!(other_kind.task.id, first.task.id);
+    }
+
+    #[tokio::test]
+    async fn a_claim_with_a_reworded_title_adopts_the_live_ticket() {
+        let pool = test_pool().await;
+        let first = report_one(
+            &pool,
+            titled("topic:retry-flaky", "Flaky retry logic in the sidecar", &[]),
+            &session("s1"),
+            "a",
+            t0(),
+        )
+        .await;
+        let ClaimOutcome::Won { task: won, .. } = claim(
+            &pool,
+            "p",
+            titled("topic:other-slug", "sidecar retry logic flaky", &[]),
+            &session("s2"),
+            t0() + secs(1),
+        )
+        .await
+        .unwrap() else {
+            panic!("the claim should win the existing ticket")
+        };
+        assert_eq!(won.id, first.task.id);
+    }
+
+    #[tokio::test]
+    async fn a_report_inside_an_open_node_is_recorded_closed_and_names_its_owner() {
+        let pool = test_pool().await;
+        let now = stamp(t0());
+        for (id, parent, paths) in [("r", None, "[]"), ("n", Some("r"), r#"["core/src/x/**"]"#)] {
+            sqlx::query(
+                "INSERT INTO work_nodes (id, project_id, root_id, parent_id, depth, kind, title, goal,
+                                         status, owned_paths, created_at, updated_at)
+                 VALUES (?, 'p', 'r', ?, ?, ?, 'Node', 'g', 'running', ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(parent)
+            .bind(i64::from(parent.is_some()))
+            .bind(if parent.is_some() { "leaf" } else { "root" })
+            .bind(paths)
+            .bind(&now)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let covered = report_one(
+            &pool,
+            titled("topic:in-tree", "covered by the tree already", &["core/src/x/a.rs"]),
+            &session("s1"),
+            "a",
+            t0(),
+        )
+        .await;
+        assert!(!covered.created);
+        assert!(covered.covered_by.as_deref().is_some_and(|o| o.contains("node n")));
+        assert_eq!(covered.task.status, Status::Done);
+
+        let outside = report_one(
+            &pool,
+            titled("topic:out-tree", "not covered anywhere else", &["core/src/y/a.rs"]),
+            &session("s1"),
+            "a",
+            t0(),
+        )
+        .await;
+        assert!(outside.created && outside.covered_by.is_none());
     }
 }

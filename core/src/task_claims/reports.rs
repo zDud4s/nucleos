@@ -1,11 +1,12 @@
 //! Reports on a ticket: a problem is reported first and the same key
 //! adds one more report to the same ticket. `store` re-exports [`report`] so callers keep one path.
 
+use super::dedup::{self, Coverage};
 use super::store::{
-    begin, encode_list, insert_open, is_declared_machine, machine_refusal, merge_detail,
+    begin, close_in_tx, encode_list, insert_open, is_declared_machine, machine_refusal, merge_detail,
     record_event_on, row_by_id, similar_to, union, unresolved_by_key,
 };
-use super::{Holder, HolderKind, NewTask, ReportOutcome, Reporter, Status};
+use super::{Closer, Holder, HolderKind, NewTask, ReportOutcome, Reporter, Status};
 use crate::execution::wave::stamp;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -40,6 +41,12 @@ pub async fn report(
     linked_to: Option<i64>,
     now: DateTime<Utc>,
 ) -> sqlx::Result<ReportOutcome> {
+    // Read before the write transaction opens: it loads tree jobs through the pool.
+    let coverage = if dedup::is_agent_declared(&new) && !new.hint_paths.is_empty() {
+        Some(Coverage::load(pool, project_id).await)
+    } else {
+        None
+    };
     let mut tx = begin(pool).await?;
     if let Some(target) = linked_to {
         let same_project = row_by_id(&mut tx, target)
@@ -51,7 +58,17 @@ pub async fn report(
             ));
         }
     }
-    let existing = unresolved_by_key(&mut tx, project_id, &new.key).await?;
+    let mut attached = false;
+    let existing = match unresolved_by_key(&mut tx, project_id, &new.key).await? {
+        Some(row) => Some(row),
+        // The same problem under another slug: merge into the live ticket that already has it.
+        None => {
+            let found =
+                dedup::find_attach_target(&mut tx, project_id, &new, &new.hint_paths, now).await?;
+            attached = found.is_some();
+            found
+        }
+    };
     if is_declared_machine(new.kind, &new.key)
         && !existing
             .as_ref()
@@ -59,16 +76,27 @@ pub async fn report(
     {
         return Err(machine_refusal());
     }
+    let mut covered_by = None;
     let (task_id, created) = match existing {
         None => {
             let reported = NewTask {
                 guard_paths: Vec::new(),
                 ..new.clone()
             };
-            (
-                insert_open(&mut tx, project_id, &reported, now).await?,
-                true,
-            )
+            let id = insert_open(&mut tx, project_id, &reported, now).await?;
+            // A spec tree already plans this work: the ticket is recorded and closed at once, so the
+            // reporter still gets a row and an audit trail but nobody is offered a duplicate.
+            if let Some(owner) = coverage
+                .as_ref()
+                .and_then(|coverage| coverage.covering(&new.hint_paths))
+            {
+                let note = format!("covered by {owner}");
+                close_in_tx(&mut tx, id, &Closer::Resolved, &note, now).await?;
+                covered_by = Some(owner.to_owned());
+                (id, false)
+            } else {
+                (id, true)
+            }
         }
         Some(row)
             if row.parked_at.is_some()
@@ -144,6 +172,8 @@ pub async fn report(
         task,
         created,
         similar,
+        attached,
+        covered_by,
     })
 }
 
