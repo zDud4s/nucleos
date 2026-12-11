@@ -168,6 +168,8 @@ mod tests {
 
     use super::*;
     use crate::state::AppState;
+    use crate::tree_job::model::{Branch, Manifest};
+    use crate::tree_job::store;
 
     const OLD: &str = "2026-10-31T00:00:00+00:00";
 
@@ -360,6 +362,91 @@ mod tests {
         pulse_once(&state.pool, 7104, &mut pulse, &transcript).await;
 
         assert_ne!(beat_at(&state, "hb-tool").await.as_deref(), Some(OLD));
+    }
+
+    /// Makes `node_id` the top of a building branch of an open tree job, with a live run, so the
+    /// watchdog's sweep looks at it.
+    async fn seed_watched_node(state: &AppState, node_id: &str, run_id: i64) {
+        let mut manifest = Manifest::new("hb-job", "feat/hb", "Work long", "C:/nowhere", &[]);
+        manifest.state = "open".to_owned();
+        let mut branch = Branch::new("branch", &["core/src/**".to_owned()], "core", None);
+        branch.state = "building".to_owned();
+        branch.node_id = Some(node_id.to_owned());
+        manifest.branches.insert(branch.name.clone(), branch);
+        store::save(
+            &state.pool,
+            &store::TreeJob {
+                id: "hb-job".to_owned(),
+                root_node_id: "hb-root".to_owned(),
+                project_id: None,
+                feature_branch: Some("feat/hb".to_owned()),
+                goal: "Work long".to_owned(),
+                state: "open".to_owned(),
+                manifest,
+                contract: None,
+                created_at: OLD.to_owned(),
+                updated_at: OLD.to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, created_at) VALUES (?, 'p', 'running', ?)",
+        )
+        .bind(run_id)
+        .bind(OLD)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        seed_node(state, node_id, run_id).await;
+        sqlx::query("UPDATE work_nodes SET tree_job_id = 'hb-job' WHERE id = ?")
+            .bind(node_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    }
+
+    /// Sets the lease as if its last write was `minutes` ago.
+    async fn lease_written_ago(state: &AppState, node_id: &str, minutes: i64) {
+        let at = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+        sqlx::query("UPDATE node_watchdog SET beat_at = ? WHERE node_id = ?")
+            .bind(at.to_rfc3339())
+            .bind(node_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    }
+
+    /// AC8: three hours of work with no transition. Everything else that counts as a sign of life
+    /// is long past, so only the heartbeat stands between the node and the watchdog.
+    #[tokio::test]
+    async fn three_hours_of_beats_with_no_transition_do_not_expire_the_node() {
+        let state = state().await;
+        seed_watched_node(&state, "hb-long", 7107).await;
+        let throttle = Throttle::default();
+        let start = Instant::now();
+
+        for period in 0..36 {
+            // The lease is past its end (no row yet on the first pass): only this period's beat
+            // can save the node.
+            lease_written_ago(&state, "hb-long", 31).await;
+            beat_run_at(&state.pool, &throttle, 7107, start + BEAT_EVERY * period).await;
+            watchdog::sweep(&state).await;
+            assert!(
+                !watchdog::ended_by_watchdog(&state.pool, "hb-long", "7107").await,
+                "ended in period {period}"
+            );
+        }
+        let status: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = 7107")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "running");
+
+        // The same node, once the beats stop for longer than the lease, is ended.
+        lease_written_ago(&state, "hb-long", 31).await;
+        watchdog::sweep(&state).await;
+        assert!(watchdog::ended_by_watchdog(&state.pool, "hb-long", "7107").await);
     }
 
     #[tokio::test]

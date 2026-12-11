@@ -294,6 +294,38 @@ pub(crate) fn fits_for_resume(fill: i64, leaf_budget: i64) -> bool {
     fill > 0 && fill * 2 < leaf_budget
 }
 
+/// The session a relaunch under `key` continues, with what it is told; `None` starts it cold.
+///
+/// The relaunch of an interrupted node (`resume-` or `died-<dead run>`, no suffix) continues its
+/// session, and so do the fix, rescue and wrap relaunches of a run that finished or was
+/// interrupted: the session already holds the node packet, so it is given only the relaunch's own
+/// sentence. Both need the transcript below half the leaf budget, so a run that died at its context
+/// ceiling (or a failed one) starts cold.
+async fn resume_for(
+    state: &AppState,
+    launch: &StoredLaunch,
+    dead_run: &str,
+    key: &str,
+    prompt_suffix: Option<&str>,
+) -> Option<super::node_run::ResumeFrom> {
+    match prompt_suffix {
+        None if resumes_interrupted(key) => {
+            resumable_session(state, launch, dead_run, &["interrupted"])
+                .await
+                .map(|session| (session, CONTINUE_PROMPT.to_owned()))
+        }
+        Some(suffix) if CONTINUING_PREFIXES.iter().any(|p| key.starts_with(p)) => {
+            resumable_session(state, launch, dead_run, &["interrupted", "completed"])
+                .await
+                .map(|session| {
+                    let prompt = format!("{SESSION_KEPT_PROMPT}\n\n{}", suffix.trim());
+                    (session, prompt)
+                })
+        }
+        _ => None,
+    }
+}
+
 /// The session to continue for the node whose run `dead_run` was interrupted, or `None` when the
 /// node restarts cold: the run did not end `interrupted` (a failed run's session may be the reason
 /// it failed), it has no session or no measured fill, it handed over to a successor (a WRAPPED
@@ -585,27 +617,7 @@ pub(super) async fn relaunch_node(
                 Some(suffix) => format!("{}{suffix}", launch.prompt),
                 None => launch.prompt.clone(),
             };
-            // The relaunch of an interrupted node (`resume-` or `died-<dead run>`, no suffix)
-            // continues its session, and so do the fix, rescue and wrap relaunches of a run that
-            // finished or was interrupted: the session already holds the node packet, so
-            // it is given only the relaunch's own sentence. Both need the transcript below half the
-            // leaf budget, so a run that died at its context ceiling (or a failed one) starts cold.
-            let resume = match prompt_suffix {
-                None if resumes_interrupted(key) => {
-                    resumable_session(state, &launch, dead_run, &["interrupted"])
-                        .await
-                        .map(|session| (session, CONTINUE_PROMPT.to_owned()))
-                }
-                Some(suffix) if CONTINUING_PREFIXES.iter().any(|p| key.starts_with(p)) => {
-                    resumable_session(state, &launch, dead_run, &["interrupted", "completed"])
-                        .await
-                        .map(|session| {
-                            let prompt = format!("{SESSION_KEPT_PROMPT}\n\n{}", suffix.trim());
-                            (session, prompt)
-                        })
-                }
-                _ => None,
-            };
+            let resume = resume_for(state, &launch, dead_run, key, prompt_suffix).await;
             start_again_resuming(state, &launch, key, prompt, resume).await
         }
         Ok(None) => Err(format!("run {dead_run} is gone and no launch was stored")),
@@ -1370,6 +1382,33 @@ mod tests {
             resumable_session(&state, &worktree_launch(), "91", &["interrupted"]).await,
             None,
             "the boot relaunch resumes interrupted runs only"
+        );
+    }
+
+    /// AC28 (F3): a fix of an interrupted node resumes its session, as a rescue and a wrap do,
+    /// and is told only its own sentence; a transcript past half the leaf budget starts cold.
+    #[tokio::test]
+    async fn a_fix_rescue_or_wrap_of_an_interrupted_node_resumes_its_session() {
+        let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
+            Some(Duration::from_secs(60)),
+            Duration::from_secs(600),
+        )
+        .await;
+        seed_resume_run(&state.pool, 95, "interrupted", Some(40_000)).await;
+        seed_resume_run(&state.pool, 96, "interrupted", Some(90_000)).await;
+        let launch = worktree_launch();
+
+        for key in ["fix-95", "rescue-95", "wrap-95"] {
+            let (session, told) = resume_for(&state, &launch, "95", key, Some("\n\nFix it."))
+                .await
+                .unwrap_or_else(|| panic!("{key} starts cold"));
+            assert_eq!(session, "sess-abc", "{key}");
+            assert_eq!(told, format!("{SESSION_KEPT_PROMPT}\n\nFix it."), "{key}");
+        }
+        assert_eq!(
+            resume_for(&state, &launch, "96", "fix-96", Some("\n\nFix it.")).await,
+            None,
+            "too full to continue"
         );
     }
 

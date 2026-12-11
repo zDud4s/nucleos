@@ -3294,6 +3294,41 @@ mod tests {
             .unwrap()
     }
 
+    /// Only mail waits for the calendar: a failed resolution is on the feed during a meeting, and
+    /// nothing is parked for later.
+    #[tokio::test]
+    async fn an_announcement_is_not_held_back_by_a_busy_calendar() {
+        let pool = test_pool().await;
+        let started = (chrono::Utc::now() - chrono::Duration::minutes(30))
+            .with_timezone(&chrono_tz::Europe::Lisbon)
+            .naive_local();
+        crate::integrations::calendar::insert_event(
+            &pool,
+            "in a meeting",
+            started,
+            120,
+            chrono_tz::Europe::Lisbon,
+            "human",
+            None,
+            None,
+        )
+        .await
+        .expect("the event to insert");
+        assert!(crate::integrations::calendar::busy_at(&pool, chrono::Utc::now()).await);
+
+        announce_once(&pool, "the resolution is stuck").await;
+
+        assert_eq!(
+            resolution_failed_summaries(&pool).await,
+            vec!["the resolution is stuck".to_owned()]
+        );
+        let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_notifications")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(held, 0);
+    }
+
     /// The in-memory set is empty after every restart; the feed and the backoff store are not. A
     /// request announced before the restart is not announced again by the first pass after it.
     #[tokio::test]
