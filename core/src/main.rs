@@ -275,6 +275,8 @@ async fn daemon_main() -> std::process::ExitCode {
                 None
             }
         };
+    // The automatic backup does not start before this.
+    execution::runs::mark_startup_settled();
     // Decisions orphaned while the daemon was down (tree ended, branch moved on) close now.
     startup::step(
         "obsolete_decisions",

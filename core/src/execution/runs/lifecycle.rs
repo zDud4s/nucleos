@@ -708,9 +708,9 @@ pub(super) async fn prune_scope_in_batches(
 pub(super) const RETENTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// How long after the retention loop starts before the first automatic backup is considered. The
-/// copy is a full, unthrottled `VACUUM INTO`, which on top of startup work stalls every statement.
+/// copy reads the whole database, which on top of startup work slows every statement.
 pub(super) const AUTO_BACKUP_STARTUP_GRACE: std::time::Duration =
-    std::time::Duration::from_secs(15 * 60);
+    std::time::Duration::from_secs(30 * 60);
 
 /// When automatic backups are considered: once the startup grace is over, then every
 /// [`RETENTION_INTERVAL`].
@@ -721,12 +721,36 @@ pub(super) fn auto_backup_ticker() -> tokio::time::Interval {
     )
 }
 
-/// The only caller of [`run_auto_backup_step`] in the daemon, so automatic copies never overlap.
+/// `main` calls it once startup's resumes are done; [`auto_backup_gate`] waits for it.
+pub use nucleos_base::maintenance::mark_startup_settled;
+
+/// Whether an automatic backup may start now: startup has settled, the shared pool is idle and no
+/// other maintenance task runs. The guard is held for the whole copy; `None` skips the tick.
+pub(super) fn auto_backup_gate(
+    pool: &sqlx::SqlitePool,
+    lock: &nucleos_base::maintenance::MaintenanceLock,
+    startup_settled: bool,
+) -> Option<nucleos_base::maintenance::MaintenanceGuard> {
+    if !startup_settled {
+        return None;
+    }
+    lock.try_acquire_when_idle(pool)
+}
+
+/// The only caller of [`run_auto_backup_step`] in the daemon, always behind [`auto_backup_gate`].
 async fn run_auto_backup_loop(pool: &sqlx::SqlitePool) {
     let mut ticker = auto_backup_ticker();
     let mut failing = false;
     loop {
         ticker.tick().await;
+        let Some(_guard) = auto_backup_gate(
+            pool,
+            nucleos_base::maintenance::global(),
+            nucleos_base::maintenance::startup_settled(),
+        ) else {
+            tracing::debug!("backup: not a quiet moment; skipping this tick");
+            continue;
+        };
         run_auto_backup_step(pool, chrono::Utc::now(), &mut failing).await;
     }
 }
