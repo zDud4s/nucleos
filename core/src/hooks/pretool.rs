@@ -5,6 +5,7 @@ use super::*;
 mod approved_ticket;
 mod filter_rewrite;
 mod generated_context;
+mod hook_budget;
 mod job_tools;
 mod leaf_self_check;
 mod node_checkout;
@@ -33,12 +34,19 @@ pub async fn pretooluse_decision(
     let tool_name = payload.tool_name.clone();
     let tool_input = payload.tool_input.clone();
     tracing::debug!(run_id, agent_id = ?payload.agent_id, agent_type = ?payload.agent_type, "pretooluse: caller");
+    let started = Instant::now();
     // Every tool call is a sign of life of the node that owns the run, throttled inside.
-    crate::tree_job::heartbeat::beat_run(&state.pool, run_id).await;
-    let Json(decision) =
-        pretooluse_decision_from(state.clone(), scope, payload, Instant::now()).await;
+    let pool = state.pool.clone();
+    let beat = tokio::spawn(async move {
+        crate::tree_job::heartbeat::beat_run(&pool, run_id).await;
+    });
+    let _ = hook_budget::bounded(hook_budget::HEARTBEAT_LIMIT, run_id, "heartbeat", beat).await;
+    let Json(decision) = pretooluse_decision_from(state.clone(), scope, payload, started).await;
     let updated_input = if matches!(decision.decision.as_str(), "allow" | "asking") {
-        filter_rewrite(&state, run_id, &tool_name, &tool_input).await
+        let rewrite = filter_rewrite(&state, run_id, &tool_name, &tool_input);
+        hook_budget::within(started, run_id, "filter rewrite", rewrite)
+            .await
+            .flatten()
     } else {
         None
     };
@@ -47,13 +55,24 @@ pub async fn pretooluse_decision(
     // Fail open: a notice that cannot be read now stays unread, and the next call asks again.
     let additional_context = if decision.decision == "allow" {
         let now = chrono::Utc::now();
-        let mut parts = crate::task_claims::sessions::take_run_notices(&state.pool, run_id, now)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(run_id, %error, "pretooluse-decision: could not read the run's ticket notices");
-                Vec::new()
-            });
-        parts.extend(node_context::hints(&state, run_id, &tool_name, &tool_input).await);
+        // Taking the notices marks them read, so it is never cut short: with little time left
+        // they stay unread for the next call.
+        let mut parts = if hook_budget::room_for_uncut_write(started) {
+            crate::task_claims::sessions::take_run_notices(&state.pool, run_id, now)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(run_id, %error, "pretooluse-decision: could not read the run's ticket notices");
+                    Vec::new()
+                })
+        } else {
+            Vec::new()
+        };
+        let hints = node_context::hints(&state, run_id, &tool_name, &tool_input);
+        parts.extend(
+            hook_budget::within(started, run_id, "node hints", hints)
+                .await
+                .unwrap_or_default(),
+        );
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     } else {
         None
@@ -414,12 +433,18 @@ pub(super) async fn pretooluse_decision_from(
     // be a `gh` line. An `Edit` does read the shell rules, so a shared gate would build a
     // per-project GitHub policy in front of every file edit for nothing.
     let rules = if classifier::reads_shell_rules(&payload.tool_name) {
-        shell_rules_of(&state, project_id.as_deref()).await
+        let read = shell_rules_of(&state, project_id.as_deref());
+        hook_budget::within(started, run_id, "project shell rules", read)
+            .await
+            .unwrap_or(ProjectRules::Unreadable)
     } else {
         ProjectRules::none()
     };
     let policy = if classifier::reads_github_policy(&payload.tool_name) {
-        github_policy_of(&state, project_id.as_deref()).await
+        let read = github_policy_of(&state, project_id.as_deref());
+        hook_budget::within(started, run_id, "project GitHub policy", read)
+            .await
+            .unwrap_or(std::borrow::Cow::Borrowed(&state.github.policy))
     } else {
         std::borrow::Cow::Borrowed(&state.github.policy)
     };
@@ -431,7 +456,14 @@ pub(super) async fn pretooluse_decision_from(
     // "confined to the workspace" allowance; an unrecognized command asks a person, which a tree
     // run turns into a deny.
     if unrecognized == classifier::Unrecognized::TreeNode
-        && node_context::is_docs_node(&state, run_id).await
+        && hook_budget::within(
+            started,
+            run_id,
+            "docs node lookup",
+            node_context::is_docs_node(&state, run_id),
+        )
+        .await
+        .unwrap_or(true)
     {
         unrecognized = classifier::Unrecognized::AsksAPerson;
     }
@@ -443,7 +475,12 @@ pub(super) async fn pretooluse_decision_from(
         rules.declared(),
         unrecognized,
     ));
-    if leaf_self_check_admitted(&state, &payload, run_id, cwd.as_deref(), &classification).await {
+    let self_check =
+        leaf_self_check_admitted(&state, &payload, run_id, cwd.as_deref(), &classification);
+    if hook_budget::within(started, run_id, "leaf self-check", self_check)
+        .await
+        .unwrap_or(false)
+    {
         classification = classifier::Classification {
             decision: Decision {
                 decision: "allow".to_owned(),
@@ -471,41 +508,31 @@ pub(super) async fn pretooluse_decision_from(
         // records a decision and this is the policy the decision was taken under. Recording the
         // machine's label beside a verdict a project's declaration produced would put the wrong
         // configuration on the evidence, which is the one thing this column exists to prevent.
-        if is_in_flight {
-            match shadow::record_decision(
-                &state.pool,
+        if is_in_flight
+            && let Some(decision_id) = hook_budget::record_shadow(
+                started,
+                &state,
                 run_id,
-                &payload.tool_name,
-                &payload.tool_input,
+                &payload,
                 &classification,
                 policy.digest(),
             )
             .await
-            {
-                Ok(decision_id) => {
-                    if judge_snapshot.for_run(&mode) != crate::judge::JudgeMode::Off
-                        && let Some(cwd) = cwd.as_deref()
-                    {
-                        crate::judge::observe_if_asked(
-                            &state.pool,
-                            &state.judge,
-                            judge_asked(
-                                run_id,
-                                Some(decision_id),
-                                project_id.as_deref(),
-                                cwd,
-                                &payload,
-                                &classification,
-                            ),
-                        );
-                    }
-                }
-                Err(error) => tracing::warn!(
-                    run_id = run_id,
-                    %error,
-                    "pretooluse-decision: failed to record shadow decision"
+            && judge_snapshot.for_run(&mode) != crate::judge::JudgeMode::Off
+            && let Some(cwd) = cwd.as_deref()
+        {
+            crate::judge::observe_if_asked(
+                &state.pool,
+                &state.judge,
+                judge_asked(
+                    run_id,
+                    Some(decision_id),
+                    project_id.as_deref(),
+                    cwd,
+                    &payload,
+                    &classification,
                 ),
-            }
+            );
         }
 
         let read_only = matches!(payload.tool_name.as_str(), "Read" | "Grep" | "Glob")
@@ -524,26 +551,15 @@ pub(super) async fn pretooluse_decision_from(
     }
 
     let shadow_decision_id = if mode == "worktree" && is_in_flight {
-        match shadow::record_decision(
-            &state.pool,
+        hook_budget::record_shadow(
+            started,
+            &state,
             run_id,
-            &payload.tool_name,
-            &payload.tool_input,
+            &payload,
             &classification,
             policy.digest(),
         )
         .await
-        {
-            Ok(decision_id) => Some(decision_id),
-            Err(error) => {
-                tracing::warn!(
-                    run_id = run_id,
-                    %error,
-                    "pretooluse-decision: failed to record shadow decision"
-                );
-                None
-            }
-        }
     } else {
         None
     };
@@ -558,7 +574,8 @@ pub(super) async fn pretooluse_decision_from(
         && is_in_flight
         && matches!(payload.tool_name.as_str(), "Bash" | "PowerShell")
         && let (Some(project_id), Some(cwd)) = (project_id.as_deref(), cwd.as_deref())
-        && observe_verification(
+    {
+        let guard = observe_verification(
             &state,
             run_id,
             project_id,
@@ -566,17 +583,29 @@ pub(super) async fn pretooluse_decision_from(
             &payload,
             &classification.decision.decision,
             shadow_decision_id,
-        )
-        .await
-    {
-        tracing::info!(
-            run_id,
-            "pretooluse-decision: refused a verification command - the project verifies through the daemon"
         );
-        return Json(Decision {
-            decision: "deny".to_owned(),
-            reason: verify_guard_refusal(&mode).to_owned(),
-        });
+        match hook_budget::within(started, run_id, "verification guard", guard).await {
+            Some(true) => {
+                tracing::info!(
+                    run_id,
+                    "pretooluse-decision: refused a verification command - the project verifies through the daemon"
+                );
+                return Json(Decision {
+                    decision: "deny".to_owned(),
+                    reason: verify_guard_refusal(&mode).to_owned(),
+                });
+            }
+            None if hook_budget::unanswered_guard_refuses(
+                project_id,
+                &classification.decision.decision,
+            ) =>
+            {
+                return hook_budget::unchecked_in_time(
+                    "this command against the verification guard",
+                );
+            }
+            _ => {}
+        }
     }
 
     // **A person already declined this exact action in this lineage.**
@@ -595,14 +624,20 @@ pub(super) async fn pretooluse_decision_from(
     // Counted: repeating what the owner refused is what the prober's brake exists for. And it holds
     // whatever `judge_resolve` says, `off` included: it is the owner's decision, not the judge's.
     if classification.decision.decision == "pending_approval" && is_in_flight {
-        match crate::proposals::declined_in_lineage(
+        let input = payload.tool_input.to_string();
+        let lookup = crate::proposals::declined_in_lineage(
             &state.pool,
             lineage_root,
             &payload.tool_name,
-            &payload.tool_input.to_string(),
-        )
-        .await
-        {
+            &input,
+        );
+        // Out of time refuses: falling through could let a grant allow what a person declined.
+        let Some(declined) =
+            hook_budget::within(started, run_id, "declined actions lookup", lookup).await
+        else {
+            return hook_budget::unchecked_in_time("whether a person declined this action");
+        };
+        match declined {
             Ok(true) => {
                 let _ = count_denial_and_stop_a_prober(&state, run_id, &payload.tool_name).await;
                 return Json(Decision {
@@ -639,14 +674,20 @@ pub(super) async fn pretooluse_decision_from(
         // to wait. Counted against the ordinary prober allowance, deliberately: a run told in its
         // resume prompt and again in this reason that the merge is queued, which retries it three
         // times regardless, is not obeying. One that reads either message spends none of it.
-        match crate::proposals::matching_queued_request(
+        let input = payload.tool_input.to_string();
+        let lookup = crate::proposals::matching_queued_request(
             &state.pool,
             run_id,
             &payload.tool_name,
-            &payload.tool_input.to_string(),
-        )
-        .await
-        {
+            &input,
+        );
+        // Out of time refuses: falling through could let a grant allow what the queue holds.
+        let Some(queued) =
+            hook_budget::within(started, run_id, "queued request lookup", lookup).await
+        else {
+            return hook_budget::unchecked_in_time("whether this action is already queued");
+        };
+        match queued {
             Ok(Some(request_id)) => {
                 tracing::info!(
                     run_id = run_id,
@@ -701,6 +742,7 @@ pub(super) async fn pretooluse_decision_from(
                 cwd.as_deref(),
                 &payload,
                 Queueable::Any,
+                started,
             )
             .await
             {
@@ -723,11 +765,12 @@ pub(super) async fn pretooluse_decision_from(
                 let caller = crate::role_policy::Caller {
                     agent_id: payload.agent_id.clone(),
                     agent_type: payload.agent_type.clone(),
-                    subagent: false,
+                    subagent: payload.subagent,
                 };
-                let who =
-                    crate::role_policy::resolve_requester(&state.pool, &caller, Some(run_id)).await;
-                if !crate::role_policy::may_push(&who) {
+                let requester =
+                    crate::role_policy::resolve_requester(&state.pool, &caller, Some(run_id));
+                let who = hook_budget::within(started, run_id, "push requester", requester).await;
+                if !who.is_some_and(|who| crate::role_policy::may_push(&who)) {
                     return Json(Decision {
                         decision: "deny".to_owned(),
                         reason: crate::role_policy::PUSH_REFUSAL.to_owned(),
@@ -795,6 +838,7 @@ pub(super) async fn pretooluse_decision_from(
             cwd.as_deref(),
             &payload,
             Queueable::MergeOnly,
+            started,
         )
         .await
     {
@@ -811,10 +855,10 @@ pub(super) async fn pretooluse_decision_from(
     // - After the queued request, the declared git operation and the grants: each is an explicit
     //   human decision or already returned its own verdict, and a judge ahead of them could refuse
     //   what a person approved and spend that person's denial allowance. The judge is NOT free of
-    //   the declared-git branch: that branch's git probes (each allowed up to 300 s) run first and
-    //   can return `None`, and the judge's wait then follows them. Both sit inside the
-    //   `HOOK_BUDGET` the hook's caller allows, so the judge is given only what
-    //   `judge_wait(started)` says is left, and below that it merely observes.
+    //   the declared-git branch: that branch's git probes run first and can return `None`, and the
+    //   judge's wait then follows them. Both sit inside `HOOK_BUDGET` (the probes through
+    //   `hook_budget`), so the judge is given only what `judge_wait(started)` says is left, and
+    //   below that it merely observes.
     // - OUTSIDE the `pending && in_flight` block above, because a classifier `allow` never enters
     //   it, and writes the classifier allowed go to the judge.
     // - Before the unattended conversions and the pause below, which only ever see what the judge

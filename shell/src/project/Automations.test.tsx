@@ -285,6 +285,52 @@ describe("Automations", () => {
     expect(screen.queryByText(/raw json/i)).toBeNull();
   });
 
+  it("labels a rule the daemon lists as inert, with the reason, and no other rule", async () => {
+    const reason = "needs gate_targets in autopilot settings";
+    const double = world({ rules: [{ ...PUSH, enabled: true }, { ...PUSH, name: "second", enabled: true }] });
+    daemon.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      const answer = await double.handle(path, init);
+      const readsDoc = init?.method === undefined && path.endsWith("/automations");
+      return readsDoc ? { ...(answer as object), inert: [{ rule: "push-when-green", reason }] } : answer;
+    });
+    open();
+
+    const label = await screen.findByText("Inert");
+    expect(screen.getAllByText("Inert").length).toBe(1);
+    const [first, second] = screen.getAllByRole("listitem");
+    expect(first.contains(label)).toBe(true);
+    expect(second.textContent).not.toContain("Inert");
+    const trigger = screen.getByRole("button", { name: "Inert" });
+    expect(document.getElementById(trigger.getAttribute("aria-describedby") ?? "")?.textContent).toBe(reason);
+
+    // The owner can still switch it off.
+    fireEvent.click(screen.getByRole("switch", { name: "Enable push-when-green" }));
+    await waitFor(() => expect(double.writes.length).toBe(1));
+    expect((double.writes[0].body as { rules: Rule[] }).rules[0].enabled).toBe(false);
+  });
+
+  it("shows no Inert label when the daemon sends no inert field", async () => {
+    world({ rules: [{ ...PUSH, enabled: true }] });
+    open();
+
+    expect(await screen.findByText("push-when-green")).toBeTruthy();
+    expect(screen.queryByText("Inert")).toBeNull();
+  });
+
+  it("shows the núcleo's 422 sentence when switching a rule on is refused", async () => {
+    const double = world({ rules: [PUSH] });
+    open();
+
+    const toggle = await screen.findByRole("switch", { name: "Enable push-when-green" });
+    double.failNext = {
+      status: 422,
+      body: { refusal: "invalid", detail: "push-when-green needs gate_targets in autopilot settings" },
+    };
+    fireEvent.click(toggle);
+
+    expect(await screen.findByText("push-when-green needs gate_targets in autopilot settings")).toBeTruthy();
+  });
+
   it("says the project has no automations document when the index does not list it", async () => {
     world({ rules: [] }, 3, false);
     open();
