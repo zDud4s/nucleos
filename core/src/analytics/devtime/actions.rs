@@ -24,7 +24,9 @@
 //!   it; the same mark twice is the same state. Answers the updated item.
 //! - [`promote_pair`]: `action` outside `ACTIONS` is `BadAction`; a rule that `cfg.actions.pairs`
 //!   does not list under that action is `UnknownRule`; a report with `ready == false` is `NotReady`
-//!   and writes nothing; otherwise writes `devtime_action_state` with `mode = 'live'`,
+//!   and writes nothing (the three context-fit pairs `(context_fit, pointers)`, `(context_fit,
+//!   budget)` and `(inject, CTX)` are registered in code, are reported by `fit_report` with the
+//!   same Wilson / sample criteria and default to `shadow`); otherwise writes `devtime_action_state` with `mode = 'live'`,
 //!   `changed_by = 'owner'` and answers the pair as [`action_pairs`] would after the write.
 
 use serde::Serialize;
@@ -32,6 +34,9 @@ use sqlx::SqlitePool;
 
 use crate::config::DevtimeConfig;
 use crate::devtime::actions::ACTION_VERSION;
+use crate::devtime::actions::fit_report::{
+    CONTEXT_FIT_ACTION, FIT_PAIRS, RULE_VERSION, fit_promotion_report, is_fit_pair,
+};
 use crate::devtime::actions::report::{PromotionReport, PromotionScope, action_promotion_report};
 use crate::devtime::precision::{RulePrecision, rule_report};
 use crate::devtime::store::{self, ACTIONS, HUMAN_VERDICTS};
@@ -143,7 +148,24 @@ fn ms_text(ms: i64) -> String {
         .to_string()
 }
 
-/// One pair's view, or `None` when the rule is not in the registry (nothing to report on).
+/// An action the owner-facing reads and writes know: the generic two and `context_fit`.
+fn known_action(action: &str) -> bool {
+    ACTIONS.contains(&action) || action == CONTEXT_FIT_ACTION
+}
+
+/// Whether the pair is listed (`cfg.actions.pairs`) or one of the three context-fit pairs, which
+/// are registered here in code and never reach the generic engine.
+fn pair_registered(cfg: &DevtimeConfig, action: &str, rule_id: &str) -> bool {
+    is_fit_pair(action, rule_id)
+        || cfg
+            .actions
+            .pairs
+            .get(action)
+            .is_some_and(|rules| rules.iter().any(|r| r == rule_id))
+}
+
+/// One pair's view, or `None` when the rule is not in the registry and the pair is not one of the
+/// context-fit pairs (nothing to report on).
 async fn pair_view(
     pool: &SqlitePool,
     cfg: &DevtimeConfig,
@@ -152,27 +174,43 @@ async fn pair_view(
     rule_id: &str,
     now_ms: i64,
 ) -> sqlx::Result<Option<ActionPair>> {
-    let Some(rule) = crate::devtime::rules::rule(rule_id) else {
-        return Ok(None);
-    };
-    let Some(precision) = precisions.iter().find(|p| p.rule_id == rule_id) else {
-        return Ok(None);
-    };
     let state = store::get_action_state(pool, action, rule_id).await?;
-    let report = action_promotion_report(
-        pool,
-        &cfg.actions,
-        precision,
-        &PromotionScope {
-            action,
-            rule_id,
-            project_id: None,
-            rule_version: i64::from(rule.version),
-            action_version: ACTION_VERSION,
-            now_ms,
-        },
-    )
-    .await?;
+    let report = if is_fit_pair(action, rule_id) {
+        fit_promotion_report(
+            pool,
+            &cfg.actions,
+            &PromotionScope {
+                action,
+                rule_id,
+                project_id: None,
+                rule_version: RULE_VERSION,
+                action_version: ACTION_VERSION,
+                now_ms,
+            },
+        )
+        .await?
+    } else {
+        let Some(rule) = crate::devtime::rules::rule(rule_id) else {
+            return Ok(None);
+        };
+        let Some(precision) = precisions.iter().find(|p| p.rule_id == rule_id) else {
+            return Ok(None);
+        };
+        action_promotion_report(
+            pool,
+            &cfg.actions,
+            precision,
+            &PromotionScope {
+                action,
+                rule_id,
+                project_id: None,
+                rule_version: i64::from(rule.version),
+                action_version: ACTION_VERSION,
+                now_ms,
+            },
+        )
+        .await?
+    };
     // No stored row: the pair runs in shadow (`actions::pair_mode`).
     let (mode, since, changed_by) = match state {
         Some(row) => (row.mode, Some(row.since), Some(row.changed_by)),
@@ -197,13 +235,22 @@ pub async fn action_pairs(
     let precisions = rule_report(pool, &cfg.rules, None).await?;
     let mut pairs = Vec::new();
     for (action, rules) in &cfg.actions.pairs {
-        if !ACTIONS.contains(&action.as_str()) {
+        if !known_action(action) {
             continue;
         }
         for rule_id in rules {
             if let Some(pair) = pair_view(pool, cfg, &precisions, action, rule_id, now_ms).await? {
                 pairs.push(pair);
             }
+        }
+    }
+    // The context-fit pairs are registered in code; a listed `CTX` is already above.
+    for (action, rule_id) in FIT_PAIRS {
+        if pairs.iter().any(|p| p.action == action && p.rule_id == rule_id) {
+            continue;
+        }
+        if let Some(pair) = pair_view(pool, cfg, &precisions, action, rule_id, now_ms).await? {
+            pairs.push(pair);
         }
     }
     Ok(ActionPairs { pairs })
@@ -235,7 +282,7 @@ pub async fn shadow_list(
     pool: &SqlitePool,
     query: &ShadowQuery<'_>,
 ) -> Result<ShadowPage, ActionError> {
-    if query.action.is_some_and(|a| !ACTIONS.contains(&a)) {
+    if query.action.is_some_and(|a| !known_action(a)) {
         return Err(ActionError::BadAction);
     }
     let limit = query.limit.max(1);
@@ -308,15 +355,10 @@ pub async fn promote_pair(
     rule_id: &str,
     now_ms: i64,
 ) -> Result<ActionPair, ActionError> {
-    if !ACTIONS.contains(&action) {
+    if !known_action(action) {
         return Err(ActionError::BadAction);
     }
-    if !cfg
-        .actions
-        .pairs
-        .get(action)
-        .is_some_and(|rules| rules.iter().any(|r| r == rule_id))
-    {
+    if !pair_registered(cfg, action, rule_id) {
         return Err(ActionError::UnknownRule);
     }
     let precisions = rule_report(pool, &cfg.rules, None).await?;
@@ -491,14 +533,22 @@ mod tests {
             .map(|p| (p.action.as_str(), p.rule_id.as_str()))
             .collect();
         // Map order (inject, then propose), rule ids in configured order.
-        let expected: Vec<_> = cfg
+        let mut expected: Vec<_> = cfg
             .actions
             .pairs
             .iter()
             .flat_map(|(action, rules)| rules.iter().map(move |r| (action.as_str(), r.as_str())))
-            // A configured rule with no registry entry (e.g. `CTX`) has no pair view.
-            .filter(|(_, rule_id)| crate::devtime::rules::rule(rule_id).is_some())
+            // A configured rule with no registry entry has no pair view, except a context-fit pair.
+            .filter(|(action, rule_id)| {
+                crate::devtime::rules::rule(rule_id).is_some() || is_fit_pair(action, rule_id)
+            })
             .collect();
+        // The context-fit pairs registered in code but not listed come after the listed ones.
+        for fit in FIT_PAIRS {
+            if !expected.contains(&fit) {
+                expected.push(fit);
+            }
+        }
         // Non-empty, and the two pairs read by index below come first.
         assert!(
             expected.starts_with(&[("inject", "D3"), ("inject", "D6")]),
@@ -780,5 +830,59 @@ mod tests {
             st::get_action_state(&pool, "inject", "D3").await.unwrap(),
             None
         );
+    }
+
+    /// 40 resolved shadow fires of a context-fit pair over 40 sessions, 20 days back, all marked
+    /// `useful` by the owner.
+    async fn seed_ready_fit(pool: &SqlitePool, action: &str, rule: &str) {
+        for i in 0..40_i64 {
+            let at = NOW_MS - 20 * DAY_MS + i * 1000;
+            let row = st::ShadowRow {
+                action: action.into(),
+                rule_id: rule.into(),
+                project_id: "p1".into(),
+                session_id: Some(format!("s{i}")),
+                subject_key: format!("{rule}|{i}"),
+                mode: "shadow".into(),
+                decision: "fire".into(),
+                template_id: "t".into(),
+                params: "{}".into(),
+                rule_version: crate::devtime::actions::fit_report::RULE_VERSION,
+                action_version: ACTION_VERSION,
+                thresholds_hash: "th".into(),
+                rules_version: "rv".into(),
+                decided_at: ts(at),
+                window_end_at: ts(at),
+                outcome_state: "resolved".into(),
+                resolved_at: Some(ts(at)),
+                human_verdict: Some("useful".into()),
+                ..st::ShadowRow::default()
+            };
+            assert!(st::insert_decision(pool, &row).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_context_fit_pairs_are_shadow_until_promoted_and_promotable_when_ready() {
+        let pool = pool().await;
+        let cfg = DevtimeConfig::default();
+        for (action, rule) in crate::devtime::actions::fit_report::FIT_PAIRS {
+            let pairs = action_pairs(&pool, &cfg, NOW_MS).await.unwrap();
+            let listed = pairs
+                .pairs
+                .iter()
+                .find(|p| p.action == action && p.rule_id == rule)
+                .unwrap_or_else(|| panic!("{action}/{rule} is listed"));
+            assert_eq!(listed.mode, "shadow");
+            let unready = promote_pair(&pool, &cfg, action, rule, NOW_MS).await;
+            assert!(matches!(unready, Err(ActionError::NotReady)), "{unready:?}");
+            assert_eq!(st::get_action_state(&pool, action, rule).await.unwrap(), None);
+            seed_ready_fit(&pool, action, rule).await;
+            let pair = promote_pair(&pool, &cfg, action, rule, NOW_MS).await.unwrap();
+            assert_eq!(
+                (pair.mode.as_str(), pair.changed_by.as_deref()),
+                ("live", Some("owner"))
+            );
+        }
     }
 }
