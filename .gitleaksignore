@@ -90,3 +90,16 @@ f272e43ba9358fcc12e79ebba6672f23d9b224a5:core/src/distill.rs:github-pat:1509
 77db4611d0bd556eee3ddfc1940bb1e5dc04e6fa:core/src/governance/redact.rs:gitlab-pat:992
 77db4611d0bd556eee3ddfc1940bb1e5dc04e6fa:sidecars/lib/channelkit/contract/fixtures/events/action-bad-token.json:generic-api-key:1
 77db4611d0bd556eee3ddfc1940bb1e5dc04e6fa:sidecars/browser/fence/proxy_test.go:generic-api-key:180
+4e5bdf9bc4f4ce36db6c37a74d63a597ac2d3a34:core/src/channels/contract/decode/event.rs:generic-api-key:724
+4e5bdf9bc4f4ce36db6c37a74d63a597ac2d3a34:sidecars/lib/channelkit/contract/fixtures/events/action-bad-token.json:generic-api-key:1
+4887bc656e1fd955b40c9da1c8d72d09c5423a70:core/src/capture/digest.rs:stripe-access-token:520
+4887bc656e1fd955b40c9da1c8d72d09c5423a70:core/src/governance/redact.rs:jwt:1176
+4887bc656e1fd955b40c9da1c8d72d09c5423a70:core/src/governance/redact.rs:jwt:1247
+4887bc656e1fd955b40c9da1c8d72d09c5423a70:core/src/governance/redact.rs:stripe-access-token:1093
+4887bc656e1fd955b40c9da1c8d72d09c5423a70:core/src/governance/redact.rs:stripe-access-token:1096
+4887bc656e1fd955b40c9da1c8d72d09c5423a70:core/src/governance/redact.rs:gitlab-pat:992
+4887bc656e1fd955b40c9da1c8d72d09c5423a70:core/src/governance/redact.rs:private-key:1073
+4887bc656e1fd955b40c9da1c8d72d09c5423a70:core/src/governance/redact.rs:private-key:1257
+4887bc656e1fd955b40c9da1c8d72d09c5423a70:core/src/governance/redact.rs:private-key:1305
+4887bc656e1fd955b40c9da1c8d72d09c5423a70:core/src/governance/redact.rs:private-key:1419
+4887bc656e1fd955b40c9da1c8d72d09c5423a70:sidecars/browser/fence/proxy_test.go:generic-api-key:180
