@@ -375,9 +375,9 @@ async fn send_notices(state: &crate::state::AppState, notices: &[String]) {
     }
 }
 
-/// Enqueues `text` to the primary channel's Other topic, or its home conversation with no such
-/// topic; with no destination the owner sees the work in the app only. `channels::owner_notice` does the same, but it compiles in the app
-/// crate, above this one.
+/// Enqueues `text`, collapsed to one line, to the primary channel's Other topic, or its home
+/// conversation with no such topic; with no destination the owner sees the work in the app only.
+/// `channels::owner_notice` does the same, but it compiles in the app crate, above this one.
 async fn notify_owner(state: &crate::state::AppState, text: String) -> sqlx::Result<()> {
     use crate::channels::topics::TopicMap;
     use crate::channels::{access, contract, outbox, registry};
@@ -405,6 +405,8 @@ async fn notify_owner(state: &crate::state::AppState, text: String) -> sqlx::Res
         TopicMap::default()
     };
     let conversation = topics.fallback(&home).to_owned();
+    // The channel shows a notice as one line; the full text stays in the app and the report.
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut tx = crate::storage::begin_write(&state.pool).await?;
     outbox::enqueue(
         &mut tx,

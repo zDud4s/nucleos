@@ -143,12 +143,15 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(self.run_cmd(argv)[3], 1)
         self.assertEqual(self.entries(), [])
 
-    def test_final_gate_trees_never_use_the_cache(self) -> None:
+    def test_final_gate_trees_never_cache_a_targeted_run(self) -> None:
+        # An unfiltered clippy/nextest/test may replay there (test_heavy_cache_reuse.py); a run
+        # that selects a test subset never does.
+        argv = self.ARGV + ["a::one"]
         for name in ("postgate-demo", "integration-7"):
             with self.subTest(tree=name):
                 tree = _fp.make_repo(self.tmp / "gt" / ".nucleos" / "worktrees" / name)
-                self.assertEqual(self.run_cmd(self.ARGV, cwd=tree)[3], 1)
-                self.assertEqual(self.run_cmd(self.ARGV, cwd=tree)[3], 1)
+                self.assertEqual(self.run_cmd(argv, cwd=tree)[3], 1)
+                self.assertEqual(self.run_cmd(argv, cwd=tree)[3], 1)
                 self.assertEqual(self.entries(), [], "and nothing is stored")
 
     def test_non_verification_commands_are_not_cached(self) -> None:
@@ -216,12 +219,13 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(ran, 1, "the record wins over any cache entry")
         self.assertIn("ONLY", err)
 
-    def test_full_env_bypasses_the_cache(self) -> None:
-        self.run_cmd(self.ARGV)
-        self.assertEqual(self.run_cmd(self.ARGV, NUCLEOS_HEAVY_FULL="1")[3], 1)
+    def test_full_env_bypasses_the_cache_for_a_targeted_run(self) -> None:
+        argv = self.ARGV + ["a::one"]
+        self.run_cmd(argv)
+        self.assertEqual(self.run_cmd(argv, NUCLEOS_HEAVY_FULL="1")[3], 1)
         shutil.rmtree(self.state / "rescache")
-        self.run_cmd(self.ARGV, NUCLEOS_HEAVY_FULL="1")
-        self.assertEqual(self.entries(), [], "a FULL run stores nothing either")
+        self.run_cmd(argv, NUCLEOS_HEAVY_FULL="1")
+        self.assertEqual(self.entries(), [], "a targeted FULL run stores nothing either")
 
     def test_opt_out(self) -> None:
         self.run_cmd(self.ARGV, NUCLEOS_HEAVY_CACHE="0")

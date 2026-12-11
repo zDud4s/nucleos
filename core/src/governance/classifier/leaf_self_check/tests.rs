@@ -95,7 +95,7 @@ fn a_leaf_that_changes_an_imported_module_fails_the_self_check() {
 fn the_leaf_cargo_clippy_needs_the_flag() {
     for command in [
         "python scripts/heavy.py --agent leaf-x cargo clippy -p nucleos-core --tests",
-        "python scripts/heavy.py -- cargo clippy -p nucleos-core --tests",
+        "python scripts/heavy.py --agent leaf-x -- cargo clippy -p nucleos-core --tests",
     ] {
         assert!(!leaf_self_check_form(command, false), "{command}");
         assert!(leaf_self_check_form(command, true), "{command}");
@@ -107,6 +107,7 @@ fn the_leaf_cargo_clippy_needs_the_flag() {
         "python scripts/heavy.py --agent leaf-x cargo clippy -p -x --tests",
         "python scripts/heavy.py --agent leaf-x cargo clippy -p nucleos-core --tests --fix",
         "cargo clippy -p nucleos-core --tests",
+        "python scripts/heavy.py -- cargo clippy -p nucleos-core --tests",
     ] {
         assert!(!leaf_self_check_form(refused, true), "{refused}");
     }

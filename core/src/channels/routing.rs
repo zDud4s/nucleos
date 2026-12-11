@@ -13,12 +13,15 @@ use crate::state::AppState;
 mod alerts;
 mod announce;
 mod category;
+mod dedup;
 mod digest;
 mod policy;
+mod render;
 mod seed;
 pub use crate::channels::outbox::NOTIFICATION_TTL;
 pub use alerts::SpendGate;
 pub use category::{Category, category_of};
+pub use dedup::Recent;
 pub use policy::{PolicyError, channel_overrides, passes, put_channel_policy, resolved_policy};
 pub use seed::{
     advance_turn_watermark, reseed, reseed_at, routing_state, seed, seed_all, seed_at,
@@ -273,6 +276,64 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// D2: only the primary channel is notified. A second configured channel with a home and a
+    /// seeded routing row of its own receives no feed line and no proposal, and its cursors stay.
+    #[tokio::test]
+    async fn route_once_notifies_only_the_primary_channel() {
+        let state = primed(true).await;
+        state
+            .channels
+            .presence
+            .set_secrets_present("fake", Vec::new());
+        sqlx::query(
+            "INSERT INTO channel_identities (channel, sender_ref, conversation_ref, \
+             conversation_kind, home, created_at) VALUES ('fake', '7', 'fake-home', 'private', 1, 't')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let mut conn = state.pool.acquire().await.unwrap();
+        seed(&mut conn, "fake").await.unwrap();
+        drop(conn);
+        async fn fake_cursors(state: &AppState) -> (i64, i64) {
+            sqlx::query_as(
+                "SELECT feed_cursor, proposal_cursor FROM channel_routing_state \
+                 WHERE channel = 'fake'",
+            )
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+        }
+        let before = fake_cursors(&state).await;
+
+        line(&state, "for the primary only").await;
+        crate::proposals::create_action_approval(
+            &state.pool,
+            1,
+            None,
+            None,
+            "Bash",
+            "needs a shell",
+            None,
+        )
+        .await
+        .unwrap();
+        let report = route_once(&state, Utc::now(), Wanted::all()).await.unwrap();
+        assert_eq!((report.feed, report.proposals), (1, 1), "{report:?}");
+
+        let channels: Vec<String> =
+            sqlx::query_scalar("SELECT channel FROM channel_outbox ORDER BY id")
+                .fetch_all(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(channels, vec!["telegram", "telegram"]);
+        assert_eq!(
+            fake_cursors(&state).await,
+            before,
+            "the non-primary channel was not advanced"
+        );
     }
 
     #[tokio::test]

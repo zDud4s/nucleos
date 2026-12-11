@@ -208,6 +208,7 @@ tests:
         - scripts/heavy_wait.py
         - scripts/heavy_cache.py
         - scripts/heavy_cache_report.py
+        - scripts/heavy_reuse_report.py
         - scripts/heavy_failfirst.py
         # Its test, heavy_tests/test_heavy_watch.py, is picked up by the same unittest discovery.
         - scripts/heavy_watch.py
@@ -215,6 +216,8 @@ tests:
         - scripts/heavy_disk.py
         - scripts/heavy_fastlane.py
         - scripts/heavy_loadtest.py
+        - scripts/heavy_loadtest_fastlane.py
+        - scripts/heavy_dedup.py
         - scripts/tree_view.py
         - scripts/broker_view.py
         - scripts/heavy_tests/
@@ -228,12 +231,15 @@ tests:
         - scripts/heavy_wait.py
         - scripts/heavy_cache.py
         - scripts/heavy_cache_report.py
+        - scripts/heavy_reuse_report.py
         - scripts/heavy_failfirst.py
         - scripts/heavy_watch.py
         - scripts/heavy_warm_evict.py
         - scripts/heavy_disk.py
         - scripts/heavy_fastlane.py
         - scripts/heavy_loadtest.py
+        - scripts/heavy_loadtest_fastlane.py
+        - scripts/heavy_dedup.py
         - scripts/tree_view.py
         - scripts/broker_view.py
         - scripts/heavy_tests/

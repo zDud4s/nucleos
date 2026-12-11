@@ -2,8 +2,9 @@
 //!
 //! S8 adds two closers: `direct-write:<target>` closes when the scan of that target comes back
 //! clean ([`close_direct_write_if_clean`], called by `direct_write::scan_project`), and every other
-//! ticket goes stale on the clocks of `stale_ids`. [`close_stale`], called once per
-//! `direct_write::scan_all`, runs that and the subject-vanished sweep of `vanished`.
+//! ticket goes stale on the clocks of `stale_ids`. [`close_stale`], a step of its own on the resolver
+//! tick (it used to ride `direct_write::scan_all`, whose git work can eat the step timeout), runs
+//! [`revalidate_parked`], that and the subject-vanished sweep of `vanished`.
 //!
 //! `machine::open_conflict_tickets` reopens `conflict:<source>-><target>` on every tick while an
 //! escalated merge of that pair is unsettled, so closing such a ticket by hand changes nothing: it
@@ -17,6 +18,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
+use super::dedup::{Coverage, fingerprint};
 use super::direct_write::Scan;
 use super::{Closer, MASTER_RED_KEY, Status, TaskKey, keys, machine, store, vanished};
 use crate::execution::vcs::Op;
@@ -147,6 +149,9 @@ pub async fn close_direct_write_if_clean(
 /// so a slow sweep cut off by the tick's step timeout cannot starve it.
 pub async fn close_stale(pool: &SqlitePool) {
     let now = Utc::now();
+    if let Err(error) = revalidate_parked(pool, now).await {
+        tracing::warn!(%error, "tasks: could not revalidate the parked tickets");
+    }
     if let Err(error) = close_stale_at(pool, now).await {
         tracing::warn!(%error, "tasks: could not close the stale tickets");
     }
@@ -205,6 +210,98 @@ pub async fn close_stale_at(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Resu
         }
     }
     Ok(closed)
+}
+
+/// Looks again at every parked ticket (the launcher gave up on it and nobody has touched it since)
+/// and closes the ones whose work is no longer the queue's to do: `duplicate of #N` when a newer live
+/// ticket of the project has the same title fingerprint, `covered by <owner>` when a spec tree's
+/// pending start, live branch or open node contains all of its paths. Machine tickets (`master-red`,
+/// `ci-red`, `conflict`, `release-diverged`, ...) are left to their own closers. Tickets without a
+/// stored fingerprint get one here. Returns how many were closed.
+pub async fn revalidate_parked(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<u64> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM task_claims WHERE status = 'open' AND parked_at IS NOT NULL ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    backfill_fingerprints(pool).await?;
+    let mut coverage: std::collections::BTreeMap<String, Coverage> = Default::default();
+    let mut closed = 0;
+    for id in ids {
+        let mut conn = pool.acquire().await?;
+        let Some(row) = store::row_by_id(&mut conn, id).await? else {
+            continue;
+        };
+        if row.status != Status::Open || row.parked_at.is_none() || row.key.is_machine() {
+            continue;
+        }
+        let newer: Option<i64> = match fingerprint(&row.title) {
+            Some(fp) => {
+                sqlx::query_scalar(
+                    "SELECT id FROM task_claims
+                      WHERE project_id = ? AND title_fp = ? AND id > ?
+                        AND status IN ('open', 'claimed') AND task_key NOT IN (?, 'release-diverged')
+                      ORDER BY id DESC LIMIT 1",
+                )
+                .bind(&row.project_id)
+                .bind(fp)
+                .bind(row.id)
+                .bind(MASTER_RED_KEY)
+                .fetch_optional(&mut *conn)
+                .await?
+            }
+            None => None,
+        };
+        drop(conn);
+        let note = if let Some(newer) = newer {
+            format!("duplicate of #{newer}")
+        } else {
+            let paths: Vec<String> = row
+                .guard_paths
+                .iter()
+                .chain(&row.hint_paths)
+                .cloned()
+                .collect();
+            if paths.is_empty() {
+                continue;
+            }
+            if !coverage.contains_key(&row.project_id) {
+                let loaded = Coverage::load(pool, &row.project_id).await;
+                coverage.insert(row.project_id.clone(), loaded);
+            }
+            match coverage[&row.project_id].covering(&paths) {
+                Some(owner) => format!("covered by {owner}"),
+                None => continue,
+            }
+        };
+        if store::done(pool, id, Closer::Resolved, &note, now).await? {
+            closed += 1;
+        }
+    }
+    Ok(closed)
+}
+
+/// Stores the title fingerprint of every unresolved ticket created before the column existed.
+async fn backfill_fingerprints(pool: &SqlitePool) -> sqlx::Result<()> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, title FROM task_claims
+          WHERE title_fp IS NULL AND status IN ('open', 'claimed')",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (id, title) in rows {
+        if let Some(fp) = fingerprint(&title) {
+            sqlx::query("UPDATE task_claims SET title_fp = ? WHERE id = ?")
+                .bind(fp)
+                .bind(id)
+                .execute(pool)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -537,18 +634,94 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_stale_step_runs_when_the_projects_cannot_be_listed() {
+    async fn the_stale_step_runs_without_the_direct_write_scan() {
         let pool = crate::testdb::fresh_pool().await;
         let age = Duration::days(TICKET_TTL_DAYS + 1);
         let old = insert_ticket(&pool, "ci-red:old", Utc::now() - age).await;
-        sqlx::query("ALTER TABLE autopilot_state RENAME COLUMN project_root TO moved_root")
+
+        close_stale(&pool).await;
+
+        assert_eq!(status_of(&pool, old).await, "done");
+    }
+
+    async fn insert_declared(pool: &SqlitePool, key: &str, title: &str, paths: &str) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO task_claims (project_id, task_key, kind, title, hint_paths, status, created_at, title_fp)
+             VALUES ('proj', ?, 'declared', ?, ?, 'open', ?, ?) RETURNING id",
+        )
+        .bind(key)
+        .bind(title)
+        .bind(paths)
+        .bind(stamp(Utc::now()))
+        .bind(fingerprint(title))
+        .fetch_one(pool)
+        .await
+        .expect("insert the ticket")
+    }
+
+    #[tokio::test]
+    async fn a_parked_ticket_with_a_newer_twin_closes_as_a_duplicate() {
+        let pool = crate::testdb::fresh_pool().await;
+        let old = insert_declared(&pool, "topic:a", "Flaky retry logic in sidecar", "[]").await;
+        let twin = insert_declared(&pool, "topic:b", "sidecar retry logic flaky", "[]").await;
+        let other = insert_declared(&pool, "topic:c", "Unrelated shell layout glitch", "[]").await;
+        park(&pool, old, Utc::now()).await;
+        park(&pool, other, Utc::now()).await;
+
+        assert_eq!(revalidate_parked(&pool, Utc::now()).await.unwrap(), 1);
+
+        assert_eq!(status_of(&pool, old).await, "done");
+        assert_eq!(status_of(&pool, twin).await, "open");
+        assert_eq!(status_of(&pool, other).await, "open");
+        let note: String = sqlx::query_scalar("SELECT close_note FROM task_claims WHERE id = ?")
+            .bind(old)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            note.contains(&format!("duplicate of #{twin}")),
+            "note was {note:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_parked_ticket_inside_an_open_node_closes_as_covered_and_machine_tickets_stay() {
+        let pool = crate::testdb::fresh_pool().await;
+        let now = stamp(Utc::now());
+        for (id, parent, paths) in [("r", None, "[]"), ("n", Some("r"), r#"["core/src/x/**"]"#)] {
+            sqlx::query(
+                "INSERT INTO work_nodes (id, project_id, root_id, parent_id, depth, kind, title, goal,
+                                         status, owned_paths, created_at, updated_at)
+                 VALUES (?, 'proj', 'r', ?, ?, ?, 'Node', 'g', 'running', ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(parent)
+            .bind(i64::from(parent.is_some()))
+            .bind(if parent.is_some() { "leaf" } else { "root" })
+            .bind(paths)
+            .bind(&now)
+            .bind(&now)
             .execute(&pool)
             .await
             .unwrap();
+        }
+        let inside = insert_declared(&pool, "topic:in", "x", r#"["core/src/x/a.rs"]"#).await;
+        let outside = insert_declared(&pool, "topic:out", "y", r#"["core/src/y/a.rs"]"#).await;
+        let machine = insert_ticket(&pool, "ci-red:m", Utc::now()).await;
+        sqlx::query("UPDATE task_claims SET hint_paths = '[\"core/src/x/a.rs\"]' WHERE id = ?")
+            .bind(machine)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for id in [inside, outside, machine] {
+            park(&pool, id, Utc::now()).await;
+        }
 
-        crate::task_claims::direct_write::scan_all(&pool).await;
+        assert_eq!(revalidate_parked(&pool, Utc::now()).await.unwrap(), 1);
 
-        assert_eq!(status_of(&pool, old).await, "done");
+        assert_eq!(status_of(&pool, inside).await, "done");
+        assert_eq!(status_of(&pool, outside).await, "open");
+        assert_eq!(status_of(&pool, machine).await, "open");
     }
 
     #[tokio::test]
