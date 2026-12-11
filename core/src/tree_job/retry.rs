@@ -121,6 +121,10 @@ pub(super) fn is_load_reason(reason: &str) -> bool {
         // `crate::verify`'s not-measured reasons for heavy.py exit 75 / 76.
         "broker gave up its queue wait",
         "broker killed a stalled command",
+        // heavy.py's own line when the wait for a build slot or the worktree lock ran out.
+        "heavy: queue timeout",
+        // The verify wait ran out with units still queued or running.
+        "scope verification did not finish in time",
         // The verify queue's own storage and verdict plumbing: the code was not measured,
         // so the gate is neither attempted nor counted.
         "database is locked",
@@ -1310,6 +1314,21 @@ mod tests {
         assert!(!is_load_reason("the scope gate could not be submitted"));
         assert!(!is_load_reason(
             "scope verification ended errored (os error 206)"
+        ));
+    }
+
+    #[test]
+    fn a_verify_timeout_and_a_build_slot_wait_are_load_reasons() {
+        for reason in [
+            "scope verification did not finish in time (3 of 9 units still queued)",
+            "heavy: QUEUE TIMEOUT (exit 75, infra, retryable, not a build or test failure): in queue for 900s (position 2); nothing was compiled",
+            "heavy: QUEUE TIMEOUT (exit 75, not a build or test failure): waited 900s for the worktree lock; nothing was compiled",
+        ] {
+            assert!(is_load_reason(reason), "{reason}");
+        }
+        // A failing test that talks about timeouts is the code's own red.
+        assert!(!is_load_reason(
+            "assertion failed: the request timed out in the queue before the slot was free"
         ));
     }
 

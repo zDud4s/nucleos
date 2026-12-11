@@ -8,7 +8,8 @@
 //!
 //! The ticket is narrowed by the test map's filters (`verify::submit_narrowed`): the tree's land
 //! measures every group whole, so a branch's gate only has to tell its own break. A red whose every
-//! failed test the live master incident already holds is the base's (`GateVerdict::Inherited`).
+//! failed test the live master incident already holds is the base's (`GateVerdict::Inherited`). So is
+//! passed, with its own note, a red on exactly the tests the branch's node declared `red_expected`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use serde_json::json;
 use super::driver::{GateVerdict, NotMeasured, verdict_of};
 use super::http::job_lock;
 use super::landing::scope_caller_id;
+use super::report::parse_report;
 use super::retry::branch_ceiling_secs;
 use super::store;
 use crate::verify::exec::Executor;
@@ -72,9 +74,80 @@ pub(super) trait GateIo {
     /// Remembers which tests the finished `ticket` failed (`red`) or forgets them (a green): a fix's
     /// re-gate measures those first. Nothing by default; only the production queue keeps them.
     async fn record_failures(&self, _ticket: &Ticket, _red: bool) {}
+    /// The tests the branch's node declared in its report as red on purpose (`red_expected`).
+    async fn red_expected(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
-/// The verdict of a finished ticket; a red is asked whether the base already has it.
+/// The note of the RED half of RED/GREEN: the red `ticket` failed exactly the `declared` tests, each
+/// name matching a test id whole or as its `::` suffix. `None` on any other red: a declared test
+/// that did not fail, a failure nobody declared, or a unit that names no failed test (a compile red).
+fn red_proof(ticket: &Ticket, declared: &[String]) -> Option<String> {
+    if declared.is_empty() || ticket.verdict.as_deref() != Some("failed") {
+        return None;
+    }
+    let mut failed: Vec<&str> = Vec::new();
+    for unit in &ticket.units {
+        match unit.status.as_str() {
+            "failed" => {
+                let ids = unit.failed_tests.as_deref().filter(|ids| !ids.is_empty())?;
+                failed.extend(ids.iter().map(String::as_str));
+            }
+            "passed" => {}
+            status if status.starts_with("skipped") => {}
+            _ => return None,
+        }
+    }
+    let names = |name: &str, id: &str| {
+        id.strip_suffix(name)
+            .is_some_and(|head| head.is_empty() || head.ends_with("::"))
+    };
+    let exact = !failed.is_empty()
+        && declared
+            .iter()
+            .all(|name| failed.iter().any(|id| names(name, id)))
+        && failed
+            .iter()
+            .all(|id| declared.iter().any(|name| names(name, id)));
+    exact.then(|| {
+        format!(
+            "RED proof: the gate is red on exactly the declared tests: {}",
+            declared.join(", ")
+        )
+    })
+}
+
+/// `red_expected` of the report the node of `branch` closed with; empty when it cannot be read.
+async fn declared_red(pool: &sqlx::SqlitePool, job_id: &str, branch: &str) -> Vec<String> {
+    let Ok(Some(job)) = store::load(pool, job_id).await else {
+        return Vec::new();
+    };
+    let Some(node_id) = job
+        .manifest
+        .branches
+        .get(branch)
+        .and_then(|held| held.node_id.as_deref())
+    else {
+        return Vec::new();
+    };
+    let path: Option<Option<String>> =
+        sqlx::query_scalar("SELECT handoff_path FROM work_nodes WHERE id = ?")
+            .bind(node_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
+    let Some(path) = path.flatten() else {
+        return Vec::new();
+    };
+    match tokio::fs::read_to_string(&path).await {
+        Ok(text) => parse_report(&text).red_expected(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The verdict of a finished ticket; a red is asked whether it is the one the branch declared, then
+/// whether the base already has it.
 async fn verdict_from(io: &impl GateIo, ticket: &Ticket) -> Result<GateVerdict, NotMeasured> {
     // The caller's own newer ticket replaced this one before it ran: that gate answers, so this is
     // waiting, never a counted failed attempt.
@@ -86,6 +159,11 @@ async fn verdict_from(io: &impl GateIo, ticket: &Ticket) -> Result<GateVerdict, 
     }
     let verdict = verdict_of(scope_outcome(ticket));
     if let Ok(GateVerdict::Red { .. }) = verdict {
+        // A success with a note: no fix is spent on tests that are meant to fail.
+        if let Some(note) = red_proof(ticket, &io.red_expected().await) {
+            io.record_failures(ticket, false).await;
+            return Ok(GateVerdict::Inherited { note });
+        }
         if let Some(note) = io.inherited(ticket).await {
             return Ok(GateVerdict::Inherited { note });
         }
@@ -454,6 +532,15 @@ fn leaf_gate_args(kind: Kind, worktree: &str, base: Option<String>, force: bool)
 }
 
 impl GateIo for VerifyIo<'_> {
+    async fn red_expected(&self) -> Vec<String> {
+        // Only the whole test step proves it: passing a build check or a fix's recheck of a few
+        // tests would skip the step that measures the rest.
+        if self.kind != Kind::Test || self.recheck {
+            return Vec::new();
+        }
+        declared_red(self.pool, self.job_id, self.branch).await
+    }
+
     async fn record_failures(&self, ticket: &Ticket, red: bool) {
         if self.kind != Kind::Test {
             return;
@@ -912,6 +999,125 @@ mod orphan_tests {
                 .contains_key(super::super::stalled::GATE_VIEW_KEY)
         );
         assert!(!forget_tickets(&mut branch, &[CHECK_KEY]));
+    }
+}
+
+#[cfg(test)]
+mod red_proof_tests {
+    use super::*;
+    use crate::verify::plan::{Progress, UnitReport};
+
+    /// A finished red ticket whose one unit failed `ids` (`None`: a compile red names none).
+    fn red(ids: Option<&[&str]>) -> Ticket {
+        Ticket {
+            ticket: 9,
+            done: true,
+            verdict: Some("failed".into()),
+            project_id: "p".into(),
+            worktree: "w".into(),
+            kind: "test".into(),
+            scope: "scope".into(),
+            base: None,
+            note: None,
+            unclaimed: vec![],
+            progress: Progress {
+                total: 1,
+                finished: 1,
+                queued: 0,
+                running: vec![],
+            },
+            units: vec![UnitReport {
+                group: Some("core".into()),
+                argv: vec![],
+                why: String::new(),
+                status: "failed".into(),
+                duration_ms: None,
+                exit_code: Some(101),
+                output_tail: Some("test a::tests::one ... FAILED".into()),
+                skipped_reason: None,
+                run_id: None,
+                cached_from: None,
+                already_failing: None,
+                failed_tests: ids.map(|ids| ids.iter().map(|id| (*id).to_owned()).collect()),
+                failed_files: vec![],
+                inherited: None,
+                pending: None,
+                not_inherited: None,
+            }],
+            inherited_task_ids: vec![],
+        }
+    }
+
+    struct Declares(Vec<String>);
+
+    impl GateIo for Declares {
+        async fn stored(&self) -> Result<Option<Stored>, String> {
+            Ok(None)
+        }
+        async fn remember(&self, _stored: Option<Stored>) -> Result<(), String> {
+            Ok(())
+        }
+        async fn read(&self, _id: i64) -> Result<Option<Ticket>, String> {
+            Ok(None)
+        }
+        async fn wait(&self, _id: i64, _wait: Duration) -> Result<Option<Ticket>, String> {
+            Ok(None)
+        }
+        async fn inherited(&self, _ticket: &Ticket) -> Option<String> {
+            None
+        }
+        async fn submit(&self, _force: bool) -> Result<i64, String> {
+            Ok(1)
+        }
+        async fn afresh_head(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        async fn remember_afresh(&self, _head: Option<String>) -> Result<(), String> {
+            Ok(())
+        }
+        async fn red_expected(&self) -> Vec<String> {
+            self.0.clone()
+        }
+    }
+
+    async fn verdict(declared: &[&str], ticket: &Ticket) -> Result<GateVerdict, NotMeasured> {
+        let io = Declares(declared.iter().map(|name| (*name).to_owned()).collect());
+        verdict_from(&io, ticket).await
+    }
+
+    #[tokio::test]
+    async fn a_red_on_exactly_the_declared_tests_is_the_red_proof() {
+        let ticket = red(Some(&["a::tests::one", "a::tests::two"]));
+        match verdict(&["a::tests::one", "two"], &ticket).await {
+            Ok(GateVerdict::Inherited { note }) => {
+                assert!(note.starts_with("RED proof:"), "{note}")
+            }
+            other => panic!("expected the RED proof, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_extra_or_unnamed_failure_stays_red() {
+        let two = red(Some(&["a::tests::one", "a::tests::two"]));
+        for (declared, ticket) in [
+            (&["one", "two", "three"][..], &two),
+            (&["one"][..], &two),
+            // A suffix counts only from a `::` boundary.
+            (&["ne", "two"][..], &two),
+            (&["one"][..], &red(None)),
+        ] {
+            let found = verdict(declared, ticket).await;
+            assert!(
+                matches!(found, Ok(GateVerdict::Red { .. })),
+                "{declared:?}: {found:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_red_without_a_declaration_is_unchanged() {
+        let found = verdict(&[], &red(Some(&["a::tests::one"]))).await;
+        assert!(matches!(found, Ok(GateVerdict::Red { .. })), "{found:?}");
     }
 }
 
