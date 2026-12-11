@@ -245,12 +245,12 @@ class Broker(unittest.TestCase):
         self.hold_foreign(4)
         b = self.broker("b", "check", probe=broken)
         self.assert_stays_queued("b")
-        for f in self.held_files():
-            f.unlink()
         for h in self.holders:
             h.kill()
             h.wait()
         self.holders.clear()
+        for f in self.held_files():
+            f.unlink()
         self.assert_started("b")
         self.stop("b")
         self.finish(b)
