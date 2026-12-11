@@ -1823,7 +1823,9 @@ mod tests {
     /// Criterion 18: each of D1, D3, D7 and D8 on a live node run adds one warning line through
     /// the pretool channel, records one `(inject, CTX)` row of its rule, and leaves the decision of
     /// the call exactly what the same call got before the loop.
-    async fn live_warning_for(calls: Vec<(&'static str, Value)>) -> (PreToolUseAnswer, String, i64) {
+    async fn live_warning_for(
+        calls: Vec<(&'static str, Value)>,
+    ) -> (PreToolUseAnswer, String, i64) {
         let state = test_state().await;
         set_context_warning_mode(&state, "live").await;
         let (run_id, _, _) = seed_node_run(&state, "shadow", "leaf", Some(1_000)).await;
@@ -2960,7 +2962,11 @@ mod tests {
                 .unwrap();
         let stored: Value = serde_json::from_str(&stored).expect("the stored input is JSON");
         let content = stored["content"].as_str().unwrap();
-        assert!(content.len() <= 2048, "content kept {} bytes", content.len());
+        assert!(
+            content.len() <= 2048,
+            "content kept {} bytes",
+            content.len()
+        );
         assert!(content.starts_with('y'));
         assert!(stored["file_path"].as_str().unwrap().contains("shell"));
     }
