@@ -4769,9 +4769,10 @@ pub(crate) mod tests {
         let gate = FakeGate::answering(vec![]);
         let decisions_before = count_of(&fx, "decisions").await;
         let feed_before = count_of(&fx, "feed").await;
+        // The first refused sweep writes why the start waits; the later ones write nothing.
+        fx.tick(JOB, &gate).await;
         let before = pending_starts(&fx.job(JOB).await);
 
-        fx.tick(JOB, &gate).await;
         fx.tick(JOB, &gate).await;
         fx.tick(JOB, &gate).await;
 
@@ -5002,9 +5003,9 @@ pub(crate) mod tests {
             }}),
         );
         store::update(&fx.state.pool, &stored).await.unwrap();
-        let before = pending_starts(&fx.job(JOB).await);
 
         fx.tick(JOB, &FakeGate::answering(vec![])).await;
+        let before = pending_starts(&fx.job(JOB).await);
         fx.tick(JOB, &FakeGate::answering(vec![])).await;
 
         let stored = fx.job(JOB).await;
@@ -5042,9 +5043,9 @@ pub(crate) mod tests {
             }}),
         );
         store::update(&fx.state.pool, &stored).await.unwrap();
-        let before = pending_starts(&fx.job(JOB).await);
 
         fx.tick(JOB, &FakeGate::answering(vec![])).await;
+        let before = pending_starts(&fx.job(JOB).await);
         fx.tick(JOB, &FakeGate::answering(vec![])).await;
 
         let stored = fx.job(JOB).await;
@@ -5315,6 +5316,8 @@ pub(crate) mod tests {
         let gate = FakeGate::answering(vec![]);
 
         refuse_the_start(&fx, JOB).await;
+        // One sweep first: it writes why the start waits.
+        fx.tick(JOB, &gate).await;
         let record_before = pending_starts(&fx.job(JOB).await);
         let feed_before = count_of(&fx, "feed").await;
 
