@@ -270,7 +270,13 @@ mod tests {
     use crate::context_fit::Evidence;
     use serde_json::json;
 
-    fn row(id: &str, verdicts: &[&str], signals: &[&'static str], initial: i64, tokens: u64) -> Row {
+    fn row(
+        id: &str,
+        verdicts: &[&str],
+        signals: &[&'static str],
+        initial: i64,
+        tokens: u64,
+    ) -> Row {
         Row {
             node_id: id.to_owned(),
             tree_id: "t".to_owned(),
@@ -413,7 +419,11 @@ mod tests {
         assert_eq!(agg.initial_context.leaves, 2);
         assert_eq!(agg.initial_context.median, Some(2000.0));
         assert_eq!(agg.worst_node.unwrap().verdicts, vec!["over".to_owned()]);
-        assert_eq!(agg.autonomy, TreeAutonomy::default(), "an open tree has not finished");
+        assert_eq!(
+            agg.autonomy,
+            TreeAutonomy::default(),
+            "an open tree has not finished"
+        );
     }
 
     #[tokio::test]

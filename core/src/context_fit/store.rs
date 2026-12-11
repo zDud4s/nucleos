@@ -437,7 +437,10 @@ async fn record_tree_finish(pool: &SqlitePool, root: &Node) {
         }
     };
     let worst_title = match &agg.worst_node {
-        Some(w) => work_nodes::get(pool, &w.node_id).await.ok().map(|n| n.title),
+        Some(w) => work_nodes::get(pool, &w.node_id)
+            .await
+            .ok()
+            .map(|n| n.title),
         None => None,
     };
     let summary = tree_feed_summary(root, &agg, worst_title.as_deref());
@@ -913,7 +916,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closing_a_node_with_a_fence_refusal_stores_under_and_no_line_until_the_tree_finishes() {
+    async fn closing_a_node_with_a_fence_refusal_stores_under_and_no_line_until_the_tree_finishes()
+    {
         let (pool, root, leaf) = pool_with_leaf(&["core/src/a.rs"], &[]).await;
         refuse_fence(&pool, &leaf, 42).await;
 
@@ -1130,7 +1134,10 @@ mod tests {
         use std::ffi::OsStr;
 
         let (_container, repo) = repo_with_a_branch_to_merge("cf-lines-");
-        assert!(git_ok(&repo, &[OsStr::new("checkout"), OsStr::new("feat/x")]));
+        assert!(git_ok(
+            &repo,
+            &[OsStr::new("checkout"), OsStr::new("feat/x")]
+        ));
         let body: String = (0..40).map(|i| format!("line {i}\n")).collect();
         std::fs::write(repo.join("added.txt"), body).unwrap();
         assert!(git_ok(&repo, &[OsStr::new("add"), OsStr::new("-A")]));
@@ -1142,7 +1149,12 @@ mod tests {
         let (pool, root, leaf) = pool_with_leaf(&["core/src/a.rs"], &[]).await;
         let worktree = repo.to_string_lossy().into_owned();
         let mut manifest = Manifest::new("job-lines", "feat/x", "g", &worktree, &[]);
-        let mut branch = Branch::new("leaf-branch", &owned(&["core/src/a.rs"]), "core", Some("master"));
+        let mut branch = Branch::new(
+            "leaf-branch",
+            &owned(&["core/src/a.rs"]),
+            "core",
+            Some("master"),
+        );
         branch.node_id = Some(leaf.clone());
         branch.worktree = Some(worktree.clone());
         manifest.branches.insert("leaf-branch".into(), branch);
@@ -1192,7 +1204,11 @@ mod tests {
             "o3 fires from the stored rows: {:?}",
             row.evidence
         );
-        assert!(row.verdicts.contains(&"over".to_owned()), "{:?}", row.verdicts);
+        assert!(
+            row.verdicts.contains(&"over".to_owned()),
+            "{:?}",
+            row.verdicts
+        );
         assert!(row.used["tokens_per_line"].as_f64().unwrap() > 5.0);
     }
 
@@ -1219,7 +1235,10 @@ mod tests {
 
         assert_eq!(count(&pool, &leaf).await, 1);
         let rows = tree_rows(&pool, &root).await.unwrap();
-        assert!(rows.iter().all(|r| r.rules_version == RULES_VERSION), "{rows:?}");
+        assert!(
+            rows.iter().all(|r| r.rules_version == RULES_VERSION),
+            "{rows:?}"
+        );
         let card = rows.iter().find(|r| r.node_id != root).unwrap();
         assert!(card.verdicts.is_empty(), "{card:?}");
     }
