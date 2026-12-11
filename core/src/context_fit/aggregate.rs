@@ -1,6 +1,5 @@
 //! The context-fit aggregate: what one tree (or one window of trees) adds up to, read from the
-//! stored `node_context_fit` cards. It is the one reader of two criteria of the tree-autonomy spec
-//! that used to be measured by standalone scripts:
+//! stored `node_context_fit` cards. It is the one reader of two criteria of the tree-autonomy spec:
 //!
 //! - criterion 12, the initial context a leaf starts with (the median of `given.initial_context`
 //!   over the leaf nodes' cards), and
@@ -38,7 +37,7 @@ pub struct InitialContext {
 /// Criterion 31 for one tree.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct TreeAutonomy {
-    /// The tree's job exists and is no longer open.
+    /// The tree's job exists and is closed.
     pub finished: bool,
     /// `None` while the tree has not finished.
     pub without_intervention: Option<bool>,
