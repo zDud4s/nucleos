@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
-use super::branch_start::{PendingStart, remember_pending_start, with_shape};
+use super::branch_start::{PendingStart, Refusal, remember_pending_start, with_shape};
 use super::budget::Admission;
 use super::decisions;
 use super::driver::{now, persist};
@@ -16,6 +16,7 @@ use super::http::{
     DOCS_LAYER, admission_book, branch_admission, job_lock, live_sizes_gb, tree_limits,
 };
 use super::model::{JOB_TERMINAL_STATE, Manifest};
+use super::pending_order::{Hold, note_hold};
 use super::store::{self, TreeJob};
 use crate::state::AppState;
 use crate::work_nodes;
@@ -30,7 +31,8 @@ pub(crate) fn has_pending_starts(manifest: &Manifest) -> bool {
 }
 
 /// Stores a start that there is no room to run now (a slot, the disk, a cap or the account limit)
-/// and answers its caller that it is queued, with the refusal as the reason.
+/// and answers its caller that it is queued, with the refusal as the reason. Refused when
+/// [`remember_pending_start`] refuses to store it.
 pub(super) async fn queue_for_room(
     state: &AppState,
     job_id: &str,
@@ -38,9 +40,9 @@ pub(super) async fn queue_for_room(
     pending: &PendingStart<'_>,
     reason: &Value,
     shape: &Value,
-) -> Json<Value> {
-    remember_pending_start(state, job_id, name, pending).await;
-    Json(with_shape(
+) -> Result<Json<Value>, Refusal> {
+    remember_pending_start(state, job_id, name, pending).await?;
+    Ok(Json(with_shape(
         json!({
             "branch": name,
             "queued": true,
@@ -50,7 +52,7 @@ pub(super) async fn queue_for_room(
             "replayed": false,
         }),
         shape,
-    ))
+    )))
 }
 
 /// Replays each start that `branch_start` stored, once admission lets the branch through. Still
@@ -320,11 +322,14 @@ async fn retry_pending_start(
             // Disk, slot or project cap: each clears by itself later, so the record stays for the
             // next sweep, and the records queued behind it stay too: dropping it for a missing
             // slot would strand the whole subtree behind it.
+            let refusal = json!(admission.reasons);
+            note_hold(pool, &job.id, name, Hold::Capacity(&refusal)).await;
             return Ok(Replay::Refused);
         }
     }
     // The slot goes to the oldest start of the project that can take it: this one waits.
     if super::pending_order::older_takes_the_slot(pool, job, name, record).await {
+        note_hold(pool, &job.id, name, Hold::Order).await;
         return Ok(Replay::Refused);
     }
     let body = match super::branch_start::start_pending_status(state, &job.id, name, record).await {
@@ -347,7 +352,11 @@ async fn retry_pending_start(
             set_waits_for_base(pool, &job.id, name, base).await?;
             return Ok(Replay::Settled);
         }
-        return Ok(queued_replay(&body));
+        let replay = queued_replay(&body);
+        if replay == Replay::Refused {
+            note_hold(pool, &job.id, name, Hold::Capacity(&body["reason"])).await;
+        }
+        return Ok(replay);
     }
 
     // A record with a decision goes on to answer it, whatever it also waited for.

@@ -364,9 +364,12 @@ pub async fn recurrence_of(
 /// `budget.rs` and `wip.rs`, which guard unattended spending; here a database error must not
 /// silently swallow a notification.
 pub async fn busy_at(pool: &sqlx::SqlitePool, at: DateTime<Utc>) -> bool {
-    // A one-second window: overlap with [at, at+1s) is "running at `at`", reusing the overlap logic.
+    // The one-second window only gathers candidates (it also catches an event starting just after
+    // `at`), so each is then held to `start <= at < end`.
     match occurrences(pool, at, at + Duration::seconds(1)).await {
-        Ok(found) => !found.is_empty(),
+        Ok(found) => found
+            .iter()
+            .any(|occurrence| occurrence.starts_at <= at && at < occurrence.ends_at),
         Err(error) => {
             tracing::warn!(%error, "calendar: busy check failed, treating as free so the notification still goes out");
             false
@@ -1071,6 +1074,8 @@ mod tests {
         one_off(&pool, "2026-08-03T09:00:00", 60).await;
 
         assert!(!busy_at(&pool, utc("2026-08-03T07:59:00Z")).await);
+        assert!(!busy_at(&pool, utc("2026-08-03T07:59:59.500Z")).await);
+        assert!(busy_at(&pool, utc("2026-08-03T08:59:59.500Z")).await);
         assert!(
             busy_at(&pool, utc("2026-08-03T08:00:00Z")).await,
             "the start instant counts as busy"

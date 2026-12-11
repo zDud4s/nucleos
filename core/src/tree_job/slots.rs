@@ -15,6 +15,7 @@ use crate::tree_job::http::DOCS_LAYER;
 use crate::tree_job::model::{Branch, Manifest, TERMINAL_STATES};
 use crate::tree_job::root::ROOT_BRANCH;
 use crate::tree_job::store;
+use crate::work_nodes::sets_overlap;
 
 /// The states of a branch that hold a slot and grow on disk.
 /// `queued` and `parked` are not among them.
@@ -188,6 +189,32 @@ pub fn overlap_outside_base_chain(
     rest.branches
         .retain(|name, _| !chain.contains(name.as_str()) && !exempt.contains(name.as_str()));
     overlapping_branch(&rest, paths)
+}
+
+/// The refusal for a new start `name` whose `paths` overlap those of another start still waiting
+/// to run, naming the first such one by name. A record of a branch already in the tree is left to
+/// [`overlap_outside_base_chain`] and its exemptions. A waiting start with no branch can be nobody's
+/// base or parent, so it has none.
+pub(super) fn pending_overlap(manifest: &Manifest, name: &str, paths: &[String]) -> Option<String> {
+    let pending = manifest.extra.get("pending_starts")?.as_object()?;
+    pending
+        .iter()
+        .filter(|(other, _)| other.as_str() != name && !manifest.branches.contains_key(*other))
+        .find(|(_, record)| {
+            let held: Vec<String> = record["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|path| path.as_str().map(str::to_owned))
+                .collect();
+            sets_overlap(&held, paths).is_some()
+        })
+        .map(|(other, _)| {
+            format!(
+                "paths overlap pending start {other}: it is already queued and the daemon will \
+                 start it by itself, so no new start is needed"
+            )
+        })
 }
 
 /// `tree.floor_gb` and `tree.max_live_branches` of the project's `speed.yaml`, else the defaults.
