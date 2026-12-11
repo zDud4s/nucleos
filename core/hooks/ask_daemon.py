@@ -2265,6 +2265,22 @@ def agent_fields(payload):
     return found
 
 
+def stamped_node_open(payload, tool_input):
+    """`tool_input` of a `node_open` call carrying the caller's own `agent_id`, or None when there
+    is nothing to change (another tool, or the input is already right).
+
+    The daemon takes a node's role from the row that holds the caller's `agent_id` (D11), so a
+    value the model wrote is dropped whether or not the hook has one to put in its place.
+    """
+    if payload.get("tool_name") != NODE_OPEN_TOOL or not isinstance(tool_input, dict):
+        return None
+    stamped = {k: v for k, v in tool_input.items() if k != "agent_id"}
+    agent_id = agent_fields(payload).get("agent_id")
+    if agent_id:
+        stamped["agent_id"] = agent_id
+    return stamped if stamped != tool_input else None
+
+
 def scope_refusal(payload):
     """The daemon's refusal of an edit outside the paths of this session's work node, or None.
 
@@ -2436,15 +2452,11 @@ def interactive_session(payload: dict) -> None:
             {**tool_input, "session_id": session_id},
             claims or None,
         )
-    if tool == NODE_OPEN_TOOL and isinstance(tool_input, dict):
-        stamped = {k: v for k, v in tool_input.items() if k != "agent_id"}
-        agent_id = agent_fields(payload).get("agent_id")
-        if agent_id:
-            stamped["agent_id"] = agent_id
-        if stamped != tool_input:
-            # Same safety argument as the task tools above: the call only writes a node row, and the
-            # only thing rewritten is the caller's own identity.
-            approve("nodes: node_open records the calling agent", stamped, claims or None)
+    stamped = stamped_node_open(payload, tool_input)
+    if stamped is not None:
+        # Same safety argument as the task tools above: the call only writes a node row, and the
+        # only thing rewritten is the caller's own identity.
+        approve("nodes: node_open records the calling agent", stamped, claims or None)
     command = (payload.get("tool_input") or {}).get("command")
     if (
         payload.get("tool_name") not in ("Bash", "PowerShell")
@@ -2786,6 +2798,12 @@ def main() -> None:
     if verdict != "allow":
         deny(f"daemon returned an unrecognized decision {verdict!r} - failing closed")
     admit_heavy(daemon_url, token, run_id, payload)
+    # On top of the daemon's rewrite when there is one: a run's `node_open` is stamped too (D10).
+    stamped = stamped_node_open(
+        payload, rewrite if isinstance(rewrite, dict) else payload.get("tool_input")
+    )
+    if stamped is not None:
+        rewrite = stamped
     approve(decision.get("reason", "autopilot: allowed"), rewrite, context)
 
 
