@@ -844,15 +844,14 @@ async fn collect_run(
     // agent writes. Off unless configured; a failure is logged, not propagated, since the mail is
     // already filed correctly.
     for verdict in verdicts.iter().filter(|verdict| verdict.class == "action") {
-        let subject: Option<String> =
-            sqlx::query_scalar("SELECT subject FROM emails WHERE id = ?")
-                .bind(verdict.id)
-                .fetch_one(&state.pool)
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, email_id = verdict.id, "calendar: could not read the subject");
-                    None
-                });
+        let subject: Option<String> = sqlx::query_scalar("SELECT subject FROM emails WHERE id = ?")
+            .bind(verdict.id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, email_id = verdict.id, "calendar: could not read the title");
+                None
+            });
         match crate::integrations::calendar::propose_time_for_action(
             state,
             verdict.id,
