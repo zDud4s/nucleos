@@ -3,8 +3,8 @@
 
 use super::dedup::{self, Coverage};
 use super::store::{
-    begin, close_in_tx, encode_list, insert_open, is_declared_machine, machine_refusal, merge_detail,
-    record_event_on, row_by_id, similar_to, union, unresolved_by_key,
+    begin, close_in_tx, encode_list, insert_open, is_declared_machine, machine_refusal,
+    merge_detail, record_event_on, row_by_id, similar_to, union, unresolved_by_key,
 };
 use super::{Closer, Holder, HolderKind, NewTask, ReportOutcome, Reporter, Status};
 use crate::execution::wave::stamp;

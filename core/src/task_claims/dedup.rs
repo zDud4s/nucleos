@@ -25,11 +25,11 @@ const MIN_TOKENS: usize = 3;
 
 // Single letters stay out of the list: `a.rs` and `b.rs` must fingerprint apart.
 const STOP_WORDS: &[&str] = &[
-    "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "do", "does", "for",
-    "from", "has", "have", "if", "in", "into", "is", "it", "its", "not", "of", "on", "or", "so",
-    "than", "that", "the", "then", "there", "this", "to", "was", "when", "which", "while", "with",
-    "without", "da", "das", "de", "do", "dos", "em", "na", "nas", "no", "nos", "os", "ou",
-    "para", "por", "que", "se", "um", "uma", "com",
+    "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "do", "does", "for", "from",
+    "has", "have", "if", "in", "into", "is", "it", "its", "not", "of", "on", "or", "so", "than",
+    "that", "the", "then", "there", "this", "to", "was", "when", "which", "while", "with",
+    "without", "da", "das", "de", "do", "dos", "em", "na", "nas", "no", "nos", "os", "ou", "para",
+    "por", "que", "se", "um", "uma", "com",
 ];
 
 /// Hash of the sorted unique tokens of `title` (lowercase, punctuation and stop words dropped), or
@@ -220,7 +220,10 @@ mod tests {
     fn coverage_needs_every_path_inside_one_owner() {
         let coverage = Coverage {
             owners: vec![
-                ("node a".to_owned(), vec!["core/src/task_claims/**".to_owned()]),
+                (
+                    "node a".to_owned(),
+                    vec!["core/src/task_claims/**".to_owned()],
+                ),
                 ("node b".to_owned(), vec!["shell/src/**".to_owned()]),
             ],
         };

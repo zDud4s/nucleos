@@ -3567,7 +3567,11 @@ mod tests {
         let pool = test_pool().await;
         let first = report_one(
             &pool,
-            titled("topic:alpha-one", "alpha one problem here", &["core/src/a.rs"]),
+            titled(
+                "topic:alpha-one",
+                "alpha one problem here",
+                &["core/src/a.rs"],
+            ),
             &session("s1"),
             "a",
             t0(),
@@ -3586,7 +3590,11 @@ mod tests {
 
         let other_kind = report_one(
             &pool,
-            titled("file:core/src/a.rs", "gamma three third words", &["core/src/a.rs"]),
+            titled(
+                "file:core/src/a.rs",
+                "gamma three third words",
+                &["core/src/a.rs"],
+            ),
             &session("s3"),
             "c",
             t0() + secs(2),
@@ -3644,19 +3652,32 @@ mod tests {
         }
         let covered = report_one(
             &pool,
-            titled("topic:in-tree", "covered by the tree already", &["core/src/x/a.rs"]),
+            titled(
+                "topic:in-tree",
+                "covered by the tree already",
+                &["core/src/x/a.rs"],
+            ),
             &session("s1"),
             "a",
             t0(),
         )
         .await;
         assert!(!covered.created);
-        assert!(covered.covered_by.as_deref().is_some_and(|o| o.contains("node n")));
+        assert!(
+            covered
+                .covered_by
+                .as_deref()
+                .is_some_and(|o| o.contains("node n"))
+        );
         assert_eq!(covered.task.status, Status::Done);
 
         let outside = report_one(
             &pool,
-            titled("topic:out-tree", "not covered anywhere else", &["core/src/y/a.rs"]),
+            titled(
+                "topic:out-tree",
+                "not covered anywhere else",
+                &["core/src/y/a.rs"],
+            ),
             &session("s1"),
             "a",
             t0(),

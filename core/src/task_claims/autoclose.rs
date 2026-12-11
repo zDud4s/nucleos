@@ -18,8 +18,8 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-use super::direct_write::Scan;
 use super::dedup::{Coverage, fingerprint};
+use super::direct_write::Scan;
 use super::{Closer, MASTER_RED_KEY, Status, TaskKey, keys, machine, store, vanished};
 use crate::execution::vcs::Op;
 use crate::execution::wave::stamp;
@@ -678,7 +678,10 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert!(note.contains(&format!("duplicate of #{twin}")), "note was {note:?}");
+        assert!(
+            note.contains(&format!("duplicate of #{twin}")),
+            "note was {note:?}"
+        );
     }
 
     #[tokio::test]
