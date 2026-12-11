@@ -383,13 +383,10 @@ pub fn feed_summary(node: &Node, card: &Card) -> String {
 pub async fn record_close(pool: &SqlitePool, node: &Node) {
     // The lines first: the card's o3 reads them.
     record_changed_lines(pool, node).await;
-    let card = match compute(pool, node).await {
-        Ok(card) => card,
-        Err(error) => {
-            tracing::warn!(node = %node.id, %error, "could not store the context-fit card");
-            return;
-        }
-    };
+    if let Err(error) = compute(pool, node).await {
+        tracing::warn!(node = %node.id, %error, "could not store the context-fit card");
+        return;
+    }
     // Learning reads the stored cards and is fail-open: it never changes the close.
     super::learn::run(pool, node).await;
     // Cards of an older `rules_version` catch up a batch at a time, on the closes that happen.
