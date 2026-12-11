@@ -429,17 +429,9 @@ mod tests {
         let (tx, bus) = private_bus();
         let mut spaced = cadence(60_000);
         spaced.budget_min_gap = Duration::from_secs(60);
-        // A feed line that only the startup sweep (the loop's first and, with no signal sent yet,
-        // only wake-up) can announce: seeing it in the outbox is a deterministic sign that the
-        // sweep ran, instead of a fixed sleep that loses the race under load.
-        line(&state, "startup marker").await;
-        let task = tokio::spawn(run_routing_loop(state.clone(), bus, spaced));
-        let startup = wait_for(&state, 1).await;
-        assert!(startup[0].contains("startup marker"), "{startup:?}");
-        // The sweep's budget step follows its feed step inside the same pass; let it finish
-        // (a few queries) before the configuration exists.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // A limit the reserve alone overshoots: new runs are paused.
+        // A limit the reserve alone overshoots: new runs are paused. It is written BEFORE the loop
+        // starts, and the routing row already records "paused", so the startup sweep's budget step
+        // evaluates (spending the gate) but finds nothing to announce, however late it runs.
         set_budget_config(
             &state.pool,
             &BudgetConfig {
@@ -452,6 +444,17 @@ mod tests {
         )
         .await
         .unwrap();
+        sqlx::query("UPDATE channel_routing_state SET last_budget_paused = 1")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        // A feed line that only the startup sweep (the loop's first and, with no signal sent yet,
+        // only wake-up) can announce: seeing it in the outbox is a deterministic sign that the
+        // sweep ran.
+        line(&state, "startup marker").await;
+        let task = tokio::spawn(run_routing_loop(state.clone(), bus, spaced));
+        let startup = wait_for(&state, 1).await;
+        assert!(startup[0].contains("startup marker"), "{startup:?}");
         for _ in 0..5 {
             bump(&tx[4]);
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -462,6 +465,12 @@ mod tests {
             startup,
             "spend signals inside the gap are held"
         );
+        // The recorded state now lags the real one, so the configuration signal's evaluation
+        // (which is never gated) has a pause to announce.
+        sqlx::query("UPDATE channel_routing_state SET last_budget_paused = 0")
+            .execute(&state.pool)
+            .await
+            .unwrap();
         bump(&tx[3]);
         let rows = wait_for(&state, 2).await;
         task.abort();
